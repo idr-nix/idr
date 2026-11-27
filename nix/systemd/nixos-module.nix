@@ -9,6 +9,8 @@ top: moduleArgs @ {
 in {
   key = toString ./nixos-module.nix;
 
+  imports = [./modular-units.nix];
+
   options.idr.systemd.services = lib.mkOption {
     default = {};
     description = "Environment variables for systemd services, including values read from secrets.";

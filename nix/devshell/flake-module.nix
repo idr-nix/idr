@@ -54,6 +54,7 @@ top: {flake-parts-lib, ...}: {
     ./checks/documentation-open.nix
     ./checks/runtime-secrets-files.nix
     ./checks/systemd-secret-environment.nix
+    ./checks/systemd-modular-units.nix
     ./checks/runtime-secrets-reload.nix
     ./checks/runtime-secrets-environment.nix
     ./checks/runtime-secrets-manual-refresh.nix
