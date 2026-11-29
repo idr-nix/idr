@@ -33,6 +33,7 @@ import Effectful.Reader.Static (Reader, asks, runReader)
 import GHC.Conc (threadWaitReadSTM)
 import GHC.Generics (Generic)
 import IDR.Common.Certificate (Fingerprint, fingerprintText)
+import IDR.Mesh.Addresses qualified as Addresses
 import IDR.Mesh.Apply qualified as Apply
 import IDR.Mesh.Common
   ( atomicWritePrivate,
@@ -47,6 +48,7 @@ import IDR.Mesh.Common
     readState,
     removeIfExists,
   )
+import IDR.Mesh.Common qualified as Common
 import IDR.Mesh.Desired qualified as D
 import IDR.Mesh.Dns qualified as Dns
 import IDR.Mesh.Effects
@@ -207,6 +209,7 @@ perform n = \case
   Refresh -> refresh
   Started ns -> locked (NS.serviceName ns) (startedWith ns)
   Report ns name fingerprints -> locked (NS.serviceName ns) (reportOwn ns name fingerprints)
+  Leases ns prefix service leases -> locked (NS.serviceName ns) (liftIO (inventoryEntry ns >>= \entry -> Shared.describeLeases (NS.serviceName ns) entry (prefix, service) leases))
 
 -- Work on one workload never overlaps. It starts by writing the workload's
 -- pending key stores. Work that reads them fails while they cannot be
@@ -481,11 +484,25 @@ persist ns outcome = do
 finish :: NS.Workload -> Apply.Outcome -> IO ()
 finish ns outcome = do
   publish ns outcome
+  describePeers ns outcome
   dns <- readDns
   forM_ (Map.lookup (NS.serviceName ns) (views dns)) $ \z -> do
     Dns.writeZone (serverAddress z) (zone z) (Apply.installed outcome)
     Dns.writeNames (serverAddress z) (namesZone z) (Apply.named outcome)
   writeRouted dns ns (Apply.forwarding outcome) (Apply.installed outcome)
+
+-- The workload's peer instances and the host's public addresses, for the
+-- workload to read. A workload not in the inventory, as one being removed,
+-- reads nothing.
+describePeers :: NS.Workload -> Apply.Outcome -> IO ()
+describePeers ns outcome = do
+  -- A failure here leaves the apply itself, and the DNS zones, alone.
+  result <- Common.trySync $ do
+    inventory <- Inventory.readInventory
+    host <- readSaved Addresses.addressesVersion Addresses.addressesFile
+    forM_ (Map.lookup (NS.serviceName ns) (Inventory.services inventory)) $ \service ->
+      Shared.describePeers (NS.serviceName ns) service (Apply.installed outcome) (Apply.weights outcome) (maybe [] Addresses.advertised host)
+  either (Common.logLine . (("Could not describe the peers of " ++ NS.serviceName ns ++ ": ") ++) . describe) pure result
 
 -- Each view only takes the zone of a routed service from the workload it
 -- reaches the service through.

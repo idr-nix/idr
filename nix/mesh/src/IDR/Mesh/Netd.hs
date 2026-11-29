@@ -7,6 +7,7 @@
 -- one reply.
 module IDR.Mesh.Netd
   ( Request (..),
+    Lease (..),
     Reply (..),
     unprivileged,
     request,
@@ -41,7 +42,7 @@ import IDR.Common.Certificate (Fingerprint)
 import IDR.Common.Process (ChildStderr (CloseStderr), readProcessBytes)
 import IDR.Mesh.Common
 import IDR.Mesh.Desired qualified as D
-import IDR.Mesh.Identity (InstanceId, ServiceId)
+import IDR.Mesh.Identity (InstanceId, MeshPrefix, ServiceId)
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.PeerData (Advert)
 import IDR.Mesh.PublicKey (PublicKey)
@@ -74,6 +75,9 @@ data Request
     Started NS.Workload
   | -- The certificates of a value of its service that a workload relies on.
     Report NS.Workload Text [Fingerprint]
+  | -- Which leases of its service, by mesh and service ID, the workload
+    -- holds; see `Lease`.
+    Leases NS.Workload MeshPrefix ServiceId [Lease]
   deriving (Generic)
 
 instance ToJSON Request
@@ -87,7 +91,18 @@ unprivileged = \case
   Address _ _ -> True
   Prune -> True
   Deliver _ _ -> True
+  Leases {} -> True
   _ -> False
+
+-- A lease of the workload's service, which one of its instances holds at a
+-- time, as of the agent's last check: held until the given time, in seconds
+-- since the epoch, unless the agent confirms it again.
+data Lease = Lease {leaseName :: Text, leaseHeld :: Bool, leaseUntil :: Integer}
+  deriving (Eq, Generic)
+
+instance ToJSON Lease
+
+instance FromJSON Lease
 
 data Reply = Done | Failed String deriving (Generic)
 

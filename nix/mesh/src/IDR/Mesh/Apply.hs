@@ -49,6 +49,8 @@ data Outcome = Outcome
     switchAt :: Maybe Integer,
     -- The installed and the linked peers, by service and mesh address.
     installed :: [(ServiceId, Text)],
+    -- The installed peers' weights, by mesh address; linked peers weigh 1.
+    weights :: Map Text Int,
     -- The names that resolve to those peers, with their mesh addresses.
     named :: [(Text, Text)],
     -- The linked workloads, and the installed peer services this workload
@@ -88,15 +90,16 @@ apply unreadable ns paths previous desired = do
   reconcileRoutes ns prefix declared
   (stores, changed) <- PSK.syncKeys unreadable (keyStore paths) declarations desired
   let ownKey = WG.ownKey interface
-      outcome switch installed' named' =
-        Outcome ownKey (WG.listenPort interface) (fmap PSK.advert stores) changed switch installed' named' (forwarded configured)
+      outcome switch installed' weights' named' =
+        Outcome ownKey (WG.listenPort interface) (fmap PSK.advert stores) changed switch installed' weights' named' (forwarded configured)
   case desired of
-    Nothing -> pure (outcome Nothing linkPeers linkNamed)
+    Nothing -> pure (outcome Nothing linkPeers Map.empty linkNamed)
     Just d -> do
       peers <- installable prefix declared ownKey stores d
       later <- install ns paths current (maybe Set.empty (moved d) previous) peers
       let names i = Map.findWithDefault [] (D.service (peer i)) (settingsNames configured)
-      pure . outcome later ([(D.service (peer i), address i) | i <- peers] ++ linkPeers) $
+      let weights' = Map.fromList [(address i, fromMaybe 1 (D.weight (peer i))) | i <- peers]
+      pure . outcome later ([(D.service (peer i), address i) | i <- peers] ++ linkPeers) weights' $
         [(name, address i) | i <- peers, name <- names i] ++ linkNamed
 
 -- The linked workloads that this one forwards peer services for, with those

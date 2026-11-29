@@ -23,13 +23,14 @@
   # The files of the service's mesh and ID; see IDR.Mesh.Sharing.
   directory = name: service: "/run/idr-mesh-shared/${name}/${lib.replaceStrings [":"] ["-"] service.ipv6Prefix}-${service.id}";
   # Steps that a workload's start needs leave a file here while they have
-  # succeeded: its preparation, its DNS link and its publish link. The
-  # workload's start reads them first, so that without one it fails and, as
-  # any failure of its own, repeats. Reloads and stops read none, so that a
-  # running workload reloads and drains while a link is down. Its namespace
-  # needs no file: the workload already joins it.
+  # succeeded: its preparation, its DNS link, its publish link and its IPv4
+  # placeholder, if it has one. The workload's start reads them first, so
+  # that without one it fails and, as any failure of its own, repeats.
+  # Reloads and stops read none, so that a running workload reloads and
+  # drains while a link is down. Its namespace needs no file: the workload
+  # already joins it.
   steps = "/run/idr-mesh-steps";
-  stepFiles = ["prepared" "dns-link" "publish"];
+  stepFiles = service: ["prepared" "dns-link" "publish"] ++ lib.optional service.ipv4Placeholder "ipv4";
   marked = step: "${pkgs.coreutils}/bin/install -D --mode=0644 /dev/null ${steps}/%i/${step}";
   unmarked = step: "${pkgs.coreutils}/bin/rm --force ${steps}/%i/${step}";
 in {
@@ -38,34 +39,41 @@ in {
       ["d /run/idr-mesh-shared 0755 root root -" "d ${steps} 0755 root root -"]
       ++ map (name: "d ${steps}/${name} 0755 root root -") (lib.attrNames meshServices);
     systemd.services =
-      lib.mapAttrs (name: service: {
-        environment = lib.genAttrs ["SSL_CERT_FILE" "NIX_SSL_CERT_FILE" "REQUESTS_CA_BUNDLE" "NODE_EXTRA_CA_CERTS"] (_: lib.mkDefault bundle);
-        # Each start, also a restart, prepares the files first. A workload
-        # stops only when someone stops it: it restarts after every exit, as
-        # modular services do, also when a step that it needs failed, and
-        # with no limit. It wants those steps: a start that fails for a
-        # required unit is never repeated.
-        wants = ["idr-mesh-prepare@${name}.service"];
-        after = ["idr-mesh-prepare@${name}.service"];
-        # A deployment that changes the workload restarts it in one job, so
-        # that its namespace stays, with its key, which the peers accept, and
-        # its links. Stopped first, the workload would leave the namespace
-        # unneeded, and peers would refuse the new one's key until they learn
-        # it.
-        stopIfChanged = lib.mkDefault false;
-        unitConfig.StartLimitIntervalSec = 0;
-        serviceConfig = {
-          Restart = lib.mkDefault "always";
-          ExecStartPre = lib.mkBefore ["${pkgs.coreutils}/bin/cat ${lib.concatMapStringsSep " " (step: "/run/idr-mesh/steps/${step}") stepFiles}"];
-          BindReadOnlyPaths =
-            [
+      lib.concatMapAttrs (name: service:
+        lib.genAttrs ([name] ++ map (unit: "${name}-${unit}") service.units) (_: {
+          environment = lib.genAttrs ["SSL_CERT_FILE" "NIX_SSL_CERT_FILE" "REQUESTS_CA_BUNDLE" "NODE_EXTRA_CA_CERTS"] (_: lib.mkDefault bundle);
+          # Each start, also a restart, prepares the files first. A workload
+          # stops only when someone stops it: it restarts after every exit, as
+          # modular services do, also when a step that it needs failed, and
+          # with no limit. It wants those steps: a start that fails for a
+          # required unit is never repeated.
+          wants = ["idr-mesh-prepare@${name}.service"];
+          after = ["idr-mesh-prepare@${name}.service"];
+          # A deployment that changes the workload restarts it in one job, so
+          # that its namespace stays, with its key, which the peers accept, and
+          # its links. Stopped first, the workload would leave the namespace
+          # unneeded, and peers would refuse the new one's key until they learn
+          # it.
+          stopIfChanged = lib.mkDefault false;
+          unitConfig.StartLimitIntervalSec = 0;
+          serviceConfig = {
+            Restart = lib.mkDefault "always";
+            ExecStartPre = lib.mkBefore ["${pkgs.coreutils}/bin/cat ${lib.concatMapStringsSep " " (step: "/run/idr-mesh/steps/${step}") (stepFiles service)}"];
+            BindReadOnlyPaths = [
               "${directory name service}/values:/run/idr-mesh/shared"
+              # Optional: a reload of a workload started before these existed
+              # must not fail.
+              "-${directory name service}/peers:/run/idr-mesh/peers"
+              "-${directory name service}/host:/run/idr-mesh/host"
+              # Required with leases: a workload that would miss them fails to
+              # start, until netd creates the directory.
+              "${lib.optionalString (service.leases == []) "-"}${directory name service}/leases:/run/idr-mesh/leases"
               "${directory name service}/certs:/etc/ssl/certs"
               "${directory name service}/certs:/etc/pki/tls/certs"
-            ]
-            ++ ["${steps}/${name}:/run/idr-mesh/steps"];
-        };
-      })
+              "${steps}/${name}:/run/idr-mesh/steps"
+            ];
+          };
+        }))
       meshServices
       // {
         # Run on the host, apart from the workload's environment and sandbox,

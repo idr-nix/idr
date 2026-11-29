@@ -57,7 +57,15 @@ top: {lib, ...}: {
                   proto = "udp";
                   port = 8443;
                 }
+                # Only for beta's IPv4 address.
+                {
+                  proto = "udp";
+                  port = 8444;
+                  sources = ["192.168.1.2/32"];
+                }
               ];
+              ipv4Placeholder = true;
+              units = ["helper"];
             };
             process.argv = [echo];
             systemd.service = {
@@ -67,7 +75,28 @@ top: {lib, ...}: {
                 ExecReload = "/run/current-system/sw/bin/true";
               };
             };
+            systemd.services.helper = {
+              serviceConfig = {
+                ExecStart = "${lib.getExe' pkgs.coreutils "sleep"} infinity";
+                DynamicUser = true;
+              };
+            };
           };
+          # Replicas on both machines, of which one holds the lease.
+          system.services.leader = {
+            imports = [top.self.modules.service.mesh];
+            idr.mesh = {
+              id = "666666666666";
+              leases = ["one"];
+            };
+            process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
+            systemd.service = {
+              wantedBy = lib.mkOverride 900 [];
+              serviceConfig.DynamicUser = true;
+            };
+          };
+          # beta's instances weigh 3 for their peers.
+          system.services.app.idr.mesh.weight = lib.mkIf (name == "beta") 3;
           # A workload with internet access, which beta stands in for, also
           # for names.
           idr.mesh.internet.nameservers = ["2001:db8:1::2"];
@@ -188,6 +217,73 @@ top: {lib, ...}: {
                   assert alpha.succeed(echo("TCP", address)).strip() != ""
                   alpha.fail(echo("TCP", address, 8444))
 
+          with subtest("a port open to some sources reaches the workload from them only"):
+              reply = beta.wait_until_succeeds(echo("UDP", "192.168.1.1", 8444), timeout=30)
+              assert peer(reply) == ipaddress.ip_address("192.168.1.2"), reply
+              beta.fail(echo("UDP", "2001:db8:1::1", 8444))
+              beta.fail(echo("TCP", "192.168.1.1", 8444))
+              alpha.fail(echo("UDP", link_address("-4"), 8444))
+
+          with subtest("a workload has its placeholder IPv4 address and further units"):
+              placeholder = alpha.succeed(
+                  "ip netns exec idr-mesh-front ip -json -4 address show dev idr-ipv4 | jq -r '.[0].addr_info[0].local'"
+              ).strip()
+              assert placeholder == "192.0.0.8", placeholder
+              alpha.wait_for_unit("front-helper.service")
+              namespaces = {
+                  unit: alpha.succeed(
+                      f"readlink /proc/$(systemctl show {unit}.service --property=MainPID --value)/ns/net"
+                  ).strip()
+                  for unit in ["front", "front-helper"]
+              }
+              assert namespaces["front"] == namespaces["front-helper"], namespaces
+              # A restart of the main unit leaves the further unit running.
+              helper = alpha.succeed("systemctl show front-helper.service --property=InvocationID --value").strip()
+              alpha.succeed("systemctl restart front.service")
+              alpha.wait_for_unit("front.service")
+              after = alpha.succeed("systemctl show front-helper.service --property=InvocationID --value").strip()
+              assert after == helper, (helper, after)
+              alpha.succeed(inside("test -r /etc/resolv.conf", "front-helper"))
+              alpha.fail("ip netns exec idr-mesh-app ip link show dev idr-ipv4")
+
+          with subtest("a workload reads the host's public addresses and its peers' instances"):
+              host = json.loads(alpha.succeed(inside("cat /run/idr-mesh/host/addresses.json")))
+              assert host["publicAddresses"] == ["192.168.1.1"], host
+              peers_file = f"/run/idr-mesh/peers/{instances['beta']['id']}.json"
+              alpha.wait_until_succeeds(inside(f"jq -e '.instances | length == 1' {peers_file}"), timeout=60)
+              listed = json.loads(alpha.succeed(inside(f"cat {peers_file}")))["instances"][0]
+              assert listed["weight"] == 3 and listed["address"].startswith(mesh_prefix), listed
+              assert alpha.succeed(inside("ls /run/idr-mesh/peers")).split() == [f"{instances['beta']['id']}.json"]
+
+          with subtest("one instance at a time holds a lease"):
+              def holds(machine):
+                  state = json.loads(machine.succeed(inside("cat /run/idr-mesh/leases/one.json", "leader")))
+                  return state["held"] and state["until"] > int(machine.succeed("date +%s"))
+
+              for machine in [alpha, beta]:
+                  machine.succeed("systemctl start leader.service")
+                  wait_registered(machine, "leader")
+              found = {}
+
+              def one_holds(_):
+                  found.update(alpha=holds(alpha), beta=holds(beta))
+                  return list(found.values()).count(True) == 1
+
+              retry(one_holds, timeout_seconds=60)
+              holder, other = (alpha, beta) if found["alpha"] else (beta, alpha)
+
+              def until(machine):
+                  return json.loads(machine.succeed(inside("cat /run/idr-mesh/leases/one.json", "leader")))["until"]
+
+              # The holder renews its lease past its first deadline, and the
+              # other instance does not take it.
+              first = until(holder)
+              holder.wait_until_succeeds(f"test \"$(date +%s)\" -gt {first}", timeout=30)
+              assert holds(holder) and until(holder) > first and not holds(other)
+              # At once, well within the fixture's 12 s lease TTL.
+              holder.succeed("systemctl stop leader.service")
+              retry(lambda _: holds(other), timeout_seconds=10)
+
           with subtest("the workload cannot connect out through the link"):
               alpha.succeed("curl --fail --silent --max-time 4 'http://[2001:db8:1::2]:8081/'")
               host_end = alpha.succeed(
@@ -220,6 +316,9 @@ top: {lib, ...}: {
           with subtest("the link follows the workload"):
               alpha.succeed("systemctl stop front.service")
               alpha.wait_until_fails(f"ip link show dev {host_end}")
+              # Its further unit and placeholder go with it.
+              alpha.wait_until_fails("systemctl is-active front-helper.service")
+              alpha.wait_until_fails("systemctl is-active idr-mesh-ipv4-front.service")
               state = alpha.succeed("systemctl show idr-mesh-publish@front.service --property=ActiveState --value")
               assert state.strip() == "inactive", state
               beta.fail(echo("TCP", "2001:db8:1::1"))

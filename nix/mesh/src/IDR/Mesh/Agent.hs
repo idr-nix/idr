@@ -305,7 +305,7 @@ registrationOf ::
 registrationOf advertised (ns, service, status) =
   ( ns,
     Instance.Registration (Inventory.ipv6Prefix service) (declarations service) (Netd.publicKey status),
-    Instance.Published (Netd.port status) grants (fromMaybe [] advertised) reports
+    Instance.Published (Netd.port status) grants (fromMaybe [] advertised) reports (Inventory.weight service)
   )
   where
     -- A value that the workload trusts but did not load at its start, as one

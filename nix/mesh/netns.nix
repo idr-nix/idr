@@ -4,12 +4,42 @@
 }: {
   config,
   lib,
+  pkgs,
   ...
 }: let
   cfg = config.idr.mesh;
   # Workloads need their namespace, so its unit holds no store path, which
   # an update of nixpkgs would change: that would restart every workload.
   withoutStorePaths = lib.mapAttrs (_: _: null) config.systemd.globalEnvironment;
+  # Gives a workload the placeholder IPv4 address on a dummy interface, or
+  # removes it.
+  placeholder = lib.getExe (pkgs.writers.writeNuBin "idr-mesh-ipv4-placeholder" {
+      makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.iproute2 pkgs.util-linux])];
+    } ''
+      def ip [namespace: path, ...arguments: string] {
+        ^nsenter $"--net=($namespace)" ip ...$arguments
+      }
+
+      def "main add" [namespace: path] {
+        if (ip $namespace link show dev idr-ipv4 | complete).exit_code != 0 {
+          ip $namespace link add idr-ipv4 type dummy
+        }
+        ip $namespace address replace 192.0.0.8/32 dev idr-ipv4
+        ip $namespace link set idr-ipv4 up
+      }
+
+      def "main remove" [namespace: path] {
+        if ($namespace | path exists) {
+          ip $namespace link delete dev idr-ipv4 | complete | ignore
+        }
+      }
+
+      def main [] {}
+    '');
+  # Workloads with the placeholder address, which a unit of their own adds
+  # before any of their units start, apart from their environments.
+  placeholders = lib.filterAttrs (_: service: service.ipv4Placeholder) meshServices;
+  units = name: [name] ++ map (unit: "${name}-${unit}") meshServices.${name}.units;
   namespaceServices = lib.mapAttrs' (name: service:
     lib.nameValuePair "idr-mesh-netns@${name}" {
       overrideStrategy = "asDropin";
@@ -37,6 +67,48 @@ in {
 
     systemd.services =
       namespaceServices
+      // lib.concatMapAttrs (name: _: let
+        namespace = "/run/idr-mesh-netns/${name}/namespace";
+        netns = "idr-mesh-netns@${name}.service";
+        # The file tells the workload's start that the address is there; see
+        # shared.nix.
+        step = "/run/idr-mesh-steps/${name}/ipv4";
+      in
+        {
+          "idr-mesh-ipv4-${name}" = {
+            description = "Mesh IPv4 placeholder for ${name}";
+            bindsTo = [netns];
+            after = [netns];
+            partOf = [netns];
+            before = map (unit: "${unit}.service") (units name);
+            # Gone with the workload, which then lets its namespace go. A new
+            # version applies at the next start, not by restarting the workload.
+            unitConfig = {
+              StopWhenUnneeded = true;
+              StartLimitIntervalSec = 0;
+            };
+            restartIfChanged = false;
+            serviceConfig = {
+              Type = "oneshot";
+              RemainAfterExit = true;
+              ExecStartPre = "${pkgs.coreutils}/bin/rm --force ${step}";
+              ExecStart = "${placeholder} add ${namespace}";
+              ExecStartPost = "${pkgs.coreutils}/bin/install -D --mode=0644 /dev/null ${step}";
+              ExecStop = "${placeholder} remove ${namespace}";
+              ExecStopPost = "${pkgs.coreutils}/bin/rm --force ${step}";
+              Restart = "on-failure";
+              RestartSec = "5s";
+              CapabilityBoundingSet = ["CAP_NET_ADMIN" "CAP_SYS_ADMIN"];
+              NoNewPrivileges = true;
+            };
+          };
+        }
+        // lib.genAttrs (units name) (_: {
+          # Wanted, as its other steps; see service-module.nix.
+          wants = ["idr-mesh-ipv4-${name}.service"];
+          after = ["idr-mesh-ipv4-${name}.service"];
+        }))
+      placeholders
       // {
         "idr-mesh-netns@" = {
           description = "Mesh network namespace for %i";

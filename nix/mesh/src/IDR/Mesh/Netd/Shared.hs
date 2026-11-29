@@ -25,12 +25,14 @@ module IDR.Mesh.Netd.Shared
     remove,
     prepareWorkload,
     trustedFingerprints,
+    describePeers,
+    describeLeases,
   )
 where
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (throwIO)
-import Control.Monad (forM, forM_, unless, when)
+import Control.Monad (forM, forM_, unless, void, when)
 import Data.Aeson
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -49,6 +51,7 @@ import GHC.Generics (Generic)
 import IDR.Common.Certificate qualified as Certificate
 import IDR.Common.MeshValue (Stored (..))
 import IDR.Common.Process (ChildStderr (CloseStderr), callChild, readProcessBytes)
+import IDR.Mesh.Addresses qualified as Addresses
 import IDR.Mesh.Common
   ( atomicWriteWithMode,
     describe,
@@ -67,6 +70,7 @@ import IDR.Mesh.Common
 import IDR.Mesh.Inventory qualified as Inventory
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.Netd (Request (Prepare, Started), appliedDirectory, requestWithin)
+import IDR.Mesh.Netd qualified as Netd
 import IDR.Mesh.PeerData (MeshPrefix, ServiceId, serviceIdText)
 import IDR.Mesh.Sharing
 import System.Directory (createDirectory, doesDirectoryExist, doesFileExist, removePathForcibly)
@@ -152,6 +156,7 @@ trustedBy service t = Set.member (trustedOwner t, trustedName t) (trusts service
 prepare :: String -> Inventory.Service -> IO Bool
 prepare name service = do
   trusted <- ensure name service
+  describeAtStart name service
   let directory = home name service
       wanted = Set.map valueFile (follows service)
   files <- Map.keysSet <$> presentValues directory
@@ -311,6 +316,9 @@ ensure name service = do
   makeDirectory (certsDirectory directory) 0o755 0
   makeDirectory (proposalsDirectory directory) 0o770 group
   makeDirectory (reliedDirectory directory) 0o700 0
+  makeDirectory (peersDirectory directory) 0o755 0
+  makeDirectory (hostDirectory directory) 0o755 0
+  makeDirectory (leasesDirectory directory) 0o755 0
   -- An error reading the record fails, rather than drop what it holds.
   record <- readState recordVersion (recordFile name)
   pure $ case record of
@@ -429,3 +437,86 @@ trustedFingerprints name service = do
         t <- recordTrusted r,
         trustedBy service t
       ]
+
+-- The file of a declared peer's instances, and of the host's public addresses.
+peerFile :: ServiceId -> FilePath
+peerFile peer = T.unpack (serviceIdText peer) <.> "json"
+
+writeHost :: FilePath -> [Text] -> IO ()
+writeHost directory public =
+  replace 0o644 (hostDirectory directory </> "addresses.json") (BL.toStrict (encode (object ["publicAddresses" .= public])))
+
+-- Before the workload starts, which can be before netd applies it: the
+-- host's public addresses as the agent last saw them, no instances for each
+-- declared peer that netd has not described yet, and no lease held of those
+-- the agent has not reported on yet. Files of leases no longer declared go.
+describeAtStart :: String -> Inventory.Service -> IO ()
+describeAtStart name service = do
+  let directory = home name service
+      leaseFile lease = T.unpack lease <.> "json"
+  host <- readSaved Addresses.addressesVersion Addresses.addressesFile
+  writeHost directory (maybe [] Addresses.advertised host)
+  forM_ (Set.toList (Inventory.peers service)) $ \peer -> do
+    let path = peersDirectory directory </> peerFile peer
+    present <- doesFileExist path
+    unless present $ replace 0o644 path (BL.toStrict (encode (object ["instances" .= ([] :: [Value])])))
+  forM_ (Inventory.leases service) $ \lease -> do
+    let path = leasesDirectory directory </> leaseFile lease
+    present <- doesFileExist path
+    unless present $ replace 0o644 path (BL.toStrict (encode (object ["held" .= False, "until" .= (0 :: Int)])))
+  entries <- listIfPresent (leasesDirectory directory)
+  forM_ entries $ \entry ->
+    unless (entry `elem` map leaseFile (Inventory.leases service)) $ removeIfExists (leasesDirectory directory </> entry)
+
+-- Writes where the workload reads them the instances of each peer service it
+-- declares, with their weights, and the host's public addresses. Files of
+-- peers it no longer declares go.
+describePeers :: String -> Inventory.Service -> [(ServiceId, Text)] -> Map Text Int -> [Text] -> IO ()
+describePeers name service installed weights public = do
+  let directory = home name service
+      peers = peersDirectory directory
+      -- Peers in other clusters, reached over links, are installed but not
+      -- in the inventory's peers.
+      declared = Set.toList (Set.union (Inventory.peers service) (Set.fromList (map fst installed)))
+      file = peerFile
+      instancesOf peer =
+        [ object ["address" .= address, "weight" .= Map.findWithDefault 1 address weights]
+        | (owner, address) <- installed,
+          owner == peer
+        ]
+  -- An apply can come before the workload's first preparation, and one
+  -- prepared by an older netd lacks the newer subdirectories.
+  prepared <- doesDirectoryExist directory
+  unless prepared $ void (ensure name service)
+  makeDirectory peers 0o755 0
+  makeDirectory (hostDirectory directory) 0o755 0
+  forM_ declared $ \peer ->
+    replace 0o644 (peers </> file peer) (BL.toStrict (encode (object ["instances" .= instancesOf peer])))
+  entries <- listIfPresent peers
+  forM_ entries $ \entry ->
+    unless (entry `elem` map file declared) $ removeIfExists (peers </> entry)
+  writeHost directory public
+
+-- Writes whether the workload holds each of its service's leases, and until
+-- when. A lease the agent did not mention is not held; files of leases the
+-- service no longer has go. A report for the workload's previous mesh or
+-- service ID, which a deployment changed, is refused.
+describeLeases :: String -> Inventory.Service -> (MeshPrefix, ServiceId) -> [Netd.Lease] -> IO ()
+describeLeases name service reporter reported = do
+  unless (reporter == identity service) $
+    fail (name ++ ": the lease report is for another mesh or service ID")
+  let directory = home name service
+      leases = leasesDirectory directory
+      file lease = T.unpack lease <.> "json"
+      stateOf lease = case [l | l <- reported, Netd.leaseName l == lease] of
+        l : _ -> (Netd.leaseHeld l, Netd.leaseUntil l)
+        [] -> (False, 0)
+  prepared <- doesDirectoryExist directory
+  unless prepared $ void (ensure name service)
+  makeDirectory leases 0o755 0
+  forM_ (Inventory.leases service) $ \lease -> do
+    let (held, expiry) = stateOf lease
+    replace 0o644 (leases </> file lease) (BL.toStrict (encode (object ["held" .= held, "until" .= expiry])))
+  entries <- listIfPresent leases
+  forM_ entries $ \entry ->
+    unless (entry `elem` map file (Inventory.leases service)) $ removeIfExists (leases </> entry)

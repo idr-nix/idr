@@ -67,7 +67,7 @@
       wantedBy = ["multi-user.target"] ++ namespaces;
       after = namespaces;
       partOf = namespaces;
-      before = map (name: "${name}.service") link.pair;
+      before = lib.concatMap (name: map (unit: "${unit}.service") ([name] ++ map (unit: "${name}-${unit}") meshServices.${name}.units)) link.pair;
       unitConfig.ConditionPathExists = map (name: "/run/idr-mesh-netns/${name}/namespace") link.pair;
       serviceConfig = {
         Type = "oneshot";

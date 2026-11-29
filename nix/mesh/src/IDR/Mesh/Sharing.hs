@@ -18,6 +18,9 @@ module IDR.Mesh.Sharing
     certsDirectory,
     proposalsDirectory,
     reliedDirectory,
+    peersDirectory,
+    hostDirectory,
+    leasesDirectory,
   )
 where
 
@@ -93,3 +96,18 @@ proposalsDirectory identity = identity </> "proposals"
 -- service and of its peers that reports on it relies on.
 reliedDirectory :: FilePath -> FilePath
 reliedDirectory identity = identity </> "relied"
+
+-- The instances of each declared peer service, as <service id>.json, which
+-- the workload sees as /run/idr-mesh/peers.
+peersDirectory :: FilePath -> FilePath
+peersDirectory identity = identity </> "peers"
+
+-- The host's public addresses, as addresses.json, which the workload sees as
+-- /run/idr-mesh/host.
+hostDirectory :: FilePath -> FilePath
+hostDirectory identity = identity </> "host"
+
+-- Whether the workload holds each of its service's leases, as <name>.json,
+-- which the workload sees as /run/idr-mesh/leases.
+leasesDirectory :: FilePath -> FilePath
+leasesDirectory identity = identity </> "leases"

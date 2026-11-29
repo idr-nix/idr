@@ -22,6 +22,7 @@
     in {
       inherit hash;
       ports = lib.unique (map (entry: {inherit (entry) proto port;}) service.publish);
+      entries = service.publish;
       # What the workload may open to the internet, as nftables matches.
       outbound =
         lib.optionals service.internet.enable
@@ -68,8 +69,22 @@
     if lib.isInt port
     then toString port
     else "${toString port.from}-${toString port.to}";
-  elements = link: lib.concatMapStringsSep ", " (entry: "${entry.proto} . ${ports entry.port}") link.ports;
-  # The workload accepts new connections only to its published ports, and
+  elements = entries: lib.concatMapStringsSep ", " (entry: "${entry.proto} . ${ports entry.port}") (lib.unique (map (entry: {inherit (entry) proto port;}) entries));
+  # Ports open to any client, and rules for those open to some sources only.
+  open = link: lib.filter (entry: entry.sources == []) link.entries;
+  restricted = link:
+    lib.concatMapStrings (entry:
+      lib.concatStrings (lib.mapAttrsToList (family: addresses: let
+        daddr =
+          if family == "ip6"
+          then link.workloadAddress6
+          else link.workloadAddress4;
+      in ''
+        iifname "${device}" ct state new ${family} saddr { ${lib.concatStringsSep ", " addresses} } ${family} daddr ${daddr} meta l4proto ${entry.proto} ct original proto-dst ${ports entry.port} accept
+      '') (lib.groupBy family entry.sources)))
+    (lib.filter (entry: entry.sources != []) link.entries);
+  # The workload accepts new connections only to its published ports, by the
+  # port that they arrived on, which the workload may redirect inside; and it
   # opens new connections through the link only as its internet access
   # allows, although its default route leads there. Other connections fail at
   # once instead of timing out.
@@ -81,10 +96,11 @@
         chain input {
           type filter hook input priority filter; policy accept;
           iifname "${device}" ct state established,related accept
-          ${lib.optionalString (link.ports != []) ''
-        iifname "${device}" ct state new ip6 daddr ${link.workloadAddress6} meta l4proto . th dport { ${elements link} } accept
-        iifname "${device}" ct state new ip daddr ${link.workloadAddress4} meta l4proto . th dport { ${elements link} } accept
+          ${lib.optionalString (open link != []) ''
+        iifname "${device}" ct state new ip6 daddr ${link.workloadAddress6} meta l4proto . ct original proto-dst { ${elements (open link)} } accept
+        iifname "${device}" ct state new ip daddr ${link.workloadAddress4} meta l4proto . ct original proto-dst { ${elements (open link)} } accept
       ''}
+          ${restricted link}
           iifname "${device}" drop
         }
 
@@ -111,7 +127,7 @@
     '';
   inventory = name: link:
     pkgs.writeText "idr-mesh-publish-${link.hash}.json" (builtins.toJSON {
-      services.${name} = builtins.removeAttrs link ["hash" "ports" "outbound"] // {firewall = firewall link;};
+      services.${name} = builtins.removeAttrs link ["hash" "ports" "entries" "outbound"] // {firewall = firewall link;};
     });
   # Connections to a published port of any host address go to its workload,
   # keeping their source address. Connections that a workload may open to the
@@ -236,6 +252,11 @@ in {
         {
           assertion = disjoint published;
           message = "Published mesh ports and port ranges must not overlap: each port and protocol belongs to one workload of the machine.";
+        }
+        {
+          # Otherwise a declaration without sources would open a restricted port.
+          assertion = lib.all (link: lib.all (entries: lib.length (lib.unique (map (entry: lib.sort lib.lessThan entry.sources) entries)) == 1) (lib.attrValues (lib.groupBy (entry: "${entry.proto}/${builtins.toJSON entry.port}") link.entries))) (lib.attrValues publishing);
+          message = "A workload's declarations of one published port must list the same sources.";
         }
         {
           assertion = uniqueField "interface" && uniqueField "hostAddress6" && uniqueField "hostAddress4";

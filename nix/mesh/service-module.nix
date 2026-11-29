@@ -33,6 +33,24 @@ top: {
       type = types.enum ["tcp" "udp"];
       inherit description;
     };
+  # Where a unit of the workload runs, by the main unit's name.
+  workload = name: {
+    # Wanted, not required: a start that fails for a required unit is never
+    # repeated, while one that fails itself restarts. The start checks these.
+    wants = ["idr-mesh-agent.service" "idr-mesh-apply@${name}.service" "idr-mesh-dns.service" "idr-mesh-netns@${name}.service" "idr-mesh-dns-link@${name}.service" "idr-mesh-publish@${name}.service"];
+    requires = ["systemd-tmpfiles-setup.service"];
+    # A stop or restart of its namespace, as by hand, stops or restarts the
+    # workload too.
+    partOf = ["idr-mesh-netns@${name}.service"];
+    after = ["idr-mesh-netns@${name}.service" "idr-mesh-dns-link@${name}.service" "idr-mesh-publish@${name}.service" "idr-mesh-dns.service" "systemd-tmpfiles-setup.service"];
+    serviceConfig = {
+      NetworkNamespacePath = "/run/idr-mesh-netns/${name}/namespace";
+      InaccessiblePaths = ["/run/nscd"];
+      CapabilityBoundingSet = lib.mkAfter ["~CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN"];
+      NoNewPrivileges = true;
+      RestrictNamespaces = true;
+    };
+  };
 in {
   _class = "service";
   key = toString ./service-module.nix;
@@ -122,6 +140,12 @@ in {
         options = {
           proto = proto "Transport protocol of the published port.";
           port = ports "Port, or range of ports, on the host's addresses, forwarded to the same port of the workload.";
+          sources = mkOption {
+            type = types.listOf types.nonEmptyStr;
+            default = [];
+            example = ["203.0.113.0/24" "2001:db8::/32"];
+            description = "Addresses or networks that may connect to the port; any when empty.";
+          };
         };
       });
       default = [];
@@ -132,6 +156,63 @@ in {
         }
       ];
       description = "Ports of the host's addresses to forward to this workload. Connections from other machines keep their client address.";
+    };
+
+    leases = mkOption {
+      type = types.listOf sharedName;
+      default = [];
+      example = ["registration"];
+      description = ''
+        Names of leases that one instance of the service holds at a time. Each
+        instance reads whether it holds one in
+        `/run/idr-mesh/leases/<name>.json`, as `{"held": ..., "until": ...}`:
+        it holds the lease while `held` is true and the time, in seconds since
+        the epoch, is before `until`. Another instance can take the lease only
+        after that.
+      '';
+    };
+
+    metricsFile = mkOption {
+      type = types.nullOr (types.strMatching "/(run|var/lib|var/cache)/[^/]+/[^/]+");
+      default = null;
+      example = "/run/my-app/metrics.prom";
+      description = ''
+        A file of Prometheus metrics, in the text format, that the workload
+        keeps up to date on the host, directly in its runtime, state or
+        cache directory. When the machine has
+        `idr.mesh.metrics.textfileDirectory`, the mesh copies it there as
+        `idr-service-<name>.prom` with its own metrics.
+      '';
+    };
+
+    weight = mkOption {
+      type = types.ints.between 1 10000;
+      default = 1;
+      example = 4;
+      description = ''
+        This instance's capacity relative to the service's other instances,
+        for peers that balance load among them. Set it per machine.
+      '';
+    };
+
+    ipv4Placeholder = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Whether the workload has the IPv4 address 192.0.0.8 (RFC 7600) on an
+        interface of its own, for programs that do not start without an
+        IPv4 interface. Nothing is reachable through it.
+      '';
+    };
+
+    units = mkOption {
+      type = types.listOf (types.strMatching "[A-Za-z0-9_-]+");
+      default = [];
+      example = ["worker"];
+      description = ''
+        Further units of the service, as `systemd.services.<name>`, that run in
+        its workload: with its network, DNS view and shared values.
+      '';
     };
 
     internet = {
@@ -182,21 +263,17 @@ in {
 
   # The publish link's unit exists whether or not ports are published, so
   # publishing never changes this unit.
-  config.systemd.service = {name, ...}: {
-    # Wanted, not required: a start that fails for a required unit is never
-    # repeated, while one that fails itself restarts. The start checks these.
-    wants = ["idr-mesh-agent.service" "idr-mesh-apply@${name}.service" "idr-mesh-dns.service" "idr-mesh-netns@${name}.service" "idr-mesh-dns-link@${name}.service" "idr-mesh-publish@${name}.service"];
-    requires = ["systemd-tmpfiles-setup.service"];
-    # A stop or restart of its namespace, as by hand, stops or restarts the
-    # workload too.
-    partOf = ["idr-mesh-netns@${name}.service"];
-    after = ["idr-mesh-netns@${name}.service" "idr-mesh-dns-link@${name}.service" "idr-mesh-publish@${name}.service" "idr-mesh-dns.service" "systemd-tmpfiles-setup.service"];
-    serviceConfig = {
-      NetworkNamespacePath = "/run/idr-mesh-netns/${name}/namespace";
-      InaccessiblePaths = ["/run/nscd"];
-      CapabilityBoundingSet = lib.mkAfter ["~CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN"];
-      NoNewPrivileges = true;
-      RestrictNamespaces = true;
+  config.systemd.service = {name, ...}:
+    lib.recursiveUpdate (workload name) {
+      wants = (workload name).wants ++ map (unit: "${name}-${unit}.service") cfg.units;
     };
-  };
+
+  # Further units join the main unit's workload. The main unit wants them,
+  # and they stop once it no longer runs, but its restarts leave them running.
+  config.systemd.services = lib.genAttrs cfg.units (unit: {name, ...}: let
+    main = lib.removeSuffix "-${unit}" name;
+  in
+    lib.recursiveUpdate (workload main) {
+      unitConfig.StopWhenUnneeded = true;
+    });
 }

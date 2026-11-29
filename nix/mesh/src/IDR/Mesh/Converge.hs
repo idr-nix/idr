@@ -209,7 +209,8 @@ desiredState scope inbound failing s =
           D.accepts = accepts scope p,
           D.agreed = agreed p,
           D.present = peerPresent p && any peerPresent self,
-          D.endpoint = endpoint p
+          D.endpoint = endpoint p,
+          D.weight = Just (peerWeight p)
         }
     -- Needs this end's advert for the peer's service and the peer's advert
     -- for this one.

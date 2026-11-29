@@ -40,7 +40,9 @@ data Peer = Peer
     -- Both registrations are in etcd, so both ends see the same agreement.
     present :: Bool,
     -- Set when this end initiates: the peer's first healthy address.
-    endpoint :: Maybe Endpoint
+    endpoint :: Maybe Endpoint,
+    -- The peer instance's relative capacity; 1 when absent.
+    weight :: Maybe Int
   }
   deriving (Eq, Generic)
 

@@ -28,7 +28,8 @@ newtype Inventory = Inventory {services :: Map FilePath Service}
 -- A service, the prefix of the mesh it registers in, its declared peer
 -- services in that mesh, how many instances of each it uses at most, the
 -- values it shares, the peer values whose certificates it trusts, the peer
--- values it reads, and whether it is reloaded when a value it sees changes.
+-- values it reads, whether it is reloaded when a value it sees changes, its
+-- instances' relative capacity, and the leases one of them holds at a time.
 data Service = Service
   { id :: ServiceId,
     ipv6Prefix :: MeshPrefix,
@@ -37,7 +38,9 @@ data Service = Service
     shared :: [Text],
     trust :: Map ServiceId [Text],
     reading :: Map ServiceId [Text],
-    reload :: Bool
+    reload :: Bool,
+    weight :: Int,
+    leases :: [Text]
   }
   deriving (Generic)
 
@@ -52,6 +55,8 @@ instance FromJSON Service where
       <*> o .:? "trust" .!= Map.empty
       <*> o .:? "reads" .!= Map.empty
       <*> o .:? "reload" .!= False
+      <*> o .:? "weight" .!= 1
+      <*> o .:? "leases" .!= []
 
 instance FromJSON Inventory where
   parseJSON value = do

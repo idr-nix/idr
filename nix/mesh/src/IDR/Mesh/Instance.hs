@@ -1,5 +1,6 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE TupleSections #-}
 
 -- Registration and retirement of mesh instances. The agent runs one
 -- registration per up workload; each workload's journal is changed only under
@@ -20,24 +21,28 @@ module IDR.Mesh.Instance
 where
 
 import Control.Concurrent.STM (TVar, readTVar, retry)
-import Control.Monad (forM, forM_, forever, unless, when)
+import Control.Monad (forM, forM_, forever, unless, void, when)
 import Data.Aeson
 import Data.Aeson.Types (Parser, parseEither)
 import Data.ByteString (ByteString)
 import Data.ByteString.Lazy qualified as BL
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Either (isRight)
+import Data.Maybe (isJust)
 import Data.Set (Set)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Time.Clock.POSIX (getPOSIXTime)
 import Effectful
 import Effectful.Concurrent (Concurrent, threadDelay)
-import Effectful.Concurrent.Async (concurrently_, mapConcurrently)
+import Effectful.Concurrent.Async (concurrently_, mapConcurrently, race)
 import Effectful.Concurrent.STM (atomically, readTVarIO)
 import Effectful.Exception (finally, trySync)
 import Effectful.Reader.Static (Reader, asks)
 import IDR.Mesh.Common (atomicWrite, describe, encodeState, listIfPresent, readJson, removeIfExists)
-import IDR.Mesh.Duration (Seconds, parseSeconds)
+import IDR.Mesh.Common qualified as Common
+import IDR.Mesh.Duration (Seconds, parseSeconds, secondsValue)
 import IDR.Mesh.Effects
 import IDR.Mesh.Etcd qualified as E
 import IDR.Mesh.Etcd.Config (Server (..))
@@ -100,7 +105,9 @@ data Published = Published
     adverts :: Map Peer.ServiceId Peer.Advert,
     addresses :: [Text],
     -- What the instance relies on of shared values; see `Peer.peerReports`.
-    reports :: Map Text [Text]
+    reports :: Map Text [Text],
+    -- See `Peer.peerWeight`.
+    weight :: Int
   }
   deriving (Eq)
 
@@ -160,7 +167,7 @@ registerOnce ns (Registration prefix (service, peers) key) published = do
       -- connection.
       concurrently_
         (republish key published claimed lease written initial)
-        (retireOthers name claimed)
+        (concurrently_ (retireOthers name claimed) (campaign ns prefix service claimed lease leaseTTL))
   where
     name = NS.serviceName ns
 
@@ -188,7 +195,8 @@ payload key p = do
         "peers" .= adverts p,
         "port" .= port p,
         "healthPort" .= health,
-        "reports" .= reports p
+        "reports" .= reports p,
+        "weight" .= weight p
       ]
 
 -- The workload still runs this service, with these peers, in this mesh.
@@ -295,3 +303,86 @@ retireWorkload name = do
             when retiring $ do
               logLine ("Retiring " ++ file ++ " without a marker: its etcd cluster is no longer configured")
               liftIO (completeRetirement file)
+
+-- Holds the workload's leases. Each is a key of its service that one
+-- registration at a time owns, on the registration's etcd lease, so it goes
+-- with the registration. Every two seconds the agent takes those that are
+-- free and tells netd which the workload holds: until half the lease's time
+-- after the check began, so that a holder cut off from etcd stops counting on
+-- a lease before another instance can take it. When registration ends, the
+-- workload holds none, and its keys go. A key that the workload's previous
+-- registration took, on an etcd lease that outlives it, passes to the new
+-- registration. The key of a lease that the service no longer declares goes
+-- once netd has removed its file. An etcd error ends the registration, as
+-- elsewhere, so that the next one connects again; a failed read of the
+-- inventory or report to netd is retried, and meanwhile the workload stops
+-- holding its leases at the time last reported.
+campaign ::
+  (Registering es, Etcd :> es) =>
+  NS.Workload ->
+  Peer.MeshPrefix ->
+  Peer.ServiceId ->
+  Attempt ->
+  E.Lease ->
+  Seconds ->
+  Eff es a
+campaign ns prefix service claimed lease ttl =
+  go [] `finally` release
+  where
+    name = NS.serviceName ns
+    ours = BL.toStrict (encode (object ["instance" .= instanceId claimed]))
+    keyOf = Peer.leaseKey prefix service
+    report leases = Netd.request (Netd.Leases ns prefix service leases)
+    go previous = do
+      current <- check previous
+      threadDelay 2000000
+      go current
+    -- Returns the names to look after next time: those declared, and those
+    -- withdrawn whose keys may still be held.
+    check previous = do
+      loaded <- trySync (liftIO Inventory.readInventory)
+      case loaded of
+        Left err -> previous <$ logFailure (name ++ ": reading the inventory") err
+        Right inventory -> do
+          -- Only while the workload is still this service: a deployment can
+          -- give its name to another.
+          let names = case Map.lookup name (Inventory.services inventory) of
+                Just entry | (Inventory.ipv6Prefix entry, Inventory.id entry) == (prefix, service) -> Inventory.leases entry
+                _ -> []
+              withdrawn = filter (`notElem` names) previous
+          if null names && null withdrawn
+            then pure []
+            else do
+              started <- liftIO getPOSIXTime
+              (_, entries) <- readSnapshot (traverse (E.point . keyOf) (names ++ withdrawn))
+              let (current, old) = splitAt (length names) entries
+              held <- forM (zip names current) $ \(leaseName, entry) -> (leaseName,) <$> acquire (keyOf leaseName) entry
+              let expiry = floor started + toInteger (secondsValue ttl) `div` 2
+              reported <- trySync (liftIO (report [Netd.Lease leaseName isHeld expiry | (leaseName, isHeld) <- held]))
+              case reported of
+                Left err -> (names ++ withdrawn) <$ logFailure (name ++ ": reporting leases") err
+                Right () -> do
+                  forM_ (zip withdrawn old) $ \(leaseName, entry) -> case entry of
+                    Just e
+                      | E.entryValue e == ours && E.entryLease e == Just (E.leaseId lease) ->
+                          void (transaction [E.Modified (keyOf leaseName) (E.entryRevision e)] [E.Delete (keyOf leaseName)])
+                    _ -> pure ()
+                  pure names
+    acquire key entry = case entry of
+      Nothing -> took (E.Missing key)
+      Just e
+        | E.entryValue e /= ours -> pure False
+        | E.entryLease e == Just (E.leaseId lease) -> pure True
+        | otherwise -> took (E.Modified key (E.entryRevision e))
+      where
+        took condition = isJust <$> transaction [condition] [E.Put key ours (Just (E.leaseId lease))]
+    -- Briefly, so as not to hold up the agent: the workload stops counting
+    -- on its leases, and another instance can take them at once.
+    release = do
+      cleared <- liftIO (Common.trySync (Netd.requestWithin 5 (Netd.Leases ns prefix service [])))
+      -- Without netd's word, the keys stay until the file lapses.
+      when (isRight cleared) $ void (trySync (race (threadDelay 3000000) giveUp))
+    giveUp = do
+      (_, entries) <- readSnapshot (E.prefix (keyOf ""))
+      forM_ [e | e <- entries, E.entryValue e == ours, E.entryLease e == Just (E.leaseId lease)] $ \e ->
+        transaction [E.Modified (E.entryKey e) (E.entryRevision e)] [E.Delete (E.entryKey e)]

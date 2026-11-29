@@ -11,6 +11,8 @@
 }: let
   cfg = config.idr.mesh;
   readerGroup = "idr-mesh-dns-readers";
+  # A workload's units: its main unit and further ones.
+  units = name: [name] ++ map (unit: "${name}-${unit}") meshServices.${name}.units;
   userNss = pkgs.linkFarm "idr-mesh-user-nss" [
     {
       name = "libnss_systemd.so.2";
@@ -166,8 +168,8 @@
     inventory = pkgs.writeText "idr-mesh-dns-${service.hash}.json" (builtins.toJSON {
       services.${name} = profiles.${name};
     });
-  in {
-    ${name} = {
+  in
+    lib.genAttrs (units name) (_: {
       environment.LD_LIBRARY_PATH = lib.mkDefault "${userNss}";
       wants = ["idr-mesh-resolv@${name}.service"];
       after = ["idr-mesh-resolv@${name}.service"];
@@ -178,44 +180,45 @@
         ];
         IPAddressAllow = ["${service.serverAddress}/128"];
       };
-    };
-    "idr-mesh-dns-link@${name}" = {
-      description = "Mesh DNS link for ${name}";
-      bindsTo = [namespace "idr-mesh-dns-netns.service"];
-      after = [namespace "idr-mesh-dns-netns.service"];
-      partOf = [namespace "idr-mesh-dns-netns.service"];
-      # The workload needs its link, so any change, as of the inventory or
-      # an update of nixpkgs, applies the link in place rather than restart it
-      # with the workload. A new namespace still gets a new link.
-      reloadIfChanged = true;
-      unitConfig = {
-        StopWhenUnneeded = true;
-        StartLimitIntervalSec = 0;
+    })
+    // {
+      "idr-mesh-dns-link@${name}" = {
+        description = "Mesh DNS link for ${name}";
+        bindsTo = [namespace "idr-mesh-dns-netns.service"];
+        after = [namespace "idr-mesh-dns-netns.service"];
+        partOf = [namespace "idr-mesh-dns-netns.service"];
+        # The workload needs its link, so any change, as of the inventory or
+        # an update of nixpkgs, applies the link in place rather than restart it
+        # with the workload. A new namespace still gets a new link.
+        reloadIfChanged = true;
+        unitConfig = {
+          StopWhenUnneeded = true;
+          StartLimitIntervalSec = 0;
+        };
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          # The file tells the workload's start that the link works; see
+          # shared.nix. A reload that fails restarts the link.
+          ExecStartPre = unmarked;
+          ExecStart = createLink;
+          ExecStartPost = marked;
+          ExecReload = "${reloadStep} %n /run/idr-mesh-steps/${name}/dns-link ${createLink}";
+          ExecStopPost = [
+            unmarked
+            (utils.escapeSystemdExecArgs [setupExe "dns-transport" "remove-link" "--" name inventory state])
+          ];
+          # A link that fails while the workload runs comes back by itself.
+          Restart = "on-failure";
+          RestartSec = "5s";
+          RuntimeDirectory = "idr-mesh-dns-link/${name}";
+          RuntimeDirectoryMode = "0700";
+          CapabilityBoundingSet = ["CAP_NET_ADMIN" "CAP_SYS_ADMIN" "CAP_DAC_OVERRIDE"];
+          NoNewPrivileges = true;
+          UMask = "0077";
+        };
       };
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-        # The file tells the workload's start that the link works; see
-        # shared.nix. A reload that fails restarts the link.
-        ExecStartPre = unmarked;
-        ExecStart = createLink;
-        ExecStartPost = marked;
-        ExecReload = "${reloadStep} %n /run/idr-mesh-steps/${name}/dns-link ${createLink}";
-        ExecStopPost = [
-          unmarked
-          (utils.escapeSystemdExecArgs [setupExe "dns-transport" "remove-link" "--" name inventory state])
-        ];
-        # A link that fails while the workload runs comes back by itself.
-        Restart = "on-failure";
-        RestartSec = "5s";
-        RuntimeDirectory = "idr-mesh-dns-link/${name}";
-        RuntimeDirectoryMode = "0700";
-        CapabilityBoundingSet = ["CAP_NET_ADMIN" "CAP_SYS_ADMIN" "CAP_DAC_OVERRIDE"];
-        NoNewPrivileges = true;
-        UMask = "0077";
-      };
     };
-  };
   uniqueField = field: let
     values = lib.mapAttrsToList (_: service: service.${field}) services;
   in

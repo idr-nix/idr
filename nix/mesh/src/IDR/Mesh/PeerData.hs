@@ -20,6 +20,7 @@ module IDR.Mesh.PeerData
     SharedValue (..),
     validSharedName,
     sharedKey,
+    leaseKey,
     parseRegistration,
     parseSnapshot,
     parseScopedSnapshot,
@@ -56,6 +57,11 @@ retirementKey prefix service ident key =
 -- so it outlives the instances that wrote it.
 sharedKey :: MeshPrefix -> ServiceId -> Text -> Text
 sharedKey prefix service name = servicePrefix prefix service <> "shared/" <> name
+
+-- A lease that one instance of the service holds at a time, attached to its
+-- registration's etcd lease.
+leaseKey :: MeshPrefix -> ServiceId -> Text -> Text
+leaseKey prefix service name = servicePrefix prefix service <> "leases/" <> name
 
 -- Lowercase letters, digits and -, starting with a letter or digit.
 validSharedName :: Text -> Bool
@@ -156,7 +162,9 @@ data Peer = Peer
     peerPresent :: Bool,
     -- By "<service id>/<name>" of a shared value, the SHA-256 fingerprints of
     -- the certificates in it that the instance relies on.
-    peerReports :: Map Text (Set Text)
+    peerReports :: Map Text (Set Text),
+    -- The instance's relative capacity, for peers that balance load.
+    peerWeight :: Int
   }
   deriving (Eq, Show)
 
@@ -191,7 +199,8 @@ instance ToJSON Peer where
         "peers" .= peerAdverts p,
         "registrationRevision" .= peerRevision p,
         "registrationPresent" .= peerPresent p,
-        "reports" .= peerReports p
+        "reports" .= peerReports p,
+        "weight" .= peerWeight p
       ]
 
 data Retirement = Retirement
@@ -267,7 +276,11 @@ parsePeer service ident address revision present o = do
     fail "Invalid mesh WireGuard or health port"
   -- Malformed reports count as none.
   let reports = maybe Map.empty (Map.map Set.fromList) (parseMaybe (.: "reports") o :: Maybe (Map Text [Text]))
-  pure (Peer service ident address key addresses port health (remoteAdverts o) revision present reports)
+      -- Registrations of older agents, and malformed weights, weigh 1.
+      weight = case parseMaybe (.: "weight") o of
+        Just w | w >= 1 && w <= 10000 -> w
+        _ -> 1
+  pure (Peer service ident address key addresses port health (remoteAdverts o) revision present reports weight)
   where
     ipLiteral value = case parseIP (T.unpack value) of
       Just ip -> pure (T.pack (show ip))

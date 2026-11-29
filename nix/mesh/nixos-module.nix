@@ -46,7 +46,7 @@ top: {
   # inventory keys, including when a subservice has the empty name.
   collect = name: service:
     lib.optionalAttrs ((service.idr or {}) ? mesh) {
-      ${name} = {inherit (service.idr.mesh) id etcd peers publish internet shared reloadOnShared;};
+      ${name} = {inherit (service.idr.mesh) id etcd peers publish internet shared reloadOnShared ipv4Placeholder units weight leases metricsFile;};
     }
     // lib.concatMapAttrs (child: collect (lib.concatStringsSep "-" (lib.filter (part: part != "") [name child]))) service.services;
   # Each PSK becomes a local secret: a source, or an alias of a reference.
@@ -139,7 +139,7 @@ in {
     (importApply ./shared.nix {inherit setupExe meshServices;})
     (importApply ./agent.nix {inherit meshExe meshEtcd;})
     (importApply ./psk.nix {inherit meshExe meshServices;})
-    (importApply ./metrics.nix {inherit meshExe;})
+    (importApply ./metrics.nix {inherit meshExe meshServices;})
   ];
 
   options.system.services = mkOption {
@@ -290,6 +290,7 @@ in {
         reads = lib.filterAttrs (_: values: values != []) (lib.mapAttrs (_: peer: peer.shared) service.peers);
         # Only a unit that defines a reload command is reloaded.
         reload = service.reloadOnShared && toString (config.systemd.services.${name}.serviceConfig.ExecReload or "") != "";
+        inherit (service) weight leases;
       }) (lib.filterAttrs (name: _: config.systemd.services.${name}.enable) meshServices);
     };
     assertions = let
@@ -299,6 +300,11 @@ in {
       {
         assertion = lib.allUnique (lib.mapAttrsToList (_: settings: settings.ipv6Prefix) cfg.etcd ++ [cfg.dns.ipv6Prefix cfg.published.ipv6Prefix]);
         message = "Each cluster in idr.mesh.etcd needs its own ipv6Prefix, which must also differ from idr.mesh.dns.ipv6Prefix and idr.mesh.published.ipv6Prefix.";
+      }
+      {
+        # The agent reports a held lease every two seconds, for half the TTL.
+        assertion = lib.all (service: service.leases == [] || !(known service.cluster) || cfg.etcd.${service.cluster}.leaseTTLSeconds >= 10) services;
+        message = "Mesh services with leases need an etcd cluster in idr.mesh.etcd whose leaseTTLSeconds is at least 10.";
       }
       {
         assertion = cfg.portRange.from < cfg.portRange.to;

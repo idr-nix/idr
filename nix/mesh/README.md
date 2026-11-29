@@ -216,10 +216,12 @@ idr.mesh.publish = [
   {proto = "tcp"; port = 443;}
   {proto = "udp"; port = 443;}
   {proto = "udp"; port = {from = 50000; to = 60000;};}
+  {proto = "udp"; port = 5060; sources = ["203.0.113.0/24"];}
 ];
 ```
 
-Connections from other machines keep the client's address. The workload still
+Connections from other machines keep the client's address. A port with
+`sources` accepts them from those addresses or networks only. The workload still
 cannot open connections other than to its peers. Changing the ports does not
 restart the workload. Publishing needs the nftables firewall with
 `networking.firewall.filterForward`, both on in the base preset, and Linux 6.17
@@ -229,6 +231,13 @@ and ranges must not overlap.
 If the link addresses overlap a local network, change
 `idr.mesh.published.ipv4Prefix` (default `10.201`, a /16) or
 `idr.mesh.published.ipv6Prefix`.
+
+The workload reads the host's public addresses, configured or discovered, as
+`/run/idr-mesh/host/addresses.json`:
+
+```json
+{"publicAddresses": ["2001:db8::10", "203.0.113.10"]}
+```
 
 ### Internet access
 
@@ -250,6 +259,42 @@ mesh with the machine's `idr.mesh.internet.nameservers`, by default
 `networking.nameservers`. Changing the access does not restart the workload. Like
 published ports, it needs the nftables firewall with
 `networking.firewall.filterForward` and Linux 6.17 or later.
+
+### Workload details
+
+A workload reads each declared peer's instances, with their mesh addresses and
+weights, as `/run/idr-mesh/peers/<peer id>.json`:
+
+```json
+{"instances": [{"address": "fdb4:cb46:ef1:3333:3333:3333:0:1", "weight": 4}]}
+```
+
+An instance's weight is its capacity relative to the service's other
+instances, for peers that balance load; set it per machine with
+`idr.mesh.weight` (default 1).
+
+Further units of the service run in its workload when listed:
+
+```nix
+idr.mesh.units = ["worker"];
+systemd.services.worker.serviceConfig.ExecStart = "...";
+```
+
+A lease is held by one instance of a service at a time:
+
+```nix
+idr.mesh.leases = ["registration"];
+```
+
+Each instance reads `/run/idr-mesh/leases/registration.json`, as
+`{"held": true, "until": 1795684000}`, and holds the lease while `held` is true
+and the time, in seconds since the epoch, is before `until`. When the holder
+stops, another instance takes the lease at once; when it loses etcd, only
+after that time.
+
+Programs that do not start without an IPv4 interface run with
+`idr.mesh.ipv4Placeholder = true`, which gives the workload the address
+`192.0.0.8` on an interface of its own. Nothing is reachable through it.
 
 ### Monitoring
 
@@ -301,3 +346,7 @@ Alert when, for a day:
 - `idr_mesh_holdouts > 0`: instances still rely on an older certificate of a
   shared value, such as the egress CA, which then stays trusted. `idr-mesh
   status` lists them under `holdouts`; restart them.
+
+A service that keeps its own metrics in a file names it with
+`idr.mesh.metricsFile`; the mesh copies it to the same directory as
+`idr-service-<name>.prom`.
