@@ -1,0 +1,95 @@
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE OverloadedStrings #-}
+
+-- Values that a service shares with its peers through etcd.
+--
+-- Each workload that shares or reads values, or trusts certificates in them,
+-- has a directory below /run/idr-mesh-shared, which netd keeps as root: the
+-- values that the workload follows, its trust bundle, and the directory where
+-- root proposes the values of the workload's service. The agent reads the
+-- values from etcd for netd, and stores proposals in etcd.
+module IDR.Mesh.Sharing
+  ( Delivery (..),
+    Delivered (..),
+    sharedDirectory,
+    unitDirectory,
+    identityDirectory,
+    valuesDirectory,
+    certsDirectory,
+    proposalsDirectory,
+    reliedDirectory,
+  )
+where
+
+import Data.Aeson (FromJSON, ToJSON, Value)
+import Data.Map.Strict (Map)
+import Data.Text (Text)
+import Data.Text qualified as T
+import GHC.Generics (Generic)
+import IDR.Mesh.Etcd.Types (Revision)
+import IDR.Mesh.Identity (MeshPrefix, ServiceId, meshPrefixText, serviceIdText)
+import System.FilePath ((</>))
+
+-- The values that the agent read from etcd for a workload of the service with
+-- this ID in this mesh: those of its own service, and of peers it reads or
+-- trusts. netd writes those that the workload's configuration names. etcd did
+-- not let the agent read the unread services, whose values netd keeps.
+data Delivery = Delivery
+  { deliveryPrefix :: MeshPrefix,
+    deliveryService :: ServiceId,
+    deliveryValues :: [Delivered],
+    deliveryUnread :: [ServiceId],
+    -- By name of each value of the service, the certificates in it that
+    -- every reporting instance relies on, if known; see `reliedDirectory`.
+    deliveryRelied :: Map Text [Text]
+  }
+  deriving (Generic)
+
+instance ToJSON Delivery
+
+instance FromJSON Delivery
+
+data Delivered = Delivered
+  { valueOwner :: ServiceId,
+    valueName :: Text,
+    valueRevision :: Revision,
+    valueContent :: Value
+  }
+  deriving (Eq, Generic)
+
+instance ToJSON Delivered
+
+instance FromJSON Delivered
+
+sharedDirectory :: FilePath
+sharedDirectory = "/run/idr-mesh-shared"
+
+-- Readable by root and the agent's group only.
+unitDirectory :: String -> FilePath
+unitDirectory name = sharedDirectory </> name
+
+-- The files of the workload's mesh and service ID, as
+-- <prefix with dashes>-<service id>: nothing of another ID, as before the
+-- workload's service changed, is read or proposed there.
+identityDirectory :: String -> MeshPrefix -> ServiceId -> FilePath
+identityDirectory name mesh own =
+  unitDirectory name </> T.unpack (T.replace ":" "-" (meshPrefixText mesh) <> "-" <> serviceIdText own)
+
+-- The values, as <service id>/<name>.json, which the workload sees as
+-- /run/idr-mesh/shared.
+valuesDirectory :: FilePath -> FilePath
+valuesDirectory identity = identity </> "values"
+
+-- The trust bundle, which the workload sees as /etc/ssl/certs.
+certsDirectory :: FilePath -> FilePath
+certsDirectory identity = identity </> "certs"
+
+-- Where root proposes the service's values.
+proposalsDirectory :: FilePath -> FilePath
+proposalsDirectory identity = identity </> "proposals"
+
+-- For root: by name of each value the service shares, as <name>.json, the
+-- SHA-256 fingerprints of the certificates in it that every instance of the
+-- service and of its peers that reports on it relies on.
+reliedDirectory :: FilePath -> FilePath
+reliedDirectory identity = identity </> "relied"

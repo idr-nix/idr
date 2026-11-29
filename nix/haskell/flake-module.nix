@@ -1,0 +1,36 @@
+top: {lib, ...}: {
+  perSystem = {
+    config,
+    pkgs,
+    system,
+    ...
+  }:
+    lib.optionalAttrs (builtins.elem system ["x86_64-linux" "aarch64-linux"]) {
+      # One GHC and HLS for every Haskell package in nix/cabal.project. cabal
+      # builds the local packages from source; their dependencies come from
+      # the package set.
+      devshells.default = let
+        haskellPackages = pkgs.callPackage ./package-set.nix {};
+        local = [haskellPackages.idr-agda-setup haskellPackages.idr-common config.packages.idr-mesh];
+        names = map (package: package.pname) local;
+        dependencies = kind: lib.concatMap (package: package.getCabalDeps.${kind} or []) local;
+        external =
+          lib.filter (package: package != null && !(builtins.elem (package.pname or "") names))
+          (dependencies "setupHaskellDepends" ++ dependencies "libraryHaskellDepends" ++ dependencies "executableHaskellDepends");
+      in {
+        packages = [
+          (haskellPackages.ghcWithPackages (_: lib.unique external))
+          pkgs.haskellPackages.haskell-language-server
+          # HLS loads the packages with cabal, whose custom setups run agda.
+          pkgs.cabal-install
+          (lib.getBin pkgs.haskellPackages.Agda)
+        ];
+        env = [
+          {
+            name = "LIBRARY_PATH";
+            prefix = lib.makeLibraryPath (lib.unique (dependencies "librarySystemDepends" ++ dependencies "executableSystemDepends"));
+          }
+        ];
+      };
+    };
+}

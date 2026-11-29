@@ -9,9 +9,9 @@ for setup.
 idr-mesh status
 ```
 
-Every up workload should be registered, and its applied revision should equal its
-discovered revision. The [monitoring](../nix/mesh/README.md#monitoring) alerts
-watch the same state.
+Every workload should be active, and every up one registered, with its applied
+revision equal to its discovered revision and its `deniedServices` empty. The
+[monitoring](../nix/mesh/README.md#monitoring) alerts watch the same state.
 
 ### Rotate a PSK
 

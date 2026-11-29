@@ -1,0 +1,431 @@
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE OverloadedStrings #-}
+
+-- netd's side of shared values. netd alone writes each workload's directory
+-- below /run/idr-mesh-shared, as root, from the values the agent delivers and
+-- the workload's configuration. Below the directory of the workload's mesh and
+-- service ID, <prefix with dashes>-<id>:
+--
+-- \* values/<service id>/<name>.json, the values that the workload follows, of
+--   its own service and of the peers it reads;
+-- \* certs/ca-certificates.crt, the system's certificates followed by those of
+--   the values it trusts, with ca-bundle.crt linking to it;
+-- \* proposals, where root proposes values and the agent's group takes them.
+--
+-- The directories of other IDs, as before the workload's service changed, go.
+-- netd records the certificates of each trusted value in its own directory, so
+-- it rebuilds the bundle without the agent: when the workload starts, without
+-- the values it no longer trusts, and when the configuration or the system's
+-- certificates change.
+module IDR.Mesh.Netd.Shared
+  ( prepare,
+    deliver,
+    reload,
+    refresh,
+    remove,
+    prepareWorkload,
+    trustedFingerprints,
+  )
+where
+
+import Control.Concurrent (threadDelay)
+import Control.Exception (throwIO)
+import Control.Monad (forM, forM_, unless, when)
+import Data.Aeson
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BC
+import Data.ByteString.Lazy qualified as BL
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe)
+import Data.Set (Set)
+import Data.Set qualified as Set
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Text.Encoding qualified as T
+import GHC.Clock (getMonotonicTime)
+import GHC.Generics (Generic)
+import IDR.Common.Certificate qualified as Certificate
+import IDR.Common.MeshValue (Stored (..))
+import IDR.Common.Process (ChildStderr (CloseStderr), callChild, readProcessBytes)
+import IDR.Mesh.Common
+  ( atomicWriteWithMode,
+    describe,
+    encodeState,
+    listIfPresent,
+    logLine,
+    optionalFile,
+    readOptionalFile,
+    readRegularFile,
+    readSaved,
+    readState,
+    removeIfExists,
+    touch,
+    trySync,
+  )
+import IDR.Mesh.Inventory qualified as Inventory
+import IDR.Mesh.Namespace qualified as NS
+import IDR.Mesh.Netd (Request (Prepare, Started), appliedDirectory, requestWithin)
+import IDR.Mesh.PeerData (MeshPrefix, ServiceId, serviceIdText)
+import IDR.Mesh.Sharing
+import System.Directory (createDirectory, doesDirectoryExist, doesFileExist, removePathForcibly)
+import System.Exit (ExitCode (ExitSuccess))
+import System.FilePath (takeFileName, (<.>), (</>))
+import System.Posix.Files
+  ( createSymbolicLink,
+    getSymbolicLinkStatus,
+    isDirectory,
+    isSymbolicLink,
+    readSymbolicLink,
+    rename,
+    setFileMode,
+    setOwnerAndGroup,
+  )
+import System.Posix.Types (FileMode, GroupID)
+import System.Posix.User (getGroupEntryForName, groupID)
+
+-- What netd last wrote for a workload: its mesh and service ID, and the
+-- certificates of each trusted value that the agent delivered.
+data Record = Record
+  { recordPrefix :: MeshPrefix,
+    recordService :: ServiceId,
+    recordTrusted :: [Trusted]
+  }
+  deriving (Generic)
+
+instance ToJSON Record
+
+instance FromJSON Record
+
+data Trusted = Trusted
+  { trustedOwner :: ServiceId,
+    trustedName :: Text,
+    trustedCertificates :: [Text]
+  }
+  deriving (Eq, Generic)
+
+instance ToJSON Trusted
+
+instance FromJSON Trusted
+
+-- See `encodeState`.
+recordVersion :: Int
+recordVersion = 1
+
+recordFile :: String -> FilePath
+recordFile name = appliedDirectory name </> "shared.json"
+
+-- Present from before a followed value changes until the workload's reload
+-- is requested, so that a request lost to a crash is made again.
+reloadMarker :: String -> FilePath
+reloadMarker name = appliedDirectory name </> "reload"
+
+systemBundle :: FilePath
+systemBundle = "/etc/ssl/certs/ca-certificates.crt"
+
+identity :: Inventory.Service -> (MeshPrefix, ServiceId)
+identity service = (Inventory.ipv6Prefix service, Inventory.id service)
+
+-- The directory of the workload's current mesh and service ID.
+home :: String -> Inventory.Service -> FilePath
+home name service = uncurry (identityDirectory name) (identity service)
+
+declaredValues :: Map ServiceId [Text] -> [(ServiceId, Text)]
+declaredValues declared = [(peer, value) | (peer, values) <- Map.toList declared, value <- values]
+
+-- The values the workload sees: of its own service, and of the peers it reads.
+follows :: Inventory.Service -> Set (ServiceId, Text)
+follows service =
+  Set.fromList (map (Inventory.id service,) (Inventory.shared service) ++ declaredValues (Inventory.reading service))
+
+trusts :: Inventory.Service -> Set (ServiceId, Text)
+trusts = Set.fromList . declaredValues . Inventory.trust
+
+trustedBy :: Inventory.Service -> Trusted -> Bool
+trustedBy service t = Set.member (trustedOwner t, trustedName t) (trusts service)
+
+-- Before the workload starts: values it no longer follows go, and the bundle
+-- keeps only the certificates of values it still trusts, with the system's
+-- current ones. A deployment also runs this for a running workload, which is
+-- then reloaded as after a refresh. Returns whether the reload is due.
+prepare :: String -> Inventory.Service -> IO Bool
+prepare name service = do
+  trusted <- ensure name service
+  let directory = home name service
+      wanted = Set.map valueFile (follows service)
+  files <- Map.keysSet <$> presentValues directory
+  marked <- mark name service (not (files `Set.isSubsetOf` wanted))
+  _ <- removeUnfollowed directory (follows service)
+  rebuild name service trusted
+  pure marked
+
+-- Writes the delivered values that the workload follows, removes those it
+-- follows but that were not delivered, as after they were deleted from etcd,
+-- and rebuilds the bundle from the delivered values that it trusts. Returns
+-- whether the workload's reload is due.
+deliver :: String -> Inventory.Service -> Delivery -> IO Bool
+deliver name service delivery = do
+  unless ((deliveryPrefix delivery, deliveryService delivery) == identity service) $
+    fail (name ++ ": the delivered values are for another mesh or service ID")
+  recorded <- ensure name service
+  let directory = home name service
+      delivered = Map.fromList [((valueOwner v, valueName v), v) | v <- deliveryValues delivery]
+      unread = Set.fromList (deliveryUnread delivery)
+      unreadDirectories = Set.map (T.unpack . serviceIdText) unread
+  present <- presentValues directory
+  -- The files and certificates of values that the agent could not read stay
+  -- as they are.
+  let kept = Map.filterWithKey (\(owner, _) _ -> Set.member owner unreadDirectories) present
+      wanted =
+        Map.union
+          (Map.fromList [(valueFile key, file v) | (key, v) <- Map.toList delivered, Set.member key (follows service)])
+          (Map.restrictKeys kept (Set.map valueFile (follows service)))
+      trusted =
+        [Trusted owner value (map Certificate.pem (Certificate.listed (valueContent v))) | ((owner, value), v) <- Map.toList delivered]
+          ++ [t | t <- recorded, Set.member (trustedOwner t) unread, Map.notMember (trustedOwner t, trustedName t) delivered]
+      changes = [(path, Just contents) | (path, contents) <- Map.toList wanted, Map.lookup path present /= Just contents]
+      removals = [(path, Nothing) | path <- Map.keys present, Map.notMember path wanted]
+  -- What is relied on of the service's values, as far as it is known; while
+  -- it is not, nothing is.
+  let relied =
+        Map.fromList
+          [ (T.unpack value <.> "json", BL.toStrict (encode (Set.toList (Set.fromList fingerprints))) <> "\n")
+          | (value, fingerprints) <- Map.toList (deliveryRelied delivery),
+            value `elem` Inventory.shared service
+          ]
+  existing <- listIfPresent (reliedDirectory directory)
+  reliedNow <- traverse (\f -> (f,) <$> readOptionalFile (reliedDirectory directory </> f)) (Set.toList (Set.fromList existing <> Map.keysSet relied))
+  let reliedChanges = [f | (f, previous) <- reliedNow, previous /= Map.lookup f relied]
+  marked <- mark name service (not (null changes && null removals && null reliedChanges))
+  forM_ reliedChanges $ \f ->
+    maybe (removeIfExists (reliedDirectory directory </> f)) (atomicWriteWithMode 0o600 (reliedDirectory directory </> f)) (Map.lookup f relied)
+  forM_ (changes ++ removals) $ \((owner, f), contents) -> do
+    let values = valuesDirectory directory </> owner
+    case contents of
+      Just bytes -> do
+        makeDirectory values 0o755 0
+        atomicWriteWithMode 0o644 (values </> f) bytes
+      Nothing -> removeIfExists (values </> f)
+  _ <- removeUnfollowed directory (follows service)
+  rebuild name service trusted
+  pure marked
+  where
+    file v = BL.toStrict (encode (Stored (valueRevision v) (valueContent v))) <> "\n"
+
+-- Before the workload's values change: whether its reload is due, also one
+-- that a crash left due. The marker comes first, so a crash meanwhile still
+-- reloads.
+mark :: String -> Inventory.Service -> Bool -> IO Bool
+mark name service changing
+  | Inventory.reload service = do
+      when changing $ touch (reloadMarker name)
+      doesFileExist (reloadMarker name)
+  | otherwise = False <$ removeIfExists (reloadMarker name)
+
+-- Asks systemd to reload the workload once it has started; see
+-- idr-mesh-reload@. A restart of that unit while it runs makes it run again,
+-- so no change goes unnoticed.
+reload :: String -> IO ()
+reload name = do
+  callChild "systemctl" ["restart", "--no-block", "idr-mesh-reload@" ++ name ++ ".service"]
+  removeIfExists (reloadMarker name)
+
+-- Applies the configuration and the system's current certificates to the
+-- files of a workload whose directory exists, as after a deployment. Returns
+-- whether the workload's reload is due, as for a value it no longer follows.
+refresh :: String -> Inventory.Service -> IO Bool
+refresh name service = do
+  present <- doesDirectoryExist (unitDirectory name)
+  if present then prepare name service else pure False
+
+-- A workload that left the inventory.
+remove :: String -> IO ()
+remove name = removePathForcibly (unitDirectory name)
+
+-- Run by root on the host before the workload starts. netd prepares its
+-- files, and then this waits until the bundle holds the certificates of every
+-- value the workload trusts, for two minutes at most. The workload then starts
+-- in any case, and netd adds the missing certificates once the agent delivers
+-- them.
+prepareWorkload :: NS.Workload -> IO ()
+prepareWorkload ns = do
+  let name = NS.serviceName ns
+  started <- getMonotonicTime
+  let elapsed = subtract started <$> getMonotonicTime
+      -- netd or systemd may be busy, as during a deployment. Attempts and
+      -- retries end before the unit's three minutes do.
+      retrying :: String -> (Double -> IO a) -> IO a
+      retrying what attempt = do
+        result <- trySync (elapsed >>= attempt)
+        spent <- elapsed
+        case result of
+          Left err | spent < 168 -> do
+            logLine (name ++ ": could not " ++ what ++ " yet: " ++ describe err)
+            threadDelay 2000000 >> retrying what attempt
+          _ -> either throwIO pure result
+      retried what r = retrying what (\before -> requestWithin (max 1 (min 60 (floor (172 - before)))) r)
+      -- A deployment may change what the workload trusts meanwhile.
+      configured = do
+        inventory <- Inventory.readInventory
+        maybe (fail (name ++ " is not in the mesh inventory")) pure (Map.lookup name (Inventory.services inventory))
+      wait = do
+        absent <- configured >>= missing name
+        spent <- elapsed
+        if null absent || spent >= 120
+          then pure absent
+          else threadDelay 500000 >> wait
+  retried "prepare the shared files" (Prepare ns)
+  absent <- wait
+  -- Only a start, not a deployment that runs this for a running workload,
+  -- loads the certificates anew.
+  starting <- retrying "ask systemd whether the workload starts" (const (startJob (name ++ ".service")))
+  when starting $ retried "report the start" (Started ns)
+  unless (null absent) . logLine $
+    name
+      ++ ": starting before the agent delivered the trusted certificates of "
+      ++ unwords [T.unpack (serviceIdText owner) ++ "/" ++ T.unpack value | (owner, value) <- absent]
+
+-- The trusted values whose certificates the bundle lacks.
+missing :: String -> Inventory.Service -> IO [(ServiceId, Text)]
+missing name service = do
+  record <- readSaved recordVersion (recordFile name)
+  let delivered = case record of
+        Just r | (recordPrefix r, recordService r) == identity service -> Set.fromList [(trustedOwner t, trustedName t) | t <- recordTrusted r]
+        _ -> Set.empty
+  pure (Set.toList (trusts service `Set.difference` delivered))
+
+-- The workload's directories, for its current mesh and service ID only.
+-- Returns the trusted certificates on record for that ID.
+ensure :: String -> Inventory.Service -> IO [Trusted]
+ensure name service = do
+  group <- groupID <$> getGroupEntryForName "idr-mesh"
+  let directory = home name service
+  makeDirectory (unitDirectory name) 0o750 group
+  entries <- listIfPresent (unitDirectory name)
+  forM_ entries $ \entry ->
+    unless (entry == takeFileName directory) $
+      removePathForcibly (unitDirectory name </> entry)
+  makeDirectory directory 0o750 group
+  makeDirectory (valuesDirectory directory) 0o755 0
+  makeDirectory (certsDirectory directory) 0o755 0
+  makeDirectory (proposalsDirectory directory) 0o770 group
+  makeDirectory (reliedDirectory directory) 0o700 0
+  -- An error reading the record fails, rather than drop what it holds.
+  record <- readState recordVersion (recordFile name)
+  pure $ case record of
+    Just r | (recordPrefix r, recordService r) == identity service -> recordTrusted r
+    _ -> []
+
+-- Keeps the trusted values that the workload still trusts, and rebuilds its
+-- bundle from them.
+rebuild :: String -> Inventory.Service -> [Trusted] -> IO ()
+rebuild name service trusted = do
+  let kept = filter (trustedBy service) trusted
+      certs = certsDirectory (home name service)
+  system <- fromMaybe BS.empty <$> optionalFile (readRegularFile systemBundle)
+  let separated = if BS.null system || BC.last system == '\n' then system else system <> "\n"
+  replace 0o644 (certs </> "ca-certificates.crt") (separated <> foldMap (foldMap T.encodeUtf8 . trustedCertificates) kept)
+  pointTo (certs </> "ca-bundle.crt") "ca-certificates.crt"
+  -- Last, as the start waits for the record: the bundle is then in place.
+  writeRecord name service kept
+
+-- Only a workload with trusted values has a record.
+writeRecord :: String -> Inventory.Service -> [Trusted] -> IO ()
+writeRecord name service trusted
+  | null trusted = removeIfExists (recordFile name)
+  | otherwise = do
+      let (prefix, own) = identity service
+      replace 0o600 (recordFile name) (encodeState recordVersion (Record prefix own trusted))
+
+-- The value files, by service directory and file name, with their contents.
+presentValues :: FilePath -> IO (Map (FilePath, FilePath) ByteString)
+presentValues directory = do
+  let values = valuesDirectory directory
+  owners <- listIfPresent values
+  fmap (Map.fromList . concat)
+    . traverse
+      ( \owner -> do
+          files <- listIfPresent (values </> owner)
+          traverse (\f -> ((owner, f),) . fromMaybe BS.empty <$> readOptionalFile (values </> owner </> f)) files
+      )
+    $ owners
+
+valueFile :: (ServiceId, Text) -> (FilePath, FilePath)
+valueFile (owner, value) = (T.unpack (serviceIdText owner), T.unpack value <.> "json")
+
+-- Removes the files of values that the workload does not follow, and empty
+-- service directories. Returns whether it removed a file.
+removeUnfollowed :: FilePath -> Set (ServiceId, Text) -> IO Bool
+removeUnfollowed directory followed = do
+  let values = valuesDirectory directory
+      wanted = Set.map valueFile followed
+  owners <- listIfPresent values
+  fmap or . forM owners $ \owner -> do
+    files <- listIfPresent (values </> owner)
+    let unwanted = filter (\f -> Set.notMember (owner, f) wanted) files
+    mapM_ (removePathForcibly . ((values </> owner) </>)) unwanted
+    remaining <- listIfPresent (values </> owner)
+    when (null remaining) $ removePathForcibly (values </> owner)
+    pure (not (null unwanted))
+
+-- A directory that only root writes in, unless its group may.
+makeDirectory :: FilePath -> FileMode -> GroupID -> IO ()
+makeDirectory path mode group = do
+  existing <- optionalFile (getSymbolicLinkStatus path)
+  case existing of
+    Just status | isDirectory status -> pure ()
+    Just _ -> removeIfExists path >> createDirectory path
+    Nothing -> createDirectory path
+  setOwnerAndGroup path 0 group
+  setFileMode path mode
+
+-- Replaces whatever is at the path with a link to the target, by a rename.
+pointTo :: FilePath -> FilePath -> IO ()
+pointTo path target = do
+  existing <- optionalFile (getSymbolicLinkStatus path)
+  current <- case existing of
+    Just status | isSymbolicLink status -> Just <$> readSymbolicLink path
+    Just status | isDirectory status -> Nothing <$ removePathForcibly path
+    _ -> pure Nothing
+  unless (current == Just target) $ do
+    let fresh = path <.> "new"
+    removeIfExists fresh
+    createSymbolicLink target fresh
+    rename fresh path
+
+-- Writes the file only when its contents change.
+replace :: FileMode -> FilePath -> ByteString -> IO ()
+replace mode path contents = do
+  previous <- readOptionalFile path
+  unless (previous == Just contents) $ atomicWriteWithMode mode path contents
+
+-- Whether systemd starts the unit's processes anew once this is done: a
+-- restart or a start of the unit waits for it. A start of a running unit, or
+-- one already starting, which still runs this, changes nothing.
+startJob :: String -> IO Bool
+startJob unit = do
+  let query args = do
+        (status, output) <- readProcessBytes CloseStderr "systemctl" args
+        unless (status == ExitSuccess) . fail $ "systemctl " ++ unwords args ++ " failed: " ++ show status
+        pure output
+  jobs <- query ["list-jobs", "--no-legend", "--plain", unit]
+  state <- query ["show", "--property=ActiveState", "--value", unit]
+  let waiting = [kind | [_, _, kind, "waiting"] <- map BC.words (BC.lines jobs)]
+  -- A state that systemd did not tell counts as running.
+  pure ("restart" `elem` waiting || ("start" `elem` waiting && BC.strip state `elem` ["inactive", "failed", "activating", "deactivating"]))
+
+-- By "<owner>/<name>" of each trusted value, the SHA-256 fingerprints of its
+-- certificates in the bundle; none for one the bundle lacks.
+trustedFingerprints :: String -> Inventory.Service -> IO (Map Text [Text])
+trustedFingerprints name service = do
+  record <- readSaved recordVersion (recordFile name)
+  let configured = Map.fromList [(serviceIdText owner <> "/" <> value, []) | (owner, value) <- Set.toList (trusts service)]
+  pure . (`Map.union` configured) $
+    Map.fromList
+      [ (serviceIdText (trustedOwner t) <> "/" <> trustedName t, [Certificate.fingerprintText (Certificate.fingerprint c) | Right c <- map Certificate.parsePem (trustedCertificates t)])
+      | Just r <- [record],
+        (recordPrefix r, recordService r) == identity service,
+        t <- recordTrusted r,
+        trustedBy service t
+      ]

@@ -1,0 +1,17 @@
+cabal-version: 3.0
+name:          idr-agda-setup
+version:       0.1.0.0
+build-type:    Simple
+license:       MIT
+synopsis:
+  Cabal setup hooks that compile a package's Agda kernels to Haskell
+
+library
+  default-language: GHC2021
+  ghc-options:      -Wall -Werror=incomplete-patterns
+  hs-source-dirs:   src
+  exposed-modules:  IDR.Cabal.Agda
+  build-depends:
+    , base
+    , Cabal     >=3.12 && <3.13
+    , filepath

@@ -11,7 +11,7 @@ in {
     type = lib.types.nullOr lib.types.str;
     default = null;
     example = "/var/lib/node-exporter-textfile";
-    description = "Directory of node-exporter's textfile collector. The mesh writes idr-mesh.prom there every 30 seconds.";
+    description = "Directory of node-exporter's textfile collector, which only root may change. The mesh writes idr-mesh.prom there every 30 seconds.";
   };
 
   config = lib.mkIf (cfg.enable && directory != null) {

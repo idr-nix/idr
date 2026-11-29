@@ -7,11 +7,15 @@
   ...
 }: let
   cfg = config.idr.mesh;
+  # Workloads need their namespace, so its unit holds no store path, which
+  # an update of nixpkgs would change: that would restart every workload.
+  withoutStorePaths = lib.mapAttrs (_: _: null) config.systemd.globalEnvironment;
   namespaceServices = lib.mapAttrs' (name: service:
     lib.nameValuePair "idr-mesh-netns@${name}" {
       overrideStrategy = "asDropin";
       enableDefaultPath = false;
-      restartTriggers = [service.id];
+      # A new service ID or mesh gives the workload a new namespace.
+      environment = withoutStorePaths // {IDR_MESH_IDENTITY = "${service.id} ${toString service.ipv6Prefix}";};
     })
   meshServices;
 in {
@@ -23,6 +27,13 @@ in {
         to = cfg.portRange.to;
       }
     ];
+
+    assertions =
+      map (unit: {
+        assertion = !(lib.hasInfix builtins.storeDir config.systemd.units.${unit}.text);
+        message = "${unit} must hold no store path: an update of nixpkgs would change it and restart every workload.";
+      })
+      (["idr-mesh-netns@.service"] ++ map (name: "idr-mesh-netns@${name}.service") (lib.attrNames meshServices));
 
     systemd.services =
       namespaceServices
@@ -36,6 +47,8 @@ in {
           wants = ["idr-mesh-netd.socket"];
           after = ["idr-mesh-netd.socket"];
           stopIfChanged = false;
+          enableDefaultPath = false;
+          environment = withoutStorePaths;
           unitConfig.StopWhenUnneeded = true;
           serviceConfig = {
             Type = "oneshot";

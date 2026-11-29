@@ -14,16 +14,17 @@ import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Concurrent.STM (TVar, check, modifyTVar', orElse, readTVar, registerDelay, stateTVar)
 import Control.Concurrent.STM qualified as STM
 import Control.Exception qualified as E
-import Control.Monad (forM_, unless, void)
+import Control.Monad (forM, forM_, guard, unless, void, when)
 import Data.Aeson
 import Data.Aeson.Types (parseEither)
 import Data.ByteString (ByteString)
 import Data.ByteString.Lazy qualified as BL
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Set qualified as Set
 import Data.Text (Text)
+import Data.Text qualified as T
 import Effectful
 import Effectful.Concurrent (Concurrent, forkFinally, runConcurrent, threadDelay)
 import Effectful.Concurrent.STM (atomically, readTVarIO)
@@ -31,6 +32,7 @@ import Effectful.Exception (finally, trySync)
 import Effectful.Reader.Static (Reader, asks, runReader)
 import GHC.Conc (threadWaitReadSTM)
 import GHC.Generics (Generic)
+import IDR.Common.Certificate (Fingerprint, fingerprintText)
 import IDR.Mesh.Apply qualified as Apply
 import IDR.Mesh.Common
   ( atomicWritePrivate,
@@ -48,14 +50,17 @@ import IDR.Mesh.Common
 import IDR.Mesh.Desired qualified as D
 import IDR.Mesh.Dns qualified as Dns
 import IDR.Mesh.Effects
-import IDR.Mesh.Identity (InstanceId, MeshPrefix, ServiceId)
+import IDR.Mesh.Identity (InstanceId, ServiceId, serviceIdText)
 import IDR.Mesh.Inventory qualified as Inventory
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.Netd
+import IDR.Mesh.Netd.Shared qualified as Shared
 import IDR.Mesh.Netns qualified as Netns
 import IDR.Mesh.PSK qualified as PSK
 import IDR.Mesh.PSK.Keys (keys)
-import IDR.Mesh.PeerData (Settings (settingsId))
+import IDR.Mesh.PeerData (Settings (settingsId, settingsPrefix))
+import IDR.Mesh.Sharing (sharedDirectory)
+import IDR.Mesh.Sharing qualified as Sharing
 import IDR.Mesh.SocketActivation (requireSocket, withActivatedSockets)
 import Network.Socket
   ( Family (AF_UNIX),
@@ -73,8 +78,8 @@ import System.Posix.Files (setFileMode)
 import System.Posix.Signals (Handler (Catch), installHandler, sigTERM)
 import System.Timeout (timeout)
 
--- The mesh prefix and the inclusive WireGuard port range.
-data Config = Config {prefix :: MeshPrefix, firstPort, lastPort :: Int}
+-- The inclusive WireGuard port range.
+data Config = Config {firstPort, lastPort :: Int}
 
 data Env = Env
   { config :: Config,
@@ -84,6 +89,8 @@ data Env = Env
     active :: TVar Int,
     -- The newest connection that sent each workload a desired state.
     newest :: TVar (Map String Integer),
+    -- The newest connection that delivered each workload's shared values.
+    newestDelivery :: TVar (Map String Integer),
     -- Each workload's key store contents that are not written yet, by path.
     pending :: TVar (Map String (Map FilePath ByteString))
   }
@@ -96,7 +103,7 @@ serve settings = withActivatedSockets $ \case
     requireSocket [AF_UNIX] Stream listener
     stopped <- STM.newTVarIO False
     _ <- installHandler sigTERM (Catch (STM.atomically (STM.writeTVar stopped True))) Nothing
-    env <- Env settings <$> newMVar () <*> STM.newTVarIO 0 <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty
+    env <- Env settings <$> newMVar () <*> STM.newTVarIO 0 <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty
     runEff . runConcurrent . runLog . runLocks . runReader env $ do
       republishUnreadable
       acceptUntilIdle stopped listener 0
@@ -195,6 +202,11 @@ perform n = \case
   Desired ns desired -> workload ns (desire n ns desired)
   Address ns ident -> locked (NS.serviceName ns) (assign ns ident)
   Prune -> prune
+  Deliver ns delivery -> locked (NS.serviceName ns) (deliverValues n ns delivery)
+  Prepare ns -> locked (NS.serviceName ns) (prepareValues ns)
+  Refresh -> refresh
+  Started ns -> locked (NS.serviceName ns) (startedWith ns)
+  Report ns name fingerprints -> locked (NS.serviceName ns) (reportOwn ns name fingerprints)
 
 -- Work on one workload never overlaps. It starts by writing the workload's
 -- pending key stores. Work that reads them fails while they cannot be
@@ -232,10 +244,32 @@ keysDirectory ns = "/run/idr-mesh-keys" </> NS.serviceName ns
 instanceVersion :: Int
 instanceVersion = 1
 
-runtime, desiredFile, instanceFile :: NS.Workload -> FilePath
+runtime, desiredFile, instanceFile, reportsFile :: NS.Workload -> FilePath
 runtime = appliedDirectory . NS.serviceName
 desiredFile ns = runtime ns </> "desired.json"
 instanceFile ns = runtime ns </> "instance-id.json"
+-- What the workload relies on of shared values, for its status.
+reportsFile ns = runtime ns </> "reports.json"
+
+-- See `encodeState`.
+reportsVersion :: Int
+reportsVersion = 1
+
+readReports :: NS.Workload -> IO (Map Text [Text])
+readReports ns = fromMaybe Map.empty <$> readSaved reportsVersion (reportsFile ns)
+
+-- Stores the workload's reports and publishes them in its status, if it is
+-- up.
+updateReports :: NS.Workload -> (Map Text [Text] -> Map Text [Text]) -> IO ()
+updateReports ns change = do
+  prepare ns
+  reports <- change <$> readReports ns
+  -- Only a workload with reports has the file.
+  if Map.null reports
+    then removeIfExists (reportsFile ns)
+    else atomicWritePrivate (reportsFile ns) (encodeState reportsVersion reports)
+  current <- readSaved statusVersion (statusFile (NS.serviceName ns))
+  forM_ current $ \status -> writeStatus ns status {reports = Just reports}
 
 pskRoot :: FilePath
 pskRoot = "/var/lib/idr-mesh-psk"
@@ -265,10 +299,11 @@ up ns = do
   Config {firstPort, lastPort} <- asks config
   lock <- asks ports
   liftIO (withMVar lock (\_ -> Netns.allocatePort ns firstPort lastPort) >> prepare ns)
-  service <- liftIO (settingsId <$> readJson (Apply.settings (paths ns)))
+  configured <- liftIO (readJson (Apply.settings (paths ns)))
+  let service = settingsId configured
   registered <- liftIO (readState instanceVersion (instanceFile ns))
   case registered of
-    Just (owner, ident) | owner == service -> address ns service ident
+    Just (owner, ident) | owner == service -> address ns configured ident
     Just _ -> liftIO (mapM_ removeIfExists [instanceFile ns, desiredFile ns])
     Nothing -> pure ()
   -- Up is not ordered after the secrets, so it keeps the last readable keys.
@@ -279,11 +314,18 @@ up ns = do
 -- until its next rekey. The stored desired state and the PSK report belong to
 -- the removed key, so the next Up waits for the agent's desired state.
 down :: (Server es) => NS.Workload -> Eff es ()
-down ns = liftIO $ do
-  removeIfExists (statusFile (NS.serviceName ns))
-  Netns.remove ns
-  removePathForcibly (keysDirectory ns)
-  mapM_ removeIfExists [desiredFile ns, Apply.pskStatus (paths ns)]
+down ns = do
+  liftIO $ do
+    removeIfExists (statusFile (NS.serviceName ns))
+    Netns.remove ns
+    removePathForcibly (keysDirectory ns)
+    mapM_ removeIfExists [desiredFile ns, Apply.pskStatus (paths ns), reportsFile ns]
+  -- Its linked workloads no longer resolve the services it forwarded.
+  cleared <- trySync . liftIO $ do
+    configured <- optionalFile (readJson (Apply.settings (paths ns)))
+    dns <- readDns
+    forM_ configured $ \c -> writeRouted dns ns (Apply.forwarded c) []
+  either (logLine . ("Could not clear forwarded DNS zones: " ++) . describe) pure cleared
 
 -- Apply runs after the workload's secret targets, so an unreadable credential
 -- revokes its link.
@@ -308,26 +350,92 @@ desire n ns desired = do
 
 assign :: (Server es) => NS.Workload -> InstanceId -> Eff es ()
 assign ns ident = do
-  service <- liftIO (prepare ns >> settingsId <$> readJson (Apply.settings (paths ns)))
-  address ns service ident
-  liftIO (atomicWritePrivate (instanceFile ns) (encodeState instanceVersion (service, ident)))
+  configured <- liftIO (prepare ns >> readJson (Apply.settings (paths ns)))
+  address ns configured ident
+  liftIO (atomicWritePrivate (instanceFile ns) (encodeState instanceVersion (settingsId configured, ident)))
 
-address :: (Server es) => NS.Workload -> ServiceId -> InstanceId -> Eff es ()
-address ns service ident = do
-  mesh <- asks (prefix . config)
-  liftIO (Netns.configureAddress ns service mesh ident)
+address :: (Server es) => NS.Workload -> Settings -> InstanceId -> Eff es ()
+address ns configured ident =
+  liftIO (Netns.configureAddress ns (settingsId configured) (settingsPrefix configured) ident)
 
--- A workload's key stores and applied state go once it left the inventory
--- and is down.
+-- The workload's entry in the inventory, which its values follow.
+inventoryEntry :: NS.Workload -> IO Inventory.Service
+inventoryEntry ns = do
+  inventory <- Inventory.readInventory
+  let name = NS.serviceName ns
+  maybe (fail (name ++ " is not in the mesh inventory")) pure (Map.lookup name (Inventory.services inventory))
+
+-- A changed value the workload follows reloads it, if it can be. Values that
+-- a newer connection overtook on their way to the workload's lock, as from a
+-- worker the agent replaced, change nothing.
+deliverValues :: (Server es) => Integer -> NS.Workload -> Sharing.Delivery -> Eff es ()
+deliverValues n ns delivery = do
+  newest <- asks newestDelivery
+  let name = NS.serviceName ns
+      claim seen = (Map.lookup name seen, Map.insertWith max name n seen)
+  before <- atomically (stateTVar newest claim)
+  unless (any (> n) before) . liftIO $ do
+    service <- inventoryEntry ns
+    prepare ns
+    due <- Shared.deliver name service delivery
+    when due $ Shared.reload name
+
+-- A workload starts: it relies on the certificates that it now trusts. The
+-- reports on its own service's values stay.
+startedWith :: (Server es) => NS.Workload -> Eff es ()
+startedWith ns = liftIO $ do
+  service <- inventoryEntry ns
+  loaded <- Shared.trustedFingerprints (NS.serviceName ns) service
+  let own = serviceIdText (Inventory.id service) <> "/"
+  updateReports ns (\old -> Map.union loaded (Map.filterWithKey (\key _ -> own `T.isPrefixOf` key) old))
+
+-- The certificates of a value of its service that the workload relies on.
+reportOwn :: (Server es) => NS.Workload -> Text -> [Fingerprint] -> Eff es ()
+reportOwn ns name fingerprints = liftIO $ do
+  service <- inventoryEntry ns
+  unless (name `elem` Inventory.shared service) $
+    fail (NS.serviceName ns ++ " does not share " ++ T.unpack name)
+  updateReports ns (Map.insert (serviceIdText (Inventory.id service) <> "/" <> name) (map fingerprintText fingerprints))
+
+prepareValues :: (Server es) => NS.Workload -> Eff es ()
+prepareValues ns = liftIO $ do
+  service <- inventoryEntry ns
+  prepare ns
+  due <- Shared.prepare (NS.serviceName ns) service
+  when due $ Shared.reload (NS.serviceName ns)
+
+-- Each workload reads the inventory under its lock, so a delivery for a newer
+-- one is never undone. One workload's files that cannot be refreshed leave
+-- the others, and fail the request.
+refresh :: (Server es) => Eff es ()
+refresh = do
+  names <- liftIO (Map.keys . Inventory.services <$> Inventory.readInventory)
+  failed <- fmap concat . forM names $ \name -> do
+    refreshed <- trySync . locked name . liftIO $ do
+      ns <- either fail pure (NS.parseService name)
+      inventory <- Inventory.readInventory
+      forM_ (Map.lookup name (Inventory.services inventory)) $ \service -> do
+        prepare ns
+        due <- Shared.refresh name service
+        when due $ Shared.reload name
+    case refreshed of
+      Right () -> pure []
+      Left err -> [name] <$ logLine ("Could not refresh the shared values of " ++ name ++ ": " ++ describe err)
+  unless (null failed) . liftIO . fail $ "Could not refresh the shared values of " ++ unwords failed
+
+-- A workload's key stores, applied state and shared values go once it left
+-- the inventory and is down.
 prune :: (Server es) => Eff es ()
 prune = do
   inventory <- liftIO Inventory.readInventory
-  names <- liftIO (Set.fromList . concat <$> mapM listIfPresent [pskRoot, appliedRoot])
+  names <- liftIO (Set.fromList . concat <$> mapM listIfPresent [pskRoot, appliedRoot, sharedDirectory])
   forM_ (Set.filter (`Map.notMember` Inventory.services inventory) names) $ \name ->
     locked name $ do
+      -- A deployment may have brought it back meanwhile.
+      current <- liftIO Inventory.readInventory
       up' <- liftIO (doesFileExist (statusFile name))
-      unless up' $ do
-        liftIO (mapM_ (removePathForcibly . (</> name)) [pskRoot, appliedRoot])
+      unless (up' || Map.member name (Inventory.services current)) $ do
+        liftIO (mapM_ (removePathForcibly . (</> name)) [pskRoot, appliedRoot, sharedDirectory])
         queue <- asks pending
         atomically (modifyTVar' queue (Map.delete name))
 
@@ -351,9 +459,8 @@ applyState ::
   Maybe D.Desired ->
   Maybe D.Desired ->
   Eff es Apply.Outcome
-applyState unreadable ns previous desired = do
-  mesh <- asks (prefix . config)
-  liftIO (Apply.apply unreadable ns mesh (paths ns) previous desired)
+applyState unreadable ns previous desired =
+  liftIO (Apply.apply unreadable ns (paths ns) previous desired)
 
 -- Writes the changed key stores durably in the background. An fsync can take
 -- long, so the apply, its reply and other workloads do not wait for it. Work
@@ -369,35 +476,67 @@ persist ns outcome = do
     atomically (modifyTVar' queue (Map.insertWith Map.union name writes))
     background (locked name (pure ()))
 
--- Publishes the workload's status and DNS zone.
+-- Publishes the workload's status and DNS zones, including those of the
+-- services it forwards in its linked workloads' views.
 finish :: NS.Workload -> Apply.Outcome -> IO ()
 finish ns outcome = do
   publish ns outcome
-  zones <- readZones
-  forM_ (Map.lookup (NS.serviceName ns) zones) $ \z ->
+  dns <- readDns
+  forM_ (Map.lookup (NS.serviceName ns) (views dns)) $ \z -> do
     Dns.writeZone (serverAddress z) (zone z) (Apply.installed outcome)
+    Dns.writeNames (serverAddress z) (namesZone z) (Apply.named outcome)
+  writeRouted dns ns (Apply.forwarding outcome) (Apply.installed outcome)
+
+-- Each view only takes the zone of a routed service from the workload it
+-- reaches the service through.
+writeRouted :: Dns -> NS.Workload -> [(String, [ServiceId])] -> [(ServiceId, Text)] -> IO ()
+writeRouted dns ns forwarding installed =
+  forM_ forwarding $ \(client, services) -> forM_ services $ \service -> do
+    let target = do
+          z <- Map.lookup client (views dns)
+          r <- Map.lookup client (routed dns) >>= Map.lookup service
+          guard (router r == Just (NS.serviceName ns))
+          pure (serverAddress z, routedZone r)
+    forM_ target $ \(server, path) ->
+      Dns.writeRouted server path service [at | (s, at) <- installed, s == service]
 
 publish :: NS.Workload -> Apply.Outcome -> IO ()
 publish ns outcome = do
-  let status =
-        Status
-          (Apply.publicKey outcome)
-          (Apply.listenPort outcome)
-          (Apply.adverts outcome)
-          (Apply.switchAt outcome)
-  -- An unreadable status is replaced.
+  reports <- readReports ns
+  writeStatus ns $
+    Status
+      (Apply.publicKey outcome)
+      (Apply.listenPort outcome)
+      (Apply.adverts outcome)
+      (Apply.switchAt outcome)
+      (Just reports)
+
+-- An unreadable status is replaced.
+writeStatus :: NS.Workload -> Status -> IO ()
+writeStatus ns status = do
   current <- readSaved statusVersion (statusFile (NS.serviceName ns))
   unless (current == Just status) $
     atomicWriteWithMode 0o644 (statusFile (NS.serviceName ns)) (encodeState statusVersion status)
 
--- The DNS server address and zone file of each workload's view.
-data Zone = Zone {serverAddress :: Text, zone :: FilePath} deriving (Generic)
+-- The DNS server address and zone files of each workload's view.
+data Zone = Zone {serverAddress :: Text, zone :: FilePath, namesZone :: FilePath} deriving (Generic)
 
 instance FromJSON Zone
 
-readZones :: IO (Map String Zone)
-readZones = do
+-- The zone of a service that a view reaches through a linked workload.
+data Routed = Routed {router :: Maybe String, routedZone :: FilePath}
+
+instance FromJSON Routed where
+  parseJSON = withObject "mesh routed zone" $ \o -> Routed <$> o .: "router" <*> o .: "zone"
+
+-- Each workload's view, and the zones of the services it reaches through
+-- linked workloads.
+data Dns = Dns {views :: Map String Zone, routed :: Map String (Map ServiceId Routed)}
+
+readDns :: IO Dns
+readDns = do
   -- The file is a symlink into the current system generation.
   inventory <- optionalFile (readJson "/etc/idr-mesh/dns.json")
-  let services = parseEither (withObject "mesh DNS inventory" (.: "services"))
-  maybe (pure Map.empty) (either fail pure . services) inventory
+  let parse = parseEither . withObject "mesh DNS inventory" $ \o ->
+        Dns <$> o .: "services" <*> o .:? "routed" .!= Map.empty
+  maybe (pure (Dns Map.empty Map.empty)) (either fail pure . parse) inventory

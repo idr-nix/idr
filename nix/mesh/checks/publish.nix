@@ -24,14 +24,16 @@ top: {lib, ...}: {
       defaults = {
         environment.systemPackages = [pkgs.socat];
         networking.firewall.filterForward = true;
-        networking.firewall.allowedTCPPorts = [8081];
-        systemd.services.mesh-publish-host-probe = {
-          wantedBy = ["multi-user.target"];
-          serviceConfig = {
-            ExecStart = "${lib.getExe pkgs.busybox} httpd -f -p [::]:8081 -h ${probeRoot}";
-            DynamicUser = true;
-          };
-        };
+        # 8090 is open too, but outside the internet access tested below.
+        networking.firewall.allowedTCPPorts = [8081 8090];
+        systemd.services = lib.listToAttrs (map (port:
+          lib.nameValuePair "mesh-publish-host-probe-${port}" {
+            wantedBy = ["multi-user.target"];
+            serviceConfig = {
+              ExecStart = "${lib.getExe pkgs.busybox} httpd -f -p [::]:${port} -h ${probeRoot}";
+              DynamicUser = true;
+            };
+          }) ["8081" "8090"]);
       };
 
       nodes =
@@ -60,28 +62,82 @@ top: {lib, ...}: {
             process.argv = [echo];
             systemd.service = {
               wantedBy = lib.mkOverride 900 [];
+              serviceConfig = {
+                DynamicUser = true;
+                ExecReload = "/run/current-system/sw/bin/true";
+              };
+            };
+          };
+          # A workload with internet access, which beta stands in for, also
+          # for names.
+          idr.mesh.internet.nameservers = ["2001:db8:1::2"];
+          system.services.outbound = lib.mkIf (name == "alpha") {
+            imports = [top.self.modules.service.mesh];
+            idr.mesh = {
+              id = "777777777777";
+              internet = {
+                enable = true;
+                allow = [
+                  {
+                    proto = "tcp";
+                    port = {
+                      from = 8080;
+                      to = 8081;
+                    };
+                  }
+                ];
+              };
+            };
+            process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
+            systemd.service = {
+              wantedBy = lib.mkOverride 900 [];
               serviceConfig.DynamicUser = true;
             };
           };
-          # Changes front's ports and gives app its first one.
+          services.coredns = lib.mkIf (name == "beta") {
+            enable = true;
+            config = ''
+              internet.test:53 {
+                hosts {
+                  2001:db8:1::2 internet.test
+                  192.168.1.2 internet.test
+                }
+              }
+            '';
+          };
+          networking.firewall.allowedUDPPorts = lib.mkIf (name == "beta") [53];
+          # Leaves port 53 to CoreDNS.
+          services.resolved.settings.Resolve.DNSStubListener = lib.mkIf (name == "beta") false;
+          # Changes front's ports to a range, and gives app its first one and
+          # internet access.
           specialisation = lib.mkIf (name == "alpha") {
             ports.configuration.system.services = {
               front.idr.mesh.publish = lib.mkForce [
                 {
                   proto = "tcp";
-                  port = 8443;
-                }
-                {
-                  proto = "tcp";
-                  port = 8444;
-                }
-              ];
-              app.idr.mesh.publish = [
-                {
-                  proto = "tcp";
-                  port = 8080;
+                  port = {
+                    from = 8443;
+                    to = 8444;
+                  };
                 }
               ];
+              app.idr.mesh = {
+                publish = [
+                  {
+                    proto = "tcp";
+                    port = 8080;
+                  }
+                ];
+                internet = {
+                  enable = true;
+                  allow = [
+                    {
+                      proto = "tcp";
+                      port = 8081;
+                    }
+                  ];
+                };
+              };
             };
           };
         })
@@ -104,9 +160,9 @@ top: {lib, ...}: {
               timeout = ",connect-timeout=2" if transport == "TCP" else ""
               return f"echo ping | socat -T 3 - {transport}:{target(address)}:{port}{timeout} | grep ."
 
-          def link_address(family):
+          def link_address(family, service="front"):
               return alpha.succeed(
-                  f"ip netns exec idr-mesh-front ip -json {family} address show dev idr-publish"
+                  f"ip netns exec idr-mesh-{service} ip -json {family} address show dev idr-publish"
                   + " | jq -r '.[0].addr_info[0].local'"
               ).strip()
 
@@ -149,6 +205,18 @@ top: {lib, ...}: {
                   ).strip()
                   alpha.fail(inside(f"curl --fail --silent --max-time 4 'http://{target(gateway)}:8081/'", "front"))
 
+          with subtest("internet access reaches the allowed ports, also by name, and nothing else"):
+              alpha.succeed("systemctl start outbound.service")
+              alpha.wait_for_unit("idr-mesh-publish@outbound.service")
+              for host in ["internet.test", "[2001:db8:1::2]", "192.168.1.2"]:
+                  reply = alpha.wait_until_succeeds(inside(
+                      f"curl --fail --silent --max-time 4 'http://{host}:8081/'", "outbound"
+                  ), timeout=30)
+                  assert reply.strip() == "reachable", reply
+              # Open, but not allowed.
+              alpha.succeed("curl --fail --silent --max-time 4 'http://[2001:db8:1::2]:8090/'")
+              alpha.fail(inside("curl --fail --silent --max-time 4 'http://[2001:db8:1::2]:8090/'", "outbound"))
+
           with subtest("the link follows the workload"):
               alpha.succeed("systemctl stop front.service")
               alpha.wait_until_fails(f"ip link show dev {host_end}")
@@ -178,17 +246,71 @@ top: {lib, ...}: {
               alpha.succeed("/run/booted-system/specialisation/ports/bin/switch-to-configuration test", timeout=180)
               assert invocations() == before
               for address in ["2001:db8:1::1", "192.168.1.1"]:
-                  beta.wait_until_succeeds(echo("TCP", address, 8444), timeout=30)
+                  for port in [8443, 8444]:
+                      beta.wait_until_succeeds(echo("TCP", address, port), timeout=30)
                   beta.fail(echo("UDP", address))
                   assert beta.wait_until_succeeds(http(address), timeout=30).strip() == "alpha"
+              # Internet access on app's port does not lead into app's link.
+              for family in ["-6", "-4"]:
+                  address = link_address(family, "app")
+                  alpha.fail(inside(f"curl --fail --silent --max-time 4 'http://{target(address)}:8080/'", "outbound"))
+              # app's new internet access needs no restart, also for names.
+              reply = alpha.wait_until_succeeds(inside("curl --fail --silent --max-time 4 'http://internet.test:8081/'", "app"), timeout=30)
+              assert reply.strip() == "reachable", reply
 
               alpha.succeed("/run/booted-system/bin/switch-to-configuration test", timeout=180)
               assert invocations() == before
               alpha.fail("ip netns exec idr-mesh-app ip link show dev idr-publish")
+              assert "2001:db8:1::2" not in alpha.succeed(inside("cat /etc/resolv.conf", "app"))
               for address in ["2001:db8:1::1", "192.168.1.1"]:
                   beta.fail(echo("TCP", address, 8444))
                   beta.fail(http(address))
               published_works()
+
+          # A step that the workload's start needs fails, by a drop-in.
+          dropin = "/run/systemd/system/idr-mesh-prepare@front.service.d"
+
+          def break_preparation():
+              alpha.succeed(f"mkdir -p {dropin} && printf '[Service]\\nExecStartPre=/run/current-system/sw/bin/false\\n' > {dropin}/fail.conf && systemctl daemon-reload")
+              alpha.succeed("systemctl kill --signal=KILL front.service")
+              alpha.wait_until_succeeds("systemctl show --property=ActiveState --value idr-mesh-prepare@front.service | grep -qx failed", timeout=60)
+              alpha.fail("systemctl is-active --quiet front.service")
+
+          def repair_preparation():
+              alpha.succeed(f"rm -r {dropin} && systemctl daemon-reload")
+
+          with subtest("a workload whose start fails on a step it needs restarts once the step works"):
+              break_preparation()
+              repair_preparation()
+              alpha.wait_for_unit("front.service", timeout=60)
+              published_works()
+
+          with subtest("a link that fails while the workload runs comes back by itself"):
+              link = "/run/systemd/system/idr-mesh-publish@front.service.d"
+              alpha.succeed(f"mkdir -p {link} && printf '[Service]\\nExecStartPre=/run/current-system/sw/bin/false\\n' > {link}/fail.conf && systemctl daemon-reload")
+              alpha.fail("systemctl restart idr-mesh-publish@front.service")
+              # Only a start needs the steps: the running workload reloads.
+              alpha.succeed("systemctl reload front.service")
+              alpha.succeed(f"rm -r {link} && systemctl daemon-reload")
+              alpha.wait_until_succeeds("systemctl is-active --quiet idr-mesh-publish@front.service", timeout=60)
+              alpha.succeed("systemctl is-active --quiet front.service")
+              published_works()
+
+          with subtest("a link whose reload fails comes back by itself"):
+              # The link cannot read its ports while the bind mount lasts.
+              alpha.succeed("printf broken > /tmp/front.json && mount --bind /tmp/front.json /etc/idr-mesh/publish/front.json")
+              alpha.fail("systemctl reload idr-mesh-publish@front.service")
+              alpha.fail("test -e /run/idr-mesh-steps/front/publish")
+              alpha.succeed("umount /etc/idr-mesh/publish/front.json")
+              alpha.wait_until_succeeds("systemctl is-active --quiet idr-mesh-publish@front.service && test -e /run/idr-mesh-steps/front/publish", timeout=60)
+              published_works()
+
+          with subtest("a workload stopped by hand stays stopped"):
+              break_preparation()
+              alpha.succeed("systemctl stop front.service")
+              repair_preparation()
+              alpha.sleep(15)
+              alpha.fail("systemctl is-active --quiet front.service")
         '';
     });
   };

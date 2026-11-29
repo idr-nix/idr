@@ -6,7 +6,7 @@ Configure each machine's advertised addresses and etcd credentials:
 idr.mesh = {
   enable = true;
   publicAddresses = ["2001:db8::10" "203.0.113.10"];
-  etcd = {
+  etcd.main = {
     endpoint = "http://main.etcd.internal:1023";
     username = "mesh-${config.networking.hostName}";
     password = {
@@ -32,7 +32,7 @@ On the RBAC machines, derive the etcd
 ```nix
 idr.etcd.clusters.main.rbac = lib.mkMerge [
   {...}
-  (inputs.idr.lib.meshRbac self.nixosConfigurations)
+  (top.idr-lib.meshRbac "main" self.nixosConfigurations)
 ];
 ```
 
@@ -42,8 +42,8 @@ addresses.
 `portRange` defaults to `30000`-`32767`. The first port is reserved for UDP health
 checks; WireGuard instances use the remaining ports.
 
-`ipv6Prefix` defaults to `fdb4:cb46:0ef1`. Use the same prefix on all machines
-in the mesh.
+A cluster's `ipv6Prefix` defaults to `fdb4:cb46:0ef1`. Use the same prefix on all
+machines in the cluster.
 
 Add mesh settings to an existing modular service:
 
@@ -61,7 +61,151 @@ Configure the other service with ID `333333333333`, peer `222222222222`, and the
 same PSK. Replicas share the service ID and peer declarations. To declare peering
 between replicas, add the service's own ID to `peers`.
 
-Use `333333333333.mesh` to reach the peer's instances.
+Use `333333333333.mesh` to reach the peer's instances. A workload uses at most
+4096 instances of each peer service; set `idr.mesh.peers.<id>.maxInstances` to
+change that.
+
+A workload restarts whenever it stops other than by `systemctl stop`, also when
+a step that its start needs, such as setting up its namespace, failed.
+
+### Names
+
+Resolve domain names to a peer's instances in this workload:
+
+```nix
+idr.mesh.peers."333333333333" = {
+  psk = {sopsFile = ./mesh-psk.enc.json; key = "psk";};
+  names = ["vault.example.com" "*.example.com"];
+};
+```
+
+A leading `*.` covers the names below a domain that no other name matches. A
+name can belong to only one peer. The names resolve to IPv6 addresses. Changing
+them does not restart the workload.
+
+### Shared values
+
+A service can keep JSON values in etcd for its instances, and for the peers that
+read them. Declare the names in the service that shares them:
+
+```nix
+# svc-a, 333333333333
+idr.mesh.shared = ["greeting"];
+```
+
+Each machine that runs svc-a then has the directory
+`/run/idr-mesh-shared/svc-a/fdb4-cb46-0ef1-333333333333`, after the mesh's
+`ipv6Prefix`, with dashes, and the service ID, from the workload's first start.
+To set `greeting`, write a proposal as root on any of these machines, readable
+only by the group `idr-mesh`, elsewhere under `/run`, and move it to its
+`proposals` with `mv -T`:
+
+```console
+# echo '{"replaces": null, "value": "hello"}' | install -m 0640 -g idr-mesh /dev/stdin /run/greeting.json
+# mv -T /run/greeting.json /run/idr-mesh-shared/svc-a/fdb4-cb46-0ef1-333333333333/proposals/greeting.json
+```
+
+The agent stores the value and removes the proposal. On every machine that runs
+svc-a, the workload then reads `/run/idr-mesh/shared/333333333333/greeting.json`:
+
+```json
+{"revision": 1234, "value": "hello"}
+```
+
+To change the value, propose again with `"replaces": 1234`, the `revision` of the
+stored value. `null` only sets a value that does not exist yet. A proposal whose
+`replaces` no longer matches is dropped: when two machines propose at once, one
+value is stored, and both read it. A value in etcd that is not JSON reads as a
+string, its bytes decoded as UTF-8, so that a proposal can replace it.
+
+A peer in the same cluster reads the value as the same file once it declares:
+
+```nix
+# svc-b, 222222222222
+idr.mesh.peers."333333333333".shared = ["greeting"];
+```
+
+The value stays until it is replaced, also while no instance runs. A change
+replaces the files without restarting the workloads.
+
+### Trusted certificates
+
+A shared value can carry certificates for peers to trust, such as a CA. Put them
+in the value's `certificates` list, each as one PEM certificate:
+
+```json
+{"certificates": ["-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----"]}
+```
+
+If svc-a shares such a value as `ca`, svc-b trusts its certificates with:
+
+```nix
+# svc-b, 222222222222
+idr.mesh.peers."333333333333".trust = ["ca"];
+```
+
+svc-b's workload then accepts TLS servers whose certificates `ca` signed, in
+addition to those the system trusts.
+
+Every mesh workload has a bundle of its own at
+`/etc/ssl/certs/ca-certificates.crt`, with the system's certificates and those
+it trusts. `SSL_CERT_FILE`, `NIX_SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and
+`NODE_EXTRA_CA_CERTS` point to it. Its start waits up to two minutes for
+certificates that it trusts but has not received yet. A change replaces the
+bundle without restarting the workload. Programs that read it only at start see
+the change after a restart.
+
+### Several clusters
+
+Each cluster in `idr.mesh.etcd` holds a mesh of its own. Give each a different
+`ipv6Prefix`. Two of them can use the same etcd if each has its own user. With
+more than one cluster, choose the default:
+
+```nix
+idr.mesh = {
+  defaultEtcd = "main";
+  etcd.other = {
+    ipv6Prefix = "fd7a:3e19:c204";
+    endpoint = "http://other.etcd.internal:1023";
+    username = "mesh-${config.networking.hostName}";
+    password = {
+      sopsFile = ./mesh-etcd-other.enc.json;
+      key = "password";
+    };
+  };
+};
+```
+
+Register a service in another cluster with `idr.mesh.etcd = "other";`. Moving a
+service to another cluster restarts its workload.
+
+Derive each cluster's users on its RBAC machines with `meshRbac "<cluster>"`.
+
+### Links
+
+A service reaches a peer in another cluster on the same machine over a direct
+link. Declare the peer on both services, with the other's cluster and without a
+PSK. To also reach the peer's own peers through it, list them in `routes` on
+both services:
+
+```nix
+# 222222222222, in main
+idr.mesh.peers."333333333333" = {
+  etcd = "other";
+  routes = ["444444444444"];
+};
+
+# 333333333333, in other, with the peer 444444444444
+idr.mesh.peers."222222222222" = {
+  etcd = "main";
+  routes = ["444444444444"];
+};
+```
+
+`333333333333.mesh` and the peer's `names` resolve to the peer's address on the
+link, and `444444444444.mesh` is reached through it. `444444444444` sees the
+connections as coming from `333333333333`. Adding or removing a link does not
+restart the workloads. Routes need Linux 6.17 or later.
 
 ### Published ports
 
@@ -71,6 +215,7 @@ Forward ports of the host's addresses to a workload:
 idr.mesh.publish = [
   {proto = "tcp"; port = 443;}
   {proto = "udp"; port = 443;}
+  {proto = "udp"; port = {from = 50000; to = 60000;};}
 ];
 ```
 
@@ -78,11 +223,33 @@ Connections from other machines keep the client's address. The workload still
 cannot open connections other than to its peers. Changing the ports does not
 restart the workload. Publishing needs the nftables firewall with
 `networking.firewall.filterForward`, both on in the base preset, and Linux 6.17
-or later. Each port and protocol belongs to one workload per machine.
+or later. Each port and protocol belongs to one workload per machine, so ports
+and ranges must not overlap.
 
 If the link addresses overlap a local network, change
 `idr.mesh.published.ipv4Prefix` (default `10.201`, a /16) or
 `idr.mesh.published.ipv6Prefix`.
+
+### Internet access
+
+Allow a workload to open connections to the internet:
+
+```nix
+idr.mesh.internet = {
+  enable = true;
+  allow = [
+    {proto = "tcp"; port = 443;}
+    {proto = "udp"; port = {from = 10000; to = 20000;}; destinations = ["203.0.113.0/24"];}
+  ];
+};
+```
+
+The connections leave with the host's address; others fail at once. Without
+`destinations`, any address is allowed. The workload resolves names outside the
+mesh with the machine's `idr.mesh.internet.nameservers`, by default
+`networking.nameservers`. Changing the access does not restart the workload. Like
+published ports, it needs the nftables firewall with
+`networking.firewall.filterForward` and Linux 6.17 or later.
 
 ### Monitoring
 
@@ -107,8 +274,30 @@ Alert when, for several minutes:
 - `idr_mesh_applied_revision != idr_mesh_discovered_revision`: netd does not
   apply discovered peers.
 - `idr_mesh_psk_mismatches > 0`: a peer's PSK has not converged.
+- `idr_mesh_denied_services > 0`: etcd does not let the agent read a peer
+  service, as before the RBAC machines are deployed.
+- `idr_mesh_pending_proposals > 0`: etcd does not store a proposed shared value;
+  the agent's journal says why.
+- `idr_mesh_missing_trust > 0`: a peer value that the workload trusts gives it
+  no certificate; check that the peer shares a value of that name.
+- `idr_mesh_reload_failed == 1`: the workload's last reload failed, so it runs
+  with older configuration, values or certificates; its journal says why.
+- `idr_mesh_workload_active == 0`: the workload's unit does not run, as when it
+  failed or keeps restarting; its journal says why.
+- `increase(idr_mesh_workload_restarts_total[15m]) > 0`: systemd restarted the
+  workload after it exited, as after a crash.
+- `idr_mesh_unlisted > 0`: instances rely on none of the certificates of a
+  shared value, such as an egress instance whose certificates applications
+  reject, or an application that trusts none of them. `idr-mesh status` lists
+  them under `unlisted`.
 - `idr_mesh_wireguard_recent_handshakes < idr_mesh_wireguard_peers`: some peers
   are unreachable.
 - `idr_mesh_public_addresses == 0`: the host advertises no address.
 - `time() - node_textfile_mtime_seconds{file=~".*idr-mesh.prom"} > 120`: the
   mesh metrics are stale.
+
+Alert when, for a day:
+
+- `idr_mesh_holdouts > 0`: instances still rely on an older certificate of a
+  shared value, such as the egress CA, which then stays trusted. `idr-mesh
+  status` lists them under `holdouts`; restart them.

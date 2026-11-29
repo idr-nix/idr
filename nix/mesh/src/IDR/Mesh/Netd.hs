@@ -10,6 +10,7 @@ module IDR.Mesh.Netd
     Reply (..),
     unprivileged,
     request,
+    requestWithin,
     requestDown,
     socketPath,
     receiveAll,
@@ -34,14 +35,17 @@ import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy qualified as BL
 import Data.Map.Strict (Map)
 import Data.Maybe (catMaybes, isJust)
+import Data.Text (Text)
 import GHC.Generics (Generic)
+import IDR.Common.Certificate (Fingerprint)
+import IDR.Common.Process (ChildStderr (CloseStderr), readProcessBytes)
 import IDR.Mesh.Common
 import IDR.Mesh.Desired qualified as D
 import IDR.Mesh.Identity (InstanceId, ServiceId)
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.PeerData (Advert)
-import IDR.Mesh.Process (ChildStderr (CloseStderr), readProcessBytes)
 import IDR.Mesh.PublicKey (PublicKey)
+import IDR.Mesh.Sharing qualified as Sharing
 import Network.Socket
 import Network.Socket.ByteString (recv, sendAll)
 import System.FilePath (dropExtension, takeExtension, (<.>), (</>))
@@ -58,6 +62,18 @@ data Request
     Address NS.Workload InstanceId
   | -- Delete the PSK key stores of workloads that left the inventory.
     Prune
+  | -- Write the values that the agent read for a workload.
+    Deliver NS.Workload Sharing.Delivery
+  | -- Before a workload starts: remove the values it no longer follows, and
+    -- the certificates it no longer trusts.
+    Prepare NS.Workload
+  | -- Apply the configuration and the system's current certificates to every
+    -- workload's shared values and trust bundle.
+    Refresh
+  | -- A workload starts with the certificates it now trusts; see `Status`.
+    Started NS.Workload
+  | -- The certificates of a value of its service that a workload relies on.
+    Report NS.Workload Text [Fingerprint]
   deriving (Generic)
 
 instance ToJSON Request
@@ -70,6 +86,7 @@ unprivileged = \case
   Desired _ _ -> True
   Address _ _ -> True
   Prune -> True
+  Deliver _ _ -> True
   _ -> False
 
 data Reply = Done | Failed String deriving (Generic)
@@ -87,10 +104,14 @@ newtype NetdFailed = NetdFailed String deriving (Show)
 instance Exception NetdFailed where
   displayException (NetdFailed message) = message
 
--- A stopped or hung netd fails the request after a minute.
+-- A stopped or hung netd fails the request after a minute, or after the
+-- given seconds.
 request :: Request -> IO ()
-request r = do
-  received <- timeout 60000000 exchange >>= maybe (fail "netd did not answer") pure
+request = requestWithin 60
+
+requestWithin :: Int -> Request -> IO ()
+requestWithin seconds r = do
+  received <- timeout (seconds * 1000000) exchange >>= maybe (fail "netd did not answer") pure
   case eitherDecodeStrict' received of
     Right Done -> pure ()
     Right (Failed message) -> throwIO (NetdFailed message)
@@ -141,7 +162,10 @@ data Status = Status
     -- When a PSK switch that waits for its handshake window may proceed, in
     -- seconds since the epoch. netd switches when the agent sends the desired
     -- state again then.
-    switchAt :: Maybe Integer
+    switchAt :: Maybe Integer,
+    -- What the workload relies on of shared values, which the agent
+    -- publishes; see `Peer.peerReports`.
+    reports :: Maybe (Map Text [Text])
   }
   deriving (Eq, Generic)
 

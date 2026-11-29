@@ -17,8 +17,8 @@ where
 
 import Control.Monad (unless, when)
 import Data.Aeson (FromJSON (..), ToJSON (..))
+import IDR.Common.Process (callChild, readChild, tryChild)
 import IDR.Mesh.Common (optionalFile, readProcessJson, removeIfExists, touch)
-import IDR.Mesh.Process (callChild, readChild, tryChild)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist)
 import System.Exit (ExitCode)
 import System.FilePath (takeDirectory, (</>))

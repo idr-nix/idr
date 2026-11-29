@@ -3,7 +3,7 @@
 
 module IDR.Mesh.Peers (Discovery (..), discover, snapshotVersion) where
 
-import Control.Monad (filterM, join, unless, when)
+import Control.Monad (filterM, join, mfilter, unless, when)
 import Data.Aeson
 import Data.Aeson.Types (parseEither)
 import Data.ByteString qualified as BS
@@ -14,8 +14,11 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
+import Data.Text.Encoding.Error (lenientDecode)
 import Effectful
 import Effectful.Exception (throwIO, trySync)
+import IDR.Common.Certificate qualified as Certificate
 import IDR.Mesh.Common (atomicWrite, encodeState, readStateWith)
 import IDR.Mesh.Etcd qualified as E
 import IDR.Mesh.Etcd.Config (Server)
@@ -31,6 +34,8 @@ data Discovery = Discovery
     localKey :: PublicKey,
     own :: ServiceId,
     declared :: [ServiceId],
+    -- The shared values it follows, of its own service and of peers.
+    sharing :: Set.Set (ServiceId, T.Text),
     -- The retained snapshot.
     cache :: FilePath
   }
@@ -58,6 +63,7 @@ watchedServices d = Set.toList (Set.fromList (own d : declared d))
 data Observation
   = Registered Peer
   | Retired Retirement
+  | Shared ServiceId T.Text SharedValue
 
 -- A malformed record: a whole registration slot, or one key in that slot.
 type Malformed = (ServiceId, InstanceId, Maybe PublicKey)
@@ -69,7 +75,8 @@ decodeEntry mesh service entry = do
   suffix <- T.stripPrefix (servicePrefix mesh service) (E.entryKey entry)
   case T.splitOn "/" suffix of
     ["instances", rawId] -> do
-      i <- hush (parseInstanceId rawId)
+      -- Links on a machine use the local instance, which no registration claims.
+      i <- mfilter (/= localInstance) (hush (parseInstanceId rawId))
       let registration = do
             leased
             value <- eitherDecodeStrict' bytes
@@ -82,6 +89,11 @@ decodeEntry mesh service entry = do
         if BS.null bytes
           then Right (Retired (Retirement service i (meshAddress mesh service i) key rev))
           else Left (service, i, Just key)
+    -- A value that is not JSON is the string of its bytes, so that its owner,
+    -- who reads its revision, can replace it.
+    ["shared", name] -> do
+      let value = either (const (String (TE.decodeUtf8With lenientDecode bytes))) id (eitherDecodeStrict' bytes)
+      pure (Right (Shared service name (SharedValue value rev)))
     _ -> Nothing
   where
     rev = E.entryRevision entry
@@ -113,11 +125,24 @@ refreshSnapshot d publish previous eventRevision = do
   let earliest p = p {peerRevision = first}
       adopt s
         | snapCluster s == cluster && snapRevision s <= revision = s
-        | otherwise = Snapshot cluster first (earliest <$> snapSelf s) (map earliest (snapPeers s)) []
+        | otherwise =
+            Snapshot
+              cluster
+              first
+              (earliest <$> snapSelf s)
+              (map earliest (snapPeers s))
+              []
+              -- Shared values have no revision to carry; netd keeps the files
+              -- of services that cannot be read.
+              Map.empty
+              Set.empty
+              Map.empty
+              Map.empty
+              Map.empty
       carried = adopt <$> previous
   let decodeService (service, entries) = mapMaybe (decodeEntry (prefix d) service) entries
       decoded = concatMap decodeService services
-      snapshot = retain d cluster revision (rights decoded) (Set.fromList (lefts decoded)) carried
+      snapshot = retain d cluster revision denied (rights decoded) (Set.fromList (lefts decoded)) carried
   liftIO (saveSnapshot d snapshot)
   publish snapshot
   -- Discovery restarts until it may read every watched service again.
@@ -150,17 +175,19 @@ readServices d = do
 -- The Agda reconciliation kernel selects peers before the cache is sorted for
 -- publication. Malformed slots, keys claimed twice and retired peers fail
 -- closed; retirement markers stay as evidence for consumers. The own
--- registration is kept, marked absent, while etcd no longer lists it.
+-- registration is kept, marked absent, while etcd no longer lists it. Shared
+-- values of services that could not be read stay as they were.
 retain ::
   Discovery ->
   E.ClusterId ->
   E.Revision ->
+  [ServiceId] ->
   [Observation] ->
   Set.Set Malformed ->
   Maybe Snapshot ->
   Snapshot
-retain d cluster revision records malformed previous =
-  Snapshot cluster revision self peers retirements
+retain d cluster revision denied records malformed previous =
+  Snapshot cluster revision self peers retirements shared (Set.fromList denied) relied holdouts unlisted
   where
     fresh = [p | Registered p <- records]
     valid p =
@@ -190,6 +217,37 @@ retain d cluster revision records malformed previous =
     -- Markers expire after every connected host has applied them, so the cache
     -- mirrors the markers that etcd still holds.
     retirements = [r | Retired r <- records]
+    shared =
+      Map.restrictKeys
+        (Map.union (Map.fromList [((s, n), v) | Shared s n v <- records]) (Map.filterWithKey unread (foldMap snapShared previous)))
+        (sharing d)
+    unread (service, _) _ = service `elem` denied
+    -- On each value the service shares, the reports of its own instances and
+    -- of its peers', also of peers kept while their registration is gone,
+    -- which may still run; unknown while a service cannot be read.
+    reporting
+      | not (null denied) = []
+      | otherwise =
+          [ (name, [(p, r) | p <- instances, Just r <- [Map.lookup key (peerReports p)]])
+          | (service, name) <- Set.toList (sharing d),
+            service == own d,
+            let key = serviceIdText (own d) <> "/" <> name
+          ]
+    instances = [p | p <- fresh, valid p, peerServiceId p == own d] ++ peers
+    relied = Map.fromList [(name, foldr1 Set.intersection (map snd reports)) | (name, reports@(_ : _)) <- reporting]
+    -- Against each value's certificates: the instances whose report lacks the
+    -- first one, and among them those whose report has none of them.
+    standing =
+      [ (name, who (Set.notMember current), who (\r -> all (`Set.notMember` r) listed))
+      | (name, reports) <- reporting,
+        Just v <- [Map.lookup (own d, name) shared],
+        let listed = map (Certificate.fingerprintText . Certificate.fingerprint) (Certificate.listed (sharedValue v))
+            who lacking = Set.toList (Set.fromList [label p | (p, r) <- reports, lacking r]),
+        current : _ <- [listed]
+      ]
+    holdouts = Map.fromList [(name, held) | (name, held, _) <- standing]
+    unlisted = Map.fromList [(name, none) | (name, _, none) <- standing]
+    label p = serviceIdText (peerServiceId p) <> "/" <> instanceIdText (peerInstanceId p)
 
 saveSnapshot :: Discovery -> Snapshot -> IO ()
 saveSnapshot d s = do
@@ -201,7 +259,14 @@ saveSnapshot d s = do
         "revision" .= snapRevision s,
         "self" .= snapSelf s,
         "peers" .= sortOn peerSlot (snapPeers s),
-        "retirements" .= snapRetirements s
+        "retirements" .= snapRetirements s,
+        "shared"
+          .= [ object ["serviceId" .= service, "name" .= name, "value" .= sharedValue v, "revision" .= sharedRevision v]
+             | ((service, name), v) <- Map.toList (snapShared s)
+             ],
+        "unread" .= Set.toList (snapUnread s),
+        "holdouts" .= snapHoldouts s,
+        "unlisted" .= snapUnlisted s
       ]
 
 -- Each event newer than the latest snapshot triggers a full refresh.

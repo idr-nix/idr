@@ -20,10 +20,11 @@ in {
       };
     };
 
-    # The only writer of workload namespaces, WireGuard links, ports and PSK
-    # key stores. systemd starts it on demand and it exits when idle; it never
-    # tears anything down on exit, so a restart on switch is harmless. It
-    # publishes each up workload's key, port and PSK adverts for the agent.
+    # The only writer of workload namespaces, WireGuard links, ports, PSK key
+    # stores and shared values. systemd starts it on demand and it exits when
+    # idle; it never tears anything down on exit, so a restart on switch is
+    # harmless. It publishes each up workload's key, port and PSK adverts for
+    # the agent.
     systemd.services.idr-mesh-netd = {
       description = "Mesh network daemon";
       requires = ["idr-mesh-netd.socket"];
@@ -34,8 +35,9 @@ in {
       # Port retries recognize the kernel's address-in-use error message.
       environment.LC_ALL = "C";
       serviceConfig = {
-        ExecStart = "${meshExe} netd ${cfg.ipv6Prefix} ${toString (cfg.portRange.from + 1)} ${toString cfg.portRange.to}";
-        CapabilityBoundingSet = ["CAP_NET_ADMIN" "CAP_NET_BIND_SERVICE" "CAP_SYS_ADMIN" "CAP_DAC_OVERRIDE" "CAP_DAC_READ_SEARCH"];
+        ExecStart = "${meshExe} netd ${toString (cfg.portRange.from + 1)} ${toString cfg.portRange.to}";
+        # CAP_CHOWN gives workloads' shared directories the agent's group.
+        CapabilityBoundingSet = ["CAP_CHOWN" "CAP_NET_ADMIN" "CAP_NET_BIND_SERVICE" "CAP_SYS_ADMIN" "CAP_DAC_OVERRIDE" "CAP_DAC_READ_SEARCH"];
         NoNewPrivileges = true;
         UMask = "0077";
         # SIGTERM reaches netd alone, which finishes its requests, including their

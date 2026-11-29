@@ -42,6 +42,7 @@ import Control.Concurrent.STM
   )
 import Control.Exception
   ( Exception (displayException),
+    SomeAsyncException,
     SomeException,
     bracket,
     catch,
@@ -54,7 +55,7 @@ import Control.Exception
 import Control.Monad (forM_, forever, guard, join, mfilter, unless, void, when)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as B8
-import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.IP (IP (IPv6))
 import Data.List (delete, nub, partition)
 import Data.List.NonEmpty (NonEmpty (..))
@@ -66,12 +67,12 @@ import Data.Text.Encoding qualified as T
 import Data.Unique (newUnique)
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
+import IDR.Common.Process (ChildStderr (CloseStderr), readProcessBytes)
 import IDR.Mesh.Common (readRegularFile)
 import IDR.Mesh.Etcd.Config (Server (..))
 import IDR.Mesh.Etcd.Types (ClusterId (..))
 import IDR.Mesh.IP (numericHostIP, parseHost)
 import IDR.Mesh.Port (parsePort)
-import IDR.Mesh.Process (ChildStderr (CloseStderr), readProcessBytes)
 import Network.GRPC.Client qualified as G
 import Network.GRPC.Common
 import Network.GRPC.Common.Protobuf
@@ -154,7 +155,9 @@ data Client = Client
     clusterId :: ClusterId,
     currentToken :: MVar Token,
     authenticate :: Login,
-    timeouts :: Timeouts
+    timeouts :: Timeouts,
+    -- Set once a call on the connection was cut short; see `guarded`.
+    abandoned :: IORef Bool
   }
 
 type Login = Maybe ClusterId -> IO () -> G.Connection -> IO (ClusterId, Token)
@@ -185,12 +188,11 @@ connect limits expected (Server url username passwordFile) use = do
 
 authenticateWith :: Int -> String -> FilePath -> IO Login
 authenticateWith seconds username passwordFile = do
-  bytes <- BS.dropWhileEnd (\c -> c == 10 || c == 13) <$> readRegularFile passwordFile
-  password <- either (const $ fail "Invalid etcd password encoding") pure (T.decodeUtf8' bytes)
-  when (null username || T.null password || T.any (== '\0') password) $
-    fail "Invalid etcd credentials"
-  let request = defMessage & #name .~ T.pack username & #password .~ password
+  -- Unusable credentials fail the connection at once. Each login reads the
+  -- file again, so a new password applies without a restart.
+  _ <- credentials
   pure $ \expected beforeSend channel -> do
+    request <- credentials
     -- Auth-enabled etcd requires a user for Maintenance.Status. An empty
     -- transaction reads and writes no keys and returns the member's cluster
     -- header before we disclose the password on this channel.
@@ -204,6 +206,13 @@ authenticateWith seconds username passwordFile = do
     let token = response ^. #token
     when (T.null token) $ fail "etcd returned an empty authentication token"
     pure (cluster, Token (Just (T.encodeUtf8 token)))
+  where
+    credentials = do
+      bytes <- BS.dropWhileEnd (\c -> c == 10 || c == 13) <$> readRegularFile passwordFile
+      password <- either (const $ fail "Invalid etcd password encoding") pure (T.decodeUtf8' bytes)
+      when (null username || T.null password || T.any (== '\0') password) $
+        fail "Invalid etcd credentials"
+      pure (defMessage & #name .~ T.pack username & #password .~ password)
 
 -- grpc-proxy can preserve an upstream etcd error's description while
 -- reporting UNKNOWN as its status. Only match the specific server error.
@@ -302,7 +311,8 @@ withAuthenticated limits route expected pinned login use =
     mapConcurrently_ (G.closeConnection . snd) losers
     writeIORef opened [(winner, conn)]
     credential <- newMVar token
-    use (Client conn route address cluster credential login limits)
+    abandoned <- newIORef False
+    use (Client conn route address cluster credential login limits abandoned)
   where
     closeAll opened = readIORef opened >>= mapConcurrently_ (G.closeConnection . snd)
 
@@ -525,7 +535,7 @@ unary = unaryWith commandSeconds
 unaryWith ::
   (SupportsClientRpc rpc, RequestMetadata rpc ~ Token) =>
   (Timeouts -> Int) -> Client -> Proxy rpc -> Input rpc -> IO (Output rpc)
-unaryWith budget client method input = deadline seconds $ do
+unaryWith budget client method input = deadline seconds . guarded client $ do
   token <- readMVar (currentToken client)
   let call credential = unaryRPC (pure ()) (connection client) seconds credential method input
   call token `catch` \err -> do
@@ -538,6 +548,22 @@ unaryWith budget client method input = deadline seconds $ do
   where
     seconds = budget (timeouts client)
     login = snd <$> authenticate client (Just (clusterId client)) (pure ()) (connection client)
+
+-- A call cut short, by a cancellation or a timeout, before grapesy has queued
+-- its request breaks the connection: later calls on it hang, or rethrow the
+-- cancellation, which callers let pass as their own. So no call follows one
+-- cut short; the caller connects anew.
+guarded :: Client -> IO a -> IO a
+guarded client call = do
+  broken <- readIORef (abandoned client)
+  when broken $ throwIO connectionAbandoned
+  call `catch` \(err :: SomeException) -> do
+    when (isJust (fromException err :: Maybe SomeAsyncException)) $
+      writeIORef (abandoned client) True
+    throwIO err
+
+connectionAbandoned :: GrpcException
+connectionAbandoned = unavailable "etcd connection was given up after a call was cut short"
 
 staleTokenErrors :: [(GrpcError, T.Text)]
 staleTokenErrors =

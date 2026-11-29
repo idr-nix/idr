@@ -60,26 +60,40 @@ top: {lib, ...}: {
           ];
           networking.nftables.enable = lib.mkIf (name == "alpha") (lib.mkForce false);
           systemd.services.nscd.unitConfig.ConditionPathExists = lib.mkIf (name == "alpha") "/run/mesh-test-start-nscd";
-          system.services = lib.mkIf (name == "alpha") {
-            app.systemd.service.serviceConfig = {
-              IPAddressDeny = ["any"];
-              IPAddressAllow = ["${meshFixture.prefix}:3333:3333:3333::/96"];
-            };
-            app.process.argv = lib.mkForce [
-              (lib.getExe pkgs.busybox)
-              "httpd"
-              "-f"
-              "-p"
-              "[::]:8080"
-              "-h"
-              appRoot
-            ];
-            isolated = meshFixture.mkService {
-              id = "444444444444";
-              peers = [];
-              body = "isolated";
-            };
-          };
+          system.services = lib.mkMerge [
+            # Root on beta shares a certificate that alpha's app trusts.
+            {app.idr.mesh.shared = lib.mkIf (name == "beta") ["ca" "greeting"];}
+            (lib.mkIf (name == "alpha") {
+              # Names that only alpha's app resolves to beta's, of whose instances
+              # it uses one.
+              app.idr.mesh.peers.${meshFixture.instances.beta.id} = {
+                names = ["named.example.test" "*.wild.example.test"];
+                maxInstances = 1;
+                trust = ["ca"];
+                shared = ["greeting"];
+              };
+              app.systemd.service.serviceConfig = {
+                IPAddressDeny = ["any"];
+                IPAddressAllow = ["${meshFixture.prefix}:3333:3333:3333::/96"];
+                # Marks each reload.
+                ExecReload = "+${lib.getExe' pkgs.coreutils "touch"} /run/mesh-test-reloaded";
+              };
+              app.process.argv = lib.mkForce [
+                (lib.getExe pkgs.busybox)
+                "httpd"
+                "-f"
+                "-p"
+                "[::]:8080"
+                "-h"
+                appRoot
+              ];
+              isolated = meshFixture.mkService {
+                id = "444444444444";
+                peers = [];
+                body = "isolated";
+              };
+            })
+          ];
           systemd.services.mesh-isolation-dns-probe = lib.mkIf (name == "alpha") {
             requires = ["idr-mesh-dns-netns.service"];
             after = ["idr-mesh-dns-netns.service"];
@@ -95,7 +109,34 @@ top: {lib, ...}: {
       testScript =
         meshFixture.script
         + ''
-          setup_mesh()
+          # The files of each machine's app, for its mesh and service ID.
+          def files(machine):
+              return f"/run/idr-mesh-shared/app/{mesh_prefix.replace(':', '-')}-{instances[machine]['id']}"
+
+          proposals = f"{files('beta')}/proposals"
+          shared = f"{files('beta')}/values/{instances['beta']['id']}/ca"
+
+          # Root on beta proposes a value, which etcd keeps without a lease.
+          def propose(replaces, value, name="ca"):
+              proposal = json.dumps({"replaces": replaces, "value": value})
+              beta.succeed(
+                  f"printf %s '{proposal}' | install -m 0640 -g idr-mesh /dev/stdin /run/{name}.json",
+                  f"mv -T /run/{name}.json {proposals}/{name}.json",
+              )
+
+          start_all()
+          alpha.wait_for_unit("idr-etcd-rbac-main.service")
+          beta.succeed("systemctl start app.service")
+          wait_registered(beta)
+          # alpha's app trusts ca, which beta has not shared yet: its start waits.
+          alpha.succeed("systemctl start --no-block app.service")
+          active = "systemctl show idr-mesh-prepare@app.service --property=ActiveState --value"
+          alpha.wait_until_succeeds(f"test $({active}) = activating", timeout=30)
+          alpha.succeed("sleep 5")
+          assert alpha.succeed(active).strip() == "activating"
+          propose(None, {"certificates": []})
+          alpha.wait_for_unit("app.service", timeout=60)
+          wait_registered(alpha)
           alpha.succeed("systemctl start isolated.service mesh-isolation-dns-probe.service")
           alpha.wait_for_unit("isolated.service")
           alpha.wait_for_unit("mesh-isolation-dns-probe.service")
@@ -151,6 +192,19 @@ top: {lib, ...}: {
                   assert "status: NXDOMAIN" in hidden and "ANSWER: 0" in hidden
               alpha.fail(inside(http("2001:db8:1::1", 8081)))
               alpha.wait_until_succeeds(request("beta"))
+
+          with subtest("a workload resolves the names it declares for a peer, also by wildcard"):
+              beta_app = alpha.succeed(inside(f"dig +short {instances['beta']['id']}.mesh AAAA")).strip()
+              for name in ["named.example.test", "any.wild.example.test"]:
+                  alpha.wait_until_succeeds(inside(f"dig +time=1 +tries=1 +short {name} AAAA | grep -x '{beta_app}'"), timeout=60)
+              # Only the declaring workload has them; other names stay refused.
+              for machine, service, name in [
+                  (alpha, "isolated", "named.example.test"),
+                  (beta, "app", "named.example.test"),
+                  (alpha, "app", "unclaimed.example.test"),
+              ]:
+                  reply = machine.succeed(inside(f"dig +time=1 +tries=1 {name} AAAA", service))
+                  assert "status: REFUSED" in reply, reply
 
           with subtest("workloads and CoreDNS cannot change the network isolation"):
               result = check_nscd_isolation()
@@ -214,6 +268,188 @@ top: {lib, ...}: {
                   restore_dns_firewalls()
               blocked(alpha, cross_service)
               alpha.wait_until_succeeds(request("beta"))
+
+          with subtest("a new etcd password applies without restarting the agent"):
+              agent = beta.succeed("systemctl show idr-mesh-agent.service --property=InvocationID --value")
+              # The RBAC host sets the new password; beta's agent reads it at its next login.
+              for machine in [alpha, beta]:
+                  machine.succeed(
+                      "printf %s public-test-mesh-beta-rotated > /run/mesh-test-secrets/etcd-password-mesh-beta",
+                      "systemctl restart mesh-test-secrets.target",
+                  )
+              alpha.wait_until_succeeds("systemctl is-active idr-etcd-rbac-main.service")
+              # Retiring the stopped workload and registering it again need logins
+              # with the new password.
+              beta.succeed("systemctl stop app.service")
+              beta.wait_until_fails("test -e /run/idr-mesh-agent/registered/app", timeout=60)
+              beta.succeed("systemctl start app.service")
+              wait_registered(beta)
+              assert beta.succeed("systemctl show idr-mesh-agent.service --property=InvocationID --value") == agent
+              alpha.wait_until_succeeds(request("beta"))
+
+          with subtest("a workload uses at most the declared number of a peer's instances"):
+              beta_id = instances["beta"]["id"]
+              real = alpha.succeed("jq -r '.state.peers[0].instanceId' /run/idr-mesh-apply/app/desired.json").strip()
+              # A second instance of beta's service, as a flood would register.
+              fake_key = alpha.succeed("wg genkey | wg pubkey").strip()
+              registration = json.dumps({
+                  "publicKey": fake_key,
+                  "publicAddresses": [f"192.0.2.{n}" for n in range(1, 9)],
+                  "peers": {},
+                  "port": 31000,
+                  "healthPort": 30999,
+              })
+              lease = alpha.succeed(admin + "lease grant 600").split()[1]
+              alpha.succeed(admin + f"put --lease={lease} {scope}{beta_id}/instances/0badcafe '{registration}'")
+              alpha.wait_until_succeeds(
+                  "test $(jq '.state.peers | length' /run/idr-mesh-agent/peers/app.json) = 2", timeout=60
+              )
+              wait_mesh_idle(alpha)
+              used = json.loads(alpha.succeed("jq -c '[.state.peers[].instanceId]' /run/idr-mesh-apply/app/desired.json"))
+              assert used == [real], used
+              status = json.loads(alpha.succeed("idr-mesh status"))["workloads"]["app"]
+              assert status["ignoredInstances"] == 1, status
+              alpha.wait_until_succeeds(request("beta"))
+
+          with subtest("a workload trusts the certificates that a peer shares, updated in place"):
+              app = alpha.succeed("systemctl show app.service --property=MainPID --value").strip()
+              environment = alpha.succeed(f"tr '\\0' '\\n' < /proc/{app}/environ").split()
+              assert "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt" in environment, environment
+              system = alpha.succeed("cat /etc/ssl/certs/ca-certificates.crt")
+              same_as_system = f"cmp <(nsenter --target {app} --mount cat /etc/ssl/certs/ca-certificates.crt) /etc/ssl/certs/ca-certificates.crt"
+              alpha.succeed(same_as_system)
+              # ca has no certificate yet.
+              missing = "idr-mesh status | jq -e '.workloads.app.missingTrust == "
+              alpha.succeed(missing + f"[\"{instances['beta']['id']}/ca\"]'")
+              metrics = alpha.succeed("idr-mesh metrics /run/mesh-test.prom && cat /run/mesh-test.prom")
+              assert f'idr_mesh_missing_trust{{workload="app",service="{instances["alpha"]["id"]}"}} 1' in metrics, metrics
+              certificate = beta.succeed("cat ${../../devshell/checks/fixtures/etcd/ca.pem}").strip()
+              initial = json.loads(beta.succeed(f"cat {shared}.json"))
+              propose(initial["revision"], {"certificates": [certificate]})
+              beta.wait_until_succeeds(f"test $(jq '.value.certificates | length' {shared}.json) = 1", timeout=60)
+              first = json.loads(beta.succeed(f"cat {shared}.json"))
+              # The agent removes each proposal once etcd has answered.
+              beta.wait_until_succeeds(f"test -z \"$(ls -A {proposals}/)\"", timeout=30)
+              assert first["value"]["certificates"] == [certificate], first
+              stored = json.loads(alpha.succeed(admin + f"get {scope}{instances['beta']['id']}/shared/ca --write-out=json"))
+              assert "lease" not in stored["kvs"][0], stored
+              # The test's CA is also among the system's certificates.
+              def delivered(path):
+                  bundle = alpha.succeed(f"nsenter --target {app} --mount cat {path}")
+                  return bundle.startswith(system) and bundle[len(system):].strip() == certificate
+
+              retry(lambda _: delivered("/etc/ssl/certs/ca-certificates.crt"), timeout_seconds=60)
+              for path in ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"]:
+                  assert delivered(path), path
+              alpha.wait_until_succeeds(missing + "[]'", timeout=30)
+
+              # A proposal for a value that has since changed is not stored.
+              propose(None, {"certificates": []})
+              beta.wait_until_succeeds("journalctl -u idr-mesh-agent.service --grep 'outdated proposal for ca'", timeout=60)
+              assert json.loads(beta.succeed(f"cat {shared}.json")) == first
+
+              propose(first["revision"], {"certificates": []})
+              beta.wait_until_succeeds(f"test $(jq '.value.certificates | length' {shared}.json) = 0", timeout=60)
+              alpha.wait_until_succeeds(same_as_system, timeout=60)
+              assert alpha.succeed("systemctl show app.service --property=MainPID --value").strip() == app
+
+              # Certificates of a value that the workload no longer trusts, as
+              # after it was removed from its configuration while the workload
+              # was stopped, are gone when it starts.
+              record = "/run/idr-mesh-apply/app/shared.json"
+              fixture = "${../../devshell/checks/fixtures/etcd/ca.pem}"
+              alpha.succeed(
+                  "systemctl stop app.service",
+                  f"jq -c --rawfile pem {fixture} '.state.recordTrusted += [{{trustedOwner: \"333333333333\", trustedName: \"removed\", trustedCertificates: [$pem]}}]' {record} > /run/shared.json",
+                  f"mv /run/shared.json {record}",
+                  f"cat /etc/ssl/certs/ca-certificates.crt {fixture} > {files('alpha')}/certs/ca-certificates.crt",
+                  "systemctl start app.service",
+              )
+              app = alpha.succeed("systemctl show app.service --property=MainPID --value").strip()
+              alpha.succeed(f"cmp <(nsenter --target {app} --mount cat /etc/ssl/certs/ca-certificates.crt) /etc/ssl/certs/ca-certificates.crt")
+
+          with subtest("workloads read the values of their service and of the peers they read"):
+              beta_id = instances["beta"]["id"]
+              app = alpha.succeed("systemctl show app.service --property=MainPID --value").strip()
+              alpha.succeed("jq -e .services.app.reload /etc/idr-mesh/services.json", "rm -f /run/mesh-test-reloaded")
+              propose(None, "hello", name="greeting")
+              greeting = f"/run/idr-mesh/shared/{beta_id}/greeting.json"
+
+              def read(machine, path):
+                  # As an unprivileged user inside the workload.
+                  return machine.succeed(inside(f"setpriv --reuid 65534 --regid 65534 --clear-groups cat {path}").replace("--net -- ", "-- "))
+
+              for machine in [alpha, beta]:
+                  machine.wait_until_succeeds(inside(f"test -e {greeting}").replace("--net -- ", "-- "), timeout=60)
+                  assert json.loads(read(machine, greeting))["value"] == "hello"
+              # alpha's app only trusts the certificates of ca, and has no file of it.
+              alpha.fail(inside(f"test -e /run/idr-mesh/shared/{beta_id}/ca.json").replace("--net -- ", "-- "))
+              beta.succeed(inside(f"test -e /run/idr-mesh/shared/{beta_id}/ca.json").replace("--net -- ", "-- "))
+              # alpha's app, which can reload, reloads for the new value.
+              alpha.wait_until_succeeds("test -e /run/mesh-test-reloaded", timeout=30)
+              assert alpha.succeed("systemctl show app.service --property=MainPID --value").strip() == app
+
+              # A change while the workload starts reloads it once it runs.
+              stored = f"{files('alpha')}/values/{beta_id}/greeting.json"
+              revision = json.loads(alpha.succeed(f"cat {stored}"))["revision"]
+              # The start goes on once /run/mesh-test-continue exists.
+              alpha.succeed(
+                  "rm -f /run/mesh-test-continue",
+                  "mkdir -p /run/systemd/system/app.service.d",
+                  "printf '[Service]\\nExecStartPre=${lib.getExe pkgs.bash} -c \"until [ -e /run/mesh-test-continue ]; do ${lib.getExe' pkgs.coreutils "sleep"} 0.2; done\"\\n' > /run/systemd/system/app.service.d/slow.conf",
+                  "systemctl daemon-reload",
+                  "systemctl restart --no-block app.service",
+              )
+              state = "systemctl show app.service --property=ActiveState --value"
+              alpha.wait_until_succeeds(f"test $({state}) = activating", timeout=10)
+              alpha.succeed("rm -f /run/mesh-test-reloaded")
+              propose(revision, "hello again", name="greeting")
+              alpha.wait_until_succeeds(f"grep -q 'hello again' {stored}", timeout=30)
+              assert alpha.succeed(state).strip() == "activating"
+              alpha.succeed("touch /run/mesh-test-continue")
+              alpha.wait_for_unit("app.service")
+              alpha.wait_until_succeeds("test -e /run/mesh-test-reloaded", timeout=30)
+              alpha.succeed("rm -r /run/systemd/system/app.service.d", "systemctl daemon-reload")
+
+          with subtest("a proposal that etcd keeps rejecting shows as pending"):
+              pending = "idr-mesh status | ${lib.getExe pkgs.jq} -e '.workloads.app.pendingProposals == "
+              beta.wait_until_succeeds(pending + "[]'", timeout=30)
+              # Larger than etcd's request limit.
+              beta.succeed(
+                  "head -c 2000000 /dev/zero | tr '\\0' a | ${lib.getExe pkgs.jq} -Rc '{replaces: null, value: .}' | install -m 0640 -g idr-mesh /dev/stdin /run/greeting.json",
+                  f"mv -T /run/greeting.json {proposals}/greeting.json",
+              )
+              beta.wait_until_succeeds("journalctl -u idr-mesh-agent.service --grep 'could not store the proposal for greeting'", timeout=60)
+              beta.succeed(pending + "[\"greeting\"]'")
+              metrics = beta.succeed("idr-mesh metrics /run/mesh-test.prom && cat /run/mesh-test.prom")
+              assert f'idr_mesh_pending_proposals{{workload="app",service="{instances["beta"]["id"]}"}} 1' in metrics, metrics
+              beta.succeed(f"rm {proposals}/greeting.taken")
+              beta.wait_until_succeeds(pending + "[]'", timeout=30)
+
+          with subtest("a failed reload shows until a reload succeeds"):
+              failed = "idr-mesh status | jq -e '.workloads.app.reloadFailed == "
+              alpha.succeed(failed + "false'")
+              alpha.succeed(
+                  "mkdir -p /run/systemd/system/app.service.d",
+                  "printf '[Service]\\nExecReload=\\nExecReload=${lib.getExe' pkgs.coreutils "false"}\\n' > /run/systemd/system/app.service.d/fail.conf",
+                  "systemctl daemon-reload",
+              )
+              alpha.fail("systemctl reload app.service")
+              alpha.succeed(failed + "true'")
+              metrics = alpha.succeed("idr-mesh metrics /run/mesh-test.prom && cat /run/mesh-test.prom")
+              assert f'idr_mesh_reload_failed{{workload="app",service="{instances["alpha"]["id"]}"}} 1' in metrics, metrics
+              alpha.succeed("rm -r /run/systemd/system/app.service.d", "systemctl daemon-reload", "systemctl reload app.service")
+              alpha.succeed(failed + "false'")
+
+          with subtest("a crashed workload shows as inactive until systemd restarts it, and its restarts count"):
+              state = "idr-mesh status | jq -e '.workloads.app | .active == {} and .restarts == {}'"
+              alpha.succeed(state.format("true", 0))
+              alpha.succeed("systemctl kill --signal=SIGKILL app.service")
+              # systemd waits five seconds before it restarts a service.
+              alpha.wait_until_succeeds(state.format("false", 0), timeout=10)
+              alpha.wait_until_succeeds(state.format("true", 1), timeout=30)
+              metrics = alpha.succeed("idr-mesh metrics /run/mesh-test.prom && cat /run/mesh-test.prom")
+              assert f'idr_mesh_workload_restarts_total{{workload="app",service="{instances["alpha"]["id"]}"}} 1' in metrics, metrics
         '';
     });
   };

@@ -13,7 +13,7 @@
   util-linux,
   wireguard-tools,
 }: let
-  haskellPackages = callPackage ./package-set.nix {};
+  haskellPackages = callPackage ../haskell/package-set.nix {};
 in
   haskellPackages.mkDerivation {
     pname = "idr-mesh";
@@ -37,10 +37,12 @@ in
       install -Dm755 dist/build/idr-mesh/idr-mesh "$out/bin/idr-mesh"
       runHook postInstall
     '';
+    setupHaskellDepends = [haskellPackages.idr-agda-setup];
     executableSystemDepends = [acl];
     executableHaskellDepends = with haskellPackages; [
       aeson
       async
+      idr-common
       base
       base64-bytestring
       bytestring
@@ -50,7 +52,6 @@ in
       filepath
       effectful
       effectful-core
-      filelock
       grapesy
       hinotify
       http2

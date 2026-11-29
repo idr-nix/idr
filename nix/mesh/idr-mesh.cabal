@@ -9,8 +9,7 @@ extra-source-files: src/IDR/Mesh/*.agda
 custom-setup
   setup-depends:
     , base
-    , Cabal     >=3.12 && <3.13
-    , filepath
+    , idr-agda-setup
 
 executable idr-mesh
   default-language: GHC2021
@@ -44,7 +43,6 @@ executable idr-mesh
     IDR.Mesh.Etcd.Connection
     IDR.Mesh.Etcd.Effect
     IDR.Mesh.Etcd.Types
-    IDR.Mesh.FileMode
     IDR.Mesh.Health
     IDR.Mesh.Identity
     IDR.Mesh.Instance
@@ -52,20 +50,23 @@ executable idr-mesh
     IDR.Mesh.Instance.Registry
     IDR.Mesh.Inventory
     IDR.Mesh.IP
+    IDR.Mesh.Link
     IDR.Mesh.Namespace
     IDR.Mesh.Netd
     IDR.Mesh.Netd.Server
+    IDR.Mesh.Netd.Shared
     IDR.Mesh.Netns
     IDR.Mesh.PeerData
     IDR.Mesh.Peers
     IDR.Mesh.Port
     IDR.Mesh.Probe
-    IDR.Mesh.Process
+    IDR.Mesh.Proposals
     IDR.Mesh.PSK
     IDR.Mesh.PSK.Keys
     IDR.Mesh.PSK.Secret
     IDR.Mesh.PublicKey
     IDR.Mesh.Publish
+    IDR.Mesh.Sharing
     IDR.Mesh.SocketActivation
     IDR.Mesh.Status
     IDR.Mesh.WireGuard
@@ -91,11 +92,11 @@ executable idr-mesh
     , directory
     , effectful
     , effectful-core
-    , filelock
     , filepath
     , grapesy
     , hinotify
     , http2
+    , idr-common
     , iproute
     , memory
     , network

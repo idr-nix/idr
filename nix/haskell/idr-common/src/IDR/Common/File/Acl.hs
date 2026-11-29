@@ -1,4 +1,4 @@
-module IDR.Mesh.FileMode (setAccessMode) where
+module IDR.Common.File.Acl (setAccessMode) where
 
 import Control.Exception (bracket)
 import Control.Monad (unless, void, when)

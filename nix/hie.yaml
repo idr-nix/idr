@@ -1,0 +1,8 @@
+cradle:
+  cabal:
+    - path: "haskell/idr-agda-setup"
+      component: "lib:idr-agda-setup"
+    - path: "haskell/idr-common"
+      component: "lib:idr-common"
+    - path: "mesh"
+      component: "exe:idr-mesh"

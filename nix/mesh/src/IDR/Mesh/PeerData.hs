@@ -1,7 +1,9 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 module IDR.Mesh.PeerData
-  ( Settings (settingsId, settingsPeers),
+  ( Settings (settingsId, settingsPrefix, settingsPeers, settingsNames, settingsLinks),
+    Link (..),
+    validName,
     declaredPeers,
     PeerDeclaration,
     pskPath,
@@ -15,6 +17,9 @@ module IDR.Mesh.PeerData
     advertFor,
     Retirement (..),
     Snapshot (..),
+    SharedValue (..),
+    validSharedName,
+    sharedKey,
     parseRegistration,
     parseSnapshot,
     parseScopedSnapshot,
@@ -31,6 +36,7 @@ import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Types (Parser, parseEither, parseMaybe)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -46,10 +52,64 @@ retirementKey :: MeshPrefix -> ServiceId -> InstanceId -> PublicKey -> Text
 retirementKey prefix service ident key =
   servicePrefix prefix service <> "retirements/" <> instanceIdText ident <> "/" <> publicKeyHex key
 
-data Settings = Settings {settingsId :: ServiceId, settingsPeers :: Map ServiceId PeerDeclaration}
+-- A value that a service shares with its peers through etcd. It has no lease,
+-- so it outlives the instances that wrote it.
+sharedKey :: MeshPrefix -> ServiceId -> Text -> Text
+sharedKey prefix service name = servicePrefix prefix service <> "shared/" <> name
+
+-- Lowercase letters, digits and -, starting with a letter or digit.
+validSharedName :: Text -> Bool
+validSharedName name =
+  not (T.null name) && T.length name <= 63 && T.all allowed name && T.head name /= '-'
+  where
+    allowed c = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+
+-- A shared value as etcd holds it, with the revision that last changed it.
+data SharedValue = SharedValue {sharedValue :: Value, sharedRevision :: Revision}
+  deriving (Eq, Show)
+
+data Settings = Settings
+  { settingsId :: ServiceId,
+    -- The prefix of the mesh the service registers in.
+    settingsPrefix :: MeshPrefix,
+    settingsPeers :: Map ServiceId PeerDeclaration,
+    -- The names this workload resolves to each peer service's instances.
+    settingsNames :: Map ServiceId [Text],
+    -- The peer services on this machine in other meshes, which links reach at
+    -- their local instance.
+    settingsLinks :: Map ServiceId Link
+  }
+
+data Link = Link
+  { linkPrefix :: MeshPrefix,
+    linkNames :: [Text],
+    -- The linked workload, and the peer services this one forwards for it.
+    linkWorkload :: Maybe String,
+    linkForwards :: [ServiceId]
+  }
 
 instance FromJSON Settings where
-  parseJSON = withObject "mesh service settings" $ \o -> Settings <$> o .: "id" <*> declaredPeers o
+  parseJSON = withObject "mesh service settings" $ \o -> do
+    links <- o .:? "links" .!= Map.empty :: Parser (Map ServiceId Value)
+    Settings
+      <$> o .: "id"
+      <*> o .: "ipv6Prefix"
+      <*> declaredPeers o
+      <*> declaredNames o
+      <*> traverse linked links
+    where
+      linked = withObject "mesh link declaration" $ \l ->
+        Link
+          <$> l .: "ipv6Prefix"
+          <*> (filter validName <$> l .:? "names" .!= [])
+          <*> l .:? "workload"
+          <*> l .:? "forwards" .!= []
+
+-- Malformed names are left out, without affecting the peer.
+declaredNames :: Object -> Parser (Map ServiceId [Text])
+declaredNames o = Map.map names <$> (o .: "peers" :: Parser (Map ServiceId Value))
+  where
+    names = filter validName . fromMaybe [] . parseMaybe (withObject "mesh peer declaration" (\p -> p .:? "names" .!= []))
 
 declaredPeers :: Object -> Parser (Map ServiceId PeerDeclaration)
 declaredPeers o = o .: "peers"
@@ -93,9 +153,22 @@ data Peer = Peer
     peerPort, peerHealthPort :: Int,
     peerAdverts :: Map ServiceId Advert,
     peerRevision :: Revision,
-    peerPresent :: Bool
+    peerPresent :: Bool,
+    -- By "<service id>/<name>" of a shared value, the SHA-256 fingerprints of
+    -- the certificates in it that the instance relies on.
+    peerReports :: Map Text (Set Text)
   }
   deriving (Eq, Show)
+
+-- A lowercase domain name outside the mesh's own, whose first label may be
+-- the wildcard *.
+validName :: Text -> Bool
+validName name =
+  T.length name <= 253 && length labels >= 2 && all label labels && last labels /= "mesh"
+  where
+    labels = T.splitOn "." (fromMaybe name (T.stripPrefix "*." name))
+    label l = not (T.null l) && T.length l <= 63 && T.all allowed l && T.head l /= '-' && T.last l /= '-'
+    allowed c = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
 
 -- The registration slot a peer occupies.
 peerSlot :: Peer -> (ServiceId, InstanceId)
@@ -117,7 +190,8 @@ instance ToJSON Peer where
         "healthPort" .= peerHealthPort p,
         "peers" .= peerAdverts p,
         "registrationRevision" .= peerRevision p,
-        "registrationPresent" .= peerPresent p
+        "registrationPresent" .= peerPresent p,
+        "reports" .= peerReports p
       ]
 
 data Retirement = Retirement
@@ -146,7 +220,25 @@ data Snapshot = Snapshot
     snapRevision :: Revision,
     snapSelf :: Maybe Peer,
     snapPeers :: [Peer],
-    snapRetirements :: [Retirement]
+    snapRetirements :: [Retirement],
+    -- The shared values this workload follows, of its own service and its peers.
+    snapShared :: Map (ServiceId, Text) SharedValue,
+    -- The watched services that etcd did not let the agent read, whose
+    -- shared values may be missing.
+    snapUnread :: Set ServiceId,
+    -- By name of each value the workload's service shares, the certificates
+    -- that every instance reporting on it relies on: of the service and of
+    -- its peers. Unknown, and left out, while a service cannot be read. Not
+    -- cached.
+    snapRelied :: Map Text (Set Text),
+    -- By name of each value the workload's service shares, the instances, as
+    -- "<service id>/<instance id>", whose report on it lacks its first
+    -- certificate, which the service wants every instance to rely on. Unknown
+    -- like snapRelied. Saved for the status only.
+    snapHoldouts :: Map Text [Text],
+    -- Among the holdouts, those whose report has none of the value's
+    -- certificates. Saved for the status only.
+    snapUnlisted :: Map Text [Text]
   }
   deriving (Eq, Show)
 
@@ -173,7 +265,9 @@ parsePeer service ident address revision present o = do
   health <- o .: "healthPort"
   unless (all (\n -> 1 <= n && n <= 65535) [port, health] && port /= health) $
     fail "Invalid mesh WireGuard or health port"
-  pure (Peer service ident address key addresses port health (remoteAdverts o) revision present)
+  -- Malformed reports count as none.
+  let reports = maybe Map.empty (Map.map Set.fromList) (parseMaybe (.: "reports") o :: Maybe (Map Text [Text]))
+  pure (Peer service ident address key addresses port health (remoteAdverts o) revision present reports)
   where
     ipLiteral value = case parseIP (T.unpack value) of
       Just ip -> pure (T.pack (show ip))
@@ -194,10 +288,14 @@ parseSnapshot prefix = withObject "mesh peer snapshot" $ \o -> do
   unless (unique (map peerPublicKey peers) && unique (map peerAddress peers)) $
     fail "Duplicate public key or address in mesh peer snapshot"
   markers <- o .: "retirements" >>= traverse (cachedRetirement revision)
+  shared <- o .:? "shared" .!= [] >>= traverse (cachedShared revision)
+  unread <- o .:? "unread" .!= []
+  unless (unique (map fst shared)) $
+    fail "Duplicate mesh shared value"
   let markerIdentity r = (retirementServiceId r, retirementInstanceId r, retirementPublicKey r)
   unless (unique (map markerIdentity markers)) $
     fail "Duplicate mesh retirement identity"
-  pure (Snapshot cluster revision self peers markers)
+  pure (Snapshot cluster revision self peers markers (Map.fromList shared) (Set.fromList unread) Map.empty Map.empty Map.empty)
   where
     identity o = do
       service <- o .: "serviceId"
@@ -218,6 +316,12 @@ parseSnapshot prefix = withObject "mesh peer snapshot" $ \o -> do
     cachedRetirement revision = withObject "cached mesh retirement" $ \o -> do
       (service, ident, address) <- identity o
       Retirement service ident address <$> o .: "publicKey" <*> observedAt revision "revision" o
+    cachedShared revision = withObject "cached mesh shared value" $ \o -> do
+      service <- o .: "serviceId"
+      name <- o .: "name"
+      unless (validSharedName name) $ fail "Invalid mesh shared value name"
+      shared <- SharedValue <$> o .: "value" <*> observedAt revision "revision" o
+      pure ((service, name), shared)
 
 parseScopedSnapshot :: MeshPrefix -> PublicKey -> Value -> Parser (Maybe Snapshot)
 parseScopedSnapshot prefix ownKey = withObject "mesh peer snapshot" $ \o -> do

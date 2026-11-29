@@ -6,6 +6,7 @@
   lib,
   options,
   pkgs,
+  utils,
   ...
 }: let
   cfg = config.idr.mesh;
@@ -48,9 +49,8 @@ in {
         description = "Mesh agent";
         wantedBy = ["multi-user.target"];
         requires = ["idr-mesh-agent.socket"];
-        wants = ["network-online.target" "idr-mesh-netd.socket"] ++ meshEtcd.restartTargets;
-        after = ["network-online.target" "idr-mesh-agent.socket" "idr-mesh-netd.socket"] ++ meshEtcd.restartTargets;
-        partOf = meshEtcd.restartTargets;
+        wants = ["network-online.target" "idr-mesh-netd.socket"] ++ meshEtcd.targets;
+        after = ["network-online.target" "idr-mesh-agent.socket" "idr-mesh-netd.socket"] ++ meshEtcd.targets;
         # A changed inventory reloads the agent, which reconciles its workloads.
         reloadTriggers = [config.environment.etc."idr-mesh/services.json".source];
         unitConfig = {
@@ -59,9 +59,10 @@ in {
         };
         serviceConfig = {
           Type = "exec";
-          ExecStart = meshEtcd.command "agent" (
-            [cfg.ipv6Prefix port (toString cfg.etcd.leaseTTLSeconds)]
+          ExecStart = utils.escapeSystemdExecArgs (
+            [meshExe "agent"]
             ++ lib.concatMap (address: ["--public-address" address]) cfg.publicAddresses
+            ++ [port meshEtcd.clusters]
           );
           ExecReload = "${lib.getExe' pkgs.coreutils "kill"} -HUP $MAINPID";
           # A stopped agent holds no registration, however it stopped.
@@ -69,15 +70,17 @@ in {
           Restart = "always";
           RestartSec = "5s";
           DynamicUser = true;
-          SupplementaryGroups = ["idr-mesh"];
+          SupplementaryGroups = ["idr-mesh"] ++ meshEtcd.groups;
           StateDirectory = state;
           StateDirectoryMode = "0700";
           RuntimeDirectory = ["idr-mesh-agent" "idr-mesh-addresses"];
+          # Where root proposes workloads' shared values, in directories that
+          # netd creates, writable for the agent's group.
+          ReadWritePaths = ["-/run/idr-mesh-shared"];
           RuntimeDirectoryMode = "0755";
           # Retained discovery snapshots keep peers usable while etcd is
           # unreachable, also across a stop and start of the agent.
           RuntimeDirectoryPreserve = true;
-          LoadCredential = meshEtcd.credentials;
           CapabilityBoundingSet = "";
           ProtectHome = true;
           UMask = "0077";

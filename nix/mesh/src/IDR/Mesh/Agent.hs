@@ -45,7 +45,7 @@ import IDR.Mesh.Common
   )
 import IDR.Mesh.Converge (Scope (..), Shared (..), converge, snapshotDirectory)
 import IDR.Mesh.Effects
-import IDR.Mesh.Identity (ServiceId)
+import IDR.Mesh.Identity (ServiceId, serviceIdText)
 import IDR.Mesh.Instance qualified as Instance
 import IDR.Mesh.Inventory qualified as Inventory
 import IDR.Mesh.Namespace qualified as NS
@@ -66,7 +66,13 @@ import System.INotify (EventVariety (Delete, MoveIn), addWatch, initINotify, kil
 import System.Posix.Signals (Handler (Catch), installHandler, sigHUP)
 import System.Timeout (timeout)
 
-data Config = Config {registrar :: Instance.Registrar, explicitAddresses :: [IP]}
+-- The health port, the file that lists the etcd clusters, and the addresses to
+-- advertise instead of discovered ones.
+data Config = Config
+  { healthPort :: Int,
+    clustersFile :: FilePath,
+    explicitAddresses :: [IP]
+  }
 
 data Signals = Signals
   { -- Bumped by every event that can change which workloads should run.
@@ -89,6 +95,7 @@ run :: Config -> IO ()
 run config = withActivatedSockets $ \case
   [netlink] -> do
     requireSocket [AF_ROUTE] Raw netlink
+    registrar <- Instance.Registrar (healthPort config) <$> Instance.readClusters (clustersFile config)
     signals <- Signals <$> STM.newTVarIO 0 <*> STM.newTVarIO True
     -- systemd reloads the agent when the inventory changes.
     void $ installHandler sigHUP (Catch (wake signals)) Nothing
@@ -106,7 +113,7 @@ run config = withActivatedSockets $ \case
             . runConcurrent
             . runLog
             . runLocks
-            . runReader (registrar config)
+            . runReader registrar
             . runReader shared
             . runReader signals
     effects $
@@ -297,10 +304,16 @@ registrationOf ::
   (NS.Workload, Instance.Registration, Instance.Published)
 registrationOf advertised (ns, service, status) =
   ( ns,
-    Instance.Registration (declarations service) (Netd.publicKey status),
-    Instance.Published (Netd.port status) grants (fromMaybe [] advertised)
+    Instance.Registration (Inventory.ipv6Prefix service) (declarations service) (Netd.publicKey status),
+    Instance.Published (Netd.port status) grants (fromMaybe [] advertised) reports
   )
   where
+    -- A value that the workload trusts but did not load at its start, as one
+    -- added since, counts as relied on with none of its certificates.
+    reports =
+      Map.union
+        (fromMaybe Map.empty (Netd.reports status))
+        (Map.fromList [(serviceIdText peer <> "/" <> value, []) | (peer, values) <- Map.toList (Inventory.trust service), value <- values])
     -- netd's status can trail a declaration change, so a revoked grant is
     -- never published again.
     grants = Map.restrictKeys (Netd.adverts status) (snd (declarations service))
@@ -310,7 +323,19 @@ scopeOf ::
   (NS.Workload, Scope, Maybe Integer)
 scopeOf (ns, service, status) =
   let (own, peers) = declarations service
-   in (ns, Scope own (Set.toList peers) (Netd.publicKey status), Netd.switchAt status)
+      pairs field = [(peer, value) | (peer, values) <- Map.toList (field service), value <- values]
+      scope =
+        Scope
+          { mesh = Inventory.ipv6Prefix service,
+            own,
+            declared = Set.toList peers,
+            limits = Inventory.maxInstances service,
+            key = Netd.publicKey status,
+            shares = Inventory.shared service,
+            trusts = pairs Inventory.trust,
+            reading = pairs Inventory.reading
+          }
+   in (ns, scope, Netd.switchAt status)
 
 -- The service's ID and its declared peer services.
 declarations :: Inventory.Service -> (ServiceId, Set.Set ServiceId)

@@ -19,10 +19,10 @@ import Data.List (isInfixOf)
 import Data.Maybe (catMaybes, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
+import IDR.Common.Process (callChild)
 import IDR.Mesh.Common (readOptionalFile)
 import IDR.Mesh.Identity (InstanceId, MeshPrefix, ServiceId, meshAddress, meshPrefixText)
 import IDR.Mesh.Namespace qualified as NS
-import IDR.Mesh.Process (callChild)
 import IDR.Mesh.WireGuard (setPrivateKey)
 import Numeric (readHex)
 import System.Exit (ExitCode (..))

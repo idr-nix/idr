@@ -1,7 +1,9 @@
 top: {lib, ...}: {
   imports = top.idr-lib.importApplyAll top [
     ./checks/connectivity.nix
+    ./checks/cut-short.nix
     ./checks/isolation.nix
+    ./checks/link.nix
     ./checks/lifecycle.nix
     ./checks/psk.nix
     ./checks/publish.nix
@@ -14,7 +16,6 @@ top: {lib, ...}: {
   };
 
   perSystem = {
-    config,
     pkgs,
     system,
     ...
@@ -22,25 +23,6 @@ top: {lib, ...}: {
     lib.optionalAttrs (builtins.elem system ["x86_64-linux" "aarch64-linux"]) {
       packages = {
         idr-mesh = pkgs.callPackage ./. {};
-      };
-
-      devshells.default = let
-        haskellPackages = pkgs.callPackage ./package-set.nix {};
-        deps = config.packages.idr-mesh.getCabalDeps;
-      in {
-        packages = [
-          (haskellPackages.ghcWithPackages (_: deps.setupHaskellDepends ++ deps.executableHaskellDepends))
-          pkgs.haskellPackages.haskell-language-server
-          # HLS loads the package with cabal, whose custom setup runs agda.
-          pkgs.cabal-install
-          (lib.getBin pkgs.haskellPackages.Agda)
-        ];
-        env = [
-          {
-            name = "LIBRARY_PATH";
-            prefix = lib.makeLibraryPath deps.executableSystemDepends;
-          }
-        ];
       };
     };
 }

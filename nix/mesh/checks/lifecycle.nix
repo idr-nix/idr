@@ -66,6 +66,13 @@ top: {lib, ...}: {
               users = lib.mkForce derived.users;
             };
           };
+          # The mesh's units that workloads require change, as an update of
+          # nixpkgs changes their store paths. The namespace's unit holds none.
+          updated-units.configuration.systemd.services = {
+            "idr-mesh-publish@".environment.IDR_MESH_TEST = "updated";
+            "idr-mesh-dns-link@app".environment.IDR_MESH_TEST = "updated";
+            idr-mesh-dns-netns.environment.IDR_MESH_TEST = "updated";
+          };
           revoke.configuration.system.services = lib.mkForce {
             app = client "222222222222" ["333333333333"];
             inherit replica;
@@ -226,6 +233,11 @@ top: {lib, ...}: {
                   )
               retry(settled, timeout_seconds=60)
               metrics = "/var/lib/node-exporter-textfile/idr-mesh.prom"
+              # The metrics unit can ask systemd for the reload result.
+              alpha.wait_until_succeeds(
+                  f"grep -Fx 'idr_mesh_reload_failed{{workload=\"app\",service=\"222222222222\"}} 0' {metrics}",
+                  timeout=60,
+              )
               alpha.wait_until_succeeds(
                   f"grep -Fx 'idr_mesh_workload_registered{{workload=\"app\",service=\"222222222222\"}} 1' {metrics}",
                   timeout=60,
@@ -289,6 +301,17 @@ top: {lib, ...}: {
               expect_clean_state(alpha, ["app", "replica"])
               expect_clean_state(beta, ["app", "keeper"])
 
+          with subtest("a changed unit that workloads require reloads, and the workloads keep running"):
+              units = ["app", "replica", "idr-mesh-netns@app", "idr-mesh-netns@replica", "idr-mesh-dns-link@app", "idr-mesh-publish@app", "idr-mesh-dns-netns"]
+              invocations = {unit: invocation(alpha, unit) for unit in units}
+              deploy(alpha, "updated-units")
+              for unit in units:
+                  assert invocation(alpha, unit) == invocations[unit], unit
+              # Either instance of the service answers.
+              assert alpha.succeed(request("beta")).strip() in ["beta", "replica"]
+              # The links were applied again in place.
+              alpha.succeed("journalctl -u idr-mesh-dns-link@app.service --grep Reload")
+
           with subtest("drop a stopped instance from its peers and give it its address back when it starts"):
               stopped = registration(beta)
               replica = registration(alpha, "replica")["address"]
@@ -324,8 +347,12 @@ top: {lib, ...}: {
               )
               beta.wait_until_succeeds(present + "false")
               assert beta.succeed(request("alpha")).strip() == "alpha"
+              beta.succeed("idr-mesh status | jq -e '.workloads.app.deniedServices == [\"222222222222\"]'")
+              metrics = beta.succeed("idr-mesh metrics /run/mesh-test.prom && cat /run/mesh-test.prom")
+              assert 'idr_mesh_denied_services{workload="app",service="333333333333"} 1' in metrics, metrics
               alpha.succeed("/run/booted-system/bin/switch-to-configuration test", timeout=180)
               beta.wait_until_succeeds(present + "true", timeout=60)
+              beta.succeed("idr-mesh status | jq -e '.workloads.app.deniedServices == []'")
               assert beta.succeed(request("alpha")).strip() == "alpha"
 
           with subtest("apply one-sided revocation on both peers without restarting unrelated traffic"):
@@ -450,11 +477,18 @@ top: {lib, ...}: {
               )
               def caught_up(_):
                   current = json.loads(alpha.succeed(admin + "endpoint status --write-out=json"))[0]["Status"]["header"]["revision"]
-                  return all(
-                      json.loads(machine.succeed("cat /run/idr-mesh-agent/peers/app.json"))["state"]["revision"] <= current
+                  revisions = {
+                      machine.name: json.loads(machine.succeed("cat /run/idr-mesh-agent/peers/app.json"))["state"]["revision"]
                       for machine in [alpha, beta]
-                  )
-              retry(caught_up, timeout_seconds=90)
+                  }
+                  print(f"etcd at revision {current}, snapshots at {revisions}")
+                  return all(revision <= current for revision in revisions.values())
+              try:
+                  retry(caught_up, timeout_seconds=90)
+              except Exception:
+                  for machine in [alpha, beta]:
+                      machine.execute("journalctl --unit=idr-mesh-agent.service --since=-3min --output=short-monotonic >&2; idr-mesh status >&2")
+                  raise
               wait_records(3, timeout=90)
               expect_response(alpha, "beta", "beta")
               expect_response(beta, "555555555555", "alpha")

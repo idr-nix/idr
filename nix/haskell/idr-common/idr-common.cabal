@@ -1,0 +1,35 @@
+cabal-version: 3.0
+name:          idr-common
+version:       0.1.0.0
+build-type:    Simple
+license:       MIT
+synopsis:      Code that idr's Haskell programs share
+
+library
+  default-language: GHC2021
+  ghc-options:      -Wall -Werror=incomplete-patterns
+  hs-source-dirs:   src
+  exposed-modules:
+    IDR.Common.Certificate
+    IDR.Common.File
+    IDR.Common.Log
+    IDR.Common.MeshValue
+    IDR.Common.Process
+    IDR.Common.State
+
+  other-modules:    IDR.Common.File.Acl
+  extra-libraries:  acl
+  build-depends:
+    , aeson
+    , async
+    , base
+    , base64-bytestring
+    , bytestring
+    , crypton
+    , crypton-x509
+    , directory
+    , filepath
+    , process
+    , random
+    , text
+    , unix
