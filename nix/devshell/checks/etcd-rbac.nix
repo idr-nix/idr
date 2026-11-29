@@ -1,9 +1,22 @@
 top: {lib, ...}: {
-  perSystem = {pkgs, ...}: {
+  perSystem = {pkgs, ...}: let
+    # A renewal of gamma's certificate, from another CA so that the served
+    # certificate tells the two apart.
+    renewed = pkgs.runCommand "etcd-rbac-renewed-certificate" {nativeBuildInputs = [pkgs.openssl];} ''
+      mkdir $out
+      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+        -subj /CN=etcd-gamma.example.test -addext subjectAltName=DNS:etcd-gamma.example.test \
+        -keyout $out/key.pem -out $out/cert.pem
+    '';
+  in {
     checks.etcd-rbac = pkgs.testers.runNixOSTest {
       imports = [(lib.modules.importApply ./etcd-auth-fixture.nix {inherit top;})];
       name = "etcd-rbac";
-      nodes.alpha = {config, ...}: let
+      nodes.alpha = {
+        config,
+        pkgs,
+        ...
+      }: let
         updatedRBAC = {
           endpoints = map (name: {domain = "etcd-${name}.example.test";}) ["alpha" "beta" "gamma"];
           caCert = ./fixtures/etcd/ca.pem;
@@ -23,6 +36,12 @@ top: {lib, ...}: {
       in {
         # Generation switching registers its closure in the guest store.
         virtualisation.writableStore = true;
+        # A new root password, as a secret reference.
+        systemd.tmpfiles.rules = [
+          "d /run/etcd-rbac-test 0750 root root -"
+          "C /run/etcd-rbac-test/root-password 0440 root root - ${pkgs.writeText "root-password" "public-test-root-rotated"}"
+        ];
+        systemd.targets.etcd-rbac-test-secrets = {};
         idr.etcd.clusters.main.rbac = {
           roles.monitor.permissions = [{target = "/status";}];
           users.monitor = {
@@ -36,9 +55,24 @@ top: {lib, ...}: {
             idr.etcd.clusters.main.rbac = lib.mkForce updatedRBAC;
             idr.secrets-source.application-password.sopsFile = lib.mkForce ./fixtures/etcd/updated.enc.json;
           };
+          root.configuration = {
+            idr.etcd.clusters.main.rbac = lib.mkForce (updatedRBAC
+              // {
+                rootPassword = {
+                  path = "/run/etcd-rbac-test/root-password";
+                  group = "root";
+                  reloadTarget = "etcd-rbac-test-secrets.target";
+                  restartTarget = "etcd-rbac-test-secrets.target";
+                };
+              });
+            idr.secrets-source.application-password.sopsFile = lib.mkForce ./fixtures/etcd/updated.enc.json;
+          };
         };
       };
-      testScript = ''
+      nodes.gamma = {pkgs, ...}: {environment.systemPackages = [pkgs.openssl];};
+      testScript = {nodes, ...}: let
+        secret = name: nodes.gamma.idr.secrets.${name}.path;
+      in ''
         import json
 
         start_all()
@@ -105,6 +139,30 @@ top: {lib, ...}: {
             assert alpha.succeed(f"systemctl show {controller} --property=FragmentPath --value").strip() == old_unit
             assert alpha.succeed(f"systemctl show {controller} --property=InvocationID --value").strip() != old_invocation
             assert json.loads(alpha.succeed(admin + "user get root --write-out=json"))["roles"] == ["root"]
+
+        with subtest("change the root password from the one that last worked"):
+            alpha.succeed("/run/booted-system/specialisation/root/bin/switch-to-configuration test", timeout=180)
+            rotated = "etcdctl --user=root:public-test-root-rotated "
+            alpha.wait_until_succeeds(rotated + "user list")
+            alpha.fail(admin + "user list")
+            alpha.wait_for_unit(controller)
+            assert alpha.succeed(new_application + "get /application/message --print-value-only").strip() == "initial"
+
+        with subtest("a renewed member certificate applies without restarting etcd"):
+            member = "idr-etcd-main@gamma.service"
+            invocation = gamma.succeed(f"systemctl show {member} --property=InvocationID --value")
+            gamma.succeed(
+                "cat ${renewed}/cert.pem > \"$(readlink -f ${secret "gamma-cert"})\"",
+                "cat ${renewed}/key.pem > \"$(readlink -f ${secret "gamma-cert-key"})\"",
+            )
+            fingerprint = "openssl x509 -noout -fingerprint -sha256"
+            expected = gamma.succeed(f"{fingerprint} -in ${renewed}/cert.pem").strip()
+            served = (
+                "openssl s_client -connect etcd-gamma.example.test:2379 -servername etcd-gamma.example.test"
+                f" </dev/null 2>/dev/null | {fingerprint}"
+            )
+            gamma.wait_until_succeeds(f"test \"$({served})\" = '{expected}'", timeout=30)
+            assert gamma.succeed(f"systemctl show {member} --property=InvocationID --value") == invocation
       '';
     };
   };
