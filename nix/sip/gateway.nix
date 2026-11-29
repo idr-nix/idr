@@ -888,13 +888,14 @@ in {
     };
     drainLimit = mkOption {
       type = types.nullOr types.ints.positive;
-      default = null;
-      example = 86400;
+      default = 86400;
+      example = 3600;
       description = ''
         Seconds for which a replaced Kamailio keeps serving the connections
         of phones, browsers and providers that it had; then it stops, and
         they connect to the new one. It stops earlier once they have closed.
-        A deployment does not wait for it. `null` sets no limit.
+        A deployment does not wait for it. A day by default, twice the longest
+        call, so that one that hangs frees its place too. `null` sets no limit.
       '';
     };
     replicas.psk = mkOption {
