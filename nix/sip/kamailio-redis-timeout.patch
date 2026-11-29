@@ -1,0 +1,21 @@
+--- a/src/modules/db_redis/redis_connection.c
++++ b/src/modules/db_redis/redis_connection.c
+@@ -304,6 +304,8 @@
+ 				con->id->url.s, con->con->errstr);
+ 		goto err;
+ 	}
++	/* A command that the server does not answer fails after the same time. */
++	redisSetTimeout(con->con, tv);
+ #ifdef WITH_SSL
+ 	if(ssl) {
+ 		redisInitiateSSLWithContext(con->con, ssl);
+@@ -670,7 +672,8 @@
+ 				redisFree(con->con);
+ 				con->con = NULL;
+ 			}
+-			return ret;
++			/* Its caller must not go on with the connection that is gone. */
++			return -1;
+ 		}
+ 		ret = redisAppendCommandArgv(con->con, argc, (const char **)argv, NULL);
+ 	}

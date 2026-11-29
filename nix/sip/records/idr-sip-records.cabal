@@ -1,0 +1,24 @@
+cabal-version: 3.0
+name:          idr-sip-records
+version:       0.1.0.0
+build-type:    Simple
+license:       MIT
+synopsis:      A SIP gateway's records of calls
+
+executable idr-sip-records
+  default-language:   GHC2021
+  default-extensions: OverloadedStrings
+  ghc-options:        -Wall -Werror=incomplete-patterns -threaded -rtsopts
+  hs-source-dirs:     app src
+  main-is:            Main.hs
+  other-modules:      IDR.Sip.Records
+  build-depends:
+    , aeson
+    , base
+    , bytestring
+    , directory
+    , filepath
+    , idr-common
+    , process
+    , time
+    , unix

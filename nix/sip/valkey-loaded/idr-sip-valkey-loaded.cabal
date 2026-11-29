@@ -1,0 +1,17 @@
+cabal-version: 3.0
+name:          idr-sip-valkey-loaded
+version:       0.1.0.0
+build-type:    Simple
+license:       MIT
+synopsis:      Removes Valkey's snapshot once Valkey has loaded it
+
+executable idr-sip-valkey-loaded
+  default-language: GHC2021
+  ghc-options:      -Wall -Werror=incomplete-patterns -threaded
+  hs-source-dirs:   app
+  main-is:          Main.hs
+  build-depends:
+    , base
+    , directory
+    , hedis
+    , time

@@ -1,0 +1,31 @@
+cabal-version: 3.0
+name:          idr-sip-common
+version:       0.1.0.0
+build-type:    Simple
+license:       MIT
+synopsis:      What the programs of a SIP gateway share
+
+common shared
+  default-language:   GHC2021
+  default-extensions:
+    LambdaCase
+    OverloadedStrings
+
+  ghc-options:        -Wall -Werror=incomplete-patterns
+  build-depends:
+    , base
+    , bytestring
+    , idr-common
+
+library
+  import:          shared
+  hs-source-dirs:  src
+  exposed-modules:
+    IDR.Sip.Network
+    IDR.Sip.Valkey
+
+  build-depends:
+    , aeson
+    , hedis
+    , process
+    , text

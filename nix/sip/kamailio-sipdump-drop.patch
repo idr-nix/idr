@@ -1,0 +1,24 @@
+--- a/src/modules/sipdump/sipdump_mod.c
++++ b/src/modules/sipdump/sipdump_mod.c
+@@ -365,7 +365,8 @@
+ 	sipdump_event_data = sdi;
+ 
+ 	if(sipdump_event_route_idx >= 0) {
+-		run_top_route(event_rt.rlist[sipdump_event_route_idx], fmsg, 0);
++		/* Its drop() is in this context, which the result checks. */
++		run_top_route(event_rt.rlist[sipdump_event_route_idx], fmsg, &ctx);
+ 	} else {
+ 		keng = sr_kemi_eng_get();
+ 		if(keng != NULL) {
+@@ -498,7 +499,10 @@
+ 	isd.dst_port = (int)su_getport(&evp->dst->to);
+ 
+ 	if(sipdump_mode & SIPDUMP_MODE_EVROUTE) {
+-		sipdump_event_route(&isd);
++		if(sipdump_event_route(&isd) == DROP_R_F) {
++			/* drop() used in event_route - all done */
++			return 0;
++		}
+ 	}
+ 
+ 	if(!(sipdump_mode & (SIPDUMP_MODE_WTEXT | SIPDUMP_MODE_WPCAP))) {

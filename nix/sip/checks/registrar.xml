@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<!-- A provider's registrar: it challenges each registration, and accepts it
+     with the gateway's credentials for ten minutes. -->
+<scenario name="registrar">
+  <recv request="REGISTER" />
+  <send>
+    <![CDATA[
+      SIP/2.0 401 Unauthorized
+      [last_Via:]
+      [last_From:]
+      [last_To:];tag=[pid]SIPpTag01[call_number]
+      [last_Call-ID:]
+      [last_CSeq:]
+      WWW-Authenticate: Digest realm="registrar.test", nonce="5d1e0c7a9b3f[call_number]", algorithm=MD5
+      Content-Length: 0
+    ]]>
+  </send>
+  <recv request="REGISTER">
+    <action>
+      <verifyauth assign_to="authorized" username="gateway-reg" password="reg-secret" />
+    </action>
+  </recv>
+  <nop test="authorized" next="accept" />
+  <nop>
+    <action>
+      <exec int_cmd="stop_now" />
+    </action>
+  </nop>
+  <label id="accept" />
+  <send>
+    <![CDATA[
+      SIP/2.0 200 OK
+      [last_Via:]
+      [last_From:]
+      [last_To:]
+      [last_Call-ID:]
+      [last_CSeq:]
+      [last_Contact:]
+      Expires: 600
+      Content-Length: 0
+    ]]>
+  </send>
+</scenario>

@@ -1,0 +1,437 @@
+## SIP gateways
+
+A SIP gateway connects applications on the [service mesh](../mesh/README.md)
+to SIP trunks and to phones on the internet. The gateway runs Kamailio for SIP
+signaling and rtpengine for media relay in a single mesh workload.
+The application and the phone or trunk can use different SIP transports,
+media encryption settings and IP versions. When needed, rtpengine can
+transcode supported audio codecs, convert between DTMF events and in-band
+tones, and bridge T.38 and audio fax.
+
+In the application’s service configuration, import `inputs.idr.modules.service.sip`.
+Give each SIP gateway a name under `idr.sip.gateways`. In each entry,
+set the mesh ID and PSK of the gateway service and list its trunks and client groups.
+
+```nix
+# nix/machine/voice-1/configuration.nix
+top: {...}: let
+  inherit (top) inputs;
+in {
+  # ...
+  config = {
+    # ...
+    system.services.voice = {
+      imports = [inputs.idr.modules.service.sip];
+      idr.mesh.id = "aaaaaaaaaaaa";
+      idr.sip.transport = "tcp";
+
+      idr.sip.gateways.main = {
+        id = "bbbbbbbbbbbb"; # Mesh ID of the gateway service.
+        psk = {sopsFile = ./gateway-psk.enc.json; key = "psk";};
+        trunks.provider = {
+          host = "sip.provider.example";
+          numbers = ["+4930123456"];
+          sources = ["203.0.113.0/27"];
+          authentication = {
+            username = "account";
+            password = {sopsFile = ./provider.enc.json; key = "password";};
+          };
+        };
+        clients.office = {
+          domain = "sip.example.com";
+          sources = ["198.51.100.0/24"];
+        };
+      };
+    };
+  };
+}
+```
+
+For each application the gateway serves, import that application’s
+`idr.sip.gateways.<name>.module` into the gateway service. Here, `voice` declares
+this gateway as `main`, so the gateway imports `voice`’s `idr.sip.gateways.main.module`.
+
+```nix
+# nix/machine/gateway-1/configuration.nix
+top: {...}: {
+  # ...
+  config = {
+    # ...
+    system.services.gateway = {
+      imports = [
+        top.self.nixosConfigurations.voice-1.config.system.services.voice.idr.sip.gateways.main.module
+      ];
+      idr.mesh.id = "bbbbbbbbbbbb";
+    };
+  };
+}
+```
+
+For outbound calls, `voice` uses the provider’s usual SIP URI,
+`sip:<number>@sip.provider.example`. Inside `voice`, the service mesh
+resolves `sip.provider.example` to the gateway.
+
+If `voice` places a call with `1001` as the user in its SIP `From` header, the
+provider sees `sip:1001@sip.provider.example`. On a call from `voice` to an
+office phone, the phone sees `sip:1001@sip.example.com`.
+
+Configure the provider to send calls for `+4930123456` to the gateway, which
+forwards them to `voice`.
+
+For the office phones, point `sip.example.com` to the gateway in the DNS they
+use. Calls from those phones to `sip:<user>@sip.example.com` then reach `voice`.
+
+For each new inbound call, the gateway chooses the healthy `voice` instance with
+the lowest ratio of active calls to [mesh weight](../mesh/README.md#workload-details).
+
+### Applications
+
+The application-wide settings below can also be set under `idr.sip.gateways.<name>`
+for an individual gateway. For example, `idr.sip.gateways.main.recording = true;`
+enables recording for this application’s calls through `main`. If a gateway
+overrides `transport` and no port is set explicitly, the port follows that
+gateway’s transport.
+
+| Option | Purpose |
+|---|---|
+| `idr.sip.port`, `idr.sip.transport` | Port and transport the gateway uses to reach the application over the mesh. The transport defaults to `"udp"`. The port defaults to `5060` for `"udp"` or `"tcp"` and `5061` for `"tls"`. |
+| `idr.sip.addresses` | Where the gateway sends media to the application. `"announced"` (default) uses the addresses the application advertises in SDP. Use `"source"` if those addresses are unreachable over the mesh. It uses the source IP of the application’s SIP messages and is the default when `idr.mesh.ipv4Placeholder = true`. |
+| `idr.sip.mediaEncryption`, `idr.sip.codecs`, `idr.sip.t38` | Between the application and the gateway, audio defaults to plain RTP over the WireGuard mesh. The codec list is unrestricted by default, and T.38 fax is disabled. Each trunk or client group configures media encryption separately. |
+| `idr.sip.authentication` | Credentials the gateway uses to answer SIP Digest challenges from the application. By default, the gateway forwards authentication challenges to the caller. For phones authenticating to the gateway, see [Clients](#clients). |
+| `idr.sip.health` | By default, the gateway checks each application instance with SIP `OPTIONS`. To use HTTP, set `idr.sip.health = { port = 8080; path = "/health"; };`. An HTTP `200` marks the instance ready to receive calls. |
+| `idr.sip.pings` | By default, the gateway sends SIP `OPTIONS` to the application during an active call. Set to `false` if the application ignores these requests or replies `481` even while the call is active. |
+| `idr.sip.maxCalls` | Each gateway instance limits concurrent calls for the application. It counts inbound and outbound calls across all application instances, trunks and client groups. At the limit, it rejects new calls with `503`. Calls to configured emergency numbers still go through and count toward the limit. The default is `null` (unlimited). |
+| `idr.sip.recording` | Set to `true` to [record audio](#records) for the application’s calls. The default is `false`. A trunk can still enable recording for its own calls. |
+| `idr.sip.gateways.<name>.id`, `idr.sip.gateways.<name>.psk` | Set `id` to the gateway service’s `idr.mesh.id`. Set `psk` to a [secret source](../secrets/README.md#secret-references-or-sources) for the WireGuard preshared key that both services use. |
+| `idr.sip.gateways.<name>.trunks.<trunk>`, `idr.sip.gateways.<name>.clients.<group>` | Define the [SIP trunks](#trunks) and [client groups](#clients) that connect to the application through this gateway. |
+| `idr.sip.gateways.<name>.module` | Import this generated module into the gateway service. It adds the application as a mesh peer and configures the gateway to serve the application’s trunks and client groups. |
+
+The gateway rejects application SDP that uses ICE. With `"announced"`, media
+addresses must also belong to the application’s mesh network. If an
+application sends an offer that violates either rule in a SIP request, the
+gateway replies `488 Not Acceptable Here`.
+
+### Trunks
+
+| Option | Purpose |
+|---|---|
+| `host` | Hostname or IP address of the provider’s SIP server. |
+| `transport` | SIP transport between the gateway and the provider. Defaults to `"udp"` and also accepts `"tcp"` or `"tls"`. With `"tls"`, the gateway verifies the provider’s certificate against `host` on outbound connections and requires TLS for inbound calls from this provider. |
+| `port` | Defaults to `5060` for UDP or TCP and `5061` for TLS. Set to `null` to discover the provider’s servers and ports through DNS SRV records. If a server gives no reply or returns `503`, the gateway tries the next available target. |
+| `domain` | Domain the application dials in `sip:<number>@<domain>` to send a call through this trunk. Defaults to `host`. Set `domain` explicitly when `host` is an IP address. |
+| `direction` | Defaults to `"both"`. Set to `"inbound"` for calls from the provider to the application only, or `"outbound"` for calls from the application to the provider only. |
+| `numbers` | Called numbers this trunk routes to the application. List exact numbers or prefixes ending in `*`, such as `"+4930123*"`. Among trunks matching the same inbound source, the gateway tries an exact number first, then the longest matching prefix. A trunk with `numbers = [];` (the default) receives the remaining calls from that source. |
+| `outboundNumbers` | Numbers the application may dial or transfer calls to through this trunk. Use exact numbers or prefixes ending in `*`, such as `"+4930*"`. The default `[]` allows any number. Configured emergency numbers are always allowed. |
+| `maxCalls` | Maximum concurrent calls through this trunk per gateway instance, counting inbound and outbound calls together. The default `null` sets no trunk limit. When either the trunk or application limit is reached, new calls receive `503`. Calls to configured emergency numbers still go through and count toward both limits. |
+| `calledNumber` | SIP field the gateway reads to match an inbound call against `numbers`. The default is `"requestUri"` (Request-URI), or `"to"` (`To` header) when `registration` is configured. Use `"pCalledPartyId"` if the provider sends the number in `P-Called-Party-ID`. The application receives the selected number in the Request-URI. |
+| `sources` | IP addresses or CIDR ranges the provider may send SIP from. With the default `[]`, a registered trunk accepts calls to its registered contact from any source IP. For an unregistered trunk, the gateway matches the source IP against the addresses of `host` and, when `port = null`, its DNS SRV targets. |
+| `authentication` | By default, the gateway forwards the provider’s authentication challenges to the application. Set `username` and `password` for the gateway to answer SIP Digest challenges on outbound calls. Optionally set `realm` to restrict the credentials to that realm. |
+| `registration` | If the provider requires registration for incoming calls, set `registration = {};` to register at `host` using the trunk’s `authentication` credentials. Set `registration.authentication` if the registrar requires different credentials. One gateway instance maintains the registration at a time, and another takes over if it stops. Registration is disabled by default. |
+| `fromUser` | Set this if the provider requires its account name in the `From` header of outbound calls. The gateway sends `sip:<fromUser>@<host>` in `From` and puts the application’s caller identity in `P-Asserted-Identity`. By default, the gateway keeps the user from the application’s `From` header. |
+| `callerId` | Without `fromUser`, the gateway sends the caller identity in `From` (`"from"`, the default). Set `"both"` if the provider also requires `P-Asserted-Identity`. With `fromUser` set, `"pai"` is automatic and required. The gateway builds the caller URI `sip:<caller>@<host>` from the user in the application’s `From` header and discards identity headers supplied by the application. |
+| `mediaEncryption` | Audio encryption between the gateway and the provider. The default `["none"]` uses plain RTP. `"sdes"` uses SRTP with keys in SDP, and `"dtls"` uses DTLS-SRTP. The gateway accepts any listed method from the provider and offers its first choice. For example, `["sdes" "none"]` offers SRTP but allows the provider to answer with plain RTP. |
+| `codecs` | Audio codecs the provider accepts, listed by SDP name, for example `["PCMA" "PCMU"]`. Defaults to the application’s codec setting. The gateway passes through offered codecs that both sides accept. If the offer contains no common codec, the gateway can transcode supported formats when `idr.sip.gateway.transcoding` is enabled (the default). |
+| `t38` | Set to `true` if the provider accepts T.38 fax. With the default `false`, the gateway converts a T.38 offer from the application to audio fax for the provider. The T.38 stream itself is unencrypted regardless of `mediaEncryption`. |
+| `dtmf` | By default (`"rfc4733"`), the provider sends and receives keypad digits as RTP `telephone-event` events. Set `"inband"` if the provider requires tones in the audio. The gateway converts between those tones and the application’s events in both directions. This requires `idr.sip.gateway.transcoding` and a shared audio codec the gateway can transcode, such as G.711, G.722 or Opus. |
+| `pings` | By default, the gateway sends SIP `OPTIONS` to the provider during an active call. Set to `false` if the provider ignores these requests or replies `481` even while the call is active. |
+| `checks` | For outbound calls with `port = null`, the gateway periodically sends SIP `OPTIONS` to each DNS SRV target. Any SIP reply counts. The gateway skips targets marked down unless all are down, in which case it tries them in turn. `idr.sip.gateway.trunkChecks` sets the interval and failure threshold. Checks are enabled by default. Set to `false` if the provider asks you to avoid `OPTIONS` outside calls. |
+| `recording` | Set to `true` to [record audio](#records) for calls through this trunk. With the default `false`, the gateway records these calls only if recording is enabled for the application. |
+
+With `outboundNumbers` set to a nonempty list, the gateway returns `403` if the
+application dials or transfers a call to a disallowed number, or if the `To`
+header differs from the number dialed. If the application redirects an
+incoming call from the provider, the gateway returns `480` to the provider.
+
+### Clients
+
+A client group defines how phones and softphones reach an application through
+the gateway. Its `domain` is the domain in the SIP addresses those phones dial.
+For example, a phone in the `office` group can dial `sip:1001@sip.example.com`.
+
+Set `users` to the names or numbers at this domain that should route to the
+application. For example, `users = ["1001" "support"];` routes calls to
+`sip:1001@sip.example.com` and `sip:support@sip.example.com`. With the
+default `users = [];`, the group handles any destination at this domain that
+no other group lists.
+
+Client groups support the same `sources`, `mediaEncryption`, `codecs`, `dtmf`,
+`t38`, `pings` and `maxCalls` settings described under [Trunks](#trunks). On
+each gateway instance, `maxCalls` limits concurrent calls across all phones in
+the group.
+
+By default, phones can use UDP, TCP or TLS if the gateway offers that transport.
+Set `transports` to choose which ones the group accepts. Include `"wss"`
+explicitly to allow secure WebSocket connections.
+
+Browser calls use DTLS-SRTP for media, so each group that enables `"wss"`
+must include `"dtls"` in `mediaEncryption`.
+
+Set `origins` to the web origins that host your browser phones, for example
+`["https://phone.example.com"]`. The gateway accepts WebSocket connections from
+any origin listed by any of its WSS groups. If any WSS group leaves `origins`
+empty (the default), the gateway accepts connections from any origin.
+
+Define phone accounts under `authentication.users` to enable SIP Digest
+authentication. For each account, set either `password` or `ha1` (the MD5
+hash of `username:realm:password`). When `alice` authenticates and places a
+call, the gateway sends `P-Asserted-Identity: <sip:alice@sip.example.com>` to
+the application.
+
+To let phones authenticate with an access token over TLS or WSS, set
+`authentication.oidc.issuer` to your OpenID Connect issuer URL and
+`authentication.oidc.audience` to the expected token audience. The gateway reads
+the SIP username from the token’s `sip_identity` claim. Set
+`authentication.oidc.userClaim` if your provider uses a different claim.
+[RFC 8898](https://www.rfc-editor.org/rfc/rfc8898.html)
+
+By default, phones authenticated with SIP Digest or an access token can
+register with the gateway. Set `registration = false` to disable registration
+for this group. Once a phone registers, the application can call it at
+`sip:<user>@<domain>`. In the example below,
+`authentication.users.alice.numbers = ["1001"];` lets the application reach
+Alice’s phone at either `sip:alice@sip.example.com` or `sip:1001@sip.example.com`.
+
+```nix
+# nix/machine/voice-1/configuration.nix
+top: {...}: {
+  # ...
+  config = {
+    # ...
+    system.services.voice = {
+      # ...
+      idr.sip.gateways.main = {
+        # ...
+        clients.office = {
+          domain = "sip.example.com";
+          sources = ["198.51.100.0/24"];
+          authentication.users.alice = {
+            password = {sopsFile = ./phones.enc.json; key = "alice";};
+            numbers = ["1001"];
+          };
+        };
+      };
+    };
+  };
+}
+```
+
+### The gateway
+
+| Option | Purpose |
+|---|---|
+| `idr.sip.gateway.udp.port`, `idr.sip.gateway.tcp.port` | The gateway listens for public SIP traffic on port `5060` over both UDP and TCP by default. Set either port to `null` to disable that listener. |
+| `idr.sip.gateway.tls.certificates` | Map each gateway certificate’s name to its JSON SOPS file, for example `{"tls-sip" = ./certs.enc.json;}`. Adding a certificate enables public SIP over TLS. Trunks using `"tls"` also require this setting. The gateway verifies the provider’s certificate using the system’s trusted CAs. |
+| `idr.sip.gateway.tls.port` | Public port for SIP over TLS. Defaults to `5061` when at least one gateway certificate is configured. |
+| `idr.sip.gateway.wss.port` | Public port for SIP signaling over secure WebSocket (WSS). Set a port, for example `8443`, to enable the listener. It uses `idr.sip.gateway.tls.certificates`. The default `null` disables it. |
+| `idr.sip.gateway.mediaPorts.from`, `idr.sip.gateway.mediaPorts.to` | UDP port range the gateway uses to relay media. Defaults to `20000` through `29999`, inclusive. A typical audio call uses four ports, one for RTP and one for RTCP on each side of the call. |
+| `idr.sip.gateway.kamailioPorts.from` | First of 80 consecutive ports Kamailio uses internally. The default range is `64919` through `64998`. Choose a range clear of the gateway’s public SIP and media ports and the mesh SIP ports `5060` and `5061`. Changing this setting restarts Kamailio. |
+| `idr.sip.gateway.transcoding` | Enabled by default. If the caller offers no audio codec both sides accept, rtpengine can convert between supported codecs. Set to `false` to require a common audio codec. Trunks and client groups using `dtmf = "inband"` require transcoding. |
+| `idr.sip.gateway.protection.requestsPerSecond` | SIP request rate limit per source IP. Defaults to `30` requests per second. The gateway drops excess requests. |
+| `idr.sip.gateway.protection.authFailures` | Number of wrong passwords for known users from one source IP within ten minutes that triggers a ban. Defaults to `5`. |
+| `idr.sip.gateway.protection.banTime` | Duration of an authentication ban, in seconds. Defaults to `3600` (one hour). |
+| `idr.sip.gateway.emergencyNumbers` | List of exact emergency numbers, empty by default. The Request-URI and `To` header must contain the same listed number. These calls bypass `maxCalls` and the trunk’s `outboundNumbers` restrictions, and still count toward call limits. |
+| `idr.sip.gateway.trunkChecks.interval`, `idr.sip.gateway.trunkChecks.failures` | For outbound trunks with DNS SRV checks enabled, `interval` sets the time between SIP `OPTIONS` probes (default `30` seconds). After `failures` consecutive unanswered probes (default `2`), the gateway marks the target down. Any SIP reply to a later probe marks it up again. |
+| `idr.sip.gateway.drainLimit` | Maximum time in seconds that the old Kamailio process serves existing connections after a deployment starts its replacement. When the limit expires, the old process stops and closes any remaining connections. The default `null` lets connections drain without a deadline. |
+| `idr.sip.gateway.replicas.psk` | If the same gateway runs on several machines, give its instances the same WireGuard preshared key to share phone registrations. A call arriving at any instance can then reach a phone through the instance where it registered. With the default `null`, each instance knows only its own registrations. The key can be a [secret reference or source](../secrets/README.md#secret-references-or-sources). |
+| `idr.sip.gateway.cdrs`, `idr.sip.gateway.captures`, `idr.sip.gateway.recordings` | `cdrs` configures call detail records. `captures` configures packet captures of SIP signaling and, optionally, media. `recordings` configures audio files for calls recorded by an application or trunk. See [Records](#records). |
+| `idr.sip.gateway.packages.kamailio`, `idr.sip.gateway.packages.rtpengine`, `idr.sip.gateway.packages.valkey` | Override the packages used by the gateway. The defaults are IDR’s builds of Kamailio and rtpengine, and `pkgs.valkey` from Nixpkgs. Valkey stores active call state so rtpengine can restore calls after a restart. |
+
+The gateway exempts addresses in a trunk’s `sources` from rate limiting and
+authentication bans. For trunks with neither `sources` nor `registration`,
+it exempts the addresses resolved from `host`, including DNS SRV targets
+when `port = null`.
+
+Phones can still place emergency calls from a rate-limited or banned IP. The
+group’s authentication requirements still apply. If authentication fails
+while the IP is banned, the gateway blocks new emergency calls from that IP for
+the rest of the ban.
+
+The gateway publishes a SIP listener only when at least one trunk or client
+group uses its transport. It opens that listener to the combined `sources` of
+those trunks and groups. If any of them leaves `sources` empty, the listener
+is open to every source IP. The UDP media port range is open to every source IP.
+
+At startup, the gateway uses the first public IPv4 address and the first public
+IPv6 address that the service mesh reports for the host. If the mesh reports
+only one address family, the gateway uses that family alone.
+
+The gateway silently drops incoming SIP requests that it cannot associate with
+a configured trunk or client group.
+
+By default, the gateway sends a SIP `OPTIONS` request to each side of an active
+call every 30 seconds. If two consecutive requests to the same side time out
+or receive a `481` response, the gateway sends `BYE` to both sides.
+
+Even with `pings` disabled, the gateway sends `BYE` to both sides if neither
+sends media for one minute. For calls on hold, that timeout is one hour.
+
+### Records
+
+The gateway stores call detail records in `cdrs/`, packet captures in
+`captures/`, and audio recordings in `recordings/`, all under
+`/var/lib/idr-sip-<unit>/`. For the `gateway` service in this example, that
+directory is `/var/lib/idr-sip-gateway/`.
+
+This example uploads completed call detail records to the `voice-records`
+S3 bucket and keeps SIP packet captures on `gateway-1`.
+
+```nix
+# nix/machine/gateway-1/configuration.nix
+top: {...}: {
+  # ...
+  config = {
+    # ...
+    system.services.gateway = {
+      # ...
+      idr.sip.gateway = {
+        cdrs = {
+          enable = true;
+          s3 = {
+            endpoint = "https://s3.eu-central-1.amazonaws.com";
+            region = "eu-central-1";
+            bucket = "voice-records";
+            prefix = "cdrs/";
+            accessKeyId = "AKIAIOSFODNN7EXAMPLE";
+            secretAccessKey = {sopsFile = ./s3.enc.json; key = "secret";};
+          };
+        };
+        captures.enable = true;
+      };
+    };
+  };
+}
+```
+
+| Option | Purpose |
+|---|---|
+| `cdrs.enable` | Write a call detail record when a forwarded call ends, including calls that go unanswered. Each record is one line of JSON. Calls the gateway rejects before forwarding have no record. Disabled by default. |
+| `captures.enable`, `captures.media` | Set `captures.enable = true` to write SIP messages to pcap files. Messages are readable even when the connection uses TLS or WSS. Set `captures.media = true` to also capture media packets in separate files. Both options default to `false`. SIP captures can contain credentials and bearer tokens, so restrict access to the files and their S3 bucket. |
+| `cdrs.rotation`, `captures.rotation` | Set how often the gateway starts a new CDR file or packet capture file, respectively. Each interval defaults to `3600` seconds (one hour). |
+| `recordings.fileName` | Path template for audio recordings, relative to `recordings/` and without the file extension. Defaults to `%Y-%m-%d/%H%M%S-%{party}-%c-%t`. |
+| `recordings.format` | Audio file format. Defaults to `"wav"`. Set to `"mp3"` for MP3 recordings. |
+| `cdrs.s3`, `captures.s3`, `recordings.s3` | Upload completed files of this kind to an existing S3 bucket. Set `endpoint`, `bucket`, `accessKeyId` (a string), and `secretAccessKey` (a [secret reference or source](../secrets/README.md#secret-references-or-sources)). `region` defaults to `"us-east-1"` and `prefix` to `""`. The example above stores CDR files under `cdrs/gateway-1/gateway/` in the `voice-records` bucket. |
+
+Uploads require IDR’s systemd NixOS module and use the host’s network.
+Every 30 seconds, the uploader checks for completed files. CDR and capture
+files become eligible one rotation interval plus 15 seconds after their last
+change. Finalized audio recordings are eligible on the next run.
+
+After a successful upload, the gateway removes the local file. Failed uploads
+are retried while the file remains on disk, even if collection has been
+disabled and S3 is still configured. If free space falls below
+`idr.sip.gateway.keepFree`, the gateway may delete the oldest completed files
+before they reach S3.
+
+**Call detail record fields**
+
+| Fields | Meaning |
+|---|---|
+| `callId`, `gateway`, `application` | SIP Call-ID, gateway hostname, and application mesh ID. |
+| `direction`, `caller`, `called` | `inbound` or `outbound`, the caller, and the destination dialed. |
+| `trunk`, `clients`, `user` | Trunk name or client-group name. For a phone call, `user` identifies the phone account when known. |
+| `start`, `answer`, `end`, `duration` | Unix timestamps in seconds. `duration` counts seconds from answer to end. For an unanswered call, `answer` is `null` and `duration` is `0`. |
+| `status` | `200` for an answered call. For an unanswered call, the final SIP status returned to the caller. |
+| `endedBy`, `reason` | `endedBy` is `public`, `application`, or `gateway`. `reason` is `bye`, `cancel`, `rejected`, `pings`, `media`, or `timeout`. |
+
+**Recording files**
+
+The first audio channel contains the trunk or phone side of the call. The
+second contains the application side. If rtpengine or the recording daemon
+is replaced during a call, the recording continues in a new file.
+
+- `%Y`, `%m`, `%d`, `%H`, `%M`, and `%S` use the recording’s UTC start
+  time. `%c` is the SIP Call-ID and `%t` is `mix`. Every template must
+  include `%H`, `%M`, `%S`, `%c`, and `%t`.
+- `%{application}` is the application mesh ID, `%{party}` is the trunk or
+  client group, and `%{direction}` is `inbound` or `outbound`. `%{caller}`
+  and `%{called}` are the calling and dialed numbers.
+- Use `/` to create subdirectories. Combine `%c`, `%{caller}`, or
+  `%{called}` with other text in the same path component, for example
+  `call-%c`. If the Call-ID or numbers would make a generated filename
+  exceed 255 bytes, the gateway returns SIP `400`. Emergency calls continue
+  without recording.
+
+### Monitoring
+
+The gateway refreshes `/run/idr-sip-<unit>/status.json` about every ten seconds.
+For each application instance, `applications` shows its health and active call
+count. `registrations` shows whether provider accounts are registered, and
+`trunks` shows which checked servers are responding. `bannedAddresses` counts
+banned IPs. After a deployment, `kamailio.generations` shows which Kamailio
+process is current and which are still draining.
+
+When `idr.mesh.metrics.textfileDirectory` is set, the mesh copies the gateway’s
+Prometheus metrics into that directory as `idr-service-<unit>.prom`. For
+`system.services.gateway` on `gateway-1`, the file is `idr-service-gateway.prom` and
+each series has the label `gateway="gateway"`. See
+[mesh monitoring](../mesh/README.md#monitoring) for the node exporter configuration.
+
+Use the following expressions in Prometheus alerting rules. For example, set
+`for: 5m` to fire an alert only after its condition has held for five minutes.
+
+- `idr_sip_up == 0` means the current Kamailio process failed its local
+  status check.
+- `time() - idr_sip_status_time_seconds > 120` means the latest gateway status
+  is more than two minutes old.
+- `absent(idr_sip_up{instance="<instance>", gateway="gateway"})` detects a missing
+  series for the example `gateway` service. Replace `<instance>` with the node
+  exporter target’s `instance` label.
+- `idr_sip_instances_healthy == 0` means this gateway instance sees no healthy
+  instance of the application identified by the `application` label. New
+  calls to that application through this gateway receive `503 Service Unavailable`.
+- `max by (gateway, account, registrar) (idr_sip_registration_registered) == 0`
+  means no reporting replica has an accepted registration for that account at
+  that registrar. A registration on any one replica is sufficient.
+- `idr_sip_trunk_servers_down > 0` means this gateway instance has marked at
+  least one of the trunk’s DNS SRV targets down after unanswered SIP
+  `OPTIONS` probes. New outbound calls skip those targets unless all are
+  marked down, in which case the gateway tries them in turn.
+- `idr_sip_kamailio_up == 0` means a Kamailio process failed the
+  supervisor’s status check. Use the `slot` and `state` labels to identify
+  the affected process and see whether it is current or draining.
+- `idr_sip_kamailio_shared_memory_used_bytes / idr_sip_kamailio_shared_memory_bytes > 0.8`
+  means a Kamailio process is using more than 80% of its shared memory.
+  Check whether usage continues to rise. If the current process exhausts
+  shared memory and starts failing calls, restart the gateway service.
+- `idr_sip_records_oldest_seconds{upload="true"} > 3600` means at least one
+  file has remained on the gateway for more than an hour since it became
+  eligible for S3 upload. The `kind` label identifies whether it is a CDR
+  file, packet capture, or audio recording.
+- `time() - idr_sip_records_deleted_time_seconds < 3600 or
+  increase(idr_sip_records_deleted_total[1h]) > 0` means the gateway deleted
+  completed files in the past hour to maintain `idr.sip.gateway.keepFree`. Some
+  files may have been deleted before reaching S3. Check the gateway service log
+  for their paths.
+
+### Deployments
+
+The gateway can reload routing rules for applications, trunks and client groups
+while it is running. For example, adding a number to an existing trunk’s
+`numbers` list takes effect for new calls without restarting Kamailio.
+
+The gateway starts a replacement Kamailio process alongside the running one
+when a deployment changes the Kamailio package, its SIP routing script, or
+a startup setting such as `idr.sip.gateway.protection.banTime`.
+The replacement accepts new SIP connections. The old process continues
+serving existing public connections until they close or
+`idr.sip.gateway.drainLimit` expires. At that point it closes any remaining
+connections, and clients can reconnect to the replacement. During the
+Kamailio switch, rtpengine continues carrying media for active calls.
+
+If the replacement fails to start, the current Kamailio process keeps
+serving calls. The gateway waits five minutes before retrying the same
+Kamailio configuration. Deploying a corrected configuration lets it try
+again sooner.
+
+When a deployment changes the rtpengine package or `idr.sip.gateway.mediaPorts`,
+the gateway starts a replacement rtpengine before stopping the old process.
+Active calls keep their existing media ports. New calls use the configured
+port range.
+
+A full rtpengine restart interrupts media while the process starts and
+restores active calls from Valkey.
+
+Replacing or restarting rtpengine interrupts media for active browser calls
+because rtpengine restores the call without its ICE session state. The browser
+stops sending media on the old path 30 seconds after its last successful
+consent check.

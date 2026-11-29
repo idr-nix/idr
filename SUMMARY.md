@@ -32,6 +32,7 @@
 - [Service mesh](./nix/mesh/README.md)
   - [Mesh operations](./docs/mesh-operations.md)
 - [Envoy](./nix/envoy/README.md)
+- [SIP gateways](./nix/sip/README.md)
 
 # Module options
 - [nixos](docs/generated/nixos-options.md)

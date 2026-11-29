@@ -1,0 +1,72 @@
+cabal-version:      3.0
+name:               idr-sip-supervisor
+version:            0.1.0.0
+build-type:         Custom
+license:            MIT
+synopsis:           Runs a SIP gateway's Kamailio, and keeps its data current
+extra-source-files: src/IDR/Sip/*.agda
+
+custom-setup
+  setup-depends:
+    , base
+    , idr-agda-setup
+
+executable idr-sip-supervisor
+  default-language:   GHC2021
+  default-extensions:
+    LambdaCase
+    OverloadedStrings
+
+  ghc-options:        -Wall -Werror=incomplete-patterns -threaded -rtsopts
+  hs-source-dirs:     app src
+  main-is:            Main.hs
+  autogen-modules:
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.IDR.Sip.Foreign
+    MAlonzo.Code.IDR.Sip.Kernel
+    MAlonzo.RTE
+
+  other-modules:
+    IDR.Sip.Supervisor.Base
+    IDR.Sip.Supervisor.Config
+    IDR.Sip.Supervisor.Gateway
+    IDR.Sip.Supervisor.Generations
+    IDR.Sip.Supervisor.Lookup
+    IDR.Sip.Supervisor.Oidc
+    IDR.Sip.Supervisor.Render
+    IDR.Sip.Supervisor.Rpc
+    IDR.Sip.Supervisor.Run
+    IDR.Sip.Supervisor.Secrets
+    IDR.Sip.Supervisor.Status
+    IDR.Sip.Supervisor.Switch
+    IDR.Sip.Types
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.IDR.Sip.Foreign
+    MAlonzo.Code.IDR.Sip.Kernel
+    MAlonzo.RTE
+
+  build-depends:
+    , aeson
+    , async
+    , base
+    , base64-bytestring
+    , bytestring
+    , containers
+    , crypton
+    , directory
+    , disk-free-space
+    , dns
+    , filepath
+    , http-client
+    , http-types
+    , idr-common
+    , idr-sip-common
+    , process
+    , scientific
+    , text
+    , time
+    , unix

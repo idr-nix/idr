@@ -1,0 +1,96 @@
+--- a/src/modules/tls/tls_server.c
++++ b/src/modules/tls/tls_server.c
+@@ -29,6 +29,7 @@
+ #include <poll.h>
+ #include <openssl/err.h>
+ #include <openssl/ssl.h>
++#include <openssl/x509v3.h>
+ #include "../../core/dprint.h"
+ #include "../../core/ip_addr.h"
+ #include "../../core/mem/shm_mem.h"
+@@ -277,6 +278,7 @@
+ 	struct tls_extra_data *data = 0;
+ 	tls_domains_cfg_t *cfg;
+ 	enum tls_conn_states state;
++	int missing = 0;
+ 	str *sname = NULL;
+ 	str *srvid = NULL;
+ 
+@@ -313,6 +315,8 @@
+ 		srvid = tls_get_connect_server_id(c);
+ 		dom = tls_lookup_cfg(cfg, TLS_DOMAIN_CLI, &c->rcv.dst_ip,
+ 				c->rcv.dst_port, sname, srvid);
++		/* A profile asked for that is not there. */
++		missing = srvid != NULL && srvid->len > 0 && (dom->type & TLS_DOMAIN_DEF);
+ 		ksr_tls_set_connect_server_id(NULL);
+ 	}
+ 	if(unlikely(c->state < 0)) {
+@@ -354,6 +358,21 @@
+ 		goto error;
+ 	}
+ 
++	/* A connection that asks for a profile that is not there does not go
++	 * on with the default one, which checks nothing. */
++	if(missing) {
++		LM_ERR("the TLS profile that the connection asks for is not there\n");
++		SSL_free(data->ssl);
++		BIO_free(data->rwbio);
++		goto error;
++	}
++
++	/* A verified outbound connection without a server name of its own,
++	 * as of a request that tm makes itself, takes its profile's. */
++	if(state == S_TLS_CONNECTING && dom->verify_cert > 0
++			&& (sname == NULL || sname->len <= 0) && dom->server_name.len > 0)
++		sname = &dom->server_name;
++
+ #ifndef OPENSSL_NO_TLSEXT
+ 	if(sname != NULL) {
+ 		if(!SSL_set_tlsext_host_name(data->ssl, sname->s)) {
+@@ -367,6 +386,31 @@
+ 	}
+ #endif
+ 
++	/* A verified outbound connection also checks that the server's
++	 * certificate is for the connection's server name, during the
++	 * handshake, as the verify_server_name profile attribute of later
++	 * Kamailio versions does. */
++	if(state == S_TLS_CONNECTING && dom->verify_cert > 0) {
++		char name[256];
++		if(sname == NULL || sname->len <= 0
++				|| (size_t)sname->len >= sizeof(name)) {
++			LM_ERR("no server name to verify the certificate of\n");
++			SSL_free(data->ssl);
++			BIO_free(data->rwbio);
++			goto error;
++		}
++		memcpy(name, sname->s, sname->len);
++		name[sname->len] = '\0';
++		SSL_set_hostflags(data->ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
++		if(!X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(data->ssl), name)
++				&& !SSL_set1_host(data->ssl, name)) {
++			LM_ERR("cannot verify the certificate of %s\n", name);
++			SSL_free(data->ssl);
++			BIO_free(data->rwbio);
++			goto error;
++		}
++	}
++
+ #if OPENSSL_VERSION_NUMBER < 0x010100000L
+ #ifdef TLS_KSSL_WORKAROUND
+ 	/* if needed apply workaround for openssl bug #1467 */
+@@ -874,6 +918,14 @@
+ 
+ 	dom_str = get_tls_domain_str(NULL /* to use XAVPs only */, ip, port);
+ 	STR_SET(dom, dom_str);
++	/* A connection that checks no certificate may take any connection to
++	 * the address, as to a client over the one that it opened; a verified
++	 * one only those of its own profile, and one that asks for a profile
++	 * that is not there none. */
++	if(strcmp(dom_str, "TLSc<default>") == 0) {
++		str *srvid = tls_get_connect_server_id(NULL);
++		return srvid == NULL || srvid->len <= 0;
++	}
+ 
+ 	return STR_EQ(tls_c->dom, dom);
+ }

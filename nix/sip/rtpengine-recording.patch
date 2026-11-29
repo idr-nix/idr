@@ -1,0 +1,284 @@
+--- a/daemon/recording.c
++++ b/daemon/recording.c
+@@ -13,6 +13,8 @@
+ #include <unistd.h>
+ #include <assert.h>
+ #include <stdarg.h>
++#include <stddef.h>
++#include <sys/socket.h>
+ 
+ #include "call.h"
+ #include "main.h"
+@@ -153,6 +155,11 @@
+ // Global file reference to the spool directory.
+ static char *spooldir = NULL;
+ 
++// Without the kernel module, the recording daemon takes each stream's
++// packets on an abstract Unix datagram socket, named after the call's random
++// tag and the stream, in the network namespace that both share.
++static int proc_socket_fd = -1;
++
+ const struct recording_method *selected_recording_method;
+ static const struct rec_pcap_format *rec_pcap_format;
+ 
+@@ -210,6 +217,8 @@
+ 		ilog(LOG_ERR, "Please run `mkdir %s` and start rtpengine again.", spooldir);
+ 		exit(-1);
+ 	}
++
++	proc_socket_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+ }
+ 
+ static int check_create_dir(const char *dir, const char *desc, mode_t creat_mode) {
+@@ -945,16 +954,16 @@
+ 	struct recording *recording = call->recording;
+ 
+ 	recording->proc.call_idx = UNINIT_IDX;
+-	if (!kernel.is_open) {
+-		ilog(LOG_WARN, "Call recording through /proc interface requested, but kernel table not open");
+-		return;
+-	}
+-	recording->proc.call_idx = kernel_add_call(call->recording_meta_prefix.s);
+-	if (recording->proc.call_idx == UNINIT_IDX) {
+-		ilog(LOG_ERR, "Failed to add call to kernel recording interface: %s", strerror(errno));
+-		return;
++	// Without the kernel module, the streams go to sockets of the recording
++	// daemon instead.
++	if (kernel.is_open) {
++		recording->proc.call_idx = kernel_add_call(call->recording_meta_prefix.s);
++		if (recording->proc.call_idx == UNINIT_IDX) {
++			ilog(LOG_ERR, "Failed to add call to kernel recording interface: %s", strerror(errno));
++			return;
++		}
++		ilog(LOG_DEBUG, "kernel call idx is %u", recording->proc.call_idx);
+ 	}
+-	ilog(LOG_DEBUG, "kernel call idx is %u", recording->proc.call_idx);
+ 
+ 	recording->proc.meta_filepath = file_path_str(call->recording_meta_prefix.s, "/", ".meta");
+ 	unlink(recording->proc.meta_filepath); // start fresh XXX good idea?
+@@ -986,8 +995,6 @@
+ 
+ static void finish_proc(call_t *call, bool discard) {
+ 	struct recording *recording = call->recording;
+-	if (!kernel.is_open)
+-		return;
+ 	if (recording->proc.call_idx != UNINIT_IDX) {
+ 		kernel_del_call(recording->proc.call_idx);
+ 		recording->proc.call_idx = UNINIT_IDX;
+@@ -995,7 +1002,10 @@
+ 	for (__auto_type l = call->streams.head; l; l = l->next) {
+ 		struct packet_stream *ps = l->data;
+ 		ps->recording.proc.stream_idx = UNINIT_IDX;
++		g_clear_pointer(&ps->recording.proc.socket, g_free);
+ 	}
++	if (!recording->proc.meta_filepath)
++		return;
+ 
+ 	const char *unlink_fn = recording->proc.meta_filepath;
+ 	g_autoptr(char) discard_fn = NULL;
+@@ -1020,6 +1030,21 @@
+ 
+ static void init_stream_proc(struct packet_stream *stream) {
+ 	stream->recording.proc.stream_idx = UNINIT_IDX;
++	stream->recording.proc.socket = NULL;
++}
++
++static socklen_t proc_socket_len(const struct sockaddr_un *sun) {
++	return offsetof(struct sockaddr_un, sun_path) + 1 + strlen(sun->sun_path + 1);
++}
++
++static unsigned int proc_socket_stream(struct packet_stream *stream, const char *name) {
++	struct sockaddr_un *sun = g_new0(struct sockaddr_un, 1);
++	sun->sun_family = AF_UNIX;
++	snprintf(sun->sun_path + 1, sizeof(sun->sun_path) - 1, "rtpengine/%s/%s",
++			stream->call->recording_random_tag.s, name);
++	g_free(stream->recording.proc.socket);
++	stream->recording.proc.socket = sun;
++	return 0;
+ }
+ 
+ static void setup_stream_proc(struct packet_stream *stream) {
+@@ -1034,7 +1059,7 @@
+ 
+ 	if (!recording)
+ 		return;
+-	if (!kernel.is_open)
++	if (!recording->proc.meta_filepath)
+ 		return;
+ 	if (stream->recording.proc.stream_idx != UNINIT_IDX)
+ 		return;
+@@ -1067,7 +1092,10 @@
+ 			ml->unique_id, media->index, stream->component,
+ 			(PS_ISSET(stream, RTCP) && !PS_ISSET(stream, RTP)) ? "RTCP" : "RTP",
+ 			stream->unique_id);
+-	stream->recording.proc.stream_idx = kernel_add_intercept_stream(recording->proc.call_idx, buf);
++	if (kernel.is_open)
++		stream->recording.proc.stream_idx = kernel_add_intercept_stream(recording->proc.call_idx, buf);
++	else
++		stream->recording.proc.stream_idx = proc_socket_stream(stream, buf);
+ 	if (stream->recording.proc.stream_idx == UNINIT_IDX) {
+ 		ilog(LOG_ERR, "Failed to add stream to kernel recording interface: %s", strerror(errno));
+ 		return;
+@@ -1130,6 +1158,17 @@
+ 	cmd->packet.stream_idx = stream->recording.proc.stream_idx;
+ 
+ 	unsigned int pkt_len = fake_ip_header(cmd->packet.data, mp, s);
++
++	if (!kernel.is_open) {
++		// A stream that the recording daemon does not take, or not fast
++		// enough, loses the packet.
++		if (stream->recording.proc.socket && proc_socket_fd != -1)
++			sendto(proc_socket_fd, cmd->packet.data, pkt_len, MSG_DONTWAIT,
++					(struct sockaddr *) stream->recording.proc.socket,
++					proc_socket_len(stream->recording.proc.socket));
++		return;
++	}
++
+ 	pkt_len += sizeof(*cmd);
+ 
+ 	int ret = write(kernel.fd, pkt, pkt_len);
+--- a/include/recording.h
++++ b/include/recording.h
+@@ -10,6 +10,7 @@
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #include <netinet/in.h>
++#include <sys/un.h>
+ #include <pcap.h>
+ 
+ #include "str.h"
+@@ -42,6 +43,8 @@
+ };
+ struct recording_stream_proc {
+ 	unsigned int stream_idx;
++	// Without the kernel module: the recording daemon's socket of the stream.
++	struct sockaddr_un *socket;
+ };
+ 
+ struct recording {
+--- a/recording-daemon/inotify.c
++++ b/recording-daemon/inotify.c
+@@ -4,6 +4,8 @@
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <unistd.h>
++#include <string.h>
++#include <dirent.h>
+ #include "log.h"
+ #include "main.h"
+ #include "epoll.h"
+@@ -69,6 +71,19 @@
+ 	if (ret == -1)
+ 		die_errno("inotify_add_watch failed");
+ 
++	// Calls that were recorded before the daemon started, as when it
++	// restarted: their recordings go on.
++	DIR *dir = opendir(spool_dir);
++	if (dir) {
++		struct dirent *ent;
++		while ((ent = readdir(dir))) {
++			size_t len = strlen(ent->d_name);
++			if (len > 5 && !strcmp(ent->d_name + len - 5, ".meta"))
++				metafile_change(ent->d_name);
++		}
++		closedir(dir);
++	}
++
+ 	if (epoll_add(inotify_fd, EPOLLIN, &inotify_handler))
+ 		die_errno("failed to add inotify_fd to epoll");
+ }
+--- a/recording-daemon/output.c
++++ b/recording-daemon/output.c
+@@ -668,12 +668,21 @@
+ }
+ 
+ 
++// What the file holds is on disk before anyone learns of it.
++static bool output_flush(output_t *output) {
++	if (!output->fp || !fflush(output->fp))
++		return true;
++	ilog(LOG_ERR, "Failed to write output media file '%s%s%s': %s",
++			FMT_M(output->filename ?: ""), strerror(errno));
++	return false;
++}
++
+ void output_close(metafile_t *mf, output_t *output, tag_t *tag, bool discard) {
+ 	if (!output)
+ 		return;
+ 	bool do_delete = !(output_storage & OUTPUT_STORAGE_FILE);
+ 	if (!discard) {
+-		if (output_shutdown(output)) {
++		if (output_shutdown(output) && output_flush(output)) {
+ 			db_close_stream(output);
+ 			notify_push_output(output, mf, tag);
+ 			s3_store(output, mf);
+@@ -698,12 +707,13 @@
+ 	g_clear_pointer(&output->file_path, g_free);
+ 	g_clear_pointer(&output->file_name, g_free);
+ 	g_clear_pointer(&output->filename, g_free);
+-	g_clear_pointer(&output->iobuf, g_free);
+ 	if (output->membuf)
+ 		g_string_free(output->membuf, TRUE);
+ 	obj_release(output->content);
+ 	if (output->fp)
+ 		fclose(output->fp);
++	// The stream's buffer, which fclose() may still write from.
++	g_clear_pointer(&output->iobuf, g_free);
+ 	sink_close(&output->sink);
+ 	g_free(output);
+ }
+--- a/recording-daemon/stream.c
++++ b/recording-daemon/stream.c
+@@ -4,6 +4,9 @@
+ #include <unistd.h>
+ #include <limits.h>
+ #include <fcntl.h>
++#include <stddef.h>
++#include <sys/socket.h>
++#include <sys/un.h>
+ #include <libavcodec/avcodec.h>
+ #include "metafile.h"
+ #include "epoll.h"
+@@ -123,13 +126,35 @@
+ 
+ 	stream->name = g_string_chunk_insert(mf->gsc, name);
+ 
+-	char fnbuf[PATH_MAX];
+-	snprintf(fnbuf, sizeof(fnbuf), "/proc/rtpengine/%u/calls/%s/%s", ktable, mf->parent, name);
+-
+-	stream->fd = open(fnbuf, O_RDONLY | O_NONBLOCK);
+-	if (stream->fd == -1) {
+-		ilog(LOG_ERR, "Failed to open kernel stream %s: %s", fnbuf, strerror(errno));
+-		return;
++	if (ktable < 0) {
++		// rtpengine without its kernel module, as with table -1, sends the
++		// stream's packets to an abstract Unix datagram socket named after
++		// the call's random tag and the stream.
++		struct sockaddr_un sun = {.sun_family = AF_UNIX};
++		snprintf(sun.sun_path + 1, sizeof(sun.sun_path) - 1, "rtpengine/%s/%s",
++				mf->random_tag ? mf->random_tag : "", name);
++		stream->fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++		if (stream->fd != -1 && bind(stream->fd, (struct sockaddr *) &sun,
++				offsetof(struct sockaddr_un, sun_path) + 1 + strlen(sun.sun_path + 1))) {
++			int saved = errno;
++			close(stream->fd);
++			stream->fd = -1;
++			errno = saved;
++		}
++		if (stream->fd == -1) {
++			ilog(LOG_ERR, "Failed to open the socket of stream %s: %s", name, strerror(errno));
++			return;
++		}
++	}
++	else {
++		char fnbuf[PATH_MAX];
++		snprintf(fnbuf, sizeof(fnbuf), "/proc/rtpengine/%u/calls/%s/%s", ktable, mf->parent, name);
++
++		stream->fd = open(fnbuf, O_RDONLY | O_NONBLOCK);
++		if (stream->fd == -1) {
++			ilog(LOG_ERR, "Failed to open kernel stream %s: %s", fnbuf, strerror(errno));
++			return;
++		}
+ 	}
+ 
+ 	// add to epoll

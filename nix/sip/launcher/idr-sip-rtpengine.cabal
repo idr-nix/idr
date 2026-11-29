@@ -1,0 +1,53 @@
+cabal-version:      3.0
+name:               idr-sip-rtpengine
+version:            0.1.0.0
+build-type:         Custom
+license:            MIT
+synopsis:
+  Runs a SIP gateway's rtpengine, and hands its calls over to a new one
+
+extra-source-files: src/IDR/Sip/Rtpengine/*.agda
+
+custom-setup
+  setup-depends:
+    , base
+    , idr-agda-setup
+
+executable idr-sip-rtpengine
+  default-language:   GHC2021
+  default-extensions: OverloadedStrings
+  ghc-options:        -Wall -Werror=incomplete-patterns -threaded -rtsopts
+  hs-source-dirs:     app src
+  main-is:            Main.hs
+  autogen-modules:
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Builtin.Nat
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.IDR.Sip.Rtpengine.Foreign
+    MAlonzo.Code.IDR.Sip.Rtpengine.Kernel
+    MAlonzo.RTE
+
+  other-modules:
+    IDR.Sip.Rtpengine
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Builtin.Nat
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.IDR.Sip.Rtpengine.Foreign
+    MAlonzo.Code.IDR.Sip.Rtpengine.Kernel
+    MAlonzo.RTE
+
+  build-depends:
+    , aeson
+    , base
+    , bytestring
+    , directory
+    , filepath
+    , idr-common
+    , idr-sip-common
+    , network
+    , process
+    , text
+    , time
+    , unix

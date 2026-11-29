@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<!-- A SIP provider without RFC 4733 events that answers a call, which must
+     offer it PCMU and no telephone-event, with media that sipp echoes, and
+     takes the caller's BYE. -->
+<scenario name="provider answers with in-band DTMF">
+  <recv request="INVITE" crlf="true">
+    <action>
+      <ereg regexp="PCMU/8000" search_in="body" check_it="true" assign_to="pcmu" />
+      <ereg regexp="telephone-event" search_in="body" check_it_inverse="true" assign_to="events" />
+    </action>
+  </recv>
+  <!-- Only checked. -->
+  <Reference variables="pcmu,events" />
+  <send>
+    <![CDATA[
+      SIP/2.0 200 OK
+      [last_Via:]
+      [last_From:]
+      [last_To:];tag=[pid]SIPpTag01[call_number]
+      [last_Call-ID:]
+      [last_CSeq:]
+      [last_Record-Route:]
+      Contact: <sip:provider@[local_ip]:[local_port]>
+      Content-Type: application/sdp
+      Content-Length: [len]
+
+      v=0
+      o=provider 1 1 IN IP[local_ip_type] [local_ip]
+      s=-
+      c=IN IP[media_ip_type] [media_ip]
+      t=0 0
+      m=audio [media_port] RTP/AVP 0
+      a=rtpmap:0 PCMU/8000
+    ]]>
+  </send>
+  <recv request="ACK" />
+  <recv request="BYE" timeout="60000" />
+  <send>
+    <![CDATA[
+      SIP/2.0 200 OK
+      [last_Via:]
+      [last_From:]
+      [last_To:]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Content-Length: 0
+    ]]>
+  </send>
+</scenario>

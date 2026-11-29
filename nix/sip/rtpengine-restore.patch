@@ -1,0 +1,164 @@
+--- a/daemon/redis.c
++++ b/daemon/redis.c
+@@ -1640,10 +1640,18 @@
+ 	codec_store_add_raw(&med->codecs, rbl_cb_plts_g(s, list, ptr));
+ 	return 0;
+ }
++static void json_build_transcoding_iter(str *val, unsigned int i, helper_arg arg) {
++	struct call_media *md = arg.md;
++	rtp_payload_type *pt = t_hash_table_lookup(md->codecs.codecs, GINT_TO_POINTER(str_to_i(val, -1)));
++	if (pt)
++		pt->for_transcoding = 1;
++}
++
+ static int json_medias(call_t *c, struct redis_list *medias, struct redis_list *tags,
+ 		parser_arg arg)
+ {
+ 	unsigned int i;
++	char key[64];
+ 	long il;
+ 	struct redis_hash *rh;
+ 	struct call_media *med;
+@@ -1670,6 +1678,7 @@
+ 			return -1;
+ 		if (redis_hash_get_int(&med->maxptime, rh, "maxptime"))
+ 			return -1;
++		redis_hash_get_unsigned(&med->media_rec_slot, rh, "media_rec_slot");
+ 
+ 		if (redis_hash_get_str(&s, rh, "protocol"))
+ 			return -1;
+@@ -1701,6 +1710,13 @@
+ 		med->sdp_media_bandwidth.rs = (!redis_hash_get_ld(&il, rh, "bandwidth_rs")) ? il : -1;
+ 
+ 		json_build_list_cb(NULL, c, "payload_types", i, NULL, rbl_cb_plts_r, med, arg);
++		/* The payload types that the media converts, such as DTMF events
++		 * that become in-band tones: the restored call goes on converting
++		 * them, which their handlers decide by. */
++		snprintf(key, sizeof(key), "payload_types_transcoding-%u", i);
++		parser_arg transcoding = redis_parser->dict_get_expect(arg, key, BENCODE_LIST);
++		if (transcoding.gen)
++			redis_parser->list_iter(redis_parser, transcoding, json_build_transcoding_iter, NULL, med);
+ 		/* XXX dtls */
+ 
+ 		/* link monologue */
+@@ -1941,6 +1957,19 @@
+ 		if (ps->media)
+ 			__rtp_stats_update(ps->rtp_stats, &ps->media->codecs);
+ 
++		/* A stream whose DTLS handshake set up its SRTP keys goes on with
++		 * them, which are restored: a new handshake would present this
++		 * process's certificate, whose fingerprint the peer does not know.
++		 * Only a verified handshake sets them, also before an earlier
++		 * restore. */
++		if (ps->media && MEDIA_ISSET(ps->media, DTLS) && !PS_ISSET(ps, FALLBACK_RTCP)
++				&& ps->crypto.params.crypto_suite)
++		{
++			/* A later handshake checks the fingerprint of its own SDP. */
++			PS_CLEAR(ps, FINGERPRINT_VERIFIED);
++			continue;
++		}
++
+ 		__init_stream(ps);
+ 	}
+ 
+@@ -2040,6 +2069,19 @@
+ 	}
+ }
+ 
++static void json_build_ssrc_out_iter(const ng_parser_t *parser, parser_arg dict, helper_arg arg) {
++	struct call_media *md = arg.md;
++
++	uint32_t ssrc = parser_get_ll(dict, "ssrc");
++	struct ssrc_entry_call *se = get_ssrc(ssrc, &md->ssrc_hash_out);
++	if (!se)
++		return;
++	atomic_set_na(&se->stats->ext_seq, parser_get_ll(dict, "srtp_index"));
++	/* Beyond what the previous process may have sent since it saved. */
++	atomic_set_na(&se->stats->rtcp_seq, parser_get_ll(dict, "srtcp_index") + 64);
++	obj_put(&se->h);
++}
++
+ static int json_build_ssrc(struct call_media *md, parser_arg arg) {
+ 	char tmp[2048];
+ 	snprintf(tmp, sizeof(tmp), "ssrc_table-%u", md->unique_id);
+@@ -2049,6 +2091,10 @@
+ 		return 0;
+ 	}
+ 	redis_parser->list_iter(redis_parser, list, NULL, json_build_ssrc_iter, md);
++	snprintf(tmp, sizeof(tmp), "ssrc_table_out-%u", md->unique_id);
++	list = redis_parser->dict_get_expect(arg, tmp, BENCODE_LIST);
++	if (list.gen)
++		redis_parser->list_iter(redis_parser, list, NULL, json_build_ssrc_out_iter, md);
+ 	return 0;
+ }
+ 
+@@ -2205,6 +2251,8 @@
+ 	if (json_link_maps(c, &maps, &sfds, root))
+ 		goto err8;
+ 
++	/* The recording channels of the call's media, from before. */
++	redis_hash_get_unsigned(&c->media_rec_slots, &call, "media_rec_slots");
+ 	// presence of this key determines whether we were recording at all
+ 	if (!redis_hash_get_str(&s, &call, "recording_meta_prefix")) {
+ 		c->recording_meta_prefix = call_str_cpy(&s);
+@@ -2519,6 +2567,7 @@
+ 			JSON_SET_SIMPLE_STR("recording_metadata", &c->metadata);
+ 			JSON_SET_SIMPLE("block_dtmf","%i", c->block_dtmf);
+ 			JSON_SET_SIMPLE("call_flags", "%" PRIu64, atomic64_get_na(&c->call_flags));
++			JSON_SET_SIMPLE("media_rec_slots","%u", c->media_rec_slots);
+ 
+ 			if (c->created_from.len)
+ 				JSON_SET_SIMPLE_STR("created_from", &c->created_from);
+@@ -2719,6 +2768,8 @@
+ 					JSON_SET_SIMPLE_STR("logical_intf", &media->logical_intf->name);
+ 				JSON_SET_SIMPLE("ptime","%i", media->ptime);
+ 				JSON_SET_SIMPLE("maxptime","%i", media->maxptime);
++				/* The recording channel of the media, which a restored call keeps. */
++				JSON_SET_SIMPLE("media_rec_slot","%u", media->media_rec_slot);
+ 				JSON_SET_SIMPLE("media_flags", "%" PRIu64, atomic64_get_na(&media->media_flags));
+ 
+ 				if (media->sdp_media_bandwidth.as >= 0)
+@@ -2761,8 +2812,18 @@
+ 						STR_FMT(&pt->codec_opts));
+ 			}
+ 
++			/* Which of them the media converts, for a restored call. */
++			snprintf(tmp, sizeof(tmp), "payload_types_transcoding-%u", media->unique_id);
++			inner = parser->dict_add_list_dup(root, tmp);
++			for (__auto_type m = media->codecs.codec_prefs.head; m; m = m->next) {
++				rtp_payload_type *pt = m->data;
++				if (pt->for_transcoding)
++					JSON_ADD_LIST_STRING("%u", pt->payload_type);
++			}
++
+ 			// SSRC table dump
+ 			// XXX needs fixing
++			{
+ 			LOCK(&media->ssrc_hash_in.lock);
+ 			snprintf(tmp, sizeof(tmp), "ssrc_table-%u", media->unique_id);
+ 			parser_arg list = parser->dict_add_list_dup(root, tmp);
+@@ -2780,6 +2841,24 @@
+ 				//JSON_SET_SIMPLE("out_payload_type", "%i", se->output_ctx.tracker.most[0]);
+ 				// XXX add rest of info
+ 			}
++			}
++
++			/* The packet indexes of what the media sends, which SRTP
++			 * encrypts by: a restored call goes on with them, not from
++			 * a rollover counter of 0. */
++			{
++			LOCK(&media->ssrc_hash_out.lock);
++			snprintf(tmp, sizeof(tmp), "ssrc_table_out-%u", media->unique_id);
++			parser_arg list_out = parser->dict_add_list_dup(root, tmp);
++			for (GList *m = media->ssrc_hash_out.nq.head; m; m = m->next) {
++				struct ssrc_entry_call *se = m->data;
++				inner = parser->list_add_dict(list_out);
++
++				JSON_SET_SIMPLE("ssrc", "%" PRIu32, se->h.ssrc);
++				JSON_SET_SIMPLE("srtp_index", "%u", atomic_get_na(&se->stats->ext_seq));
++				JSON_SET_SIMPLE("srtcp_index", "%u", atomic_get_na(&se->stats->rtcp_seq));
++			}
++			}
+ 		} // --- for medias.head
+ 
+ 		for (__auto_type l = c->endpoint_maps.head; l; l = l->next) {

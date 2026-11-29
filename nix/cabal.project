@@ -6,3 +6,8 @@ packages:
   mesh
   envoy/ca
   envoy/supervisor
+  sip/common
+  sip/launcher
+  sip/records
+  sip/supervisor
+  sip/valkey-loaded
