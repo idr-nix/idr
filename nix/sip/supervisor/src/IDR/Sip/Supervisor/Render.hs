@@ -100,6 +100,16 @@ render at directory network = do
   let db = runtime at </> "db"
       secretText = secretOf at
   createDirectoryIfMissing True db
+  -- Every lookup of this refresh at once, and before the leases are read:
+  -- of trunk sets without sources, of providers and of registrars.
+  let asked = map registrarNames (Map.elems (registrations gateway))
+      looked = [(name, srv set) | set <- Map.elems (sets gateway), Just name <- [setHost set, provider set]]
+  seen <- lookAll (concatMap snd looked ++ concatMap fst asked) (map fst looked ++ concatMap snd asked)
+  remembered <- fromMaybe Map.empty <$> cached (runtime at </> "resolved.json") :: IO (Map Text [Text])
+  let addressesOf name records = setAddresses seen remembered (Just name) records
+  let resolved' = Map.union (Map.unions [snd (addressesOf name records) | (name, records) <- looked]) remembered
+  when (resolved' /= remembered) $ store (runtime at </> "resolved.json") resolved'
+  targets <- fromMaybe Map.empty <$> cached (runtime at </> "registrars.json") :: IO (Map Text Target)
   found <- forM (Map.toList (apps gateway)) $ \(named, app) -> (,) named <$> instances named app
   ofApps <- forM (Map.toList (apps gateway)) $ \(named, app) -> do
     secret' <- if isJust (appAuthUser app) then secretText (appPassword app) else pure Nothing
@@ -134,7 +144,7 @@ render at directory network = do
       ofChecks = Entry' Parties "checks:n" (Just (shown (length checked))) : [Entry' Parties ("checks:" <> shown position) (Just named) | (position, named) <- zip [0 :: Int ..] checked]
   ofSets <- forM (Map.toList (sets gateway)) $ \(named, set) -> do
     provided <- case provider set of
-      Just registrar' -> Just . T.intercalate ";" <$> lookupSet at (Just registrar') (srv set)
+      Just registrar' -> pure (Just (T.intercalate ";" (fst (addressesOf registrar' (srv set)))))
       Nothing -> pure Nothing
     -- The dispatcher sets of the applications that the set's calls go to,
     -- which its OPTIONS find up while one has an instance that takes calls.
@@ -192,7 +202,7 @@ render at directory network = do
   -- Sources: each application's addresses in group 1, each trunk set's in
   -- its own group.
   ofSources <- forM (Map.toList (sets gateway)) $ \(named, set) -> do
-    networks <- if isJust (setHost set) then lookupSet at (setHost set) (srv set) else pure (sources set)
+    let networks = maybe (sources set) (\name -> fst (addressesOf name (srv set))) (setHost set)
     pure
       [ [Just named, Just at', Just (if T.null mask then (if T.any (== ':') at' then "128" else "32") else T.drop 1 mask), Just "0", Just named]
       | written <- networks,
@@ -204,7 +214,8 @@ render at directory network = do
   accounts <- forM (Map.toList (registrations gateway)) $ \(named, account) -> do
     registered <- registeredUser at named
     held <- holds named
-    to <- if held then registrar at named account (public network) else pure Nothing
+    let (reached, kept) = registrar seen (public network) (Map.lookup named targets) account
+        to = if held then reached else Nothing
     secret' <- secretText (password account)
     let over = if transport account == "udp" then "" else ";transport=" <> transport account
         local = to >>= \found' -> if T.any (== ':') (targetAddress found') then public6 (public network) else public4 (public network)
@@ -244,17 +255,20 @@ render at directory network = do
           -- Over TLS, the registrar's certificate is checked for the host.
           ++ [Entry' Routes ("tls:" <> registered) (Just (host account)) | transport account == "tls"],
         row,
-        [registered | not held]
+        [registered | not held],
+        [(named, target') | held, Just target' <- [kept]]
       )
-  let rows = catMaybes [row | (_, row, _) <- accounts]
+  let reached = Map.union (Map.fromList (concat [kept | (_, _, _, kept) <- accounts])) targets
+  when (reached /= targets) $ store (runtime at </> "registrars.json") reached
+  let rows = catMaybes [row | (_, row, _, _) <- accounts]
       uacreg = [Just (shown number) : columns | (number, (_, _, columns)) <- zip [1 :: Int ..] rows]
   -- After every lookup, those of trunk sources too, which come before the
   -- leases are read: until the table without them is loaded, the
   -- registrations that end here take no calls.
-  unregister at (Map.fromList [(registered, contact) | (registered, contact, _) <- rows]) (concat [waiting | (_, _, waiting) <- accounts])
+  unregister at (Map.fromList [(registered, contact) | (registered, contact, _) <- rows]) (concat [waiting | (_, _, waiting, _) <- accounts])
   let addresses' =
         [Just (shown number) : columns | (number, columns) <- zip [1 :: Int ..] ([[Just "1", Just (prefix app), Just "96", Just "0", Just named] | (named, app) <- Map.toList (apps gateway)] ++ concat ofSources)]
-      entries = Entry' Parties "rtpset" (Just "0") : concat ofApps ++ concat ofTrunks ++ ofChecks ++ concat ofSets ++ concat ofClients ++ ofNames ++ ofEmergency ++ ofHashes ++ concat [routes | (routes, _, _) <- accounts]
+      entries = Entry' Parties "rtpset" (Just "0") : concat ofApps ++ concat ofTrunks ++ ofChecks ++ concat ofSets ++ concat ofClients ++ ofNames ++ ofEmergency ++ ofHashes ++ concat [routes | (routes, _, _, _) <- accounts]
       -- Instances checked over HTTP get their state from the supervisor,
       -- and take no calls before it has one.
       dispatcher =

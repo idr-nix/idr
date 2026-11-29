@@ -9,11 +9,17 @@ module IDR.Sip.Supervisor.Lookup
     holds,
     registeredUser,
     Target (..),
+    Found,
+    lookAll,
     registrar,
-    lookupSet,
+    registrarNames,
+    setAddresses,
   )
 where
 
+import Control.Concurrent.Async (forConcurrently)
+import Control.Concurrent.QSem (newQSem, signalQSem, waitQSem)
+import Control.Exception (bracket_)
 import Data.Aeson (FromJSON (..), ToJSON (..), object, withObject, (.!=), (.:), (.:?), (.=))
 import Data.Char (isDigit)
 import Data.List (nub, sortOn)
@@ -25,7 +31,6 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import IDR.Common.Log (trySync)
 import IDR.Sip.Network (Public (..))
-import IDR.Sip.Stored (cached, store)
 import IDR.Sip.Supervisor.Base
 import IDR.Sip.Supervisor.Gateway (Account (..), App (..))
 import Network.DNS qualified as DNS
@@ -133,55 +138,54 @@ instance FromJSON Target where
 instance ToJSON Target where
   toJSON (Target at to) = object ["address" .= at, "port" .= to]
 
+-- What DNS says in one refresh: the targets of SRV records, and the
+-- addresses of names.
+data Found = Found {foundSrv :: Map Text [Srv], foundHosts :: Map Text [Text]}
+
+-- Looks the records up, then the names and the records' targets, sixteen at
+-- a time, so that resolvers that do not answer hold a refresh up once, not
+-- once for each name.
+lookAll :: [Text] -> [Text] -> IO Found
+lookAll records names = do
+  limit <- newQSem 16
+  let each look wanted = Map.fromList <$> forConcurrently (nub wanted) (\name -> (,) name <$> bracket_ (waitQSem limit) (signalQSem limit) (look name))
+  targets <- each srvRecords records
+  addresses <- each resolved (names ++ [target record | found <- Map.elems targets, record <- found])
+  pure (Found targets addresses)
+
 -- Where an account's registrations go: its registrar's first address in a
--- family that this host has. When none is found, the one found before stays.
-registrar :: Paths -> Text -> Account -> Public -> IO (Maybe Target)
-registrar at name account public = do
-  candidates <- case port account of
-    Nothing -> map (\record -> (target record, srvPort record)) <$> srvRecords (accountSrv account)
-    Just to -> pure [(host account, to)]
-  found <- concat <$> mapM (\(named, to) -> map (`Target` to) <$> resolved named) candidates
-  let usable = [candidate | candidate <- found, isJust (if T.any (== ':') (targetAddress candidate) then public6 public else public4 public)]
-      cache = runtime at </> "registrars.json"
-  known <- fromMaybe Map.empty <$> cached cache :: IO (Map Text Target)
-  let previous = Map.lookup name known
-  case (found, usable) of
-    -- Only a failed lookup keeps the previous address, not one that lists
-    -- none of this host's families.
-    ([], _) -> pure previous
-    (_, []) -> pure Nothing
-    (_, first : _) -> do
-      -- The same address while DNS lists it, so that registrations do not
-      -- move with the order of its answers.
-      let chosen = case previous of
-            Just kept | kept `elem` usable -> kept
-            _ -> first
-      store cache (Map.insert name chosen known)
-      pure (Just chosen)
+-- family that this host has, and what to remember of it. When none is
+-- found, the one found before stays.
+registrar :: Found -> Public -> Maybe Target -> Account -> (Maybe Target, Maybe Target)
+registrar found public previous account = case (candidates, usable) of
+  -- Only a failed lookup keeps the previous address, not one that lists
+  -- none of this host's families.
+  ([], _) -> (previous, previous)
+  (_, []) -> (Nothing, previous)
+  -- The same address while DNS lists it, so that registrations do not move
+  -- with the order of its answers.
+  (_, first : _) -> let chosen = if maybe False (`elem` usable) previous then previous else Just first in (chosen, chosen)
+  where
+    named = case port account of
+      Nothing -> [(target record, srvPort record) | record <- Map.findWithDefault [] (accountSrv account) (foundSrv found)]
+      Just to -> [(host account, to)]
+    candidates = [Target at to | (name, to) <- named, at <- Map.findWithDefault [] name (foundHosts found)]
+    usable = [candidate | candidate <- candidates, isJust (if T.any (== ':') (targetAddress candidate) then public6 public else public4 public)]
+
+-- The names that an account's registrar is looked up by: SRV records, and
+-- hosts.
+registrarNames :: Account -> ([Text], [Text])
+registrarNames account = case port account of
+  Nothing -> ([accountSrv account], [])
+  Just _ -> ([], [host account])
 
 -- Addresses of a trunk set without sources: those of its host and of its
--- SRV targets. Each name that is not found keeps what was found for it
--- before, so that a failed lookup does not lose the trunk's calls.
-lookupSet :: Paths -> Maybe Text -> [Text] -> IO [Text]
-lookupSet at named records = do
-  let cache = runtime at </> "resolved.json"
-  known <- fromMaybe Map.empty <$> cached cache :: IO (Map Text [Text])
-  let remember label found have = do
-        let kept = if null found then Map.findWithDefault [] label have else found
-        pure (kept, Map.insert label kept have)
-      targets have [] = pure ([], have)
-      targets have (record : rest) = do
-        found <- map target <$> srvRecords record
-        (kept, next) <- remember ("srv " <> record) found have
-        (others, final) <- targets next rest
-        pure (kept ++ others, final)
-      hosts have [] = pure ([], have)
-      hosts have (name : rest) = do
-        found <- resolved name
-        (kept, next) <- remember ("host " <> name) found have
-        (others, final) <- hosts next rest
-        pure (kept ++ others, final)
-  (fromSrv, afterSrv) <- targets known records
-  (found, final) <- hosts afterSrv (nub (maybe [] pure named ++ fromSrv))
-  store cache final
-  pure (nub found)
+-- SRV targets, and what to remember of them. Each name that is not found
+-- keeps what was found for it before, so that a failed lookup does not lose
+-- the trunk's calls.
+setAddresses :: Found -> Map Text [Text] -> Maybe Text -> [Text] -> ([Text], Map Text [Text])
+setAddresses found known named records = (nub (concatMap snd hosts), Map.fromList (targets ++ hosts))
+  where
+    remembered label new = (label, if null new then Map.findWithDefault [] label known else new)
+    targets = [remembered ("srv " <> record) (map target (Map.findWithDefault [] record (foundSrv found))) | record <- records]
+    hosts = [remembered ("host " <> name) (Map.findWithDefault [] name (foundHosts found)) | name <- nub (maybe [] pure named ++ concatMap snd targets)]
