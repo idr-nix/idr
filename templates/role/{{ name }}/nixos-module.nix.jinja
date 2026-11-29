@@ -3,7 +3,8 @@ top: {
   lib,
   ...
 }: let
-  roleName = "{{ name }}-${(lib.importJSON ./meta.json).id}";
+  inherit (lib.importJSON ./meta.json) id;
+  roleName = "{{ name }}-${id}";
   cfg = config.idr.roles.${roleName};
 in {
   key = toString ./nixos-module.nix;

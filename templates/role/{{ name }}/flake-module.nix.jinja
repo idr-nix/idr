@@ -1,3 +1,5 @@
-top: {lib, ...}: {
+top: {lib, ...}: let
+  inherit (lib.importJSON ./meta.json) id;
+in {
   flake.modules.nixos.role-{{ name }} = lib.modules.importApply ./nixos-module.nix top;
 }
