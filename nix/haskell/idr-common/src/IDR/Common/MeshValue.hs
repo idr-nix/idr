@@ -11,10 +11,16 @@ module IDR.Common.MeshValue
     nextRevision,
     Proposal (..),
     Stored (..),
+    fileVersion,
+    thisVersion,
+    otherVersion,
   )
 where
 
 import Data.Aeson
+import Data.Aeson.KeyMap qualified as KM
+import Data.Aeson.Types (Parser)
+import Data.ByteString (ByteString)
 import Data.Int (Int64)
 
 -- An actual etcd revision. Zero on the wire requests the latest state.
@@ -49,12 +55,29 @@ instance FromJSON Proposal where
 instance ToJSON Proposal where
   toJSON p = object ["replaces" .= replaces p, "value" .= proposed p]
 
--- {"revision": ..., "value": ...}: a value as etcd stores it.
+-- The version of the format of every file that the mesh writes for workloads:
+-- each names it, and a reader takes a file of another version as no file.
+fileVersion :: Int
+fileVersion = 1
+
+-- {"version": 1, "revision": ..., "value": ...}: a value as etcd stores it.
 data Stored = Stored {revision :: Revision, value :: Value}
 
 instance FromJSON Stored where
   parseJSON = withObject "stored shared value" $ \o ->
-    Stored <$> o .: "revision" <*> o .: "value"
+    thisVersion o >> (Stored <$> o .: "revision" <*> o .: "value")
 
 instance ToJSON Stored where
-  toJSON s = object ["revision" .= revision s, "value" .= value s]
+  toJSON s = object ["version" .= fileVersion, "revision" .= revision s, "value" .= value s]
+
+-- Fails for a file of another version, which a reader so takes as no file.
+thisVersion :: Object -> Parser ()
+thisVersion o = do
+  version <- o .: "version"
+  if version == fileVersion then pure () else fail "a file of another version"
+
+-- Whether the bytes are a file of another version.
+otherVersion :: ByteString -> Bool
+otherVersion bytes = case decodeStrict' bytes of
+  Just (Object o) | Just (Number version) <- KM.lookup "version" o -> version /= fromIntegral fileVersion
+  _ -> False

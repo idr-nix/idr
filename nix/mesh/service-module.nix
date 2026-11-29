@@ -145,7 +145,7 @@ in {
       type = types.listOf sharedName;
       default = [];
       example = ["ca"];
-      description = "Names of JSON values that this service keeps in etcd for its instances and the peers that read them. Root on a machine with an instance proposes a value by moving a file to `/run/idr-mesh-shared/<unit>/<ipv6Prefix with dashes>-<id>/proposals/<name>.json`, as `{\"replaces\": <revision or null>, \"value\": ...}`. The workload reads the stored value as `/run/idr-mesh/shared/<id>/<name>.json`, as `{\"revision\": ..., \"value\": ...}`.";
+      description = "Names of JSON values that this service keeps in etcd for its instances and the peers that read them. Root on a machine with an instance proposes a value by moving a file to `/run/idr-mesh-shared/<unit>/<ipv6Prefix with dashes>-<id>/proposals/<name>.json`, as `{\"replaces\": <revision or null>, \"value\": ...}`. The workload reads the stored value as `/run/idr-mesh/shared/<id>/<name>.json`, as `{\"version\": 1, \"revision\": ..., \"value\": ...}`.";
     };
 
     reloadOnShared = mkOption {
@@ -184,7 +184,7 @@ in {
       description = ''
         Names of leases that one instance of the service holds at a time. Each
         instance reads whether it holds one in
-        `/run/idr-mesh/leases/<name>.json`, as `{"held": ..., "until": ...}`:
+        `/run/idr-mesh/leases/<name>.json`, as `{"version": 1, "held": ..., "until": ...}`:
         it holds the lease while `held` is true and the time, in seconds since
         the epoch, is before `until`. Another instance can take the lease only
         after that.

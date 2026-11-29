@@ -23,7 +23,7 @@ import GHC.Clock (getMonotonicTime)
 import IDR.Common.Certificate (Certificate, fingerprint, fingerprintText, parseFingerprint, pem)
 import IDR.Common.File
 import IDR.Common.Log (describe, logLine, trySync)
-import IDR.Common.MeshValue (Proposal (Proposal), Revision, Stored (Stored))
+import IDR.Common.MeshValue (Proposal (Proposal), Revision, Stored (Stored), otherVersion)
 import IDR.Common.Process (filterBytes)
 import IDR.Common.State (readJson)
 import IDR.Envoy.CA.OpenSSL
@@ -97,6 +97,9 @@ observe configured = do
   raw <- readOptionalFile (current configured)
   pure . (,raw) $ case raw of
     Nothing -> Absent
+    -- One of another version, as while the mesh is of another version than
+    -- this program, is as none.
+    Just bytes | otherVersion bytes -> Absent
     Just bytes -> case eitherDecodeStrict' bytes of
       Left _ -> Damaged Nothing
       Right (Stored revision' content) -> maybe (Damaged (Just revision')) (Valid revision') (parseValue content)

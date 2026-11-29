@@ -26,6 +26,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import IDR.Common.File (readOptionalFile)
 import IDR.Common.Log (trySync)
+import IDR.Common.MeshValue (thisVersion)
 import System.Environment (getExecutablePath, lookupEnv)
 import System.Exit (ExitCode (..))
 import System.IO (hClose)
@@ -64,7 +65,7 @@ data Public = Public {public4 :: Maybe Text, public6 :: Maybe Text}
 newtype Host = Host [Text]
 
 instance FromJSON Host where
-  parseJSON = withObject "host" $ \o -> Host <$> o .:? "publicAddresses" .!= []
+  parseJSON = withObject "host" $ \o -> thisVersion o >> (Host <$> o .:? "publicAddresses" .!= [])
 
 -- The host's public addresses, which the mesh shares with publishing
 -- workloads, one of each family.

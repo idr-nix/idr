@@ -30,6 +30,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import IDR.Common.Log (trySync)
+import IDR.Common.MeshValue (thisVersion)
 import IDR.Sip.Network (Public (..))
 import IDR.Sip.Supervisor.Base
 import IDR.Sip.Supervisor.Gateway (Account (..), App (..))
@@ -50,7 +51,7 @@ instance FromJSON Listed where
 newtype Peer = Peer [Listed]
 
 instance FromJSON Peer where
-  parseJSON = withObject "peer" $ \o -> Peer <$> o .:? "instances" .!= []
+  parseJSON = withObject "peer" $ \o -> thisVersion o >> (Peer <$> o .:? "instances" .!= [])
 
 -- The instances of an application, as the mesh lists its peer's instances.
 -- The mesh can remove the file at any time.
@@ -112,7 +113,7 @@ srvRecords record = do
 data Lease = Lease Bool Integer
 
 instance FromJSON Lease where
-  parseJSON = withObject "lease" $ \o -> Lease <$> o .:? "held" .!= False <*> o .:? "until" .!= 0
+  parseJSON = withObject "lease" $ \o -> thisVersion o >> (Lease <$> o .:? "held" .!= False <*> o .:? "until" .!= 0)
 
 -- Whether this instance holds a lease of the gateway, as the mesh reports it.
 holds :: Text -> IO Bool

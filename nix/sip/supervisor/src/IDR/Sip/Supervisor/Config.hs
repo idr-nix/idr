@@ -27,6 +27,7 @@ import Data.Text.Encoding qualified as TE
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import IDR.Common.File (Durability (Atomic), listIfPresent, privateFile, readOptionalFile, removeIfExists, write)
 import IDR.Common.Log (logLine, trySync)
+import IDR.Common.MeshValue (thisVersion)
 import IDR.Sip.Network
 import IDR.Sip.Supervisor.Base
 import IDR.Sip.Supervisor.Gateway
@@ -75,6 +76,7 @@ newtype Peers = Peers {addressesOf :: [Text]}
 
 instance FromJSON Peers where
   parseJSON = withObject "peer" $ \o -> do
+    thisVersion o
     listed <- o .:? "instances" .!= []
     Peers . catMaybes <$> mapM (withObject "instance" (.:? "address")) listed
 

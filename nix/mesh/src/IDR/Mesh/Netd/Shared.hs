@@ -49,7 +49,7 @@ import Data.Text.Encoding qualified as T
 import GHC.Clock (getMonotonicTime)
 import GHC.Generics (Generic)
 import IDR.Common.Certificate qualified as Certificate
-import IDR.Common.MeshValue (Stored (..))
+import IDR.Common.MeshValue (Stored (..), fileVersion)
 import IDR.Common.Process (ChildStderr (CloseStderr), callChild, readProcessBytes)
 import IDR.Mesh.Addresses qualified as Addresses
 import IDR.Mesh.Common
@@ -444,7 +444,7 @@ peerFile peer = T.unpack (serviceIdText peer) <.> "json"
 
 writeHost :: FilePath -> [Text] -> IO ()
 writeHost directory public =
-  replace 0o644 (hostDirectory directory </> "addresses.json") (BL.toStrict (encode (object ["publicAddresses" .= public])))
+  replace 0o644 (hostDirectory directory </> "addresses.json") (BL.toStrict (encode (object ["version" .= fileVersion, "publicAddresses" .= public])))
 
 -- Before the workload starts, which can be before netd applies it: the
 -- host's public addresses as the agent last saw them, no instances for each
@@ -459,11 +459,11 @@ describeAtStart name service = do
   forM_ (Set.toList (Inventory.peers service)) $ \peer -> do
     let path = peersDirectory directory </> peerFile peer
     present <- doesFileExist path
-    unless present $ replace 0o644 path (BL.toStrict (encode (object ["instances" .= ([] :: [Value])])))
+    unless present $ replace 0o644 path (BL.toStrict (encode (object ["version" .= fileVersion, "instances" .= ([] :: [Value])])))
   forM_ (Inventory.leases service) $ \lease -> do
     let path = leasesDirectory directory </> leaseFile lease
     present <- doesFileExist path
-    unless present $ replace 0o644 path (BL.toStrict (encode (object ["held" .= False, "until" .= (0 :: Int)])))
+    unless present $ replace 0o644 path (BL.toStrict (encode (object ["version" .= fileVersion, "held" .= False, "until" .= (0 :: Int)])))
   entries <- listIfPresent (leasesDirectory directory)
   forM_ entries $ \entry ->
     unless (entry `elem` map leaseFile (Inventory.leases service)) $ removeIfExists (leasesDirectory directory </> entry)
@@ -491,7 +491,7 @@ describePeers name service installed weights public = do
   makeDirectory peers 0o755 0
   makeDirectory (hostDirectory directory) 0o755 0
   forM_ declared $ \peer ->
-    replace 0o644 (peers </> file peer) (BL.toStrict (encode (object ["instances" .= instancesOf peer])))
+    replace 0o644 (peers </> file peer) (BL.toStrict (encode (object ["version" .= fileVersion, "instances" .= instancesOf peer])))
   entries <- listIfPresent peers
   forM_ entries $ \entry ->
     unless (entry `elem` map file declared) $ removeIfExists (peers </> entry)
@@ -516,7 +516,7 @@ describeLeases name service reporter reported = do
   makeDirectory leases 0o755 0
   forM_ (Inventory.leases service) $ \lease -> do
     let (held, expiry) = stateOf lease
-    replace 0o644 (leases </> file lease) (BL.toStrict (encode (object ["held" .= held, "until" .= expiry])))
+    replace 0o644 (leases </> file lease) (BL.toStrict (encode (object ["version" .= fileVersion, "held" .= held, "until" .= expiry])))
   entries <- listIfPresent leases
   forM_ entries $ \entry ->
     unless (entry `elem` map file (Inventory.leases service)) $ removeIfExists (leases </> entry)

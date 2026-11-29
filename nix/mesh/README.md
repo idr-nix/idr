@@ -127,8 +127,11 @@ The agent stores the value and removes the proposal. On every machine that runs
 svc-a, the workload then reads `/run/idr-mesh/shared/333333333333/greeting.json`:
 
 ```json
-{"revision": 1234, "value": "hello"}
+{"version": 1, "revision": 1234, "value": "hello"}
 ```
+
+Every file that the mesh writes for a workload names the `version` of its
+format, 1 now. Take a file of another version as if it were not there.
 
 To change the value, propose again with `"replaces": 1234`, the `revision` of the
 stored value. `null` only sets a value that does not exist yet. A proposal whose
@@ -254,7 +257,7 @@ The workload reads the host's public addresses, configured or discovered, as
 `/run/idr-mesh/host/addresses.json`:
 
 ```json
-{"publicAddresses": ["2001:db8::10", "203.0.113.10"]}
+{"version": 1, "publicAddresses": ["2001:db8::10", "203.0.113.10"]}
 ```
 
 ### Internet access
@@ -284,7 +287,7 @@ A workload reads each declared peer's instances, with their mesh addresses and
 weights, as `/run/idr-mesh/peers/<peer id>.json`:
 
 ```json
-{"instances": [{"address": "fdb4:cb46:ef1:3333:3333:3333:0:1", "weight": 4}]}
+{"version": 1, "instances": [{"address": "fdb4:cb46:ef1:3333:3333:3333:0:1", "weight": 4}]}
 ```
 
 An instance's weight is its capacity relative to the service's other
@@ -305,7 +308,7 @@ idr.mesh.leases = ["registration"];
 ```
 
 Each instance reads `/run/idr-mesh/leases/registration.json`, as
-`{"held": true, "until": 1795684000}`, and holds the lease while `held` is true
+`{"version": 1, "held": true, "until": 1795684000}`, and holds the lease while `held` is true
 and the time, in seconds since the epoch, is before `until`. When the holder
 stops, another instance takes the lease at once; when it loses etcd, only
 after that time.
