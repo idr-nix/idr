@@ -1,0 +1,124 @@
+# A local gateway becomes a recipient of the SOPS inputs it reads. A gateway
+# in another project must be listed on the inputs in the source project.
+{
+  top,
+  lib,
+  system,
+}: let
+  project = ./fixtures/recipients-project;
+  role = project + "/nix/role/app";
+  machine = name: id: defaultSopsFile: {
+    config = {
+      networking.hostName = name;
+      idr.preset.base = {
+        enable = true;
+        inherit id defaultSopsFile;
+        sopsRecipientMachines = [];
+      };
+    };
+  };
+  gateway = machine "gateway-host" "cccccccccccc" ./fixtures/gateway-host.json;
+  hostWith = services:
+    (top.inputs.nixpkgs.lib.nixosSystem {
+      inherit system;
+      specialArgs = {inherit (top) inputs;};
+      modules = [
+        {
+          imports = builtins.attrValues {inherit (top.self.modules.nixos) mesh sops secrets systemd;};
+          idr.mesh.etcd.main.endpoint = "http://localhost:2379";
+          system.services = services;
+        }
+      ];
+    })
+    .config;
+  appHost = recipients:
+    hostWith {
+      app = {
+        imports = [top.self.modules.service.envoy-gateways];
+        idr.mesh.id = "222222222222";
+        process.argv = ["true"];
+        idr.envoy.gateways.public = {
+          id = "333333333333";
+          psk = {
+            sopsFile = role + "/psk.enc.json";
+            key = "psk";
+          };
+          ingress.certificates = [
+            {
+              name = "tls-app";
+              sopsFile = role + "/certs.enc.json";
+              recipientMachines = recipients.recipientMachines or [];
+            }
+          ];
+        };
+        idr.envoy.gateways.external = {
+          id = "444444444444";
+          psk = {
+            sopsFile = role + "/psk.enc.json";
+            key = "psk";
+          };
+          egress.secrets.api-key = {
+            template = "Bearer $KEY";
+            secrets.KEY = {
+              template = "$RAW";
+              secrets.RAW =
+                {
+                  sopsFile = role + "/api-key.enc.json";
+                  key = "key";
+                }
+                // recipients;
+            };
+          };
+        };
+      };
+    };
+  unlisted = appHost {};
+  localGateway = hostWith {
+    egress = {
+      imports = [unlisted.system.services.app.idr.envoy.gateways.external.module];
+      idr.mesh.id = "444444444444";
+    };
+  };
+  rulesFor = host:
+    (top.inputs.flake-parts.lib.mkFlake {
+        inputs = {
+          self = {
+            outPath = toString project;
+            nixosConfigurations.app-host = lib.recursiveUpdate (machine "app-host" "bbbbbbbbbbbb" (project + "/nix/machine/app-host/secrets.enc.json")) {
+              config.idr.secrets-sops-files = host.idr.secrets-sops-files;
+            };
+          };
+          inherit (top.inputs) nixpkgs;
+        };
+      } ({config, ...}: {
+        imports = [
+          (lib.modules.importApply ../../idr/sops/flake-module.nix top)
+          (lib.modules.importApply ../../certs/project-module.nix top)
+        ];
+        systems = [];
+        # A certificate that no machine of the project uses.
+        idr.certs.tls-issued = {
+          sopsFile = role + "/issued.enc.json";
+          domains = ["issued.example.test"];
+          email = "operator@example.test";
+          recipientMachines = [gateway];
+        };
+        flake.rules = config.idr.sops.creation_rules;
+      }))
+    .rules;
+  key = file: (lib.importJSON file).ssh_host_ed25519_key_age_pub_unencrypted;
+  rule = file: recipients: {
+    priority = 1;
+    rule = {
+      path_regex = "^nix\\/role\\/app\\/${lib.escape ["-"] (lib.escapeRegex file)}$";
+      age = recipients;
+    };
+  };
+  rules = rulesFor (appHost {recipientMachines = [gateway];});
+  keyRule = rule "api-key.enc.json";
+in
+  lib.assertMsg (builtins.elem (rule "certs.enc.json" [(key ./fixtures/gateway-host.json)]) rules) "A gateway's certificate must be readable by the machines its declaration lists, and only them."
+  && lib.assertMsg (builtins.elem (keyRule [(key ./fixtures/gateway-host.json)]) rules) "A nested gateway input must be readable by an explicitly listed machine of another project."
+  && lib.assertMsg (lib.all (entry: entry.rule.path_regex != (keyRule []).rule.path_regex) (rulesFor unlisted)) "An unlisted external gateway must not add a sharing rule for the nested input."
+  && lib.assertMsg (builtins.elem (keyRule [(key (project + "/nix/machine/app-host/secrets.enc.json"))]) (rulesFor localGateway)) "A gateway in the source project must be a recipient of a nested input without listing recipientMachines."
+  && lib.assertMsg (builtins.elem (rule "issued.enc.json" [(key ./fixtures/gateway-host.json)]) rules) "A certificate must be readable by the machines its declaration lists, also when no machine of its project uses it."

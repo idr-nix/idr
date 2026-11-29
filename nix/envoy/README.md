@@ -1,0 +1,983 @@
+## Envoy
+
+Run [Envoy](https://www.envoyproxy.io) as a workload on the
+[IDR service mesh](../mesh/README.md). For example, Envoy can serve as an
+ingress or egress gateway for applications.
+
+Import `modules.service.envoy` into a modular service and write its
+configuration in Envoy's own formats:
+
+- `idr.envoy.resources` holds `listeners`, `clusters`, `routes` (route tables)
+  and `secrets`. When you deploy changes to these resources, Envoy applies
+  them without restarting.
+- Set Envoy's
+  [bootstrap fields](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/bootstrap/v3/bootstrap.proto),
+  such as `overload_manager`, directly under `idr.envoy`.
+
+### Gateways
+
+An ingress receives requests for applications. An egress forwards applications'
+requests to other domains. Each gateway is an Envoy service with its own
+`idr.mesh.id`.
+
+Import `modules.service.envoy-gateways` in the workload and declare its
+connections under `idr.envoy.gateways.<name>`. The name is local to the
+workload. Its service module can define a gateway's routes and its deployment
+role can supply the gateway's mesh ID and PSK. An Envoy service can also act
+as a client of other gateways.
+
+Each entry takes one `id`, one `psk`, and an `ingress` block, an `egress`
+block, or both. Each direction defaults to `null`. Setting `ingress = {};`
+enables ingress with its defaults. Declare each gateway mesh ID once.
+
+For example, this worker receives requests through a public gateway and
+calls a partner API through a second gateway. The worker module declares the
+names and the traffic each gateway serves.
+
+```nix
+# In the worker service module, alongside its process declaration
+top: {config, ...}: {
+  imports = [top.inputs.idr.modules.service.envoy-gateways];
+  idr.envoy.gateways = {
+    public.ingress.envoy.resources = {
+      routes = [{
+        name = config.idr.envoy.gateways.public.ingress.routes;
+        virtual_hosts = [{
+          name = "worker";
+          domains = ["worker.example.com"];
+          routes = [{match.prefix = "/"; route.cluster = "worker";}];
+        }];
+      }];
+      # ... the cluster worker, which leads to this service
+    };
+    partner.egress = {
+      domains = ["api.partner.example.com"];
+      # ... this service's filter chain on the partner gateway's listener
+    };
+  };
+}
+```
+
+The deployment role imports the worker module and binds the two names to
+mesh peers. The worker continues to run its own application process.
+
+```nix
+system.services.worker = {
+  imports = [top.self.modules.service.worker];
+  idr.mesh.id = "aaaaaaaaaaaa";
+  idr.envoy.gateways = {
+    public = {
+      id = "bbbbbbbbbbbb";
+      psk = {sopsFile = ./public-psk.enc.json; key = "psk";};
+    };
+    partner = {
+      id = "cccccccccccc";
+      psk = {sopsFile = ./partner-psk.enc.json; key = "psk";};
+    };
+  };
+};
+```
+
+The public gateway imports `worker.idr.envoy.gateways.public.module`. Its
+HTTPS listener serves `worker.example.com` using its configured certificate
+and the `https` route table. The partner gateway imports
+`worker.idr.envoy.gateways.partner.module`. Each gateway receives only the
+routes, certificates and secrets in its entry. For static egress, list each
+destination in the serving gateway's `egress.domains`. The workload trusts
+each CA requested by an entry's TLS settings.
+
+#### Gateway options
+
+The following options are relative to `idr.envoy.gateways.<name>`.
+
+| Option | Purpose |
+|---|---|
+| `id`, `psk` | The gateway's mesh ID and the source of the pre-shared key that it shares with the workload. |
+| `ingress.certificates` | Certificates the ingress presents for the application's domains. Pass declarations from `idr.certs` or map certificate names to the JSON SOPS files written by [`idr-update-certs`](../certs/README.md). |
+| `ingress.tlsListeners` | Listeners that present those certificates. Defaults to `["https" "http3"]`. |
+| `ingress.routes` | Route table for the application. Defaults to `"https"`. Use this name when adding virtual hosts in `ingress.envoy`. |
+| `egress.domains` | Domains that the application resolves to this gateway. |
+| `egress.tls` | Domains from `egress.domains` reached over HTTPS. The gateway issues `tls:<domain>` for each, and the application trusts its CA. |
+| `egress.listeners` | Listeners the application uses. Defaults to `["http"]`, or `["http" "https"]` when `egress.tls` is nonempty. |
+| `ingress.secrets`, `egress.secrets` | Secret sources the gateway reads and exposes as named generic Envoy secrets. |
+| `ingress.envoy`, `egress.envoy` | Native Envoy configuration contributed to the corresponding direction, including listeners, virtual hosts, and clusters. |
+| `module` | The gateway imports this module from the workload to configure the mesh peer and serve the selected directions. |
+
+The application can use plain HTTP to reach the egress even when the egress
+uses HTTPS to reach the upstream host. The egress role gives Envoy
+[internet access](../mesh/README.md#internet-access) and defines the listeners,
+without publishing them.
+
+Applications sharing a listener can each declare several chains, matched by
+`filter_chain_match`. A chain the workload defines in its gateway entry's
+`egress.envoy` without `filter_chain_match.direct_source_prefix_ranges`
+takes the application's own connections. A chain that several applications
+define takes the connections of each that defines it without sources, and of
+the sources that any of them names. The egress's own chains must name their
+sources. IDR picks a chain by the connection's source first, so each
+application's chains compete only with its own. Leave the listener's
+`filter_chain_matcher` unset.
+
+To terminate HTTPS at the egress, list the domains in the gateway entry's
+`egress.tls` and reference `tls:<domain>` in the HTTPS filter chain.
+The egress role supplies `idr.envoy.caSecret`, and IDR adds the egress CA to
+the application's trust store. See the
+[status page health checks](#example-health-checks-through-an-egress)
+for both sides of the configuration.
+
+In role files created by [`idr-mk-role`](../../docs/mk-role.md), the generated
+`flake-module.nix` passes the flake-parts arguments as `top` to
+`nixos-module.nix`. Put the service configuration inside the role's
+`config = lib.mkIf cfg.enable { ... };` block. A `# ...` comment marks
+settings omitted from an excerpt.
+
+#### Add an API key at the egress
+
+The egress can use Envoy's `credential_injector` filter to add an API key
+from `idr.envoy.gateways.outbound.egress.secrets` when forwarding the application's requests.
+Envoy uses the secret as the entire `Authorization` header value. For a bearer
+token, the role uses the template `Bearer $KEY`. Here the `api-client` module
+configures the egress for an application that calls `http://api.openai.com`.
+
+```nix
+# nix/api-client/flake-module.nix
+top: {
+  flake.modules.service.api-client = {config, ...}: {
+    imports = [top.inputs.idr.modules.service.envoy-gateways];
+    config = {
+      # ... application process
+      idr.envoy.gateways.outbound.egress = let
+        typed = type: {"@type" = "type.googleapis.com/envoy.extensions.${type}";};
+      in {
+        domains = ["api.openai.com"];
+        envoy.resources.listeners = [{
+          name = "http";
+          filter_chains = [{
+            # Only connections from this application may use its API key.
+            name = "${config.idr.mesh.id}-openai";
+            filters = [{
+              name = "envoy.filters.network.http_connection_manager";
+              typed_config =
+                typed "filters.network.http_connection_manager.v3.HttpConnectionManager"
+                // {
+                  stat_prefix = config.idr.mesh.id;
+                  rds.route_config_name = config.idr.mesh.id;
+                  http_filters = [
+                    {
+                      name = "envoy.filters.http.credential_injector";
+                      typed_config =
+                        typed "filters.http.credential_injector.v3.CredentialInjector"
+                        // {
+                          overwrite = true;
+                          credential = {
+                            name = "envoy.http.injected_credentials.generic";
+                            typed_config =
+                              typed "http.injected_credentials.generic.v3.Generic"
+                              // {credential.name = "${config.idr.mesh.id}-openai";};
+                          };
+                        };
+                    }
+                    {
+                      name = "envoy.filters.http.router";
+                      typed_config = typed "filters.http.router.v3.Router";
+                    }
+                  ];
+                };
+            }];
+          }];
+        }];
+        # ... route table named config.idr.mesh.id and HTTPS cluster for api.openai.com
+      };
+    };
+  };
+}
+```
+
+In the deployment project, the `api-access` role supplies the key for its
+`api-worker` service. The inner `config.idr.mesh.id` is the service's mesh ID.
+
+```nix
+# nix/role/api-access/nixos-module.nix
+top: {config, lib, ...}: let
+  roleName = "api-access-${(lib.importJSON ./meta.json).id}";
+  cfg = config.idr.roles.${roleName};
+in {
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    system.services.api-worker = {config, ...}: {
+      imports = [top.self.modules.service.api-client];
+      # ... mesh ID, egress ID and pre-shared key
+      idr.envoy.gateways.outbound.egress.secrets."${config.idr.mesh.id}-openai" = {
+        template = "Bearer $KEY";
+        secrets.KEY = {sopsFile = ./openai.enc.json; key = "key";};
+      };
+    };
+  };
+}
+```
+
+### Example: an ingress for a public status page
+
+The `ops-services` project provides a reusable module called `uptime-monitor`
+that runs [Gatus](https://github.com/TwiN/gatus). In the deployment project,
+the `monitoring` role imports that module and creates a service named
+`public-status`. The ingress serves its status page at `status.example.com`.
+
+In `ops-services`, export `uptime-monitor` from a flake-parts module.
+
+```nix
+# nix/uptime-monitor/flake-module.nix in ops-services
+top: {
+  flake.modules.service.uptime-monitor = {config, lib, systemdPackage, ...}: let
+    cfg = config.uptime-monitor;
+    pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
+    name = "${config.idr.mesh.id}-dashboard";
+    settings = (pkgs.formats.yaml {}).generate "gatus.yaml" {
+      web = {address = "[::]"; port = cfg.port;};
+      endpoints = map (host: {
+        name = host;
+        url = "https://${host}/health";
+        interval = "1m";
+        conditions = ["[STATUS] == 200"];
+      }) cfg.checkHosts;
+    };
+  in {
+    imports = [top.inputs.idr.modules.service.envoy-gateways];
+
+    options.uptime-monitor = {
+      dashboardDomain = lib.mkOption {type = lib.types.str;};
+      checkHosts = lib.mkOption {type = lib.types.listOf lib.types.str;};
+      port = lib.mkOption {type = lib.types.port; default = 8080;};
+    };
+
+    config = {
+      process.argv = [(lib.getExe pkgs.gatus)];
+      systemd.service = {
+        environment.GATUS_CONFIG_PATH = toString settings;
+        serviceConfig.DynamicUser = true;
+      };
+
+      # For the ingress: a virtual host in its route table, and a cluster.
+      idr.envoy.gateways.public.ingress.envoy.resources = {
+        routes = [{
+          name = config.idr.envoy.gateways.public.ingress.routes;
+          virtual_hosts = [{
+            inherit name;
+            domains = [cfg.dashboardDomain];
+            routes = [{match.prefix = "/"; route.cluster = name;}];
+          }];
+        }];
+        clusters = [{
+          inherit name;
+          type = "STRICT_DNS";
+          dns_lookup_family = "V6_ONLY";
+          per_connection_buffer_limit_bytes = 32768;
+          load_assignment = {
+            cluster_name = name;
+            endpoints = [{
+              lb_endpoints = [{
+                endpoint.address.socket_address = {
+                  address = "${config.idr.mesh.id}.mesh";
+                  port_value = cfg.port;
+                };
+              }];
+            }];
+          };
+        }];
+      };
+    };
+  };
+}
+```
+
+The `monitoring` role chooses the dashboard's public hostname, the hosts Gatus
+checks, and the ingress that serves the page. Set `idr.envoy.gateways.public.ingress.certificates`
+to include the [certificate declaration](../certs/README.md) for `status.example.com`.
+
+```nix
+# nix/role/monitoring/nixos-module.nix
+top: {config, lib, ...}: let
+  roleName = "monitoring-${(lib.importJSON ./meta.json).id}";
+  cfg = config.idr.roles.${roleName};
+in {
+  key = toString ./nixos-module.nix;
+  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the monitoring role";
+
+  config = lib.mkIf cfg.enable {
+    system.services.public-status = {
+      imports = [top.inputs.ops-services.modules.service.uptime-monitor];
+      idr.mesh.id = "a1a1a1a1a1a1";
+      uptime-monitor = {
+        dashboardDomain = "status.example.com";
+        checkHosts = ["api.example.com" "auth.example.com"];
+      };
+      idr.envoy.gateways.public = {
+        id = "b2b2b2b2b2b2";
+        psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
+        # The monitoring role declares this certificate in its flake-module.nix.
+        ingress.certificates = [top.config.idr.certs."tls-${(lib.importJSON ./meta.json).id}"];
+      };
+    };
+  };
+}
+```
+
+The ingress uses the domain names recorded in the certificate's JSON SOPS file
+to select the certificate during the TLS handshake. The ingress machine can
+decrypt the entire SOPS files used for the pre-shared key, certificate, and
+`idr.envoy.gateways.public.ingress.secrets`. Keep unrelated secrets in separate files. If a source
+uses `exec`, the gateway runs the command on its own machine.
+
+Within the same project, IDR automatically adds each gateway machine as a
+recipient of the role's SOPS files it reads. For an ingress or egress
+in another project, explicitly list its machines in `recipientMachines` on
+each [SOPS source](../secrets/README.md#secret-references-or-sources) it reads
+and on each [certificate declaration](../certs/README.md) it uses. For a
+generated secret, set `recipientMachines` on each input that specifies
+`sopsFile`. When a recipient changes,
+[update the affected encrypted files](../../docs/mk-role.md#roles-from-another-repository)
+before deployment.
+
+If the gateway project names the application's deployment flake input
+`application`, use the corresponding path in the gateway service's `imports` list.
+
+- For the ingress, use `top.inputs.application.nixosConfigurations.monitor-1.config.system.services.public-status.idr.envoy.gateways.public.module`.
+- For the egress, use `top.inputs.application.nixosConfigurations.monitor-1.config.system.services.public-status.idr.envoy.gateways.outbound.module`.
+
+In this example, the ingress and `monitor-1` belong to the same deployment
+project. The ingress role imports the module generated by `public-status`
+from `monitor-1`'s NixOS configuration. It terminates TLS and publishes port
+443 over both TCP and UDP, with HTTP/3 on UDP. The ingress also supplies a
+`*.example.com` certificate for applications on matching subdomains that do
+not supply their own certificate.
+
+When a visitor opens `status.example.com`, the listener selects the status
+page's certificate during the TLS handshake, then uses the shared `https`
+route table to send the request to Gatus.
+
+```nix
+# nix/role/ingress/nixos-module.nix
+top: {config, lib, ...}: let
+  roleName = "ingress-${(lib.importJSON ./meta.json).id}";
+  cfg = config.idr.roles.${roleName};
+in {
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    system.services.ingress = {config, lib, ...}: let
+      typed = type: {"@type" = "type.googleapis.com/envoy.extensions.${type}";};
+      wildcard = "${config.idr.mesh.id}-wildcard";
+      # The certificate and its key, in one file.
+      pem = config.idr.secrets.wildcard-tls;
+      certificates = lib.filter (secret: secret ? tls_certificate) config.idr.envoy.resources.secrets;
+      commonTlsContext = secret: {tls_certificate_sds_secret_configs = [{inherit (secret) name;}];};
+      # The requested domain (SNI) picks the filter chain of its certificate.
+      # The ingress role supplies the wildcard match below. Each imported
+      # application adds matches for its idr.envoy.gateways.public.ingress.certificates.
+      byDomain.matcher_tree = {
+        input = {
+          name = "server-name";
+          typed_config = typed "matching.common_inputs.network.v3.ServerNameInput";
+        };
+        custom_match = {
+          name = "domains";
+          typed_config = {
+            "@type" = "type.googleapis.com/xds.type.matcher.v3.ServerNameMatcher";
+            domain_matchers = [{
+              domains = ["*.example.com"];
+              on_match.action = {
+                name = wildcard;
+                typed_config = {"@type" = "type.googleapis.com/google.protobuf.StringValue"; value = wildcard;};
+              };
+            }];
+          };
+        };
+      };
+      manager = options: {
+        name = "envoy.filters.network.http_connection_manager";
+        typed_config =
+          typed "filters.network.http_connection_manager.v3.HttpConnectionManager"
+          // {
+            # Requests are internal by the client's address, not by an
+            # X-Forwarded-For that it sends.
+            use_remote_address = true;
+            # As Envoy's edge proxy best practices recommend.
+            request_headers_timeout = "10s";
+            normalize_path = true;
+            merge_slashes = true;
+            path_with_escaped_slashes_action = "UNESCAPE_AND_REDIRECT";
+            common_http_protocol_options.headers_with_underscores_action = "REJECT_REQUEST";
+            http2_protocol_options = {
+              max_concurrent_streams = 100;
+              initial_stream_window_size = 65536;
+              initial_connection_window_size = 1048576;
+            };
+            rds.route_config_name = "https";
+            http_filters = [{
+              name = "envoy.filters.http.router";
+              typed_config = typed "filters.http.router.v3.Router";
+            }];
+          }
+          // options;
+      };
+    in {
+      imports = [
+        top.inputs.idr.modules.service.envoy
+        top.self.nixosConfigurations.monitor-1.config.system.services.public-status.idr.envoy.gateways.public.module
+      ];
+      idr.mesh = {
+        id = "b2b2b2b2b2b2";
+        publish = [{proto = "tcp"; port = 443;} {proto = "udp"; port = 443;}];
+      };
+      idr.secrets-source.wildcard-tls = {sopsFile = ./tls.enc.json; key = "wildcard_pem";};
+
+      idr.envoy.resources = {
+        # Each with a filter chain for each certificate, named after it.
+        listeners = [
+          {
+            name = "https";
+            address.socket_address = {address = "::"; port_value = 443; ipv4_compat = true;};
+            per_connection_buffer_limit_bytes = 32768;
+            listener_filters = [{
+              name = "envoy.filters.listener.tls_inspector";
+              typed_config = typed "filters.listener.tls_inspector.v3.TlsInspector";
+            }];
+            filter_chain_matcher = byDomain;
+            filter_chains = map (secret: {
+              inherit (secret) name;
+              transport_socket = {
+                name = "envoy.transport_sockets.tls";
+                typed_config = typed "transport_sockets.tls.v3.DownstreamTlsContext" // {
+                  common_tls_context = commonTlsContext secret // {alpn_protocols = ["h2" "http/1.1"];};
+                };
+              };
+              filters = [(manager {
+                stat_prefix = "https";
+              })];
+            }) certificates;
+          }
+          {
+            name = "http3";
+            address.socket_address = {protocol = "UDP"; address = "::"; port_value = 443; ipv4_compat = true;};
+            udp_listener_config = {
+              quic_options = {};
+              downstream_socket_config.prefer_gro = true;
+            };
+            filter_chain_matcher = byDomain;
+            filter_chains = map (secret: {
+              inherit (secret) name;
+              transport_socket = {
+                name = "envoy.transport_sockets.quic";
+                typed_config =
+                  typed "transport_sockets.quic.v3.QuicDownstreamTransport"
+                  // {downstream_tls_context.common_tls_context = commonTlsContext secret;};
+              };
+              filters = [(manager {
+                stat_prefix = "http3";
+                codec_type = "HTTP3";
+                http3_protocol_options = {};
+              })];
+            }) certificates;
+          }
+        ];
+        # Applications add virtual hosts. Alt-Svc tells clients about HTTP/3.
+        routes = [{
+          name = "https";
+          request_headers_to_add = [{
+            header = {key = "x-real-ip"; value = "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%";};
+            append_action = "OVERWRITE_IF_EXISTS_OR_ADD";
+          }];
+          response_headers_to_add = [{header = {key = "alt-svc"; value = "h3=\":443\"; ma=86400";};}];
+        }];
+        # Applications add their certificates.
+        secrets = [{
+          name = wildcard;
+          tls_certificate = {certificate_chain = pem; private_key = pem;};
+        }];
+      };
+    };
+  };
+}
+```
+
+Both listeners use `rds.route_config_name = "https"` to select the shared
+route table. Each filter chain names its certificate in
+`tls_certificate_sds_secret_configs`. When `rds.route_config_name` names a table
+in `idr.envoy.resources.routes`, leave `rds.config_source` unset. IDR points
+Envoy to the file it loads and watches for updates. IDR also supplies an
+omitted `sds_config` for a certificate reference that names an entry in
+`idr.envoy.resources.secrets`.
+
+The ingress prefers an exact hostname match over a wildcard. It presents the
+status page's certificate for `status.example.com` and the `*.example.com`
+certificate for other matching names, such as `docs.example.com`. If the
+client sends no server name or the name matches no filter chain, the TLS
+handshake fails.
+
+For connections from other machines, the ingress sees the client's address on
+its [published ports](../mesh/README.md#published-ports). The shared `https`
+route table sets `X-Real-IP` to that address on requests to applications,
+overwriting any value the client supplied.
+
+Importing the application's generated ingress module enables
+`idr.envoy.httpRedirect` by default. It publishes TCP port 80 and creates a
+listener and route table, both named `http`, to redirect requests to HTTPS.
+To serve `/health` over plain HTTP, `uptime-monitor` adds a virtual host for
+`status.example.com` to the `http` route table. Its first route forwards
+`/health` to Gatus. Its last route redirects every other path to HTTPS.
+
+```nix
+# nix/uptime-monitor/flake-module.nix in ops-services
+top: {
+  flake.modules.service.uptime-monitor = {config, lib, systemdPackage, ...}: let
+    cfg = config.uptime-monitor;
+    name = "${config.idr.mesh.id}-dashboard";
+    # ...
+  in {
+    # ... imports and options
+    config = {
+      # ...
+      idr.envoy.gateways.public.ingress.envoy.resources = {
+        # ... clusters
+        routes = [
+          # ... existing https route table
+          {
+            name = "http";
+            virtual_hosts = [{
+              name = "${name}-http";
+              domains = [cfg.dashboardDomain];
+              routes = [
+                {match.path = "/health"; route.cluster = name;}
+                {match.prefix = "/"; redirect.https_redirect = true;}
+              ];
+            }];
+          }
+        ];
+      };
+    };
+  };
+}
+```
+
+To disable the built-in port 80 listener and its HTTPS redirect, set
+`idr.envoy.httpRedirect.enable = false` inside `system.services.ingress` in
+`nix/role/ingress/nixos-module.nix`.
+
+#### Sizing the ingress
+
+Use `idr.envoy.overload_manager` to cap incoming connections and control how
+the ingress responds to memory pressure. Size the heap and connection limits
+for the machine. At 95% of the example's 1 GiB heap limit, Envoy tries to
+return unused heap memory to the operating system. At 98%, it responds to new
+HTTP requests with `503 Service Unavailable`.
+This example sets a limit of 25,000 simultaneous downstream connections per
+ingress instance.
+
+```nix
+# nix/role/ingress/nixos-module.nix
+top: {config, lib, ...}: let
+  roleName = "ingress-${(lib.importJSON ./meta.json).id}";
+  cfg = config.idr.roles.${roleName};
+in {
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    system.services.ingress = {config, lib, ...}: let
+      typed = type: {"@type" = "type.googleapis.com/envoy.extensions.${type}";};
+      # ... listener and certificate definitions
+    in {
+      # ... imports, mesh settings and Envoy resources
+      idr.envoy.overload_manager = {
+        refresh_interval = "0.25s";
+        resource_monitors = [
+          {
+            name = "envoy.resource_monitors.fixed_heap";
+            typed_config =
+              typed "resource_monitors.fixed_heap.v3.FixedHeapConfig"
+              // {max_heap_size_bytes = 1024 * 1024 * 1024;};
+          }
+          {
+            name = "envoy.resource_monitors.global_downstream_max_connections";
+            typed_config =
+              typed "resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig"
+              // {max_active_downstream_connections = 25000;};
+          }
+        ];
+        actions = [
+          {
+            name = "envoy.overload_actions.shrink_heap";
+            triggers = [{name = "envoy.resource_monitors.fixed_heap"; threshold.value = 0.95;}];
+          }
+          {
+            name = "envoy.overload_actions.stop_accepting_requests";
+            triggers = [{name = "envoy.resource_monitors.fixed_heap"; threshold.value = 0.98;}];
+          }
+        ];
+      };
+    };
+  };
+}
+```
+
+The example uses a 32 KiB per-connection buffer limit on both the HTTPS
+listener and the dashboard cluster. For guidance on overload actions, timeouts,
+path handling, and HTTP/2 limits, see
+[Envoy's edge proxy best practices](https://www.envoyproxy.io/docs/envoy/latest/configuration/best_practices/edge).
+
+### Example: health checks through an egress
+
+Gatus checks `https://api.example.com/health` and
+`https://auth.example.com/health`. Inside `public-status`, both hostnames resolve
+to the egress's mesh address because they are listed in `idr.envoy.gateways.outbound.egress.domains`.
+The egress presents the certificate for the requested host and opens
+its own HTTPS connection to that host.
+
+In the same `uptime-monitor` module, declare an `outbound` gateway
+alongside the `public` gateway. This example adds one filter chain to the egress's
+`https` listener for each hostname in `checkHosts`.
+Envoy selects a chain when the connection comes from `public-status`, which
+defines it, and the TLS server name matches that chain's hostname. The route
+table forwards only `/health`.
+
+```nix
+# nix/uptime-monitor/flake-module.nix in ops-services
+top: {
+  flake.modules.service.uptime-monitor = {config, lib, systemdPackage, ...}: let
+    cfg = config.uptime-monitor;
+    name = "${config.idr.mesh.id}-dashboard";
+    # ...
+  in {
+    # ... imports and options
+    config = {
+      # ...
+      idr.envoy.gateways.outbound.egress = let
+        typed = type: {"@type" = "type.googleapis.com/envoy.extensions.${type}";};
+        cluster = domain: "${name}-${domain}";
+        manager = {
+          name = "envoy.filters.network.http_connection_manager";
+          typed_config =
+            typed "filters.network.http_connection_manager.v3.HttpConnectionManager"
+            // {
+              stat_prefix = name;
+              rds.route_config_name = name;
+              http_filters = [{
+                name = "envoy.filters.http.router";
+                typed_config = typed "filters.http.router.v3.Router";
+              }];
+            };
+        };
+      in {
+        domains = cfg.checkHosts;
+        tls = cfg.checkHosts;
+        listeners = ["https"];
+        envoy.resources = {
+          listeners = [{
+            name = "https";
+            filter_chains = map (domain: {
+              name = cluster domain;
+              filter_chain_match.server_names = [domain];
+              transport_socket = {
+                name = "envoy.transport_sockets.tls";
+                typed_config =
+                  typed "transport_sockets.tls.v3.DownstreamTlsContext"
+                  // {common_tls_context.tls_certificate_sds_secret_configs = [{name = "tls:${domain}";}];};
+              };
+              filters = [manager];
+            }) cfg.checkHosts;
+          }];
+          routes = [{
+            inherit name;
+            virtual_hosts = map (domain: {
+              name = cluster domain;
+              domains = [domain];
+              routes = [{match.path = "/health"; route.cluster = cluster domain;}];
+            }) cfg.checkHosts;
+          }];
+          # Verify each upstream host against the system's certificates,
+          # which Envoy watches as a secret.
+          secrets = [{
+            name = "${name}-system-ca";
+            validation_context.trusted_ca.filename = "/etc/ssl/certs/ca-certificates.crt";
+          }];
+          clusters = map (domain: {
+            name = cluster domain;
+            type = "LOGICAL_DNS";
+            load_assignment = {
+              cluster_name = cluster domain;
+              endpoints = [{
+                lb_endpoints = [{
+                  endpoint.address.socket_address = {address = domain; port_value = 443;};
+                }];
+              }];
+            };
+            transport_socket = {
+              name = "envoy.transport_sockets.tls";
+              typed_config =
+                typed "transport_sockets.tls.v3.UpstreamTlsContext"
+                // {
+                  sni = domain;
+                  common_tls_context.combined_validation_context = {
+                    default_validation_context.match_typed_subject_alt_names = [{san_type = "DNS"; matcher.exact = domain;}];
+                    validation_context_sds_secret_config.name = "${name}-system-ca";
+                  };
+                };
+            };
+          }) cfg.checkHosts;
+        };
+      };
+    };
+  };
+}
+```
+
+In the `monitoring` role, set `public-status`'s `idr.envoy.gateways.outbound.id` to the egress
+service's mesh ID and supply the pre-shared key for that connection.
+
+```nix
+# nix/role/monitoring/nixos-module.nix
+top: {config, lib, ...}: let
+  roleName = "monitoring-${(lib.importJSON ./meta.json).id}";
+  cfg = config.idr.roles.${roleName};
+in {
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    system.services.public-status = {
+      # ... imports, mesh ID, uptime-monitor settings and ingress
+      idr.envoy.gateways.outbound = {
+        id = "c3c3c3c3c3c3";
+        psk = {sopsFile = ./egress-psk.enc.json; key = "psk";};
+      };
+    };
+  };
+}
+```
+
+The egress role defines the HTTPS listener with a TLS inspector to read the
+requested server name. The role allows outbound TCP connections to port 443,
+supplies the egress CA passphrase through `idr.envoy.caSecret`, and imports
+the egress module generated by `public-status` on `monitor-1`.
+
+```nix
+# nix/role/egress/nixos-module.nix
+top: {config, lib, ...}: let
+  roleName = "egress-${(lib.importJSON ./meta.json).id}";
+  cfg = config.idr.roles.${roleName};
+in {
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    system.services.egress = {config, ...}: {
+      imports = [
+        top.inputs.idr.modules.service.envoy
+        top.self.nixosConfigurations.monitor-1.config.system.services.public-status.idr.envoy.gateways.outbound.module
+      ];
+      idr.mesh = {
+        id = "c3c3c3c3c3c3";
+        internet = {
+          enable = true;
+          allow = [{proto = "tcp"; port = 443;}];
+        };
+      };
+      idr.secrets-source.egress-ca = {sopsFile = ./egress-ca.enc.json; key = "passphrase";};
+      idr.envoy = {
+        # Use the same long, randomly generated, single-line passphrase on every egress instance.
+        caSecret = config.idr.secrets.egress-ca;
+        resources.listeners = [{
+          name = "https";
+          address.socket_address = {address = "::"; port_value = 443;};
+          listener_filters = [{
+            name = "envoy.filters.listener.tls_inspector";
+            typed_config."@type" = "type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector";
+          }];
+        }];
+      };
+    };
+  };
+}
+```
+
+### Merging
+
+IDR merges definitions that target the same Envoy configuration. A gateway
+combines its own `idr.envoy` with the `ingress.envoy` and `egress.envoy`
+contributions from each named gateway module it imports.
+
+- Within each list of listeners, clusters, route tables, or secrets, entries
+  with the same nonempty `name` merge. The same rule applies to `filter_chains`
+  within one listener and `virtual_hosts` within one route table. Both the
+  ingress and `public-status` define a route table named `https`. The merged
+  table contains the ingress's header settings and the status page's virtual
+  host.
+- Other lists concatenate. In a server-name matcher's `domain_matchers` list,
+  IDR keeps identical entries only once.
+- Conflicting values for a scalar field, such as a listener's port, fail
+  evaluation if they have the same winning priority. Use `lib.mkDefault` for
+  a fallback, `lib.mkForce` to override ordinary definitions, or
+  `lib.mkOverride` to set a priority explicitly. Lower numbers take precedence.
+  These priorities also apply to named list elements. Use `lib.mkIf` to
+  include a definition conditionally.
+
+For an application-specific resource, a name such as
+`${config.idr.mesh.id}-dashboard` helps avoid collisions. To extend an
+existing resource, reuse its name, as `public-status` does with the `https`
+route table.
+
+### Secrets
+
+- The **application's role** declares a secret source in the gateway entry's
+  `ingress.secrets` or `egress.secrets`. Refer to it by name in the application's Envoy
+  configuration, as in the [API key example](#add-an-api-key-at-the-egress).
+- In the **gateway's own Envoy configuration**, use its local
+  `config.idr.secrets.<name>` directly in data source fields.
+
+### Metrics
+
+To expose Envoy's metrics to Prometheus, set `idr.envoy.metrics.textfileDirectory`
+to the directory watched by `node_exporter`'s textfile collector. The
+[mesh monitoring example](../mesh/README.md#monitoring) shows how to configure
+the collector.
+
+```nix
+# nix/role/ingress/nixos-module.nix
+top: {config, lib, ...}: let
+  roleName = "ingress-${(lib.importJSON ./meta.json).id}";
+  cfg = config.idr.roles.${roleName};
+in {
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    system.services.ingress = {config, lib, ...}: let
+      # ... listener and certificate definitions
+    in {
+      # ...
+      idr.envoy.metrics.textfileDirectory = "/var/lib/node-exporter-textfile";
+    };
+  };
+}
+```
+
+Every 15 seconds, IDR writes `idr-envoy-<service>.prom` to the collector
+directory. For this example, the file is `idr-envoy-ingress.prom` and each
+series carries the label `service="ingress"`.
+
+### Deployments
+
+Envoy configuration changes apply by reloading the running service. IDR
+updates the running process or starts a new Envoy process that takes over its
+listeners.
+
+- If a deployment changes only `idr.envoy.resources` or secrets used
+  exclusively by those resources, Envoy applies the changes without
+  restarting. Envoy updates route tables and named secrets in
+  `resources.secrets` without draining existing connections. Updating a cluster
+  drains its upstream connection pools. Updating or removing a filter chain
+  drains the client connections using that chain. Changing only the matcher
+  affects new connections. Replacing the whole listener drains all its client
+  connections. If a cluster or listener uses `config.idr.secrets.<name>`
+  directly, changing the secret updates that cluster or listener, with the same
+  draining behavior described above.
+- IDR starts a new Envoy process to take over the listeners when the bootstrap
+  configuration, a secret it uses, `idr.envoy.package`, or `idr.envoy.args`
+  changes. Rotating the passphrase in `idr.envoy.caSecret` reloads the running
+  service. If a deployment adds or renames a cluster in
+  `idr.envoy.static_resources.clusters` and updates a route to use that name,
+  only the new Envoy process can forward requests to that cluster. During a
+  hot restart, the old Envoy process drains its connections. By default, it
+  shuts down after 15 minutes, closing any connections still open. The
+  following `idr.envoy.args` settings give connections 60 seconds to drain
+  and set the old process's shutdown deadline to 90 seconds after the hot
+  restart begins.
+
+```nix
+# nix/role/ingress/nixos-module.nix
+top: {config, lib, ...}: let
+  roleName = "ingress-${(lib.importJSON ./meta.json).id}";
+  cfg = config.idr.roles.${roleName};
+in {
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    system.services.ingress = {config, lib, ...}: let
+      # ... listener and certificate definitions
+    in {
+      # ...
+      idr.envoy.args = ["--drain-time-s" "60" "--parent-shutdown-time-s" "90"];
+    };
+  };
+}
+```
+
+Building the system validates the Envoy configuration with placeholders for
+the files Envoy reads on the machine, so a typo fails the build. If the
+configuration reads a file other than a certificate, key, session ticket key
+or generic secret, the build leaves validation to the deployment.
+
+During a reload, IDR validates the new configuration using the secrets on the
+target machine, then waits for Envoy to apply it. The same checks run when
+only a secret used by Envoy changes, whether it comes from SOPS or a local
+generator.
+
+- If validation fails, IDR stops the deployment before installing the new
+  configuration. Envoy continues serving with its current configuration.
+- A deployment also fails if the running Envoy rejects a resource after
+  validation. For example, a listener can pass validation but fail to bind to
+  an IP address the machine does not have. If Envoy rejects an update to an
+  existing resource, its previous version stays active. A rejected new resource
+  never becomes active. Other changes from the same deployment may already be
+  serving traffic until automatic rollback restores the previous generation.
+- If the replacement Envoy process fails to start during a hot restart, the
+  deployment fails. The previous process continues serving traffic. Until you
+  restart this Envoy service, the supervisor rejects further reloads before
+  validation, even with a known-good configuration. For the example ingress,
+  run `systemctl restart ingress.service`. The restart closes any connections
+  still open on that instance.
+
+IDR uses Envoy's admin interface to check that a deployment has taken effect.
+The default address is the Unix socket `/run/idr-envoy-<service>/admin`. If
+you set `idr.envoy.admin.address`, choose an address the service can reach.
+
+The egress reloads daily to check its TLS certificates and renew any that
+need it. If the reload fails, `idr_mesh_reload_failed` is `1`, and the
+service journal gives the reason. See [mesh monitoring](../mesh/README.md#monitoring).
+
+If you filter statistics with `idr.envoy.stats_config`, retain those ending
+in `.version_text` or `.update_rejected`, along with
+`listener_manager.listener_create_failure`, `cluster_manager.warming_clusters`,
+and `listener_manager.total_listeners_warming`. IDR uses them to check that
+Envoy accepted the updates and that listeners and clusters are ready.
+
+If a deployment changes a systemd startup setting, such as the service's
+sandbox, NixOS automatically drains and restarts the service to apply it.
+
+When systemd stops or restarts the service, Envoy drains connections for
+`idr.envoy.drainOnStop` seconds (5 by default). This gives active requests
+time to finish and clients a chance to reconnect to another instance. When
+Envoy stops, it closes any remaining connections, including WebSockets.
+
+#### Rotate the egress CA
+
+Update the passphrase in the secret referenced by `idr.envoy.caSecret` and
+deploy it to every instance of the egress. Applications can keep running.
+The egress cross-signs the new CA with an older CA, usually the previous one.
+Applications that still trust only the older CA can keep connecting and load
+the new CA at their next normal start. During the rollout, egress instances
+with the old passphrase keep issuing certificates with the previous CA.
+
+Once every egress instance issues with the new CA and every application
+instance that trusts the egress has started with the new CA in its trust
+bundle, the egress removes the older CAs and stops serving their
+cross-certificates.
+
+Run `idr-mesh status` on an egress machine to check rotation progress.
+`holdouts` lists instances whose reports omit the new CA. An instance also
+appears under `unlisted` if its report contains none of the egress's listed
+CAs. See [mesh monitoring](../mesh/README.md#monitoring) for Prometheus
+alerts on CA rotation.
+
+If the passphrase leaks, rotate it. For each application instance that trusts
+the egress, wait until its `/etc/ssl/certs/ca-certificates.crt` contains the
+new CA, then restart that instance. Once the old CA is gone from that
+instance's trust bundle, restart the instance again so it stops trusting the
+old CA.

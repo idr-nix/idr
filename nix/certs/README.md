@@ -3,18 +3,16 @@
 Manage certificates in the role that uses them. Before issuing, configure the
 role's [secret recipients](../../docs/mk-role.md#optional-secrets).
 
-Add a `perSystem` definition to the role's `flake-module.nix`. Include the role ID
-in certificate names to avoid collisions between projects. For example:
+Declare the certificate in the role's `flake-module.nix`. Include the role ID in
+certificate names to avoid collisions between projects. For example:
 
 ```nix
-perSystem = {...}: {
-  idr.certs."tls-${(lib.importJSON ./meta.json).id}" = {
-    sopsFile = ./certs.enc.json;
-    domains = ["example.com" "*.example.com"];
-    email = "ops@example.com";
-    legoFlags = ["--dns" "cloudflare"];
-    envRename.CLOUDFLARE_DNS_API_TOKEN = "CLOUDFLARE_PROJECT_TOKEN";
-  };
+idr.certs."tls-${(lib.importJSON ./meta.json).id}" = {
+  sopsFile = ./certs.enc.json;
+  domains = ["example.com" "*.example.com"];
+  email = "ops@example.com";
+  legoFlags = ["--dns" "cloudflare"];
+  envRename.CLOUDFLARE_DNS_API_TOKEN = "CLOUDFLARE_PROJECT_TOKEN";
 };
 ```
 
@@ -22,6 +20,8 @@ perSystem = {...}: {
 options. `envRename` is optional; it maps the provider's variable names to variables in the calling
 environment, allowing different certificates to use different provider accounts.
 In this example, supply `CLOUDFLARE_PROJECT_TOKEN` when running the updater.
+List machines of other projects that use the certificate in its
+`recipientMachines`.
 
 ### Issue and update
 
@@ -63,10 +63,11 @@ configuration to load the certificates into services.
 
 ### Use a certificate
 
-In the role's `nixos-module.nix`, register the same certificate name:
+In the role's `nixos-module.nix`, which receives the flake's `top`, register its
+declaration:
 
 ```nix
-idr.certs-source."tls-${(lib.importJSON ./meta.json).id}" = ./certs.enc.json;
+idr.certs-source = [top.config.idr.certs."tls-${(lib.importJSON ./meta.json).id}"];
 ```
 
 `config.idr.certs.<name>` provides three [secret references](../secrets/README.md)

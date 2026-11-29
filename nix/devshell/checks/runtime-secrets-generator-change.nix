@@ -1,6 +1,6 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: {
-    checks.runtime-secrets-manual-refresh = pkgs.testers.runNixOSTest {
+    checks.runtime-secrets-generator-change = pkgs.testers.runNixOSTest {
       imports = [
         (lib.modules.importApply ./runtime-secrets-fixture.nix {
           inherit top;
@@ -8,7 +8,7 @@ top: {lib, ...}: {
         })
       ];
 
-      name = "runtime-secrets-manual-refresh";
+      name = "runtime-secrets-generator-change";
 
       defaults = {
         config,
@@ -20,10 +20,15 @@ top: {lib, ...}: {
             secrets.TOKEN = config.idr.secrets.api-token;
             template = "Authorization: Bearer $TOKEN";
           };
+          # Generated without inputs.
+          salt.exec = "echo one";
           app-config = {
-            secrets.HEADER = config.idr.secrets.auth-header;
+            secrets = {
+              HEADER = config.idr.secrets.auth-header;
+              SALT = config.idr.secrets.salt;
+            };
             exec = ''
-              ${pkgs.jq}/bin/jq -n '{authorization: env.HEADER}'
+              ${pkgs.jq}/bin/jq -n '{authorization: env.HEADER, salt: env.SALT}'
             '';
           };
         };
@@ -62,15 +67,18 @@ top: {lib, ...}: {
             ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
           };
         };
-        specialisation = {
-          template-updated.configuration.idr.secrets-source.auth-header.template =
-            lib.mkForce "X-API-Token: $TOKEN";
-          generator-updated.configuration.idr.secrets-source = {
+        specialisation = let
+          generator = {
             auth-header.template = lib.mkForce "X-API-Token: $TOKEN";
             app-config.exec = lib.mkForce ''
-              ${pkgs.jq}/bin/jq -n '{authorization: env.HEADER, version: 2}'
+              ${pkgs.jq}/bin/jq -n '{authorization: env.HEADER, salt: env.SALT, version: 2}'
             '';
           };
+        in {
+          template-updated.configuration.idr.secrets-source.auth-header.template =
+            lib.mkForce "X-API-Token: $TOKEN";
+          generator-updated.configuration.idr.secrets-source = generator;
+          root-updated.configuration.idr.secrets-source = generator // {salt.exec = lib.mkForce "echo two";};
         };
       };
 
@@ -89,46 +97,47 @@ top: {lib, ...}: {
             ).splitlines()
             return token_hash.split()[0], config_hash.split()[0], application_hash.strip(), pid.strip()
 
-        template_system, generator_system = machine.succeed(
+        template_system, generator_system, root_system = machine.succeed(
             "set -e; "
             "readlink -f /run/current-system/specialisation/template-updated; "
-            "readlink -f /run/current-system/specialisation/generator-updated"
+            "readlink -f /run/current-system/specialisation/generator-updated; "
+            "readlink -f /run/current-system/specialisation/root-updated"
         ).splitlines()
         original_token_hash, original_config_hash, application_hash, original_pid = application_state()
         assert application_hash == original_config_hash
         assert original_pid != "0"
 
-        with subtest("deploy a template-only change and reload the application manually"):
+        with subtest("a template-only change reloads the application through the generated chain"):
             machine.succeed(template_system + "/bin/switch-to-configuration test", timeout=180)
             machine.wait_until_succeeds('test -z "$(systemctl list-jobs --no-legend)"')
             template_token_hash, template_hash, application_hash, application_pid = application_state()
             assert template_hash != original_config_hash
             assert template_token_hash == original_token_hash
-            assert application_hash == original_config_hash
-            assert application_pid == original_pid
-
-            machine.succeed("systemctl reload my-app")
             machine.wait_until_succeeds(
-                "test \"$(cat /run/my-app/config.sha256)\" = " + template_hash
+                "test \"$(cat /run/my-app/config.sha256)\" = " + template_hash, timeout=60
             )
             assert machine.succeed("systemctl show my-app -p MainPID --value").strip() == original_pid
 
-        with subtest("deploy a generator change and restart the application manually"):
+        with subtest("a generator change reloads the application"):
             machine.succeed(generator_system + "/bin/switch-to-configuration test", timeout=180)
             machine.wait_until_succeeds('test -z "$(systemctl list-jobs --no-legend)"')
             generator_token_hash, generator_hash, application_hash, application_pid = application_state()
             assert generator_hash not in [original_config_hash, template_hash]
             assert generator_token_hash == original_token_hash
-            assert application_hash == template_hash
-            assert application_pid == original_pid
-
-            machine.succeed("systemctl restart my-app")
-            machine.wait_for_unit("my-app.service")
             machine.wait_until_succeeds(
-                "test \"$(cat /run/my-app/config.sha256)\" = " + generator_hash
+                "test \"$(cat /run/my-app/config.sha256)\" = " + generator_hash, timeout=60
             )
-            updated_pid = machine.succeed("systemctl show my-app -p MainPID --value").strip()
-            assert updated_pid != "0" and updated_pid != original_pid
+            assert machine.succeed("systemctl show my-app -p MainPID --value").strip() == original_pid
+
+        with subtest("a change of a generated secret without inputs reloads the application"):
+            machine.succeed(root_system + "/bin/switch-to-configuration test", timeout=180)
+            machine.wait_until_succeeds('test -z "$(systemctl list-jobs --no-legend)"')
+            root_token_hash, root_hash, application_hash, application_pid = application_state()
+            assert root_hash != generator_hash
+            machine.wait_until_succeeds(
+                "test \"$(cat /run/my-app/config.sha256)\" = " + root_hash, timeout=60
+            )
+            assert machine.succeed("systemctl show my-app -p MainPID --value").strip() == original_pid
       '';
     };
   };

@@ -1,4 +1,4 @@
-# Copied into the generated role by the test, as the documented perSystem example.
+# Copied into the generated role by the test, as the documented example.
 top: {lib, ...}: let
   certificate = domain: file: {
     sopsFile = file;
@@ -9,12 +9,10 @@ top: {lib, ...}: let
   };
 in {
   flake.modules.nixos.role-tls = lib.modules.importApply ./nixos-module.nix top;
-  perSystem = {...}: {
-    idr.certs = {
-      tls-first = certificate "first.example.test" ./certs.enc.yaml;
-      tls-second = certificate "second.example.test" ./certs.enc.yaml;
-      tls-third = certificate "third.example.test" ./certs.enc.json;
-      tls-fourth = certificate "fourth.example.test" ./certs.enc.yaml;
-    };
+  idr.certs = {
+    tls-first = certificate "first.example.test" ./certs.enc.yaml;
+    tls-second = certificate "second.example.test" ./certs.enc.yaml;
+    tls-third = certificate "third.example.test" ./certs.enc.json;
+    tls-fourth = certificate "fourth.example.test" ./certs.enc.yaml;
   };
 }

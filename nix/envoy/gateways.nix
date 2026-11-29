@@ -1,0 +1,217 @@
+# The Envoy gateways a workload connects to and the module each imports.
+top: {
+  config,
+  lib,
+  ...
+}: let
+  inherit (lib) mkOption types;
+  mesh = config.idr.mesh;
+  meshId = mesh.id;
+  idType = types.strMatching "[0-9a-f]{12}";
+  secretsOption = gateway:
+    mkOption {
+      type = types.attrsOf top.idr-lib.types.secretSource;
+      default = {};
+      example = lib.literalExpression ''{openai-key = {sopsFile = ./openai.enc.json; key = "key";};}'';
+      description = ''
+        Secret sources that the ${gateway}'s machine reads, such as an API key.
+        Each becomes a generic secret of the same name in the ${gateway}'s
+        `resources.secrets`, which `envoy` refers to by name.
+      '';
+    };
+  # A declaration, or a SOPS file, possibly one that Nix builds.
+  sopsFileOf = certificate:
+    if certificate ? sopsFile
+    then certificate.sopsFile
+    else certificate;
+  # The SOPS files of sources, also nested ones, with the machines of other
+  # projects that read them. A source read from SOPS has no inputs.
+  sopsFiles = sources:
+    lib.concatMap (source:
+      if source.sopsFile != null
+      then [
+        {
+          file = source.sopsFile;
+          inherit (source) recipientMachines;
+        }
+      ]
+      else sopsFiles (lib.attrValues source.secrets))
+    sources;
+
+  directionOptions = direction: {
+    secrets = secretsOption direction;
+  };
+  ingressOptions =
+    directionOptions "ingress"
+    // {
+      certificates = mkOption {
+        type = top.idr-lib.types.certificates;
+        default = {};
+        example = lib.literalExpression ''[top.config.idr.certs."tls-<role id>"]'';
+        description = ''
+          Certificates for this service's domains, chosen by the role, as in
+          `idr.certs-source`: their declarations in `idr.certs`, or their JSON
+          SOPS files by name. The ingress's machine reads them, and so do the
+          `recipientMachines` of their declarations.
+        '';
+      };
+      tlsListeners = mkOption {
+        type = types.listOf types.str;
+        default = ["https" "http3"];
+        description = ''
+          The ingress's TLS listeners that serve this service, which the ingress
+          must have. In each, the certificates' domains lead to the filter chains
+          of the same names. Plain HTTP reaches this service through the
+          ingress's `http` route table.
+        '';
+      };
+      routes = mkOption {
+        type = types.str;
+        default = "https";
+        description = ''
+          Which of the ingress's route tables serves this service, chosen by the
+          role. The service's `envoy` puts its virtual hosts there.
+        '';
+      };
+      envoy = mkOption {
+        type = types.deferredModule;
+        default = {};
+        description = ''
+          Envoy configuration for the ingress, in the format of its `idr.envoy`,
+          typically a virtual host in the `routes` table and a cluster. It refers
+          to `secrets` by name, and cannot contain secret references: they are
+          paths on this service's machine.
+        '';
+      };
+    };
+  ingressConfig = import ./ingress.nix {inherit top lib sopsFileOf;};
+  egressFor = import ./egress.nix {inherit top lib mesh;};
+
+  connection = name: {
+    id,
+    psk,
+    ingress,
+    egress,
+    ...
+  }: let
+    path = "idr.envoy.gateways.${name}";
+    outbound = egressFor "${path}.egress" egress;
+    assertions =
+      [
+        {
+          assertion = ingress != null || egress != null;
+          message = "${path} needs an ingress or egress block.";
+        }
+        {
+          assertion = lib.length declarationsById.${id} == 1;
+          message = "${path}.id must select a distinct mesh ID. Configure both directions for ${toString id} in one named gateway entry.";
+        }
+      ]
+      ++ lib.optionals (egress != null) outbound.assertions;
+    secretSets = lib.optional (egress != null) egress.secrets ++ lib.optional (ingress != null) ingress.secrets;
+  in {
+    inherit id assertions;
+    peer = {inherit psk;} // lib.optionalAttrs (egress != null) outbound.peer;
+    recipients =
+      lib.concatMap (secrets: sopsFiles (lib.attrValues secrets)) secretSets
+      ++ lib.optionals (ingress != null) (lib.mapAttrsToList (_: certificate: {
+          file = sopsFileOf certificate;
+          recipientMachines = certificate.recipientMachines or [];
+        })
+        ingress.certificates);
+
+    module = gateway @ {
+      config,
+      options,
+      ...
+    }: let
+      target = config.idr.mesh;
+      selected = target.id == id && mesh.ipv6Prefix != null && target.ipv6Prefix == mesh.ipv6Prefix;
+      genericSecrets = secrets: {
+        idr.secrets-source = secrets;
+        idr.envoy = _: {
+          resources.secrets =
+            lib.mapAttrsToList (name: _: {
+              inherit name;
+              generic_secret.secret = config.idr.secrets.${name};
+            })
+            secrets;
+        };
+      };
+    in {
+      imports = [top.self.modules.service.envoy];
+      config = lib.mkMerge [
+        {
+          assertions =
+            assertions
+            ++ [
+              {
+                assertion = selected;
+                message = "The gateway with mesh ID ${toString target.id} in mesh ${toString target.ipv6Prefix} imports the ${path}.module of service ${meshId}, whose ${path}.id is ${toString id} in mesh ${toString mesh.ipv6Prefix}.";
+              }
+            ];
+        }
+        (lib.mkIf selected (lib.mkMerge (
+          [{idr.mesh.peers.${meshId}.psk = psk;}]
+          ++ map genericSecrets secretSets
+          ++ lib.optional (ingress != null) (ingressConfig ingress gateway)
+          ++ lib.optional (egress != null) (outbound.gatewayConfig gateway)
+        )))
+      ];
+    };
+  };
+
+  gateways = config.idr.envoy.gateways;
+  declarationsById = builtins.groupBy (gateway: gateway.id) (lib.attrValues gateways);
+  connections = lib.mapAttrsToList connection gateways;
+in {
+  _class = "service";
+  key = toString ./gateways.nix;
+  imports = [top.self.modules.service.mesh];
+
+  options.idr.envoy.gateways = mkOption {
+    type = types.attrsOf (types.submodule ({
+      name,
+      config,
+      ...
+    }: let
+      gateway = config;
+    in {
+      options = {
+        id = mkOption {
+          type = idType;
+          description = "Mesh ID of this Envoy gateway.";
+        };
+        psk = mkOption {
+          type = top.idr-lib.types.secretSource;
+          description = "Source of the mesh PSK shared by the workload and this gateway. Both machines read it.";
+        };
+        ingress = mkOption {
+          type = types.nullOr (types.submodule {options = ingressOptions;});
+          default = null;
+          description = "Ingress settings this workload contributes to the gateway.";
+        };
+        egress = mkOption {
+          type = types.nullOr (types.submodule ({config, ...}: {
+            options = directionOptions "egress" // (egressFor "idr.envoy.gateways.${name}.egress" config).options;
+          }));
+          default = null;
+          description = "Egress settings this workload contributes to the gateway.";
+        };
+        module = mkOption {
+          type = types.deferredModule;
+          readOnly = true;
+          description = "Module the selected Envoy service imports to serve this workload over the mesh.";
+        };
+      };
+      config.module = (connection name gateway).module;
+    }));
+    default = {};
+    description = "Envoy gateways used by this workload, by local name. Each gateway serves ingress, egress, or both over one mesh peer.";
+  };
+  config = {
+    assertions = lib.concatMap (gateway: gateway.assertions) connections;
+    idr.mesh.peers = lib.mkMerge (map (gateway: {${gateway.id} = gateway.peer;}) connections);
+    idr.secrets-recipients = lib.concatMap (gateway: gateway.recipients) connections;
+  };
+}

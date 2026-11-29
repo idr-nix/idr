@@ -162,6 +162,9 @@ in {
     systemd.targets.mesh-test-secrets = {
       requires = ["systemd-tmpfiles-setup.service"];
       after = ["systemd-tmpfiles-setup.service"];
+      # Generated secrets that are made from the test's files wait for those,
+      # which tmpfiles makes after the first units of a boot have started.
+      before = ["idr-secrets.service"];
     };
     idr.mesh = {
       enable = true;

@@ -1,0 +1,57 @@
+cabal-version:      3.0
+name:               idr-envoy-ca
+version:            0.1.0.0
+build-type:         Custom
+license:            MIT
+synopsis:           The CA that an Envoy egress's instances share
+extra-source-files: src/IDR/Envoy/CA/*.agda
+
+custom-setup
+  setup-depends:
+    , base
+    , idr-agda-setup
+
+executable idr-envoy-ca
+  default-language: GHC2021
+  ghc-options:      -Wall -Werror=incomplete-patterns -threaded -rtsopts
+  hs-source-dirs:   app src
+  main-is:          Main.hs
+  autogen-modules:
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Builtin.List
+    MAlonzo.Code.Agda.Builtin.Maybe
+    MAlonzo.Code.Agda.Builtin.Nat
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.IDR.Envoy.CA.Foreign
+    MAlonzo.Code.IDR.Envoy.CA.Kernel
+    MAlonzo.RTE
+
+  other-modules:
+    IDR.Envoy.CA.OpenSSL
+    IDR.Envoy.CA.Run
+    IDR.Envoy.CA.Settings
+    IDR.Envoy.CA.State
+    IDR.Envoy.CA.Types
+    IDR.Envoy.CA.Value
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Builtin.List
+    MAlonzo.Code.Agda.Builtin.Maybe
+    MAlonzo.Code.Agda.Builtin.Nat
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.IDR.Envoy.CA.Foreign
+    MAlonzo.Code.IDR.Envoy.CA.Kernel
+    MAlonzo.RTE
+
+  build-depends:
+    , aeson
+    , base
+    , bytestring
+    , crypton
+    , directory
+    , filepath
+    , idr-common
+    , text
+    , time
+    , unix

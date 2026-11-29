@@ -27,7 +27,9 @@ idr.secrets-source.api-token = {
 
 `key` defaults to the source name; `key = ""` reads the whole file. Keys of
 YAML and JSON files need no `format`. Set it for binary, dotenv and ini files,
-and to `"json"` to get a whole JSON file as JSON.
+and to `"json"` to get a whole JSON file as JSON. Binary, dotenv and ini
+sources give the whole file, whatever `key` says. All sources of a machine
+that read one file must give the same `format`.
 
 For a SOPS source, `path` changes the runtime file location, and `restartUnits`
 and `reloadUnits` add systemd units to notify when the secret changes.
@@ -48,6 +50,7 @@ idr.secrets-source.auth-header = {
 
 Templates use `envsubst` to replace only the declared variables. Values are
 inserted verbatim, so use a script when the output format needs escaping.
+Inputs are text: a NUL byte in one is lost.
 For example, this Nushell script creates a JSON file:
 
 ```nix
@@ -105,10 +108,18 @@ my-module.password = {
 };
 ```
 
+For a generated `secretSource`, declare each input in `secrets` as another
+source. This lets every machine that uses the generator find its SOPS files,
+including inputs of nested generators. Options of type `secretOrSource` also
+accept a runtime reference at the top level. Local generators declared in
+`idr.secrets-source` can use `config.idr.secrets.<name>` as an input, as in the
+[template example](#generate-files-from-secrets).
+
 Recipients change only when you pass a source, never a reference. The machine
 that uses the source becomes a recipient of its SOPS file in the generated
 `.sops.yaml`, even when the file is in another machine's or role's directory of
-the same project. List machines of other projects in the source's
+the same project; a file elsewhere needs a rule of its own in
+`idr.sops.creation_rules`. List machines of other projects in the source's
 `recipientMachines`. Recipients can decrypt the whole file, so keep a shared
 secret in a file of its own; a machine's default SOPS file is refused.
 
@@ -182,5 +193,5 @@ add this to the service definition:
 unitConfig.ReloadPropagatedFrom = [secret.reloadTarget];
 ```
 
-Changing only a template or generator does not trigger these targets. Restart or
-reload the service after deployment in that case.
+A changed template or generator reloads or restarts the service too, when it
+changes the generated file.

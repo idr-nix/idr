@@ -15,6 +15,123 @@ top @ {lib, ...}: let
     ["defaultBuildInputs"]
     ["defaultNativeBuildInputs"]
   ];
+  secretSourceWith = inputType:
+    lib.types.submodule ({name, ...}: {
+      options = {
+        key = lib.mkOption {
+          description = ''
+            SOPS secret key.
+          '';
+          type = lib.types.str;
+          defaultText = "<name>";
+          default = name;
+        };
+        sopsFile = lib.mkOption {
+          description = ''
+            SOPS file to read a secret from.
+
+            If specified, then "exec"/"template"/"secrets" fields will be ignored,
+              instead secret will be extracted from sops file using "key" field.
+          '';
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+        };
+        format = lib.mkOption {
+          description = ''
+            Format of the SOPS file. When null, use sops-nix's configured format
+            (YAML by default); sops-nix does not infer it from the file extension.
+          '';
+          type = lib.types.nullOr (lib.types.enum ["yaml" "json" "binary" "dotenv" "ini"]);
+          default = null;
+        };
+        path = lib.mkOption {
+          description = ''
+            Custom runtime path for a SOPS secret. When null, use sops-nix's
+            default path. Read the resolved path from config.idr.secrets.<name>.path.
+          '';
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+        };
+        restartUnits = lib.mkOption {
+          description = "Additional systemd units for sops-nix to restart when this SOPS secret changes.";
+          type = lib.types.listOf lib.types.str;
+          default = [];
+        };
+        reloadUnits = lib.mkOption {
+          description = "Additional systemd units for sops-nix to reload when this SOPS secret changes.";
+          type = lib.types.listOf lib.types.str;
+          default = [];
+        };
+        recipientMachines = lib.mkOption {
+          description = ''
+            Machines of other projects that read this SOPS file; they become
+            recipients of it. Machines of the same project that use this source
+            become recipients without being listed.
+          '';
+          type = lib.types.listOf lib.types.raw;
+          default = [];
+          example = lib.literalExpression "[ inputs.etcd.nixosConfigurations.etcd-1 ]";
+        };
+        exec = lib.mkOption {
+          description = ''
+            Shell code or an executable derivation to generate the secret. When
+            null and no template is set, the secrets become a systemd
+            EnvironmentFile.
+          '';
+          type = lib.types.nullOr (lib.types.coercedTo lib.types.package toString lib.types.str);
+          default = null;
+        };
+        template = lib.mkOption {
+          description = ''
+            Template with variables, which will be processed via envsubst.
+
+            If specified, takes precedence over exec script.
+          '';
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+        };
+        secrets = lib.mkOption {
+          description = ''
+            Inputs available to the exec script or template.
+          '';
+          type = lib.types.attrsOf inputType;
+          default = {};
+          # The documentation would otherwise recurse into nested sources.
+          visible = "shallow";
+        };
+      };
+    });
+  withSecretReference = idr-lib: source: let
+    reference = lib.types.addCheck idr-lib.types.secret idr-lib.isSecret;
+  in
+    lib.types.either reference source
+    // {
+      name = "secretOrSource";
+      description = "secret reference or secret source";
+      descriptionClass = "noun";
+      inherit (source) getSubOptions;
+    };
+
+  # A declaration in idr.certs, rather than a SOPS file or its derivation.
+  isDeclaration = value: lib.isAttrs value && !(value ? outPath);
+  # One certificate from several mentions, each a declaration or its SOPS
+  # file. They must name the same certificate and file; the declarations'
+  # recipient machines add up. Machines are not deduplicated: comparing
+  # their configurations would evaluate them.
+  oneCertificate = what: values: let
+    declarations = lib.filter isDeclaration values;
+    fileOf = value:
+      toString (
+        if isDeclaration value
+        then value.sopsFile
+        else value
+      );
+  in
+    if !(lib.all (value: fileOf value == fileOf (lib.head values)) values && lib.all (declaration: declaration.name == (lib.head declarations).name) declarations)
+    then throw "${what} is given as different certificates."
+    else if declarations == []
+    then lib.head values
+    else (lib.head declarations) // {recipientMachines = lib.concatMap (declaration: declaration.recipientMachines) declarations;};
 in
   lib.fix (idr-lib: rec {
     /**
@@ -150,94 +267,10 @@ in
 
 
     How a secret is derived, as in `idr.secrets-source.<name>`: a key in a SOPS
-    file, or a file generated from other secrets.
+    file, or a file generated from other sources. Every declared input of a
+    generator is itself a source, so another machine can resolve the same tree.
     */
-    types.secretSource = lib.types.submodule ({name, ...}: {
-      options = {
-        key = lib.mkOption {
-          description = ''
-            SOPS secret key.
-          '';
-          type = lib.types.str;
-          defaultText = "<name>";
-          default = name;
-        };
-        sopsFile = lib.mkOption {
-          description = ''
-            SOPS file to read a secret from.
-
-            If specified, then "exec"/"template"/"secrets" fields will be ignored,
-              instead secret will be extracted from sops file using "key" field.
-          '';
-          type = lib.types.nullOr lib.types.path;
-          default = null;
-        };
-        format = lib.mkOption {
-          description = ''
-            Format of the SOPS file. When null, use sops-nix's configured format
-            (YAML by default); sops-nix does not infer it from the file extension.
-          '';
-          type = lib.types.nullOr (lib.types.enum ["yaml" "json" "binary" "dotenv" "ini"]);
-          default = null;
-        };
-        path = lib.mkOption {
-          description = ''
-            Custom runtime path for a SOPS secret. When null, use sops-nix's
-            default path. Read the resolved path from config.idr.secrets.<name>.path.
-          '';
-          type = lib.types.nullOr lib.types.str;
-          default = null;
-        };
-        restartUnits = lib.mkOption {
-          description = "Additional systemd units for sops-nix to restart when this SOPS secret changes.";
-          type = lib.types.listOf lib.types.str;
-          default = [];
-        };
-        reloadUnits = lib.mkOption {
-          description = "Additional systemd units for sops-nix to reload when this SOPS secret changes.";
-          type = lib.types.listOf lib.types.str;
-          default = [];
-        };
-        recipientMachines = lib.mkOption {
-          description = ''
-            Machines of other projects that read this SOPS file; they become
-            recipients of it. Machines of the same project that use this source
-            become recipients without being listed.
-          '';
-          type = lib.types.listOf lib.types.raw;
-          default = [];
-          example = lib.literalExpression "[ inputs.etcd.nixosConfigurations.etcd-1 ]";
-        };
-        exec = lib.mkOption {
-          description = ''
-            Shell code or an executable derivation to generate the secret. When
-            null and no template is set, the secrets become a systemd
-            EnvironmentFile.
-          '';
-          type = lib.types.nullOr (lib.types.coercedTo lib.types.package toString lib.types.str);
-          default = null;
-        };
-        template = lib.mkOption {
-          description = ''
-            Template with variables, which will be processed via envsubst.
-
-            If specified, takes precedence over exec script.
-          '';
-          type = lib.types.nullOr lib.types.str;
-          default = null;
-        };
-        secrets = lib.mkOption {
-          description = ''
-            Secrets available to the exec script or the template, as references
-            or sources.
-          '';
-          type = lib.types.attrsOf idr-lib.types.secretOrSource;
-          default = {};
-          # The documentation would otherwise recurse into nested sources.
-          visible = "shallow";
-        };
-      };
-    });
+    types.secretSource = secretSourceWith idr-lib.types.secretSource;
 
     /**
     # Type
@@ -250,17 +283,14 @@ in
     secret source (`types.secretSource`), such as
     `{ sopsFile = ./x.enc.json; key = "password"; }`.
     */
-    types.secretOrSource = let
-      reference = lib.types.addCheck idr-lib.types.secret idr-lib.isSecret;
-      source = idr-lib.types.secretSource;
-    in
-      lib.types.either reference source
-      // {
-        name = "secretOrSource";
-        description = "secret reference or secret source";
-        descriptionClass = "noun";
-        inherit (source) getSubOptions;
-      };
+    types.secretOrSource = withSecretReference idr-lib idr-lib.types.secretSource;
+
+    /**
+    A machine-local secret declaration. A reference aliases an existing
+    runtime secret. A generated source can use such references as inputs at
+    any depth, as in `idr.secrets-source` on machines and modular services.
+    */
+    types.localSecretOrSource = withSecretReference idr-lib (secretSourceWith idr-lib.types.localSecretOrSource);
 
     /**
     Import all `flake-module.nix` files from subdirectories in a given folder.
@@ -611,6 +641,67 @@ in
           default = "json";
         };
       };
+    };
+
+    /**
+    # Type
+
+
+        types.certificate :: OptionType
+
+
+    A certificate declared in a project's `idr.certs`, as
+    `top.config.idr.certs.<name>`: its name, SOPS file and the machines of
+    other projects that read it.
+    */
+    types.certificate = lib.mkOptionType {
+      name = "certificate";
+      description = "certificate declared in idr.certs";
+      check = value: lib.isAttrs value && value ? name && value ? sopsFile && value ? recipientMachines;
+      # Several modules may name the same certificate.
+      merge = loc: defs: oneCertificate "The option `${lib.showOption loc}' in ${lib.showFiles (lib.getFiles defs)}" (map (def: def.value) defs);
+    };
+
+    /**
+    # Type
+
+
+        types.certificates :: OptionType
+
+
+    Certificates issued by `idr-update-certs`, by name: a list of their
+    declarations (`types.certificate`), or an attribute set of declarations or
+    SOPS files.
+    */
+    types.certificates =
+      lib.types.coercedTo
+      (lib.types.listOf idr-lib.types.certificate)
+      (certificates: lib.mapAttrs (name: oneCertificate "Certificate ${name}") (lib.groupBy (certificate: certificate.name) certificates))
+      (lib.types.attrsOf (lib.mkOptionType {
+        name = "certificateOrFile";
+        description = "certificate declared in idr.certs, or its SOPS file";
+        check = value: lib.types.path.check value || idr-lib.types.certificate.check value;
+        merge = loc: defs: oneCertificate "The option `${lib.showOption loc}' in ${lib.showFiles (lib.getFiles defs)}" (map (def: def.value) defs);
+      }));
+
+    /**
+    The Envoy CIDR range containing the mesh addresses of a service's
+    instances. Use it in a filter chain's `direct_source_prefix_ranges`.
+
+    # Example
+
+    ```nix
+    envoySourceRange { ipv6Prefix = "fd00:1234:5678"; id = "aaaabbbbcccc"; }
+    => { address_prefix = "fd00:1234:5678:aaaa:bbbb:cccc::"; prefix_len = 96; }
+    ```
+    */
+    envoySourceRange = {
+      ipv6Prefix,
+      id,
+      ...
+    }: {
+      address_prefix = "${ipv6Prefix}:${lib.concatMapStringsSep ":" (offset: builtins.substring offset 4 id) [0 4 8]}::";
+      prefix_len = 96;
     };
 
     /**

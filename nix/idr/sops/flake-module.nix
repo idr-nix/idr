@@ -260,36 +260,47 @@ in {
       (lib.attrValues (self.nixosConfigurations or {}));
       # A machine that reads a SOPS file of another machine or role directory
       # also becomes a recipient of that file, as do the machines of other
-      # projects that its source lists. The file keeps the recipients of its
-      # directory. Files outside the project, or outside machine and role
-      # directories, follow their own rules.
-      sharedFiles = lib.concatMap (reader: let
-        machine = self.nixosConfigurations.${reader.name};
-        defaultFile = machine.config.idr.preset.base.defaultSopsFile or null;
-        # A machine without a key yet, such as one not installed, gets none.
-        recipient =
-          (lib.optionalAttrs (defaultFile != null && lib.hasSuffix ".json" (toString defaultFile)) (lib.importJSON defaultFile))
-          .ssh_host_ed25519_key_age_pub_unencrypted
-          or null;
+      # projects that its source lists, also for a file that the machine only
+      # names for others, such as for its gateway. The file keeps the
+      # recipients of its directory. Files outside the project, or outside
+      # machine and role directories, follow their own rules.
+      shared = reader: recipient: source: let
+        file = projectFile source.file;
+        owner = lib.findFirst (entry: lib.hasPrefix "${entry.dir}/" file) null (machines ++ roles);
+        added =
+          lib.optional (source.reader && recipient != null && !(builtins.elem recipient owner.recipients)) recipient
+          ++ map machineRecipient source.recipientMachines;
       in
-        lib.concatMap (source: let
-          file = projectFile source.file;
-          owner = lib.findFirst (entry: lib.hasPrefix "${entry.dir}/" file) null (machines ++ roles);
-          added =
-            lib.optional (recipient != null && !(builtins.elem recipient owner.recipients)) recipient
-            ++ map machineRecipient source.recipientMachines;
+        lib.optional (file != null && owner != null && added != []) (
+          # The added recipients can decrypt the whole file.
+          if builtins.elem file defaultFiles
+          then throw "${file} is the default SOPS file of a machine, but ${reader} shares it with other machines, which could then decrypt all of it. Keep secrets shared with other machines in a file of their own."
+          else {
+            inherit file;
+            recipients = owner.recipients ++ added;
+          }
+        );
+      sharedFiles =
+        lib.concatMap (reader: let
+          machine = self.nixosConfigurations.${reader.name};
+          defaultFile = machine.config.idr.preset.base.defaultSopsFile or null;
+          # A machine without a key yet, such as one not installed, gets none.
+          recipient =
+            (lib.optionalAttrs (defaultFile != null && lib.hasSuffix ".json" (toString defaultFile)) (lib.importJSON defaultFile))
+            .ssh_host_ed25519_key_age_pub_unencrypted
+            or null;
         in
-          lib.optional (file != null && owner != null && added != []) (
-            # The added recipients can decrypt the whole file.
-            if builtins.elem file defaultFiles
-            then throw "${file} is the default SOPS file of a machine, but a secret of ${reader.name} shares it with other machines, which could then decrypt all of it. Keep secrets shared with other machines in a file of their own."
-            else {
-              inherit file;
-              recipients = owner.recipients ++ added;
-            }
-          ))
-        (machine.config.idr.secrets-sops-files or []))
-      machines;
+          lib.concatMap (shared "a secret of ${reader.name}" recipient) (machine.config.idr.secrets-sops-files or []))
+        machines
+        # Certificates name the machines of other projects that read them,
+        # also when no machine of this project does.
+        ++ lib.concatMap (certificate:
+          shared "certificate ${certificate.name}" null {
+            file = certificate.sopsFile;
+            inherit (certificate) recipientMachines;
+            reader = false;
+          })
+        (lib.attrValues (config.idr.certs or {}));
     in
       lib.mapAttrsToList (file: entries: {
         priority = 1;

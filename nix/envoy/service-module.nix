@@ -1,0 +1,1338 @@
+top: {
+  config,
+  lib,
+  options,
+  systemdPackage,
+  ...
+}: let
+  inherit (lib) mkOption types;
+  inherit (top.idr-lib) isSecret;
+  cfg = config.idr.envoy;
+  # Service modules receive no pkgs; the service manager's package tells the
+  # machine's system.
+  inherit (systemdPackage.stdenv.hostPlatform) system;
+  pkgs = top.inputs.nixpkgs.legacyPackages.${system};
+
+  json =
+    types.nullOr (types.oneOf [
+      types.bool
+      types.int
+      types.float
+      types.str
+      types.path
+      (types.attrsOf json)
+      jsonList
+    ])
+    // {description = "JSON value";};
+
+  # Whether a location ends with the given fields.
+  endsWith = suffix: loc: lib.length loc >= lib.length suffix && lib.drop (lib.length loc - lib.length suffix) loc == suffix;
+  # The field at a list's location, its parent and its grandparent.
+  at = loc: i: lib.elemAt ([null null] ++ loc) (lib.length loc + 2 - i);
+  # Whether a location is inside metadata, which is data for others, whatever
+  # its fields are called. Elements of lists appear in locations in brackets.
+  below = loc:
+    if loc == [] || lib.take 2 loc == ["idr" "envoy"]
+    then lib.drop 2 loc
+    else below (lib.tail loc);
+  inMetadata = loc: lib.elem "metadata" (below loc);
+  # Lists that modules add to by name: of resources, a listener's filter
+  # chains, and a route table's virtual hosts. Lists of these names elsewhere,
+  # such as in metadata, are data.
+  structural = loc: let
+    field = at loc 1;
+    owner = lib.take (lib.length loc - 2) loc;
+  in
+    lib.any (kind: endsWith ["idr" "envoy" "resources" kind] loc) ["listeners" "clusters" "routes" "secrets"]
+    || lib.any (kind: endsWith ["idr" "envoy" "static_resources" kind] loc) ["clusters" "secrets"]
+    || (field == "filter_chains" && at loc 3 == "listeners" && structural owner)
+    || (field == "virtual_hosts" && ((at loc 3 == "routes" && structural owner) || (at loc 2 == "route_config" && !(inMetadata loc))));
+
+  # In a structural list, elements with the same name merge, in the order in
+  # which names first appear, and those without one stay as they are. Other
+  # lists concatenate. Applications that share a certificate add the same
+  # domain matcher, which Envoy refuses twice, so domain matchers are kept
+  # once.
+  # Elements may be wrapped in mkIf, mkMerge or a priority, as definitions.
+  jsonList = types.mkOptionType {
+    name = "jsonList";
+    description = "list of JSON values, merged by name where Envoy's configuration names its elements";
+    descriptionClass = "noun";
+    check = lib.isList;
+    merge = loc: defs: let
+      # The elements behind mkMerge, true mkIf and mkOrder, as definitions
+      # would be, keeping priorities. Names, not orders, place merged
+      # elements.
+      discharge = value:
+        if value._type or null == "merge"
+        then lib.concatMap discharge value.contents
+        else if value._type or null == "if"
+        then lib.optionals value.condition (discharge value.content)
+        else if value._type or null == "order"
+        then discharge value.content
+        else if value._type or null == "override"
+        then map (content: value // {inherit content;}) (discharge value.content)
+        else [value];
+      # A value as the module system resolves it, or null when it has none.
+      plain = value:
+        (lib.modules.mergeDefinitions loc types.raw [
+          {
+            file = "<name>";
+            inherit value;
+          }
+        ])
+        .optionalValue
+        .value
+        or null;
+      entries = lib.concatMap (def:
+        lib.concatMap (element:
+          map (value: {
+            inherit (def) file;
+            inherit value;
+          }) (discharge element))
+        def.value)
+      defs;
+      nameOf = entry: let
+        value =
+          if entry.value._type or null == "override"
+          then entry.value.content
+          else entry.value;
+      in
+        if lib.isAttrs value
+        then plain (value.name or null)
+        else null;
+      # An element's name, or, without one, its position.
+      keyed =
+        lib.imap0 (position: entry: let
+          name = nameOf entry;
+        in {
+          inherit entry;
+          key =
+            if lib.isString name && name != ""
+            then {inherit name;}
+            else {inherit position;};
+        })
+        entries;
+      concatenated = (types.listOf json).merge loc defs;
+    in
+      if structural loc
+      then
+        map (key:
+          json.merge (loc ++ ["[${key.name or "#${toString key.position}"}]"])
+          (lib.modules.filterOverrides (map (keyed: keyed.entry) (lib.filter (keyed: keyed.key == key) keyed))))
+        (lib.unique (map (keyed: keyed.key) keyed))
+      else if at loc 1 == "domain_matchers" && at loc 2 == "typed_config" && at loc 3 == "custom_match" && !(inMetadata loc)
+      then lib.unique concatenated
+      else concatenated;
+  };
+
+  # Fields that refer to a secret by name, in Envoy 1.40's API.
+  secretFields = [
+    "tls_certificate_sds_secret_configs"
+    "validation_context_sds_secret_config"
+    "session_ticket_keys_sds_secret_config"
+    "token_secret"
+    "hmac_secret"
+    "encryption_parameters"
+    "credential"
+    "client_secret"
+  ];
+
+  # Envoy's fields that idr reads, merges by or writes. Envoy also accepts
+  # them in lowerCamelCase, which idr would not recognize.
+  knownFields =
+    secretFields
+    ++ [
+      "static_resources"
+      "dynamic_resources"
+      "lds_config"
+      "cds_config"
+      "socket_address"
+      "port_value"
+      "allow_paths"
+      "typed_dns_resolver_config"
+      "typed_config"
+      "filter_chains"
+      "filter_chain_matcher"
+      "matcher_tree"
+      "custom_match"
+      "domain_matchers"
+      "on_match"
+      "fcds_config"
+      "route_config_name"
+      "config_source"
+      "route_config"
+      "virtual_hosts"
+      "secret_configs"
+      "sds_config"
+      "generic_secret"
+      "tls_certificate"
+      "certificate_chain"
+      "private_key"
+      "path_config_source"
+      "per_connection_buffer_limit_bytes"
+      "default_filter_chain"
+      "filter_chain_match"
+      "direct_source_prefix_ranges"
+      "server_names"
+      "destination_port"
+      "prefix_ranges"
+      "transport_protocol"
+      "application_protocols"
+      "source_type"
+      "source_prefix_ranges"
+      "source_ports"
+      "address_suffix"
+      "suffix_len"
+      "address_prefix"
+      "prefix_len"
+      "environment_variable"
+    ];
+  lowerCamel = name: let
+    words = lib.splitString "_" name;
+  in
+    lib.head words + lib.concatMapStrings (word: lib.toUpper (lib.substring 0 1 word) + lib.substring 1 (-1) word) (lib.tail words);
+  # Names without an underscore, such as credential, are spelled the same.
+  camelNames = lib.genAttrs (lib.filter (name: name != lib.toLower name) (map lowerCamel knownFields)) (_: null);
+  # Where the configuration writes those fields in lowerCamelCase, outside
+  # free-form fields, whose keys are data.
+  freeForm = ["metadata" "typed_metadata" "json_format" "typed_json_format" "static_layer" "filter_context"];
+  camelCased = path: value:
+    if isObject value
+    then
+      lib.concatLists (lib.mapAttrsToList (field: inner:
+        lib.optional (camelNames ? ${field}) "${path}.${field}"
+        ++ lib.optionals (!(lib.elem field freeForm)) (camelCased "${path}.${field}" inner))
+      value)
+    else if lib.isList value
+    then lib.concatLists (lib.imap0 (position: inner: camelCased "${path}[${toString position}]" inner) value)
+    else [];
+
+  bootstrap = builtins.removeAttrs cfg ["gateways" "package" "args" "drainOnStop" "httpRedirect" "metrics" "resources" "caSecret" "issued" "sources"];
+  # On an egress, which only applications reach, idr picks each listener's
+  # filter chain by a matcher that it builds from the chains'
+  # filter_chain_match: first by the connection's direct source, so that an
+  # application's chains never take, or close, another's connections, then
+  # by the other fields in Envoy's order. A chain that names the connection's
+  # value comes before one that names none; when nothing below it matches,
+  # the connection goes on to wider ranges, then to the chains that name no
+  # value, as Envoy's matchers do. A connection from no chain's sources gets
+  # nothing.
+  egress = cfg.sources != {};
+  # A filter chain's key among an application's chains without sources.
+  chainKey = listener: chain: builtins.toJSON [(listener.name or "") (chain.name or "")];
+  owners = builtins.groupBy (pair: pair.key) (lib.concatLists (lib.mapAttrsToList (id: source:
+    map (key: {inherit key id;}) source.chains)
+  cfg.sources));
+  # A null match is none.
+  matchOf = chain: let
+    match = chain.filter_chain_match or null;
+  in
+    if match == null
+    then {}
+    else match;
+  # The chain with the ranges of the applications that define it without
+  # sources, besides the sources that it names.
+  withSources = listener: chain: let
+    ids = map (pair: pair.id) (owners.${chainKey listener chain} or []);
+    named = (matchOf chain).direct_source_prefix_ranges or null;
+  in
+    if ids == []
+    then chain
+    else
+      chain
+      // {
+        filter_chain_match =
+          matchOf chain
+          // {
+            direct_source_prefix_ranges =
+              lib.optionals (named != null) (lib.toList named)
+              ++ map (id: cfg.sources.${id}.range) ids;
+          };
+      };
+  levels = [
+    {
+      field = "direct_source_prefix_ranges";
+      input = "DirectSourceIPInput";
+      kind = "ip";
+    }
+    {
+      field = "destination_port";
+      input = "DestinationPortInput";
+      kind = "exact";
+      none = [0 "0"];
+    }
+    {
+      field = "prefix_ranges";
+      input = "DestinationIPInput";
+      kind = "ip";
+    }
+    {
+      field = "server_names";
+      input = "ServerNameInput";
+      kind = "names";
+    }
+    {
+      field = "transport_protocol";
+      input = "TransportProtocolInput";
+      kind = "exact";
+      none = [""];
+    }
+    {
+      field = "application_protocols";
+      input = "ApplicationProtocolInput";
+      kind = "protocols";
+    }
+    {
+      field = "source_type";
+      input = "SourceTypeInput";
+      kind = "type";
+      none = [0 "ANY"];
+    }
+    {
+      field = "source_prefix_ranges";
+      input = "SourceIPInput";
+      kind = "ip";
+    }
+    {
+      field = "source_ports";
+      input = "SourcePortInput";
+      kind = "exact";
+    }
+  ];
+  matchFields = map (level: level.field) levels;
+  # IP ranges, read as Envoy reads them, with the bits after the prefix
+  # cleared, so that equal ranges have one key. Null for one that Envoy would
+  # refuse.
+  hexDigits = "^[0-9a-fA-F]{1,4}$";
+  power = bits: lib.foldl' (n: _: n * 2) 1 (lib.genList (x: x) bits);
+  # By a group's width, the mask of its first bits, by their number.
+  masks = lib.genAttrs ["8" "16"] (width: lib.genList (bits: power (lib.toInt width) - power (lib.toInt width - bits)) (lib.toInt width + 1));
+  masked = width: prefix: values:
+    lib.imap0 (index: value: let
+      bits = lib.max 0 (lib.min width (prefix - index * width));
+    in
+      builtins.bitAnd value (lib.elemAt masks.${toString width} bits))
+    values;
+  number = text: lib.isString text && builtins.match "0|[1-9][0-9]*" text != null;
+  ipv4 = text: let
+    octets = lib.splitString "." text;
+  in
+    if lib.length octets == 4 && lib.all (octet: number octet && lib.stringLength octet <= 3 && lib.toInt octet < 256) octets
+    then map lib.toInt octets
+    else null;
+  ipv6 = text: let
+    halves = lib.splitString "::" text;
+    # Groups, with an IPv4 address only as the address's last.
+    groups = last: part: let
+      written =
+        if part == ""
+        then []
+        else lib.splitString ":" part;
+    in
+      lib.concatLists (lib.imap1 (index: group:
+        if lib.hasInfix "." group
+        then let
+          octets = ipv4 group;
+        in
+          if octets == null || !last || index != lib.length written
+          then ["x"]
+          else map (pair: lib.toHexString (lib.elemAt octets pair * 256 + lib.elemAt octets (pair + 1))) [0 2]
+        else [group])
+      written);
+    front = groups (lib.length halves == 1) (lib.head halves);
+    back = groups true (lib.last halves);
+    # A `::` stands for at least one group.
+    missing = 8 - lib.length front - lib.length back;
+    all =
+      if lib.length halves == 1
+      then front
+      else if missing >= 1
+      then front ++ lib.genList (_: "0") missing ++ back
+      else [];
+  in
+    if lib.length halves <= 2 && lib.length all == 8 && lib.all (group: builtins.match hexDigits group != null) all
+    then map lib.fromHexString all
+    else null;
+  cidr = range: let
+    address = range.address_prefix or null;
+    length = range.prefix_len or 0;
+    prefix =
+      if lib.isInt length
+      then length
+      else if number length && lib.stringLength length <= 3
+      then lib.toInt length
+      else -1;
+    v4 =
+      if lib.isString address
+      then ipv4 address
+      else null;
+    v6 =
+      if lib.isString address && v4 == null
+      then ipv6 address
+      else null;
+  in
+    if !(lib.isAttrs range) || lib.attrNames (builtins.removeAttrs range ["address_prefix" "prefix_len"]) != [] || prefix < 0
+    then null
+    else if v4 != null && prefix <= 32
+    then {
+      key = "${lib.concatMapStringsSep "." toString (masked 8 prefix v4)}/${toString prefix}";
+      value = {
+        address_prefix = lib.concatMapStringsSep "." toString (masked 8 prefix v4);
+        prefix_len = prefix;
+      };
+    }
+    else if v6 != null && prefix <= 128
+    then let
+      address = lib.concatMapStringsSep ":" (group: lib.toLower (lib.toHexString group)) (masked 16 prefix v6);
+    in {
+      key = "${address}/${toString prefix}";
+      value = {
+        address_prefix = address;
+        prefix_len = prefix;
+      };
+    }
+    else null;
+  # The values that a chain names for a level, each as its key and value,
+  # or null for one that Envoy would refuse, which fails evaluation.
+  entriesOf = level: chain: let
+    value = (matchOf chain).${level.field} or null;
+    values =
+      if value == null
+      then []
+      else lib.filter (value: !(lib.elem value (level.none or []))) (lib.toList value);
+    entry = value:
+      if value == null
+      then null
+      else if level.kind == "ip"
+      then cidr value
+      else if level.kind == "type"
+      then let
+        type =
+          {
+            "1" = "SAME_IP_OR_LOOPBACK";
+            SAME_IP_OR_LOOPBACK = "SAME_IP_OR_LOOPBACK";
+            "2" = "EXTERNAL";
+            EXTERNAL = "EXTERNAL";
+          }
+          .${
+            toString value
+          }
+          or null;
+      in
+        if type == null
+        then null
+        else {
+          key = type;
+          value = type;
+        }
+      # Envoy compares server names in lowercase.
+      else if level.kind == "names"
+      then
+        if lib.isString value
+        then {
+          key = lib.toLower value;
+          inherit value;
+        }
+        else null
+      else if lib.isString value || lib.isInt value
+      then {
+        key = toString value;
+        inherit value;
+      }
+      else null;
+  in
+    map entry values;
+  # The values that a chain names for a level, by their keys; none for any.
+  valuesOf = level: chain: lib.listToAttrs (map (entry: lib.nameValuePair entry.key entry.value) (lib.filter (entry: entry != null) (entriesOf level chain)));
+  invalid = level: chain: lib.elem null (entriesOf level chain);
+  sourced = chain: valuesOf (lib.head levels) chain != {};
+  typedInput = type: {
+    name = type;
+    typed_config."@type" = "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.${type}";
+  };
+  # A chain without a name fails evaluation.
+  chainAction = chain: {
+    action = {
+      name = chain.name or "";
+      typed_config = {
+        "@type" = "type.googleapis.com/google.protobuf.StringValue";
+        value = chain.name or "";
+      };
+    };
+  };
+  predicate = input: match: {
+    single_predicate = {
+      input = typedInput input;
+      value_match = match;
+    };
+  };
+  # A level's chains: by each value that they name, with the value, and the
+  # chains that name none. Grouped at once, so that the cost grows with the
+  # chains, not with their square.
+  split = level: chains: let
+    entries =
+      map (chain: {
+        inherit chain;
+        values = valuesOf level chain;
+      })
+      chains;
+    pairs = lib.concatMap (entry:
+      lib.mapAttrsToList (key: value: {
+        inherit key value;
+        inherit (entry) chain;
+      })
+      entry.values)
+    entries;
+  in {
+    groups = lib.mapAttrs (_: group: {
+      chains = map (pair: pair.chain) group;
+      inherit ((lib.head group)) value;
+    }) (builtins.groupBy (pair: pair.key) pairs);
+    unnamed = map (entry: entry.chain) (lib.filter (entry: entry.values == {}) entries);
+  };
+  # What a connection that reaches this point of the levels gets: a chain, a
+  # matcher, or null for nothing.
+  tree = chains: levels:
+    if levels == []
+    then
+      if chains == []
+      then null
+      else chainAction (lib.head chains)
+    else let
+      level = lib.head levels;
+      rest = lib.tail levels;
+      parts = split level chains;
+      # Values that lead to the same chains share one entry, where the
+      # matcher takes several, and one subtree.
+      shared =
+        lib.attrValues (builtins.groupBy (group: builtins.toJSON (map (chain: chain.name or "") group.chains))
+          (lib.mapAttrsToList (key: group: group // {inherit key;}) parts.groups));
+      branches = lib.filter (branch: branch.onMatch != null) (map (groups: {
+          keys = map (group: group.key) groups;
+          values = map (group: group.value) groups;
+          onMatch = tree (lib.head groups).chains rest;
+        })
+        shared);
+      fallback = tree parts.unnamed rest;
+      node = matcher: {matcher = matcher // lib.optionalAttrs (fallback != null) {on_no_match = fallback;};};
+    in
+      if parts.groups == {}
+      then tree chains rest
+      else if branches == []
+      then fallback
+      else if level.kind == "ip"
+      then
+        node {
+          matcher_tree = {
+            input = typedInput level.input;
+            custom_match = {
+              name = "ranges";
+              typed_config = {
+                "@type" = "type.googleapis.com/xds.type.matcher.v3.IPMatcher";
+                range_matchers =
+                  map (branch: {
+                    ranges = branch.values;
+                    on_match = branch.onMatch;
+                  })
+                  branches;
+              };
+            };
+          };
+        }
+      else if level.kind == "exact"
+      then
+        node {
+          matcher_tree = {
+            input = typedInput level.input;
+            exact_match_map.map = lib.listToAttrs (lib.concatMap (branch: map (key: lib.nameValuePair key branch.onMatch) branch.keys) branches);
+          };
+        }
+      else if level.kind == "names"
+      then
+        node {
+          matcher_tree = {
+            input = typedInput level.input;
+            custom_match = {
+              name = "server-names";
+              typed_config = {
+                "@type" = "type.googleapis.com/xds.type.matcher.v3.ServerNameMatcher";
+                domain_matchers =
+                  map (branch: {
+                    domains = branch.keys;
+                    on_match = branch.onMatch;
+                  })
+                  branches;
+              };
+            };
+          };
+        }
+      else if level.kind == "protocols"
+      then let
+        # Envoy's input lists the client's protocols in its order, as
+        # 'h2','http/1.1'. The first one that a chain names decides.
+        protocols = lib.concatMap (branch: branch.keys) branches;
+        offers = protocol: predicate level.input {contains = "'${protocol}'";};
+        # A regular expression matches the whole input.
+        before = other: protocol:
+          predicate level.input {
+            safe_regex = {
+              google_re2 = {};
+              regex = ".*'${lib.escapeRegex other}'.*'${lib.escapeRegex protocol}'.*";
+            };
+          };
+        first = protocol: let
+          others = lib.remove protocol protocols;
+        in
+          if others == []
+          then offers protocol
+          else {and_matcher.predicate = [(offers protocol)] ++ map (other: {not_matcher = before other protocol;}) others;};
+      in
+        node {
+          matcher_list.matchers =
+            map (branch: {
+              predicate =
+                if lib.length branch.keys == 1
+                then first (lib.head branch.keys)
+                else {or_matcher.predicate = map first branch.keys;};
+              on_match = branch.onMatch;
+            })
+            branches;
+        }
+      else let
+        # The source type: only local connections have one, `local`.
+        local = predicate level.input {exact = "local";};
+      in
+        node {
+          matcher_list.matchers = lib.concatMap (branch:
+            map (key: {
+              predicate =
+                if key == "EXTERNAL"
+                then {not_matcher = local;}
+                else local;
+              on_match = branch.onMatch;
+            })
+            branch.keys)
+          branches;
+        };
+  # Chains that match the same connections, which Envoy refuses as filter
+  # chain matches and a matcher would leave to the first.
+  sameMatches = chains: levels:
+    if levels == []
+    then lib.optional (lib.length chains > 1) (map (chain: chain.name or "unnamed") chains)
+    else let
+      parts = split (lib.head levels) chains;
+    in
+      lib.concatLists (lib.mapAttrsToList (_: group: sameMatches group.chains (lib.tail levels)) parts.groups)
+      ++ sameMatches parts.unnamed (lib.tail levels);
+  # The egress's listeners, with the chains' sources and the matcher that
+  # picks them; their matches go into it. A chain without sources, which
+  # fails evaluation, is left out, so that no connection reaches it.
+  egressListener = listener: let
+    chains = map (withSources listener) listener.filter_chains;
+    picked = tree (lib.filter sourced chains) levels;
+  in
+    if listener ? filter_chain_matcher || picked == null || !(picked ? matcher)
+    then listener // {filter_chains = chains;}
+    else
+      listener
+      // {
+        filter_chain_matcher = picked.matcher;
+        filter_chains = map (chain: builtins.removeAttrs chain ["filter_chain_match"]) chains;
+      };
+  resources =
+    if egress
+    then
+      cfg.resources
+      // {
+        listeners = map (listener:
+          if listener ? filter_chains
+          then egressListener listener
+          else listener)
+        cfg.resources.listeners;
+      }
+    else cfg.resources;
+  # What evaluation refuses on an egress, by the listeners as written.
+  unshared = lib.concatMap (listener: let
+    chains = map (withSources listener) (listener.filter_chains or []);
+    problem = text: "listener ${listener.name or "unnamed"}: ${text}";
+    chainName = chain: chain.name or "unnamed";
+  in
+    lib.optionals egress (
+      lib.optional (listener ? filter_chain_matcher) (problem "idr builds its filter_chain_matcher from the filter chains' filter_chain_match, to pick by their sources first")
+      ++ lib.optional ((listener.default_filter_chain or null) != null) (problem "its default_filter_chain takes connections whatever their source")
+      # Such as a UDP proxy's, which listener filters handle.
+      ++ lib.optional (chains == []) (problem "it has no filter chains, so its connections match no source")
+      ++ lib.optional ((listener.fcds_config or null) != null) (problem "it discovers its filter chains, whose sources evaluation cannot check")
+      ++ map (chain: problem "filter chain ${chainName chain} matches no source; define it in the workload's idr.envoy.gateways.<name>.egress.envoy, or set its direct_source_prefix_ranges") (lib.filter (chain: !(sourced chain)) chains)
+      ++ map (chain: problem "a filter chain has no name, which the matcher needs") (lib.filter (chain: !(lib.isString (chain.name or null)) || chain.name == "") chains)
+      ++ map (chain: problem "filter chain ${chainName chain} matches on address_suffix or suffix_len, which Envoy does not implement") (lib.filter (chain: (matchOf chain) ? address_suffix || (matchOf chain) ? suffix_len) chains)
+      ++ lib.concatMap (chain: let
+        unknown = lib.attrNames (builtins.removeAttrs (matchOf chain) (matchFields ++ ["address_suffix" "suffix_len"]));
+      in
+        lib.optional (unknown != []) (problem "filter chain ${chainName chain} matches on ${lib.concatStringsSep ", " unknown}, which the matcher does not know")
+        ++ map (level: problem "filter chain ${chainName chain} has a value of ${level.field} that Envoy does not take") (lib.filter (level: invalid level chain) levels))
+      chains
+      ++ map (names: problem "filter chains ${lib.concatStringsSep ", " names} match the same connections") (lib.unique (sameMatches chains levels))
+    ))
+  cfg.resources.listeners;
+  # As written: on an egress, the filter chains' matches go into the matcher.
+  camelFields = camelCased "idr.envoy" bootstrap ++ camelCased "idr.envoy.resources" cfg.resources;
+  routes = lib.listToAttrs (map (route: lib.nameValuePair route.name route) resources.routes);
+  secrets = map (secret: secret.name) resources.secrets;
+
+  # Domains that a listener's server name matcher sends to several filter
+  # chains, which Envoy refuses, each with those chains.
+  repeatedDomains = lib.concatMap (listener: let
+    matchers = listener.filter_chain_matcher.matcher_tree.custom_match.typed_config.domain_matchers or [];
+    claims = lib.concatMap (matcher:
+      map (domain: {
+        inherit domain;
+        chain = matcher.on_match.action.typed_config.value or "?";
+      }) (matcher.domains or []))
+    matchers;
+  in
+    lib.mapAttrsToList (domain: claimed: "${domain} in listener ${listener.name or "?"}: ${lib.concatMapStringsSep ", " (claim: claim.chain) claimed}")
+    (lib.filterAttrs (_: claimed: lib.length claimed > 1) (lib.groupBy (claim: claim.domain) claims)))
+  resources.listeners;
+
+  # Route tables, and secrets, whose names Envoy's statistics spell the same.
+  statCollisions = lib.concatMap (names:
+    lib.filter (group: lib.length group > 1)
+    (lib.attrValues (lib.groupBy (lib.replaceStrings ["://" ":/" ":"] ["_" "_" "_"]) (lib.unique names))))
+  [(map (route: route.name) resources.routes) secrets];
+
+  # Filter chains that a listener's matcher leads to but that the listener
+  # lacks, which Envoy accepts and then closes those connections. A listener
+  # that discovers its filter chains (FCDS) may have them elsewhere.
+  missingChains = lib.concatMap (listener: let
+    actions = value:
+      if isObject value
+      then
+        lib.optional (lib.isString (value.action.typed_config.value or null)) value.action.typed_config.value
+        ++ lib.concatMap actions (lib.attrValues value)
+      else if lib.isList value
+      then lib.concatMap actions value
+      else [];
+    chains = map (chain: chain.name or null) (listener.filter_chains or []);
+    missing = lib.subtractLists chains (lib.unique (actions (listener.filter_chain_matcher or {})));
+  in
+    lib.optional (missing != [] && (listener.fcds_config or null) == null) "listener ${listener.name or "?"}: ${lib.concatStringsSep ", " missing}")
+  resources.listeners;
+
+  # A store path, such as a file that Nix writes, is data rather than an
+  # object.
+  isObject = value: lib.isAttrs value && !(value ? outPath);
+  collect = value:
+    if isSecret value
+    then [value]
+    else if isObject value
+    then lib.concatLists (lib.mapAttrsToList (field: inner: lib.optionals (field != "metadata") (collect inner)) value)
+    else if lib.isList value
+    then lib.concatMap collect value
+    else [];
+  # Envoy reads the secrets of the bootstrap only when a new Envoy starts. The
+  # files of all others take the name of their content, so that the resources
+  # that refer to them change with them: Envoy then reports whether it applied
+  # each change.
+  staticReferences = lib.unique (collect bootstrap);
+  references = lib.unique (staticReferences ++ collect resources);
+  # The file of Envoy's statistics for node-exporter.
+  metricsFile = "${cfg.metrics.textfileDirectory}/idr-envoy-${unit}.prom";
+  # The reload targets of the secrets Envoy uses.
+  targets = lib.unique (map (secret: secret.reloadTarget) (references ++ lib.optional (cfg.caSecret != null) cfg.caSecret));
+  kind = secret:
+    if lib.elem secret staticReferences
+    then "static"
+    else "versioned";
+  hashed = text: builtins.substring 0 16 (builtins.hashString "sha256" text);
+  credential = secret: "secret-${hashed secret.path}";
+
+  # idr's systemd module names the unit. Without it, the directory of the
+  # configuration data has its name, unless a service on the way has the
+  # empty name.
+  unit = config.systemd.unitName or (baseNameOf (dirOf config.configData."envoy.json".path));
+  # The configuration as one store path, so that an operation reads one
+  # generation even while a deployment switches to another.
+  stored = lib.mapAttrs (name: pkgs.writeText (baseNameOf name)) files;
+  # Building the configuration validates it.
+  validated = (import ./validation.nix {inherit pkgs lib;}).validated {
+    config = stored."validate.json";
+    inherit (stored) command;
+  };
+  directory = pkgs.linkFarm "idr-envoy-configuration" (stored
+    // {
+      # Issues the certificates of a service with caSecret; nothing otherwise.
+      ca-helper =
+        if cfg.caSecret != null
+        then ca
+        else lib.getExe' (pkgs.callPackage ./supervisor {}) "idr-envoy-no-ca";
+    }
+    # A build for another platform cannot run Envoy.
+    // lib.optionalAttrs (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) {inherit validated;});
+  # Pin the generation for all startup commands, including the privileged CA
+  # and secret commands. Only root can change this link, even if /etc switches
+  # generations while the service starts.
+  startDirectory = "/run/idr/envoy-start/${unit}";
+  runtimeDirectory = "idr-envoy-${unit}";
+  runtime = "/run/${runtimeDirectory}";
+  # The service's mesh and ID, as the mesh names their directories.
+  identity = "${lib.replaceStrings [":"] ["-"] (toString config.idr.mesh.ipv6Prefix)}-${config.idr.mesh.id}";
+  # The CA and the certificates that this service issues, readable by root
+  # only, for its current mesh and service ID. No runtime directory's name
+  # leads there.
+  issuing = "/run/idr-envoy/ca/${unit}/${identity}";
+  # Where root proposes the shared CA, and where netd keeps it.
+  proposal = "/run/idr-mesh-shared/${unit}/${identity}/proposals/envoy-ca.json";
+  sharedCa = "/run/idr-mesh-shared/${unit}/${identity}/values/${config.idr.mesh.id}/envoy-ca.json";
+  # The CAs that every instance and application reporting on envoy-ca rely on.
+  reliedCa = "/run/idr-mesh-shared/${unit}/${identity}/relied/envoy-ca.json";
+  domains = lib.unique cfg.issued;
+  # Envoy's certificates, for whatever ID, so that a reload finds them
+  # also before the mesh has prepared a new one.
+  issuedDirectory = "/run/idr-envoy/issued/${unit}";
+  issuedFile = domain: "${issuedDirectory}/${hashed domain}.pem";
+  # Each file in a directory of its own, which Envoy watches: a change to one
+  # makes Envoy read no other.
+  routeFile = name: "xds/routes/${hashed name}/route.json";
+  secretFile = name: "xds/secrets/${hashed name}/secret.json";
+  source = file: {
+    path_config_source = {
+      path = "${runtime}/${file}";
+      watched_directory.path = dirOf "${runtime}/${file}";
+    };
+    resource_api_version = "V3";
+  };
+
+  # Secret references become files; validation reads the staged ones, which
+  # are only installed once valid. Route tables and secrets of resources,
+  # referred to by name, are loaded from their files when dynamic, and are
+  # inlined otherwise, for validation.
+  prepare = dynamic: let
+    secretReference = reference:
+      if lib.isAttrs reference && lib.elem (reference.name or null) secrets && !(reference ? sds_config) && dynamic
+      then reference // {sds_config = source (secretFile reference.name);}
+      else reference;
+    routeTable = value: let
+      name = value.rds.route_config_name or null;
+    in
+      if lib.isString name && routes ? ${name} && !(value.rds ? config_source)
+      then
+        if dynamic
+        then value // {rds = value.rds // {config_source = source (routeFile name);};}
+        else builtins.removeAttrs value ["rds"] // {route_config = routes.${name};}
+      else value;
+    walk = value:
+      if isSecret value
+      then {
+        filename = "${runtime}/${
+          if dynamic
+          then "secrets"
+          else "staged"
+        }/${credential value}";
+      }
+      else if isObject value
+      then
+        lib.mapAttrs (field: inner:
+          # Metadata is data for others, whatever its fields are called.
+            if field == "metadata"
+            then inner
+            else if lib.elem field secretFields
+            then
+              if lib.isList inner
+              then map secretReference (walk inner)
+              else secretReference (walk inner)
+            # The generic secret formatter's secrets, by the name of %SECRET()%.
+            else if field == "secret_configs" && lib.isAttrs inner
+            then lib.mapAttrs (_: secretReference) (walk inner)
+            else walk inner) (routeTable value)
+      else if lib.isList value
+      then map walk value
+      else value;
+  in
+    walk;
+
+  # A discovery response, as Envoy reads it from a file. The supervisor gives
+  # it its version when it installs it.
+  response = type: items:
+    builtins.toJSON {
+      resources = map (item: {"@type" = "type.googleapis.com/${type}";} // prepare true item) items;
+    };
+
+  supervisor = lib.getExe (pkgs.callPackage ./supervisor {});
+  # Issues the certificates of a service with caSecret, as root.
+  ca = lib.getExe (pkgs.callPackage ./ca {});
+  files =
+    {
+      "envoy.json" = let
+        prepared = prepare true bootstrap;
+      in
+        builtins.toJSON (prepared
+          // {
+            dynamic_resources =
+              (prepared.dynamic_resources or {})
+              // {
+                lds_config = source "xds/listeners/lds.json";
+                cds_config = source "xds/clusters/cds.json";
+              };
+          });
+      "validate.json" = let
+        prepared = prepare false bootstrap;
+        static = prepared.static_resources or {};
+      in
+        builtins.toJSON (prepared
+          // {
+            static_resources =
+              static
+              // lib.genAttrs ["listeners" "clusters" "secrets"] (kind:
+                (static.${kind} or []) ++ map (prepare false) resources.${kind});
+          });
+      command = lib.concatLines ([(lib.getExe cfg.package)] ++ cfg.args);
+      "secrets.json" = builtins.toJSON (map (secret: {
+          source = toString secret.path;
+          name = credential secret;
+          kind = kind secret;
+        })
+        references);
+      "xds/listeners/lds.json" = response "envoy.config.listener.v3.Listener" resources.listeners;
+      "xds/clusters/cds.json" = response "envoy.config.cluster.v3.Cluster" resources.clusters;
+    }
+    // lib.optionalAttrs (cfg.caSecret != null) {
+      "certificates.json" = builtins.toJSON {
+        inherit unit;
+        secret = toString cfg.caSecret.path;
+        current = sharedCa;
+        relied = reliedCa;
+        inherit proposal;
+        # The mesh's command, by the path that its NixOS module keeps.
+        mesh = "/etc/idr-mesh/bin/idr-mesh";
+        state = issuing;
+        inherit issuedDirectory;
+        issued =
+          map (domain: {
+            inherit domain;
+            file = issuedFile domain;
+          })
+          domains;
+      };
+    }
+    // lib.mapAttrs' (name: route:
+      lib.nameValuePair (routeFile name) (response "envoy.config.route.v3.RouteConfiguration" [route]))
+    routes
+    // lib.listToAttrs (map (secret:
+      lib.nameValuePair (secretFile secret.name) (response "envoy.extensions.transport_sockets.tls.v3.Secret" [secret]))
+    resources.secrets);
+in {
+  _class = "service";
+  key = toString ./service-module.nix;
+  imports = [top.self.modules.service.envoy-gateways];
+
+  options.idr.envoy = mkOption {
+    description = ''
+      Envoy's bootstrap configuration, in Envoy's own format. A change starts a
+      new Envoy process that takes over the listeners. In the lists of
+      listeners, clusters, route tables, secrets, filter chains and virtual
+      hosts, elements with the same `name` merge; other lists concatenate. A
+      secret reference in place of a data source becomes a file that Envoy
+      reads.
+    '';
+    default = {};
+    type = types.submodule {
+      freeformType = types.attrsOf json;
+      options = {
+        package = mkOption {
+          type = types.package;
+          default = top.self.packages.${system}.envoy;
+          defaultText = "idr's Envoy package";
+          description = "Envoy package to run. It is not part of the configuration.";
+        };
+        args = mkOption {
+          type = types.listOf types.str;
+          default = [];
+          example = ["--drain-time-s" "60" "--parent-shutdown-time-s" "90"];
+          description = "Additional Envoy command line arguments. They are not part of the configuration.";
+        };
+        drainOnStop = mkOption {
+          type = types.ints.unsigned;
+          default = 5;
+          description = ''
+            Seconds that a stop or restart of the service gives clients first:
+            Envoy meanwhile closes each connection after its current request,
+            so that clients move on to another instance. 0 stops at once.
+          '';
+        };
+        httpRedirect = {
+          enable = mkOption {
+            type = types.bool;
+            default = false;
+            defaultText = "true for an ingress: a service that imports a workload's gateway module with ingress configured";
+            description = ''
+              Whether Envoy answers plain HTTP on `port` with a redirect to HTTPS,
+              by the listener `http` and its route table `http`, whose
+              catch-all virtual host redirects. An application that serves some
+              paths over HTTP adds a virtual host for its domains to that route
+              table.
+            '';
+          };
+          port = mkOption {
+            type = types.port;
+            default = 80;
+            description = "Port of the `http` listener, which the mesh publishes.";
+          };
+        };
+        metrics.textfileDirectory = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          example = "/var/lib/node-exporter-textfile";
+          description = ''
+            node-exporter's textfile directory, to keep Envoy's statistics in:
+            every 15 seconds as `idr-envoy-<service>.prom`, each series labelled
+            with `service`.
+          '';
+        };
+        caSecret = mkOption {
+          type = types.nullOr top.idr-lib.types.secret;
+          default = null;
+          example = lib.literalExpression "config.idr.secrets.egress-ca";
+          description = ''
+            Runtime secret reference to a long random passphrase, which
+            protects the CA's key from the service's peers. With it, this
+            service's instances create a CA of their own, share it through the
+            mesh, and issue the certificates that the service needs, such as
+            for the TLS domains requested by workloads using this egress. Use the same passphrase on
+            every instance. A changed passphrase applies by reload, also while
+            some instances still have the previous one.
+          '';
+        };
+        issued = mkOption {
+          type = types.listOf types.str;
+          default = [];
+          internal = true;
+          description = "Domains to issue certificates for with the CA of `caSecret`, as secrets named `tls:<domain>`.";
+        };
+        sources = mkOption {
+          type = types.attrsOf (types.submodule {
+            options = {
+              range = mkOption {type = types.attrsOf types.anything;};
+              chains = mkOption {
+                type = types.listOf types.str;
+                default = [];
+              };
+            };
+          });
+          default = {};
+          internal = true;
+          description = ''
+            By mesh ID, the source range of an application that this egress
+            serves, and its filter chains without sources, as the JSON list
+            `[listener, chain]`, which match the range. Every other filter
+            chain of the egress must set `direct_source_prefix_ranges`.
+          '';
+        };
+        resources = mkOption {
+          default = {};
+          description = ''
+            Resources that Envoy loads from files and updates without a new
+            process, in Envoy's formats for listeners, clusters, route tables
+            and secrets. They are not part of the bootstrap. A connection
+            manager's `rds.route_config_name` and a TLS context's secret names
+            refer to them.
+          '';
+          type = types.submodule {
+            options = lib.genAttrs ["listeners" "clusters" "routes" "secrets"] (kind:
+              mkOption {
+                type = jsonList;
+                default = [];
+                description = "Envoy ${kind}, merged by name.";
+              });
+          };
+        };
+      };
+    };
+  };
+
+  # The daily renewal timer needs idr's systemd NixOS module, which other
+  # Envoys do without.
+  config = lib.mkMerge [
+    (lib.optionalAttrs (options ? systemd.timers) {
+      systemd.timers =
+        lib.optionalAttrs (cfg.caSecret != null) {
+          certificates = {
+            wantedBy = ["timers.target"];
+            timerConfig = {
+              OnCalendar = "daily";
+              RandomizedDelaySec = "1h";
+            };
+          };
+        }
+        // lib.optionalAttrs (cfg.metrics.textfileDirectory != null) {
+          metrics = {
+            wantedBy = ["timers.target"];
+            timerConfig = {
+              OnActiveSec = "15s";
+              OnUnitActiveSec = "15s";
+              AccuracySec = "1s";
+            };
+          };
+        };
+    })
+    {
+      assertions = [
+        {
+          assertion = lib.all (argument: !lib.hasInfix "\n" argument) cfg.args;
+          message = "idr.envoy.args must not contain newlines.";
+        }
+        {
+          # Envoy reads both spellings, idr only snake_case.
+          assertion = camelFields == [];
+          message = "idr.envoy: write these fields in snake_case, as Envoy's documentation does: ${lib.concatStringsSep ", " camelFields}";
+        }
+        {
+          # A new Envoy takes over a static listener's socket, with socket
+          # options that its configuration no longer sets; one of resources
+          # gets a new socket for them.
+          assertion = (bootstrap.static_resources.listeners or []) == [];
+          message = "idr.envoy: put listeners in idr.envoy.resources.listeners, not in static_resources.listeners.";
+        }
+        {
+          assertion = !(bootstrap ? dynamic_resources.lds_config || bootstrap ? dynamic_resources.cds_config);
+          message = "idr.envoy loads listeners and clusters from idr.envoy.resources; do not set dynamic_resources.lds_config or cds_config.";
+        }
+        {
+          # Starts and reloads read these to see what Envoy applied, as the
+          # supervisor requests them: Envoy matches the path with its query. An
+          # empty list allows every path; a regular expression is taken to allow
+          # them.
+          assertion = let
+            allows = request: matcher: let
+              fold = text:
+                if matcher.ignore_case or false
+                then lib.toLower text
+                else text;
+            in
+              matcher ? safe_regex
+              || (matcher ? exact && fold matcher.exact == fold request)
+              || (matcher ? prefix && lib.hasPrefix (fold matcher.prefix) (fold request))
+              || (matcher ? suffix && lib.hasSuffix (fold matcher.suffix) (fold request))
+              || (matcher ? contains && lib.hasInfix (fold matcher.contains) (fold request));
+          in
+            (bootstrap.admin.allow_paths or [])
+            == []
+            || lib.all (request: lib.any (allows request) bootstrap.admin.allow_paths)
+            (["/server_info" "/stats?format=json&filter=(version_text|update_rejected|listener_create_failure|warming_clusters|total_listeners_warming)$" "/config_dump"] ++ lib.optional (cfg.drainOnStop > 0) "/healthcheck/fail" ++ lib.optional (cfg.metrics.textfileDirectory != null) "/stats/prometheus");
+          message = "idr.envoy.admin.allow_paths must allow /server_info, /config_dump, /stats with a query, as {prefix = \"/stats\";} does, unless drainOnStop is 0, /healthcheck/fail, and with metrics, /stats/prometheus.";
+        }
+        {
+          # Deployments tell each route table's and secret's state apart by
+          # the name that Envoy's statistics give it.
+          assertion = statCollisions == [];
+          message = "idr.envoy: these route tables or secrets have the same name in Envoy's statistics, which writes `:` as `_`: ${lib.concatMapStringsSep "; " (lib.concatStringsSep ", ") statCollisions}";
+        }
+        {
+          assertion = missingChains == [];
+          message = "idr.envoy: these listeners' filter chain matchers lead to filter chains that they lack:\n${lib.concatStringsSep "\n" missingChains}";
+        }
+        {
+          assertion = unshared == [];
+          message = "idr.envoy: on this egress, a matcher picks each listener's filter chain by its sources first, which these listeners do not allow:\n${lib.concatStringsSep "\n" unshared}";
+        }
+        {
+          assertion = repeatedDomains == [];
+          message = "idr.envoy: each domain must lead to one filter chain, but these lead to several:\n${lib.concatStringsSep "\n" repeatedDomains}";
+        }
+        {
+          assertion = cfg.issued == [] || cfg.caSecret != null;
+          message = "idr.envoy issues certificates, such as for egress TLS domains, only with idr.envoy.caSecret.";
+        }
+        {
+          assertion = cfg.caSecret == null || config.idr.mesh.reloadOnShared;
+          message = "idr.envoy.caSecret needs idr.mesh.reloadOnShared, so that Envoy issues certificates again when the shared CA changes.";
+        }
+        {
+          assertion = cfg.caSecret == null || options ? systemd.timers;
+          message = "idr.envoy.caSecret needs idr's systemd NixOS module, for the daily renewal of its certificates.";
+        }
+        {
+          assertion = cfg.metrics.textfileDirectory == null || options ? systemd.timers;
+          message = "idr.envoy.metrics needs idr's systemd NixOS module, for the timer that writes them.";
+        }
+      ];
+
+      # Each issued certificate and its key in one file, which root writes and
+      # renews in place. The instances share the CA as the value envoy-ca.
+      # Without a CA, the assertion above tells why none is issued.
+      idr.envoy.resources.secrets = lib.mkIf (cfg.caSecret != null) (
+        map (domain: let
+          file = cfg.caSecret // {path = issuedFile domain;};
+        in {
+          name = "tls:${domain}";
+          tls_certificate = {
+            certificate_chain = file;
+            private_key = file;
+          };
+        })
+        domains
+      );
+      idr.mesh.shared = lib.mkIf (cfg.caSecret != null) ["envoy-ca"];
+
+      # Plain HTTP is redirected to HTTPS, except for domains that have a
+      # virtual host of their own in the http route table.
+      idr.envoy.resources.listeners = lib.mkIf cfg.httpRedirect.enable [
+        {
+          name = "http";
+          address.socket_address = {
+            address = "::";
+            port_value = cfg.httpRedirect.port;
+            ipv4_compat = true;
+          };
+          per_connection_buffer_limit_bytes = 32768;
+          filter_chains = [
+            {
+              filters = [
+                {
+                  name = "envoy.filters.network.http_connection_manager";
+                  typed_config = {
+                    "@type" = "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager";
+                    stat_prefix = "http";
+                    use_remote_address = true;
+                    # A port other than 80 stays out of redirects and host matching.
+                    strip_matching_host_port = true;
+                    # As Envoy's edge proxy best practices recommend.
+                    request_headers_timeout = "10s";
+                    normalize_path = true;
+                    merge_slashes = true;
+                    path_with_escaped_slashes_action = "UNESCAPE_AND_REDIRECT";
+                    common_http_protocol_options.headers_with_underscores_action = "REJECT_REQUEST";
+                    rds.route_config_name = "http";
+                    http_filters = [
+                      {
+                        name = "envoy.filters.http.router";
+                        typed_config."@type" = "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router";
+                      }
+                    ];
+                  };
+                }
+              ];
+            }
+          ];
+        }
+      ];
+      idr.envoy.resources.routes = lib.mkIf cfg.httpRedirect.enable [
+        {
+          name = "http";
+          virtual_hosts = [
+            {
+              name = "https-redirect";
+              domains = ["*"];
+              routes = [
+                {
+                  match.prefix = "/";
+                  redirect.https_redirect = true;
+                }
+              ];
+            }
+          ];
+        }
+      ];
+      idr.mesh.publish = lib.mkIf cfg.httpRedirect.enable [
+        {
+          proto = "tcp";
+          port = cfg.httpRedirect.port;
+        }
+      ];
+
+      # Certificates are renewed daily by a reload. The mesh reloads Envoy when
+      # the shared CA changes, to issue them again. Units are lazy attributes,
+      # which mkIf cannot remove.
+      systemd.services =
+        lib.optionalAttrs (cfg.caSecret != null) {
+          certificates = {
+            description = "Renew the certificates of ${unit}";
+            # Reloads a running Envoy, and never restarts one; it fails rather
+            # than cancel a stop queued meanwhile.
+            serviceConfig = {
+              Type = "oneshot";
+              ExecCondition = "${lib.getExe' systemdPackage "systemctl"} is-active --quiet ${unit}.service";
+              ExecStart = "${lib.getExe' systemdPackage "systemctl"} --no-block --job-mode=fail reload ${unit}.service";
+            };
+          };
+        }
+        // lib.optionalAttrs (cfg.metrics.textfileDirectory != null) {
+          metrics = {
+            description = "Envoy's statistics of ${unit} for node-exporter";
+            environment.IDR_ENVOY_RUNTIME = runtime;
+            serviceConfig = {
+              Type = "oneshot";
+              ExecStart = "${supervisor} metrics ${metricsFile} ${unit} /run/idr-mesh-netns/${unit}/namespace";
+            };
+          };
+        };
+      # Starts and reloads wait until Envoy has applied the configuration,
+      # which its admin interface tells.
+      idr.envoy.admin.address = lib.mkDefault {pipe.path = "${runtime}/admin";};
+      # Envoy's default resolver stops asking the mesh's resolver once that
+      # refuses another domain; the system's resolver keeps asking it.
+      idr.envoy.typed_dns_resolver_config = lib.mkDefault {
+        name = "envoy.network.dns_resolver.getaddrinfo";
+        typed_config."@type" = "type.googleapis.com/envoy.extensions.network.dns_resolver.getaddrinfo.v3.GetAddrInfoDnsResolverConfig";
+      };
+      # Envoy needs a node identity to load dynamic resources.
+      idr.envoy.node = {
+        id = lib.mkDefault unit;
+        cluster = lib.mkDefault unit;
+      };
+
+      configData =
+        lib.mapAttrs (_: source: {inherit source;}) stored
+        // {
+          "generation".text = "${directory}\n";
+        };
+
+      # A deployment reloads Envoy itself when a SOPS secret it uses changes,
+      # and so fails when Envoy refuses the secret.
+      idr.secrets-reloads = targets;
+
+      # Each Envoy on a machine needs its own base ID for hot restarts: 28 bits
+      # of the unit's name make two the same practically never.
+      process.argv = [
+        supervisor
+        "run"
+        startDirectory
+        (toString (lib.fromHexString (builtins.substring 0 7 (builtins.hashString "sha256" unit))))
+      ];
+
+      # NixOS reloads a changed ExecReload or reload trigger, and restarts the
+      # unit for startup changes such as its sandbox. Each reload names its
+      # immutable configuration directly; all startup commands use the pin.
+      systemd.service = let
+        # Root issues certificates, then reads the secrets for Envoy's user.
+        rootSteps = generation: [
+          "+${generation}/ca-helper certificates ${generation}"
+          "+${supervisor} secrets ${generation}"
+        ];
+        # Once Envoy has the certificates, root tells the mesh their CA.
+        report = generation: "+${generation}/ca-helper report ${generation}";
+      in {
+        # Other runtime directories may join it in RUNTIME_DIRECTORY.
+        environment.IDR_ENVOY_RUNTIME = runtime;
+        serviceConfig = {
+          DynamicUser = true;
+          RuntimeDirectory = runtimeDirectory;
+          RuntimeDirectoryMode = "0700";
+          ExecStartPre =
+            ["+${supervisor} pin ${config.configData.generation.path} ${startDirectory}"]
+            ++ rootSteps startDirectory
+            ++ ["${supervisor} prepare ${startDirectory}"];
+          ExecStartPost = ["${supervisor} started" (report startDirectory)];
+          ExecReload = rootSteps directory ++ ["${supervisor} reload ${directory}" (report directory)];
+          ExecStop = lib.mkIf (cfg.drainOnStop > 0) "${supervisor} stop ${toString cfg.drainOnStop}";
+          # A stopped or removed Envoy leaves no statistics behind.
+          ExecStopPost = "-+${lib.getExe' pkgs.coreutils "rm"} --force ${startDirectory}" + lib.optionalString (cfg.metrics.textfileDirectory != null) " ${metricsFile}";
+          TimeoutStopSec = lib.max 90 (cfg.drainOnStop + 30);
+          AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
+          CapabilityBoundingSet = ["CAP_NET_BIND_SERVICE"];
+        };
+      };
+    }
+  ];
+}

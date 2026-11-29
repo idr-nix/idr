@@ -57,7 +57,8 @@ top: {flake-parts-lib, ...}: {
     ./checks/systemd-modular-units.nix
     ./checks/runtime-secrets-reload.nix
     ./checks/runtime-secrets-environment.nix
-    ./checks/runtime-secrets-manual-refresh.nix
+    ./checks/runtime-secrets-generator-change.nix
+    ./checks/runtime-secrets-refused-rotation.nix
     ./checks/systemd-secret-environment-reload.nix
     ./checks/development-git-hooks.nix
     ./checks/development-git-hooks-check.nix
