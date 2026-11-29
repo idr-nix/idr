@@ -22,6 +22,7 @@ library
   hs-source-dirs:  src
   exposed-modules:
     IDR.Sip.Network
+    IDR.Sip.Stored
     IDR.Sip.Valkey
 
   build-depends:

@@ -25,6 +25,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import IDR.Common.Log (trySync)
 import IDR.Sip.Network (Public (..))
+import IDR.Sip.Stored (cached, store)
 import IDR.Sip.Supervisor.Base
 import IDR.Sip.Supervisor.Gateway (Account (..), App (..))
 import Network.DNS qualified as DNS
@@ -142,7 +143,7 @@ registrar at name account public = do
   found <- concat <$> mapM (\(named, to) -> map (`Target` to) <$> resolved named) candidates
   let usable = [candidate | candidate <- found, isJust (if T.any (== ':') (targetAddress candidate) then public6 public else public4 public)]
       cache = runtime at </> "registrars.json"
-  known <- fromMaybe Map.empty <$> decoded cache :: IO (Map Text Target)
+  known <- fromMaybe Map.empty <$> cached cache :: IO (Map Text Target)
   let previous = Map.lookup name known
   case (found, usable) of
     -- Only a failed lookup keeps the previous address, not one that lists
@@ -155,7 +156,7 @@ registrar at name account public = do
       let chosen = case previous of
             Just kept | kept `elem` usable -> kept
             _ -> first
-      save cache (Map.insert name chosen known)
+      store cache (Map.insert name chosen known)
       pure (Just chosen)
 
 -- Addresses of a trunk set without sources: those of its host and of its
@@ -164,7 +165,7 @@ registrar at name account public = do
 lookupSet :: Paths -> Maybe Text -> [Text] -> IO [Text]
 lookupSet at named records = do
   let cache = runtime at </> "resolved.json"
-  known <- fromMaybe Map.empty <$> decoded cache :: IO (Map Text [Text])
+  known <- fromMaybe Map.empty <$> cached cache :: IO (Map Text [Text])
   let remember label found have = do
         let kept = if null found then Map.findWithDefault [] label have else found
         pure (kept, Map.insert label kept have)
@@ -182,5 +183,5 @@ lookupSet at named records = do
         pure (kept ++ others, final)
   (fromSrv, afterSrv) <- targets known records
   (found, final) <- hosts afterSrv (nub (maybe [] pure named ++ fromSrv))
-  save cache final
+  store cache final
   pure (nub found)

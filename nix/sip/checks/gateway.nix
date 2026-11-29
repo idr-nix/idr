@@ -765,12 +765,12 @@ top: {lib, ...}: {
             # Another rtpengine carries the calls on. When it was, by the
             # capturing machine's clock.
             def replace(command):
-                replaced = beta.succeed(f"jq -e .pid {current}").strip()
+                replaced = beta.succeed(f"jq -e .content.pid {current}").strip()
                 started = now()
                 beta.succeed(command, timeout=180)
                 print(f"{command}: {now() - started:.2f} s")
                 # A restarted one starts after the command.
-                beta.wait_until_succeeds(f"pid=$(jq -e .pid {current}) && test \"$pid\" != {replaced} && kill -0 \"$pid\"", timeout=30)
+                beta.wait_until_succeeds(f"pid=$(jq -e .content.pid {current}) && test \"$pid\" != {replaced} && kill -0 \"$pid\"", timeout=30)
                 beta.fail(f"kill -0 {replaced}")
                 alpha.sleep(3)
                 return (command, started, now())
@@ -795,7 +795,7 @@ top: {lib, ...}: {
                 replace("systemctl restart gateway-rtpengine"),
                 replace("/run/booted-system/specialisation/media/bin/switch-to-configuration test"),
             ]
-            beta.succeed(f"tr '\\0' ' ' < /proc/$(jq -e .pid {current})/cmdline | grep -q -- --port-min=35000")
+            beta.succeed(f"tr '\\0' ' ' < /proc/$(jq -e .content.pid {current})/cmdline | grep -q -- --port-min=35000")
             # A call on the new media ports, which goes on through the change
             # back.
             late = ("sdes-phone", 5559, "sip:1001@srtp.example.test")
@@ -807,7 +807,7 @@ top: {lib, ...}: {
             # Back to the gateway's media ports, with another setting of Kamailio,
             # whose new generation takes new connections and calls.
             supervisor = beta.succeed("systemctl show gateway --property=MainPID --value").strip()
-            beta.succeed(f"jq -e 'length == 1' {generations}")
+            beta.succeed(f"jq -e '.content | length == 1' {generations}")
             registered_tcp = int(alpha.succeed("journalctl -u tcp-phone | grep -c '200 OK ()'").strip())
             # An application's call that rings at a provider over UDP while
             # Kamailio is replaced: the answer comes to the new one, which
@@ -826,7 +826,7 @@ top: {lib, ...}: {
             )
             alpha.wait_until_succeeds("grep -q 'SIP/2.0 180 Ringing' /tmp/slow.log", timeout=30)
             steps.append(replace("/run/booted-system/specialisation/banned/bin/switch-to-configuration test"))
-            beta.wait_until_succeeds(f"jq -e 'length == 2 and any(.[]; .state == \"draining\")' {generations}", timeout=60)
+            beta.wait_until_succeeds(f"jq -e '(.content | length == 2) and any(.content[]; .state == \"draining\")' {generations}", timeout=60)
             assert beta.succeed("systemctl show gateway --property=MainPID --value").strip() == supervisor
             # Still ringing when the new one took over, and answered then.
             alpha.fail("grep -q 'SIP/2.0 200 OK' /tmp/slow.log")
@@ -896,11 +896,11 @@ top: {lib, ...}: {
             alpha.wait_until_succeeds(f"test $(journalctl -u tcp-phone | grep -c 'Call established') -gt {before}", timeout=30)
             # While the replaced one still drains, and the phone has not
             # registered again.
-            beta.succeed(f"jq -e 'length == 2 and any(.[]; .state == \"draining\")' {generations}")
+            beta.succeed(f"jq -e '(.content | length == 2) and any(.content[]; .state == \"draining\")' {generations}")
             assert int(alpha.succeed("journalctl -u tcp-phone | grep -c '200 OK ()'").strip()) == registered_tcp
             leave("to-tcpphone")
             # The replaced one stops after the drain limit.
-            beta.wait_until_succeeds(f"jq -e 'length == 1' {generations}", timeout=90)
+            beta.wait_until_succeeds(f"jq -e '.content | length == 1' {generations}", timeout=90)
 
         with subtest("requests for no party get no answer"):
             alpha.fail(

@@ -216,9 +216,9 @@ top: {lib, ...}: {
             round_trip(5)
             # Another rtpengine takes the call over, and goes on converting.
             current = "/run/idr-sip-gateway-rtpengine/current.json"
-            replaced = beta.succeed(f"jq -e .pid {current}").strip()
+            replaced = beta.succeed(f"jq -e .content.pid {current}").strip()
             beta.succeed("systemctl reload gateway-rtpengine", timeout=180)
-            beta.wait_until_succeeds(f"pid=$(jq -e .pid {current}) && test \"$pid\" != {replaced} && kill -0 \"$pid\"", timeout=30)
+            beta.wait_until_succeeds(f"pid=$(jq -e .content.pid {current}) && test \"$pid\" != {replaced} && kill -0 \"$pid\"", timeout=30)
             beta.fail(f"kill -0 {replaced}")
             round_trip(8)
             command("/hangup")

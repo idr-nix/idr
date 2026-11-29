@@ -39,6 +39,7 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import IDR.Common.File (Durability (Atomic), privateFile, readOptionalFile, removeIfExists, write)
 import IDR.Common.Log (describe, logLine, trySync)
 import IDR.Sip.Network
+import IDR.Sip.Stored (Stored (..), cached, formatVersion, store, stored)
 import IDR.Sip.Valkey
 import MAlonzo.Code.IDR.Sip.Rtpengine.Foreign (retryAfter)
 import Network.Socket qualified as S
@@ -89,14 +90,15 @@ instance ToJSON Current where
   toJSON current = object ["database" .= database current, "pid" .= toInteger (pid current), "handled" .= handled current, "failed" .= failed current, "failedAt" .= failedAt current, "failures" .= failures current]
 
 -- A request to hand the calls over to a new rtpengine, of a launcher and an
--- executable.
+-- executable. Every version of the format has these three, by which a running
+-- launcher gives way to a newer one.
 data Request = Request {request :: Integer, launcher :: FilePath, executable :: FilePath}
 
 instance FromJSON Request where
   parseJSON = withObject "request" $ \o -> Request <$> o .: "id" <*> o .: "launcher" <*> o .: "executable"
 
 instance ToJSON Request where
-  toJSON asked = object ["id" .= request asked, "launcher" .= launcher asked, "executable" .= executable asked]
+  toJSON asked = object ["version" .= formatVersion, "id" .= request asked, "launcher" .= launcher asked, "executable" .= executable asked]
 
 data Media = Media {from :: Int, to :: Int}
 
@@ -264,7 +266,7 @@ end process = do
 saveCurrent :: Current -> IO ()
 saveCurrent current = do
   runtime <- getEnv "RUNTIME_DIRECTORY"
-  save (runtime </> "current.json") current
+  store (runtime </> "current.json") current
 
 -- The running one after a handover of a request failed, with the count of
 -- the request's failures.
@@ -337,7 +339,18 @@ run directory program = do
   runtime <- getEnv "RUNTIME_DIRECTORY"
   self <- ownProgram
   let requested = runtime </> "requested"
-  adopted <- decoded (runtime </> "current.json")
+  -- When the launcher before this one was of another version, whose file
+  -- this one does not read, as after an update or a return to an earlier
+  -- version, the running rtpengine is found again: the one of the database
+  -- that Valkey names for the calls. What it was started for is unknown, so
+  -- the next request hands its calls over.
+  kept <- stored (runtime </> "current.json")
+  adopted <- case kept of
+    Stored found -> pure (Just found)
+    _ -> do
+      said <- either (const Nothing) id <$> trySync owner
+      found <- maybe (pure Nothing) (\on -> fmap ((,) on) <$> pidOf (runtime </> ("rtpengine-" ++ show (index on) ++ ".pid"))) said
+      pure (fmap (\(on, process) -> Current {database = on, pid = process, handled = -1, failed = False, failedAt = 0, failures = 1}) found)
   running <- maybe (pure False) (alive . pid) adopted
   current <- case adopted of
     Just found | running -> pure found
@@ -421,7 +434,8 @@ stop = do
     _ -> pure ()
 
 -- Asks run to hand the calls over to a new rtpengine, of this launcher and
--- executable.
+-- executable. Every version of the format has these three, by which a running
+-- launcher gives way to a newer one.
 reload :: FilePath -> IO ()
 reload program = do
   runtime <- getEnv "RUNTIME_DIRECTORY"
@@ -432,7 +446,7 @@ reload program = do
   let wait :: Int -> IO ()
       wait 0 = fail "rtpengine did not take the reload in time"
       wait left = do
-        current <- decoded (runtime </> "current.json")
+        current <- cached (runtime </> "current.json")
         case current of
           Just found | handled found == asked -> when (failed found) (fail "the new rtpengine did not take the calls over")
           _ -> threadDelay 250000 >> wait (left - 1)

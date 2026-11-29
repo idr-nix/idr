@@ -12,7 +12,7 @@ where
 import Control.Concurrent (threadDelay)
 import Control.Exception (bracket, bracketOnError)
 import Control.Monad (forM_, unless, void, when)
-import Data.Aeson (FromJSON (..), eitherDecodeStrict', object, withObject, (.:), (.=))
+import Data.Aeson (FromJSON (..), object, withObject, (.:), (.=))
 import Data.ByteString qualified as BS
 import Data.List (nub)
 import Data.Maybe (catMaybes)
@@ -20,6 +20,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import IDR.Common.Log (logLine, trySync)
 import IDR.Sip.Network
+import IDR.Sip.Stored (Stored (..), store, unwrap)
 import IDR.Sip.Supervisor.Base
 import IDR.Sip.Supervisor.Config (replicaNetwork)
 import IDR.Sip.Supervisor.Gateway
@@ -40,12 +41,12 @@ instance FromJSON Wanted where
   parseJSON = withObject "switch" $ \o -> Wanted <$> o .: "current" <*> o .: "live" <*> o .: "id"
 
 -- The gateway's user writes the request: read once, without following a link
--- or waiting on a pipe, and small.
+-- or waiting on a pipe, and small. One of another version is no request.
 wanted :: FilePath -> IO (Maybe Wanted)
 wanted file = do
   read' <- timeout 2000000 (trySync (bracket open hClose (`BS.hGet` 4097)))
   pure $ case read' of
-    Just (Right content) | not (BS.null content), BS.length content <= 4096 -> either (const Nothing) Just (eitherDecodeStrict' content)
+    Just (Right content) | not (BS.null content), BS.length content <= 4096, Stored found <- unwrap content -> Just found
     _ -> Nothing
   where
     -- The handle owns the descriptor once it has it.
@@ -65,7 +66,7 @@ switch from supervisor = do
             applied <- redirect gateway found
             if applied
               then do
-                save (own </> "applied") (object ["current" .= current found, "live" .= live found, "id" .= request found])
+                store (own </> "applied") (object ["current" .= current found, "live" .= live found, "id" .= request found])
                 pure (Just (request found))
               else pure done
           _ -> pure done

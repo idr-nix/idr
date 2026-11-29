@@ -26,6 +26,7 @@ import Data.Time.Format.ISO8601 (iso8601Show)
 import IDR.Common.File (readOptionalFile)
 import IDR.Common.Log (describe, logLine, trySync)
 import IDR.Sip.Network (Network (..), Public (..))
+import IDR.Sip.Stored (cached, formatVersion)
 import IDR.Sip.Supervisor.Base
 import IDR.Sip.Supervisor.Config
 import IDR.Sip.Supervisor.Gateway
@@ -174,7 +175,7 @@ writeStatus context _ started generations records' = do
       let healthy = maybe False (\flags -> "A" `T.isPrefixOf` flags || "T" `T.isPrefixOf` flags) (Map.lookup (uri instance') states)
       pure (address instance', weight instance', healthy, calls)
     pure (named, described)
-  registered <- fromMaybe Map.empty <$> decoded (runtime paths' </> "registered.json") :: IO (Map Text Text)
+  registered <- fromMaybe Map.empty <$> cached (runtime paths' </> "registered.json") :: IO (Map Text Text)
   registrations' <- forM (Map.toList (registrations gateway)) $ \(named, account) -> do
     registered' <- registeredUser paths' named
     held <- holds named
@@ -219,7 +220,8 @@ writeStatus context _ started generations records' = do
         Stopping _ -> "stopping"
       status =
         object
-          [ "time" .= iso8601Show time,
+          [ "version" .= formatVersion,
+            "time" .= iso8601Show time,
             "kamailio"
               .= object
                 [ "up" .= up,

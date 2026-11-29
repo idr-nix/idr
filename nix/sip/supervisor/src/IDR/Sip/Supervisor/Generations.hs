@@ -44,6 +44,7 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import IDR.Common.File (readOptionalFile)
 import IDR.Common.Log (logLine, trySync)
 import IDR.Sip.Network (Network (..))
+import IDR.Sip.Stored (Stored (..), cached, store, stored)
 import IDR.Sip.Supervisor.Base
 import IDR.Sip.Supervisor.Config
 import IDR.Sip.Supervisor.Gateway
@@ -53,7 +54,7 @@ import Network.HTTP.Client
 import Network.HTTP.Types.Status (statusCode)
 import System.Directory (removePathForcibly)
 import System.FilePath (takeFileName, (</>))
-import System.Posix.Files (getSymbolicLinkStatus, isDirectory)
+import System.Posix.Files (getSymbolicLinkStatus, isDirectory, readSymbolicLink)
 import System.Posix.Signals (sigKILL, sigTERM, signalProcess)
 import System.Posix.Types (ProcessID)
 import System.Timeout (timeout)
@@ -94,13 +95,30 @@ isStopping generation = case phase generation of
   _ -> False
 
 saveGenerations :: Paths -> [Generation] -> IO ()
-saveGenerations at' = save (runtime at' </> "generations.json")
+saveGenerations at' = store (runtime at' </> "generations.json")
 
--- The generations of a supervisor that this one replaced, which go on.
+-- The generations of a supervisor that this one replaced, which go on. When
+-- that one was of another version, whose file this one does not read, as
+-- after an update or a return to an earlier version, they are found again
+-- from what runs: each slot's Kamailio, of which the one that RPC without a
+-- slot reaches is current. Their configurations are unknown, so a new
+-- generation replaces the current one.
 loadGenerations :: Paths -> IO [Generation]
 loadGenerations at' = do
-  listed <- fromMaybe [] <$> decoded (runtime at' </> "generations.json")
-  filterM (alive . pid) listed
+  listed <- stored (runtime at' </> "generations.json")
+  case listed of
+    Stored found -> filterM (alive . pid) found
+    _ -> do
+      time <- seconds
+      link <- either (const "") id <$> trySync (readSymbolicLink (runtime at' </> "kamailio.ctl"))
+      found <- fmap concat . forM slots $ \of' -> do
+        written <- either (const Nothing) id <$> trySync (readOptionalFile (slotDirectory at' of' </> "kamailio.pid"))
+        let process = written >>= fmap (fromInteger . fst) . BC.readInteger . BC.dropWhile (== ' ')
+            current = link == slotDirectory at' of' </> "kamailio.ctl"
+        running <- maybe (pure False) alive process
+        pure [Generation of' found' "" time (if current then Current else Draining) | Just found' <- [process], running]
+      unless (null found) $ logLine "the Kamailio generations were found again from what runs: the supervisor before this one was of another version"
+      pure found
 
 -- The slots that take traffic: all but those that stop.
 liveSlots :: [Generation] -> [Slot]
@@ -133,12 +151,12 @@ switchTo :: Context -> Slot -> [Slot] -> IO Bool
 switchTo context to live = do
   let paths' = at context
   request <- (floor :: Double -> Integer) . (* 1000000) . realToFrac <$> getPOSIXTime
-  save (runtime paths' </> "switch") (object ["current" .= to, "live" .= live, "id" .= request])
+  store (runtime paths' </> "switch") (object ["current" .= to, "live" .= live, "id" .= request])
   let applied = "/run" </> (takeFileName (dropSlash (runtime paths')) ++ "-switch") </> "applied"
       wait :: Int -> IO Bool
       wait 0 = logLine ("the switch to slot " ++ show to ++ " did not apply") >> pure False
       wait left = do
-        state' <- decoded applied
+        state' <- cached applied
         case state' of
           Just (Applied done) | done == request -> do
             replaceLink (slotDirectory paths' to </> "kamailio.ctl") (runtime paths' </> "kamailio.ctl")

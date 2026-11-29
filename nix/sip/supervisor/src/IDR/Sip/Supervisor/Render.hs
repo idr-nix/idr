@@ -23,6 +23,7 @@ import Data.Text.Encoding qualified as TE
 import IDR.Common.File (Durability (Atomic), privateFile, readOptionalFile, write)
 import IDR.Common.Log (logLine)
 import IDR.Sip.Network
+import IDR.Sip.Stored (cached, store)
 import IDR.Sip.Supervisor.Base
 import IDR.Sip.Supervisor.Gateway
 import IDR.Sip.Supervisor.Lookup
@@ -86,11 +87,11 @@ shown = T.pack . show
 unregister :: Paths -> Map Text Text -> [Text] -> IO ()
 unregister at contacts waiting = do
   let file = runtime at </> "registered.json"
-  previous <- fromMaybe Map.empty <$> decoded file
+  previous <- fromMaybe Map.empty <$> cached file
   let ended = [registered | (registered, contact) <- Map.toList previous, Map.lookup registered contacts /= Just (contact :: Text), registered `notElem` waiting]
   forM_ ended $ \registered -> rpc at ["uac.reg_unregister", "l_uuid", "s:" <> registered]
   unless (null ended) (threadDelay 2000000)
-  save file contacts
+  store file contacts
 
 -- Writes the tables, and returns the names of those that changed.
 render :: Paths -> FilePath -> Network -> IO [Text]

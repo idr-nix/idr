@@ -17,6 +17,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import IDR.Common.Log (logLine)
 import IDR.Sip.Network (addresses, ownProgram)
+import IDR.Sip.Stored (formatVersion)
 import IDR.Sip.Supervisor.Base
 import IDR.Sip.Supervisor.Config
 import IDR.Sip.Supervisor.Gateway
@@ -33,14 +34,15 @@ import System.FilePath ((</>))
 import System.Posix.Process (executeFile)
 
 -- What reload asks for: the configuration's fingerprint, and the supervisor
--- that asks.
+-- that asks. Every version of the format has these two, by which a running
+-- supervisor gives way to a newer one.
 data Request = Request {configuration :: Text, supervisor :: FilePath}
 
 instance FromJSON Request where
   parseJSON = withObject "request" $ \o -> Request <$> o .: "configuration" <*> o .: "supervisor"
 
 instance ToJSON Request where
-  toJSON asked = object ["configuration" .= configuration asked, "supervisor" .= supervisor asked]
+  toJSON asked = object ["version" .= formatVersion, "configuration" .= configuration asked, "supervisor" .= supervisor asked]
 
 data State = State
   { generations :: [Generation],
@@ -98,10 +100,16 @@ run from = do
       then pure adopted
       else do
         wanted <- kamailioConfig context
-        first' <- startGeneration context [] wanted Map.empty >>= maybe (fail "Kamailio did not start") pure
-        saveGenerations paths' [first']
-        pure [first']
+        -- Beside those that were found without a current one, which drain.
+        first' <- startGeneration context adopted wanted Map.empty >>= maybe (fail "Kamailio did not start") pure
+        saveGenerations paths' (adopted ++ [first'])
+        pure (adopted ++ [first'])
   current <- currentOf running
+  -- In this version's format from now on.
+  saveGenerations paths' running
+  -- A current generation that was found again has no known configuration:
+  -- one with this configuration replaces it.
+  wanted' <- if T.null (config current) then kamailioConfig context else pure (config current)
   -- The calls of a gateway that restarted.
   loadDialogs context (slot current)
   before <- recordsDeletedAt paths'
@@ -114,7 +122,7 @@ run from = do
         loaded = loaded',
         reloadFailures = 0,
         failed = ("", 0),
-        desired = config current,
+        desired = wanted',
         started = since current,
         loadAt = Nothing,
         states = Map.empty,

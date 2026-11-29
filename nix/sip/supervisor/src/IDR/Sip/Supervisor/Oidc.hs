@@ -18,6 +18,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import IDR.Common.Log (logLine)
 import IDR.Sip.Network (outputOf)
+import IDR.Sip.Stored (cached, store)
 import IDR.Sip.Supervisor.Base
 import System.Directory (createDirectoryIfMissing)
 import System.Exit (ExitCode (..))
@@ -101,9 +102,9 @@ oidcKeys :: Paths -> Text -> IO [SigningKey]
 oidcKeys at issuer = do
   let cache = runtime at </> "oidc" </> (T.unpack (T.take 16 (sha256 (TE.encodeUtf8 issuer))) ++ ".json")
   createDirectoryIfMissing True (runtime at </> "oidc")
-  cached <- decoded cache
+  kept <- cached cache
   time <- seconds
-  case cached of
+  case kept of
     -- After a failure, the next attempt waits a minute.
     Just (Cached read' failed keys) | time - read' < 300 || time - failed < 60 -> pure keys
     _ -> do
@@ -116,12 +117,12 @@ oidcKeys at issuer = do
       -- stay.
       case jwks >>= either (const Nothing) Just . eitherDecode' >>= \(Jwks found) -> catMaybes <$> traverse signingKey found of
         Just keys -> do
-          save cache (Cached time 0 keys)
+          store cache (Cached time 0 keys)
           pure keys
         Nothing -> do
           logLine ("the keys of " ++ T.unpack issuer ++ " could not be read")
-          let (read', keys) = case cached of
+          let (read', keys) = case kept of
                 Just (Cached earlier _ kept) -> (earlier, kept)
                 Nothing -> (0, [])
-          save cache (Cached read' time keys)
+          store cache (Cached read' time keys)
           pure keys

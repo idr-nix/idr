@@ -447,9 +447,9 @@ top: {lib, ...}: {
           # A deployment replaces Kamailio: the new generation takes the calls
           # over at once, while the old one drains.
           generations = "/run/idr-sip-gateway/generations.json"
-          slot = beta.succeed(f"jq -r '.[0].slot' {generations}").strip()
+          slot = beta.succeed(f"jq -r '.content[0].slot' {generations}").strip()
           beta.succeed("/run/booted-system/specialisation/changed/bin/switch-to-configuration test", timeout=180)
-          beta.wait_until_succeeds(f"jq -e 'any(.[]; .state == \"current\" and .slot != {slot})' {generations}", timeout=60)
+          beta.wait_until_succeeds(f"jq -e 'any(.content[]; .state == \"current\" and .slot != {slot})' {generations}", timeout=60)
           # Once it has loaded the old one's dialogs, it counts the
           # application's four calls, and refuses a fifth.
           def counted(profile, value):
@@ -500,9 +500,9 @@ top: {lib, ...}: {
           down = int(beta.succeed(checked("does not answer")).strip())
           alpha.succeed("systemctl stop carrier1.service")
           beta.wait_until_succeeds(checked_more("does not answer", down), timeout=60)
-          slot = beta.succeed(f"jq -r '.[] | select(.state == \"current\") | .slot' {generations}").strip()
+          slot = beta.succeed(f"jq -r '.content[] | select(.state == \"current\") | .slot' {generations}").strip()
           beta.succeed("/run/booted-system/bin/switch-to-configuration test", timeout=180)
-          beta.wait_until_succeeds(f"jq -e 'any(.[]; .state == \"current\" and .slot != {slot})' {generations}", timeout=60)
+          beta.wait_until_succeeds(f"jq -e 'any(.content[]; .state == \"current\" and .slot != {slot})' {generations}", timeout=60)
           # The new one's status has it down at once: its own checks would
           # take two timeouts of 8 seconds.
           switched = beta.succeed("date +%s").strip()

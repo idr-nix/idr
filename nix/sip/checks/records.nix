@@ -172,10 +172,10 @@ top: {lib, ...}: {
 
         with subtest("a call that a new Kamailio takes over and ends"):
             generations = "/run/idr-sip-gateway/generations.json"
-            slot = beta.succeed(f"jq -r '.[0].slot' {generations}").strip()
+            slot = beta.succeed(f"jq -r '.content[0].slot' {generations}").strip()
             def switch():
                 beta.succeed("/run/booted-system/specialisation/changed/bin/switch-to-configuration test", timeout=180)
-                beta.wait_until_succeeds(f"jq -e 'any(.[]; .state == \"current\" and .slot != {slot})' {generations}", timeout=60)
+                beta.wait_until_succeeds(f"jq -e 'any(.content[]; .state == \"current\" and .slot != {slot})' {generations}", timeout=60)
                 provider("/hangup")
             talk(lambda: provider("/dial sip:+4930112@192.168.1.2"), switch)
 
@@ -184,16 +184,16 @@ top: {lib, ...}: {
             # Only rtpengine and the recording daemon read its spool.
             assert beta.succeed("stat -c %a /run/idr-sip-gateway-rtpengine/recordings").strip() == "750"
             def handover():
-                database = beta.succeed(f"jq -r .database {current}").strip()
+                database = beta.succeed(f"jq -r .content.database {current}").strip()
                 beta.succeed("systemctl reload gateway-rtpengine.service", timeout=120)
-                beta.succeed(f"jq -e '.database != {database}' {current}")
+                beta.succeed(f"jq -e '.content.database != {database}' {current}")
                 alpha.sleep(4)
                 provider("/hangup")
             talk(lambda: provider("/dial sip:+4930113@192.168.1.2"), handover)
 
         with subtest("HTTP to the gateway's Kamailio is not captured"):
             netns = "nsenter --net=/run/idr-mesh-netns/gateway/namespace "
-            current = int(beta.succeed("jq -r '.[] | select(.state == \"current\") | .slot' /run/idr-sip-gateway/generations.json").strip())
+            current = int(beta.succeed("jq -r '.content[] | select(.state == \"current\") | .slot' /run/idr-sip-gateway/generations.json").strip())
             address = beta.succeed(netns + "ip -6 -json address show dev idr-mesh | jq -r '[.[0].addr_info[] | select(.scope == \"global\")][0].local'").strip()
             answer = beta.succeed(netns + f"curl -s -o /dev/null -w '%{{http_code}}' -g -X POST -H 'Cookie: idr-marker-cookie' --data idr-marker-body 'http://[{address}]:{64919 + 10 * current}/RPC2'").strip()
             assert answer == "404", answer

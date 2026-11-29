@@ -358,7 +358,8 @@ For each application instance, `applications` shows its health and active call
 count. `registrations` shows whether provider accounts are registered, and
 `trunks` shows which checked servers are responding. `bannedAddresses` counts
 banned IPs. After a deployment, `kamailio.generations` shows which Kamailio
-process is current and which are still draining.
+process is current and which are still draining. `version` is the version of
+the file's format, 1 now.
 
 When `idr.mesh.metrics.textfileDirectory` is set, the mesh copies the gateway’s
 Prometheus metrics into that directory as `idr-service-<unit>.prom`. For
