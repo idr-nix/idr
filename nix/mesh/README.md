@@ -58,8 +58,25 @@ system.services."222222222222" = {...}: {
 };
 ```
 
-Configure the other service with ID `333333333333`, peer `222222222222`, and the
-same PSK. Replicas share the service ID and peer declarations. To declare peering
+The other service, `333333333333`, declares `222222222222` as its peer with the
+same PSK. To give the PSK once, as a secret source, let it import the module
+that this service has for it:
+
+```nix
+system.services."333333333333" = {
+  imports = [
+    inputs.idr.modules.service.mesh
+    config.system.services."222222222222".idr.mesh.peers."333333333333".module
+  ];
+  idr.mesh.id = "333333333333";
+};
+```
+
+For a service on another machine, take the module from that machine's
+configuration. The PSK's SOPS file needs the machines of other projects that
+read it in its `recipientMachines`.
+
+Replicas share the service ID and peer declarations. To declare peering
 between replicas, add the service's own ID to `peers`.
 
 Use `333333333333.mesh` to reach the peer's instances. A workload uses at most

@@ -76,7 +76,7 @@ in {
     };
 
     peers = mkOption {
-      type = types.attrsOf (types.submodule {
+      type = types.attrsOf (types.submodule (peer: {
         options.etcd = mkOption {
           type = types.nullOr types.str;
           default = null;
@@ -117,9 +117,28 @@ in {
           example = ["ca"];
           description = "For a peer in this service's cluster: names from the peer's `idr.mesh.shared`. This workload trusts the PEM certificates in each value's `certificates` list, in addition to the system's: they are added to its `/etc/ssl/certs`, without a restart.";
         };
-      });
+        options.module = mkOption {
+          type = types.deferredModule;
+          readOnly = true;
+          description = ''
+            Module for the peer service to import, for a peer in this service's
+            cluster: it declares this service as its peer, with the same PSK,
+            so that the PSK is given once. The PSK must then be a secret
+            source, which both services' machines read.
+          '';
+        };
+        config.module = {
+          assertions = [
+            {
+              assertion = peer.config.psk != null && !(top.idr-lib.isSecret peer.config.psk);
+              message = "idr.mesh.peers.${peer.name}.module of service ${cfg.id} needs its psk as a secret source, not a reference: the peer's machine reads it too.";
+            }
+          ];
+          idr.mesh.peers.${cfg.id}.psk = peer.config.psk;
+        };
+      }));
       default = {};
-      description = "Permitted peer services, keyed by their twelve-digit lowercase hexadecimal service IDs. Configure the reciprocal relationship on each peer, with the same PSK.";
+      description = "Permitted peer services, keyed by their twelve-digit lowercase hexadecimal service IDs. Each peer declares this service too, with the same PSK: by importing `peers.<id>.module`, or itself.";
     };
 
     shared = mkOption {
