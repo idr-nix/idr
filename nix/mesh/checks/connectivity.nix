@@ -1,7 +1,11 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
   in {
-    checks.mesh-connectivity = assert import ./password-recipients.nix {
+    checks.mesh-connectivity = assert import ./peer-module.nix {
+      inherit top lib;
+      inherit (pkgs.stdenv.hostPlatform) system;
+    };
+    assert import ./password-recipients.nix {
       inherit top lib;
       inherit (pkgs.stdenv.hostPlatform) system;
     };

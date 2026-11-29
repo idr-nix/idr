@@ -1,0 +1,65 @@
+# What evaluation alone shows of an application and its gateway.
+#
+# An application's project lists the SOPS files that only its gateways read,
+# with the machines of other projects that read them, so that a gateway of
+# another project can decrypt them. A gateway may send to a trunk over UDP on
+# a port below 1024, also to one that it does not register at.
+{
+  top,
+  lib,
+  system,
+}: let
+  source = key: {
+    sopsFile = ../../mesh/checks/fixtures/rbac-project/nix/machine/mesh-host/mesh-etcd.enc.json;
+    inherit key;
+    recipientMachines = ["the gateway's machine"];
+  };
+  config =
+    (top.inputs.nixpkgs.lib.nixosSystem {
+      inherit system;
+      specialArgs = {inherit (top) inputs;};
+      modules = [
+        ({config, ...}: {
+          imports = builtins.attrValues {inherit (top.self.modules.nixos) mesh sops secrets systemd;};
+          idr.mesh.etcd.main = {
+            ipv6Prefix = "fd5a:1c3e:9b27";
+            endpoint = "http://localhost:2379";
+          };
+          system.services.voice = {
+            imports = [top.self.modules.service.mesh top.self.modules.service.sip];
+            idr.mesh.id = "222222222222";
+            process.argv = ["/bin/true"];
+            idr.sip.gateways.main = {
+              id = "444444444444";
+              psk = source "psk";
+              trunks.carrier = {
+                host = "192.0.2.1";
+                port = 506;
+                transport = "udp";
+                domain = "carrier.test";
+                sources = ["192.0.2.1"];
+              };
+              authentication = {
+                username = "voice";
+                password = source "password";
+              };
+            };
+          };
+          system.services.gateway = {
+            imports = [top.self.modules.service.mesh config.system.services.voice.idr.sip.gateways.main.module];
+            idr.mesh.id = "444444444444";
+          };
+        })
+      ];
+    })
+    .config;
+  listed = map (entry: {inherit (entry) file recipientMachines;}) config.idr.secrets-recipients;
+in
+  lib.assertMsg (listed
+    == [
+      {
+        inherit (source "password") recipientMachines;
+        file = (source "password").sopsFile;
+      }
+    ]) "An application must list its gateways' secret files with their machines of other projects."
+  && lib.assertMsg (lib.any (entry: entry.proto == "udp" && entry.port == 506) config.system.services.gateway.idr.mesh.internet.allow) "A gateway must reach a UDP trunk on a port below 1024."

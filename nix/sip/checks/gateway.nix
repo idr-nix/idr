@@ -193,746 +193,760 @@ top: {lib, ...}: {
       Content-Length: 0
 
     '');
-  in {
-    checks.sip-gateway = pkgs.testers.runNixOSTest ({meshFixture, ...}: let
-      # The gateway, which both machines run; alpha only for a while.
-      gateway = nodes: {
-        imports = [
-          top.self.modules.service.sip-gateway
-          nodes.alpha.system.services.voice.idr.sip.gateways.main.module
-        ];
-        idr.mesh.id = gatewayId;
-        systemd.service.wantedBy = lib.mkOverride 900 [];
-        idr.sip.gateway.tls.certificates.tls-vault = ../../envoy/checks/fixtures/vault-first.enc.json;
-        idr.sip.gateway.wss.port = 8443;
-        idr.sip.gateway.replicas.psk.exec = "printf %s ${meshFixture.psk}";
-      };
-      # A unit of LiveKit's workload, which starts with it.
-      livekitUnit = command: {
-        wantedBy = lib.mkOverride 900 [];
-        serviceConfig = {
-          DynamicUser = true;
-          ExecStart = command;
-          Restart = "always";
-          RestartSec = 2;
+    # The checks of a gateway with LiveKit: in two halves, of which `main` says
+    # which one.
+    gatewayCheck = name: main:
+      pkgs.testers.runNixOSTest ({meshFixture, ...}: let
+        # The gateway, which both machines run; alpha only for a while.
+        gateway = nodes: {
+          imports = [
+            top.self.modules.service.sip-gateway
+            nodes.alpha.system.services.voice.idr.sip.gateways.main.module
+          ];
+          idr.mesh.id = gatewayId;
+          systemd.service.wantedBy = lib.mkOverride 900 [];
+          idr.sip.gateway.tls.certificates.tls-vault = ../../envoy/checks/fixtures/vault-first.enc.json;
+          idr.sip.gateway.wss.port = 8443;
+          idr.sip.gateway.replicas.psk.exec = "printf %s ${meshFixture.psk}";
         };
-      };
-    in {
-      imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
-      name = "sip-gateway";
-
-      defaults = {
-        environment.systemPackages = [pkgs.baresip pkgs.jq pkgs.websocat pkgs.sipp pkgs.tcpdump pkgs.netcat-openbsd pkgs.curl top.self.packages.${pkgs.stdenv.hostPlatform.system}.kamailio];
-        networking.firewall.filterForward = true;
-      };
-
-      nodes = lib.mkMerge [
-        (lib.mapAttrs (_: host: {
-            networking.interfaces.eth1.ipv6.addresses = [
-              {
-                inherit (host) address;
-                prefixLength = 64;
-              }
-            ];
-          })
-          hosts)
-        {
-          # LiveKit in the mesh, and outside the mesh phones, a browser and
-          # providers.
-          alpha = {nodes, ...}: {
-            virtualisation.memorySize = lib.mkForce 2048;
-            virtualisation.cores = lib.mkForce 4;
-            networking.firewall.enable = false;
-            # For phones that check the gateway's certificate; LiveKit, on the same
-            # host, finds the client domains on the mesh.
-            networking.hosts.${hosts.beta.address} = ["vault.example.test"];
-            # Another instance of the gateway, which beta's phones are not
-            # registered with.
-            system.services.gateway = gateway nodes;
-            idr.mesh.publicAddresses = [hosts.alpha.address "192.168.1.1"];
-            idr.mesh.internet.nameservers = [hosts.alpha.address];
-            security.pki.certificateFiles = ["${oidc}/ca.pem"];
-            system.services.voice = {
-              imports = [top.self.modules.service.sip];
-              idr.mesh.id = voiceId;
-              idr.mesh.ipv4Placeholder = true;
-              idr.mesh.units = ["server" "redis"];
-              # A-law only, which the provider does not speak.
-              idr.sip.codecs = ["PCMA"];
-              # LiveKit challenges the gateway's calls.
-              idr.sip.authentication = {
-                username = "gateway";
-                password.exec = "printf %s app-secret";
-              };
-              idr.sip.health.port = 8080;
-              idr.sip.gateways.main = {
-                id = gatewayId;
-                psk.exec = "printf %s ${meshFixture.psk}";
-                trunks.provider = {
-                  host = "192.168.1.1";
-                  port = 5070;
-                  domain = "provider.test";
-                  codecs = ["PCMU"];
-                  numbers = ["+4930111"];
-                  sources = ["192.168.1.1/32"];
-                  authentication = {
-                    username = "gateway-account";
-                    password.exec = "printf %s trunk-secret";
-                    realm = "provider.test";
-                  };
-                };
-                # Providers over TLS: one with a certificate for its address,
-                # and one with a certificate for another host.
-                trunks.secure = {
-                  host = "192.168.1.1";
-                  port = 5091;
-                  transport = "tls";
-                  domain = "secure.test";
-                  direction = "outbound";
-                  sources = ["192.168.1.1/32"];
-                };
-                trunks.impostor = {
-                  host = "192.168.1.1";
-                  port = 5092;
-                  transport = "tls";
-                  domain = "impostor.test";
-                  direction = "outbound";
-                  sources = ["192.168.1.1/32"];
-                };
-                # Registrars over TLS, likewise.
-                trunks.secureRegistrar = {
-                  host = "192.168.1.1";
-                  port = 5094;
-                  transport = "tls";
-                  domain = "secure-registrar.test";
-                  direction = "inbound";
-                  numbers = ["+4930333"];
-                  registration.authentication = {
-                    username = "gateway-reg";
-                    password.exec = "printf %s reg-secret";
-                  };
-                };
-                trunks.impostorRegistrar = {
-                  host = "192.168.1.1";
-                  port = 5095;
-                  transport = "tls";
-                  domain = "impostor-registrar.test";
-                  direction = "inbound";
-                  numbers = ["+4930444"];
-                  registration.authentication = {
-                    username = "gateway-reg";
-                    password.exec = "printf %s reg-secret";
-                  };
-                };
-                # A provider that sends calls to the address that the gateway
-                # registers.
-                trunks.registered = {
-                  host = "192.168.1.1";
-                  port = 5080;
-                  domain = "registrar.test";
-                  direction = "inbound";
-                  numbers = ["+4930222"];
-                  registration.authentication = {
-                    username = "gateway-reg";
-                    password.exec = "printf %s reg-secret";
-                  };
-                };
-                clients.phones = {
-                  domain = "sip.example.test";
-                  users = ["1001"];
-                  authentication.users.phone.password.exec = "printf %s phone-secret";
-                  authentication.users.phone.numbers = ["2001"];
-                  authentication.users.secure.password.exec = "printf %s secure-secret";
-                  authentication.users.tcpphone.password.exec = "printf %s tcp-secret";
-                  authentication.oidc = {
-                    issuer = "${issuer}";
-                    audience = "sip-gateway";
-                  };
-                };
-                # Phones whose media is encrypted.
-                clients.srtp = {
-                  domain = "srtp.example.test";
-                  users = ["1001"];
-                  mediaEncryption = ["sdes" "dtls"];
-                };
-                # Browsers, from one page only.
-                clients.browsers = {
-                  domain = "web.example.test";
-                  transports = ["wss"];
-                  origins = ["https://phone.example.test"];
-                  mediaEncryption = ["dtls"];
-                  authentication.users.browser.password.exec = "printf %s browser-secret";
-                };
-              };
-              process.argv = [(lib.getExe livekit-sip) "--config" livekitSip];
-              systemd.service = {
-                wantedBy = lib.mkOverride 900 [];
-                wants = ["voice-server.service" "voice-redis.service"];
-                after = ["voice-server.service"];
-                serviceConfig = {
-                  DynamicUser = true;
-                  Restart = "always";
-                  RestartSec = 2;
-                };
-              };
-              systemd.services.server = livekitUnit "${lib.getExe' pkgs.livekit "livekit-server"} --config ${livekitServer}";
-              systemd.services.redis = livekitUnit "${lib.getExe' pkgs.valkey "redis-server"} --bind 127.0.0.1 --port 6379 --save '' --appendonly no";
-            };
-            systemd.services =
-              lib.mapAttrs (name: config: {
-                serviceConfig.ExecStart = "${lib.getExe (
-                  if name == "browser"
-                  then browserPkgs.baresip
-                  else pkgs.baresip
-                )} -f ${config}";
-                serviceConfig.WorkingDirectory = "/tmp";
-              })
-              phones
-              // {
-                idp.serviceConfig.ExecStart = "${lib.getExe pkgs.python3} ${idp}";
-              };
+        # A unit of LiveKit's workload, which starts with it.
+        livekitUnit = command: {
+          wantedBy = lib.mkOverride 900 [];
+          serviceConfig = {
+            DynamicUser = true;
+            ExecStart = command;
+            Restart = "always";
+            RestartSec = 2;
           };
-          # The gateway, published on both families.
-          beta = {nodes, ...}: {
-            idr.mesh.publicAddresses = lib.mkForce [hosts.beta.address "192.168.1.2"];
-            idr.mesh.metrics.textfileDirectory = "/var/lib/prom";
-            security.pki.certificateFiles = ["${oidc}/ca.pem"];
-            idr.mesh.internet.nameservers = [hosts.alpha.address];
-            system.services.gateway = gateway nodes;
-            # Other media ports, clear of the mesh's, which a new rtpengine
-            # takes the calls over to.
-            specialisation.media.configuration.system.services.gateway.idr.sip.gateway.mediaPorts = {
-              from = 35000;
-              to = 35999;
-            };
-            # A changed setting of Kamailio, whose replaced generation drains
-            # for a while.
-            specialisation.banned.configuration.system.services.gateway.idr.sip.gateway = {
-              protection.banTime = 7200;
-              drainLimit = 40;
-            };
-          };
-        }
-      ];
+        };
+      in {
+        imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
+        inherit name;
 
-      testScript = ''
-        ${meshFixture.script}
-        import json
-        import re
+        defaults = {
+          environment.systemPackages = [pkgs.baresip pkgs.jq pkgs.websocat pkgs.sipp pkgs.tcpdump pkgs.netcat-openbsd pkgs.curl top.self.packages.${pkgs.stdenv.hostPlatform.system}.kamailio];
+          networking.firewall.filterForward = true;
+        };
 
-        def count(machine, pcap, expression):
-            return int(machine.succeed(f"tcpdump -r {pcap} -n '{expression}' 2>/dev/null | wc -l").strip())
-
-        def command(machine, port, line, service=None):
-            send = f"echo '{line}' | nc -u -w1 127.0.0.1 {port}"
-            machine.succeed(inside(f"sh -c \"{send}\"", service) if service else send)
-
-        def capture(machine, name, interface, service=None):
-            run = f"/run/current-system/sw/bin/tcpdump -i {interface} -w /tmp/{name}.pcap udp"
-            if service:
-                run = f"nsenter --net=/run/idr-mesh-netns/{service}/namespace {run}"
-            machine.succeed(f"systemd-run --unit=capture-{name} {run}")
-            machine.sleep(1)
-
-        def stop_capture(machine, name):
-            machine.succeed(f"systemctl stop capture-{name}")
-
-        def established(service):
-            return int(alpha.succeed(f"journalctl -u {service} | grep -c 'Call established' || true").strip())
-
-        # The audio streams of a capture, by the port that they went to: when
-        # each packet came, and its RTP sequence number.
-        def streams(pcap, expression):
-            found = {}
-            for line in alpha.succeed(f"tcpdump -tt -T rtp -r {pcap} -n '{expression}' 2>/dev/null").splitlines():
-                port = re.search(r" > \S+\.(\d+): udp/rtp ", line)
-                if port:
-                    fields = line.split("udp/rtp ", 1)[1].split()
-                    if fields[1] in ("c0", "c8"):
-                        found.setdefault(port.group(1), []).append((float(line.split()[0]), int(fields[-2])))
-            return found
-
-        # Packets missing between two of a stream's, by their RTP sequence
-        # numbers; a duplicate or a late one misses none.
-        def missing(a, b):
-            step = (b[1] - a[1]) % 65536
-            return step - 1 if 0 < step < 32768 else 0
-
-        def lost(pairs):
-            return sum(missing(a, b) for a, b in pairs)
-
-        def longest(pairs):
-            return max((b[0] - a[0] for a, b in pairs), default=0.0)
-
-        # The mesh prefix, as SIP messages may spell it.
-        import ipaddress
-        prefixes = [mesh_prefix, str(ipaddress.ip_network(f"{mesh_prefix}::/48")).split("::")[0]]
-
-        # SIP of a capture, also in fragments, that shows no mesh address.
-        def no_mesh(pcap, text):
-            alpha.succeed(f"tcpdump -r {pcap} -n -A 2>/dev/null > {text}")
-            alpha.succeed(f"grep -a -q INVITE {text}")
-            for prefix in prefixes:
-                alpha.fail(f"grep -a -q -i '{prefix}' {text}")
-            alpha.fail(f"grep -a -q ${voiceId} {text}")
-
-        # A workload's address in a service's /96 of the mesh.
-        def mesh_address(machine, service, id):
-            interfaces = json.loads(machine.succeed(f"nsenter --net=/run/idr-mesh-netns/{service}/namespace ip -j -6 address show scope global"))
-            network = ipaddress.ip_network(f"{mesh_prefix}:{id[0:4]}:{id[4:8]}:{id[8:12]}::/96")
-            return next(a["local"] for i in interfaces for a in i["addr_info"] if ipaddress.ip_address(a["local"]) in network)
-
-        # A DTLS-SRTP call's handshakes, of its media.
-        def handshakes(service):
-            return int(alpha.succeed(f"journalctl -u {service} | grep -c 'DTLS-SRTP complete (audio/RTP)' || true").strip())
-
-        # LiveKit's API, in its workload.
-        livekit = "nsenter --net=/run/idr-mesh-netns/voice/namespace ${lk} --url http://127.0.0.1:7880 --api-key ${apiKey} --api-secret ${apiSecret} "
-
-        def in_room(identity):
-            return livekit + f"room participants list lobby | grep -q '{identity}'"
-
-        # Gone from the room, as LiveKit lists it.
-        def wait_left(identity):
-            def gone(_):
-                status, listed = alpha.execute(livekit + "room participants list lobby")
-                return status == 0 and identity not in listed
-            retry(gone, timeout_seconds=30)
-
-        # The BYEs that LiveKit got.
-        def byes():
-            return int(alpha.succeed("journalctl -u voice | grep -c 'BYE from remote' || true").strip())
-
-        # LiveKit calls a number through one of its trunks, into the room.
-        def dial(trunk, number, identity, wait=True):
-            alpha.succeed(livekit + f"sip participant create --trunk {trunks[trunk]} --call {number} --room lobby --identity {identity}" + (" --wait" if wait else ""))
-
-        def leave(identity):
-            alpha.execute(livekit + f"room participants remove --room lobby --identity {identity}")
-
-        setup_mesh()
-        alpha.succeed("systemctl start voice.service idp.service")
-        # The provider's registrar, which the gateway registers with from its start.
-        alpha.succeed(
-            "systemd-run --unit=registrar ${sipp} -sf ${./registrar.xml} -i 192.168.1.1 -p 5080"
-            + " -trace_msg -message_file /tmp/registrar.log -nostdin"
-        )
-        for name, port, certificate in [("secure", 5094, "idp"), ("impostor", 5095, "impostor")]:
-            alpha.succeed(
-                f"systemd-run --unit={name}-registrar ${sipp} -sf ${./registrar.xml} -t l1 -tls_cert ${oidc}/{certificate}.pem"
-                + f" -tls_key ${oidc}/{certificate}.pem -i 192.168.1.1 -p {port} -trace_msg -message_file /tmp/{name}-registrar.log -nostdin"
-            )
-        beta.succeed("systemctl start gateway.service")
-        wait_registered(alpha, "voice")
-        wait_registered(beta, "gateway")
-        rpc = "kamcmd -s unix:/run/idr-sip-gateway/kamailio.ctl "
-        beta.wait_until_succeeds(rpc + "core.uptime", timeout=120)
-
-        # LiveKit takes calls that the gateway authenticates into a room, where a
-        # participant plays a tone, and calls out through the gateway.
-        alpha.wait_until_succeeds(livekit + "room list", timeout=120)
-        alpha.succeed(livekit + "sip inbound create --name gateway --auth-user gateway --auth-pass app-secret")
-        alpha.succeed(livekit + "sip dispatch create --name lobby --direct lobby")
-        trunks = {}
-        for name, address in [("phones", "sip.example.test"), ("provider", "provider.test"), ("secure", "secure.test"), ("impostor", "impostor.test")]:
-            created = alpha.succeed(livekit + f"sip outbound create --name {name} --address {address} --numbers +4930999")
-            trunks[name] = re.findall(r"ST_\w+", created)[0]
-        alpha.succeed(
-            "systemd-run --unit=bot --property=NetworkNamespacePath=/run/idr-mesh-netns/voice/namespace --setenv=HOME=/tmp"
-            + " ${lk} --url ws://127.0.0.1:7880 --api-key ${apiKey} --api-secret ${apiSecret} room join --identity bot --publish ${tone} lobby"
-        )
-        alpha.wait_until_succeeds(in_room("bot"), timeout=60)
-        # The gateway finds LiveKit healthy, by its health port.
-        metrics = "/var/lib/prom/idr-service-gateway.prom"
-        beta.wait_until_succeeds("grep -q '^idr_sip_instances_healthy{gateway=\"gateway\",application=\"${voiceId}\"} 1' /run/idr-sip-gateway/metrics.prom", timeout=90)
-        # Kamailio's shared memory, with the CAs of a TLS trunk's host in each
-        # process, stays clear of the README's alert at 80%.
-        beta.wait_until_succeeds("grep -q '^idr_sip_kamailio_up{gateway=\"gateway\",slot=\"0\",state=\"current\"} 1' /run/idr-sip-gateway/metrics.prom && grep -q '^idr_sip_kamailio_shared_memory_used_bytes{gateway=\"gateway\",slot=\"0\",' /run/idr-sip-gateway/metrics.prom", timeout=30)
-        memory = {kind: int(beta.succeed(f"grep '^idr_sip_kamailio_shared_memory_{kind}{{gateway=\"gateway\",slot=\"0\",' /run/idr-sip-gateway/metrics.prom | cut -d' ' -f2").strip()) for kind in ["bytes", "used_bytes"]}
-        print(f"shared memory: {memory['used_bytes']} of {memory['bytes']}")
-        assert memory["used_bytes"] < memory["bytes"] * 0.6, memory
-        alpha.succeed("systemctl start phone.service tcp-phone.service")
-
-        with subtest("a phone calls LiveKit through the gateway, which hides the mesh and authenticates both sides"):
-            capture(alpha, "public", "eth1")
-            capture(alpha, "mesh", "any", "voice")
-            before = byes()
-            command(alpha, 5556, "/dial sip:1001@sip.example.test")
-            alpha.wait_until_succeeds("journalctl -u phone | grep -q 'Call established'", timeout=30)
-            alpha.wait_until_succeeds(in_room("sip_"), timeout=30)
-            alpha.sleep(5)
-            command(alpha, 5556, "/hangup")
-            alpha.wait_until_succeeds(f"test $(journalctl -u voice | grep -c 'BYE from remote') -gt {before}", timeout=30)
-            wait_left("sip_")
-            stop_capture(alpha, "public")
-            stop_capture(alpha, "mesh")
-            counts = {
-                "gateway to phone": count(alpha, "/tmp/public.pcap", "ip6 src ${hosts.beta.address} and udp src portrange 20000-29999"),
-                "phone to gateway": count(alpha, "/tmp/public.pcap", "ip6 dst ${hosts.beta.address} and udp dst portrange 20000-29999"),
-                "gateway to LiveKit": count(alpha, "/tmp/mesh.pcap", "udp src portrange 20000-29999 and udp dst portrange 10000-10100"),
-                "LiveKit to gateway": count(alpha, "/tmp/mesh.pcap", "udp src portrange 10000-10100 and udp dst portrange 20000-29999"),
-            }
-            print(counts)
-            for leg, packets in counts.items():
-                assert packets > 100, (leg, counts)
-            # Public parties see no mesh addresses.
-            no_mesh("/tmp/public.pcap", "/tmp/sip.txt")
-            # The gateway authenticates the phone, answers LiveKit's challenge, and
-            # tells LiveKit who calls. Over the mesh, the INVITE comes in
-            # fragments.
-            alpha.succeed("grep -a -q 'Proxy-Authorization: Digest username=\"phone\"' /tmp/sip.txt")
-            alpha.succeed("tcpdump -r /tmp/mesh.pcap -n -A 2>/dev/null > /tmp/mesh.txt")
-            alpha.succeed("grep -a -q 'P-Asserted-Identity: <sip:phone@sip.example.test>' /tmp/mesh.txt")
-            alpha.succeed("grep -a -q 'Digest username=\"gateway\"' /tmp/mesh.txt")
-
-        with subtest("LiveKit calls the phone, which registered with the gateway, by name and by number"):
-            beta.succeed(rpc + "ul.dump | grep -q 'AoR: phone@'")
-            capture(alpha, "outbound", "eth1")
-            # LiveKit hangs up the first call, and the phone the second.
-            for number in ["phone", "2001"]:
-                before = established("phone")
-                dial("phones", number, f"to-{number}")
-                alpha.wait_until_succeeds(f"test $(journalctl -u phone | grep -c 'Call established') -gt {before}", timeout=30)
-                if number == "phone":
-                    leave(f"to-{number}")
-                else:
-                    bye = byes()
-                    command(alpha, 5556, "/hangup")
-                    alpha.wait_until_succeeds(f"test $(journalctl -u voice | grep -c 'BYE from remote') -gt {bye}", timeout=30)
-                wait_left(f"to-{number}")
-                alpha.sleep(1)
-            # The phone saw LiveKit's number at the phones' domain.
-            alpha.succeed("test $(journalctl -u phone | grep -cF 'answering call on line 1 from sip:+4930999@sip.example.test with 200') -eq 2")
-            stop_capture(alpha, "outbound")
-            no_mesh("/tmp/outbound.pcap", "/tmp/outbound.txt")
-            # Nor LiveKit's IPv4 placeholder.
-            alpha.fail("grep -a -q -F '192.0.0.8' /tmp/outbound.txt")
-
-        with subtest("phones call over TCP and TLS, with SDES and DTLS-SRTP, and a browser over WebSocket"):
-            alpha.succeed("systemctl start secure-phone.service sdes-phone.service dtls-phone.service browser.service")
-            beta.wait_until_succeeds(rpc + "ul.dump | grep -q 'AoR: browser@'", timeout=30)
-            for service, control, uri in [
-                ("tcp-phone", 5558, "sip:1001@sip.example.test"),
-                ("secure-phone", 5557, "sip:1001@sip.example.test"),
-                ("sdes-phone", 5559, "sip:1001@srtp.example.test"),
-                ("dtls-phone", 5560, "sip:1001@srtp.example.test"),
-                ("browser", 5561, "sip:1001@web.example.test"),
-            ]:
-                capture(alpha, "phones", "eth1")
-                capture(alpha, "phones-mesh", "any", "voice")
-                before = handshakes(service)
-                command(alpha, control, f"/dial {uri}")
-                alpha.wait_until_succeeds(f"journalctl -u {service} | grep -q 'Call established'", timeout=30)
-                if service in ("dtls-phone", "browser"):
-                    alpha.wait_until_succeeds(f"test $(journalctl -u {service} | grep -c 'DTLS-SRTP complete (audio/RTP)') -gt {before}", timeout=30)
-                alpha.sleep(3)
-                command(alpha, control, "/hangup")
-                wait_left("sip_")
-                stop_capture(alpha, "phones")
-                stop_capture(alpha, "phones-mesh")
-                # Both ways on the public side, and what the gateway decrypted on to
-                # LiveKit.
-                media = {
-                    "to the phone": count(alpha, "/tmp/phones.pcap", "ip6 src ${hosts.beta.address} and udp src portrange 20000-29999 and udp dst portrange 40000-40999"),
-                    "from the phone": count(alpha, "/tmp/phones.pcap", "ip6 dst ${hosts.beta.address} and udp dst portrange 20000-29999 and udp src portrange 40000-40999"),
-                    "to LiveKit": count(alpha, "/tmp/phones-mesh.pcap", "udp src portrange 20000-29999 and udp dst portrange 10000-10100"),
+        nodes = lib.mkMerge [
+          (lib.mapAttrs (_: host: {
+              networking.interfaces.eth1.ipv6.addresses = [
+                {
+                  inherit (host) address;
+                  prefixLength = 64;
                 }
-                print(service, media)
-                # A second or more each way, after DTLS handshakes too.
-                assert all(packets > 50 for packets in media.values()), (service, media)
-                # And the phone decrypted the gateway's.
-                alpha.fail(f"journalctl -u {service} | grep -q 'failed to decrypt'")
+              ];
+            })
+            hosts)
+          {
+            # LiveKit in the mesh, and outside the mesh phones, a browser and
+            # providers.
+            alpha = {nodes, ...}: {
+              virtualisation.memorySize = lib.mkForce 2048;
+              virtualisation.cores = lib.mkForce 4;
+              networking.firewall.enable = false;
+              # For phones that check the gateway's certificate; LiveKit, on the same
+              # host, finds the client domains on the mesh.
+              networking.hosts.${hosts.beta.address} = ["vault.example.test"];
+              # Another instance of the gateway, which beta's phones are not
+              # registered with.
+              system.services.gateway = gateway nodes;
+              idr.mesh.publicAddresses = [hosts.alpha.address "192.168.1.1"];
+              idr.mesh.internet.nameservers = [hosts.alpha.address];
+              security.pki.certificateFiles = ["${oidc}/ca.pem"];
+              system.services.voice = {
+                imports = [top.self.modules.service.sip];
+                idr.mesh.id = voiceId;
+                idr.mesh.ipv4Placeholder = true;
+                idr.mesh.units = ["server" "redis"];
+                # A-law only, which the provider does not speak.
+                idr.sip.codecs = ["PCMA"];
+                # LiveKit challenges the gateway's calls.
+                idr.sip.authentication = {
+                  username = "gateway";
+                  password.exec = "printf %s app-secret";
+                };
+                idr.sip.health.port = 8080;
+                idr.sip.gateways.main = {
+                  id = gatewayId;
+                  psk.exec = "printf %s ${meshFixture.psk}";
+                  trunks.provider = {
+                    host = "192.168.1.1";
+                    port = 5070;
+                    domain = "provider.test";
+                    codecs = ["PCMU"];
+                    numbers = ["+4930111"];
+                    sources = ["192.168.1.1/32"];
+                    authentication = {
+                      username = "gateway-account";
+                      password.exec = "printf %s trunk-secret";
+                      realm = "provider.test";
+                    };
+                  };
+                  # Providers over TLS: one with a certificate for its address,
+                  # and one with a certificate for another host.
+                  trunks.secure = {
+                    host = "192.168.1.1";
+                    port = 5091;
+                    transport = "tls";
+                    domain = "secure.test";
+                    direction = "outbound";
+                    sources = ["192.168.1.1/32"];
+                  };
+                  trunks.impostor = {
+                    host = "192.168.1.1";
+                    port = 5092;
+                    transport = "tls";
+                    domain = "impostor.test";
+                    direction = "outbound";
+                    sources = ["192.168.1.1/32"];
+                  };
+                  # Registrars over TLS, likewise.
+                  trunks.secureRegistrar = {
+                    host = "192.168.1.1";
+                    port = 5094;
+                    transport = "tls";
+                    domain = "secure-registrar.test";
+                    direction = "inbound";
+                    numbers = ["+4930333"];
+                    registration.authentication = {
+                      username = "gateway-reg";
+                      password.exec = "printf %s reg-secret";
+                    };
+                  };
+                  trunks.impostorRegistrar = {
+                    host = "192.168.1.1";
+                    port = 5095;
+                    transport = "tls";
+                    domain = "impostor-registrar.test";
+                    direction = "inbound";
+                    numbers = ["+4930444"];
+                    registration.authentication = {
+                      username = "gateway-reg";
+                      password.exec = "printf %s reg-secret";
+                    };
+                  };
+                  # A provider that sends calls to the address that the gateway
+                  # registers.
+                  trunks.registered = {
+                    host = "192.168.1.1";
+                    port = 5080;
+                    domain = "registrar.test";
+                    direction = "inbound";
+                    numbers = ["+4930222"];
+                    registration.authentication = {
+                      username = "gateway-reg";
+                      password.exec = "printf %s reg-secret";
+                    };
+                  };
+                  clients.phones = {
+                    domain = "sip.example.test";
+                    users = ["1001"];
+                    authentication.users.phone.password.exec = "printf %s phone-secret";
+                    authentication.users.phone.numbers = ["2001"];
+                    authentication.users.secure.password.exec = "printf %s secure-secret";
+                    authentication.users.tcpphone.password.exec = "printf %s tcp-secret";
+                    authentication.oidc = {
+                      issuer = "${issuer}";
+                      audience = "sip-gateway";
+                    };
+                  };
+                  # Phones whose media is encrypted.
+                  clients.srtp = {
+                    domain = "srtp.example.test";
+                    users = ["1001"];
+                    mediaEncryption = ["sdes" "dtls"];
+                  };
+                  # Browsers, from one page only.
+                  clients.browsers = {
+                    domain = "web.example.test";
+                    transports = ["wss"];
+                    origins = ["https://phone.example.test"];
+                    mediaEncryption = ["dtls"];
+                    authentication.users.browser.password.exec = "printf %s browser-secret";
+                  };
+                };
+                process.argv = [(lib.getExe livekit-sip) "--config" livekitSip];
+                systemd.service = {
+                  wantedBy = lib.mkOverride 900 [];
+                  wants = ["voice-server.service" "voice-redis.service"];
+                  after = ["voice-server.service"];
+                  serviceConfig = {
+                    DynamicUser = true;
+                    Restart = "always";
+                    RestartSec = 2;
+                  };
+                };
+                systemd.services.server = livekitUnit "${lib.getExe' pkgs.livekit "livekit-server"} --config ${livekitServer}";
+                systemd.services.redis = livekitUnit "${lib.getExe' pkgs.valkey "redis-server"} --bind 127.0.0.1 --port 6379 --save '' --appendonly no";
+              };
+              systemd.services =
+                lib.mapAttrs (name: config: {
+                  serviceConfig.ExecStart = "${lib.getExe (
+                    if name == "browser"
+                    then browserPkgs.baresip
+                    else pkgs.baresip
+                  )} -f ${config}";
+                  serviceConfig.WorkingDirectory = "/tmp";
+                })
+                phones
+                // {
+                  idp.serviceConfig.ExecStart = "${lib.getExe pkgs.python3} ${idp}";
+                };
+            };
+            # The gateway, published on both families.
+            beta = {nodes, ...}: {
+              idr.mesh.publicAddresses = lib.mkForce [hosts.beta.address "192.168.1.2"];
+              idr.mesh.metrics.textfileDirectory = "/var/lib/prom";
+              security.pki.certificateFiles = ["${oidc}/ca.pem"];
+              idr.mesh.internet.nameservers = [hosts.alpha.address];
+              system.services.gateway = gateway nodes;
+              # Other media ports, clear of the mesh's, which a new rtpengine
+              # takes the calls over to.
+              specialisation.media.configuration.system.services.gateway.idr.sip.gateway.mediaPorts = {
+                from = 35000;
+                to = 35999;
+              };
+              # A changed setting of Kamailio, whose replaced generation drains
+              # for a while.
+              specialisation.banned.configuration.system.services.gateway.idr.sip.gateway = {
+                protection.banTime = 7200;
+                drainLimit = 40;
+              };
+            };
+          }
+        ];
 
-        with subtest("a phone with a token of the OpenID provider registers over TLS"):
-            token = alpha.succeed("cat ${oidc}/token").strip()
-            forged = alpha.succeed("cat ${oidc}/forged").strip()
-            sipp = "${sipp} -i ${hosts.alpha.address} -m 1 -timeout 10 -timeout_error -nostdin"
-            tls = f"{sipp} -t l1 -tls_cert ${oidc}/idp.pem -tls_key ${oidc}/idp.pem [${hosts.beta.address}]:5061"
-            alpha.succeed(f"{tls} -sf ${./bearer.xml} -p 5073 -key token {token}")
-            beta.succeed(rpc + "ul.dump | grep -q 'AoR: oidcuser@'")
-            # A token that its provider did not sign, and a token over UDP,
-            # where others may read it, get a challenge.
-            alpha.succeed(f"{tls} -sf ${bearerRefused} -p 5074 -key token {forged}")
-            alpha.succeed(f"{sipp} [${hosts.beta.address}]:5060 -sf ${bearerRefused} -p 5075 -key token {token}")
+        testScript =
+          ''
+            ${meshFixture.script}
+            import json
+            import re
 
-        with subtest("browsers on other pages get no WebSocket"):
-            ws = "timeout 5 websocat -k -n --no-line --text --protocol sip wss://vault.example.test:8443/"
-            alpha.succeed(f"{ws} -H 'Origin: https://phone.example.test' < ${browserRegister} > /tmp/allowed.txt 2>&1 || true")
-            alpha.succeed("grep -q 'SIP/2.0 401' /tmp/allowed.txt")
-            alpha.succeed(f"{ws} -H 'Origin: https://other.example.test' < ${browserRegister} > /tmp/other.txt 2>&1 || true")
-            alpha.fail("grep -q 'SIP/2.0' /tmp/other.txt")
-            beta.succeed("journalctl -t kamailio | grep -q 'refusing a WebSocket connection .* https://other.example.test'")
+            def count(machine, pcap, expression):
+                return int(machine.succeed(f"tcpdump -r {pcap} -n '{expression}' 2>/dev/null | wc -l").strip())
 
-        with subtest("a provider calls a number of LiveKit over IPv4, in a codec that LiveKit does not take"):
-            capture(alpha, "codec-public", "eth1")
-            capture(alpha, "codec", "any", "voice")
+            def command(machine, port, line, service=None):
+                send = f"echo '{line}' | nc -u -w1 127.0.0.1 {port}"
+                machine.succeed(inside(f"sh -c \"{send}\"", service) if service else send)
+
+            def capture(machine, name, interface, service=None):
+                run = f"/run/current-system/sw/bin/tcpdump -i {interface} -w /tmp/{name}.pcap udp"
+                if service:
+                    run = f"nsenter --net=/run/idr-mesh-netns/{service}/namespace {run}"
+                machine.succeed(f"systemd-run --unit=capture-{name} {run}")
+                machine.sleep(1)
+
+            def stop_capture(machine, name):
+                machine.succeed(f"systemctl stop capture-{name}")
+
+            def established(service):
+                return int(alpha.succeed(f"journalctl -u {service} | grep -c 'Call established' || true").strip())
+
+            # The audio streams of a capture, by the port that they went to: when
+            # each packet came, and its RTP sequence number.
+            def streams(pcap, expression):
+                found = {}
+                for line in alpha.succeed(f"tcpdump -tt -T rtp -r {pcap} -n '{expression}' 2>/dev/null").splitlines():
+                    port = re.search(r" > \S+\.(\d+): udp/rtp ", line)
+                    if port:
+                        fields = line.split("udp/rtp ", 1)[1].split()
+                        if fields[1] in ("c0", "c8"):
+                            found.setdefault(port.group(1), []).append((float(line.split()[0]), int(fields[-2])))
+                return found
+
+            # Packets missing between two of a stream's, by their RTP sequence
+            # numbers; a duplicate or a late one misses none.
+            def missing(a, b):
+                step = (b[1] - a[1]) % 65536
+                return step - 1 if 0 < step < 32768 else 0
+
+            def lost(pairs):
+                return sum(missing(a, b) for a, b in pairs)
+
+            def longest(pairs):
+                return max((b[0] - a[0] for a, b in pairs), default=0.0)
+
+            # The mesh prefix, as SIP messages may spell it.
+            import ipaddress
+            prefixes = [mesh_prefix, str(ipaddress.ip_network(f"{mesh_prefix}::/48")).split("::")[0]]
+
+            # SIP of a capture, also in fragments, that shows no mesh address.
+            def no_mesh(pcap, text):
+                alpha.succeed(f"tcpdump -r {pcap} -n -A 2>/dev/null > {text}")
+                alpha.succeed(f"grep -a -q INVITE {text}")
+                for prefix in prefixes:
+                    alpha.fail(f"grep -a -q -i '{prefix}' {text}")
+                alpha.fail(f"grep -a -q ${voiceId} {text}")
+
+            # A workload's address in a service's /96 of the mesh.
+            def mesh_address(machine, service, id):
+                interfaces = json.loads(machine.succeed(f"nsenter --net=/run/idr-mesh-netns/{service}/namespace ip -j -6 address show scope global"))
+                network = ipaddress.ip_network(f"{mesh_prefix}:{id[0:4]}:{id[4:8]}:{id[8:12]}::/96")
+                return next(a["local"] for i in interfaces for a in i["addr_info"] if ipaddress.ip_address(a["local"]) in network)
+
+            # A DTLS-SRTP call's handshakes, of its media.
+            def handshakes(service):
+                return int(alpha.succeed(f"journalctl -u {service} | grep -c 'DTLS-SRTP complete (audio/RTP)' || true").strip())
+
+            # LiveKit's API, in its workload.
+            livekit = "nsenter --net=/run/idr-mesh-netns/voice/namespace ${lk} --url http://127.0.0.1:7880 --api-key ${apiKey} --api-secret ${apiSecret} "
+
+            def in_room(identity):
+                return livekit + f"room participants list lobby | grep -q '{identity}'"
+
+            # Gone from the room, as LiveKit lists it.
+            def wait_left(identity):
+                def gone(_):
+                    status, listed = alpha.execute(livekit + "room participants list lobby")
+                    return status == 0 and identity not in listed
+                retry(gone, timeout_seconds=30)
+
+            # The BYEs that LiveKit got.
+            def byes():
+                return int(alpha.succeed("journalctl -u voice | grep -c 'BYE from remote' || true").strip())
+
+            # LiveKit calls a number through one of its trunks, into the room.
+            def dial(trunk, number, identity, wait=True):
+                alpha.succeed(livekit + f"sip participant create --trunk {trunks[trunk]} --call {number} --room lobby --identity {identity}" + (" --wait" if wait else ""))
+
+            def leave(identity):
+                alpha.execute(livekit + f"room participants remove --room lobby --identity {identity}")
+
+            setup_mesh()
+            alpha.succeed("systemctl start voice.service idp.service")
+            # The provider's registrar, which the gateway registers with from its start.
             alpha.succeed(
-                "${sipp} -sf ${./provider-uac.xml} 192.168.1.2:5060 -s +4930111 -key to +4930111 -i 192.168.1.1 -p 5070 -mi 192.168.1.1"
-                + " -rtp_echo -m 1 -d 5000 -timeout 60 -timeout_error -trace_err -nostdin"
+                "systemd-run --unit=registrar ${sipp} -sf ${./registrar.xml} -i 192.168.1.1 -p 5080"
+                + " -trace_msg -message_file /tmp/registrar.log -nostdin"
             )
-            stop_capture(alpha, "codec-public")
-            stop_capture(alpha, "codec")
-            # LiveKit's tone went to the provider in μ-law, and came back in
-            # A-law: the gateway converted it both ways.
-            def packets(pcap, expression, codec):
-                return int(alpha.succeed(f"tcpdump -T rtp -r {pcap} -n '{expression}' 2>/dev/null | grep -c ' {codec} ' || true").strip())
+            for name, port, certificate in [("secure", 5094, "idp"), ("impostor", 5095, "impostor")]:
+                alpha.succeed(
+                    f"systemd-run --unit={name}-registrar ${sipp} -sf ${./registrar.xml} -t l1 -tls_cert ${oidc}/{certificate}.pem"
+                    + f" -tls_key ${oidc}/{certificate}.pem -i 192.168.1.1 -p {port} -trace_msg -message_file /tmp/{name}-registrar.log -nostdin"
+                )
+            beta.succeed("systemctl start gateway.service")
+            wait_registered(alpha, "voice")
+            wait_registered(beta, "gateway")
+            rpc = "kamcmd -s unix:/run/idr-sip-gateway/kamailio.ctl "
+            beta.wait_until_succeeds(rpc + "core.uptime", timeout=120)
 
-            ulaw = packets("/tmp/codec-public.pcap", "dst host 192.168.1.1 and udp src portrange 20000-29999", "c0")
-            alaw = packets("/tmp/codec.pcap", "udp dst portrange 10000-10100", "c8")
-            assert ulaw > 50 and alaw > 50, (ulaw, alaw)
-
-        with subtest("the gateway registers at a provider, which calls the registered address"):
-            # The registration at this registrar, of several, once it holds.
-            found = {}
-
-            def registered(_):
-                for record in beta.succeed(rpc + "uac.reg_dump").split("l_uuid: ")[1:]:
-                    if "auth_proxy: sip:192.168.1.1:5080" in record and re.search(r"flags: 20\b", record):
-                        found["user"] = record.split()[0]
-                        return True
-                return False
-
-            retry(registered, timeout_seconds=60)
-            user = found["user"]
-            alpha.succeed(f"grep -q 'Contact: <sip:{user}@192.168.1.2:5060>' /tmp/registrar.log")
+            # LiveKit takes calls that the gateway authenticates into a room, where a
+            # participant plays a tone, and calls out through the gateway.
+            alpha.wait_until_succeeds(livekit + "room list", timeout=120)
+            alpha.succeed(livekit + "sip inbound create --name gateway --auth-user gateway --auth-pass app-secret")
+            alpha.succeed(livekit + "sip dispatch create --name lobby --direct lobby")
+            trunks = {}
+            for name, address in [("phones", "sip.example.test"), ("provider", "provider.test"), ("secure", "secure.test"), ("impostor", "impostor.test")]:
+                created = alpha.succeed(livekit + f"sip outbound create --name {name} --address {address} --numbers +4930999")
+                trunks[name] = re.findall(r"ST_\w+", created)[0]
             alpha.succeed(
-                f"${sipp} -sf ${./provider-uac.xml} 192.168.1.2:5060 -s {user} -key to +4930222 -i 192.168.1.1 -p 5071"
-                + " -mi 192.168.1.1 -rtp_echo -m 1 -d 2000 -timeout 60 -timeout_error -trace_err -nostdin"
+                "systemd-run --unit=bot --property=NetworkNamespacePath=/run/idr-mesh-netns/voice/namespace --setenv=HOME=/tmp"
+                + " ${lk} --url ws://127.0.0.1:7880 --api-key ${apiKey} --api-secret ${apiSecret} room join --identity bot --publish ${tone} lobby"
             )
-            # LiveKit got it for the account's number.
-            alpha.succeed("journalctl -u voice | grep -q '\"uri\": \"sip:+4930222@'")
+            alpha.wait_until_succeeds(in_room("bot"), timeout=60)
+            # The gateway finds LiveKit healthy, by its health port.
+            metrics = "/var/lib/prom/idr-service-gateway.prom"
+            beta.wait_until_succeeds("grep -q '^idr_sip_instances_healthy{gateway=\"gateway\",application=\"${voiceId}\"} 1' /run/idr-sip-gateway/metrics.prom", timeout=90)
+            # Kamailio's shared memory, with the CAs of a TLS trunk's host in each
+            # process, stays clear of the README's alert at 80%.
+            beta.wait_until_succeeds("grep -q '^idr_sip_kamailio_up{gateway=\"gateway\",slot=\"0\",state=\"current\"} 1' /run/idr-sip-gateway/metrics.prom && grep -q '^idr_sip_kamailio_shared_memory_used_bytes{gateway=\"gateway\",slot=\"0\",' /run/idr-sip-gateway/metrics.prom", timeout=30)
+            memory = {kind: int(beta.succeed(f"grep '^idr_sip_kamailio_shared_memory_{kind}{{gateway=\"gateway\",slot=\"0\",' /run/idr-sip-gateway/metrics.prom | cut -d' ' -f2").strip()) for kind in ["bytes", "used_bytes"]}
+            print(f"shared memory: {memory['used_bytes']} of {memory['bytes']}")
+            assert memory["used_bytes"] < memory["bytes"] * 0.6, memory
+            alpha.succeed("systemctl start phone.service tcp-phone.service")
+          ''
+          + lib.optionalString main ''
+            with subtest("a phone calls LiveKit through the gateway, which hides the mesh and authenticates both sides"):
+                capture(alpha, "public", "eth1")
+                capture(alpha, "mesh", "any", "voice")
+                before = byes()
+                command(alpha, 5556, "/dial sip:1001@sip.example.test")
+                alpha.wait_until_succeeds("journalctl -u phone | grep -q 'Call established'", timeout=30)
+                alpha.wait_until_succeeds(in_room("sip_"), timeout=30)
+                alpha.sleep(5)
+                command(alpha, 5556, "/hangup")
+                alpha.wait_until_succeeds(f"test $(journalctl -u voice | grep -c 'BYE from remote') -gt {before}", timeout=30)
+                wait_left("sip_")
+                stop_capture(alpha, "public")
+                stop_capture(alpha, "mesh")
+                counts = {
+                    "gateway to phone": count(alpha, "/tmp/public.pcap", "ip6 src ${hosts.beta.address} and udp src portrange 20000-29999"),
+                    "phone to gateway": count(alpha, "/tmp/public.pcap", "ip6 dst ${hosts.beta.address} and udp dst portrange 20000-29999"),
+                    "gateway to LiveKit": count(alpha, "/tmp/mesh.pcap", "udp src portrange 20000-29999 and udp dst portrange 10000-10100"),
+                    "LiveKit to gateway": count(alpha, "/tmp/mesh.pcap", "udp src portrange 10000-10100 and udp dst portrange 20000-29999"),
+                }
+                print(counts)
+                for leg, packets in counts.items():
+                    assert packets > 100, (leg, counts)
+                # Public parties see no mesh addresses.
+                no_mesh("/tmp/public.pcap", "/tmp/sip.txt")
+                # The gateway authenticates the phone, answers LiveKit's challenge, and
+                # tells LiveKit who calls. Over the mesh, the INVITE comes in
+                # fragments.
+                alpha.succeed("grep -a -q 'Proxy-Authorization: Digest username=\"phone\"' /tmp/sip.txt")
+                alpha.succeed("tcpdump -r /tmp/mesh.pcap -n -A 2>/dev/null > /tmp/mesh.txt")
+                alpha.succeed("grep -a -q 'P-Asserted-Identity: <sip:phone@sip.example.test>' /tmp/mesh.txt")
+                alpha.succeed("grep -a -q 'Digest username=\"gateway\"' /tmp/mesh.txt")
 
-        with subtest("the gateway tells what it does"):
-            status = "/run/idr-sip-gateway/status.json"
-            beta.wait_until_succeeds(f"jq -e '.registrations | any(.held and .registered)' {status}", timeout=30)
-            beta.succeed(f"jq -e '.applications[0].instances | length == 1' {status}")
-            # Through the mesh's textfile directory.
-            beta.wait_until_succeeds(f"grep -q '^idr_sip_up{{gateway=\"gateway\"}} 1' {metrics}", timeout=60)
-            beta.succeed(f"grep -q '^idr_sip_registration_registered{{.*}} 1' {metrics}")
-            beta.succeed(f"grep -q '^idr_sip_instances_healthy{{gateway=\"gateway\",application=\"${voiceId}\"}} 1' {metrics}")
+            with subtest("LiveKit calls the phone, which registered with the gateway, by name and by number"):
+                beta.succeed(rpc + "ul.dump | grep -q 'AoR: phone@'")
+                capture(alpha, "outbound", "eth1")
+                # LiveKit hangs up the first call, and the phone the second.
+                for number in ["phone", "2001"]:
+                    before = established("phone")
+                    dial("phones", number, f"to-{number}")
+                    alpha.wait_until_succeeds(f"test $(journalctl -u phone | grep -c 'Call established') -gt {before}", timeout=30)
+                    if number == "phone":
+                        leave(f"to-{number}")
+                    else:
+                        bye = byes()
+                        command(alpha, 5556, "/hangup")
+                        alpha.wait_until_succeeds(f"test $(journalctl -u voice | grep -c 'BYE from remote') -gt {bye}", timeout=30)
+                    wait_left(f"to-{number}")
+                    alpha.sleep(1)
+                # The phone saw LiveKit's number at the phones' domain.
+                alpha.succeed("test $(journalctl -u phone | grep -cF 'answering call on line 1 from sip:+4930999@sip.example.test with 200') -eq 2")
+                stop_capture(alpha, "outbound")
+                no_mesh("/tmp/outbound.pcap", "/tmp/outbound.txt")
+                # Nor LiveKit's IPv4 placeholder.
+                alpha.fail("grep -a -q -F '192.0.0.8' /tmp/outbound.txt")
 
-        with subtest("LiveKit calls out through the provider, which authenticates the gateway"):
-            alpha.succeed(
-                "systemd-run --unit=provider ${sipp} -sf ${./provider-uas.xml} -i 192.168.1.1 -p 5070"
-                + " -mi 192.168.1.1 -rtp_echo -m 1 -timeout 90 -timeout_error -trace_err -nostdin -trace_msg -message_file /tmp/provider.log"
-            )
-            alpha.sleep(1)
-            dial("provider", "+15550100", "to-provider")
-            alpha.sleep(2)
-            leave("to-provider")
-            alpha.wait_until_fails("systemctl is-active provider", timeout=30)
-            result = alpha.succeed("systemctl show provider --property=Result --value").strip()
-            assert result == "success", result
-            # Every request from LiveKit's number at the provider's host, and
-            # none from its placeholder address.
-            alpha.succeed("grep -q '^From: .*<sip:+4930999@192\\.168\\.1\\.1>' /tmp/provider.log")
-            alpha.fail("grep '^From:' /tmp/provider.log | grep -v '<sip:+4930999@192\\.168\\.1\\.1>'")
-            alpha.fail("grep -q -F '192.0.0.8' /tmp/provider.log")
+            with subtest("phones call over TCP and TLS, with SDES and DTLS-SRTP, and a browser over WebSocket"):
+                alpha.succeed("systemctl start secure-phone.service sdes-phone.service dtls-phone.service browser.service")
+                beta.wait_until_succeeds(rpc + "ul.dump | grep -q 'AoR: browser@'", timeout=30)
+                for service, control, uri in [
+                    ("tcp-phone", 5558, "sip:1001@sip.example.test"),
+                    ("secure-phone", 5557, "sip:1001@sip.example.test"),
+                    ("sdes-phone", 5559, "sip:1001@srtp.example.test"),
+                    ("dtls-phone", 5560, "sip:1001@srtp.example.test"),
+                    ("browser", 5561, "sip:1001@web.example.test"),
+                ]:
+                    capture(alpha, "phones", "eth1")
+                    capture(alpha, "phones-mesh", "any", "voice")
+                    before = handshakes(service)
+                    command(alpha, control, f"/dial {uri}")
+                    alpha.wait_until_succeeds(f"journalctl -u {service} | grep -q 'Call established'", timeout=30)
+                    if service in ("dtls-phone", "browser"):
+                        alpha.wait_until_succeeds(f"test $(journalctl -u {service} | grep -c 'DTLS-SRTP complete (audio/RTP)') -gt {before}", timeout=30)
+                    alpha.sleep(3)
+                    command(alpha, control, "/hangup")
+                    wait_left("sip_")
+                    stop_capture(alpha, "phones")
+                    stop_capture(alpha, "phones-mesh")
+                    # Both ways on the public side, and what the gateway decrypted on to
+                    # LiveKit.
+                    media = {
+                        "to the phone": count(alpha, "/tmp/phones.pcap", "ip6 src ${hosts.beta.address} and udp src portrange 20000-29999 and udp dst portrange 40000-40999"),
+                        "from the phone": count(alpha, "/tmp/phones.pcap", "ip6 dst ${hosts.beta.address} and udp dst portrange 20000-29999 and udp src portrange 40000-40999"),
+                        "to LiveKit": count(alpha, "/tmp/phones-mesh.pcap", "udp src portrange 20000-29999 and udp dst portrange 10000-10100"),
+                    }
+                    print(service, media)
+                    # A second or more each way, after DTLS handshakes too.
+                    assert all(packets > 50 for packets in media.values()), (service, media)
+                    # And the phone decrypted the gateway's.
+                    alpha.fail(f"journalctl -u {service} | grep -q 'failed to decrypt'")
 
-        with subtest("a provider over TLS has a certificate for its host"):
-            uas = "${sipp} -sn uas -t l1 -i 192.168.1.1 -m 1 -nostdin"
-            alpha.succeed(
-                f"systemd-run --unit=secure {uas} -p 5091 -tls_cert ${oidc}/idp.pem -tls_key ${oidc}/idp.pem"
-                + " -trace_msg -message_file /tmp/secure.log"
-            )
-            alpha.succeed(
-                f"systemd-run --unit=impostor {uas} -p 5092 -tls_cert ${oidc}/impostor.pem -tls_key ${oidc}/impostor.pem"
-                + " -trace_msg -message_file /tmp/impostor.log"
-            )
-            alpha.sleep(1)
-            dial("secure", "+15550101", "to-secure", wait=False)
-            alpha.wait_until_succeeds("grep -q 'INVITE sip:+15550101@' /tmp/secure.log", timeout=30)
-            leave("to-secure")
-            dial("impostor", "+15550102", "to-impostor", wait=False)
-            # Its connection failed, at the check of its certificate.
-            beta.wait_until_succeeds("journalctl -t kamailio | grep -q 'src addr: 192.168.1.1:5092'", timeout=30)
-            beta.succeed("journalctl -t kamailio | grep -B2 'src addr: 192.168.1.1:5092' | grep -q 'certificate verify failed'")
-            alpha.fail("grep -q INVITE /tmp/impostor.log")
-            leave("to-impostor")
-            alpha.succeed("systemctl stop secure impostor")
-            # So does the gateway's registration.
-            alpha.succeed("grep -q 'REGISTER sip:' /tmp/secure-registrar.log")
-            beta.succeed("journalctl -t kamailio | grep -B2 'src addr: 192.168.1.1:5095' | grep -q 'certificate verify failed'")
-            alpha.fail("grep -q REGISTER /tmp/impostor-registrar.log")
+            with subtest("a phone with a token of the OpenID provider registers over TLS"):
+                token = alpha.succeed("cat ${oidc}/token").strip()
+                forged = alpha.succeed("cat ${oidc}/forged").strip()
+                sipp = "${sipp} -i ${hosts.alpha.address} -m 1 -timeout 10 -timeout_error -nostdin"
+                tls = f"{sipp} -t l1 -tls_cert ${oidc}/idp.pem -tls_key ${oidc}/idp.pem [${hosts.beta.address}]:5061"
+                alpha.succeed(f"{tls} -sf ${./bearer.xml} -p 5073 -key token {token}")
+                beta.succeed(rpc + "ul.dump | grep -q 'AoR: oidcuser@'")
+                # A token that its provider did not sign, and a token over UDP,
+                # where others may read it, get a challenge.
+                alpha.succeed(f"{tls} -sf ${bearerRefused} -p 5074 -key token {forged}")
+                alpha.succeed(f"{sipp} [${hosts.beta.address}]:5060 -sf ${bearerRefused} -p 5075 -key token {token}")
 
-        with subtest("during calls, rtpengine is replaced and restarts, a deployment changes media ports and Kamailio, and another instance starts"):
-            generations = "/run/idr-sip-gateway/generations.json"
-            current = "/run/idr-sip-gateway-rtpengine/current.json"
+            with subtest("browsers on other pages get no WebSocket"):
+                ws = "timeout 5 websocat -k -n --no-line --text --protocol sip wss://vault.example.test:8443/"
+                alpha.succeed(f"{ws} -H 'Origin: https://phone.example.test' < ${browserRegister} > /tmp/allowed.txt 2>&1 || true")
+                alpha.succeed("grep -q 'SIP/2.0 401' /tmp/allowed.txt")
+                alpha.succeed(f"{ws} -H 'Origin: https://other.example.test' < ${browserRegister} > /tmp/other.txt 2>&1 || true")
+                alpha.fail("grep -q 'SIP/2.0' /tmp/other.txt")
+                beta.succeed("journalctl -t kamailio | grep -q 'refusing a WebSocket connection .* https://other.example.test'")
 
-            def now():
-                return float(alpha.succeed("date +%s.%N"))
+            with subtest("a provider calls a number of LiveKit over IPv4, in a codec that LiveKit does not take"):
+                capture(alpha, "codec-public", "eth1")
+                capture(alpha, "codec", "any", "voice")
+                alpha.succeed(
+                    "${sipp} -sf ${./provider-uac.xml} 192.168.1.2:5060 -s +4930111 -key to +4930111 -i 192.168.1.1 -p 5070 -mi 192.168.1.1"
+                    + " -rtp_echo -m 1 -d 5000 -timeout 60 -timeout_error -trace_err -nostdin"
+                )
+                stop_capture(alpha, "codec-public")
+                stop_capture(alpha, "codec")
+                # LiveKit's tone went to the provider in μ-law, and came back in
+                # A-law: the gateway converted it both ways.
+                def packets(pcap, expression, codec):
+                    return int(alpha.succeed(f"tcpdump -T rtp -r {pcap} -n '{expression}' 2>/dev/null | grep -c ' {codec} ' || true").strip())
 
-            # Another rtpengine carries the calls on. When it was, by the
-            # capturing machine's clock.
-            def replace(command):
-                replaced = beta.succeed(f"jq -e .content.pid {current}").strip()
-                started = now()
-                beta.succeed(command, timeout=180)
-                print(f"{command}: {now() - started:.2f} s")
-                # A restarted one starts after the command.
-                beta.wait_until_succeeds(f"pid=$(jq -e .content.pid {current}) && test \"$pid\" != {replaced} && kill -0 \"$pid\"", timeout=30)
-                beta.fail(f"kill -0 {replaced}")
+                ulaw = packets("/tmp/codec-public.pcap", "dst host 192.168.1.1 and udp src portrange 20000-29999", "c0")
+                alaw = packets("/tmp/codec.pcap", "udp dst portrange 10000-10100", "c8")
+                assert ulaw > 50 and alaw > 50, (ulaw, alaw)
+
+            with subtest("the gateway registers at a provider, which calls the registered address"):
+                # The registration at this registrar, of several, once it holds.
+                found = {}
+
+                def registered(_):
+                    for record in beta.succeed(rpc + "uac.reg_dump").split("l_uuid: ")[1:]:
+                        if "auth_proxy: sip:192.168.1.1:5080" in record and re.search(r"flags: 20\b", record):
+                            found["user"] = record.split()[0]
+                            return True
+                    return False
+
+                retry(registered, timeout_seconds=60)
+                user = found["user"]
+                alpha.succeed(f"grep -q 'Contact: <sip:{user}@192.168.1.2:5060>' /tmp/registrar.log")
+                alpha.succeed(
+                    f"${sipp} -sf ${./provider-uac.xml} 192.168.1.2:5060 -s {user} -key to +4930222 -i 192.168.1.1 -p 5071"
+                    + " -mi 192.168.1.1 -rtp_echo -m 1 -d 2000 -timeout 60 -timeout_error -trace_err -nostdin"
+                )
+                # LiveKit got it for the account's number.
+                alpha.succeed("journalctl -u voice | grep -q '\"uri\": \"sip:+4930222@'")
+
+            with subtest("the gateway tells what it does"):
+                status = "/run/idr-sip-gateway/status.json"
+                beta.wait_until_succeeds(f"jq -e '.registrations | any(.held and .registered)' {status}", timeout=30)
+                beta.succeed(f"jq -e '.applications[0].instances | length == 1' {status}")
+                # Through the mesh's textfile directory.
+                beta.wait_until_succeeds(f"grep -q '^idr_sip_up{{gateway=\"gateway\"}} 1' {metrics}", timeout=60)
+                beta.succeed(f"grep -q '^idr_sip_registration_registered{{.*}} 1' {metrics}")
+                beta.succeed(f"grep -q '^idr_sip_instances_healthy{{gateway=\"gateway\",application=\"${voiceId}\"}} 1' {metrics}")
+
+            with subtest("LiveKit calls out through the provider, which authenticates the gateway"):
+                alpha.succeed(
+                    "systemd-run --unit=provider ${sipp} -sf ${./provider-uas.xml} -i 192.168.1.1 -p 5070"
+                    + " -mi 192.168.1.1 -rtp_echo -m 1 -timeout 90 -timeout_error -trace_err -nostdin -trace_msg -message_file /tmp/provider.log"
+                )
+                alpha.sleep(1)
+                dial("provider", "+15550100", "to-provider")
+                alpha.sleep(2)
+                leave("to-provider")
+                alpha.wait_until_fails("systemctl is-active provider", timeout=30)
+                result = alpha.succeed("systemctl show provider --property=Result --value").strip()
+                assert result == "success", result
+                # Every request from LiveKit's number at the provider's host, and
+                # none from its placeholder address.
+                alpha.succeed("grep -q '^From: .*<sip:+4930999@192\\.168\\.1\\.1>' /tmp/provider.log")
+                alpha.fail("grep '^From:' /tmp/provider.log | grep -v '<sip:+4930999@192\\.168\\.1\\.1>'")
+                alpha.fail("grep -q -F '192.0.0.8' /tmp/provider.log")
+
+            with subtest("a provider over TLS has a certificate for its host"):
+                uas = "${sipp} -sn uas -t l1 -i 192.168.1.1 -m 1 -nostdin"
+                alpha.succeed(
+                    f"systemd-run --unit=secure {uas} -p 5091 -tls_cert ${oidc}/idp.pem -tls_key ${oidc}/idp.pem"
+                    + " -trace_msg -message_file /tmp/secure.log"
+                )
+                alpha.succeed(
+                    f"systemd-run --unit=impostor {uas} -p 5092 -tls_cert ${oidc}/impostor.pem -tls_key ${oidc}/impostor.pem"
+                    + " -trace_msg -message_file /tmp/impostor.log"
+                )
+                alpha.sleep(1)
+                dial("secure", "+15550101", "to-secure", wait=False)
+                alpha.wait_until_succeeds("grep -q 'INVITE sip:+15550101@' /tmp/secure.log", timeout=30)
+                leave("to-secure")
+                dial("impostor", "+15550102", "to-impostor", wait=False)
+                # Its connection failed, at the check of its certificate.
+                beta.wait_until_succeeds("journalctl -t kamailio | grep -q 'src addr: 192.168.1.1:5092'", timeout=30)
+                beta.succeed("journalctl -t kamailio | grep -B2 'src addr: 192.168.1.1:5092' | grep -q 'certificate verify failed'")
+                alpha.fail("grep -q INVITE /tmp/impostor.log")
+                leave("to-impostor")
+                alpha.succeed("systemctl stop secure impostor")
+                # So does the gateway's registration.
+                alpha.succeed("grep -q 'REGISTER sip:' /tmp/secure-registrar.log")
+                beta.succeed("journalctl -t kamailio | grep -B2 'src addr: 192.168.1.1:5095' | grep -q 'certificate verify failed'")
+                alpha.fail("grep -q REGISTER /tmp/impostor-registrar.log")
+          ''
+          + lib.optionalString (!main) ''
+            # The phones that the earlier checks of the other half leave registered.
+            beta.wait_until_succeeds(rpc + "ul.dump | grep -q 'AoR: tcpphone@'", timeout=60)
+            beta.wait_until_succeeds(rpc + "ul.dump | grep -q 'AoR: phone@'", timeout=60)
+
+            with subtest("during calls, rtpengine is replaced and restarts, a deployment changes media ports and Kamailio, and another instance starts"):
+                generations = "/run/idr-sip-gateway/generations.json"
+                current = "/run/idr-sip-gateway-rtpengine/current.json"
+
+                def now():
+                    return float(alpha.succeed("date +%s.%N"))
+
+                # Another rtpengine carries the calls on. When it was, by the
+                # capturing machine's clock.
+                def replace(command):
+                    replaced = beta.succeed(f"jq -e .content.pid {current}").strip()
+                    started = now()
+                    beta.succeed(command, timeout=180)
+                    print(f"{command}: {now() - started:.2f} s")
+                    # A restarted one starts after the command.
+                    beta.wait_until_succeeds(f"pid=$(jq -e .content.pid {current}) && test \"$pid\" != {replaced} && kill -0 \"$pid\"", timeout=30)
+                    beta.fail(f"kill -0 {replaced}")
+                    alpha.sleep(3)
+                    return (command, started, now())
+
+                def dial_phone(service, control, uri):
+                    before = established(service)
+                    shaken = handshakes(service)
+                    command(alpha, control, f"/dial {uri}")
+                    alpha.wait_until_succeeds(f"test $(journalctl -u {service} | grep -c 'Call established') -gt {before}", timeout=30)
+                    if service == "dtls-phone":
+                        alpha.wait_until_succeeds(f"test $(journalctl -u {service} | grep -c 'DTLS-SRTP complete (audio/RTP)') -gt {shaken}", timeout=30)
+
+                alpha.succeed("systemctl start dtls-phone.service sdes-phone.service")
+                capture(alpha, "long-public", "eth1")
+                capture(alpha, "long-mesh", "any", "voice")
+                calls = [("phone", 5556, "sip:1001@sip.example.test"), ("dtls-phone", 5560, "sip:1001@srtp.example.test")]
+                for call in calls:
+                    dial_phone(*call)
+                alpha.sleep(2)
+                steps = [
+                    replace("systemctl reload gateway-rtpengine"),
+                    replace("systemctl restart gateway-rtpengine"),
+                    replace("/run/booted-system/specialisation/media/bin/switch-to-configuration test"),
+                ]
+                beta.succeed(f"tr '\\0' ' ' < /proc/$(jq -e .content.pid {current})/cmdline | grep -q -- --port-min=35000")
+                # A call on the new media ports, which goes on through the change
+                # back.
+                late = ("sdes-phone", 5559, "sip:1001@srtp.example.test")
+                dial_phone(*late)
+                # Another instance of the gateway, which learns the phones'
+                # registrations.
+                alpha.succeed("systemctl start gateway.service")
+                alpha.wait_until_succeeds(rpc + "ul.dump | grep -q 'AoR: phone@'", timeout=90)
+                # Back to the gateway's media ports, with another setting of Kamailio,
+                # whose new generation takes new connections and calls.
+                supervisor = beta.succeed("systemctl show gateway --property=MainPID --value").strip()
+                beta.succeed(f"jq -e '.content | length == 1' {generations}")
+                registered_tcp = int(alpha.succeed("journalctl -u tcp-phone | grep -c '200 OK ()'").strip())
+                # An application's call that rings at a provider over UDP while
+                # Kamailio is replaced: the answer comes to the new one, which
+                # passes it on to the one that holds the call, with the address
+                # that it came from for its private Contact.
+                gateway = mesh_address(beta, "gateway", "${gatewayId}")
+                voice = mesh_address(alpha, "voice", "${voiceId}")
+                alpha.succeed(
+                    "systemd-run --unit=slow ${sipp} -sf ${slowProvider} -i 192.168.1.1 -p 5070 -mi 192.168.1.1 -rtp_echo -m 1"
+                    + " -timeout 90 -timeout_error -trace_err -nostdin -trace_msg -message_file /tmp/slow.log"
+                )
+                alpha.succeed(
+                    f"systemd-run --unit=ringing nsenter --net=/run/idr-mesh-netns/voice/namespace ${sipp} -sf ${appAlaw} [{gateway}]:5060"
+                    + f" -s +15550103 -key domain provider.test -i {voice} -p 5091 -m 1 -d 6000 -timeout 60 -timeout_error -trace_err -nostdin"
+                    + " -trace_msg -message_file /tmp/ringing.log"
+                )
+                alpha.wait_until_succeeds("grep -q 'SIP/2.0 180 Ringing' /tmp/slow.log", timeout=30)
+                steps.append(replace("/run/booted-system/specialisation/banned/bin/switch-to-configuration test"))
+                beta.wait_until_succeeds(f"jq -e '(.content | length == 2) and any(.content[]; .state == \"draining\")' {generations}", timeout=60)
+                assert beta.succeed("systemctl show gateway --property=MainPID --value").strip() == supervisor
+                # Still ringing when the new one took over, and answered then.
+                alpha.fail("grep -q 'SIP/2.0 200 OK' /tmp/slow.log")
+                # The new one has the call's dialog, with the address that the
+                # answer came from for its private Contact, where pings go.
+                beta.wait_until_succeeds(rpc + "dlg.list | grep -q 'alias=192.168.1.1~5070~1'", timeout=45)
+                for unit in ["ringing", "slow"]:
+                    alpha.wait_until_fails(f"systemctl is-active {unit}", timeout=60)
+                    result = alpha.succeed(f"systemctl show {unit} --property=Result --value").strip()
+                    if result != "success":
+                        print(alpha.succeed("tr -d '\\r' < /tmp/slow.log; echo ====; tr -d '\\r' < /tmp/ringing.log"))
+                    assert result == "success", (unit, result)
+                # The provider challenged the INVITE, so the new Kamailio sent the
+                # ACK and BYE one higher in CSeq, and the BYE's answer back.
+                alpha.succeed("tr -d '\\r' < /tmp/slow.log | grep -q '^CSeq: 2 ACK'")
+                alpha.succeed("tr -d '\\r' < /tmp/slow.log | grep -q '^CSeq: 3 BYE'")
+                alpha.succeed("tr -d '\\r' < /tmp/ringing.log | awk -v status='SIP/2.0 200 OK' -v cseq='CSeq: 2 BYE' -f ${receivedReply}")
                 alpha.sleep(3)
-                return (command, started, now())
+                # The phones' BYEs reach LiveKit through the new Kamailio.
+                before = byes()
+                ended = now()
+                for service, control, uri in calls + [late]:
+                    command(alpha, control, "/hangup")
+                alpha.wait_until_succeeds(f"test $(journalctl -u voice | grep -c 'BYE from remote') -ge {before + 3}", timeout=30)
+                wait_left("sip_")
+                stop_capture(alpha, "long-public")
+                stop_capture(alpha, "long-mesh")
+                restart = steps[1]
 
-            def dial_phone(service, control, uri):
-                before = established(service)
-                shaken = handshakes(service)
-                command(alpha, control, f"/dial {uri}")
-                alpha.wait_until_succeeds(f"test $(journalctl -u {service} | grep -c 'Call established') -gt {before}", timeout=30)
-                if service == "dtls-phone":
-                    alpha.wait_until_succeeds(f"test $(journalctl -u {service} | grep -c 'DTLS-SRTP complete (audio/RTP)') -gt {shaken}", timeout=30)
+                # Every gap in a stream until the hangups: hardly any packets lost,
+                # but for about half a second when rtpengine restarted. Packets
+                # that the busy senders here send late come late, but they come.
+                def check(direction, stream, first):
+                    stream = [packet for packet in stream if packet[0] < ended]
+                    pairs = list(zip(stream, stream[1:]))
+                    during = [(a, b) for a, b in pairs if restart[1] - 1.0 <= a[0] <= restart[2]]
+                    other = [(a, b) for a, b in pairs if not restart[1] - 1.0 <= a[0] <= restart[2]]
+                    worst = max(other, key=lambda pair: pair[1][0] - pair[0][0])
+                    print(direction, len(stream), "restart", lost(during), round(longest(during), 2), "other", lost(other), round(longest(other), 2),
+                          "at", [(step, round(worst[0][0] - start, 2)) for step, start, end in steps])
+                    assert stream[0][0] < first and stream[-1][0] > ended - 1.0, (direction, stream[0][0], stream[-1][0])
+                    assert lost(during) <= 60 and longest(during) < 2.0, (direction, lost(during), longest(during))
+                    assert lost(other) <= 4 and longest(other) < 1.0, (direction, lost(other), longest(other))
 
-            alpha.succeed("systemctl start dtls-phone.service sdes-phone.service")
-            capture(alpha, "long-public", "eth1")
-            capture(alpha, "long-mesh", "any", "voice")
-            calls = [("phone", 5556, "sip:1001@sip.example.test"), ("dtls-phone", 5560, "sip:1001@srtp.example.test")]
-            for call in calls:
-                dial_phone(*call)
-            alpha.sleep(2)
-            steps = [
-                replace("systemctl reload gateway-rtpengine"),
-                replace("systemctl restart gateway-rtpengine"),
-                replace("/run/booted-system/specialisation/media/bin/switch-to-configuration test"),
-            ]
-            beta.succeed(f"tr '\\0' ' ' < /proc/$(jq -e .content.pid {current})/cmdline | grep -q -- --port-min=35000")
-            # A call on the new media ports, which goes on through the change
-            # back.
-            late = ("sdes-phone", 5559, "sip:1001@srtp.example.test")
-            dial_phone(*late)
-            # Another instance of the gateway, which learns the phones'
-            # registrations.
-            alpha.succeed("systemctl start gateway.service")
-            alpha.wait_until_succeeds(rpc + "ul.dump | grep -q 'AoR: phone@'", timeout=90)
-            # Back to the gateway's media ports, with another setting of Kamailio,
-            # whose new generation takes new connections and calls.
-            supervisor = beta.succeed("systemctl show gateway --property=MainPID --value").strip()
-            beta.succeed(f"jq -e '.content | length == 1' {generations}")
-            registered_tcp = int(alpha.succeed("journalctl -u tcp-phone | grep -c '200 OK ()'").strip())
-            # An application's call that rings at a provider over UDP while
-            # Kamailio is replaced: the answer comes to the new one, which
-            # passes it on to the one that holds the call, with the address
-            # that it came from for its private Contact.
-            gateway = mesh_address(beta, "gateway", "${gatewayId}")
-            voice = mesh_address(alpha, "voice", "${voiceId}")
-            alpha.succeed(
-                "systemd-run --unit=slow ${sipp} -sf ${slowProvider} -i 192.168.1.1 -p 5070 -mi 192.168.1.1 -rtp_echo -m 1"
-                + " -timeout 90 -timeout_error -trace_err -nostdin -trace_msg -message_file /tmp/slow.log"
-            )
-            alpha.succeed(
-                f"systemd-run --unit=ringing nsenter --net=/run/idr-mesh-netns/voice/namespace ${sipp} -sf ${appAlaw} [{gateway}]:5060"
-                + f" -s +15550103 -key domain provider.test -i {voice} -p 5091 -m 1 -d 6000 -timeout 60 -timeout_error -trace_err -nostdin"
-                + " -trace_msg -message_file /tmp/ringing.log"
-            )
-            alpha.wait_until_succeeds("grep -q 'SIP/2.0 180 Ringing' /tmp/slow.log", timeout=30)
-            steps.append(replace("/run/booted-system/specialisation/banned/bin/switch-to-configuration test"))
-            beta.wait_until_succeeds(f"jq -e '(.content | length == 2) and any(.content[]; .state == \"draining\")' {generations}", timeout=60)
-            assert beta.succeed("systemctl show gateway --property=MainPID --value").strip() == supervisor
-            # Still ringing when the new one took over, and answered then.
-            alpha.fail("grep -q 'SIP/2.0 200 OK' /tmp/slow.log")
-            # The new one has the call's dialog, with the address that the
-            # answer came from for its private Contact, where pings go.
-            beta.wait_until_succeeds(rpc + "dlg.list | grep -q 'alias=192.168.1.1~5070~1'", timeout=45)
-            for unit in ["ringing", "slow"]:
-                alpha.wait_until_fails(f"systemctl is-active {unit}", timeout=60)
-                result = alpha.succeed(f"systemctl show {unit} --property=Result --value").strip()
-                if result != "success":
-                    print(alpha.succeed("tr -d '\\r' < /tmp/slow.log; echo ====; tr -d '\\r' < /tmp/ringing.log"))
-                assert result == "success", (unit, result)
-            # The provider challenged the INVITE, so the new Kamailio sent the
-            # ACK and BYE one higher in CSeq, and the BYE's answer back.
-            alpha.succeed("tr -d '\\r' < /tmp/slow.log | grep -q '^CSeq: 2 ACK'")
-            alpha.succeed("tr -d '\\r' < /tmp/slow.log | grep -q '^CSeq: 3 BYE'")
-            alpha.succeed("tr -d '\\r' < /tmp/ringing.log | awk -v status='SIP/2.0 200 OK' -v cseq='CSeq: 2 BYE' -f ${receivedReply}")
-            alpha.sleep(3)
-            # The phones' BYEs reach LiveKit through the new Kamailio.
-            before = byes()
-            ended = now()
-            for service, control, uri in calls + [late]:
-                command(alpha, control, "/hangup")
-            alpha.wait_until_succeeds(f"test $(journalctl -u voice | grep -c 'BYE from remote') -ge {before + 3}", timeout=30)
-            wait_left("sip_")
-            stop_capture(alpha, "long-public")
-            stop_capture(alpha, "long-mesh")
-            restart = steps[1]
+                for direction, pcap, expression in [
+                    ("to the phones", "/tmp/long-public.pcap", "ip6 src ${hosts.beta.address} and udp dst portrange 40000-40999"),
+                    ("to LiveKit", "/tmp/long-mesh.pcap", "udp dst portrange 10000-10100"),
+                ]:
+                    # The two calls from the start, on the gateway's ports.
+                    found = streams(pcap, f"udp src portrange 20000-29999 and {expression}")
+                    assert len(found) == 2, (direction, list(found))
+                    for stream in found.values():
+                        check(direction, stream, steps[0][1])
+                    # The call on the other ports, from its start.
+                    found = streams(pcap, f"udp src portrange 35000-35999 and {expression}")
+                    assert len(found) == 1, (direction, list(found))
+                    for stream in found.values():
+                        assert len(stream) > 300, (direction, len(stream))
+                        check(direction, stream, steps[-1][1])
+                for service in ["dtls-phone", "sdes-phone"]:
+                    alpha.fail(f"journalctl -u {service} | grep -q 'failed to decrypt'")
 
-            # Every gap in a stream until the hangups: hardly any packets lost,
-            # but for about half a second when rtpengine restarted. Packets
-            # that the busy senders here send late come late, but they come.
-            def check(direction, stream, first):
-                stream = [packet for packet in stream if packet[0] < ended]
-                pairs = list(zip(stream, stream[1:]))
-                during = [(a, b) for a, b in pairs if restart[1] - 1.0 <= a[0] <= restart[2]]
-                other = [(a, b) for a, b in pairs if not restart[1] - 1.0 <= a[0] <= restart[2]]
-                worst = max(other, key=lambda pair: pair[1][0] - pair[0][0])
-                print(direction, len(stream), "restart", lost(during), round(longest(during), 2), "other", lost(other), round(longest(other), 2),
-                      "at", [(step, round(worst[0][0] - start, 2)) for step, start, end in steps])
-                assert stream[0][0] < first and stream[-1][0] > ended - 1.0, (direction, stream[0][0], stream[-1][0])
-                assert lost(during) <= 60 and longest(during) < 2.0, (direction, lost(during), longest(during))
-                assert lost(other) <= 4 and longest(other) < 1.0, (direction, lost(other), longest(other))
+            with subtest("LiveKit calls the phone over TCP through the connection that the replaced Kamailio holds"):
+                beta.succeed(rpc + "ul.dump | grep -q 'AoR: tcpphone@'")
+                before = established("tcp-phone")
+                dial("phones", "tcpphone", "to-tcpphone")
+                alpha.wait_until_succeeds(f"test $(journalctl -u tcp-phone | grep -c 'Call established') -gt {before}", timeout=30)
+                # While the replaced one still drains, and the phone has not
+                # registered again.
+                beta.succeed(f"jq -e '(.content | length == 2) and any(.content[]; .state == \"draining\")' {generations}")
+                assert int(alpha.succeed("journalctl -u tcp-phone | grep -c '200 OK ()'").strip()) == registered_tcp
+                leave("to-tcpphone")
+                # The replaced one stops after the drain limit.
+                beta.wait_until_succeeds(f"jq -e '.content | length == 1' {generations}", timeout=90)
+          ''
+          + lib.optionalString main ''
+            with subtest("requests for no party get no answer"):
+                alpha.fail(
+                    "${sipp} -sn uac [${hosts.beta.address}]:5060 -s 9999 -i ${hosts.alpha.address} -p 5071"
+                    + " -m 1 -timeout 5 -timeout_error -nostdin -trace_msg -message_file /tmp/silence.log"
+                )
+                alpha.succeed("grep -q 'message sent' /tmp/silence.log")
+                alpha.fail("grep -q 'message received' /tmp/silence.log")
 
-            for direction, pcap, expression in [
-                ("to the phones", "/tmp/long-public.pcap", "ip6 src ${hosts.beta.address} and udp dst portrange 40000-40999"),
-                ("to LiveKit", "/tmp/long-mesh.pcap", "udp dst portrange 10000-10100"),
-            ]:
-                # The two calls from the start, on the gateway's ports.
-                found = streams(pcap, f"udp src portrange 20000-29999 and {expression}")
-                assert len(found) == 2, (direction, list(found))
-                for stream in found.values():
-                    check(direction, stream, steps[0][1])
-                # The call on the other ports, from its start.
-                found = streams(pcap, f"udp src portrange 35000-35999 and {expression}")
-                assert len(found) == 1, (direction, list(found))
-                for stream in found.values():
-                    assert len(stream) > 300, (direction, len(stream))
-                    check(direction, stream, steps[-1][1])
-            for service in ["dtls-phone", "sdes-phone"]:
-                alpha.fail(f"journalctl -u {service} | grep -q 'failed to decrypt'")
+            with subtest("another instance of the gateway sends a call to the one that the phone registered with"):
+                # An application's call, to alpha's instance, reaches the phone
+                # through beta's, which records the route, and so do its ACK and
+                # BYE.
+                alpha.succeed("systemctl start gateway.service")
+                alpha.wait_until_succeeds(rpc + "ul.dump | grep -q 'AoR: phone@'", timeout=90)
+                gateway = mesh_address(alpha, "gateway", "${gatewayId}")
+                holder = mesh_address(beta, "gateway", "${gatewayId}")
+                voice = mesh_address(alpha, "voice", "${voiceId}")
+                alpha.succeed(
+                    f"nsenter --net=/run/idr-mesh-netns/voice/namespace ${sipp} -sf ${appUac} [{gateway}]:5060 -s phone -key domain sip.example.test"
+                    + f" -i {voice} -p 5090 -m 1 -d 2000 -timeout 30 -timeout_error -trace_err -nostdin -trace_msg -message_file /tmp/replica.log"
+                )
+                alpha.succeed(f"grep -q 'Record-Route: <sip:\\[{holder}\\]' /tmp/replica.log")
+                alpha.succeed("systemctl stop gateway.service")
 
-        with subtest("LiveKit calls the phone over TCP through the connection that the replaced Kamailio holds"):
-            beta.succeed(rpc + "ul.dump | grep -q 'AoR: tcpphone@'")
-            before = established("tcp-phone")
-            dial("phones", "tcpphone", "to-tcpphone")
-            alpha.wait_until_succeeds(f"test $(journalctl -u tcp-phone | grep -c 'Call established') -gt {before}", timeout=30)
-            # While the replaced one still drains, and the phone has not
-            # registered again.
-            beta.succeed(f"jq -e '(.content | length == 2) and any(.content[]; .state == \"draining\")' {generations}")
-            assert int(alpha.succeed("journalctl -u tcp-phone | grep -c '200 OK ()'").strip()) == registered_tcp
-            leave("to-tcpphone")
-            # The replaced one stops after the drain limit.
-            beta.wait_until_succeeds(f"jq -e '.content | length == 1' {generations}", timeout=90)
-
-        with subtest("requests for no party get no answer"):
-            alpha.fail(
-                "${sipp} -sn uac [${hosts.beta.address}]:5060 -s 9999 -i ${hosts.alpha.address} -p 5071"
-                + " -m 1 -timeout 5 -timeout_error -nostdin -trace_msg -message_file /tmp/silence.log"
-            )
-            alpha.succeed("grep -q 'message sent' /tmp/silence.log")
-            alpha.fail("grep -q 'message received' /tmp/silence.log")
-
-        with subtest("another instance of the gateway sends a call to the one that the phone registered with"):
-            # An application's call, to alpha's instance, reaches the phone
-            # through beta's, which records the route, and so do its ACK and
-            # BYE.
-            alpha.succeed("systemctl start gateway.service")
-            alpha.wait_until_succeeds(rpc + "ul.dump | grep -q 'AoR: phone@'", timeout=90)
-            gateway = mesh_address(alpha, "gateway", "${gatewayId}")
-            holder = mesh_address(beta, "gateway", "${gatewayId}")
-            voice = mesh_address(alpha, "voice", "${voiceId}")
-            alpha.succeed(
-                f"nsenter --net=/run/idr-mesh-netns/voice/namespace ${sipp} -sf ${appUac} [{gateway}]:5060 -s phone -key domain sip.example.test"
-                + f" -i {voice} -p 5090 -m 1 -d 2000 -timeout 30 -timeout_error -trace_err -nostdin -trace_msg -message_file /tmp/replica.log"
-            )
-            alpha.succeed(f"grep -q 'Record-Route: <sip:\\[{holder}\\]' /tmp/replica.log")
-            alpha.succeed("systemctl stop gateway.service")
-
-        with subtest("a stopping gateway ends its registration"):
-            alpha.fail("grep -q 'Expires: 0' /tmp/registrar.log")
-            beta.succeed("systemctl stop gateway.service")
-            # The REGISTER with Expires 0, and again with credentials.
-            alpha.succeed("test \"$(grep -c 'Expires: 0' /tmp/registrar.log)\" -ge 2")
-            alpha.succeed("systemctl is-active registrar")
-      '';
-    });
+            with subtest("a stopping gateway ends its registration"):
+                alpha.fail("grep -q 'Expires: 0' /tmp/registrar.log")
+                beta.succeed("systemctl stop gateway.service")
+                # The REGISTER with Expires 0, and again with credentials.
+                alpha.succeed("test \"$(grep -c 'Expires: 0' /tmp/registrar.log)\" -ge 2")
+                alpha.succeed("systemctl is-active registrar")
+          '';
+      });
+  in {
+    # The second half apart, so that each takes less than five minutes.
+    checks.sip-gateway = gatewayCheck "sip-gateway" true;
+    checks.sip-gateway-replacement = gatewayCheck "sip-gateway-replacement" false;
   };
 }

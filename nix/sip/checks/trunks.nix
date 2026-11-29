@@ -512,6 +512,49 @@ top: {lib, ...}: {
           assert servers == ["5082"], servers
           assert took < 8, took
     '';
+    supervision = ''
+      generations = "/run/idr-sip-gateway/generations.json"
+
+      with subtest("a supervisor that takes over from one of another version finds the running Kamailio again"):
+          found = "found again from what runs"
+          assert count(beta, "gateway", found) == 0
+          old = json.loads(beta.succeed(f"cat {generations}"))["content"][0]
+          # A request of a supervisor at another path, which the running one
+          # gives way to. That one leaves the state as another version would
+          # have, before it starts the supervisor itself.
+          supervisor = beta.succeed("systemctl cat gateway.service | grep -o '/nix/store/[^ ]*-idr-sip-supervisor/bin/idr-sip-supervisor' | head -n 1").strip()
+          beta.succeed(
+              "printf '%s\\n' '#!/run/current-system/sw/bin/sh'"
+              + f" \"/run/current-system/sw/bin/sed -i 's/\\\"version\\\":1/\\\"version\\\":2/' {generations}\""
+              + f" 'exec {supervisor} \"$@\"' > /run/other-supervisor && chmod 0755 /run/other-supervisor"
+          )
+          # As the gateway's user writes it, whose later requests replace it.
+          beta.succeed("printf '%s' '{\"version\":1,\"configuration\":\"\",\"supervisor\":\"/run/other-supervisor\"}' > /run/requested && chown $(stat -c %u:%g /run/idr-sip-gateway/) /run/requested && mv /run/requested /run/idr-sip-gateway/requested")
+          beta.wait_until_succeeds(f"test $(journalctl -u gateway | grep -c '{found}') -gt 0", timeout=30)
+          # The deployment's own request ends the hand-overs; a generation
+          # with the configuration replaces the one that was found, which
+          # drains.
+          beta.succeed("systemctl reload gateway.service")
+          beta.wait_until_succeeds(f"jq -e 'any(.content[]; .state == \"current\" and .slot != {old['slot']})' {generations}", timeout=90)
+          beta.succeed(f"jq -e 'any(.content[]; .state == \"draining\" and .pid == {old['pid']})' {generations}")
+          beta.succeed(f"kill -0 {old['pid']}")
+          beta.succeed("systemctl is-active gateway.service")
+
+      with subtest("a Kamailio that does not stop is ended, and the oldest records go when the filesystem is too full"):
+          # A complete record, older than its kind's wait for an upload, which
+          # takes more of the gateway's small filesystem than the limit of the
+          # deployment below allows.
+          beta.succeed("install -d /var/lib/idr-sip-gateway/cdrs && dd if=/dev/zero of=/var/lib/idr-sip-gateway/cdrs/old.jsonl bs=1M count=1 status=none && touch -d '1 day ago' /var/lib/idr-sip-gateway/cdrs/old.jsonl && chown -R $(stat -c %u:%g /var/lib/idr-sip-gateway/) /var/lib/idr-sip-gateway/cdrs")
+          # It hears no signal but the last one.
+          beta.succeed(f"kill -STOP {old['pid']}")
+          beta.succeed("/run/booted-system/specialisation/limited/bin/switch-to-configuration test", timeout=180)
+          beta.wait_until_succeeds("test $(journalctl -u gateway | grep -c 'did not stop and is ended') -gt 0", timeout=120)
+          beta.wait_until_succeeds(f"jq -e '.content | length == 1' {generations}", timeout=30)
+          beta.fail(f"kill -0 {old['pid']}")
+          beta.wait_until_fails("test -e /var/lib/idr-sip-gateway/cdrs/old.jsonl", timeout=60)
+          beta.wait_until_succeeds("grep -q '^idr_sip_records_deleted_total{gateway=\"gateway\"} [1-9]' /run/idr-sip-gateway/metrics.prom", timeout=30)
+          beta.succeed("systemctl is-active gateway.service")
+    '';
     trunksCheck = name: subtests:
       pkgs.testers.runNixOSTest ({meshFixture, ...}: {
         imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
@@ -561,6 +604,13 @@ top: {lib, ...}: {
           # The gateway, which finds the carrier by DNS.
           beta = {nodes, ...}: {
             idr.mesh.internet.nameservers = ["192.168.1.1"];
+            # The gateway's state on a small filesystem of its own, of which one
+            # record is a share that counts.
+            virtualisation.fileSystems."/var/lib/private/idr-sip-gateway" = {
+              device = "tmpfs";
+              fsType = "tmpfs";
+              options = ["size=32m" "mode=0700"];
+            };
             idr.mesh.metrics.textfileDirectory = "/var/lib/prom";
             system.services.gateway = {
               imports = [
@@ -575,6 +625,12 @@ top: {lib, ...}: {
             };
             # A changed setting of Kamailio, which a new generation takes.
             specialisation.changed.configuration.system.services.gateway.idr.sip.gateway.protection.banTime = 7200;
+            # A generation that drains stops after 20 seconds, and nearly all of
+            # the filesystem is to stay free.
+            specialisation.limited.configuration.system.services.gateway.idr.sip.gateway = {
+              drainLimit = 20;
+              keepFree = 99;
+            };
           };
         };
 
@@ -695,5 +751,6 @@ top: {lib, ...}: {
   in {
     checks.sip-trunks = trunksCheck "sip-trunks" main;
     checks.sip-replacement = trunksCheck "sip-replacement" replacement;
+    checks.sip-supervision = trunksCheck "sip-supervision" supervision;
   };
 }
