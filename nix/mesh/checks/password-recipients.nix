@@ -33,6 +33,7 @@
         idr.mesh = {
           enable = true;
           etcd.main = {
+            ipv6Prefix = "fdb4:cb46:0ef1";
             endpoint = "http://main.etcd.internal:1023";
             username = "mesh-host";
             password = {

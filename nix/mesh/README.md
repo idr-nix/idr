@@ -7,6 +7,7 @@ idr.mesh = {
   enable = true;
   publicAddresses = ["2001:db8::10" "203.0.113.10"];
   etcd.main = {
+    ipv6Prefix = "fd5a:1c3e:9b27";
     endpoint = "http://main.etcd.internal:1023";
     username = "mesh-${config.networking.hostName}";
     password = {
@@ -42,8 +43,8 @@ addresses.
 `portRange` defaults to `30000`-`32767`. The first port is reserved for UDP health
 checks; WireGuard instances use the remaining ports.
 
-A cluster's `ipv6Prefix` defaults to `fdb4:cb46:0ef1`. Use the same prefix on all
-machines in the cluster.
+Give each cluster its own `ipv6Prefix`: `fd` and ten random hexadecimal digits, as
+three groups. Use the same prefix on all machines in the cluster.
 
 Add mesh settings to an existing modular service:
 

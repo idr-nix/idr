@@ -457,7 +457,10 @@
       modules = [
         {
           imports = builtins.attrValues {inherit (top.self.modules.nixos) mesh sops secrets systemd;};
-          idr.mesh.etcd.main.endpoint = "http://localhost:2379";
+          idr.mesh.etcd.main = {
+            ipv6Prefix = "fdb4:cb46:0ef1";
+            endpoint = "http://localhost:2379";
+          };
           system.services = services;
         }
       ];

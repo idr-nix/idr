@@ -219,8 +219,8 @@ in {
         options = {
           ipv6Prefix = mkOption {
             type = ipv6Prefix;
-            default = "fdb4:cb46:0ef1";
-            description = "IPv6 /48 prefix of the mesh in this cluster, as three full lowercase hexadecimal groups. Use the same value on all machines, and a different one for each cluster.";
+            example = "fd5a:1c3e:9b27";
+            description = "IPv6 /48 prefix of the mesh in this cluster, as three full lowercase hexadecimal groups: `fd` and ten random hexadecimal digits (RFC 4193), so that no two meshes share one. Use the same value on all machines, and a different one for each cluster.";
           };
           leaseTTLSeconds = mkOption {
             type = types.ints.between 1 9000000000;
