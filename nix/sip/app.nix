@@ -12,6 +12,19 @@ top: {
   meshId = config.idr.mesh.id;
   meshPrefix = config.idr.mesh.ipv6Prefix;
   secretSource = top.idr-lib.types.secretSource;
+  # The SOPS files of sources, also of those that a source is made from, with
+  # the machines of other projects that read them.
+  sopsFiles = sources:
+    lib.concatMap (source:
+      if source.sopsFile != null
+      then [
+        {
+          file = source.sopsFile;
+          inherit (source) recipientMachines;
+        }
+      ]
+      else sopsFiles (lib.attrValues source.secrets))
+    sources;
   defaultSipPort = transport:
     if transport == "tls"
     then 5061
@@ -491,6 +504,12 @@ in {
             description = "The application's `idr.sip.${name}` for this gateway.";
           })
         // {
+          secrets = mkOption {
+            type = types.attrsOf types.raw;
+            readOnly = true;
+            internal = true;
+            description = "The secret sources that the gateway reads for the application.";
+          };
           module = mkOption {
             type = types.deferredModule;
             readOnly = true;
@@ -501,19 +520,23 @@ in {
           };
         };
 
+      # The secrets that the gateway reads for the application, by their names
+      # there.
+      config.secrets =
+        lib.optionalAttrs (gateway.authentication != null) {"sip-${meshId}" = gateway.authentication.password;}
+        // lib.concatMapAttrs (name: trunk:
+          lib.optionalAttrs (trunk.authentication != null) {"sip-${meshId}-t-${name}" = trunk.authentication.password;}
+          // lib.optionalAttrs (registrationCredentials trunk != null) {"sip-${meshId}-r-${name}" = (registrationCredentials trunk).password;})
+        gateway.trunks
+        // lib.concatMapAttrs (group: client:
+          lib.concatMapAttrs (user: credentials: lib.optionalAttrs (clientSecret credentials != null) {${common.clientSecret meshId group user} = clientSecret credentials;})
+          (clientUsers client))
+        gateway.clients;
+
       config.module = {
         imports = [top.self.modules.service.sip-gateway];
         idr.mesh.peers.${meshId}.psk = gateway.psk;
-        idr.secrets-source =
-          lib.optionalAttrs (gateway.authentication != null) {"sip-${meshId}" = gateway.authentication.password;}
-          // lib.concatMapAttrs (name: trunk:
-            lib.optionalAttrs (trunk.authentication != null) {"sip-${meshId}-t-${name}" = trunk.authentication.password;}
-            // lib.optionalAttrs (registrationCredentials trunk != null) {"sip-${meshId}-r-${name}" = (registrationCredentials trunk).password;})
-          gateway.trunks
-          // lib.concatMapAttrs (group: client:
-            lib.concatMapAttrs (user: credentials: lib.optionalAttrs (clientSecret credentials != null) {${common.clientSecret meshId group user} = clientSecret credentials;})
-            (clientUsers client))
-          gateway.clients;
+        idr.secrets-source = gateway.secrets;
         idr.sip.gateway.apps.${meshId} = {
           ipv6Prefix = meshPrefix;
           inherit (gateway) port transport addresses mediaEncryption codecs t38 health pings maxCalls recording;
@@ -617,6 +640,10 @@ in {
         message = "Names of SIP client users may only contain letters, digits, ., _, + and -, at most 64.";
       }
     ];
+
+    # The gateways read these files, which only this service's project can give
+    # them access to.
+    idr.secrets-recipients = lib.concatMap (gateway: sopsFiles (lib.attrValues gateway.secrets)) (lib.attrValues config.idr.sip.gateways);
 
     # The application reaches its trunks' and clients' domains through the
     # gateways.
