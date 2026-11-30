@@ -39,7 +39,7 @@ top: {lib, ...}: {
       name = "mesh-isolation";
 
       defaults = {
-        environment.systemPackages = [pkgs.dig];
+        environment.systemPackages = [pkgs.dig pkgs.openssl];
         networking.firewall.allowedTCPPorts = [8081];
         systemd.services.mesh-isolation-host-probe = {
           wantedBy = ["multi-user.target"];
@@ -59,8 +59,60 @@ top: {lib, ...}: {
             }
           ];
           networking.nftables.enable = lib.mkIf (name == "alpha") (lib.mkForce false);
+          # Its TLS server gets a second name.
+          specialisation = lib.mkIf (name == "beta") {
+            named.configuration.system.services.tlsd.idr.mesh.tls.certificates.server.names = lib.mkForce ["tls.example.test" "more.example.test"];
+          };
           systemd.services.nscd.unitConfig.ConditionPathExists = lib.mkIf (name == "alpha") "/run/mesh-test-start-nscd";
           system.services = lib.mkMerge [
+            # On beta, a TLS server with certificates of its service's own CA,
+            # which a client on alpha trusts.
+            (lib.mkIf (name == "beta") {
+              tlsd = lib.mkMerge [
+                (meshFixture.mkService {
+                  id = "555555555555";
+                  peers = ["666666666666"];
+                  body = "tlsd";
+                })
+                {
+                  idr.mesh.tls = {
+                    caSecret = meshFixture.secret "psk";
+                    certificates.server.names = ["tls.example.test"];
+                    # openssl reads its certificate once.
+                    onRenew = "restart";
+                  };
+                  process.argv = lib.mkForce [
+                    (lib.getExe pkgs.openssl)
+                    "s_server"
+                    "-accept"
+                    "[::]:8443"
+                    "-cert"
+                    "/run/idr-mesh/tls/server.pem"
+                    # With the certificates that follow it in the file.
+                    "-cert_chain"
+                    "/run/idr-mesh/tls/server.pem"
+                    "-key"
+                    "/run/idr-mesh/tls/server.key"
+                    "-www"
+                  ];
+                }
+              ];
+            })
+            (lib.mkIf (name == "alpha") {
+              caller = lib.mkMerge [
+                (meshFixture.mkService {
+                  id = "666666666666";
+                  peers = ["555555555555"];
+                  body = "caller";
+                })
+                {
+                  idr.mesh.peers."555555555555" = {
+                    names = ["tls.example.test" "more.example.test"];
+                    trust = ["ca"];
+                  };
+                }
+              ];
+            })
             # Root on beta shares a certificate that alpha's app trusts.
             {app.idr.mesh.shared = lib.mkIf (name == "beta") ["ca" "greeting"];}
             (lib.mkIf (name == "alpha") {
@@ -111,7 +163,7 @@ top: {lib, ...}: {
         + ''
           # The files of each machine's app, for its mesh and service ID.
           def files(machine):
-              return f"/run/idr-mesh-shared/app/{mesh_prefix.replace(':', '-')}-{instances[machine]['id']}"
+              return f"/var/lib/idr-mesh/shared/app/{mesh_prefix.replace(':', '-')}-{instances[machine]['id']}"
 
           proposals = f"{files('beta')}/proposals"
           shared = f"{files('beta')}/values/{instances['beta']['id']}/ca"
@@ -120,8 +172,8 @@ top: {lib, ...}: {
           def propose(replaces, value, name="ca"):
               proposal = json.dumps({"replaces": replaces, "value": value})
               beta.succeed(
-                  f"printf %s '{proposal}' | install -m 0640 -g idr-mesh /dev/stdin /run/{name}.json",
-                  f"mv -T /run/{name}.json {proposals}/{name}.json",
+                  f"printf %s '{proposal}' | install -m 0640 -g idr-mesh /dev/stdin /var/lib/idr-mesh/drafts/{name}.json",
+                  f"mv -T /var/lib/idr-mesh/drafts/{name}.json {proposals}/{name}.json",
               )
 
           start_all()
@@ -137,8 +189,12 @@ top: {lib, ...}: {
           propose(None, {"certificates": []})
           alpha.wait_for_unit("app.service", timeout=60)
           wait_registered(alpha)
+          # The caller trusts the CA of beta's TLS server, and starts with it.
+          beta.succeed("systemctl start --no-block tlsd.service")
+          alpha.succeed("systemctl start --no-block caller.service")
           alpha.succeed("systemctl start isolated.service mesh-isolation-dns-probe.service")
           alpha.wait_for_unit("isolated.service")
+          alpha.wait_for_unit("caller.service", timeout=120)
           alpha.wait_for_unit("mesh-isolation-dns-probe.service")
           profiles = json.loads(alpha.succeed("cat /etc/idr-mesh/dns.json"))["services"]
           mesh_units = ["app.service", "idr-mesh-dns.service"]
@@ -416,8 +472,8 @@ top: {lib, ...}: {
               beta.wait_until_succeeds(pending + "[]'", timeout=30)
               # Larger than etcd's request limit.
               beta.succeed(
-                  "head -c 2000000 /dev/zero | tr '\\0' a | ${lib.getExe pkgs.jq} -Rc '{replaces: null, value: .}' | install -m 0640 -g idr-mesh /dev/stdin /run/greeting.json",
-                  f"mv -T /run/greeting.json {proposals}/greeting.json",
+                  "head -c 2000000 /dev/zero | tr '\\0' a | ${lib.getExe pkgs.jq} -Rc '{replaces: null, value: .}' | install -m 0640 -g idr-mesh /dev/stdin /var/lib/idr-mesh/drafts/greeting.json",
+                  f"mv -T /var/lib/idr-mesh/drafts/greeting.json {proposals}/greeting.json",
               )
               beta.wait_until_succeeds("journalctl -u idr-mesh-agent.service --grep 'could not store the proposal for greeting'", timeout=60)
               beta.succeed(pending + "[\"greeting\"]'")
@@ -450,6 +506,88 @@ top: {lib, ...}: {
               alpha.wait_until_succeeds(state.format("true", 1), timeout=30)
               metrics = alpha.succeed("idr-mesh metrics /run/mesh-test.prom && cat /run/mesh-test.prom")
               assert f'idr_mesh_workload_restarts_total{{workload="app",service="{instances["alpha"]["id"]}"}} 1' in metrics, metrics
+
+          with subtest("a service issues certificates with a CA of its own, which a peer trusts"):
+              beta.wait_for_unit("tlsd.service")
+              alpha.wait_for_unit("caller.service")
+              wait_registered(beta, "tlsd")
+              wait_registered(alpha, "caller")
+              fetch = inside("curl --noproxy '*' --fail --silent --show-error --connect-timeout 2 --max-time 4 https://{}:8443/", "caller")
+              # With the caller's own bundle, which has the server's CA.
+              alpha.wait_until_succeeds(fetch.format("tls.example.test") + " | grep -F 's_server'", timeout=90)
+              # The certificate is for no other name of the server.
+              alpha.fail(fetch.format("555555555555.mesh"))
+              # The CA alone, for a program that trusts this peer only.
+              alone = inside("curl --noproxy '*' --fail --silent --connect-timeout 2 --max-time 4 --cacert /run/idr-mesh/trust/555555555555/ca.pem https://{}:8443/", "caller")
+              alpha.succeed(alone.format("tls.example.test"))
+
+              issued = "/var/lib/idr-mesh/tls/issued/tlsd"
+              # The workload's group reads the key, as the serving workload does, and
+              # nobody else.
+              assert beta.succeed(f"stat -c '%a %G' {issued}/server.key").strip() == "640 idr-mesh-tls-tlsd"
+              beta.fail(f"setpriv --reuid 65534 --regid 65534 --clear-groups cat {issued}/server.key")
+
+              # The CA may sign for the certificates' names only.
+              value = f"/var/lib/idr-mesh/shared/tlsd/{mesh_prefix.replace(':', '-')}-555555555555/values/555555555555/ca.json"
+              limits = beta.succeed(f"jq -r '.value.certificates[0]' {value} | openssl x509 -noout -ext nameConstraints")
+              assert "DNS:tls.example.test" in limits and "IP:0.0.0.0/0.0.0.0" in limits, limits
+              assert json.loads(beta.succeed(f"jq -c .value.limits {value}")) == [["tls.example.test"]]
+
+              # A run within a day of the last one issues nothing, and the
+              # workload goes on.
+              served = "openssl s_client -connect [::1]:8443 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint"
+              tlsd = beta.succeed("systemctl show tlsd.service --property=MainPID --value").strip()
+              first_served = beta.succeed(inside(served, "tlsd"))
+              beta.succeed("systemctl start idr-mesh-tls@tlsd.service")
+              assert beta.succeed("systemctl show tlsd.service --property=MainPID --value").strip() == tlsd
+              # Without the certificate on record, as a day later, it issues
+              # another, and the workload restarts to serve it.
+              beta.succeed(
+                  f"rm /var/lib/idr-mesh-ca/tls/tlsd/{mesh_prefix.replace(':', '-')}-555555555555/leaves/server.json",
+                  "systemctl start idr-mesh-tls@tlsd.service",
+              )
+              beta.wait_until_succeeds(f"test \"$(systemctl show tlsd.service --property=MainPID --value)\" != {tlsd}", timeout=30)
+              beta.wait_until_succeeds(inside(served, "tlsd") + f" | grep -vF '{first_served.strip()}'", timeout=30)
+              alpha.wait_until_succeeds(fetch.format("tls.example.test"), timeout=30)
+
+          with subtest("a name added to a certificate is served once the peers rely on a CA that may sign for it"):
+              more = fetch.format("more.example.test")
+              alpha.fail(more)
+              beta.succeed(f"jq -r '.value.certificates[0]' {value} > /run/mesh-test-first-ca.pem")
+              beta.succeed("/run/current-system/specialisation/named/bin/switch-to-configuration test", timeout=180)
+              # A new CA for both names, cross-signed by the one before it.
+              beta.wait_until_succeeds(f"jq -e '(.value.certificates | length) == 2 and (.value.limits[0] | length) == 2' {value}", timeout=90)
+              # The caller, which read its trust at its start, relies on the
+              # older CA: the name it knew goes on working, and the certificate
+              # has no other.
+              beta.wait_until_succeeds("idr-mesh status | jq -e '.workloads.tlsd.holdouts.ca | length == 1'", timeout=60)
+              # The certificate is the new CA's, and one that trusts only the CA
+              # before it follows the chain in the certificate's file to that one.
+              beta.wait_until_succeeds(
+                  f"jq -r '.value.certificates[0]' {value} > /run/mesh-test-second-ca.pem && "
+                  f"openssl verify -CAfile /run/mesh-test-second-ca.pem {issued}/server.pem && "
+                  f"openssl verify -CAfile /run/mesh-test-first-ca.pem -untrusted {issued}/server.pem {issued}/server.pem",
+                  timeout=60,
+              )
+              beta.fail(f"openssl verify -CAfile /run/mesh-test-first-ca.pem {issued}/server.pem")
+              # As does a client of the running server that trusts that CA alone.
+              beta.wait_until_succeeds(
+                  "set -o pipefail; nsenter --target \"$(systemctl show tlsd.service --property=MainPID --value)\" --net -- "
+                  "openssl s_client -connect [::1]:8443 -servername tls.example.test -verify_hostname tls.example.test "
+                  "-CAfile /run/mesh-test-first-ca.pem -verify_return_error </dev/null 2>/dev/null "
+                  # And it is the certificate in the file that the server presents.
+                  f"| openssl x509 -noout -fingerprint | grep -Fx \"$(openssl x509 -noout -fingerprint -in {issued}/server.pem)\"",
+                  timeout=60,
+              )
+              alpha.wait_until_succeeds(fetch.format("tls.example.test"), timeout=60)
+              alpha.fail(more)
+              # Once it has started again, every instance relies on the new CA,
+              # the older one goes, and the certificate has both names.
+              alpha.succeed("systemctl restart caller.service")
+              wait_registered(alpha, "caller")
+              beta.wait_until_succeeds(f"jq -e '(.value.certificates | length) == 1' {value}", timeout=120)
+              alpha.wait_until_succeeds(more, timeout=90)
+              alpha.succeed(fetch.format("tls.example.test"))
         '';
     });
   };

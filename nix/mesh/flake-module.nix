@@ -23,6 +23,7 @@ top: {lib, ...}: {
     lib.optionalAttrs (builtins.elem system ["x86_64-linux" "aarch64-linux"]) {
       packages = {
         idr-mesh = pkgs.callPackage ./. {};
+        idr-mesh-ca = pkgs.callPackage ./ca {};
       };
     };
 }

@@ -1,5 +1,12 @@
-{top}: {lib, ...}: {
-  imports = [(lib.modules.importApply ./etcd-fixture.nix {inherit top;})];
+{
+  top,
+  authority ? false,
+}: {
+  lib,
+  etcdTrust,
+  ...
+}: {
+  imports = [(lib.modules.importApply ./etcd-fixture.nix {inherit top authority;})];
   nodes.alpha = {config, ...}: {
     idr.secrets-source = lib.genAttrs ["root-password" "application-password"] (_: {
       sopsFile = ./fixtures/etcd/initial.enc.json;
@@ -7,7 +14,7 @@
     });
     idr.etcd.clusters.main.rbac = {
       endpoints = map (name: {domain = "etcd-${name}.example.test";}) ["alpha" "beta" "gamma"];
-      caCert = ./fixtures/etcd/ca.pem;
+      caCert = etcdTrust;
       rootPassword = config.idr.secrets.root-password;
       roles = {
         application.permissions = [

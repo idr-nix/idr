@@ -1,10 +1,10 @@
 {-# OPTIONS --safe --erasure #-}
 
 -- What an instance of an Envoy egress does with the CA that the service's
--- instances share as the mesh value envoy-ca, from facts that the Haskell side
+-- instances share as the mesh value ca, from facts that the Haskell side
 -- gathers. The value lists CAs, the current one at position 0. Each CA but the
 -- oldest has a cross-certificate, signed by an older listed CA, its signer.
-module IDR.Envoy.CA.Kernel where
+module IDR.Mesh.CA.Kernel where
 
 open import Agda.Builtin.Bool using (Bool; true; false)
 open import Agda.Builtin.Equality using (_≡_; refl)
@@ -77,7 +77,8 @@ record Facts : Set where
     opensCurrent : Bool
     -- By position.
     holdings : List Holding
-    -- The current CA expires within a year.
+    -- The current CA expires within a year, or may not sign for a name that
+    -- the service has a certificate for.
     expiring : Bool
     -- Every reporting instance relies on the current CA.
     relied : Bool

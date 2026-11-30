@@ -423,7 +423,7 @@ top: {lib, ...}: {
                 timeout=60,
             )
 
-        shared = f"/run/idr-mesh-shared/egress/{mesh_prefix.replace(':', '-')}-${egressId}/values/${egressId}/envoy-ca"
+        shared = f"/var/lib/idr-mesh/shared/egress/{mesh_prefix.replace(':', '-')}-${egressId}/values/${egressId}/ca"
 
         def https(service):
             return inside(
@@ -482,10 +482,10 @@ top: {lib, ...}: {
             unchanged(running)
             # chat, which loaded only the previous CA, holds it back.
             chat = json.loads(alpha.succeed("idr-mesh status"))["workloads"]["chat"]
-            held_back = ".workloads.egress | .holdouts == " + json.dumps({"envoy-ca": [f"{chat['service']}/{chat['instance']}"]}) + " and .unlisted == " + json.dumps({"envoy-ca": []})
+            held_back = ".workloads.egress | .holdouts == " + json.dumps({"ca": [f"{chat['service']}/{chat['instance']}"]}) + " and .unlisted == " + json.dumps({"ca": []})
             beta.wait_until_succeeds(f"idr-mesh status | jq -e {shlex.quote(held_back)}", timeout=60)
             metrics = beta.succeed("idr-mesh metrics /run/mesh-test.prom && cat /run/mesh-test.prom")
-            assert 'idr_mesh_holdouts{workload="egress",service="${egressId}",value="envoy-ca"} 1' in metrics, metrics
+            assert 'idr_mesh_holdouts{workload="egress",service="${egressId}",value="ca"} 1' in metrics, metrics
 
         with subtest("once every application loaded the new CA, the previous one and its cross-certificate go"):
             # chat started before the new CA; a restart loads it.
@@ -493,7 +493,7 @@ top: {lib, ...}: {
             beta.wait_until_succeeds(f"test $(jq '.value.certificates | length' {shared}.json) = 1", timeout=120)
             value = json.loads(beta.succeed(f"cat {shared}.json"))["value"]
             assert value["certificates"] == [rotated] and value["cross"] == [], value
-            released = ".workloads.egress.holdouts == " + json.dumps({"envoy-ca": []})
+            released = ".workloads.egress.holdouts == " + json.dumps({"ca": []})
             beta.wait_until_succeeds(f"idr-mesh status | jq -e {shlex.quote(released)}", timeout=60)
             alpha.wait_until_succeeds(f"! {bundle('chat')} | grep -qF '{ca.splitlines()[1]}'", timeout=60)
             alpha.wait_until_succeeds(https("chat"), timeout=60)
@@ -501,7 +501,7 @@ top: {lib, ...}: {
             alpha.wait_until_fails(https_with("/run/mesh-test-old-bundle.crt"), timeout=60)
 
         with subtest("certificates follow a new shared CA, without a new Envoy"):
-            alpha.succeed(admin + f"put {scope}${egressId}/shared/envoy-ca < ${replacementCa}/value.json")
+            alpha.succeed(admin + f"put {scope}${egressId}/shared/ca < ${replacementCa}/value.json")
             replacement = alpha.succeed("cat ${replacementCa}/ca.pem")
             alpha.wait_until_succeeds(f"{bundle('chat')} | grep -qF '{replacement.splitlines()[1]}'", timeout=60)
             assert ca.splitlines()[1] not in alpha.succeed(bundle("chat"))
@@ -510,10 +510,10 @@ top: {lib, ...}: {
 
         with subtest("the instances propose their CA again when etcd lost it, as after a restore"):
             before = json.loads(beta.succeed(f"cat {shared}.json"))["revision"]
-            alpha.succeed(admin + f"del {scope}${egressId}/shared/envoy-ca")
+            alpha.succeed(admin + f"del {scope}${egressId}/shared/ca")
 
             def proposed_again(_):
-                stored = json.loads(alpha.succeed(admin + f"get {scope}${egressId}/shared/envoy-ca --write-out=json"))
+                stored = json.loads(alpha.succeed(admin + f"get {scope}${egressId}/shared/ca --write-out=json"))
                 return any(kv["mod_revision"] > before for kv in stored.get("kvs", []))
 
             retry(proposed_again, timeout_seconds=60)
@@ -526,7 +526,7 @@ top: {lib, ...}: {
 
         with subtest("the instances propose their CA again when etcd went back to a value from before it"):
             alpha.succeed(f"printf %s {shlex.quote(json.dumps(first))} > /run/mesh-test-first.json")
-            put = json.loads(alpha.succeed(admin + f"put {scope}${egressId}/shared/envoy-ca --write-out=json < /run/mesh-test-first.json"))
+            put = json.loads(alpha.succeed(admin + f"put {scope}${egressId}/shared/ca --write-out=json < /run/mesh-test-first.json"))
 
             # A value written after the older one.
             def restored(_):
@@ -543,14 +543,14 @@ top: {lib, ...}: {
 
         # Whether the egress's own instance is among the holdouts or the unlisted.
         def holds_back(field, listed):
-            query = f"(.workloads.egress.{field}[\"envoy-ca\"] // []) | any(.[]; . == {json.dumps(instance)}) == {json.dumps(listed)}"
+            query = f"(.workloads.egress.{field}[\"ca\"] // []) | any(.[]; . == {json.dumps(instance)}) == {json.dumps(listed)}"
             beta.wait_until_succeeds(f"idr-mesh status | jq -e {shlex.quote(query)}", timeout=60)
 
         with subtest("an egress that cannot open the current CA waits with an older one, then a newer passphrase rotates from it"):
             # As an application that read its bundle with only the replacement.
             alpha.succeed(f"{bundle('chat')} > /run/mesh-test-replacement-bundle.crt")
             lost = alpha.succeed("cat ${lostCa}/ca.pem")
-            alpha.succeed(admin + f"put {scope}${egressId}/shared/envoy-ca < ${lostCa}/value.json")
+            alpha.succeed(admin + f"put {scope}${egressId}/shared/ca < ${lostCa}/value.json")
             beta.wait_until_succeeds("journalctl -u egress.service --grep 'issuing with an older CA'", timeout=60)
             # It proposes nothing, and keeps issuing with the replacement.
             waited = json.loads(beta.succeed(f"cat {shared}.json"))
@@ -577,12 +577,12 @@ top: {lib, ...}: {
             unchanged(running)
 
         with subtest("an egress that opens no listed CA shows as unlisted until it gets the passphrase"):
-            alpha.succeed(admin + f"put {scope}${egressId}/shared/envoy-ca < ${unrelatedCa}/value.json")
+            alpha.succeed(admin + f"put {scope}${egressId}/shared/ca < ${unrelatedCa}/value.json")
             beta.wait_until_succeeds("journalctl -u egress.service --grep 'holds none of its CAs'", timeout=60)
             holds_back("unlisted", True)
             metrics = beta.succeed("idr-mesh metrics /run/mesh-test.prom && cat /run/mesh-test.prom")
             # The egress, and chat, which loaded none of its CAs either.
-            assert 'idr_mesh_unlisted{workload="egress",service="${egressId}",value="envoy-ca"} 2' in metrics, metrics
+            assert 'idr_mesh_unlisted{workload="egress",service="${egressId}",value="ca"} 2' in metrics, metrics
             unrelated = alpha.succeed("cat ${unrelatedCa}/ca.pem")
             alpha.wait_until_succeeds(f"{bundle('chat')} | grep -qF '{unrelated.splitlines()[1]}'", timeout=60)
             alpha.fail(https("chat"))

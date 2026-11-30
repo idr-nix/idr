@@ -22,6 +22,40 @@ top: {
       lib.nameValuePair "idr-etcd-peer-${toString index}" peer.psk)
     cfg.privateNetwork.peers);
   networkTargets = lib.unique (map (secret: secret.restartTarget) (lib.attrValues networkSecrets));
+  # A member with a certificate authority issues its own certificate, as root,
+  # into a directory whose served files etcd's group reads.
+  issuing = lib.filterAttrs (_: instance: instance.ca != null) instances;
+  # A group of its own for each member: others on the machine read no key of it.
+  tlsGroup = name: "idr-etcd-tls-${top.idr-lib.shortHash 12 name}";
+  tlsUnit = name: "idr-etcd-tls-issue-${name}";
+  tlsState = name: "/var/lib/idr-etcd-tls/${name}";
+  issueCertificate = pkgs.writers.writeNu "idr-etcd-issue-certificate" (builtins.readFile ./issue-certificate.nu);
+  # One run at a time: at a start or a changed authority, and each day.
+  issue = name: instance:
+    utils.escapeSystemdExecArgs [
+      (lib.getExe' pkgs.util-linux "flock")
+      "/run/idr-etcd-tls-${name}.lock"
+      issueCertificate
+      (tlsState name)
+      "${instance.ca.caCert}"
+      (toString instance.ca.caKey.path)
+      (tlsGroup name)
+      (toString instance.crossCertificates)
+      (toString instance.certDays)
+      (
+        if cfg.metrics.textfileDirectory != null
+        then "${cfg.metrics.textfileDirectory}/idr-etcd-tls-${name}.prom"
+        else ""
+      )
+      instance.publicHostname
+    ];
+  issueUnit = name: instance: {
+    path = [pkgs.openssl pkgs.coreutils];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = issue name instance;
+    };
+  };
   rules =
     (map (peer: {
         source = peer.endpoint.address;
@@ -160,7 +194,11 @@ in {
         unitName = "idr-etcd-${name}";
         # Only to start after the certificate exists: etcd reads the files again
         # at each TLS handshake, so a renewal needs no restart.
-        targets = lib.unique [instance.cert.restartTarget instance.certKey.restartTarget];
+        targets =
+          if instance.ca != null
+          # With an authority, the member's certificate is issued first.
+          then ["${tlsUnit name}.service"]
+          else lib.unique [instance.cert.restartTarget instance.certKey.restartTarget];
         peerURL = address: "http://${top.idr-lib.normalizeHost address}:${toString peerPort}";
       in
         lib.nameValuePair unitName {
@@ -177,8 +215,14 @@ in {
             ETCD_AUTO_COMPACTION_RETENTION = instance.autoCompactionRetention;
             ETCD_QUOTA_BACKEND_BYTES = toString instance.quotaBackendBytes;
             ETCD_WATCH_PROGRESS_NOTIFY_INTERVAL = "5s";
-            ETCD_CERT_FILE = toString instance.cert.path;
-            ETCD_KEY_FILE = toString instance.certKey.path;
+            ETCD_CERT_FILE =
+              if instance.ca != null
+              then "${tlsState name}/served/cert.pem"
+              else toString instance.cert.path;
+            ETCD_KEY_FILE =
+              if instance.ca != null
+              then "${tlsState name}/served/key.pem"
+              else toString instance.certKey.path;
             ETCD_INITIAL_CLUSTER_TOKEN = instance.clusterToken;
             ETCD_INITIAL_CLUSTER_STATE = instance.initialClusterState;
             ETCD_INITIAL_CLUSTER = lib.concatStringsSep "," (
@@ -202,11 +246,46 @@ in {
             CapabilityBoundingSet = ["CAP_NET_BIND_SERVICE"];
             StateDirectory = unitName;
             StateDirectoryMode = "0700";
-            SupplementaryGroups = lib.unique [instance.cert.group instance.certKey.group];
+            SupplementaryGroups =
+              if instance.ca != null
+              then [(tlsGroup name)]
+              else lib.unique [instance.cert.group instance.certKey.group];
             IOSchedulingClass = "best-effort";
             IOSchedulingPriority = 2;
           };
         })
-      instances;
+      instances
+      // lib.concatMapAttrs (name: instance: {
+        # Active once it has issued, so that a deployment with another
+        # authority, or a change of its key, runs it again.
+        ${tlsUnit name} = lib.recursiveUpdate (issueUnit name instance) {
+          description = "Certificate of etcd member ${name}";
+          wantedBy = ["multi-user.target"];
+          wants = [instance.ca.caKey.restartTarget];
+          after = [instance.ca.caKey.restartTarget];
+          partOf = [instance.ca.caKey.restartTarget];
+          unitConfig.StartLimitIntervalSec = 0;
+          serviceConfig = {
+            RemainAfterExit = true;
+            Restart = "on-failure";
+            RestartSec = "30s";
+          };
+        };
+        "idr-etcd-tls-renew-${name}" = issueUnit name instance // {description = "Daily certificate of etcd member ${name}";};
+      })
+      issuing;
+    systemd.timers = lib.mapAttrs' (name: _:
+      lib.nameValuePair "idr-etcd-tls-renew-${name}" {
+        description = "Daily certificate of etcd member ${name}";
+        wantedBy = ["timers.target"];
+        timerConfig = {
+          OnCalendar = "daily";
+          RandomizedDelaySec = "1h";
+        };
+      })
+    issuing;
+    users.groups = lib.mapAttrs' (name: _: lib.nameValuePair (tlsGroup name) {}) issuing;
+    # Members reach their served files below it.
+    systemd.tmpfiles.rules = lib.mkIf (issuing != {}) ["d /var/lib/idr-etcd-tls 0755 root root -"];
   };
 }

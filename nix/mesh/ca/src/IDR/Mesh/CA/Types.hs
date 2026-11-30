@@ -1,6 +1,6 @@
--- The Haskell side of the kernel's types; see IDR/Envoy/CA/Kernel.agda for
+-- The Haskell side of the kernel's types; see IDR/Mesh/CA/Kernel.agda for
 -- what each means. MAlonzo binds them by constructor, in this order.
-module IDR.Envoy.CA.Types
+module IDR.Mesh.CA.Types
   ( Stored (..),
     Holding (..),
     Facts (..),

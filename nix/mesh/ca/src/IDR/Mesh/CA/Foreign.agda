@@ -2,16 +2,16 @@
 
 -- The kernel's types and functions under stable Haskell names: each type here
 -- is the kernel's, constructor for constructor, bound to its Haskell twin in
--- IDR.Envoy.CA.Types.
-module IDR.Envoy.CA.Foreign where
+-- IDR.Mesh.CA.Types.
+module IDR.Mesh.CA.Foreign where
 
 open import Agda.Builtin.Bool using (Bool)
 open import Agda.Builtin.List using (List; []; _∷_)
 open import Agda.Builtin.Maybe using (Maybe)
 open import Agda.Builtin.Nat using (Nat)
-import IDR.Envoy.CA.Kernel as K
+import IDR.Mesh.CA.Kernel as K
 
-{-# FOREIGN GHC import qualified IDR.Envoy.CA.Types as T #-}
+{-# FOREIGN GHC import qualified IDR.Mesh.CA.Types as T #-}
 
 data Stored : Set where
   missing : Stored

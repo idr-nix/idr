@@ -4,7 +4,7 @@ packages:
   haskell/idr-agda-setup
   haskell/idr-common
   mesh
-  envoy/ca
+  mesh/ca
   envoy/supervisor
   sip/common
   sip/launcher

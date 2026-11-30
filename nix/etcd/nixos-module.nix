@@ -17,6 +17,7 @@ in {
     ./server.nix
     ./proxy.nix
     ./rbac.nix
+    ./persistence.nix
   ];
 
   config = lib.mkIf cfg.enable {
@@ -41,6 +42,13 @@ in {
             (lib.attrNames cfg.clusters
               ++ lib.concatMap (cluster: lib.attrNames cluster.instances) (lib.attrValues cfg.clusters));
           message = "idr.etcd: cluster and member names must be nonempty and contain only letters, digits, '_', '.', or '-'.";
+        }
+        {
+          assertion = lib.all (cluster:
+            lib.all (instance: (instance.ca != null) != (instance.cert != null && instance.certKey != null) && (instance.cert == null) == (instance.certKey == null))
+            (lib.filter (instance: instance.enable) (lib.attrValues cluster.instances)))
+          (lib.attrValues cfg.clusters);
+          message = "idr.etcd: each member has either ca, or cert and certKey.";
         }
       ]
       ++ lib.concatLists (lib.mapAttrsToList (name: cluster: let

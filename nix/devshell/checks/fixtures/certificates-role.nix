@@ -14,5 +14,11 @@ in {
     tls-second = certificate "second.example.test" ./certs.enc.yaml;
     tls-third = certificate "third.example.test" ./certs.enc.json;
     tls-fourth = certificate "fourth.example.test" ./certs.enc.yaml;
+    # Made by the updater itself, with no ACME account.
+    tls-authority = {
+      sopsFile = ./authority.enc.json;
+      domains = ["internal.example.test" "192.0.2.1"];
+      ca = true;
+    };
   };
 }

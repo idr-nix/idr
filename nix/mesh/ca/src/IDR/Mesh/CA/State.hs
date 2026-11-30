@@ -6,11 +6,11 @@
 --   the one it adopted and those it proposed, while the value may list them;
 -- \* adopted.json, the value it last adopted, to propose again when etcd loses
 --   it or goes back to an older one;
--- \* leaves/<name>.json, each domain's certificate and key;
+-- \* leaves/<name>.json, each issued certificate and its key;
 -- \* issuing, the fingerprint of the CA it issues with, for the mesh.
 --
 -- Each file is {"version": 1, "state": ...}, and its format only grows.
-module IDR.Envoy.CA.State
+module IDR.Mesh.CA.State
   ( Held (..),
     readHolding,
     hold,
@@ -47,11 +47,13 @@ data Held = Held
     heldUnder :: Text,
     -- The generation of the value that listed it when the instance adopted
     -- it, or that its proposal was for.
-    heldFor :: Integer
+    heldFor :: Integer,
+    -- The names that it may sign for; any without.
+    heldLimit :: Maybe [Text]
   }
 
 instance ToJSON Held where
-  toJSON h = object ["certificate" .= pem (heldCa h), "key" .= heldKey h, "passphrase" .= heldUnder h, "generation" .= heldFor h]
+  toJSON h = object ["certificate" .= pem (heldCa h), "key" .= heldKey h, "passphrase" .= heldUnder h, "generation" .= heldFor h, "names" .= heldLimit h]
 
 parseHeld :: Value -> Parser Held
 parseHeld = withObject "held CA" $ \o ->
@@ -60,6 +62,7 @@ parseHeld = withObject "held CA" $ \o ->
     <*> o .: "key"
     <*> o .: "passphrase"
     <*> o .: "generation"
+    <*> o .:? "names"
 
 casDirectory :: FilePath -> FilePath
 casDirectory state = state </> "cas"
@@ -102,13 +105,14 @@ readAdopted state = do
 adopt :: FilePath -> Value -> IO ()
 adopt state value = privateFile (adoptedPath state) >>= \f -> write Atomic (Just 0o600) f (State.encodeState version value)
 
-data Leaf = Leaf {leafCertificate :: Certificate, leafKey :: Text}
+-- With the names and the days that it was issued for.
+data Leaf = Leaf {leafCertificate :: Certificate, leafKey :: Text, leafNames :: [Text], leafDays :: Integer}
 
 instance ToJSON Leaf where
-  toJSON l = object ["certificate" .= pem (leafCertificate l), "key" .= leafKey l]
+  toJSON l = object ["certificate" .= pem (leafCertificate l), "key" .= leafKey l, "names" .= leafNames l, "days" .= leafDays l]
 
 parseLeaf :: Value -> Parser Leaf
-parseLeaf = withObject "leaf" $ \o -> Leaf <$> (o .: "certificate" >>= either fail pure . parsePem) <*> o .: "key"
+parseLeaf = withObject "leaf" $ \o -> Leaf <$> (o .: "certificate" >>= either fail pure . parsePem) <*> o .: "key" <*> o .:? "names" .!= [] <*> o .:? "days" .!= 0
 
 leavesDirectory :: FilePath -> FilePath
 leavesDirectory state = state </> "leaves"

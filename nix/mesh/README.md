@@ -111,16 +111,16 @@ read them. Declare the names in the service that shares them:
 idr.mesh.shared = ["greeting"];
 ```
 
-Each machine that runs svc-a then has the directory
-`/run/idr-mesh-shared/svc-a/fdb4-cb46-0ef1-333333333333`, after the mesh's
-`ipv6Prefix`, with dashes, and the service ID, from the workload's first start.
-To set `greeting`, write a proposal as root on any of these machines, readable
-only by the group `idr-mesh`, elsewhere under `/run`, and move it to its
-`proposals` with `mv -T`:
+To set `greeting`, write the proposal as root in `/var/lib/idr-mesh/drafts` on
+any machine that runs svc-a. Set its group to `idr-mesh` and its mode to
+`0640`. Use `mv -T` to move the file into
+`/var/lib/idr-mesh/shared/<unit>/<prefix>-<id>/proposals/`. This directory
+exists after the workload's first start. Use the workload's unit name, the
+mesh's `ipv6Prefix` with dashes in place of colons, and the service ID.
 
 ```console
-# echo '{"replaces": null, "value": "hello"}' | install -m 0640 -g idr-mesh /dev/stdin /run/greeting.json
-# mv -T /run/greeting.json /run/idr-mesh-shared/svc-a/fdb4-cb46-0ef1-333333333333/proposals/greeting.json
+# echo '{"replaces": null, "value": "hello"}' | install -m 0640 -g idr-mesh /dev/stdin /var/lib/idr-mesh/drafts/greeting.json
+# mv -T /var/lib/idr-mesh/drafts/greeting.json /var/lib/idr-mesh/shared/svc-a/fdb4-cb46-0ef1-333333333333/proposals/greeting.json
 ```
 
 The agent stores the value and removes the proposal. On every machine that runs
@@ -175,6 +175,57 @@ it trusts. `SSL_CERT_FILE`, `NIX_SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and
 certificates that it trusts but has not received yet. A change replaces the
 bundle without restarting the workload. Programs that read it only at start see
 the change after a restart.
+
+### Certificates
+
+Set `idr.mesh.tls.caSecret` to a secret reference for the same passphrase on
+every instance. The instances share a certificate authority as the value `ca`.
+For each certificate, set `certificates.<name>.names` to the names or IP
+addresses peers use to reach the service.
+
+```nix
+# svc-a, 333333333333
+idr.mesh.tls = {
+  caSecret = config.idr.secrets.svc-a-ca;
+  certificates.server.names = ["svc-a.internal"];
+};
+```
+
+Each instance renews its certificates daily. Set `certificates.<name>.days` to
+the number of days the certificate is valid (default 7, minimum 3). The
+workload reads the certificate and chain from `/run/idr-mesh/tls/<name>.pem`
+and the private key from `/run/idr-mesh/tls/<name>.key`. In the workload
+configuration, `config.idr.mesh.tls.certificates.<name>.cert` and `.key` give
+these paths.
+
+When a certificate changes, `onRenew` applies to every unit of the running
+workload. Set it to `reload` (the default), `restart`, or `none`.
+
+A peer that imports the service's `peers.<id>.module` trusts the authority
+automatically. On another peer, set `names` and `trust = ["ca"]` for the
+service.
+
+```nix
+# svc-b, 222222222222
+idr.mesh.peers."333333333333" = {
+  names = ["svc-a.internal"];
+  trust = ["ca"];
+};
+```
+
+The peer's trust bundle at `/etc/ssl/certs/ca-certificates.crt` includes the
+authority's certificate. The peer can read that certificate alone at
+`/run/idr-mesh/trust/<peer id>/ca.pem`.
+
+With `limitNames = true` (the default), the authority may sign only for names
+listed in the service's `certificates.<name>.names`. Adding a new name replaces
+the authority. The new name appears on the certificate once every peer relies
+on the new authority. Run `idr-mesh status` as root. It lists instances that
+still rely on the old authority under `holdouts`. Restart peers that read their
+trust only at startup. Existing names keep working throughout.
+
+Changing the passphrase also replaces the authority. Peers keep accepting the
+service during the change.
 
 ### Several clusters
 

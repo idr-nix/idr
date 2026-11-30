@@ -123,6 +123,7 @@ in {
           description = ''
             Module for the peer service to import, for a peer in this service's
             cluster: it declares this service as its peer, with the same PSK,
+            and trusts the certificates of `idr.mesh.tls`,
             so that the PSK is given once. The PSK must then be a secret
             source, which both services' machines read.
           '';
@@ -134,18 +135,89 @@ in {
               message = "idr.mesh.peers.${peer.name}.module of service ${cfg.id} needs its psk as a secret source, not a reference: the peer's machine reads it too.";
             }
           ];
-          idr.mesh.peers.${cfg.id}.psk = peer.config.psk;
+          idr.mesh.peers.${cfg.id} = {
+            psk = peer.config.psk;
+            # The peer accepts the certificates that this service issues.
+            trust = lib.mkIf (cfg.tls.caSecret != null) ["ca"];
+          };
         };
       }));
       default = {};
       description = "Permitted peer services, keyed by their twelve-digit lowercase hexadecimal service IDs. Each peer declares this service too, with the same PSK: by importing `peers.<id>.module`, or itself.";
     };
 
+    tls = {
+      caSecret = mkOption {
+        type = types.nullOr top.idr-lib.types.secret;
+        default = null;
+        example = lib.literalExpression "config.idr.secrets.valkey-ca";
+        description = ''
+          Runtime secret reference to a long random passphrase, which protects
+          the key of the service's certificate authority from its peers. With
+          it, the service's instances create an authority of their own, share
+          it as the value `ca`, and issue the service's `certificates`. Use
+          the same passphrase on every instance. A changed passphrase replaces
+          the authority, also while some instances still have the previous
+          one.
+        '';
+      };
+      certificates = mkOption {
+        type = types.attrsOf (types.submodule ({name, ...}: {
+          options = {
+            names = mkOption {
+              type = types.nonEmptyListOf types.nonEmptyStr;
+              example = ["valkey.internal"];
+              description = "Names and IP addresses that the certificate is for: those by which peers reach this service.";
+            };
+            days = mkOption {
+              type = top.idr-lib.types.atLeast 3;
+              default = 7;
+              description = "Days for which the certificate is valid. It is issued again each day.";
+            };
+            cert = mkOption {
+              type = types.str;
+              readOnly = true;
+              default = "/run/idr-mesh/tls/${name}.pem";
+              description = "Where the workload reads the certificate, followed by its chain.";
+            };
+            key = mkOption {
+              type = types.str;
+              readOnly = true;
+              default = "/run/idr-mesh/tls/${name}.key";
+              description = "Where the workload reads the certificate's private key.";
+            };
+          };
+        }));
+        default = {};
+        example = lib.literalExpression ''{ server.names = ["valkey.internal"]; }'';
+        description = "Certificates that the service's authority issues for the workload, by a name of lowercase letters, digits and dashes.";
+      };
+      limitNames = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          Whether the authority may sign only for the names of `certificates`,
+          so that a peer that trusts it accepts it for nothing else. A name
+          that the authority may not sign for replaces the authority.
+        '';
+      };
+      onRenew = mkOption {
+        type = types.enum ["reload" "restart" "none"];
+        default = "reload";
+        description = ''
+          What happens to the running workload when its certificates have
+          changed: `reload` for a unit with a reload command that reads them
+          again, `restart`, or `none` for a program that follows the files
+          by itself.
+        '';
+      };
+    };
+
     shared = mkOption {
       type = types.listOf sharedName;
       default = [];
       example = ["ca"];
-      description = "Names of JSON values that this service keeps in etcd for its instances and the peers that read them. Root on a machine with an instance proposes a value by moving a file to `/run/idr-mesh-shared/<unit>/<ipv6Prefix with dashes>-<id>/proposals/<name>.json`, as `{\"replaces\": <revision or null>, \"value\": ...}`. The workload reads the stored value as `/run/idr-mesh/shared/<id>/<name>.json`, as `{\"version\": 1, \"revision\": ..., \"value\": ...}`.";
+      description = "Names of JSON values that this service keeps in etcd for its instances and the peers that read them. Root on a machine with an instance proposes a value by moving a file to `/var/lib/idr-mesh/shared/<unit>/<ipv6Prefix with dashes>-<id>/proposals/<name>.json`, as `{\"replaces\": <revision or null>, \"value\": ...}`. The workload reads the stored value as `/run/idr-mesh/shared/<id>/<name>.json`, as `{\"version\": 1, \"revision\": ..., \"value\": ...}`.";
     };
 
     reloadOnShared = mkOption {
@@ -278,7 +350,18 @@ in {
       assertion = lib.allUnique names;
       message = "Each name in idr.mesh.peers can lead to only one peer.";
     }
+    {
+      assertion = cfg.tls.certificates == {} || cfg.tls.caSecret != null;
+      message = "idr.mesh.tls.certificates are issued only with idr.mesh.tls.caSecret.";
+    }
+    {
+      assertion = lib.all (name: builtins.match "[a-z0-9][a-z0-9-]{0,62}" name != null) (lib.attrNames cfg.tls.certificates);
+      message = "idr.mesh.tls.certificates are named with lowercase letters, digits and dashes.";
+    }
   ];
+
+  # The instances share their authority as the value ca.
+  config.idr.mesh.shared = lib.mkIf (cfg.tls.caSecret != null) ["ca"];
 
   # The publish link's unit exists whether or not ports are published, so
   # publishing never changes this unit.

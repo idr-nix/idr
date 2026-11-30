@@ -286,6 +286,18 @@ in
     types.secretOrSource = withSecretReference idr-lib idr-lib.types.secretSource;
 
     /**
+    # Type
+
+
+        types.atLeast :: Int -> OptionType
+
+
+    An integer no smaller than the given minimum, for a value that has a
+    lower bound but no upper one.
+    */
+    types.atLeast = minimum: lib.types.addCheck lib.types.int (n: n >= minimum) // {description = "integer of at least ${toString minimum}";};
+
+    /**
     A machine-local secret declaration. A reference aliases an existing
     runtime secret. A generated source can use such references as inputs at
     any depth, as in `idr.secrets-source` on machines and modular services.
@@ -614,6 +626,32 @@ in
       if lib.hasSuffix ".json" (toString sopsFile)
       then (lib.importJSON sopsFile).${key} or (throw "Certificate ${name}: ${toString sopsFile} has no ${key}; run idr-update-certs.")
       else throw "Certificate ${name}: domains can only be read from a JSON file, not ${toString sopsFile}.";
+
+    /**
+    The public certificate of a certificate authority of `idr.certs`, as a PEM
+    file in the store, for programs that connect to holders of certificates
+    that it signed. It changes when the authority is replaced, which restarts
+    a unit that names it at the next deployment. Reading it makes no machine a
+    recipient of the authority's key.
+
+    # Type
+
+        certificateAuthority :: String -> Path -> Path
+
+    # Arguments
+
+    name
+    : The authority's name, as in `idr.certs`
+
+    sopsFile
+    : The JSON SOPS file holding the authority
+    */
+    certificateAuthority = name: sopsFile: let
+      key = "${name}_ca_cert_unencrypted";
+    in
+      if lib.hasSuffix ".json" (toString sopsFile)
+      then builtins.toFile (lib.strings.sanitizeDerivationName "${name}-ca.pem") ((lib.importJSON sopsFile).${key} or (throw "Certificate ${name}: ${toString sopsFile} has no ${key}; it is no certificate authority, or idr-update-certs has not run."))
+      else throw "Certificate ${name}: its authority can only be read from a JSON file, not ${toString sopsFile}.";
 
     /**
     # Type

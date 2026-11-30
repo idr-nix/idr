@@ -56,7 +56,7 @@ in {
   };
   peer = {
     names = egress.domains;
-    trust = lib.optional (egress.tls != []) "envoy-ca";
+    trust = lib.optional (egress.tls != []) "ca";
   };
   assertions = [
     {

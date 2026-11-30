@@ -2,12 +2,13 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- netd's side of shared values. netd alone writes each workload's directory
--- below /run/idr-mesh-shared, as root, from the values the agent delivers and
+-- below /var/lib/idr-mesh/shared, as root, from the values the agent delivers and
 -- the workload's configuration. Below the directory of the workload's mesh and
 -- service ID, <prefix with dashes>-<id>:
 --
 -- \* values/<service id>/<name>.json, the values that the workload follows, of
 --   its own service and of the peers it reads;
+-- \* trust/<service id>/<name>.pem, the certificates of each trusted value alone;
 -- \* certs/ca-certificates.crt, the system's certificates followed by those of
 --   the values it trusts, with ca-bundle.crt linking to it;
 -- \* proposals, where root proposes values and the agent's group takes them.
@@ -38,6 +39,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy qualified as BL
+import Data.List (nub)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
@@ -314,6 +316,7 @@ ensure name service = do
   makeDirectory directory 0o750 group
   makeDirectory (valuesDirectory directory) 0o755 0
   makeDirectory (certsDirectory directory) 0o755 0
+  makeDirectory (trustDirectory directory) 0o755 0
   makeDirectory (proposalsDirectory directory) 0o770 group
   makeDirectory (reliedDirectory directory) 0o700 0
   makeDirectory (peersDirectory directory) 0o755 0
@@ -335,6 +338,19 @@ rebuild name service trusted = do
   let separated = if BS.null system || BC.last system == '\n' then system else system <> "\n"
   replace 0o644 (certs </> "ca-certificates.crt") (separated <> foldMap (foldMap T.encodeUtf8 . trustedCertificates) kept)
   pointTo (certs </> "ca-bundle.crt") "ca-certificates.crt"
+  -- Each value's certificates alone too, for a program that trusts one peer
+  -- for a connection rather than all of the bundle.
+  let alone = trustDirectory (home name service)
+      owners = nub (map trustedOwner kept)
+      ownerDirectory owner = alone </> T.unpack (serviceIdText owner)
+  present <- listIfPresent alone
+  forM_ present $ \entry -> unless (entry `elem` map (T.unpack . serviceIdText) owners) (removePathForcibly (alone </> entry))
+  forM_ owners $ \owner -> do
+    let files = [(T.unpack (trustedName t) <.> "pem", foldMap T.encodeUtf8 (trustedCertificates t)) | t <- kept, trustedOwner t == owner]
+    makeDirectory (ownerDirectory owner) 0o755 0
+    before <- listIfPresent (ownerDirectory owner)
+    forM_ before $ \entry -> unless (entry `elem` map fst files) (removePathForcibly (ownerDirectory owner </> entry))
+    forM_ files $ \(file, contents) -> replace 0o644 (ownerDirectory owner </> file) contents
   -- Last, as the start waits for the record: the bundle is then in place.
   writeRecord name service kept
 

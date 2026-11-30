@@ -46,7 +46,7 @@ top: {
   # inventory keys, including when a subservice has the empty name.
   collect = name: service:
     lib.optionalAttrs ((service.idr or {}) ? mesh) {
-      ${name} = {inherit (service.idr.mesh) id etcd peers publish internet shared reloadOnShared ipv4Placeholder units weight leases metricsFile;};
+      ${name} = {inherit (service.idr.mesh) id etcd peers publish internet shared reloadOnShared ipv4Placeholder units weight leases metricsFile tls;};
     }
     // lib.concatMapAttrs (child: collect (lib.concatStringsSep "-" (lib.filter (part: part != "") [name child]))) service.services;
   # Each PSK becomes a local secret: a source, or an alias of a reference.
@@ -137,6 +137,7 @@ in {
     (importApply ./publish.nix {inherit setupExe reloadStep meshServices;})
     (importApply ./link.nix {inherit setupExe meshServices;})
     (importApply ./shared.nix {inherit setupExe meshServices;})
+    (importApply ./tls.nix {inherit meshServices;})
     (importApply ./agent.nix {inherit meshExe meshEtcd;})
     (importApply ./psk.nix {inherit meshExe meshServices;})
     (importApply ./metrics.nix {inherit meshExe meshServices;})

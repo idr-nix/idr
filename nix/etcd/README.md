@@ -60,6 +60,66 @@ progress updates about every five seconds.
 Use [IDR secret references](../secrets/README.md) for certificates and private
 keys. `allowedIPs` controls access to the HTTPS client port.
 
+### Certificates from the cluster's own authority
+
+Declare a [certificate authority](../certs/README.md#certificate-authorities)
+in `idr.certs`. Set `ca = true` and list the members' endpoint names in
+`domains`. On each member, register the authority in `idr.certs-source`. Set
+`idr.etcd.clusters.<cluster>.instances.<member>.ca` to
+`config.idr.certs.<name>`. Omit `cert` and `certKey`.
+
+```nix
+# flake-module.nix
+idr.certs."etcd-${(lib.importJSON ./meta.json).id}" = {
+  sopsFile = ./etcd-ca.enc.json;
+  domains = ["etcd-alpha.example.com" "etcd-beta.example.com" "etcd-gamma.example.com"];
+  ca = true;
+};
+
+# nixos-module.nix
+idr.certs-source = [top.config.idr.certs."etcd-${(lib.importJSON ./meta.json).id}"];
+idr.etcd.clusters.main.instances.alpha.ca = config.idr.certs."etcd-${(lib.importJSON ./meta.json).id}";
+```
+
+Each member issues its own certificate for `publicHostname` and renews it
+daily without restarting. Set `certDays` to its validity in days (default 7,
+minimum 3).
+
+For each proxy and for `rbac`, set `caCert` to
+`top.config.idr.certs.<name>.caCert`.
+
+```nix
+caCert = top.config.idr.certs."etcd-${(lib.importJSON ./meta.json).id}".caCert;
+```
+
+Run `idr-update-certs` to replace the authority after `renewAfter` days (default
+90). Deploy to the members and to machines with proxies in any order or
+together. Members keep running. Each proxy restarts when you deploy to its
+machine and once more when every member has the new authority. Without a
+deployment, a proxy keeps working through `crossCertificates` replacements
+(default 4).
+
+Whenever `caCert` changes, proxies and the RBAC controller keep trusting the
+previous certificates until they can verify every endpoint with the new one
+alone.
+
+Set `idr.etcd.metrics.textfileDirectory` to the node exporter's textfile
+directory. Only root may write to it. Configure these alerts.
+
+- `idr_etcd_certificate_expiry_seconds - time() < 4 * 86400` means a member's
+  certificate expires in less than four days. With the default `certDays`, the
+  member has gone three days without issuing a certificate. Check its
+  `idr-etcd-tls-issue-<cluster>@<member>` and
+  `idr-etcd-tls-renew-<cluster>@<member>` units.
+- `idr_etcd_trust_cross_certificates >= 3` means a proxy can verify a member
+  only through three or more authority replacements. Deploy to the proxy's
+  machine.
+- `idr_etcd_trust_refused_endpoints > 0` means a proxy cannot verify a member
+  with any certificate it trusts. Deploy to the proxy's machine.
+- If `idr_etcd_trust_remembered > 0` holds for a day, a proxy still trusts a
+  replaced authority because a member still uses it. Deploy the new authority
+  to that member.
+
 Start the configured members to bootstrap the cluster. Changing `peers` does
 not update membership in an existing database; use etcd's
 [runtime membership operations](https://etcd.io/docs/v3.6/op-guide/runtime-configuration/)
@@ -108,8 +168,9 @@ A permission's `target` can be an exact key, a string with `prefix = true`, or
 `access` accepts `read`, `write`, or `readwrite` and defaults to `read`.
 
 Endpoint ports default to `2379`. An endpoint's optional `ip` adds a local hosts
-entry for its `domain`. Set `caCert` to a public CA file when the cluster uses a
-private CA; otherwise the controller uses system trust.
+entry for its `domain`. For a private authority, set `caCert` to its public
+certificate file. For an authority declared in `idr.certs`, use
+`top.config.idr.certs.<name>.caCert`. Omit `caCert` to use system trust.
 
 ### Local proxy
 

@@ -6,5 +6,5 @@ cradle:
       component: "lib:idr-common"
     - path: "mesh"
       component: "exe:idr-mesh"
-    - path: "envoy/ca"
-      component: "exe:idr-envoy-ca"
+    - path: "mesh/ca"
+      component: "exe:idr-mesh-ca"

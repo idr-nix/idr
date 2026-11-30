@@ -25,7 +25,8 @@ in {
             group = "root";
             mode = "0700";
           })
-          private;
+          # And the keys of the certificate authorities that services hold.
+          (private ++ ["/var/lib/idr-mesh-ca"]);
       };
     })
     {
@@ -76,7 +77,7 @@ in {
           RuntimeDirectory = ["idr-mesh-agent" "idr-mesh-addresses"];
           # Where root proposes workloads' shared values, in directories that
           # netd creates, writable for the agent's group.
-          ReadWritePaths = ["-/run/idr-mesh-shared"];
+          ReadWritePaths = ["-/var/lib/idr-mesh/shared"];
           RuntimeDirectoryMode = "0755";
           # Retained discovery snapshots keep peers usable while etcd is
           # unreachable, also across a stop and start of the agent.

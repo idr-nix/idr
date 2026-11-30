@@ -1,6 +1,7 @@
 use idr-common.nu [save-atomic]
 
-# "due" to issue, "domains" to only save the domains, or "current".
+# "due" to issue, "domains" to only save the domains, or "current". A
+# certificate authority is due like a certificate, and made here.
 def cert-state [cert_name: string, cert: record] {
   let sops_file = $cert.sopsFile
   if not ($sops_file | path exists) {
@@ -9,10 +10,16 @@ def cert-state [cert_name: string, cert: record] {
 
   let saved = open $sops_file
   let issue_date = $saved | get -o $"($cert_name)_issue_date_unencrypted" | default ""
-  if $issue_date == "" or ($issue_date | into datetime) + 30day <= (date now) {
+  let authority = ($saved | get -o $"($cert_name)_ca_cert_unencrypted") != null
+  # What was a certificate authority and is declared as a certificate, or the
+  # other way, is issued anew.
+  if $issue_date == "" or $authority != $cert.ca or ($issue_date | into datetime) + ($cert.renewAfter * 1day) <= (date now) {
     return "due"
   }
   let declared = $cert.domains | sort
+  if $cert.ca {
+    return (if ($saved | get -o $"($cert_name)_domains_unencrypted" | default [] | sort) == $declared { "current" } else { "due" })
+  }
   let domains = $saved | get -o $"($cert_name)_domains_unencrypted"
   if $domains != null {
     return (if ($domains | sort) == $declared { "current" } else { "due" })
@@ -31,18 +38,77 @@ def cert-domains [cert_name: string, sops_file: string] {
   | str replace "DNS:" ""
 }
 
-# Merges values into a SOPS file and stages it.
-def save-secrets [sops_file: string, values: record] {
+# Merges values into a SOPS file, removes the dropped ones, and stages it.
+def save-secrets [sops_file: string, values: record, drop: list<string> = []] {
   let secrets = if ($sops_file | path exists) {
     sops decrypt --output-type json $sops_file | from json
   } else { {} }
-  let encrypted = $secrets | merge $values | to json | sops encrypt --input-type json --filename-override $sops_file | complete
+  let encrypted = $secrets | merge $values | reject --optional ...$drop | to json | sops encrypt --input-type json --filename-override $sops_file | complete
   if $encrypted.exit_code != 0 {
     error make {msg: $"Could not encrypt ($sops_file): ($encrypted.stderr | str trim)"}
   }
   $encrypted.stdout | save-atomic $sops_file
 
   git add -- $sops_file
+}
+
+# What a certificate authority may sign for, as OpenSSL's nameConstraints:
+# the given names and addresses, and no address of a family that has none.
+def name-constraints [names: list<string>] {
+  let v4 = $names | where {|name| $name =~ '^[0-9]+(\.[0-9]+){3}$'}
+  let v6 = $names | where {|name| $name =~ ':'}
+  let dns = $names | where {|name| $name not-in $v4 and $name not-in $v6}
+  [
+    # A leading "*." for the names below a domain only, as a leading dot
+    # says; no dot at the end, which some verifiers refuse.
+    ...($dns | each {|name| $"permitted;DNS:($name | str replace --regex '^\*\.' '.' | str trim --right --char '.')"})
+    ...($v4 | each {|name| $"permitted;IP:($name)/255.255.255.255"})
+    ...($v6 | each {|name| $"permitted;IP:($name)/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"})
+    ...(if ($v4 | is-empty) { ["excluded;IP:0.0.0.0/0.0.0.0"] } else { [] })
+    ...(if ($v6 | is-empty) { ["excluded;IP:::/::"] } else { [] })
+    # Without a name, none: a name that no host has.
+    ...(if ($dns | is-empty) { ["permitted;DNS:none.invalid"] } else { [] })
+  ] | str join ","
+}
+
+# Makes a certificate authority and saves it: its key, and unencrypted its
+# certificate, which never expires. Those that hold the key replace what the
+# previous authority signed by themselves, so nothing of it is kept.
+def make-authority [cert_name: string, cert: record] {
+  let dir = mktemp --directory
+  [
+    "[req]"
+    "prompt = no"
+    "distinguished_name = name"
+    "x509_extensions = extensions"
+    "[name]"
+    # No two authorities share a name: a program that looks its trusted
+    # certificates up by name finds only one of those that do.
+    $"CN = ($cert_name | str substring 0..<27) (random uuid)"
+    "[extensions]"
+    "basicConstraints = critical, CA:TRUE"
+    "keyUsage = critical, keyCertSign, cRLSign"
+    "subjectKeyIdentifier = hash"
+    ...(if ($cert.domains | is-empty) { [] } else { [$"nameConstraints = critical, (name-constraints $cert.domains)"] })
+  ] | str join "\n" | save $"($dir)/config"
+  let made = do {
+    (openssl req -x509 -config $"($dir)/config" -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc
+      -not_after 99991231235959Z -keyout $"($dir)/key" -out $"($dir)/cert")
+  } | complete
+  let result = if $made.exit_code == 0 {
+    {cert: (open --raw $"($dir)/cert"), key: (open --raw $"($dir)/key")}
+  }
+  rm --recursive $dir
+  if $result == null {
+    error make {msg: $"Could not make certificate authority ($cert_name): ($made.stderr | str trim)"}
+  }
+  save-secrets $cert.sopsFile {
+    $"($cert_name)_ca_key": $result.key
+    $"($cert_name)_ca_cert_unencrypted": $result.cert
+    $"($cert_name)_issue_date_unencrypted": (date now | format date "%+")
+    $"($cert_name)_domains_unencrypted": $cert.domains
+  } [$"($cert_name)_cert" $"($cert_name)_cert_key" $"($cert_name)_cert_pem"]
+  print $"Certificate authority ($cert_name): made."
 }
 
 def account-exists [email: string] {
@@ -88,7 +154,7 @@ def save-cert [issued: record] {
     $"($cert_name)_issue_date_unencrypted": (date now | format date "%+")
     # Unencrypted, so that evaluation can read them.
     $"($cert_name)_domains_unencrypted": $cert.domains
-  }
+  } [$"($cert_name)_ca_key" $"($cert_name)_ca_cert_unencrypted"]
 }
 
 def main [...cert_names: string] {
@@ -120,7 +186,10 @@ def main [...cert_names: string] {
     save-secrets $cert.config.sopsFile {$"($cert.name)_domains_unencrypted": $cert.config.domains}
     print $"Certificate ($cert.name): saved its domains."
   }
-  let due_certs = $states | where state == "due"
+  for cert in ($states | where {|cert| $cert.config.ca and $cert.state == "due"}) {
+    make-authority $cert.name $cert.config
+  }
+  let due_certs = $states | where {|cert| not $cert.config.ca and $cert.state == "due"}
   if ($due_certs | is-empty) {
     return
   }

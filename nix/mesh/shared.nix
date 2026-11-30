@@ -1,4 +1,5 @@
-# Every mesh workload has a directory below /run/idr-mesh-shared, which netd
+# Every mesh workload has a directory below /var/lib/idr-mesh/shared, on disk
+# rather than in memory and emptied at boot, which netd
 # writes, for the values that its service shares, that it reads from peers, or
 # whose certificates it trusts. Before the workload starts, netd removes the
 # values that it no longer follows and the certificates that it no longer
@@ -21,7 +22,7 @@
   systemctl = lib.getExe' config.systemd.package "systemctl";
   bundle = "/etc/ssl/certs/ca-certificates.crt";
   # The files of the service's mesh and ID; see IDR.Mesh.Sharing.
-  directory = name: service: "/run/idr-mesh-shared/${name}/${lib.replaceStrings [":"] ["-"] service.ipv6Prefix}-${service.id}";
+  directory = name: service: "/var/lib/idr-mesh/shared/${name}/${lib.replaceStrings [":"] ["-"] service.ipv6Prefix}-${service.id}";
   # Steps that a workload's start needs leave a file here while they have
   # succeeded: its preparation, its DNS link, its publish link and its IPv4
   # placeholder, if it has one. The workload's start reads them first, so
@@ -30,13 +31,22 @@
   # drains while a link is down. Its namespace needs no file: the workload
   # already joins it.
   steps = "/run/idr-mesh-steps";
-  stepFiles = service: ["prepared" "dns-link" "publish"] ++ lib.optional service.ipv4Placeholder "ipv4";
+  stepFiles = service: ["prepared" "dns-link" "publish"] ++ lib.optional service.ipv4Placeholder "ipv4" ++ lib.optional (service.tls.caSecret != null) "tls";
   marked = step: "${pkgs.coreutils}/bin/install -D --mode=0644 /dev/null ${steps}/%i/${step}";
   unmarked = step: "${pkgs.coreutils}/bin/rm --force ${steps}/%i/${step}";
 in {
   config = lib.mkIf cfg.enable {
     systemd.tmpfiles.rules =
-      ["d /run/idr-mesh-shared 0755 root root -" "d ${steps} 0755 root root -"]
+      # Root writes a value to propose in drafts, on the same filesystem as
+      # where it then moves it. Services keep the keys of their certificate
+      # authorities across boots.
+      [
+        "d /var/lib/idr-mesh 0755 root root -"
+        "d /var/lib/idr-mesh/shared 0755 root root -"
+        "d /var/lib/idr-mesh/drafts 0700 root root -"
+        "d /var/lib/idr-mesh-ca 0700 root root -"
+        "d ${steps} 0755 root root -"
+      ]
       ++ map (name: "d ${steps}/${name} 0755 root root -") (lib.attrNames meshServices);
     systemd.services =
       lib.concatMapAttrs (name: service:
@@ -70,12 +80,48 @@ in {
               "${lib.optionalString (service.leases == []) "-"}${directory name service}/leases:/run/idr-mesh/leases"
               "${directory name service}/certs:/etc/ssl/certs"
               "${directory name service}/certs:/etc/pki/tls/certs"
+              "-${directory name service}/trust:/run/idr-mesh/trust"
               "${steps}/${name}:/run/idr-mesh/steps"
             ];
           };
         }))
       meshServices
       // {
+        # What the mesh writes for workloads is as short-lived as files in
+        # /run, without taking memory: removed once at each boot, before
+        # anything is written there, and never at a deployment or while a
+        # workload has its namespace. /run is new
+        # at each boot, so the file there says that it was done.
+        idr-mesh-clear = {
+          description = "Remove the mesh's files of the previous boot";
+          wantedBy = ["sysinit.target"];
+          after = ["local-fs.target"];
+          before = ["systemd-tmpfiles-setup.service" "sysinit.target" "shutdown.target"];
+          conflicts = ["shutdown.target"];
+          unitConfig = {
+            DefaultDependencies = false;
+            ConditionPathExists = "!/run/idr-mesh-cleared";
+            # Never under workloads: a machine that runs some when this unit
+            # first arrives, by a deployment, is left alone until it boots.
+            ConditionPathExistsGlob = "!/run/idr-mesh-netns/*";
+            # Also when the directory is a filesystem of its own.
+            RequiresMountsFor = "/var/lib/idr-mesh";
+          };
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            ExecStart = [
+              "${pkgs.coreutils}/bin/install --directory --mode=0755 /var/lib/idr-mesh"
+              # What is in it, not the directory, which may be a mount.
+              "${pkgs.findutils}/bin/find /var/lib/idr-mesh -mindepth 1 -delete"
+              # Itself, as when the mesh is first enabled on a running machine,
+              # where the directories were made before this ran.
+              "${pkgs.coreutils}/bin/install --directory --mode=0755 /var/lib/idr-mesh /var/lib/idr-mesh/shared"
+              "${pkgs.coreutils}/bin/install --directory --mode=0700 /var/lib/idr-mesh/drafts"
+              "${pkgs.coreutils}/bin/touch /run/idr-mesh-cleared"
+            ];
+          };
+        };
         # Run on the host, apart from the workload's environment and sandbox,
         # before each start of the workload: no RemainAfterExit, so a start
         # always runs it again. netd removes the values that the workload no

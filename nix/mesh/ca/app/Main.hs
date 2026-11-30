@@ -1,7 +1,7 @@
 module Main (main) where
 
 import IDR.Common.Process (limitDescriptors)
-import IDR.Envoy.CA.Run (certificates, report)
+import IDR.Mesh.CA.Run (certificates, report)
 import System.Environment (getArgs)
 import System.Exit (die)
 
@@ -11,4 +11,4 @@ main = do
   getArgs >>= \arguments -> case arguments of
     ["certificates", directory] -> certificates directory
     ["report", directory] -> report directory
-    _ -> die "Usage: idr-envoy-ca certificates|report DIRECTORY"
+    _ -> die "Usage: idr-mesh-ca certificates|report DIRECTORY"

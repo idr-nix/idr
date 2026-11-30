@@ -1,0 +1,22 @@
+{
+	"etcd-ca_ca_key": "ENC[AES256_GCM,data:1awRtr2PFPCeLeq3vHqWVkXmSK9wrjSx2GiZbKNIwqolcAFihFdvIq5cOly7vdPF10NGPNU8aRPgxGuJkjK5oK4Mpsl8ZKrUFVZrEQizwlRHx48Nti6xJ5Ixtg5a8ogYshiiBqO+8O/xWdtBBmS4wMH4gnA2KtzrJYCmQ2l9wYhli8RpuB7xbQwK3Cz99kQlqSF1bZU524DGwfPzDsMO6tBS/2re2oWk9Ha6lUd7OPihsIySVAiSdlYrhNpYf0B/KKVk6bHWJUnrFxJhgxM8uoD/ouCSAXOwMgxXsdTSyVw13wbauz/Ehbi3GBgq353YQw==,iv:5xWOrlTmn9RbjSXbzg0ZsAF8LQeD26yB4HGfU0Ahe10=,tag:c0z8sTMTA94xcvk80rL4LQ==,type:str]",
+	"etcd-ca_ca_cert_unencrypted": "-----BEGIN CERTIFICATE-----\nMIICTDCCAfGgAwIBAgIUV/TkXyw3+bYCoZOpZwgUq6dMXhQwCgYIKoZIzj0EAwIw\nNzE1MDMGA1UEAwwsZXRjZC1jYSA5ZmUwODVjYS03ZGRlLTQ3YWEtYjZhZC1iZDY2\nYzk5YTU3OGIwIBcNMjYxMTMwMTEyMjE5WhgPOTk5OTEyMzEyMzU5NTlaMDcxNTAz\nBgNVBAMMLGV0Y2QtY2EgOWZlMDg1Y2EtN2RkZS00N2FhLWI2YWQtYmQ2NmM5OWE1\nNzhiMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE75emFE4ACzVn7+ois3PIeabG\nz5NH5ESoMp56P1jWpC8fKjoR8jZi1nIkg8gOHFEkHY8cpsc7eZCPqs7UoLZv4qOB\n2DCB1TAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQU\nPdzTKcRfi+xBrZXaLN0yeQEtvVAwgZIGA1UdHgEB/wSBhzCBhKBQMBmCF2V0Y2Qt\nYWxwaGEuZXhhbXBsZS50ZXN0MBiCFmV0Y2QtYmV0YS5leGFtcGxlLnRlc3QwGYIX\nZXRjZC1nYW1tYS5leGFtcGxlLnRlc3ShMDAKhwgAAAAAAAAAADAihyAAAAAAAAAA\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAKBggqhkjOPQQDAgNJADBGAiEAha60\nANPADXqif9AArrWUF5M5yoaKX2Vd6MPqK6ylrwMCIQCFZBkSdkYkxXbnX8zbzneW\nP1jBZ0KIymyDQQM5dKnryQ==\n-----END CERTIFICATE-----\n",
+	"etcd-ca_issue_date_unencrypted": "2026-11-30T11:22:19.585792579+00:00",
+	"etcd-ca_domains_unencrypted": [
+		"etcd-alpha.example.test",
+		"etcd-beta.example.test",
+		"etcd-gamma.example.test"
+	],
+	"sops": {
+		"age": [
+			{
+				"enc": "-----BEGIN AGE ENCRYPTED FILE-----\nYWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBudmd0RVJyVjNKWkRITmhC\nWkhTZHVNMlJpMUY0N2V5Uzh6eTIxbFdQM3pjCkV3UERMZDNtV0dEblpJS0NPQXFL\nNExiaEtaSmxVZ2tKeUlDS3JqTmdtMEEKLS0tIGJzL3ZyWUN5b2FSVFhHVUd6ZHBE\nd1dFZnZEOFdrTWd6NHo1TlUrV0V6U3cKKrxdIDZ/NiX4Jx281SnzoukyovdMhgJF\nDVaS7TyIj4hk+2/mFaY8yHZSaZWYVkTo74Jp9hA3aIwIxMHJTFRdpQ==\n-----END AGE ENCRYPTED FILE-----\n",
+				"recipient": "age14d3809cnn99cdr77jfqxwgnf93s9fl7ukg9dgswrwhgq5ntmya4qc9gj0w"
+			}
+		],
+		"lastmodified": "2026-11-30T11:22:19Z",
+		"mac": "ENC[AES256_GCM,data:WcFnnNmLaipYgxJtqsLIgIpL1B2LytHCgM4zMKYH8xHOSWBvWE7Sxw9paZ3SgzX5S3hMMWBoRual69Hu4/3y6G0y4r59pzo50ztSTPjj7tR7pPdC03uyVVczyXem5zmCgz8yRN8B6niea43kPI/CbHshGMBpG4rJiffEPILPMnM=,iv:ftuGwr9Q05nlusgFYs5zXovLNUZRBRt+5MbSCdF4Jvo=,tag:b/+LrTnkyLAAY2h4Qae57Q==,type:str]",
+		"unencrypted_suffix": "_unencrypted",
+		"version": "3.13.3"
+	}
+}

@@ -8,11 +8,11 @@
   haskellPackages = callPackage ../../haskell/package-set.nix {};
 in
   haskellPackages.mkDerivation {
-    pname = "idr-envoy-ca";
+    pname = "idr-mesh-ca";
     version = "0.1.0.0";
     src = lib.fileset.toSource {
       root = ./.;
-      fileset = lib.fileset.unions [./app ./src ./Setup.hs ./idr-envoy-ca.cabal];
+      fileset = lib.fileset.unions [./app ./src ./Setup.hs ./idr-mesh-ca.cabal];
     };
     isExecutable = true;
     isLibrary = false;
@@ -22,7 +22,7 @@ in
     enableLibraryProfiling = false;
     installPhase = ''
       runHook preInstall
-      install -Dm755 dist/build/idr-envoy-ca/idr-envoy-ca "$out/bin/idr-envoy-ca"
+      install -Dm755 dist/build/idr-mesh-ca/idr-mesh-ca "$out/bin/idr-mesh-ca"
       runHook postInstall
     '';
     setupHaskellDepends = [haskellPackages.idr-agda-setup];
@@ -40,10 +40,10 @@ in
     ];
     executableToolDepends = [makeWrapper (lib.getBin buildPackages.haskellPackages.Agda)];
     postInstall = ''
-      wrapProgram "$out/bin/idr-envoy-ca" --prefix PATH : ${lib.makeBinPath [openssl]}
+      wrapProgram "$out/bin/idr-mesh-ca" --prefix PATH : ${lib.makeBinPath [openssl]}
     '';
-    description = "The CA that an Envoy egress's instances share";
+    description = "The CA that a mesh service's instances share";
     license = lib.licenses.mit;
     platforms = lib.platforms.linux;
-    mainProgram = "idr-envoy-ca";
+    mainProgram = "idr-mesh-ca";
   }

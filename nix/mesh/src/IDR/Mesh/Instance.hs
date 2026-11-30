@@ -26,9 +26,9 @@ import Data.Aeson
 import Data.Aeson.Types (Parser, parseEither)
 import Data.ByteString (ByteString)
 import Data.ByteString.Lazy qualified as BL
+import Data.Either (isRight)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Either (isRight)
 import Data.Maybe (isJust)
 import Data.Set (Set)
 import Data.Text (Text)

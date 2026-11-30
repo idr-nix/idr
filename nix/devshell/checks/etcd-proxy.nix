@@ -1,12 +1,38 @@
 top: {lib, ...}: {
-  perSystem = {pkgs, ...}: {
+  perSystem = {pkgs, ...}: let
+    # The members issue their certificates with an authority that
+    # idr-update-certs made; the second file holds the one that replaced it.
+    trust = top.idr-lib.certificateAuthority "etcd-ca" ./fixtures/etcd/authority.enc.json;
+    replacedTrust = top.idr-lib.certificateAuthority "etcd-ca" ./fixtures/etcd/authority-replaced.enc.json;
+    replaced.configuration.idr.certs-source.etcd-ca = lib.mkForce ./fixtures/etcd/authority-replaced.enc.json;
+  in {
     checks.etcd-proxy = pkgs.testers.runNixOSTest {
-      imports = [(lib.modules.importApply ./etcd-auth-fixture.nix {inherit top;})];
+      imports = [
+        (lib.modules.importApply ./etcd-auth-fixture.nix {
+          inherit top;
+          authority = true;
+        })
+      ];
       name = "etcd-proxy";
-      nodes.alpha.systemd.services."idr-etcd-main@alpha".environment.ETCD_AUTH_TOKEN_TTL = "15";
-      nodes.beta.systemd.services."idr-etcd-main@beta".environment.ETCD_AUTH_TOKEN_TTL = "15";
-      nodes.gamma.systemd.services."idr-etcd-main@gamma".environment.ETCD_AUTH_TOKEN_TTL = "15";
+      nodes.alpha = {
+        idr.etcd.metrics.textfileDirectory = "/run/etcd-test-metrics";
+        systemd.tmpfiles.rules = ["d /run/etcd-test-metrics 0755 root root -"];
+        systemd.services."idr-etcd-main@alpha".environment.ETCD_AUTH_TOKEN_TTL = "15";
+        specialisation = {inherit replaced;};
+      };
+      nodes.beta = {
+        systemd.services."idr-etcd-main@beta".environment.ETCD_AUTH_TOKEN_TTL = "15";
+        specialisation = {inherit replaced;};
+      };
+      nodes.gamma = {
+        systemd.services."idr-etcd-main@gamma".environment.ETCD_AUTH_TOKEN_TTL = "15";
+        specialisation = {inherit replaced;};
+      };
       nodes.proxy = {
+        environment.systemPackages = [pkgs.openssl];
+        idr.etcd.metrics.textfileDirectory = "/run/etcd-test-metrics";
+        systemd.tmpfiles.rules = ["d /run/etcd-test-metrics 0755 root root -"];
+        specialisation.replaced.configuration.idr.etcd.proxy.application.caCert = lib.mkForce replacedTrust;
         idr.etcd.proxy.application = {
           endpoints = [
             {
@@ -22,7 +48,7 @@ top: {lib, ...}: {
               ip = "192.168.1.3";
             }
           ];
-          caCert = ./fixtures/etcd/ca.pem;
+          caCert = trust;
         };
       };
       testScript = ''
@@ -54,6 +80,77 @@ top: {lib, ...}: {
             assert proxy.succeed(application + "get /application/proxy --print-value-only").strip() == "via-local-proxy"
             proxy.fail(local + "get /application/proxy")
             proxy.fail(application + "put /outside-application denied")
+
+        with subtest("replace the cluster's certificate authority on members and clients in any order"):
+            first, second = "${trust}", "${replacedTrust}"
+            switch = "/run/current-system/specialisation/replaced/bin/switch-to-configuration test"
+            members = [("alpha", alpha), ("beta", beta), ("gamma", gamma)]
+            remembered = "/var/lib/idr-etcd-trust/idr-etcd-proxy-application/remembered.pem"
+            settle = "systemctl start idr-etcd-trust-proxy-application.service"
+            read = application + "get /application/proxy --print-value-only | grep -Fx via-local-proxy"
+
+            def health(authority):
+                # A new connection to every member, trusting that authority alone.
+                return f"ETCDCTL_CACERT={authority} etcdctl --user=root:public-test-root endpoint health"
+
+            def main_pid(machine, unit):
+                return machine.succeed(f"systemctl show {unit} --property=MainPID --value").strip()
+
+            running = {name: main_pid(machine, f"idr-etcd-main@{name}.service") for name, machine in members}
+            proxy.succeed(health(first))
+            proxy.fail(health(second))
+            # Each member issued its certificate itself, for a week.
+            served = "openssl s_client -connect etcd-alpha.example.test:2379 </dev/null 2>/dev/null | openssl x509 -noout -checkend {}"
+            proxy.succeed(served.format(6 * 86400))
+            proxy.fail(served.format(8 * 86400))
+            expiry = float(alpha.succeed("grep -oP 'idr_etcd_certificate_expiry_seconds\\{member=\"main@alpha\"\\} \\K[0-9]+' '/run/etcd-test-metrics/idr-etcd-tls-main@alpha.prom'"))
+            assert 6 * 86400 < expiry - time.time() < 8 * 86400, expiry
+
+            # Two members first: clients that trust the replaced authority
+            # still reach them, through its signature on the new one.
+            for name, machine in members[:2]:
+                machine.succeed(switch, timeout=180)
+            proxy.wait_until_succeeds(health(first), timeout=60)
+            proxy.fail(health(second))
+            # The client says through how many replacements it accepts them.
+            proxy.succeed(settle)
+            assert 'idr_etcd_trust_cross_certificates{client="idr-etcd-proxy-application.service"} 1' in proxy.succeed("cat /run/etcd-test-metrics/idr-etcd-trust-application.prom")
+            proxy.succeed(read)
+
+            # Then the client, which goes on trusting what the third member
+            # still has.
+            proxy.succeed(switch, timeout=180)
+            proxy.wait_until_succeeds(read, timeout=60)
+            proxy.succeed(f"test -s {remembered}", settle, f"test -s {remembered}")
+            # It says so: one authority remembered, and none needed between
+            # it and what a member serves.
+            metrics = proxy.succeed("cat /run/etcd-test-metrics/idr-etcd-trust-application.prom")
+            assert 'idr_etcd_trust_remembered{client="idr-etcd-proxy-application.service"} 1' in metrics, metrics
+            assert 'idr_etcd_trust_cross_certificates{client="idr-etcd-proxy-application.service"} 0' in metrics, metrics
+            assert 'idr_etcd_trust_refused_endpoints{client="idr-etcd-proxy-application.service"} 0' in metrics, metrics
+            # The proxy itself accepts the third member: started with the others out
+            # of reach, it serves through that one alone.
+            away = ["192.168.1.1/32", "192.168.1.2/32"]
+            proxy.succeed(*[f"ip route add unreachable {address}" for address in away])
+            proxy.succeed("systemctl restart idr-etcd-proxy-application.service")
+            try:
+                proxy.wait_until_succeeds(read, timeout=90)
+            finally:
+                proxy.succeed(*[f"ip route del unreachable {address}" for address in away])
+            proxy.wait_until_succeeds(read, timeout=60)
+            restarted = main_pid(proxy, "idr-etcd-proxy-application.service")
+
+            # Once the last member has it too, the client forgets the
+            # replaced authority and restarts with the new one alone.
+            gamma.succeed(switch, timeout=180)
+            proxy.wait_until_succeeds(health(second), timeout=60)
+            proxy.succeed(settle, f"test ! -e {remembered}")
+            proxy.succeed(f"cmp /var/lib/idr-etcd-trust/idr-etcd-proxy-application/trust.pem {second}")
+            proxy.wait_until_succeeds(read, timeout=60)
+            assert main_pid(proxy, "idr-etcd-proxy-application.service") != restarted
+            # No member restarted for any of it.
+            for name, machine in members:
+                assert main_pid(machine, f"idr-etcd-main@{name}.service") == running[name], name
 
         with subtest("authorize serializable reads after an authorized caller warms the proxy"):
             query = "get /application/ --prefix --print-value-only"

@@ -1,4 +1,9 @@
-{top}: {lib, ...}: let
+# With `authority`, the members issue their certificates themselves with a
+# certificate authority that idr-update-certs made, and the clients trust it.
+{
+  top,
+  authority ? false,
+}: {lib, ...}: let
   members = ["alpha" "beta" "gamma"];
   addresses = {
     alpha = "192.168.1.1";
@@ -11,8 +16,14 @@
     gamma = "2001:db8:1::3";
   };
   publicKeys = builtins.fromJSON (builtins.readFile ./fixtures/etcd/wireguard-public-keys.json);
+  trust =
+    if authority
+    then top.idr-lib.certificateAuthority "etcd-ca" ./fixtures/etcd/authority.enc.json
+    else ./fixtures/etcd/ca.pem;
 in {
   imports = [top.self.modules.nixosTest.disk-storage];
+
+  _module.args.etcdTrust = trust;
 
   globalTimeout = 15 * 60;
   defaults = {
@@ -20,7 +31,7 @@ in {
     pkgs,
     ...
   }: {
-    imports = with top.self.modules.nixos; [sops secrets etcd];
+    imports = with top.self.modules.nixos; [sops secrets certs etcd];
     _module.args.inputs = top.inputs;
     virtualisation = {
       cores = 1;
@@ -73,7 +84,7 @@ in {
     environment.systemPackages = [pkgs.etcd pkgs.jq pkgs.wireguard-tools];
     environment.sessionVariables = {
       # CLI trust is explicit, so services must honor their own caCert options.
-      ETCDCTL_CACERT = "${./fixtures/etcd/ca.pem}";
+      ETCDCTL_CACERT = "${trust}";
       ETCDCTL_ENDPOINTS = lib.concatMapStringsSep "," (name: "https://etcd-${name}.example.test:2379") members;
       ETCDCTL_DIAL_TIMEOUT = "2s";
       ETCDCTL_COMMAND_TIMEOUT = "5s";
@@ -119,6 +130,7 @@ in {
       fsType = "ext4";
       autoFormat = true;
     };
+    idr.certs-source = lib.mkIf authority {etcd-ca = ./fixtures/etcd/authority.enc.json;};
     idr.secrets-source = lib.genAttrs secrets (_: {
       sopsFile = ./fixtures/etcd/initial.enc.json;
       format = "json";
@@ -144,8 +156,9 @@ in {
       };
       clusters.main.instances.${name} = {
         dataDir = "/p1/etcd-${name}";
-        cert = config.idr.secrets."${name}-cert";
-        certKey = config.idr.secrets."${name}-cert-key";
+        ca = lib.mkIf authority config.idr.certs.etcd-ca;
+        cert = lib.mkIf (!authority) config.idr.secrets."${name}-cert";
+        certKey = lib.mkIf (!authority) config.idr.secrets."${name}-cert-key";
         clusterToken = "public-documentation-test";
         publicHostname = "etcd-${name}.example.test";
         allowedIPs = ["192.168.1.0/24"];

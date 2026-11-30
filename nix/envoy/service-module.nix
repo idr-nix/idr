@@ -781,16 +781,16 @@ top: {
   # The CA and the certificates that this service issues, readable by root
   # only, for its current mesh and service ID. No runtime directory's name
   # leads there.
-  issuing = "/run/idr-envoy/ca/${unit}/${identity}";
+  issuing = "/var/lib/idr-mesh-ca/envoy/${unit}/${identity}";
   # Where root proposes the shared CA, and where netd keeps it.
-  proposal = "/run/idr-mesh-shared/${unit}/${identity}/proposals/envoy-ca.json";
-  sharedCa = "/run/idr-mesh-shared/${unit}/${identity}/values/${config.idr.mesh.id}/envoy-ca.json";
-  # The CAs that every instance and application reporting on envoy-ca rely on.
-  reliedCa = "/run/idr-mesh-shared/${unit}/${identity}/relied/envoy-ca.json";
+  proposal = "/var/lib/idr-mesh/shared/${unit}/${identity}/proposals/ca.json";
+  sharedCa = "/var/lib/idr-mesh/shared/${unit}/${identity}/values/${config.idr.mesh.id}/ca.json";
+  # The CAs that every instance and application reporting on ca rely on.
+  reliedCa = "/var/lib/idr-mesh/shared/${unit}/${identity}/relied/ca.json";
   domains = lib.unique cfg.issued;
   # Envoy's certificates, for whatever ID, so that a reload finds them
   # also before the mesh has prepared a new one.
-  issuedDirectory = "/run/idr-envoy/issued/${unit}";
+  issuedDirectory = "/var/lib/idr-mesh/envoy/issued/${unit}";
   issuedFile = domain: "${issuedDirectory}/${hashed domain}.pem";
   # Each file in a directory of its own, which Envoy watches: a change to one
   # makes Envoy read no other.
@@ -861,7 +861,7 @@ top: {
 
   supervisor = lib.getExe (pkgs.callPackage ./supervisor {});
   # Issues the certificates of a service with caSecret, as root.
-  ca = lib.getExe (pkgs.callPackage ./ca {});
+  ca = lib.getExe (pkgs.callPackage ../mesh/ca {});
   files =
     {
       "envoy.json" = let
@@ -904,14 +904,18 @@ top: {
         current = sharedCa;
         relied = reliedCa;
         inherit proposal;
+        drafts = "/var/lib/idr-mesh/drafts";
         # The mesh's command, by the path that its NixOS module keeps.
         mesh = "/etc/idr-mesh/bin/idr-mesh";
         state = issuing;
         inherit issuedDirectory;
+        # Without a limit: an egress signs for whatever domains its
+        # applications have.
         issued =
           map (domain: {
-            inherit domain;
-            file = issuedFile domain;
+            label = hashed domain;
+            names = [domain];
+            combined = issuedFile domain;
           })
           domains;
       };
@@ -1145,6 +1149,10 @@ in {
           message = "idr.envoy issues certificates, such as for egress TLS domains, only with idr.envoy.caSecret.";
         }
         {
+          assertion = cfg.caSecret == null || config.idr.mesh.tls.caSecret == null;
+          message = "idr.envoy.caSecret and idr.mesh.tls.caSecret both keep the service's shared CA; use one of them.";
+        }
+        {
           assertion = cfg.caSecret == null || config.idr.mesh.reloadOnShared;
           message = "idr.envoy.caSecret needs idr.mesh.reloadOnShared, so that Envoy issues certificates again when the shared CA changes.";
         }
@@ -1159,7 +1167,7 @@ in {
       ];
 
       # Each issued certificate and its key in one file, which root writes and
-      # renews in place. The instances share the CA as the value envoy-ca.
+      # renews in place. The instances share the CA as the value ca.
       # Without a CA, the assertion above tells why none is issued.
       idr.envoy.resources.secrets = lib.mkIf (cfg.caSecret != null) (
         map (domain: let
@@ -1173,7 +1181,7 @@ in {
         })
         domains
       );
-      idr.mesh.shared = lib.mkIf (cfg.caSecret != null) ["envoy-ca"];
+      idr.mesh.shared = lib.mkIf (cfg.caSecret != null) ["ca"];
 
       # Plain HTTP is redirected to HTTPS, except for domains that have a
       # virtual host of their own in the http route table.

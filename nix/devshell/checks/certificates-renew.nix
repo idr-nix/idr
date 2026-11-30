@@ -33,7 +33,7 @@ top: {lib, ...}: {
                 + shlex.quote(json.dumps(timestamp))
             )
 
-        with subtest("leave certificates younger than thirty days untouched"):
+        with subtest("leave certificates younger than the days to renew untouched"):
             set_issue_age(29)
             operator("sha256sum nix/role/tls/certs.enc.yaml > /tmp/recent-cert.sha256")
             operator(update)
@@ -77,6 +77,62 @@ top: {lib, ...}: {
             changed = decrypt("nix/role/tls/certs.enc.yaml")
             assert changed["tls-first_cert"] != renewed["tls-first_cert"]
             assert changed["tls-first_domains_unencrypted"] == ["first.example.test"]
+
+        authority = "nix/role/tls/authority.enc.json"
+        update_authority = "direnv exec . idr-update-certs tls-authority"
+
+        def authority_age(days):
+            timestamp = operator("date -u -d '" + str(days) + " days ago' --iso-8601=seconds").strip()
+            operator(
+                "direnv exec . sops set " + authority + " "
+                + shlex.quote('["tls-authority_issue_date_unencrypted"]') + " "
+                + shlex.quote(json.dumps(timestamp))
+            )
+
+        def authority_text(certificate):
+            machine.succeed("printf %s " + shlex.quote(certificate) + " > /tmp/authority.pem")
+            return machine.succeed("openssl x509 -noout -enddate -ext basicConstraints,nameConstraints -in /tmp/authority.pem")
+
+        with subtest("make a certificate authority that never expires, without an ACME account"):
+            operator(update_authority)
+            # Its certificate is readable without decrypting, its key is not.
+            made = json.loads(operator("cat " + authority))
+            assert made["tls-authority_ca_key"].startswith("ENC["), "the authority's key is not encrypted"
+            text = authority_text(made["tls-authority_ca_cert_unencrypted"])
+            assert "notAfter=Dec 31 23:59:59 9999 GMT" in text and "CA:TRUE" in text, text
+            assert "DNS:internal.example.test" in text and "IP:192.0.2.1/255.255.255.255" in text, text
+            # A certificate that it signs, for a name that it may sign for and
+            # for one that it may not.
+            operator(
+                "bash -euo pipefail -c "
+                + shlex.quote(
+                    'SOPS_AGE_KEY_FILE="$HOME/.config/idr/operator.age" sops decrypt --extract '
+                    + """'["tls-authority_ca_key"]' """ + authority + " > /tmp/authority.key"
+                )
+            )
+            for name in ["internal.example.test", "other.example.test"]:
+                machine.succeed(
+                    "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 1"
+                    " -CA /tmp/authority.pem -CAkey /tmp/authority.key"
+                    f" -subj /CN={name} -addext subjectAltName=DNS:{name}"
+                    f" -addext basicConstraints=critical,CA:FALSE -keyout /dev/null -out /tmp/{name}.pem"
+                )
+            machine.succeed("openssl verify -CAfile /tmp/authority.pem /tmp/internal.example.test.pem")
+            machine.fail("openssl verify -CAfile /tmp/authority.pem /tmp/other.example.test.pem")
+            machine.succeed("rm /tmp/authority.key")
+
+        with subtest("replace a certificate authority after its own days to renew"):
+            authority_age(89)
+            operator("direnv exec . sha256sum " + authority + " > /tmp/authority.sha256")
+            operator(update_authority)
+            operator("sha256sum --check /tmp/authority.sha256")
+            authority_age(90)
+            operator(update_authority)
+            replaced = json.loads(operator("cat " + authority))
+            assert replaced["tls-authority_ca_cert_unencrypted"] != made["tls-authority_ca_cert_unencrypted"]
+            operator("direnv exec . sha256sum " + authority + " > /tmp/authority.sha256")
+            operator(update_authority)
+            operator("sha256sum --check /tmp/authority.sha256")
       '';
     };
   };

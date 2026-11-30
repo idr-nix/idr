@@ -21,7 +21,6 @@ top: {lib, ...}: {
       };
     }
     // lib.optionalAttrs (builtins.elem system ["x86_64-linux" "aarch64-linux"]) {
-      packages.idr-envoy-ca = pkgs.callPackage ./ca {};
       packages.idr-envoy-supervisor = pkgs.callPackage ./supervisor {};
     };
 

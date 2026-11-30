@@ -283,6 +283,9 @@ top: {lib, ...}: {
               alpha_invocation = invocation(alpha, "app")
               # As after netd exits while idle.
               beta.succeed("systemctl stop idr-mesh-netd.service")
+              # What the mesh wrote for workloads goes at a boot; the keys of
+              # services' CAs stay.
+              beta.succeed("touch /var/lib/idr-mesh/drafts/left-over /var/lib/idr-mesh-ca/kept")
               beta.reboot()
               beta.wait_for_shutdown()
               beta.start()
@@ -290,6 +293,7 @@ top: {lib, ...}: {
                   beta.wait_for_unit(f"{name}.service")
                   wait_registered(beta, name)
               wait_records(4, previous_keys, timeout=90)
+              beta.succeed("test ! -e /var/lib/idr-mesh/drafts/left-over", "test -e /var/lib/idr-mesh-ca/kept", "test -d /var/lib/idr-mesh/shared")
               assert "Failed with result" not in beta.succeed("journalctl -b -1 -o cat -u 'idr-mesh-netns@*'")
               current_beta = registration(beta)
               expect_dns(alpha, "333333333333", [registration(alpha, "replica")["address"], current_beta["address"]])
@@ -496,6 +500,8 @@ top: {lib, ...}: {
           with subtest("remove the mesh from a machine without failing the switch"):
               # As after netd exits while idle.
               beta.succeed("systemctl stop idr-mesh-netd.service")
+              # What the mesh wrote for workloads goes at a boot; the keys of
+              # services' CAs stay.
               deploy(beta, "no-mesh")
               beta.fail("systemctl list-units --failed --plain --no-legend | grep -F idr-mesh")
         '';

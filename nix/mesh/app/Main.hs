@@ -72,6 +72,8 @@ ctl =
         send Netd.Apply,
       subcommand "prepare" "Remove a starting workload's outdated shared values and trusted certificates" $
         Shared.prepareWorkload <$> service,
+      subcommand "ensure" "Create a workload's directories of shared values and trusted certificates, without waiting for any" $
+        Netd.request . Netd.Prepare <$> service,
       subcommand "refresh" "Apply the configuration and system certificates to workloads' shared values and trust bundles" $
         -- Every workload in turn, each after its other work.
         pure (Netd.requestWithin 900 Netd.Refresh),

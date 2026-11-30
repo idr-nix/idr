@@ -38,7 +38,7 @@ top: {
   caCert = mkOption {
     type = types.nullOr types.path;
     default = null;
-    description = "Public CA certificate for cluster endpoints; null uses system trust.";
+    description = "Public CA certificate for cluster endpoints; null uses system trust. When it changes, the certificates before it stay trusted until every endpoint is accepted with the new one.";
   };
   rbac = mkOption {
     default = null;
@@ -118,6 +118,19 @@ in {
       defaultText = "Enabled when instances, proxies, or RBAC are configured.";
       description = "Whether to enable the configured etcd services.";
     };
+    metrics.textfileDirectory = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "/var/lib/node-exporter-textfile";
+      description = ''
+        Directory of the node exporter's textfile collector, which only root may
+        change. Members that issue
+        their certificates write when theirs expires there, as
+        `idr-etcd-tls-<cluster>@<member>.prom`, and proxies how much of
+        replaced certificate authorities they still trust or need, as
+        `idr-etcd-trust-<proxy>.prom`.
+      '';
+    };
     privateNetwork = {
       ipv6Prefix = mkOption {
         type = types.strMatching "[0-9a-fA-F]{4}(:[0-9a-fA-F]{4}){2}";
@@ -196,13 +209,39 @@ in {
                   defaultText = "8 GiB";
                   description = "Size of the member's database, in bytes, at which etcd stops accepting writes. etcd recommends at most 8 GiB.";
                 };
+                ca = mkOption {
+                  type = types.nullOr types.raw;
+                  default = null;
+                  example = lib.literalExpression ''config.idr.certs."etcd-<id>"'';
+                  description = ''
+                    The cluster's certificate authority from `idr.certs`,
+                    declared with `ca = true`. The member issues its own
+                    certificate with it, for `publicHostname`, and issues it
+                    again each day. Set this or `cert` and `certKey`.
+                  '';
+                };
+                certDays = mkOption {
+                  type = top.idr-lib.types.atLeast 3;
+                  default = 7;
+                  description = "Days for which a certificate that the member issues with `ca` is valid.";
+                };
+                crossCertificates = mkOption {
+                  type = types.ints.positive;
+                  default = 4;
+                  description = ''
+                    How many replacements of `ca` back the member still serves
+                    clients that trust only an earlier authority.
+                  '';
+                };
                 cert = mkOption {
-                  type = secret;
-                  description = "Client endpoint TLS certificate chain in PEM format.";
+                  type = types.nullOr secret;
+                  default = null;
+                  description = "Client endpoint TLS certificate chain in PEM format, without `ca`.";
                 };
                 certKey = mkOption {
-                  type = secret;
-                  description = "Client endpoint TLS private key in PEM format.";
+                  type = types.nullOr secret;
+                  default = null;
+                  description = "Client endpoint TLS private key in PEM format, without `ca`.";
                 };
                 clusterToken = mkOption {
                   type = types.str;

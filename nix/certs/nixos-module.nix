@@ -9,11 +9,23 @@ top: {
     if source ? sopsFile
     then source.sopsFile
     else source;
-  fields = {
+  # Whether the source is a certificate authority: its declaration says so, a
+  # JSON file by what it holds.
+  isAuthority = name: source:
+    if source ? sopsFile
+    # A declaration of a release without authorities has no word on it.
+    then source.ca or false
+    else lib.hasSuffix ".json" (toString source) && (lib.importJSON source) ? "${name}_ca_cert_unencrypted";
+  certificateFields = {
     cert = "cert";
     certKey = "cert_key";
     certPem = "cert_pem";
   };
+  authorityFields.caKey = "ca_key";
+  fieldsOf = name: source:
+    if isAuthority name source
+    then authorityFields
+    else certificateFields;
 in {
   key = toString ./nixos-module.nix;
 
@@ -35,20 +47,32 @@ in {
               type = top.idr-lib.types.secret;
               description = "Runtime certificate material and its access and reload metadata.";
             })
-          fields
+          (certificateFields // authorityFields)
           // {
             domains = lib.mkOption {
               type = lib.types.listOf lib.types.str;
               description = "Domain names of the certificate, read from its JSON file during evaluation.";
             };
+            caCert = lib.mkOption {
+              type = lib.types.path;
+              description = "The public certificate of a certificate authority, read from its JSON file during evaluation.";
+            };
           };
       });
       readOnly = true;
       default = lib.mapAttrs (name: source:
-        lib.mapAttrs (_: field: config.idr.secrets."${name}_${field}") fields
-        // {domains = top.idr-lib.certificateDomains name (sopsFileOf source);})
+        lib.mapAttrs (_: field: config.idr.secrets."${name}_${field}") (fieldsOf name source)
+        // (
+          if isAuthority name source
+          then {caCert = top.idr-lib.certificateAuthority name (sopsFileOf source);}
+          else {domains = top.idr-lib.certificateDomains name (sopsFileOf source);}
+        ))
       sources;
-      description = "Certificate chains, private keys, combined PEM files and domain names resolved from idr.certs-source.";
+      description = ''
+        What idr.certs-source resolves to. A certificate has its chain, private
+        key, combined PEM file and domain names; a certificate authority its
+        private key and public certificate.
+      '';
     };
   };
 
@@ -65,7 +89,7 @@ in {
             then "json"
             else "yaml";
         })
-      fields)
+      (fieldsOf name source))
     sources;
   };
 }

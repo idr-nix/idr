@@ -31,16 +31,20 @@ From the development shell, run:
 idr-update-certs
 ```
 
-The command issues missing certificates and replaces certificates issued at least
-30 days ago or whose domains changed. Pass certificate names to select only those
-certificates:
+The command issues missing certificates. It replaces a certificate when it has
+been in use for at least `renewAfter` days or when its `domains` change.
+`renewAfter` defaults to 30 days for an ACME certificate and 90 days for a
+certificate authority. For an ACME certificate, set it well below the validity
+that the authority issues. Pass certificate names to update only those
+certificates.
 
 ```sh
 idr-update-certs "tls-<id>"
 ```
 
-Certificates, private keys, and combined PEM files are saved in the configured
-SOPS JSON or YAML files, with the domains and the issue date unencrypted.
+For ACME certificates, the updater saves the certificate, private key, and
+combined PEM file in the configured SOPS JSON or YAML file. The domains and
+issue date are unencrypted.
 Certificates can share a file; unrelated entries are preserved. Changed files
 are staged in Git for review.
 
@@ -48,10 +52,46 @@ Lego stores its account and certificate state under `$PRJ_DATA_DIR/lego`
 (normally `.data/lego`). Preserve that directory between runs to reuse accounts.
 `LEGO_PATH` can select a different directory.
 
+### Certificate authorities
+
+Set `ca = true` in the role's `flake-module.nix` to declare a certificate
+authority. `idr-update-certs` creates the authority without an ACME account or
+challenge. Omit `email` and `legoFlags`. The authority's certificate never
+expires.
+
+```nix
+idr.certs."internal-${(lib.importJSON ./meta.json).id}" = {
+  ca = true;
+  sopsFile = ./authority.enc.json;
+  domains = ["internal.example" "192.0.2.1"];
+};
+```
+
+Use `domains` to limit the DNS names and IP addresses the authority may sign
+for. Omit it or set it to `[]` to allow any name or IP address.
+
+Programs that hold the authority's key issue their own certificates. On their
+machines, register the declaration in `idr.certs-source` as described under
+[Use a certificate](#use-a-certificate).
+
+| Value in the same project | Content |
+|---|---|
+| `config.idr.certs.<name>.caKey` | Secret reference for the signing key |
+| `top.config.idr.certs.<name>.caCert` | Public PEM file in the Nix store |
+
+Configure connecting programs to trust the public certificate at `caCert`. From
+another project, use `idr-lib.certificateAuthority "<name>" <SOPS file>`.
+Both forms require a JSON `sopsFile`. A machine can read the public certificate
+without becoming a recipient of the key.
+
+When replacement is due, run `idr-update-certs` once and deploy once. The
+documentation for the module that uses the authority describes how its programs
+handle replacement.
+
 ### Run in CI
 
-Schedule the following command, for example daily, with the SOPS decryption
-identities and DNS-provider credentials available in the environment:
+Schedule the following command, for example daily. Supply the SOPS decryption
+identities and any credentials your ACME challenge provider requires.
 
 ```sh
 nix develop -c idr-update-certs
@@ -70,8 +110,8 @@ declaration:
 idr.certs-source = [top.config.idr.certs."tls-${(lib.importJSON ./meta.json).id}"];
 ```
 
-`config.idr.certs.<name>` provides three [secret references](../secrets/README.md)
-and the domains:
+For an ACME certificate, `config.idr.certs.<name>` provides three
+[secret references](../secrets/README.md) and the domains.
 
 | Field | Content |
 |---|---|

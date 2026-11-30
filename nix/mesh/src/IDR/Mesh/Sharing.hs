@@ -4,7 +4,7 @@
 -- Values that a service shares with its peers through etcd.
 --
 -- Each workload that shares or reads values, or trusts certificates in them,
--- has a directory below /run/idr-mesh-shared, which netd keeps as root: the
+-- has a directory below /var/lib/idr-mesh/shared, which netd keeps as root: the
 -- values that the workload follows, its trust bundle, and the directory where
 -- root proposes the values of the workload's service. The agent reads the
 -- values from etcd for netd, and stores proposals in etcd.
@@ -16,6 +16,7 @@ module IDR.Mesh.Sharing
     identityDirectory,
     valuesDirectory,
     certsDirectory,
+    trustDirectory,
     proposalsDirectory,
     reliedDirectory,
     peersDirectory,
@@ -65,7 +66,7 @@ instance ToJSON Delivered
 instance FromJSON Delivered
 
 sharedDirectory :: FilePath
-sharedDirectory = "/run/idr-mesh-shared"
+sharedDirectory = "/var/lib/idr-mesh/shared"
 
 -- Readable by root and the agent's group only.
 unitDirectory :: String -> FilePath
@@ -86,6 +87,11 @@ valuesDirectory identity = identity </> "values"
 -- The trust bundle, which the workload sees as /etc/ssl/certs.
 certsDirectory :: FilePath -> FilePath
 certsDirectory identity = identity </> "certs"
+
+-- Each trusted value's certificates alone, as <service id>/<name>.pem, which
+-- the workload sees as /run/idr-mesh/trust.
+trustDirectory :: FilePath -> FilePath
+trustDirectory identity = identity </> "trust"
 
 -- Where root proposes the service's values.
 proposalsDirectory :: FilePath -> FilePath
