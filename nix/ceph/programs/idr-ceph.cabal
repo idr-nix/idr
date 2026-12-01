@@ -1,0 +1,84 @@
+cabal-version:      3.0
+name:               idr-ceph
+version:            0.1.0.0
+build-type:         Custom
+license:            MIT
+synopsis:
+  Runs a machine's Ceph daemons, and applies a cluster's declared state
+
+extra-source-files: src/IDR/Ceph/*.agda
+
+custom-setup
+  setup-depends:
+    , base
+    , idr-agda-setup
+
+common shared
+  default-language:   GHC2021
+  default-extensions: OverloadedStrings
+  ghc-options:        -Wall -Werror=incomplete-patterns -threaded -rtsopts
+  hs-source-dirs:     src
+  autogen-modules:
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Builtin.Nat
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.IDR.Ceph.Foreign
+    MAlonzo.Code.IDR.Ceph.Kernel
+    MAlonzo.RTE
+
+  build-depends:
+    , aeson
+    , base
+    , base64-bytestring
+    , bytestring
+    , containers
+    , crypton
+    , directory
+    , filepath
+    , idr-common
+    , process
+    , scientific
+    , text
+    , time
+    , unix
+
+executable idr-ceph-node
+  import:         shared
+  hs-source-dirs: app-node
+  main-is:        Main.hs
+  other-modules:
+    IDR.Ceph.Command
+    IDR.Ceph.Mesh
+    IDR.Ceph.Node.Attach
+    IDR.Ceph.Node.Roll
+    IDR.Ceph.Node.Run
+    IDR.Ceph.Node.Settings
+    IDR.Ceph.Types
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Builtin.Nat
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.IDR.Ceph.Foreign
+    MAlonzo.Code.IDR.Ceph.Kernel
+    MAlonzo.RTE
+
+executable idr-ceph-apply
+  import:         shared
+  hs-source-dirs: app-apply
+  main-is:        Main.hs
+  other-modules:
+    IDR.Ceph.Apply.Cluster
+    IDR.Ceph.Apply.Declared
+    IDR.Ceph.Apply.Plan
+    IDR.Ceph.Apply.Run
+    IDR.Ceph.Command
+    IDR.Ceph.Mesh
+    IDR.Ceph.Types
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Builtin.Nat
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.IDR.Ceph.Foreign
+    MAlonzo.Code.IDR.Ceph.Kernel
+    MAlonzo.RTE

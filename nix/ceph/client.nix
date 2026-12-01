@@ -1,0 +1,240 @@
+# A service that uses a Ceph cluster as one of its clients: it peers with the
+# cluster on the mesh, and gets a ceph.conf, with the monitors' addresses as
+# the cluster shares them, and the client's keyring.
+{
+  top,
+  name,
+  cluster,
+  client,
+}: {
+  config,
+  lib,
+  systemdPackage,
+  ...
+}: let
+  common = import ./options.nix {inherit lib;};
+  inherit (systemdPackage.stdenv.hostPlatform) system;
+  pkgs = top.inputs.nixpkgs.legacyPackages.${system};
+  file = "ceph-${name}.json";
+  directory = dirOf config.configData.${file}.path;
+  unit = baseNameOf directory;
+  runtime = "idr-ceph-${unit}-${name}";
+  keyring = config.idr.secrets."ceph-${name}";
+  node = lib.getExe (pkgs.runCommand "idr-ceph-node" {
+      nativeBuildInputs = [pkgs.makeWrapper];
+      meta.mainProgram = "idr-ceph-node";
+    } ''
+      makeWrapper ${lib.getExe' (pkgs.callPackage ./programs {}) "idr-ceph-node"} $out/bin/idr-ceph-node --prefix PATH : ${lib.makeBinPath [pkgs.iproute2]}
+    '');
+  own = config.idr.ceph-client.${name};
+  attaches = own.rbd.maps != {} || own.mounts != {};
+  hostRuntime = "${runtime}-host";
+  paths = lib.mapAttrsToList (_: map': map'.mount.path) (lib.filterAttrs (_: map': map'.mount != null) own.rbd.maps) ++ lib.attrNames own.mounts;
+  attachData = {
+    conf = "/run/${runtime}/ceph.conf";
+    inherit (client) entity;
+    keyring = keyring.path;
+    inherit (cluster) fsid;
+    namespace = "/run/idr-mesh-netns/${unit}/namespace";
+    runtime = "/run/${hostRuntime}";
+    inherit (keyring) group;
+    maps =
+      lib.mapAttrsToList (spec: map': let
+        parts = lib.splitString "/" spec;
+      in {
+        pool = lib.head parts;
+        namespace =
+          if lib.length parts == 3
+          then lib.elemAt parts 1
+          else null;
+        image = lib.last parts;
+        link = "/run/${hostRuntime}/rbd/${spec}";
+        inherit (map') mount;
+        # An image with a filesystem is one machine's alone: a second
+        # machine that mounted it would corrupt it.
+        options = map'.options ++ lib.optional (map'.mount != null) "exclusive";
+      })
+      own.rbd.maps;
+    mounts =
+      lib.mapAttrsToList (path: mount: {
+        inherit path;
+        inherit (mount) fs directory options subvolume;
+        quota = lib.filterAttrs (_: v: v != null) {
+          max_bytes =
+            if mount.quota.max_bytes == null
+            then null
+            else common.bytes mount.quota.max_bytes;
+          inherit (mount.quota) max_files;
+        };
+      })
+      own.mounts;
+  };
+  # The cluster's package, where it is of this machine's platform.
+  tools =
+    if cluster.package.stdenv.hostPlatform.system == system
+    then cluster.package
+    else pkgs.ceph;
+  attachFile = pkgs.writeText "ceph-${name}-attach.json" (builtins.toJSON attachData);
+  host = lib.getExe (pkgs.runCommand "idr-ceph-node" {
+      nativeBuildInputs = [pkgs.makeWrapper];
+      meta.mainProgram = "idr-ceph-node";
+    } ''
+      makeWrapper ${lib.getExe' (pkgs.callPackage ./programs {}) "idr-ceph-node"} $out/bin/idr-ceph-node --prefix PATH : ${lib.makeBinPath [tools pkgs.util-linux pkgs.coreutils pkgs.kmod pkgs.e2fsprogs pkgs.xfsprogs pkgs.acl pkgs.attr]}
+    '');
+  settings =
+    lib.recursiveUpdate {
+      global = {
+        ms_bind_ipv4 = false;
+        ms_bind_ipv6 = true;
+        log_to_file = false;
+        log_to_stderr = true;
+        err_to_stderr = true;
+        admin_socket = "";
+      };
+      ${client.entity}.keyring = keyring.path;
+    }
+    cluster.settings;
+in {
+  _class = "service";
+  key = "${toString ./client.nix}#${cluster.meshId}#${name}";
+
+  imports = [(lib.modules.importApply ./client-options.nix top)];
+
+  config = {
+    assertions = [
+      {
+        assertion = !(top.idr-lib.isSecret client.psk) && !(top.idr-lib.isSecret client.key);
+        message = "idr.ceph.clients.${name}.module needs the client's psk and key as secret sources, not references: the client's machine reads them too.";
+      }
+      {
+        assertion = lib.all (spec: builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*){1,2}" spec != null) (lib.attrNames own.rbd.maps);
+        message = "idr.ceph-client.${name}.rbd.maps: an image is named `<pool>/<image>` or `<pool>/<namespace>/<image>`.";
+      }
+    ];
+
+    idr.ceph-client.${name} = {
+      inherit (cluster) meshId;
+      inherit settings;
+      conf = "/run/${runtime}/ceph.conf";
+      inherit (client) entity;
+      inherit keyring;
+      # Of the sections that a program of this entity reads.
+      static = config.configData."ceph-${name}.conf".path;
+      generation = builtins.hashString "sha256" (builtins.toJSON (lib.filterAttrs (section: _: lib.elem section ["global" "client" client.entity]) settings));
+      rbd.directory = "/run/${hostRuntime}/rbd";
+    };
+
+    idr.mesh = {
+      peers.${cluster.meshId} = {
+        inherit (client) psk;
+        shared = ["mons"];
+      };
+      units = ["ceph-${name}"];
+    };
+
+    idr.secrets-source."ceph-${name}" = common.keyring client.entity client.key;
+
+    configData = {
+      ${file}.text = builtins.toJSON {
+        version = 1;
+        inherit (cluster) fsid;
+        state = "/var/empty";
+        static = config.configData."ceph-${name}.conf".path;
+        conf = "/run/${runtime}/ceph.conf";
+        runtime = "/run/${runtime}";
+        mons = {
+          declared = cluster.mons;
+          local = [];
+          value = "/run/idr-mesh/shared/${cluster.meshId}/mons.json";
+          stored = "";
+          proposal = "";
+        };
+        roll = {
+          stored = "";
+          proposal = "";
+        };
+        stage = "";
+        addresses = false;
+        daemons = [];
+        units = [];
+      };
+      "ceph-${name}.conf".text = common.toConf settings;
+    };
+
+    # The service's programs find the cluster, as this client.
+    systemd.service = {
+      wants = [keyring.restartTarget] ++ lib.optional attaches "${unit}-ceph-${name}-attach.service";
+      # The service restarts with a new key. It stops before its images and
+      # mounts are detached, as when a deployment changes them.
+      partOf = [keyring.restartTarget] ++ lib.optional attaches "${unit}-ceph-${name}-attach.service";
+      after = [keyring.restartTarget "${unit}-ceph-${name}.service"] ++ lib.optional attaches "${unit}-ceph-${name}-attach.service";
+      environment = {
+        CEPH_CONF = lib.mkDefault "/run/${runtime}/ceph.conf";
+        CEPH_ARGS = lib.mkDefault "--name ${client.entity}";
+      };
+      serviceConfig = {
+        SupplementaryGroups = [keyring.group];
+        # The service starts with its mounts, or again later.
+        ExecStartPre =
+          # Once ceph.conf is there, with what the configuration sets in it.
+          ["${node} wait ${config.configData."ceph-${name}.conf".path} /run/${runtime}/ceph.conf"]
+          ++ lib.optional attaches "${lib.getExe' pkgs.coreutils "test"} -e /run/${hostRuntime}/attached"
+          ++ map (path: "${lib.getExe' pkgs.util-linux "mountpoint"} --quiet ${path}") paths
+          ++ map (spec: "${lib.getExe' pkgs.coreutils "test"} -b /run/${hostRuntime}/rbd/${spec}") (lib.attrNames own.rbd.maps);
+      };
+    };
+
+    systemd.services =
+      {
+        "ceph-${name}" = {
+          description = "ceph.conf of ${unit} for the Ceph client ${name}";
+          serviceConfig = {
+            ExecStart = "${node} run ${directory}/${file}";
+            DynamicUser = true;
+            RuntimeDirectory = runtime;
+            RuntimeDirectoryMode = "0755";
+            RestrictAddressFamilies = ["AF_UNIX" "AF_NETLINK"];
+            Restart = "always";
+            RestartSec = 2;
+          };
+        };
+      }
+      // lib.optionalAttrs attaches {
+        "ceph-${name}-attach" = {
+          description = "RBD images and CephFS mounts of ${unit} from the Ceph client ${name}";
+          # They go when the service is stopped: its images are then free
+          # for the service on another machine.
+          unitConfig.StopWhenUnneeded = true;
+          requires = ["idr-mesh-netns@${unit}.service"];
+          # After the unit that writes ceph.conf, so that it stops before it.
+          after = ["idr-mesh-netns@${unit}.service" "${unit}-ceph-${name}.service" keyring.restartTarget];
+          wants = [keyring.restartTarget];
+          # They live in the namespace: without it, they are taken away. The
+          # service's own restarts leave them. With a new key they are made
+          # again: the kernel keeps the key that it attached them with, which
+          # the cluster no longer takes when the kernel next needs it.
+          partOf = ["idr-mesh-netns@${unit}.service" keyring.restartTarget];
+          # The kernel's modules of the running system.
+          environment.MODULE_DIR = "/run/booted-system/kernel-modules/lib/modules";
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            # Each names its own file: what a deployment no longer declares
+            # is detached as it was attached.
+            ExecStart = "${host} attach ${attachFile}";
+            ExecStop = "${host} detach ${attachFile}";
+            # Also what an attachment that failed halfway left.
+            ExecStopPost = "${host} detach ${attachFile}";
+            RuntimeDirectory = hostRuntime;
+            TimeoutStartSec = 180;
+            TimeoutStopSec = 300;
+            # A program that waits in the kernel for a cluster out of reach
+            # cannot be ended: the unit stops without it.
+            KillMode = "process";
+            Restart = "on-failure";
+            RestartSec = 5;
+          };
+        };
+      };
+  };
+}

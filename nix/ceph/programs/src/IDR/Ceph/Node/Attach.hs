@@ -1,0 +1,356 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+-- A client service's RBD images and CephFS mounts, which root makes for it
+-- on the host, in the service's network namespace: the kernel then reaches
+-- the cluster as the service does.
+module IDR.Ceph.Node.Attach
+  ( attach,
+    detach,
+  )
+where
+
+import Control.Concurrent (threadDelay)
+import Control.Exception (finally)
+import Control.Monad (filterM, forM_, unless, void, when)
+import Data.Aeson (FromJSON (..), eitherDecodeStrict', withObject, (.!=), (.:), (.:?))
+import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BC
+import Data.List (find, isSuffixOf)
+import Data.Maybe (isJust)
+import Data.String (fromString)
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Time.Clock.POSIX (getPOSIXTime)
+import IDR.Ceph.Types
+import IDR.Common.File (readOptionalFile)
+import IDR.Common.Log (describe, logLine, trySync)
+import IDR.Common.Process (ChildStderr (..), callChild, limitDescriptors, readProcessBytes)
+import IDR.Common.State (readJson)
+import MAlonzo.Code.IDR.Ceph.Foreign (decideDevice)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, removeFile)
+import System.Environment (lookupEnv)
+import System.Exit (ExitCode (..))
+import System.FilePath (takeDirectory, (</>))
+import System.IO (IOMode (..), withBinaryFile)
+import System.IO.Error (catchIOError)
+import System.Posix.Files (createSymbolicLink)
+import System.Posix.Process (getProcessID)
+import System.Posix.Signals (sigKILL, signalProcess)
+import System.Process (CreateProcess (..), StdStream (..), createProcess, getProcessExitCode, proc)
+import Text.Read (readMaybe)
+
+data Attached = Attached
+  { conf :: FilePath,
+    entity :: String,
+    keyring :: FilePath,
+    fsid :: Text,
+    -- The service's network namespace, in which the kernel reaches the cluster.
+    network :: FilePath,
+    -- A directory of root's for this service.
+    hostRuntime :: FilePath,
+    -- The group of the service that reads its images' devices.
+    readers :: String,
+    maps :: [Mapped],
+    mounts :: [Mount]
+  }
+
+-- An image, the link to its device, and where its filesystem is mounted.
+data Mapped = Mapped {pool :: Name, namespace :: Maybe Name, image :: Name, link :: FilePath, mapOptions :: [Text], filesystem :: Maybe Formatted}
+
+data Formatted = Formatted {at :: FilePath, fsType :: Name, options :: [Text]}
+
+-- A directory of a CephFS filesystem at a path of the host.
+data Mount = Mount {path :: FilePath, fs :: Name, directory :: Text, subvolume :: Maybe Volume, mountOptions :: [Text], quota :: [(String, Integer)]}
+
+-- A subvolume, in a group or in none.
+data Volume = Volume {volumeGroup :: Maybe Name, volumeName :: Name}
+
+instance FromJSON Volume where
+  parseJSON = withObject "subvolume" $ \o -> Volume <$> o .:? "group" <*> o .: "name"
+
+instance FromJSON Attached where
+  parseJSON = withObject "attachments" $ \o -> Attached <$> o .: "conf" <*> o .: "entity" <*> o .: "keyring" <*> o .: "fsid" <*> o .: "namespace" <*> o .: "runtime" <*> o .: "group" <*> o .: "maps" <*> o .: "mounts"
+
+instance FromJSON Mapped where
+  parseJSON = withObject "map" $ \o -> Mapped <$> o .: "pool" <*> o .:? "namespace" <*> o .: "image" <*> o .: "link" <*> o .:? "options" .!= [] <*> o .:? "mount"
+
+instance FromJSON Formatted where
+  parseJSON = withObject "mount" $ \o -> Formatted <$> o .: "path" <*> o .: "fsType" <*> o .:? "options" .!= []
+
+instance FromJSON Mount where
+  parseJSON = withObject "mount" $ \o -> do
+    limits <- o .:? "quota" .!= mempty
+    -- The directory's quota, as CephFS's attributes name it.
+    bounds <- mapM (\limit -> fmap ((,) ("ceph.quota." ++ limit)) <$> limits .:? fromString limit) ["max_bytes", "max_files"]
+    Mount <$> o .: "path" <*> o .: "fs" <*> o .: "directory" <*> o .:? "subvolume" <*> o .:? "options" .!= [] <*> pure [bound | Just bound <- bounds]
+
+-- A device that the kernel has mapped.
+data Device' = Device' {deviceId :: Text, devicePool :: Text, deviceNamespace :: Text, deviceImage :: Text, deviceSnapshot :: Text, devicePath :: FilePath}
+
+instance FromJSON Device' where
+  parseJSON = withObject "device" $ \o ->
+    Device' <$> o .: "id" <*> o .: "pool" <*> o .:? "namespace" .!= "" <*> o .: "name" <*> o .:? "snap" .!= "-" <*> o .: "device"
+
+-- A program in the service's network namespace. The unit itself stays in
+-- the host's namespaces: what it mounts, it mounts for the host.
+inside :: Attached -> String -> [String] -> [String]
+inside attached program arguments = ["--net=" ++ network attached, "--", program] ++ arguments
+
+cluster :: Attached -> [String]
+cluster attached = ["-c", conf attached, "--name", entity attached, "--keyring", keyring attached, "--client-mount-timeout=20"]
+
+-- For what RBD asks the kernel only: no configuration file.
+local :: [String]
+local = ["--conf", "/dev/null"]
+
+spec :: Mapped -> String
+spec mapped = nameString (pool mapped) ++ "/" ++ maybe "" ((++ "/") . nameString) (namespace mapped) ++ nameString (image mapped)
+
+-- The device that the kernel has mapped the image to, if any. The kernel
+-- tells without the cluster, and without the service's ceph.conf, which may
+-- be gone when its images are detached.
+mapped' :: Attached -> Mapped -> IO (Maybe FilePath)
+mapped' attached mapped = do
+  (status, shown) <- readProcessBytes InheritStderr "rbd" (local ++ ["device", "list", "--format", "json"])
+  unless (status == ExitSuccess) $ fail "rbd device list failed"
+  listed <- either (fail . ("rbd device list: " ++)) pure (eitherDecodeStrict' shown) :: IO [Device']
+  -- Of this cluster: another cluster's image may have the same name.
+  devices <- filterM ours listed
+  pure $
+    devicePath
+      <$> find
+        ( \d ->
+            devicePool d == nameText (pool mapped)
+              && deviceNamespace d == maybe "" nameText (namespace mapped)
+              && deviceImage d == nameText (image mapped)
+              && deviceSnapshot d == "-"
+        )
+        devices
+  where
+    -- Whether the kernel mapped the device from this cluster.
+    ours device = do
+      found <- readOptionalFile ("/sys/bus/rbd/devices/" ++ T.unpack (deviceId device) ++ "/cluster_fsid")
+      pure (fmap (T.strip . T.pack . BC.unpack) found == Just (fsid attached))
+
+-- The type and the source of what is mounted at a path, if anything is.
+mounted :: FilePath -> IO (Maybe (Text, Text))
+mounted target = do
+  (status, shown) <- readProcessBytes CloseStderr "findmnt" ["--noheadings", "--raw", "--output", "FSTYPE,SOURCE", "--mountpoint", target]
+  pure $ case (status, T.words (T.pack (BC.unpack shown))) of
+    (ExitSuccess, kind : source : _) -> Just (kind, source)
+    (ExitSuccess, [kind]) -> Just (kind, "")
+    _ -> Nothing
+
+-- The type of the filesystem on a device, if blkid knows one.
+probe :: FilePath -> IO (Maybe Text)
+probe device = do
+  (status, shown) <- readProcessBytes CloseStderr "blkid" ["--probe", "--output", "value", "--match-tag", "TYPE", "--match-tag", "PTTYPE", device]
+  case status of
+    ExitFailure 2 -> pure Nothing
+    ExitSuccess -> pure (Just (T.strip (T.pack (BC.unpack shown))))
+    ExitFailure _ -> fail ("Cannot probe " ++ device)
+
+-- Where the service's subvolumes are looked up.
+lookups :: Attached -> FilePath
+lookups attached = hostRuntime attached </> "subvolume"
+
+attach :: FilePath -> IO ()
+attach settings = do
+  -- All of it within the time that the unit has to start.
+  began <- floor <$> getPOSIXTime :: IO Integer
+  limitDescriptors
+  attached <- readJson settings
+  -- The kernel's client takes the cluster's keys since Linux 7.0.
+  release <- BC.unpack <$> BS.readFile "/proc/sys/kernel/osrelease"
+  let recent = case reads (takeWhile (/= '.') release) :: [(Int, String)] of
+        [(major, "")] -> major >= 7
+        _ -> False
+  unless (recent || (null (maps attached) && null (mounts attached))) $
+    fail ("RBD images and CephFS mounts need Linux 7.0 or later: this machine runs " ++ takeWhile (/= '\n') release)
+  -- The service starts only with what this run attached.
+  removeFile (marker attached) `catchIOError` const (pure ())
+  unless (null (maps attached)) $ void (readProcessBytes CloseStderr "modprobe" ["rbd"])
+  unless (null (mounts attached)) $ void (readProcessBytes CloseStderr "modprobe" ["ceph"])
+  forM_ (maps attached) $ \mapped -> do
+    existing <- mapped' attached mapped
+    device <- case existing of
+      Just device -> pure device
+      Nothing -> do
+        -- The device's events do not reach the service's network namespace:
+        -- RBD does not wait for them.
+        patiently began $ bounded began "nsenter" (inside attached "rbd" (cluster attached ++ ["device", "map", "--options", T.unpack (T.intercalate "," ("noudev" : mapOptions mapped)), spec mapped]))
+        mapped' attached mapped >>= maybe (fail ("rbd mapped no device for " ++ spec mapped)) pure
+    createDirectoryIfMissing True (takeDirectory (link mapped))
+    removeFile (link mapped) `catchIOError` const (pure ())
+    createSymbolicLink device (link mapped)
+    -- An image without a filesystem is the service's to read and write.
+    when (null (filesystem mapped)) $ do
+      -- By an access list, which stays when udev sets the device's owner and mode again.
+      callChild "setfacl" ["--modify", "group:" ++ readers attached ++ ":rw", device]
+    forM_ (filesystem mapped) $ \formatted -> do
+      already <- mounted (at formatted)
+      case already of
+        -- The image's own filesystem, as an earlier attempt left it.
+        Just (_, source) | source == T.pack device -> pure ()
+        Just _ -> fail (at formatted ++ " has another filesystem mounted: " ++ spec mapped ++ " is not mounted there")
+        Nothing -> do
+          found <- probe device
+          -- A filesystem is made only on an image that holds nothing.
+          let label = case found of
+                Nothing -> Unlabelled
+                Just kind | kind == nameText (fsType formatted) -> Own
+                Just _ -> Foreign
+          -- blkid finds nothing on a device that it cannot read, too: the image
+          -- also reads as one that was never written.
+          untouched <- if found == Nothing then unwritten device else pure False
+          case decideDevice label untouched of
+            Refuse -> fail (spec mapped ++ " holds other data than a " ++ nameString (fsType formatted) ++ " filesystem: not mounted")
+            Adopt -> pure ()
+            Format -> do
+              callChild ("mkfs." ++ nameString (fsType formatted)) [device]
+              logLine ("Made a " ++ nameString (fsType formatted) ++ " filesystem on " ++ spec mapped)
+          createDirectoryIfMissing True (at formatted)
+          callChild "mount" (["--types", nameString (fsType formatted)] ++ optionArguments (options formatted) ++ [device, at formatted])
+  forM_ (mounts attached) $ \mount -> do
+    already <- mounted (path mount)
+    case already of
+      Just ("ceph", _) -> pure ()
+      Just _ -> fail (path mount ++ " has another filesystem mounted: " ++ nameString (fs mount) ++ " is not mounted there")
+      Nothing -> do
+        createDirectoryIfMissing True (path mount)
+        from <- maybe (pure (T.unpack (directory mount))) (dataDirectory began attached mount) (subvolume mount)
+        patiently began $ mountCeph began attached mount from (path mount)
+    -- The directory's declared quota, which a client sets that may: one
+    -- with `p` among its capabilities of the metadata servers.
+    forM_ (quota mount) $ \(attribute, wanted) -> do
+      (_, held) <- readProcessBytes CloseStderr "getfattr" ["--only-values", "--name", attribute, path mount]
+      unless (BC.strip held == BC.pack (show wanted)) $ do
+        callChild "setfattr" ["--name", attribute, "--value", show wanted, path mount]
+        logLine ("Set " ++ attribute ++ " of " ++ path mount ++ " to " ++ show wanted)
+  BS.writeFile (marker attached) BS.empty
+  where
+    optionArguments [] = []
+    optionArguments listed = ["-o", T.unpack (T.intercalate "," listed)]
+    mountCeph began attached mount from target = do
+      let client = drop 1 (dropWhile (/= '.') (entity attached))
+          source = client ++ "@." ++ nameString (fs mount) ++ "=" ++ from
+      bounded began "nsenter" (inside attached "mount.ceph" ([source, target] ++ optionArguments (("conf=" <> T.pack (conf attached)) : mountOptions mount)))
+    -- A subvolume's data is in a directory of its own below the
+    -- subvolume's, which Ceph names: found there, in a mount for that alone.
+    dataDirectory began attached mount volume = do
+      let above = "/volumes/" ++ maybe "_nogroup" nameString (volumeGroup volume) ++ "/" ++ nameString (volumeName volume)
+          place = lookups attached
+      createDirectoryIfMissing True place
+      patiently began $ mountCeph began attached mount above place
+      entries <- (listDirectory place >>= filterM (\entry -> doesDirectoryExist (place </> entry))) `finally` callChild "umount" [place]
+      case filter ((== 36) . length) entries of
+        [one] -> pure (above ++ "/" ++ one)
+        _ -> fail ("The subvolume at " ++ above ++ " of " ++ nameString (fs mount) ++ " has no data directory of its own")
+    -- A program that reaches the cluster ends with the time that attaching
+    -- has: one that still waits when the unit gives up could attach after
+    -- what the unit then detaches.
+    bounded :: Integer -> FilePath -> [String] -> IO ()
+    bounded start program arguments = do
+      time <- floor <$> getPOSIXTime
+      callChild "timeout" (["--kill-after=5", show (max 10 (160 - (time - start)))] ++ program : arguments)
+    -- The cluster may not have the client's key yet, or not yet what it
+    -- attaches, as while a deployment reaches the cluster's machines: tried
+    -- again for a good while, and never so long that an attempt outlasts
+    -- the time that the unit has to start, and attaches after the unit gave up.
+    patiently :: Integer -> IO () -> IO ()
+    patiently start action = do
+      let go first = do
+            outcome <- trySync action
+            time <- floor <$> getPOSIXTime
+            case outcome of
+              Right () -> pure ()
+              Left failure
+                | time - start >= 100 -> fail (describe failure)
+                | otherwise -> do
+                    when first $ logLine ("Not attached yet, trying again: " ++ describe failure)
+                    threadDelay 5000000
+                    go False
+      go True
+
+-- What `attach` made, in reverse. What the filesystems have yet to write is
+-- written first, for as long as a busy image may take. A cluster that is
+-- out of reach, as for a service that leaves with its access in one
+-- deployment, does not take it: what does not go in that time is detached
+-- from the host all the same, forced and lazily, so that nothing new reaches
+-- it; what even then stays in the kernel is left there.
+detach :: FilePath -> IO ()
+detach settings = do
+  limitDescriptors
+  attached <- readJson settings
+  endOthers
+  start <- floor <$> getPOSIXTime
+  let unmount = unmountSince start
+  left <- mounted (lookups attached)
+  when (left /= Nothing) $ void (unmount (lookups attached))
+  forM_ (mounts attached) $ \mount -> do
+    present <- mounted (path mount)
+    when (fmap fst present == Just "ceph") $ void (unmount (path mount))
+  forM_ (maps attached) $ \mapped -> do
+    existing <- mapped' attached mapped
+    clean <- case filesystem mapped of
+      Nothing -> pure True
+      Just formatted -> do
+        present <- mounted (at formatted)
+        -- Only the image's own filesystem.
+        if maybe False (\(_, source) -> Just source == fmap T.pack existing) present then unmount (at formatted) else pure True
+    forM_ existing $ \device -> do
+      -- An image whose filesystem could not write is cut off at once: its
+      -- writes fail, and nothing on the machine waits for them.
+      done <- if clean then within start 30 "rbd" (local ++ ["device", "unmap", device]) else pure False
+      unless done $ void (within start 10 "rbd" (local ++ ["device", "unmap", "--options", "force", device]))
+    linked <- doesFileExist (link mapped)
+    when linked (removeFile (link mapped) `catchIOError` const (pure ()))
+  where
+    -- Whether it went with all written.
+    unmountSince start target = do
+      written <- within start 120 "sync" ["--file-system", target]
+      done <- if written then within start 30 "umount" [target] else pure False
+      unless done $ void (within start 10 "umount" ["--force", "--lazy", target])
+      pure done
+    -- Whether the program succeeds within so many seconds, or within what
+    -- is left of the time that all of this has: the unit's time to stop is
+    -- not all spent waiting, and what is forced gets its turn for every
+    -- attachment. A program that then still waits in the kernel cannot be
+    -- ended, and is left behind.
+    within :: Integer -> Int -> FilePath -> [String] -> IO Bool
+    within start seconds program arguments = do
+      time <- floor <$> getPOSIXTime
+      let left = max 5 (min (fromIntegral seconds) (240 - (time - start)))
+      (_, _, _, child) <- createProcess (proc program arguments) {std_in = NoStream, close_fds = True}
+      let wait' :: Integer -> IO Bool
+          wait' 0 = pure False
+          wait' n = getProcessExitCode child >>= maybe (threadDelay 200000 >> wait' (n - 1)) (pure . (== ExitSuccess))
+      wait' (left * 5)
+
+-- The sign that all of the service's images and filesystems are attached.
+marker :: Attached -> FilePath
+marker attached = hostRuntime attached </> "attached"
+
+-- What an attaching that was cut short left running in the unit, as a map
+-- that still waits for the cluster, is ended before the devices are looked
+-- at: it would attach after them. Only as the service's unit for attaching,
+-- whose control group holds this unit's programs and no others.
+endOthers :: IO ()
+endOthers = do
+  own <- getProcessID
+  managed <- lookupEnv "INVOCATION_ID"
+  place <- BC.unpack <$> BS.readFile "/proc/self/cgroup"
+  case [drop 3 line | line <- lines place, take 3 line == "0::", isJust managed, "-attach.service" `isSuffixOf` line] of
+    group : _ -> do
+      listed <- BC.unpack <$> BS.readFile ("/sys/fs/cgroup" ++ group ++ "/cgroup.procs")
+      let others = [fromIntegral pid | Just pid <- map readMaybe (lines listed) :: [Maybe Int], fromIntegral pid /= own]
+      forM_ others $ \pid -> signalProcess sigKILL pid `catchIOError` const (pure ())
+      unless (null others) $ threadDelay 500000
+    _ -> pure ()
+
+-- Whether the start of a device reads as zeros, as that of an image that
+-- was never written does. A device that cannot be read fails.
+unwritten :: FilePath -> IO Bool
+unwritten device = do
+  start <- withBinaryFile device ReadMode (\h -> BS.hGet h (4 * 1024 * 1024))
+  pure (BS.all (== 0) start)

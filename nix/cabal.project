@@ -11,3 +11,4 @@ packages:
   sip/records
   sip/supervisor
   sip/valkey-loaded
+  ceph/programs
