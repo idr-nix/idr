@@ -79,7 +79,8 @@ read it in its `recipientMachines`.
 Replicas share the service ID and peer declarations. To declare peering
 between replicas, add the service's own ID to `peers`.
 
-Use `333333333333.mesh` to reach the peer's instances. A workload uses at most
+Use `333333333333.mesh` to connect to the [ports the peer opens](#firewall)
+to this service. A workload uses at most
 4096 instances of each peer service; set `idr.mesh.peers.<id>.maxInstances` to
 change that.
 
@@ -255,9 +256,9 @@ Derive each cluster's users on its RBAC machines with `meshRbac "<cluster>"`.
 
 ### Links
 
-A service reaches a peer in another cluster on the same machine over a direct
-link. Declare the peer on both services, with the other's cluster and without a
-PSK. To also reach the peer's own peers through it, list them in `routes` on
+A service can link directly to a peer in another cluster on the same machine.
+Declare the peer on both services, with the other's cluster and without a
+PSK. To also route connections to the peer's own peers, list them in `routes` on
 both services:
 
 ```nix
@@ -275,8 +276,9 @@ idr.mesh.peers."222222222222" = {
 ```
 
 `333333333333.mesh` and the peer's `names` resolve to the peer's address on the
-link, and `444444444444.mesh` is reached through it. `444444444444` sees the
-connections as coming from `333333333333`. Adding or removing a link does not
+link. Connections to `444444444444.mesh` go through the linked peer.
+`444444444444` sees them as coming from `333333333333` and opens ports
+to that peer to accept them. Adding or removing a link does not
 restart the workloads. Routes need Linux 6.17 or later.
 
 ### Published ports
@@ -331,6 +333,56 @@ mesh with the machine's `idr.mesh.internet.nameservers`, by default
 `networking.nameservers`. Changing the access does not restart the workload. Like
 published ports, it needs the nftables firewall with
 `networking.firewall.filterForward` and Linux 6.17 or later.
+
+### Firewall
+
+On the receiving workload, list the TCP or UDP destination ports the peer's
+instances may address, individually or as ranges.
+
+```nix
+idr.mesh.peers."222222222222".inbound = [
+  {proto = "tcp"; port = 5432;}
+  {proto = "udp"; port = {from = 50000; to = 60000;};}
+];
+```
+
+By default the workload refuses connections to unlisted ports at once, so
+omitting `inbound` opens no ports to that peer. The workload may connect to
+any port its peer accepts.
+
+Use the service's own ID for connections between replicas. The same setting
+applies to [linked peers](#links) in another cluster.
+
+To accept or refuse new mesh connections from any peer before checking that
+peer's ports, add nftables rules to `idr.mesh.firewall.input`.
+
+```nix
+idr.mesh.firewall.input = ''
+  tcp dport 9100 accept
+'';
+```
+
+Use `idr.mesh.firewall.output` to restrict what the workload sends over the
+mesh. Outgoing traffic is allowed by default.
+
+Add whole nftables tables in the workload's network namespace under names
+that do not start with `idr_mesh`.
+
+```nix
+idr.mesh.nftables.tables.limits = {
+  family = "inet"; # the default
+  content = ''
+    chain input {
+      type filter hook input priority filter; policy accept;
+      tcp dport 443 ct state new limit rate over 100/second drop
+    }
+  '';
+};
+```
+
+These tables cover published ports and internet access. Accepted mesh packets
+still require a matching peer port or workload allow rule. Build checks lack
+workload interfaces. Use `iifname "idr-mesh"` instead of `iif`. Changes apply live.
 
 ### Workload details
 
@@ -399,6 +451,10 @@ Alert when, for several minutes:
   no certificate; check that the peer shares a value of that name.
 - `idr_mesh_reload_failed == 1`: the workload's last reload failed, so it runs
   with older configuration, values or certificates; its journal says why.
+- `idr_mesh_firewall_outdated == 1`: the workload's [firewall](#firewall) is
+  not the configured one; the journal of `idr-mesh-firewall-refresh` says why.
+- `increase(idr_mesh_firewall_refused_total[15m]) > 0`: the firewall refused
+  connections from peers, as to a port missing from `inbound`.
 - `idr_mesh_workload_active == 0`: the workload's unit does not run, as when it
   failed or keeps restarting; its journal says why.
 - `increase(idr_mesh_workload_restarts_total[15m]) > 0`: systemd restarted the

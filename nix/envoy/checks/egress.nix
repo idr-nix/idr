@@ -329,7 +329,17 @@ top: {lib, ...}: {
               ];
               idr.mesh = {
                 id = egressId;
-                peers."999999999999".psk = meshFixture.secret "psk";
+                # The outsider reaches the listener, where no filter chain
+                # takes it.
+                peers."999999999999" = {
+                  psk = meshFixture.secret "psk";
+                  inbound = [
+                    {
+                      proto = "tcp";
+                      port = 80;
+                    }
+                  ];
+                };
                 inherit internet;
               };
               idr.envoy.resources.listeners = [

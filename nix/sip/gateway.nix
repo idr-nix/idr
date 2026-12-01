@@ -21,6 +21,29 @@ top: {
 
   apps = cfg.apps;
   appIds = lib.attrNames apps;
+  # What applications and the gateway's other instances send to Kamailio over
+  # the mesh: to 5060 and, with TLS, 5061, which lead to its current
+  # generation, and to the ports of a generation itself.
+  signalling =
+    lib.concatMap (proto: [
+      {
+        inherit proto;
+        port = 5060;
+      }
+      {
+        inherit proto;
+        port = {
+          inherit (cfg.kamailioPorts) from;
+          to = cfg.kamailioPorts.from + 79;
+        };
+      }
+    ]) ["udp" "tcp"]
+    ++ [
+      {
+        proto = "tcp";
+        port = 5061;
+      }
+    ];
   # Each application's dispatcher set, from its ID, so that it stays when
   # other applications come and go. Above the sets of trunk sources.
   setOf = id: toString (300000000 + lib.fromHexString (builtins.substring 0 7 (builtins.hashString "sha256" id)));
@@ -1159,9 +1182,25 @@ in {
 
     idr.mesh = {
       # The gateway's instances on other machines, which share registrations.
-      peers = lib.mkIf (cfg.replicas.psk != null) {
-        ${config.idr.mesh.id}.psk = cfg.replicas.psk;
-      };
+      peers = lib.mkMerge [
+        (lib.mkIf (cfg.replicas.psk != null) {
+          ${config.idr.mesh.id} = {
+            inherit (cfg.replicas) psk;
+            inbound = signalling;
+          };
+        })
+        # The applications' modules give their keys.
+        (lib.genAttrs appIds (_: {
+          inbound =
+            signalling
+            ++ [
+              {
+                proto = "udp";
+                port = cfg.mediaPorts;
+              }
+            ];
+        }))
+      ];
       publish =
         publicPorts
         ++ [

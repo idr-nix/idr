@@ -37,12 +37,14 @@ top: {
   workload = name: {
     # Wanted, not required: a start that fails for a required unit is never
     # repeated, while one that fails itself restarts. The start checks these.
-    wants = ["idr-mesh-agent.service" "idr-mesh-apply@${name}.service" "idr-mesh-dns.service" "idr-mesh-netns@${name}.service" "idr-mesh-dns-link@${name}.service" "idr-mesh-publish@${name}.service"];
+    wants = ["idr-mesh-agent.service" "idr-mesh-apply@${name}.service" "idr-mesh-dns.service" "idr-mesh-netns@${name}.service" "idr-mesh-dns-link@${name}.service" "idr-mesh-publish@${name}.service" "idr-mesh-firewall@${name}.service"];
     requires = ["systemd-tmpfiles-setup.service"];
     # A stop or restart of its namespace, as by hand, stops or restarts the
     # workload too.
     partOf = ["idr-mesh-netns@${name}.service"];
-    after = ["idr-mesh-netns@${name}.service" "idr-mesh-dns-link@${name}.service" "idr-mesh-publish@${name}.service" "idr-mesh-dns.service" "systemd-tmpfiles-setup.service"];
+    # After the deployment's rules too, when it restarts the workload: only
+    # ordered, as the workload's own firewall unit applies them otherwise.
+    after = ["idr-mesh-netns@${name}.service" "idr-mesh-dns-link@${name}.service" "idr-mesh-publish@${name}.service" "idr-mesh-firewall@${name}.service" "idr-mesh-firewall-refresh.service" "idr-mesh-dns.service" "systemd-tmpfiles-setup.service"];
     serviceConfig = {
       NetworkNamespacePath = "/run/idr-mesh-netns/${name}/namespace";
       InaccessiblePaths = ["/run/nscd"];
@@ -116,6 +118,22 @@ in {
           default = [];
           example = ["ca"];
           description = "For a peer in this service's cluster: names from the peer's `idr.mesh.shared`. This workload trusts the PEM certificates in each value's `certificates` list, in addition to the system's: they are added to its `/etc/ssl/certs`, without a restart.";
+        };
+        options.inbound = mkOption {
+          type = types.listOf (types.submodule {
+            options = {
+              proto = proto "Transport protocol of the connections.";
+              port = ports "Port, or range of ports, of this workload that the peer's instances may connect to.";
+            };
+          });
+          default = [];
+          example = [
+            {
+              proto = "tcp";
+              port = 5432;
+            }
+          ];
+          description = "Ports of this workload that the peer's instances may connect to; none when empty. Connections that this workload opens to the peer need the peer's `inbound` instead.";
         };
         options.module = mkOption {
           type = types.deferredModule;
@@ -306,6 +324,53 @@ in {
       '';
     };
 
+    firewall = {
+      input = mkOption {
+        type = types.lines;
+        default = "";
+        example = ''
+          tcp dport 9100 accept
+        '';
+        description = "nftables rules for the new connections that reach this workload over the mesh, from any peer, before the peers' `inbound` ports. What no rule decides and no peer's `inbound` allows is rejected.";
+      };
+      output = mkOption {
+        type = types.lines;
+        default = "";
+        example = ''
+          tcp dport 25 reject
+        '';
+        description = "nftables rules for what this workload sends over the mesh, which is allowed unless a rule decides otherwise.";
+      };
+    };
+
+    nftables.tables = mkOption {
+      type = types.attrsOf (types.submodule {
+        options = {
+          family = mkOption {
+            type = types.enum ["ip" "ip6" "inet" "arp" "bridge"];
+            default = "inet";
+            description = "Address family of the table.";
+          };
+          content = mkOption {
+            type = types.lines;
+            description = "The table's chains, sets and other content, in the nftables language.";
+          };
+        };
+      });
+      default = {};
+      example = lib.literalExpression ''
+        {
+          limits.content = '''
+            chain input {
+              type filter hook input priority filter; policy accept;
+              tcp dport 443 ct state new limit rate over 100/second drop
+            }
+          ''';
+        }
+      '';
+      description = "nftables tables of this workload's network namespace, by name, beside the mesh's own. They see all of the workload's traffic. What a table accepts, the mesh's tables can still drop. The rules are checked when built, without the workload's interfaces: match them by name, as `iifname \"idr-mesh\"`.";
+    };
+
     internet = {
       enable = lib.mkEnableOption "connections from this workload to the internet, through the host and only as `allow` permits";
       allow = mkOption {
@@ -339,8 +404,12 @@ in {
       message = "idr.mesh.peers keys must be twelve lowercase hexadecimal digits.";
     }
     {
-      assertion = lib.all (entry: lib.isInt entry.port || entry.port.from <= entry.port.to) (cfg.publish ++ cfg.internet.allow);
-      message = "idr.mesh.publish and idr.mesh.internet.allow port ranges must not end before they start.";
+      assertion = lib.all (entry: lib.isInt entry.port || entry.port.from <= entry.port.to) (cfg.publish ++ cfg.internet.allow ++ lib.concatMap (peer: peer.inbound) (lib.attrValues cfg.peers));
+      message = "Port ranges of idr.mesh.publish, idr.mesh.internet.allow and idr.mesh.peers.<id>.inbound must not end before they start.";
+    }
+    {
+      assertion = lib.all (name: builtins.match "[A-Za-z_][A-Za-z0-9_]{0,63}" name != null && !(lib.hasPrefix "idr_mesh" name)) (lib.attrNames cfg.nftables.tables);
+      message = "Names of idr.mesh.nftables.tables may contain only letters, digits and _, and must not start with a digit or with idr_mesh, which names the mesh's own tables.";
     }
     {
       assertion = !(lib.any (name: lib.hasSuffix ".mesh" name) names);

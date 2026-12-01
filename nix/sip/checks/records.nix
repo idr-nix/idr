@@ -44,6 +44,14 @@ top: {lib, ...}: {
           system.services.voice = {
             imports = [top.self.modules.service.sip];
             idr.mesh.id = voiceId;
+            # The stand-ins also send SIP from other ports than the application's,
+            # where the gateway's later answers reach them.
+            idr.mesh.firewall.input = "udp dport 5062-5099 accept";
+            # The stand-ins' media ports: those of sipp, LiveKit and baresip.
+            idr.sip.mediaPorts = {
+              from = 6000;
+              to = 40999;
+            };
             idr.sip.gateways.main = {
               id = gatewayId;
               psk.exec = "printf %s ${meshFixture.psk}";

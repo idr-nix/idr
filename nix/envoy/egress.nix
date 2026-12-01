@@ -74,6 +74,18 @@ in {
     # address.
     listenerNames = map (listener: listener.name or null) (lib.filter (listener: listener ? address) config.idr.envoy.resources.listeners);
     missing = lib.subtractLists listenerNames egress.listeners;
+    # The ports of the listeners that this service uses, which it may
+    # connect to on the egress.
+    inbound = lib.concatMap (listener:
+      lib.concatMap (address: let
+        socket = address.socket_address or {};
+      in
+        lib.optional (lib.isInt (socket.port_value or null)) {
+          proto = lib.toLower (socket.protocol or "tcp");
+          port = socket.port_value;
+        })
+      ([(listener.address or {})] ++ map (additional: additional.address or {}) (listener.additional_addresses or [])))
+    (lib.filter (listener: lib.elem (listener.name or null) egress.listeners) config.idr.envoy.resources.listeners);
     # This service's filter chains that name no sources, as
     # `[listener, chain]` in JSON: its configuration for the egress alone tells
     # them, as the egress's merges them with others'.
@@ -98,6 +110,7 @@ in {
         message = "The egress lacks listeners required by service ${meshId}: ${lib.concatStringsSep ", " missing}.";
       }
     ];
+    idr.mesh.peers.${meshId}.inbound = inbound;
     idr.envoy = _: {
       imports = [egress.envoy];
       issued = egress.tls;

@@ -7,6 +7,7 @@ import IDR.Common.Certificate (parseFingerprint)
 import IDR.Mesh.Addresses qualified as Addresses
 import IDR.Mesh.Agent qualified as Agent
 import IDR.Mesh.Dns.Transport qualified as DnsTransport
+import IDR.Mesh.Firewall qualified as Firewall
 import IDR.Mesh.Health qualified as Health
 import IDR.Mesh.Link qualified as Link
 import IDR.Mesh.Namespace qualified as NS
@@ -37,7 +38,8 @@ commands =
         Status.writeMetrics <$> arg "FILE",
       subcommand "dns-transport" "Manage the isolated mesh DNS namespace and links" dnsTransport,
       subcommand "publish" "Manage the links that carry a workload's published ports" publish,
-      subcommand "link" "Manage the links to peers on this machine in other meshes" link
+      subcommand "link" "Manage the links to peers on this machine in other meshes" link,
+      subcommand "firewall" "Manage workloads' firewalls and nftables tables in their namespaces" firewall
     ]
   where
     agentHelp = "Collect host addresses, and register and retire this host's mesh instances"
@@ -118,6 +120,19 @@ link =
       subcommand "remove" "Remove the link between two workloads" $
         Link.removeLink <$> arg "PROFILE"
     ]
+
+firewall :: Parser (IO ())
+firewall =
+  subcommands
+    [ subcommand "apply" "Apply a starting workload's firewall" $
+        Firewall.apply <$> service,
+      subcommand "unmark" "Forget that a workload's firewall was applied" $
+        Firewall.unmark <$> service,
+      subcommand "refresh" "Apply the configuration's firewalls to the workloads that have a namespace" $
+        pure Firewall.refresh
+    ]
+  where
+    service = readArg "SERVICE" NS.parseService
 
 arg :: (IsString a) => String -> Parser a
 arg name = strArgument (metavar name)

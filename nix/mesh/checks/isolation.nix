@@ -59,9 +59,34 @@ top: {lib, ...}: {
             }
           ];
           networking.nftables.enable = lib.mkIf (name == "alpha") (lib.mkForce false);
-          # Its TLS server gets a second name.
+          # Its TLS server gets a second name; or another port for alpha's app, in a
+          # range, without the rule and the table.
           specialisation = lib.mkIf (name == "beta") {
             named.configuration.system.services.tlsd.idr.mesh.tls.certificates.server.names = lib.mkForce ["tls.example.test" "more.example.test"];
+            firewall.configuration.system.services.app.idr.mesh = {
+              peers.${meshFixture.instances.alpha.id}.inbound = [
+                {
+                  proto = "tcp";
+                  port = {
+                    from = 8081;
+                    to = 8082;
+                  };
+                }
+              ];
+              firewall.input = lib.mkForce "";
+              nftables.tables = lib.mkForce {};
+            };
+            # A deployment that changes a workload's rules and restarts it:
+            # its start finds the new rules.
+            firewall.configuration.system.services.tlsd = {
+              idr.mesh.peers."666666666666".inbound = [
+                {
+                  proto = "tcp";
+                  port = 8444;
+                }
+              ];
+              systemd.service.serviceConfig.ExecStartPre = "+${lib.getExe pkgs.bash} -c '${lib.getExe' pkgs.util-linux "nsenter"} --net=/run/idr-mesh-netns/tlsd/namespace ${lib.getExe pkgs.nftables} list chain inet idr_mesh_firewall mesh_input | ${lib.getExe pkgs.gnugrep} -q 8444'";
+            };
           };
           systemd.services.nscd.unitConfig.ConditionPathExists = lib.mkIf (name == "alpha") "/run/mesh-test-start-nscd";
           system.services = lib.mkMerge [
@@ -75,6 +100,12 @@ top: {lib, ...}: {
                   body = "tlsd";
                 })
                 {
+                  idr.mesh.peers."666666666666".inbound = [
+                    {
+                      proto = "tcp";
+                      port = 8443;
+                    }
+                  ];
                   idr.mesh.tls = {
                     caSecret = meshFixture.secret "psk";
                     certificates.server.names = ["tls.example.test"];
@@ -115,6 +146,19 @@ top: {lib, ...}: {
             })
             # Root on beta shares a certificate that alpha's app trusts.
             {app.idr.mesh.shared = lib.mkIf (name == "beta") ["ca" "greeting"];}
+            # beta's app opens a port to every peer by a rule of its own, and
+            # has a table of its own.
+            (lib.mkIf (name == "beta") {
+              app.idr.mesh = {
+                firewall.input = "tcp dport 8083 accept";
+                nftables.tables.custom.content = ''
+                  chain input {
+                    type filter hook input priority filter; policy accept;
+                    tcp dport 8083 counter
+                  }
+                '';
+              };
+            })
             (lib.mkIf (name == "alpha") {
               # Names that only alpha's app resolves to beta's, of whose instances
               # it uses one.
@@ -323,6 +367,50 @@ top: {lib, ...}: {
               finally:
                   restore_dns_firewalls()
               blocked(alpha, cross_service)
+              alpha.wait_until_succeeds(request("beta"))
+
+          with subtest("a workload accepts from its peers only what its firewall allows"):
+              beta_app = alpha.succeed(inside(f"dig +short {instances['beta']['id']}.mesh AAAA")).strip()
+              for port in [8082, 8083]:
+                  beta.succeed(namespace("idr-mesh-app", f"${lib.getExe pkgs.busybox} httpd -p [::]:{port} -h ${probeRoot}"))
+
+              # Refused at once, not left to time out.
+              def refused(port):
+                  status, output = alpha.execute(inside(http(beta_app, port)))
+                  assert status == 7, f"expected a refused connection, got {status}: {output}"
+
+              def tables():
+                  return beta.succeed(namespace("idr-mesh-app", "nft list tables"))
+
+              main = "systemctl show app.service --property=MainPID --value"
+              running = beta.succeed(main)
+              refused(8082)
+              # The status tells of the refusal, and that the rules are the configuration's.
+              beta.succeed("idr-mesh status | jq -e '.workloads.app | .firewallOutdated == false and .firewallRefused >= 1'")
+              assert "idr_mesh_firewall_outdated{" in beta.succeed("idr-mesh metrics /run/mesh-test.prom && cat /run/mesh-test.prom")
+              # A rule of the workload's own opens a port to every peer.
+              assert alpha.succeed(inside(http(beta_app, 8083))).strip() == "reachable"
+              assert "table inet custom" in tables()
+              # A change applies to the running workload; a table that is no
+              # longer declared goes.
+              tls_server = "systemctl show tlsd.service --property=MainPID --value"
+              restarts = "systemctl show tlsd.service --property=NRestarts --value"
+              beta.wait_for_unit("tlsd.service")
+              before = beta.succeed(tls_server), beta.succeed(restarts)
+              beta.succeed("/run/booted-system/specialisation/firewall/bin/switch-to-configuration test", timeout=180)
+              # Restarted by the deployment, once: its start found its new rules, which
+              # it is ordered after.
+              assert "idr-mesh-firewall-refresh.service" in beta.succeed("systemctl show tlsd.service --property=After")
+              beta.wait_for_unit("tlsd.service")
+              assert beta.succeed(tls_server) != before[0] and beta.succeed(restarts) == before[1]
+              assert alpha.succeed(inside(http(beta_app, 8082))).strip() == "reachable"
+              refused(8083)
+              assert "table inet custom" not in tables()
+              assert "table inet idr_mesh_firewall" in tables()
+              beta.succeed("/run/booted-system/bin/switch-to-configuration test", timeout=180)
+              refused(8082)
+              assert alpha.succeed(inside(http(beta_app, 8083))).strip() == "reachable"
+              assert beta.succeed(main) == running
               alpha.wait_until_succeeds(request("beta"))
 
           with subtest("a new etcd password applies without restarting the agent"):

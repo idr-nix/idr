@@ -55,6 +55,7 @@ top: {config, ...}: {
       # ... this service's filter chain on the partner gateway's listener
     };
   };
+  idr.mesh.peers.${config.idr.envoy.gateways.public.id}.inbound = [{proto = "tcp"; port = 8080;}];
 }
 ```
 
@@ -106,7 +107,8 @@ The following options are relative to `idr.envoy.gateways.<name>`.
 The application can use plain HTTP to reach the egress even when the egress
 uses HTTPS to reach the upstream host. The egress role gives Envoy
 [internet access](../mesh/README.md#internet-access) and defines the listeners,
-without publishing them.
+without publishing them. The egress opens the listener ports listed in the
+workload's `egress.listeners` for that gateway.
 
 Applications sharing a listener can each declare several chains, matched by
 `filter_chain_match`. A chain the workload defines in its gateway entry's
@@ -257,6 +259,9 @@ top: {
         environment.GATUS_CONFIG_PATH = toString settings;
         serviceConfig.DynamicUser = true;
       };
+
+      # Allow the ingress to connect to the dashboard port.
+      idr.mesh.peers.${config.idr.envoy.gateways.public.id}.inbound = [{proto = "tcp"; port = cfg.port;}];
 
       # For the ingress: a virtual host in its route table, and a cluster.
       idr.envoy.gateways.public.ingress.envoy.resources = {

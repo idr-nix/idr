@@ -70,6 +70,14 @@ top: {lib, ...}: {
           };
         };
 
+        # The ingress connects to the service's port.
+        idr.mesh.peers.${config.idr.envoy.gateways.public.id}.inbound = [
+          {
+            proto = "tcp";
+            inherit (cfg) port;
+          }
+        ];
+
         # For the ingress: a virtual host in its route table, and a cluster.
         idr.envoy.gateways.public.ingress.envoy.resources = {
           routes = [

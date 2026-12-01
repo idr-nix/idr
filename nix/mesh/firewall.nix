@@ -1,0 +1,182 @@
+{
+  setupExe,
+  meshServices,
+}: {
+  config,
+  lib,
+  pkgs,
+  ...
+}: let
+  cfg = config.idr.mesh;
+  # The addresses of a service's instances.
+  range = prefix: id: "${prefix}:${lib.concatMapStringsSep ":" (offset: builtins.substring offset 4 id) [0 4 8]}::/96";
+  # A port, or a range of ports, in nftables.
+  ports = port:
+    if lib.isInt port
+    then toString port
+    else "${toString port.from}-${toString port.to}";
+  # One rule for each port or range: a set would refuse those that overlap.
+  allowed = source: map (entry: "ip6 saddr ${range source.prefix source.id} meta l4proto ${entry.proto} ct original proto-dst ${ports entry.port} accept") (lib.unique (map (entry: {inherit (entry) proto port;}) source.inbound));
+  # Peers in the workload's own mesh, and those in others, which it reaches
+  # over links. A cluster that is not declared fails an assertion instead.
+  sources = service:
+    lib.filter (source: source.prefix != null && source.inbound != []) (
+      lib.mapAttrsToList (id: peer: {
+        inherit id;
+        inherit (peer) inbound;
+        prefix = service.ipv6Prefix;
+      })
+      service.peers
+      ++ lib.mapAttrsToList (id: link: {
+        inherit id;
+        inherit (link) inbound;
+        prefix = cfg.etcd.${link.cluster}.ipv6Prefix or null;
+      })
+      service.links
+    );
+  lines = text: lib.filter (line: line != "") (lib.splitString "\n" text);
+  indented = lib.concatMapStrings (line: "  ${line}\n");
+  chain = name: body: ["chain ${name} {"] ++ map (line: "  ${line}") body ++ ["}"];
+  # Removes a table's chains and sets as well, which flushing it would leave.
+  table = mark: family: name: content: ''
+    table ${family} ${name} {}
+    delete table ${family} ${name}
+    table ${family} ${name} {
+      comment "${mark}"
+    ${indented content}}
+  '';
+  # The workload's WireGuard interface and its links to peers in other meshes
+  # carry the mesh's traffic. A new connection from there passes only to a
+  # port that its peer may connect to, or as the workload's own rules decide;
+  # others fail at once instead of timing out. A peer's addresses are its
+  # own: WireGuard and the links' firewalls take no other source from it. What
+  # a link forwards is the link's firewall's to decide. The workload sends
+  # what its own rules do not refuse.
+  mesh = service:
+    chain "mesh_input" (
+      lines service.firewall.input
+      ++ lib.concatMap allowed (sources service)
+      # Counted, for whoever looks for a refused connection.
+      ++ ["meta l4proto tcp counter reject with tcp reset" "counter reject with icmpx admin-prohibited"]
+    )
+    ++ chain "input" [
+      "type filter hook input priority filter; policy accept;"
+      ''iifname != "idr-mesh" iifname != "idrl*" accept''
+      "ct state established,related accept"
+      # Not answered: a reset for a late segment would end its connection.
+      "ct state invalid drop"
+      "jump mesh_input"
+    ]
+    ++ chain "output" ([
+        "type filter hook output priority filter; policy accept;"
+        ''oifname != "idr-mesh" oifname != "idrl*" accept''
+      ]
+      ++ lines service.firewall.output);
+  profiles =
+    lib.mapAttrs (name: service: let
+      alias = "idr-mesh-firewall-${builtins.substring 0 32 (builtins.hashString "sha256" name)}";
+      own =
+        lib.mapAttrsToList (table: settings: {
+          inherit (settings) family content;
+          name = table;
+        })
+        service.nftables.tables;
+      # Each table's comment tells whose it is and of which rules, so that tables
+      # of the same rules stay as they are.
+      text = mark:
+        table mark "inet" "idr_mesh_firewall" (mesh service)
+        + lib.concatMapStrings (entry: table mark entry.family entry.name (lines entry.content)) own;
+      version = builtins.substring 0 32 (builtins.hashString "sha256" (text alias));
+    in {
+      inherit alias version;
+      tables = map (table: {inherit (table) family name;}) ([
+          {
+            family = "inet";
+            name = "idr_mesh_firewall";
+          }
+        ]
+        ++ own);
+      # Checked when built, as the system's own ruleset, so that a rule that
+      # nftables refuses fails the build instead of the deployment.
+      rules = pkgs.writeTextFile {
+        name = "idr-mesh-firewall-${builtins.substring 0 16 (builtins.hashString "sha256" name)}.nft";
+        text = text "${alias} ${version}";
+        checkPhase = ''
+          LD_PRELOAD=${pkgs.buildPackages.lklWithFirewall.lib}/lib/liblkl-hijack.so \
+            ${lib.getExe' pkgs.buildPackages.nftables "nft"} --check --file $out
+        '';
+      };
+    })
+    meshServices;
+  profile = name: pkgs.writeText "idr-mesh-firewall.json" (builtins.toJSON profiles.${name});
+  capabilities = {
+    CapabilityBoundingSet = ["CAP_NET_ADMIN" "CAP_SYS_ADMIN" "CAP_DAC_OVERRIDE"];
+    NoNewPrivileges = true;
+  };
+in {
+  config = lib.mkIf cfg.enable {
+    environment.etc = lib.mapAttrs' (name: _: lib.nameValuePair "idr-mesh/firewall/${name}.json" {source = profile name;}) meshServices;
+    assertions = [
+      {
+        assertion = !(lib.hasInfix builtins.storeDir config.systemd.units."idr-mesh-firewall@.service".text);
+        message = "idr-mesh-firewall@.service must hold no store path: a deployment would reload its instances, also of workloads that it stops.";
+      }
+    ];
+    systemd.services = {
+      # Before a workload starts, in its new namespace. The unit never
+      # changes, so no deployment touches its instances: one that also stops
+      # a workload would find that workload's instance gone. The tables go
+      # with the namespace: a stop leaves them, as removing them would open
+      # the workload.
+      "idr-mesh-firewall@" = {
+        description = "Mesh firewall for %i";
+        bindsTo = ["idr-mesh-netns@%i.service"];
+        after = ["idr-mesh-netns@%i.service"];
+        partOf = ["idr-mesh-netns@%i.service"];
+        enableDefaultPath = false;
+        environment = lib.mapAttrs (_: _: null) config.systemd.globalEnvironment;
+        unitConfig = {
+          StopWhenUnneeded = true;
+          StartLimitIntervalSec = 0;
+        };
+        serviceConfig =
+          capabilities
+          // {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            # Leaves the file that tells the workload's start that the
+            # firewall is there; see shared.nix.
+            ExecStart = "${setupExe} firewall apply %i";
+            ExecStopPost = "${setupExe} firewall unmark %i";
+            # A workload's start waits for this.
+            TimeoutStartSec = "1min";
+            Restart = "on-failure";
+            RestartSec = "5s";
+          };
+      };
+      # A deployment's rules, for the workloads that have a namespace: each
+      # replaces its tables at once and keeps running, with the connections
+      # it has.
+      idr-mesh-firewall-refresh = {
+        description = "Mesh firewalls of the current configuration";
+        wantedBy = ["multi-user.target"];
+        restartTriggers = [(pkgs.writeText "idr-mesh-firewall.json" (builtins.toJSON profiles))];
+        # Restarted with the workloads that the deployment restarts, which are
+        # ordered after it, instead of stopped before them and started later.
+        stopIfChanged = false;
+        unitConfig.StartLimitIntervalSec = 0;
+        serviceConfig =
+          capabilities
+          // {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            ExecStart = "${setupExe} firewall refresh";
+            # Workloads that a deployment restarts wait for this.
+            TimeoutStartSec = "5min";
+            Restart = "on-failure";
+            RestartSec = "30s";
+          };
+      };
+    };
+  };
+}

@@ -47,7 +47,22 @@
     peers,
     body,
   }: {
-    imports = [top.self.modules.service.mesh];
+    imports = [
+      top.self.modules.service.mesh
+      # Every peer of a test service may connect to its HTTP server.
+      {
+        options.idr.mesh.peers = lib.mkOption {
+          type = lib.types.attrsOf (lib.types.submodule {
+            inbound = [
+              {
+                proto = "tcp";
+                port = 8080;
+              }
+            ];
+          });
+        };
+      }
+    ];
     idr.mesh = {
       inherit id;
       peers = lib.genAttrs peers (_: {psk = secret "psk";});

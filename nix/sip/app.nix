@@ -435,6 +435,18 @@ in {
         own credentials.
       '';
     };
+    mediaPorts = {
+      from = mkOption {
+        type = types.port;
+        example = 10000;
+        description = "First of the UDP ports that the application receives media on, which the gateways may send to.";
+      };
+      to = mkOption {
+        type = types.port;
+        example = 20000;
+        description = "Last of the UDP ports that the application receives media on.";
+      };
+    };
     health = mkOption {
       type = types.nullOr (types.submodule {
         options = {
@@ -646,10 +658,28 @@ in {
     idr.secrets-recipients = lib.concatMap (gateway: sopsFiles (lib.attrValues gateway.secrets)) (lib.attrValues config.idr.sip.gateways);
 
     # The application reaches its trunks' and clients' domains through the
-    # gateways.
+    # gateways, which reach its SIP port, its health check and its media ports.
     idr.mesh.peers = lib.mkMerge (lib.mapAttrsToList (_: gateway: {
         ${gateway.id} = {
           inherit (gateway) psk;
+          inbound =
+            [
+              {
+                proto =
+                  if gateway.transport == "udp"
+                  then "udp"
+                  else "tcp";
+                inherit (gateway) port;
+              }
+              {
+                proto = "udp";
+                port = app.mediaPorts;
+              }
+            ]
+            ++ lib.optional (gateway.health != null) {
+              proto = "tcp";
+              inherit (gateway.health) port;
+            };
           names =
             lib.unique (lib.mapAttrsToList (_: trunk: trunk.domain) (lib.filterAttrs (_: trunk: trunk.direction != "inbound") gateway.trunks)
               ++ lib.mapAttrsToList (_: client: client.domain) gateway.clients);

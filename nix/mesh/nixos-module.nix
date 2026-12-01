@@ -46,7 +46,7 @@ top: {
   # inventory keys, including when a subservice has the empty name.
   collect = name: service:
     lib.optionalAttrs ((service.idr or {}) ? mesh) {
-      ${name} = {inherit (service.idr.mesh) id etcd peers publish internet shared reloadOnShared ipv4Placeholder units weight leases metricsFile tls;};
+      ${name} = {inherit (service.idr.mesh) id etcd peers publish internet firewall nftables shared reloadOnShared ipv4Placeholder units weight leases metricsFile tls;};
     }
     // lib.concatMapAttrs (child: collect (lib.concatStringsSep "-" (lib.filter (part: part != "") [name child]))) service.services;
   # Each PSK becomes a local secret: a source, or an alias of a reference.
@@ -95,7 +95,7 @@ top: {
     links = lib.mapAttrs (id: peer: {
       cluster = peerCluster peer;
       workload = localService id (peerCluster peer);
-      inherit (peer) names routes trust shared;
+      inherit (peer) names routes trust shared inbound;
       # Of the routes, this service forwards its own peers for the linked
       # workload, and reaches the others through it.
       forwards = lib.filter (route: peers ? ${route}) peer.routes;
@@ -135,6 +135,7 @@ in {
     (importApply ./netns.nix {inherit setupExe meshServices;})
     (importApply ./dns.nix {inherit setupExe reloadStep meshServices;})
     (importApply ./publish.nix {inherit setupExe reloadStep meshServices;})
+    (importApply ./firewall.nix {inherit setupExe meshServices;})
     (importApply ./link.nix {inherit setupExe meshServices;})
     (importApply ./shared.nix {inherit setupExe meshServices;})
     (importApply ./tls.nix {inherit meshServices;})

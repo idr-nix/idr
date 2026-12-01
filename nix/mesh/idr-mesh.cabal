@@ -43,6 +43,7 @@ executable idr-mesh
     IDR.Mesh.Etcd.Connection
     IDR.Mesh.Etcd.Effect
     IDR.Mesh.Etcd.Types
+    IDR.Mesh.Firewall
     IDR.Mesh.Health
     IDR.Mesh.Identity
     IDR.Mesh.Instance

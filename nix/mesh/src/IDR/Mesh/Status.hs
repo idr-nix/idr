@@ -22,6 +22,7 @@ import IDR.Common.Process (ChildStderr (CloseStderr), readProcessBytes)
 import IDR.Mesh.Addresses (addressesFile, addressesVersion)
 import IDR.Mesh.Common (atomicWriteWithMode, listIfPresent, readSaved, trySync)
 import IDR.Mesh.Converge (defaultMaxInstances, snapshotDirectory)
+import IDR.Mesh.Firewall qualified as Firewall
 import IDR.Mesh.Instance (registeredDirectory, registeredVersion)
 import IDR.Mesh.Inventory qualified as Inventory
 import IDR.Mesh.Namespace qualified as NS
@@ -72,6 +73,12 @@ data Workload = Workload
     -- Only while the workload is up: its last reload failed, so it runs with
     -- older configuration or values.
     reloadFailed :: Maybe Bool,
+    -- Only while the workload is up: its firewall is not that of the
+    -- configuration, as when applying a deployment's rules failed.
+    firewallOutdated :: Maybe Bool,
+    -- New connections from the mesh that its firewall refused since its rules
+    -- last changed.
+    firewallRefused :: Maybe Int,
     -- By value of its service, the instances, as "<service id>/<instance
     -- id>", that do not rely on the value's first certificate yet.
     holdouts :: Maybe (Map Text [Text]),
@@ -126,6 +133,9 @@ workload now name declared = do
     -- The workload can go down while this reads its link.
     (Just _, Right ns) -> either (const Nothing) Just <$> trySync (WG.readInterface ns (Inventory.ipv6Prefix declared))
     _ -> pure Nothing
+  firewall <- case (status, NS.parseService name) of
+    (Just _, Right ns) -> either (const Nothing) Just <$> trySync (Firewall.state ns)
+    _ -> pure Nothing
   let presence = fromMaybe [] (snapshot >>= parseMaybe snapshotPresence)
       counts = Map.fromListWith (+) [(s, 1 :: Int) | s <- fromMaybe [] (snapshot >>= parseMaybe snapshotServices)]
       limit s = Map.findWithDefault defaultMaxInstances s (Inventory.maxInstances declared)
@@ -149,6 +159,8 @@ workload now name declared = do
         active = (`elem` ["active", "reloading", "refreshing"]) . unitActive <$> unit,
         restarts = unit >>= unitRestarts,
         reloadFailed = (/= "success") . unitReload <$> (unit <* status),
+        firewallOutdated = Firewall.outdated <$> firewall,
+        firewallRefused = Firewall.refused <$> firewall,
         holdouts = ownValues snapshot "holdouts",
         unlisted = ownValues snapshot "unlisted"
       }
@@ -235,6 +247,10 @@ metrics host =
         each (\w -> [([], length m) | Just m <- [missingTrust w]]),
       family "idr_mesh_reload_failed" "Whether the up workload's last reload failed." $
         each (\w -> [([], flag f) | Just f <- [reloadFailed w]]),
+      family "idr_mesh_firewall_outdated" "Whether the up workload's firewall is not that of the configuration." $
+        each (\w -> [([], flag f) | Just f <- [firewallOutdated w]]),
+      counter "idr_mesh_firewall_refused_total" "New connections from the mesh that the workload's firewall refused since its rules last changed." $
+        each (\w -> [([], n) | Just n <- [firewallRefused w]]),
       family "idr_mesh_holdouts" "Instances that do not rely on the first certificate of a value of the workload's service yet." $
         each (\w -> [([("value", value)], length held) | Just byValue <- [holdouts w], (value, held) <- Map.toList byValue]),
       family "idr_mesh_unlisted" "Instances that rely on none of the certificates of a value of the workload's service." $

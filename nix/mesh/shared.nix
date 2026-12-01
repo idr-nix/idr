@@ -24,14 +24,14 @@
   # The files of the service's mesh and ID; see IDR.Mesh.Sharing.
   directory = name: service: "/var/lib/idr-mesh/shared/${name}/${lib.replaceStrings [":"] ["-"] service.ipv6Prefix}-${service.id}";
   # Steps that a workload's start needs leave a file here while they have
-  # succeeded: its preparation, its DNS link, its publish link and its IPv4
-  # placeholder, if it has one. The workload's start reads them first, so
+  # succeeded: its preparation, its DNS link, its publish link, its firewall
+  # and its IPv4 placeholder, if it has one. The workload's start reads them first, so
   # that without one it fails and, as any failure of its own, repeats.
   # Reloads and stops read none, so that a running workload reloads and
   # drains while a link is down. Its namespace needs no file: the workload
   # already joins it.
   steps = "/run/idr-mesh-steps";
-  stepFiles = service: ["prepared" "dns-link" "publish"] ++ lib.optional service.ipv4Placeholder "ipv4" ++ lib.optional (service.tls.caSecret != null) "tls";
+  stepFiles = service: ["prepared" "dns-link" "publish" "firewall"] ++ lib.optional service.ipv4Placeholder "ipv4" ++ lib.optional (service.tls.caSecret != null) "tls";
   marked = step: "${pkgs.coreutils}/bin/install -D --mode=0644 /dev/null ${steps}/%i/${step}";
   unmarked = step: "${pkgs.coreutils}/bin/rm --force ${steps}/%i/${step}";
 in {

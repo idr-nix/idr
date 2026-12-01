@@ -24,6 +24,7 @@ in {
       imports = [inputs.idr.modules.service.sip];
       idr.mesh.id = "aaaaaaaaaaaa";
       idr.sip.transport = "tcp";
+      idr.sip.mediaPorts = {from = 10000; to = 20000;};
 
       idr.sip.gateways.main = {
         id = "bbbbbbbbbbbb"; # Mesh ID of the gateway service.
@@ -86,15 +87,17 @@ the lowest ratio of active calls to [mesh weight](../mesh/README.md#workload-det
 
 ### Applications
 
-The application-wide settings below can also be set under `idr.sip.gateways.<name>`
-for an individual gateway. For example, `idr.sip.gateways.main.recording = true;`
-enables recording for this application’s calls through `main`. If a gateway
+Except for `idr.sip.mediaPorts`, the application-wide settings below can also
+be set under `idr.sip.gateways.<name>` for an individual gateway. For example,
+`idr.sip.gateways.main.recording = true;` enables recording for this
+application’s calls through `main`. If a gateway
 overrides `transport` and no port is set explicitly, the port follows that
 gateway’s transport.
 
 | Option | Purpose |
 |---|---|
 | `idr.sip.port`, `idr.sip.transport` | Port and transport the gateway uses to reach the application over the mesh. The transport defaults to `"udp"`. The port defaults to `5060` for `"udp"` or `"tcp"` and `5061` for `"tls"`. |
+| `idr.sip.mediaPorts` | Required UDP port range on which the application receives media from its gateways. |
 | `idr.sip.addresses` | Where the gateway sends media to the application. `"announced"` (default) uses the addresses the application advertises in SDP. Use `"source"` if those addresses are unreachable over the mesh. It uses the source IP of the application’s SIP messages and is the default when `idr.mesh.ipv4Placeholder = true`. |
 | `idr.sip.mediaEncryption`, `idr.sip.codecs`, `idr.sip.t38` | Between the application and the gateway, audio defaults to plain RTP over the WireGuard mesh. The codec list is unrestricted by default, and T.38 fax is disabled. Each trunk or client group configures media encryption separately. |
 | `idr.sip.authentication` | Credentials the gateway uses to answer SIP Digest challenges from the application. By default, the gateway forwards authentication challenges to the caller. For phones authenticating to the gateway, see [Clients](#clients). |
