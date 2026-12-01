@@ -11,7 +11,7 @@ top: {lib, ...}: {
       # the package set.
       devshells.default = let
         haskellPackages = pkgs.callPackage ./package-set.nix {};
-        local = [haskellPackages.idr-agda-setup haskellPackages.idr-common config.packages.idr-mesh config.packages.idr-mesh-ca config.packages.idr-envoy-supervisor config.packages.idr-sip-common config.packages.idr-sip-supervisor config.packages.idr-sip-rtpengine config.packages.idr-sip-records config.packages.idr-sip-valkey-loaded config.packages.idr-ceph];
+        local = [haskellPackages.idr-agda-setup haskellPackages.idr-common config.packages.idr-mesh config.packages.idr-mesh-ca config.packages.idr-envoy-supervisor config.packages.idr-agentgateway-supervisor config.packages.idr-sip-common config.packages.idr-sip-supervisor config.packages.idr-sip-rtpengine config.packages.idr-sip-records config.packages.idr-sip-valkey-loaded config.packages.idr-ceph];
         names = map (package: package.pname) local;
         dependencies = kind: lib.concatMap (package: package.getCabalDeps.${kind} or []) local;
         external =

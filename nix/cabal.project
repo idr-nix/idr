@@ -5,6 +5,7 @@ packages:
   haskell/idr-common
   mesh
   mesh/ca
+  agentgateway/supervisor
   envoy/supervisor
   sip/common
   sip/launcher

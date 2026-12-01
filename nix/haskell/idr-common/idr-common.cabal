@@ -12,6 +12,7 @@ library
   exposed-modules:
     IDR.Common.Certificate
     IDR.Common.File
+    IDR.Common.Handover
     IDR.Common.Log
     IDR.Common.MeshValue
     IDR.Common.Process

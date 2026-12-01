@@ -1,0 +1,54 @@
+cabal-version:      3.0
+name:               idr-agentgateway-supervisor
+version:            0.1.0.0
+build-type:         Custom
+license:            MIT
+synopsis:           Runs agentgateway for a service
+extra-source-files: src/IDR/Agentgateway/Supervisor/*.agda
+
+custom-setup
+  setup-depends:
+    , base
+    , idr-agda-setup
+
+executable idr-agentgateway-supervisor
+  default-language:   GHC2021
+  default-extensions: OverloadedStrings
+  ghc-options:        -Wall -Werror=incomplete-patterns -threaded -rtsopts
+  hs-source-dirs:     app src
+  main-is:            Main.hs
+  autogen-modules:
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.IDR.Agentgateway.Supervisor.Foreign
+    MAlonzo.Code.IDR.Agentgateway.Supervisor.Kernel
+    MAlonzo.RTE
+
+  other-modules:
+    IDR.Agentgateway.Supervisor.Commands
+    IDR.Agentgateway.Supervisor.Run
+    IDR.Agentgateway.Supervisor.Runtime
+    IDR.Agentgateway.Supervisor.Socket
+    IDR.Agentgateway.Supervisor.Types
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.IDR.Agentgateway.Supervisor.Foreign
+    MAlonzo.Code.IDR.Agentgateway.Supervisor.Kernel
+    MAlonzo.RTE
+
+  build-depends:
+    , aeson
+    , base
+    , base64-bytestring
+    , bytestring
+    , containers
+    , crypton
+    , directory
+    , filepath
+    , idr-common
+    , network
+    , process
+    , text
+    , unix

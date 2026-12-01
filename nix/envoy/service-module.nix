@@ -13,18 +13,6 @@ top: {
   inherit (systemdPackage.stdenv.hostPlatform) system;
   pkgs = top.inputs.nixpkgs.legacyPackages.${system};
 
-  json =
-    types.nullOr (types.oneOf [
-      types.bool
-      types.int
-      types.float
-      types.str
-      types.path
-      (types.attrsOf json)
-      jsonList
-    ])
-    // {description = "JSON value";};
-
   # Whether a location ends with the given fields.
   endsWith = suffix: loc: lib.length loc >= lib.length suffix && lib.drop (lib.length loc - lib.length suffix) loc == suffix;
   # The field at a list's location, its parent and its grandparent.
@@ -53,78 +41,18 @@ top: {
   # lists concatenate. Applications that share a certificate add the same
   # domain matcher, which Envoy refuses twice, so domain matchers are kept
   # once.
-  # Elements may be wrapped in mkIf, mkMerge or a priority, as definitions.
-  jsonList = types.mkOptionType {
-    name = "jsonList";
-    description = "list of JSON values, merged by name where Envoy's configuration names its elements";
-    descriptionClass = "noun";
-    check = lib.isList;
-    merge = loc: defs: let
-      # The elements behind mkMerge, true mkIf and mkOrder, as definitions
-      # would be, keeping priorities. Names, not orders, place merged
-      # elements.
-      discharge = value:
-        if value._type or null == "merge"
-        then lib.concatMap discharge value.contents
-        else if value._type or null == "if"
-        then lib.optionals value.condition (discharge value.content)
-        else if value._type or null == "order"
-        then discharge value.content
-        else if value._type or null == "override"
-        then map (content: value // {inherit content;}) (discharge value.content)
-        else [value];
-      # A value as the module system resolves it, or null when it has none.
-      plain = value:
-        (lib.modules.mergeDefinitions loc types.raw [
-          {
-            file = "<name>";
-            inherit value;
-          }
-        ])
-        .optionalValue
-        .value
-        or null;
-      entries = lib.concatMap (def:
-        lib.concatMap (element:
-          map (value: {
-            inherit (def) file;
-            inherit value;
-          }) (discharge element))
-        def.value)
-      defs;
-      nameOf = entry: let
-        value =
-          if entry.value._type or null == "override"
-          then entry.value.content
-          else entry.value;
-      in
-        if lib.isAttrs value
-        then plain (value.name or null)
+  inherit
+    (top.idr-lib.types.jsonMergedBy {
+      description = "list of JSON values, merged by name where Envoy's configuration names its elements";
+      key = loc:
+        if structural loc
+        then "name"
         else null;
-      # An element's name, or, without one, its position.
-      keyed =
-        lib.imap0 (position: entry: let
-          name = nameOf entry;
-        in {
-          inherit entry;
-          key =
-            if lib.isString name && name != ""
-            then {inherit name;}
-            else {inherit position;};
-        })
-        entries;
-      concatenated = (types.listOf json).merge loc defs;
-    in
-      if structural loc
-      then
-        map (key:
-          json.merge (loc ++ ["[${key.name or "#${toString key.position}"}]"])
-          (lib.modules.filterOverrides (map (keyed: keyed.entry) (lib.filter (keyed: keyed.key == key) keyed))))
-        (lib.unique (map (keyed: keyed.key) keyed))
-      else if at loc 1 == "domain_matchers" && at loc 2 == "typed_config" && at loc 3 == "custom_match" && !(inMetadata loc)
-      then lib.unique concatenated
-      else concatenated;
-  };
+      unique = loc: at loc 1 == "domain_matchers" && at loc 2 == "typed_config" && at loc 3 == "custom_match" && !(inMetadata loc);
+    })
+    json
+    jsonList
+    ;
 
   # Fields that refer to a secret by name, in Envoy 1.40's API.
   secretFields = [

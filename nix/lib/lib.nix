@@ -298,6 +298,152 @@ in
     types.atLeast = minimum: lib.types.addCheck lib.types.int (n: n >= minimum) // {description = "integer of at least ${toString minimum}";};
 
     /**
+    # Type
+
+
+        types.jsonMergedBy :: { key :: [String] -> String | [[String]] | Null, unique :: [String] -> Bool, description :: String } -> { json :: OptionType, jsonList :: OptionType }
+
+
+    Types for a program's own configuration format, given as JSON values:
+    `json` for any value and `jsonList` for its lists. `key` tells, by a
+    list's location, the field that identifies its elements, a list of
+    fields that together identify them, or null. In a list with such a field
+    or fields, elements with the same values merge, in the order in which the
+    values first appear, and elements without one stay as they are. Other
+    lists concatenate; those that `unique` names keep equal elements once.
+    Elements may be wrapped in mkIf, mkMerge or a priority, as definitions.
+    */
+    types.jsonMergedBy = {
+      key,
+      unique ? (_: false),
+      description ? "list of JSON values",
+    }: let
+      json =
+        lib.types.nullOr (lib.types.oneOf [
+          lib.types.bool
+          lib.types.int
+          lib.types.float
+          lib.types.str
+          lib.types.path
+          (lib.types.attrsOf json)
+          jsonList
+        ])
+        // {description = "JSON value";};
+      jsonList = lib.types.mkOptionType {
+        name = "jsonList";
+        inherit description;
+        descriptionClass = "noun";
+        check = lib.isList;
+        merge = loc: defs: let
+          identity = key loc;
+          # The elements behind mkMerge, true mkIf and mkOrder, as definitions
+          # would be, keeping priorities. Keys, not orders, place merged
+          # elements.
+          discharge = value:
+            if value._type or null == "merge"
+            then lib.concatMap discharge value.contents
+            else if value._type or null == "if"
+            then lib.optionals value.condition (discharge value.content)
+            else if value._type or null == "order"
+            then discharge value.content
+            else if value._type or null == "override"
+            then map (content: value // {inherit content;}) (discharge value.content)
+            else [value];
+          # A value as the module system resolves it, or null when it has none.
+          plain = value:
+            (lib.modules.mergeDefinitions loc lib.types.raw [
+              {
+                file = "<${
+                  if lib.isString identity
+                  then identity
+                  else builtins.toJSON identity
+                }>";
+                inherit value;
+              }
+            ])
+            .optionalValue
+            .value
+            or null;
+          entries = lib.concatMap (def:
+            lib.concatMap (element:
+              map (value: {
+                inherit (def) file;
+                inherit value;
+              }) (discharge element))
+            def.value)
+          defs;
+          identityOf = entry: let
+            value =
+              if entry.value._type or null == "override"
+              then entry.value.content
+              else entry.value;
+            paths =
+              if lib.isString identity
+              then [[identity]]
+              else if lib.isList identity
+              then identity
+              else [];
+            # Read through wrappers at every step, as a priority may wrap a
+            # field or the object that holds it.
+            read = path: value: let
+              resolved = plain value;
+            in
+              if path == []
+              then resolved
+              else if lib.isAttrs resolved && builtins.hasAttr (lib.head path) resolved
+              then read (lib.tail path) resolved.${lib.head path}
+              else null;
+            values = map (path: read path value) paths;
+          in
+            if
+              lib.isAttrs value
+              && paths != []
+              && lib.all lib.isString values
+              && (lib.length values > 1 || lib.head values != "")
+            then
+              if lib.length values == 1
+              then lib.head values
+              else values
+            else null;
+          # An element's identity, or, without one, its position.
+          keyed =
+            lib.imap0 (position: entry: let
+              name = identityOf entry;
+            in {
+              inherit entry;
+              key =
+                if (lib.isString name && name != "") || lib.isList name
+                then {inherit name;}
+                else {inherit position;};
+            })
+            entries;
+          concatenated = (lib.types.listOf json).merge loc defs;
+        in
+          if identity != null
+          then
+            map (key:
+              json.merge (loc
+                ++ [
+                  "[${
+                    if key ? name
+                    then
+                      if lib.isString key.name
+                      then key.name
+                      else builtins.toJSON key.name
+                    else "#${toString key.position}"
+                  }]"
+                ])
+              (lib.modules.filterOverrides (map (keyed: keyed.entry) (lib.filter (keyed: keyed.key == key) keyed))))
+            (lib.unique (map (keyed: keyed.key) keyed))
+          else if unique loc
+          then lib.unique concatenated
+          else concatenated;
+      };
+    in {
+      inherit json jsonList;
+    };
+
+    /**
     A machine-local secret declaration. A reference aliases an existing
     runtime secret. A generated source can use such references as inputs at
     any depth, as in `idr.secrets-source` on machines and modular services.
@@ -721,6 +867,21 @@ in
         check = value: lib.types.path.check value || idr-lib.types.certificate.check value;
         merge = loc: defs: oneCertificate "The option `${lib.showOption loc}' in ${lib.showFiles (lib.getFiles defs)}" (map (def: def.value) defs);
       }));
+
+    /**
+    The range containing the mesh addresses of a service's instances, as
+    text.
+
+    # Example
+
+    ```nix
+    meshRange { ipv6Prefix = "fd00:1234:5678"; id = "aaaabbbbcccc"; }
+    => "fd00:1234:5678:aaaa:bbbb:cccc::/96"
+    ```
+    */
+    meshRange = service: let
+      range = idr-lib.envoySourceRange service;
+    in "${range.address_prefix}/${toString range.prefix_len}";
 
     /**
     The Envoy CIDR range containing the mesh addresses of a service's
