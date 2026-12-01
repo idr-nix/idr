@@ -42,12 +42,14 @@ data Discovery = Discovery
 
 -- Publishes the retained snapshot first, so peers stay usable while etcd is
 -- unreachable, and then every refresh. It runs until the watch fails.
-discover :: (IOE :> es) => Server -> Discovery -> (Snapshot -> Eff es ()) -> Eff es ()
-discover server d publish = do
+-- `fresh` runs once the first read from etcd has given a snapshot.
+discover :: (IOE :> es) => Server -> Discovery -> (Snapshot -> Eff es ()) -> Eff es () -> Eff es ()
+discover server d publish fresh = do
   previous <- liftIO (retained d)
   mapM_ publish previous
   withEtcd (E.withMeshEtcd server) $ do
     initial <- refreshSnapshot d (raise . publish) previous Nothing
+    raise fresh
     watchPeers d (raise . publish) initial
 
 -- See `encodeState`.

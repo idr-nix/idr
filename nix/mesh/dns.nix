@@ -150,12 +150,14 @@
       reloadTriggers = lib.attrValues resolvs;
       requires = ["systemd-tmpfiles-setup.service"];
       after = ["systemd-tmpfiles-setup.service"];
-      unitConfig.StopWhenUnneeded = true;
+      # An instance stays when its workload leaves the configuration: a
+      # deployment reloads every instance that it finds, and fails for one
+      # that has stopped meanwhile. Its reload then has no file to copy.
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
         ExecStart = copyResolv;
-        ExecReload = copyResolv;
+        ExecReload = "-${copyResolv}";
       };
     };
   };

@@ -16,10 +16,10 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Effectful
-import Effectful.Concurrent (Concurrent, threadDelay)
-import Effectful.Concurrent.Async (mapConcurrently_)
+import Effectful.Concurrent (Concurrent, forkIO, threadDelay)
+import Effectful.Concurrent.Async (async, cancel, mapConcurrently_, waitCatchSTM)
 import Effectful.Concurrent.STM (atomically, newTVarIO, registerDelay)
-import Effectful.Exception (finally, trySync)
+import Effectful.Exception (finally, mask, onException, throwIO, trySync)
 import Effectful.Reader.Static (Reader, ask, asks)
 import IDR.Mesh.Desired qualified as D
 import IDR.Mesh.Effects (Log, logFailure)
@@ -99,7 +99,29 @@ discovering ns scope snapshot = forever $ do
       discovery = Discovery (mesh scope) (key scope) (own scope) (declared scope) sharing cache
   result <- trySync $ do
     Cluster {server} <- clusterOf (mesh scope)
-    discover server discovery (atomically . writeTVar snapshot . Just)
+    -- The first read of the peers is answered within a minute, or discovery
+    -- starts anew: a request that etcd's proxy took before it reached etcd,
+    -- as right after a machine started, may never be answered, and the
+    -- workload would stay without its peers and their values. The attempt
+    -- that is given up is ended apart from this thread, which does not wait
+    -- for it: it may be closing a connection that does not answer either.
+    answered <- newTVarIO False
+    late <- registerDelay 60000000
+    let overdue = do
+          due <- readTVar late
+          got <- readTVar answered
+          check (due && not got)
+    -- Masked from the attempt's start until its end is awaited, so that a
+    -- worker that is cancelled in between does not leave its attempt behind.
+    (attempt, outcome) <- mask $ \restore -> do
+      attempt <- async (restore (discover server discovery (atomically . writeTVar snapshot . Just) (atomically (writeTVar answered True))))
+      outcome <- restore (atomically ((Just <$> waitCatchSTM attempt) `orElse` (Nothing <$ overdue))) `onException` forkIO (cancel attempt)
+      pure (attempt, outcome)
+    case outcome of
+      Just ended -> either throwIO pure ended
+      Nothing -> do
+        _ <- forkIO (cancel attempt)
+        liftIO (ioError (userError "etcd did not answer the first read of the peers within a minute"))
   either (logFailure (name ++ ": could not discover peers")) pure result
   threadDelay 5000000
 
