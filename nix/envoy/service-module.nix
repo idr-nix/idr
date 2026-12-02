@@ -87,6 +87,7 @@ top: {
       "cds_config"
       "socket_address"
       "port_value"
+      "additional_addresses"
       "allow_paths"
       "typed_dns_resolver_config"
       "typed_config"
@@ -146,8 +147,8 @@ top: {
     then lib.concatLists (lib.imap0 (position: inner: camelCased "${path}[${toString position}]" inner) value)
     else [];
 
-  bootstrap = builtins.removeAttrs cfg ["gateways" "package" "args" "drainOnStop" "httpRedirect" "metrics" "resources" "caSecret" "issued" "sources" "coraza"];
-  # On an egress, which only applications reach, idr picks each listener's
+  bootstrap = builtins.removeAttrs cfg ["gateways" "package" "args" "drainOnStop" "httpRedirect" "metrics" "resources" "caSecret" "issued" "sources" "coraza" "signer"];
+  # On a mesh-only egress listener, idr picks the
   # filter chain by a matcher that it builds from the chains'
   # filter_chain_match: first by the connection's direct source, so that an
   # application's chains never take, or close, another's connections, then
@@ -162,6 +163,47 @@ top: {
   owners = builtins.groupBy (pair: pair.key) (lib.concatLists (lib.mapAttrsToList (id: source:
     map (key: {inherit key id;}) source.chains)
   cfg.sources));
+  egressListeners = lib.concatMap (source: source.listeners) (lib.attrValues cfg.sources);
+  usedByEgress = listener:
+    lib.elem (listener.name or null) egressListeners
+    || lib.any (chain: owners ? ${chainKey listener chain}) (listener.filter_chains or []);
+  # A listener can serve ingress as soon as the mesh publishes any of its
+  # sockets. Match port ranges and both of Envoy's socket protocols.
+  published = listener: let
+    additional = listener.additional_addresses or null;
+    sockets = [(listener.address.socket_address or {})] ++ lib.optionals (lib.isList additional) (map (address: address.address.socket_address or {}) additional);
+    isPublished = socket: let
+      value = socket.port_value or null;
+      port =
+        if lib.isString value && builtins.match "0*[0-9]{1,5}" value != null
+        then lib.toIntBase10 value
+        else value;
+      protocol = socket.protocol or null;
+      proto =
+        if protocol == null || protocol == 0
+        then "tcp"
+        else if protocol == 1
+        then "udp"
+        else if lib.isString protocol
+        then lib.toLower protocol
+        else null;
+    in
+      lib.isInt port
+      && lib.any (entry:
+        entry.proto
+        == proto
+        && (
+          if lib.isInt entry.port
+          then port == entry.port
+          else port >= entry.port.from && port <= entry.port.to
+        ))
+      config.idr.mesh.publish;
+  in
+    lib.any isPublished sockets;
+  publishedEgress = lib.filter (listener: usedByEgress listener && published listener) cfg.resources.listeners;
+  # An internal listener has no socket: only a cluster that names it, which
+  # scoped routes choose, reaches it, and its connections have no mesh source.
+  scopeSources = listener: egress && !(listener ? internal_listener) && (usedByEgress listener || !(published listener));
   # A null match is none.
   matchOf = chain: let
     match = chain.filter_chain_match or null;
@@ -638,11 +680,12 @@ top: {
     inherit (cfg) resources;
     staticClusters = bootstrap.static_resources.clusters or [];
     attachments = cfg.coraza;
+    forwardProxyListeners = config.idr.forwardProxy.listeners;
     inherit (config.idr.coraza) port;
     service = unit;
     callers = lib.mapAttrsToList (service: source: {
       inherit service;
-      inherit (source) range listeners corazaRoutes;
+      inherit (source) range listeners corazaRoutes boundListeners;
       policy = source.coraza;
     }) (lib.filterAttrs (_: source: source.coraza != null || source.corazaRoutes != {}) cfg.sources);
     inherit canReach;
@@ -653,7 +696,7 @@ top: {
       inspected.resources
       // {
         listeners = map (listener:
-          if listener ? filter_chains
+          if listener ? filter_chains && scopeSources listener
           then egressListener listener
           else listener)
         inspected.resources.listeners;
@@ -665,7 +708,7 @@ top: {
     problem = text: "listener ${listener.name or "unnamed"}: ${text}";
     chainName = chain: chain.name or "unnamed";
   in
-    lib.optionals egress (
+    lib.optionals (scopeSources listener) (
       lib.optional (listener ? filter_chain_matcher) (problem "idr builds its filter_chain_matcher from the filter chains' filter_chain_match, to pick by their sources first")
       ++ lib.optional ((listener.default_filter_chain or null) != null) (problem "its default_filter_chain takes connections whatever their source")
       # Such as a UDP proxy's, which listener filters handle.
@@ -743,7 +786,9 @@ top: {
   # that refer to them change with them: Envoy then reports whether it applied
   # each change.
   staticReferences = lib.unique (collect bootstrap);
-  references = lib.unique (staticReferences ++ collect resources);
+  # The signer's intermediate is renewed each day while Envoy runs, which no
+  # resource follows: the signer reads the file under its plain name.
+  references = lib.unique (staticReferences ++ collect resources ++ lib.optional cfg.signer.issue signerCa);
   # The file of Envoy's statistics for node-exporter.
   metricsFile = "${cfg.metrics.textfileDirectory}/idr-envoy-${unit}.prom";
   # The reload targets of the secrets Envoy uses.
@@ -800,6 +845,15 @@ top: {
   # also before the mesh has prepared a new one.
   issuedDirectory = "/var/lib/idr-mesh/envoy/issued/${unit}";
   issuedFile = domain: "${issuedDirectory}/${hashed domain}.pem";
+  # The intermediate CA of the supervisor's certificate signer, whose file
+  # keeps its name across renewals: the signer reads it again once it changes.
+  # Hostname certificates use hexadecimal labels and filenames.
+  signerLabel = "signer-intermediate";
+  signerFile = "${issuedDirectory}/${signerLabel}.pem";
+  signerCa = cfg.caSecret // {path = signerFile;};
+  signerMaxNames = lib.max cfg.signer.maxNames (lib.length cfg.signer.clients);
+  signerSocket = "${runtime}/certificates.sock";
+  signerCluster = "idr-certificates";
   # Each file in a directory of its own, which Envoy watches: a change to one
   # makes Envoy read no other.
   routeFile = name: "xds/routes/${hashed name}/route.json";
@@ -925,7 +979,21 @@ top: {
             names = [domain];
             combined = issuedFile domain;
           })
-          domains;
+          domains
+          ++ lib.optional cfg.signer.issue {
+            label = signerLabel;
+            names = [];
+            ca = true;
+            days = 3;
+            combined = signerFile;
+          };
+      };
+    }
+    // lib.optionalAttrs cfg.signer.issue {
+      "signer.json" = builtins.toJSON {
+        intermediate = "${runtime}/secrets/${credential signerCa}";
+        maxNames = signerMaxNames;
+        inherit (cfg.signer) clients;
       };
     }
     // lib.mapAttrs' (name: route:
@@ -937,7 +1005,7 @@ top: {
 in {
   _class = "service";
   key = toString ./service-module.nix;
-  imports = [top.self.modules.service.envoy-gateways top.self.modules.service.coraza];
+  imports = [top.self.modules.service.envoy-gateways top.self.modules.service.coraza (lib.modules.importApply ./forward-proxy.nix top)];
 
   options.idr.envoy = mkOption {
     description = ''
@@ -1053,6 +1121,48 @@ in {
           internal = true;
           description = "Domains to issue certificates for with the CA of `caSecret`, as secrets named `tls:<domain>`.";
         };
+        signer = {
+          cluster = mkOption {
+            type = types.str;
+            default = signerCluster;
+            readOnly = true;
+            internal = true;
+            description = "Name of the signer's cluster, for an on-demand certificate selector's gRPC config source.";
+          };
+          enable = mkOption {
+            type = types.bool;
+            default = false;
+            internal = true;
+            description = ''
+              Whether Envoy has the static cluster `${signerCluster}` of the
+              supervisor's certificate signer, which answers delta SDS requests
+              with a certificate for each name that Envoy asks for.
+            '';
+          };
+          issue = mkOption {
+            type = types.bool;
+            default = false;
+            internal = true;
+            description = ''
+              Whether the signer issues certificates, with an intermediate CA
+              that the CA of `caSecret` issues for it each day.
+            '';
+          };
+          maxNames = mkOption {
+            type = types.ints.positive;
+            default = 1024;
+            internal = true;
+            description = ''
+              Names the signer shares among clients, with at least one per client.
+            '';
+          };
+          clients = mkOption {
+            type = types.listOf types.str;
+            default = [];
+            internal = true;
+            description = "Mesh IDs of clients that use on-demand certificate signing.";
+          };
+        };
         sources = mkOption {
           type = types.attrsOf (types.submodule {
             options = {
@@ -1070,15 +1180,21 @@ in {
                 type = types.listOf types.str;
                 default = [];
               };
+              boundListeners = mkOption {
+                type = types.listOf types.str;
+                default = [];
+              };
             };
           });
           default = {};
           internal = true;
           description = ''
             By mesh ID, the source range of an application that this egress
-            serves, and its filter chains without sources, as the JSON list
-            `[listener, chain]`, which match the range. Every other filter
-            chain of the egress must set `direct_source_prefix_ranges`.
+            serves, the mesh-only listener names it uses, the internal
+            listeners whose every connection is its, and its filter chains
+            without sources, as the JSON list `[listener, chain]`.
+            Those chains match the application's source range. Other chains
+            on a mesh-only egress listener must set `direct_source_prefix_ranges`.
           '';
         };
         resources = mkOption {
@@ -1189,6 +1305,10 @@ in {
           message = "idr.envoy: these listeners' filter chain matchers lead to filter chains that they lack:\n${lib.concatStringsSep "\n" missingChains}";
         }
         {
+          assertion = publishedEgress == [];
+          message = "idr.envoy: egress listeners must be mesh-only. Published listeners: ${lib.concatMapStringsSep ", " (listener: listener.name or "unnamed") publishedEgress}.";
+        }
+        {
           assertion = unshared == [];
           message = "idr.envoy: on this egress, a matcher picks each listener's filter chain by its sources first, which these listeners do not allow:\n${lib.concatStringsSep "\n" unshared}";
         }
@@ -1197,8 +1317,8 @@ in {
           message = "idr.envoy: each domain must lead to one filter chain, but these lead to several:\n${lib.concatStringsSep "\n" repeatedDomains}";
         }
         {
-          assertion = cfg.issued == [] || cfg.caSecret != null;
-          message = "idr.envoy issues certificates, such as for egress TLS domains, only with idr.envoy.caSecret.";
+          assertion = (cfg.issued == [] && !cfg.signer.issue) || cfg.caSecret != null;
+          message = "idr.envoy issues certificates, such as for egress TLS domains or forward proxy grants with tls, only with idr.envoy.caSecret.";
         }
         {
           assertion = cfg.caSecret == null || config.idr.mesh.tls.caSecret == null;
@@ -1234,6 +1354,27 @@ in {
         domains
       );
       idr.mesh.shared = lib.mkIf (cfg.caSecret != null) ["ca"];
+
+      # Envoy subscribes to the signer only through a static cluster. The
+      # supervisor serves it while Envoy runs, also before it issues anything.
+      idr.envoy.static_resources.clusters = lib.mkIf cfg.signer.enable [
+        {
+          name = signerCluster;
+          type = "STATIC";
+          connect_timeout = "1s";
+          # Envoy opens a stream for each name, which the signer keeps
+          # within maxNames, beside those that it is dropping.
+          circuit_breakers.thresholds = [{max_requests = 2 * signerMaxNames + 64;}];
+          typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions" = {
+            "@type" = "type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions";
+            explicit_http_config.http2_protocol_options = {};
+          };
+          load_assignment = {
+            cluster_name = signerCluster;
+            endpoints = [{lb_endpoints = [{endpoint.address.pipe.path = signerSocket;}];}];
+          };
+        }
+      ];
 
       # Plain HTTP is redirected to HTTPS, except for domains that have a
       # virtual host of their own in the http route table.

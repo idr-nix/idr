@@ -114,7 +114,7 @@ top: {
     ...
   }: let
     path = "idr.envoy.gateways.${name}";
-    outbound = egressFor "${path}.egress" egress;
+    outbound = egressFor "${path}.egress" id egress;
     assertions =
       [
         {
@@ -211,8 +211,11 @@ in {
           description = "Ingress settings this workload contributes to the gateway.";
         };
         egress = mkOption {
-          type = types.nullOr (types.submodule ({config, ...}: {
-            options = directionOptions "egress" // (egressFor "idr.envoy.gateways.${name}.egress" config).options;
+          type = types.nullOr (types.submodule ({config, ...}: let
+            settings = egressFor "idr.envoy.gateways.${name}.egress" gateway.id config;
+          in {
+            options = directionOptions "egress" // settings.options;
+            inherit (settings) config;
           }));
           default = null;
           description = "Egress settings this workload contributes to the gateway.";

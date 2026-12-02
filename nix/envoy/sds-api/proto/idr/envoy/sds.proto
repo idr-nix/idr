@@ -1,0 +1,66 @@
+// Wire-compatible subsets of Envoy 1.40's messages for delta SDS: the fields
+// that idr's certificate signer reads and writes, with Envoy's field numbers.
+// Other fields pass as unknown ones. The service has Envoy's name, which
+// gives the gRPC method's path; the messages' names do not reach the wire.
+syntax = "proto3";
+
+package envoy.service.secret.v3;
+
+// google.protobuf.Any
+message Any {
+  string type_url = 1;
+  bytes value = 2;
+}
+
+// google.rpc.Status
+message Status {
+  int32 code = 1;
+  string message = 2;
+}
+
+// envoy.config.core.v3.DataSource, of which one field is set.
+message DataSource {
+  string inline_string = 3;
+}
+
+// envoy.extensions.transport_sockets.tls.v3.TlsCertificate
+message TlsCertificate {
+  DataSource certificate_chain = 1;
+  DataSource private_key = 2;
+}
+
+// envoy.extensions.transport_sockets.tls.v3.Secret
+message Secret {
+  string name = 1;
+  TlsCertificate tls_certificate = 2;
+}
+
+// envoy.service.discovery.v3.Resource
+message Resource {
+  string version = 1;
+  Any resource = 2;
+  string name = 3;
+}
+
+// envoy.service.discovery.v3.DeltaDiscoveryRequest
+message DeltaDiscoveryRequest {
+  string type_url = 2;
+  repeated string resource_names_subscribe = 3;
+  repeated string resource_names_unsubscribe = 4;
+  map<string, string> initial_resource_versions = 5;
+  string response_nonce = 6;
+  Status error_detail = 7;
+}
+
+// envoy.service.discovery.v3.DeltaDiscoveryResponse
+message DeltaDiscoveryResponse {
+  string system_version_info = 1;
+  repeated Resource resources = 2;
+  string type_url = 4;
+  string nonce = 5;
+  repeated string removed_resources = 6;
+}
+
+service SecretDiscoveryService {
+  rpc DeltaSecrets(stream DeltaDiscoveryRequest) returns (stream DeltaDiscoveryResponse) {}
+}

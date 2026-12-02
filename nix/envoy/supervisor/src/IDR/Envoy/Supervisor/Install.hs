@@ -20,6 +20,7 @@ import IDR.Common.File (readOptionalFile, removeIfExists)
 import IDR.Envoy.Supervisor.Admin (Statistics)
 import IDR.Envoy.Supervisor.Applied
 import IDR.Envoy.Supervisor.Runtime
+import IDR.Envoy.Supervisor.Signer qualified as Signer
 import System.Directory (createDirectoryIfMissing, doesPathExist)
 import System.FilePath (takeFileName, (</>))
 
@@ -83,6 +84,7 @@ install run@(Runtime root) directory before = do
   names <- mapM (versioned run) [file | file <- present, takeFileName file `elem` renamable]
   forM_ present $ \file -> replace file (secrets </> takeFileName file)
   forM_ names $ \name -> replace (staged </> from name) (secrets </> to name)
+  Signer.stageSettings run directory
   -- Each route table and secret in a directory of its own.
   let named kinds' file = do
         found <- files (directory </> "xds" </> kinds')
@@ -133,6 +135,11 @@ install run@(Runtime root) directory before = do
     pure [file | not isStaged, name' `notElem` map to names]
   mapM_ removeIfExists (concat stale)
   forM_ ["envoy.json", "command"] $ \file -> replace (directory </> file) (root </> file)
+  -- The certificate signer's settings, which it reads as it answers.
+  signs <- doesPathExist (directory </> "signer.json")
+  if signs
+    then replace (directory </> "signer.json") (root </> "signer.json")
+    else removeIfExists (root </> "signer.json")
 
 -- Remembers the installed clusters once Envoy has applied them: a later
 -- deployment keeps those it removes until no route table uses them.

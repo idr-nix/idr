@@ -13,4 +13,5 @@ haskellPackages.extend (final: previous: {
   idr-agda-setup = final.callPackage ./idr-agda-setup {};
   idr-common = final.callPackage ./idr-common {};
   idr-sip-common = final.callPackage ../sip/common {};
+  idr-envoy-sds-api = final.callPackage ../envoy/sds-api {inherit protobuf;};
 })

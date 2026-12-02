@@ -43,6 +43,7 @@ executable idr-envoy-supervisor
     IDR.Envoy.Supervisor.Install
     IDR.Envoy.Supervisor.Run
     IDR.Envoy.Supervisor.Runtime
+    IDR.Envoy.Supervisor.Signer
     IDR.Envoy.Supervisor.Types
     MAlonzo.Code.Agda.Builtin.Bool
     MAlonzo.Code.Agda.Builtin.Equality
@@ -52,14 +53,20 @@ executable idr-envoy-supervisor
     MAlonzo.RTE
 
   build-depends:
+    , async
     , base64-bytestring
     , containers
     , crypton
     , directory
+    , grapesy
     , http-client
     , http-types
+    , idr-envoy-sds-api
     , network
+    , proto-lens
     , scientific
+    , stm
+    , time
     , unix
 
 executable idr-envoy-validate

@@ -3,6 +3,8 @@
   lib,
   top,
   meshMachine,
+  meshMachineWithPrefix,
+  forwardGatewayFor,
   failed,
 }: let
   ids = {
@@ -32,6 +34,10 @@
       domains = ["api.${name}.example.test"];
       listeners = [];
       secrets.token.exec = "printf %s ${name}-token";
+      forwardProxies.api = {
+        hostnames = ["api.${name}.example.test"];
+        tls = name == "partner";
+      };
     };
   };
   workerModule = {
@@ -55,15 +61,10 @@
   app = workload {process.argv = ["worker"];};
   gateways = app.idr.envoy.gateways;
   gatewayFor = id: module:
-    (meshMachine {
-      proxy = {
-        imports = [module];
-        idr.mesh.id = id;
-        # As an egress, it refuses the redirect listener, whose chain
-        # names no source.
-        idr.envoy.httpRedirect.enable = false;
-      };
-    }).system.services.proxy;
+    forwardGatewayFor {
+      inherit id;
+      clients = [module];
+    };
   works = name: id: let
     link = gateways.${name};
     gateway = gatewayFor id link.module;
@@ -71,16 +72,35 @@
     serverPeer = gateway.idr.mesh.peers.${appId};
     domain = "api.${name}.example.test";
     table = lib.findFirst (table: table.name == "dashboard") {} gateway.idr.envoy.resources.routes;
+    grant = gateway.idr.forwardProxy.clients.${appId}."3128";
   in
     failed gateway
     == []
     && clientPeer.psk.exec == link.psk.exec
     && serverPeer.psk.exec == link.psk.exec
     && clientPeer.names == [domain]
-    && clientPeer.trust == []
+    && clientPeer.trust == lib.optional (name == "partner") "ca"
+    && serverPeer.inbound
+    == [
+      {
+        proto = "tcp";
+        port = 3128;
+      }
+    ]
+    && link.egress.forwardProxies.api.url == "http://${id}.mesh:3128"
+    && grant.hostnames == [domain]
+    && grant.tls == (name == "partner")
+    && gateway.idr.envoy.issued == lib.optional (name == "partner") domain
     && gateway.idr.secrets-source.token.exec == link.egress.secrets.token.exec
     && map (host: host.name) table.virtual_hosts == [name];
   wrongImport = gatewayFor ids.public gateways.partner.module;
+  otherMesh =
+    (meshMachineWithPrefix "fd00:aaaa:bbbb" {
+      proxy = {
+        imports = [gateways.partner.module];
+        idr.mesh.id = ids.partner;
+      };
+    }).system.services.proxy;
   duplicate = workload {idr.envoy.gateways.partner.id = lib.mkForce ids.public;};
   noDirection = workload {
     idr.envoy.gateways.unused = {
@@ -94,13 +114,15 @@
 in
   lib.assertMsg (failed app == [] && lib.attrNames app.idr.mesh.peers == lib.sort lib.lessThan (lib.attrValues ids) && app.process.argv == ["worker"] && !(app.configData ? "envoy.json")) "A workload must use the gateways bound by its role while running its own process."
   && lib.assertMsg (!(boot ? gateways) && lib.attrNames envoyApp.idr.mesh.peers == lib.attrNames app.idr.mesh.peers) "An Envoy workload may itself use gateways and must keep their declarations out of its bootstrap."
-  && lib.assertMsg (lib.all lib.id (lib.mapAttrsToList works ids)) "Each gateway must receive only its own routes and secrets, with the corresponding PSK and DNS on the workload."
-  && lib.assertMsg (lib.any (lib.hasInfix "imports the idr.envoy.gateways.partner.module") (failed wrongImport)
-    && wrongImport.idr.mesh.peers == {}
-    && !(wrongImport.idr.secrets-source ? token)
-    && wrongImport.idr.envoy.resources.routes == []
-    && wrongImport.idr.envoy.sources == {}) "An import on the wrong gateway must fail without contributing peer access, secrets or routes."
+  && lib.assertMsg (lib.all lib.id (lib.mapAttrsToList works ids)) "Each gateway must receive only its own routes, secrets and grants, with the corresponding PSK, DNS, trust and proxy URL on the workload."
+  && lib.assertMsg (lib.all (gateway:
+    lib.any (lib.hasInfix "imports the idr.envoy.gateways.partner.module") (failed gateway)
+    && gateway.idr.mesh.peers == {}
+    && gateway.idr.forwardProxy.clients == {}
+    && !(gateway.idr.secrets-source ? token)
+    && gateway.idr.envoy.resources.routes == []
+    && gateway.idr.envoy.sources == {}) [wrongImport otherMesh]) "An import on the wrong gateway must fail without contributing peer access, secrets or routes."
   && lib.assertMsg (lib.any (lib.hasInfix "distinct mesh ID") (failed duplicate)) "A workload must use one named entry per Envoy mesh ID."
   && lib.assertMsg (lib.any (lib.hasInfix "needs an ingress or egress block") (failed noDirection)) "Each named gateway must select a direction."
   && lib.assertMsg (lib.all (direction: rejects {idr.${direction}.id = ids.public;}) ["ingress" "egress"]) "Workloads must declare Envoy gateways by name."
-  && lib.assertMsg (rejects {idr.envoy.gateways.unbound.egress.domains = [];}) "The role must bind each named gateway to a mesh ID."
+  && lib.assertMsg (rejects {idr.envoy.gateways.unbound.ingress.coraza = {};}) "The role must bind each named gateway to a mesh ID."

@@ -42,10 +42,12 @@ data Settings = Settings
 
 -- A certificate to issue: for these names and so many days, written as one
 -- file with its chain and key, as two with the chain and with the key, or
--- both.
+-- both. An intermediate CA has no names: it signs servers' certificates for
+-- whatever names the service's CA may sign for.
 data Issued = Issued
   { label :: Text,
     names :: [Text],
+    intermediate :: Bool,
     days :: Integer,
     combined :: Maybe FilePath,
     certificate :: Maybe FilePath,
@@ -77,6 +79,7 @@ instance FromJSON Issued where
     Issued
       <$> o .: "label"
       <*> o .: "names"
+      <*> o .:? "ca" .!= False
       <*> o .:? "days" .!= 7
       <*> o .:? "combined"
       <*> o .:? "certificate"

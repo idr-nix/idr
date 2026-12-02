@@ -1,0 +1,25 @@
+cabal-version:      3.0
+name:               idr-envoy-sds-api
+version:            0.1.0.0
+build-type:         Custom
+license:            MIT
+synopsis:           Envoy's delta SDS messages for idr's certificate signer
+extra-source-files: proto/idr/envoy/sds.proto
+
+custom-setup
+  setup-depends:
+    , base
+    , Cabal
+    , proto-lens-setup
+
+library
+  default-language:   GHC2021
+  hs-source-dirs:     src
+  build-tool-depends: proto-lens-protoc:proto-lens-protoc
+  build-depends:
+    , base
+    , proto-lens-runtime
+
+  exposed-modules:    Proto.API.Sds
+  other-modules:      Proto.Idr.Envoy.Sds
+  autogen-modules:    Proto.Idr.Envoy.Sds

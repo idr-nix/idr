@@ -378,7 +378,10 @@ issue run permitted ca chain' = do
       current' <- case kept of
         Just l | usable -> pure l
         _ -> do
-          (c, key') <- newLeaf signing (namesOf entry) (days entry)
+          (c, key') <-
+            if intermediate entry
+              then newIntermediate signing (unit configured) (days entry)
+              else newLeaf signing (namesOf entry) (days entry)
           let l = Leaf c key' (namesOf entry) (days entry)
           keepLeaf (leafPath entry) l
           pure l

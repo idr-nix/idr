@@ -14,6 +14,7 @@ module IDR.Mesh.CA.OpenSSL
     withSigning,
     crossSign,
     newLeaf,
+    newIntermediate,
     issuedBy,
     validFor,
   )
@@ -208,6 +209,33 @@ newLeaf signing names days = do
         -- For a server, and for a client that a server asks for a certificate.
         "extendedKeyUsage=serverAuth,clientAuth",
         "subjectAltName=" ++ foldr1 (\x rest -> x ++ "," ++ rest) (map alternative names),
+        "subjectKeyIdentifier=hash",
+        "authorityKeyIdentifier=keyid"
+      ]
+  issued <-
+    required
+      (["x509", "-req"] ++ options ++ ["-not_before", utc start, "-not_after", utc (addUTCTime (fromInteger days * nominalDay) start)])
+      request
+  (,key) <$> certificate issued
+
+-- An intermediate CA, valid for so many days, with which a program signs
+-- servers' certificates as they are asked for, while the CA's own key stays
+-- sealed. It signs no other CA and no client's certificate, and has a name of
+-- its own, unlike the certificates that it signs.
+newIntermediate :: Signing -> Text -> Integer -> IO (Certificate, Text)
+newIntermediate signing unit days = do
+  key <- newKey
+  start <- started
+  let time = formatTime defaultTimeLocale "%Y%m%d%H%M%S" start
+      -- A common name has at most 64 characters.
+      name = if T.length unit <= 39 then T.unpack unit ++ " signer CA " ++ time else "idr signer CA " ++ time
+  request <- required ["req", "-new", "-key", "/dev/stdin", "-subj", "/CN=" ++ name] (bytes key)
+  options <-
+    signed
+      signing
+      [ "basicConstraints=critical,CA:TRUE,pathlen:0",
+        "keyUsage=critical,keyCertSign,cRLSign",
+        "extendedKeyUsage=serverAuth",
         "subjectKeyIdentifier=hash",
         "authorityKeyIdentifier=keyid"
       ]

@@ -285,7 +285,10 @@ func (e *exchange) startRequest(msg *ext.ProcessingRequest, h *ext.HttpHeaders) 
 	e.tx.SetServerName(serverName)
 	method, path := pseudo[":method"], pseudo[":path"]
 	if path == "" && method == http.MethodConnect {
-		path = host
+		// The authority form as a path, which parses also for an address:
+		// Go reads "192.0.2.1:443" as a URL with an invalid scheme, which
+		// Coraza's base rules deny as unparsable.
+		path = "//" + host
 	}
 	if method == "" || path == "" {
 		return nil, errors.New("missing HTTP method or path")

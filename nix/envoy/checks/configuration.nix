@@ -450,7 +450,8 @@
   };
   withFilters = chain: {filters = [direct];} // chain;
   # A machine with a mesh, whose services have a prefix.
-  meshMachine = services:
+  meshMachine = meshMachineWithPrefix "fdb4:cb46:0ef1";
+  meshMachineWithPrefix = ipv6Prefix: services:
     (top.inputs.nixpkgs.lib.nixosSystem {
       inherit system;
       specialArgs = {inherit (top) inputs;};
@@ -458,7 +459,7 @@
         {
           imports = builtins.attrValues {inherit (top.self.modules.nixos) mesh sops secrets systemd;};
           idr.mesh.etcd.main = {
-            ipv6Prefix = "fdb4:cb46:0ef1";
+            inherit ipv6Prefix;
             endpoint = "http://localhost:2379";
           };
           system.services = services;
@@ -466,6 +467,301 @@
       ];
     })
     .config;
+  forwardWorker = name: egress:
+    (meshMachine {
+      ${name} = {
+        imports = [top.self.modules.service.envoy-gateways];
+        idr.mesh.id = "333333333333";
+        process.argv = ["true"];
+        idr.envoy.gateways.outbound = proxyPeer // {egress = {listeners = [];} // egress;};
+      };
+    }).system.services.${
+      name
+    };
+  proxyPeer = {
+    id = "222222222222";
+    psk.exec = "printf %s public-test-psk";
+  };
+  forwardClient = name: policy:
+    (forwardWorker name {forwardProxy = policy;}).idr.envoy.gateways.outbound.module;
+  forwardGatewayFor = {
+    id ? proxyPeer.id,
+    port ? 3128,
+    clients,
+    gateway ? {},
+  }:
+    (meshMachine {
+      proxy = {
+        imports = [top.self.modules.service.envoy gateway] ++ clients;
+        idr.mesh.id = id;
+        idr.envoy.caSecret = lib.mkDefault {
+          path = "/run/test-secrets/egress-ca";
+          group = "root";
+          reloadTarget = "test-secrets.target";
+          restartTarget = "test-secrets.target";
+        };
+        idr.forwardProxy = {
+          enable = true;
+          inherit port;
+        };
+      };
+    }).system.services.proxy;
+  forwardGateway = clients: forwardGatewayFor {inherit clients;};
+  grant = forwardClient "worker" {hostnames = ["api.example.test"];};
+  forwardReplica = forwardClient "replica" {hostnames = ["API.example.test"];};
+  differentGrant = forwardClient "replica" {hostnames = ["other.example.test"];};
+  conflictingModes = forwardClient "worker" {
+    allowPublic = true;
+    hostnames = ["api.example.test"];
+  };
+  publicGrant = {
+    allowPublic = true;
+    tls = false;
+  };
+  partnerGrant = {
+    port = 4242;
+    hostnames = ["API.partner.example.test"];
+    allowHttp = true;
+    tls = false;
+    envoy = {
+      httpConnectionManager.stream_idle_timeout = "30s";
+      cluster.connect_timeout = "3s";
+    };
+  };
+  multiEgress = {
+    forwardProxies = {
+      webhooks = publicGrant;
+      partner = partnerGrant;
+    };
+  };
+  multiWorker = forwardWorker "worker" multiEgress;
+  multiReplica = forwardWorker "replica" (lib.recursiveUpdate multiEgress {
+    forwardProxies.partner.hostnames = ["api.partner.example.test"];
+  });
+  partialReplica = forwardWorker "replica" {
+    forwardProxies.webhooks = publicGrant;
+  };
+  namedProxies = multiWorker.idr.envoy.gateways.outbound.egress.forwardProxies;
+  workerId = multiWorker.idr.mesh.id;
+  multiGateway = forwardGateway [multiWorker.idr.envoy.gateways.outbound.module multiReplica.idr.envoy.gateways.outbound.module];
+  conflictingProxyReplica = forwardGateway [multiWorker.idr.envoy.gateways.outbound.module partialReplica.idr.envoy.gateways.outbound.module];
+  proxyPolicies = multiGateway.idr.forwardProxy.clients.${workerId};
+  proxyListeners = lib.listToAttrs (map (listener: lib.nameValuePair listener.name listener) multiGateway.idr.envoy.resources.listeners);
+  proxyClusters = lib.listToAttrs (map (cluster: lib.nameValuePair cluster.name cluster) multiGateway.idr.envoy.resources.clusters);
+  publicListenerName = "idr-forward-proxy";
+  partnerListenerName = "idr-forward-proxy-${toString partnerGrant.port}";
+  publicClusterName = "${publicListenerName}-${workerId}";
+  partnerClusterName = "${partnerListenerName}-${workerId}";
+  partnerListener = proxyListeners.${partnerListenerName};
+  partnerChain = lib.head partnerListener.filter_chains;
+  partnerManager = (lib.head partnerChain.filters).typed_config;
+  staticEgress = "static-egress";
+  staticPort = 9090;
+  staticManager = lib.recursiveUpdate manager {
+    typed_config = {
+      http_filters = [(lib.last manager.typed_config.http_filters)];
+      upgrade_configs = [{upgrade_type = "CONNECT";}];
+    };
+  };
+  staticClient = selected:
+    (meshMachine {
+      app = {
+        imports = [
+          (egressApp "444444444444" {
+            ${staticEgress} = [
+              {
+                name = "static";
+                filters = [staticManager];
+              }
+            ];
+          })
+        ];
+        idr.envoy.gateways.outbound.id = lib.mkForce proxyPeer.id;
+        idr.envoy.gateways.outbound.egress.listeners = lib.mkForce (lib.optional selected staticEgress);
+        idr.envoy.gateways.outbound.egress.coraza = lib.mkIf selected {crs = false;};
+      };
+    }).system.services.app.idr.envoy.gateways.outbound.module;
+  publishedListener = {
+    name = "published";
+    address.socket_address = {
+      address = "::";
+      port_value = 8084;
+    };
+    additional_addresses = [
+      {
+        address.socket_address = {
+          address = "::";
+          port_value = 8081;
+        };
+      }
+    ];
+    filter_chains = [(withFilters {filter_chain_match.transport_protocol = "raw_buffer";})];
+  };
+  sharedGateway = {
+    idr.envoy = {
+      httpRedirect.enable = true;
+      resources.listeners = [
+        publishedListener
+        {
+          name = staticEgress;
+          address.socket_address = {
+            address = "::";
+            port_value = staticPort;
+          };
+        }
+      ];
+    };
+    idr.mesh.publish = [
+      {
+        proto = "tcp";
+        port = {
+          from = 8080;
+          to = 8082;
+        };
+      }
+    ];
+  };
+  combinedGateway = forwardGatewayFor {
+    clients = [multiWorker.idr.envoy.gateways.outbound.module (staticClient true)];
+    gateway = sharedGateway;
+  };
+  combinedListeners =
+    lib.listToAttrs (map (listener: lib.nameValuePair listener.name listener)
+      (builtins.fromJSON (builtins.unsafeDiscardStringContext combinedGateway.configData."xds/listeners/lds.json".source.text)).resources);
+  publishedProxies = forwardGatewayFor {
+    clients = [multiWorker.idr.envoy.gateways.outbound.module (staticClient false)];
+    gateway = {
+      imports = [sharedGateway];
+      idr.mesh.publish = [
+        {
+          proto = "tcp";
+          port = {
+            from = partnerGrant.port - 1;
+            to = partnerGrant.port + 1;
+          };
+        }
+        {
+          proto = "tcp";
+          port = staticPort;
+        }
+      ];
+    };
+  };
+  wrongProxyGateway = forwardGatewayFor {
+    id = "666666666666";
+    clients = [multiWorker.idr.envoy.gateways.outbound.module];
+  };
+  wrongProxyPort = forwardGatewayFor {
+    inherit (partnerGrant) port;
+    clients = [grant];
+  };
+  duplicateProxy = forwardWorker "worker" {
+    forwardProxies = {
+      webhooks = publicGrant;
+      partner = publicGrant;
+    };
+  };
+  legacyProxyConflict = forwardWorker "worker" {
+    forwardProxy.allowPublic = true;
+    forwardProxies.webhooks = publicGrant;
+  };
+  unsupportedProxyManager = field: value:
+    (forwardWorker "worker" {
+      forwardProxies.webhooks =
+        publicGrant
+        // {envoy.httpConnectionManager.${field} = value;};
+    }).idr.envoy.gateways.outbound.egress.forwardProxies.webhooks.envoy.httpConnectionManager;
+  destinationManager = gateway:
+    (lib.head (lib.head (lib.head gateway.idr.envoy.resources.listeners).filter_chains).filters).typed_config;
+  destinationRoutes = gateway: lib.filter (route: route ? route) (lib.head (destinationManager gateway).route_config.virtual_hosts).routes;
+  authorityValues = route:
+    map (header:
+      if header.string_match ? exact
+      then header.string_match.exact
+      else header.string_match.safe_regex.regex)
+    (lib.filter (header: header.name == ":authority") route.match.headers);
+  connectAuthorities = gateway: lib.concatMap authorityValues (lib.filter (route: route.match ? connect_matcher) (destinationRoutes gateway));
+  httpAuthorities = gateway: lib.concatMap authorityValues (lib.filter (route: route.match ? prefix) (destinationRoutes gateway));
+  internetPorts = gateway: map (entry: entry.port) gateway.idr.mesh.internet.allow;
+  customPortGrant = forwardClient "worker" {
+    allowPublic = true;
+    ports = [8443 9443];
+  };
+  customPortGateway = forwardGateway [customPortGrant];
+  allPortsGrant = forwardClient "worker" {
+    allowPublic = true;
+    allPorts = true;
+  };
+  allPortsGateway = forwardGateway [allPortsGrant];
+  namedPortGrant = forwardClient "worker" {
+    # A root's trailing dot must not end up in the authorities.
+    hostnames = ["api.example.test."];
+    allowHttp = true;
+    ports = [8443];
+  };
+  namedPortGateway = forwardGateway [namedPortGrant];
+  hostnameAllPorts = forwardClient "worker" {
+    hostnames = ["api.example.test"];
+    allowHttp = true;
+    allPorts = true;
+  };
+  hostnameAllPortsGateway = forwardGateway [hostnameAllPorts];
+  duplicateDestinationPorts = forwardClient "worker" {
+    allowPublic = true;
+    ports = [8443 8443];
+  };
+  blockedGateway = forwardGatewayFor {
+    clients = [grant];
+    gateway.idr.forwardProxy.blockedDestinations = ["203.0.113.10" "2001:db8:42::/48"];
+  };
+  # Decrypting grants: one by hostname with the client's Coraza policy, and one
+  # for any name that passes undecryptable tunnels through.
+  tlsWorker = forwardWorker "worker" {
+    forwardProxies = {
+      inspected = {
+        hostnames = ["api.example.test" "certificate-signer"];
+      };
+      decrypted = {
+        port = 4343;
+        allowPublic = true;
+        tlsPassthrough = true;
+      };
+    };
+    coraza = {
+      mode = "block";
+      crs = false;
+    };
+  };
+  tlsGateway = forwardGateway [tlsWorker.idr.envoy.gateways.outbound.module];
+  tlsFile = name: builtins.fromJSON (builtins.unsafeDiscardStringContext tlsGateway.configData.${name}.source.text);
+  tlsIssued = (tlsFile "certificates.json").issued;
+  tlsListeners = lib.listToAttrs (map (listener: lib.nameValuePair listener.name listener) (tlsFile "xds/listeners/lds.json").resources);
+  tlsClusters = map (cluster: cluster.name) (tlsFile "xds/clusters/cds.json").resources;
+  inspectedName = "idr-forward-proxy-${tlsWorker.idr.mesh.id}";
+  decryptedName = "idr-forward-proxy-4343-${tlsWorker.idr.mesh.id}";
+  tlsChain = name: lib.head tlsListeners."${name}-tls".filter_chains;
+  tlsFilters = name: map (filter: filter.name) (lib.head (tlsChain name).filters).typed_config.http_filters;
+  outerManager = name: listener:
+    (lib.head (lib.findFirst (chain: chain.name == name) null tlsListeners.${listener}.filter_chains).filters).typed_config;
+  outerRoute = name: listener:
+    lib.findFirst (route: route.match ? connect_matcher) null
+    (lib.head (outerManager name listener).route_config.virtual_hosts).routes;
+  connectFilters = manager: map (filter: filter.name) (lib.findFirst (upgrade: upgrade.upgrade_type == "CONNECT") null manager.upgrade_configs).filters;
+  tlsWithoutCa = forwardGatewayFor {
+    clients = [tlsWorker.idr.envoy.gateways.outbound.module];
+    gateway.idr.envoy.caSecret = null;
+  };
+  passthroughWithoutTls = forwardClient "worker" {
+    hostnames = ["api.example.test"];
+    tls = false;
+    tlsPassthrough = true;
+  };
+  # One gateway per address, as evaluation stops at the first bad one.
+  invalidBlocked = destination:
+    forwardGatewayFor {
+      clients = [grant];
+      gateway.idr.forwardProxy.blockedDestinations = [destination];
+    };
   egressApp = id: listeners: {
     imports = [top.self.modules.service.envoy-gateways];
     idr.mesh.id = id;
@@ -917,7 +1213,7 @@
   hosts = (lib.head (file (lib.head (lib.attrNames (lib.filterAttrs (name: _: lib.hasPrefix "xds/routes/" name) service.configData)))).resources).virtual_hosts;
   bundle = lib.findFirst (secret: secret.name == "bundle") null (file "validate.json").static_resources.secrets;
 in
-  import ./gateways.nix {inherit lib top meshMachine failed;}
+  import ./gateways.nix {inherit lib top meshMachine meshMachineWithPrefix forwardGatewayFor failed;}
   && lib.assertMsg ((file "envoy.json").node.metadata.weights == [1 2 1]) "Opaque lists must keep their order and repeated elements."
   && lib.assertMsg (refused {} null && refused {} {} && refused domainMatch apiMatch) "An egress must identify services without a reachable HTTP chain, including when a more specific TCP chain takes all matching names and addresses."
   && lib.assertMsg (!(refused apiMatch domainMatch)) "An HTTP chain serving additional names and addresses remains a valid Coraza attachment."
@@ -955,6 +1251,109 @@ in
   ]) "Egress listeners whose chains a matcher by source cannot pick must fail evaluation."
   && lib.assertMsg (!(lib.any (listener: lib.hasInfix "listener ${listener}:" sharingFailures) ["https" "nulled"]) && !(lib.any (chain: lib.hasInfix "filter chain ${chain} matches no source" sharingFailures) ["plain" "333333333333-api" "empty" "null" "object" "nullmatch" "own" "shared" "pieces" "mixed" "egress" "external" "any"])) "The chains that applications define, or that name sources, must not fail evaluation for their sources."
   && lib.assertMsg (lib.any (lib.hasInfix "imports the idr.envoy.gateways.public.module of service 333333333333") (failed wrongIngress)) "An ingress must import only the modules of the services that chose it."
+  && lib.assertMsg (lib.any (lib.hasInfix "Choose one of idr.envoy.gateways.outbound.egress.forwardProxy") (failed (forwardGateway [conflictingModes]))) "A gateway built on its own must refuse conflicting proxy modes."
+  && lib.assertMsg (map (cluster: cluster.name) (forwardGateway [grant forwardReplica]).idr.envoy.resources.clusters == map (suffix: "idr-forward-proxy-333333333333${suffix}") ["" "-tls" "-https" "-https1"]) "Equivalent grants for replicas must merge into one proxy policy and use TLS inspection by default."
+  && lib.assertMsg (!(builtins.tryEval (builtins.deepSeq (forwardGateway [grant differentGrant]).idr.forwardProxy.clients true)).success) "Replicas of one mesh identity must agree on their proxy grant."
+  && lib.assertMsg (lib.mapAttrs (_: proxy: proxy.url) namedProxies
+    == {
+      webhooks = "http://${proxyPeer.id}.mesh:3128";
+      partner = "http://${proxyPeer.id}.mesh:${toString partnerGrant.port}";
+    }) "Each proxy grant must expose its own URL and port."
+  && lib.assertMsg (failed multiWorker == [] && failed multiGateway == []) "A worker and its replicas must be able to use several listeners on one proxy gateway."
+  && lib.assertMsg (multiWorker.idr.envoy.gateways.outbound.egress.forwardProxy.url == null && multiWorker.idr.mesh.peers.${proxyPeer.id}.trust == []) "An unused single grant and grants with TLS disabled must leave CA trust unset."
+  && lib.assertMsg (lib.attrNames multiWorker.idr.mesh.peers
+    == [proxyPeer.id]
+    && multiWorker.idr.mesh.peers.${proxyPeer.id}.psk.exec == proxyPeer.psk.exec
+    && multiGateway.idr.mesh.peers.${workerId}.psk.exec == proxyPeer.psk.exec
+    && lib.sort lib.lessThan (lib.unique (map (entry: entry.port) multiGateway.idr.mesh.peers.${workerId}.inbound)) == [3128 partnerGrant.port]) "One mesh peer PSK must grant both named listener ports."
+  && lib.assertMsg (lib.attrNames proxyPolicies
+    == ["3128" (toString partnerGrant.port)]
+    && proxyPolicies."3128".allowPublic
+    && !proxyPolicies."3128".allowHttp
+    && proxyPolicies."3128".hostnames == []
+    && !proxyPolicies.${toString partnerGrant.port}.allowPublic
+    && proxyPolicies.${toString partnerGrant.port}.allowHttp
+    && proxyPolicies.${toString partnerGrant.port}.hostnames == ["api.partner.example.test"]) "Each listener must use its own destination policy."
+  && lib.assertMsg (!(builtins.tryEval (builtins.deepSeq conflictingProxyReplica.idr.forwardProxy.clients true)).success) "Replicas must agree on all of their named proxy grants."
+  && lib.assertMsg (lib.attrNames proxyListeners
+    == [publicListenerName partnerListenerName]
+    && proxyListeners.${publicListenerName}.address.socket_address.port_value == 3128
+    && partnerListener.address.socket_address.port_value == partnerGrant.port
+    && lib.attrNames proxyClusters == [publicClusterName partnerClusterName]
+    && partnerManager.stream_idle_timeout == "30s"
+    && proxyClusters.${partnerClusterName}.connect_timeout == "3s"
+    && proxyClusters.${publicClusterName}.connect_timeout == "5s") "A grant's Envoy settings must apply to its listener and upstream cluster."
+  && lib.assertMsg (failed combinedGateway
+    == []
+    && combinedListeners.published.filter_chains == publishedListener.filter_chains
+    && !(combinedListeners.http ? filter_chain_matcher)
+    && combinedListeners.${staticEgress} ? filter_chain_matcher
+    && combinedListeners.${partnerListenerName} ? filter_chain_matcher) "A shared Envoy must keep native published ingress and source-scope only its mesh egress listeners."
+  && lib.assertMsg (lib.any (lib.hasInfix "egress listeners must be mesh-only") (failed publishedProxies)
+    && lib.any (lib.hasInfix "listener ports must stay off idr.mesh.publish") (failed publishedProxies)) "Both static and forward proxy listeners must refuse publication through the mesh."
+  && lib.assertMsg (lib.any (lib.hasInfix "imports the idr.envoy.gateways.outbound.module") (failed wrongProxyGateway)
+    && wrongProxyGateway.idr.forwardProxy.clients == {}) "A gateway must only import grants addressed to it."
+  && lib.assertMsg (lib.any (lib.hasInfix "must set idr.forwardProxy.port to 3128") (failed wrongProxyPort)) "The legacy grant's listener port must match the gateway's port."
+  && lib.assertMsg (lib.all (worker: lib.any (lib.hasInfix "must use a different listener port") (failed worker)) [duplicateProxy legacyProxyConflict]) "Every named or legacy proxy grant must use a different port for the same workload."
+  && lib.assertMsg (!(builtins.tryEval (builtins.deepSeq (unsupportedProxyManager "route_config" {}) true)).success
+    && !(builtins.tryEval (builtins.deepSeq (unsupportedProxyManager "http_filters" []) true)).success) "Named grants must keep Envoy's routes and HTTP filters under IDR's control."
+  && lib.assertMsg (connectAuthorities customPortGateway
+    == [''(?i:[a-z0-9][a-z0-9.-]*|\[[0-9a-f:.]+\]):(443|8443|9443)'']
+    && internetPorts customPortGateway == [443 8443 9443]) "A grant's ports must extend its CONNECT tunnels and the gateway's internet access."
+  && lib.assertMsg (connectAuthorities allPortsGateway
+    == [''(?i:[a-z0-9][a-z0-9.-]*|\[[0-9a-f:.]+\]):[0-9]{1,5}'']
+    && lib.any (port:
+      port
+      == {
+        from = 1;
+        to = 65535;
+      }) (internetPorts allPortsGateway)) "allPorts must lift the destination port limit in Envoy and on the mesh link."
+  && lib.assertMsg (lib.sort lib.lessThan (connectAuthorities namedPortGateway)
+    == ["api.example.test:443" "api.example.test:8443"]
+    && lib.sort lib.lessThan (httpAuthorities namedPortGateway)
+    == ["api.example.test" "api.example.test:80" "api.example.test:8443"]) "Hostname grants must allow their listed ports exactly, beside 443 and 80."
+  && lib.assertMsg (connectAuthorities hostnameAllPortsGateway
+    == [''(?i:api\.example\.test):[0-9]{1,5}'']
+    && httpAuthorities hostnameAllPortsGateway
+    == [''(?i:api\.example\.test)(?::[0-9]{1,5})?'']) "Hostname grants with allPorts must match their name on any port."
+  && lib.assertMsg (lib.any (message: lib.hasInfix "destination port" message && lib.hasInfix "ports" message) (failed (forwardGateway [duplicateDestinationPorts]))) "A grant must refuse duplicate destination ports."
+  && lib.assertMsg (failed blockedGateway
+    == []
+    && lib.any (range:
+      range.address_prefix
+      == "203.0.113.10"
+      && range.prefix_len == 32)
+    (lib.head blockedGateway.idr.envoy.resources.clusters).cluster_type.typed_config.dns_cache_config.resolved_address_filter.ranges
+    && lib.any (range:
+      range.address_prefix
+      == "2001:db8:42::"
+      && range.prefix_len == 48)
+    (lib.head blockedGateway.idr.envoy.resources.clusters).cluster_type.typed_config.dns_cache_config.resolved_address_filter.ranges) "Blocked destinations must join the DNS cache's address filter."
+  && lib.assertMsg (lib.all (destination: !(builtins.tryEval (builtins.deepSeq (invalidBlocked destination).idr.envoy.resources.clusters true)).success) ["10.0.0.999" "1234" "2001::db8::1" ":::" "1:2:3:4:5:6:7:8:9"]) "A blocked destination must be a real IP address."
+  && lib.assertMsg (failed tlsGateway == [] && tlsWorker.idr.mesh.peers.${proxyPeer.id}.trust == ["ca"]) "Forward proxy grants must use TLS inspection and trust the egress CA by default."
+  && lib.assertMsg (lib.any (lib.hasInfix "need idr.envoy.caSecret") (failed tlsWithoutCa)) "Decrypting grants must need the gateway's CA."
+  && lib.assertMsg (lib.any (lib.hasInfix "tlsPassthrough needs") (failed (forwardGateway [passthroughWithoutTls]))) "tlsPassthrough must need tls."
+  && lib.assertMsg (tlsGateway.idr.envoy.issued == ["api.example.test" "certificate-signer"] && tlsGateway.idr.envoy.signer.issue && (tlsFile "signer.json").maxNames == 1024 && (tlsFile "signer.json").clients == [tlsWorker.idr.mesh.id]) "Hostname grants must have their names issued, and grants for any name the signer."
+  && lib.assertMsg (lib.allUnique (map (entry: entry.label) tlsIssued)
+    && lib.allUnique (map (entry: entry.combined) tlsIssued)
+    && (lib.last tlsIssued).days == 3) "The signer's intermediate must have its own issuance files and room for a missed daily renewal."
+  && lib.assertMsg (lib.all (name: lib.elem name tlsClusters) ["${inspectedName}-tls" "${inspectedName}-https" "${inspectedName}-https1" "${decryptedName}-tls"]
+    && (outerRoute inspectedName "idr-forward-proxy").route.cluster
+    == "${inspectedName}-tls"
+    && (lib.head (outerRoute inspectedName "idr-forward-proxy").route.upgrade_configs).connect_config.proxy_protocol_config.version == "V2") "A decrypting grant's tunnels must go to its internal listener with the client's address."
+  && lib.assertMsg (tlsListeners."${inspectedName}-tls".internal_listener
+    == {}
+    && !(tlsListeners."${inspectedName}-tls".filter_chain_matcher ? on_no_match)
+    && map (secret: secret.name) (tlsChain inspectedName).transport_socket.typed_config.common_tls_context.tls_certificate_sds_secret_configs == ["tls:api.example.test" "tls:certificate-signer"]) "A strict hostname grant must decrypt matching tunnels with its issued certificates and refuse other tunnels."
+  && lib.assertMsg (tlsListeners."${decryptedName}-tls".filter_chain_matcher
+    ? on_no_match
+    && (tlsChain decryptedName).transport_socket.typed_config.common_tls_context.custom_tls_certificate_selector.name == "envoy.tls.certificate_selectors.on_demand_secret"
+    && (tlsChain decryptedName).transport_socket.typed_config.disable_stateless_session_resumption) "A grant for any name must ask the signer, and pass through what it does not decrypt."
+  && lib.assertMsg (lib.head (tlsFilters inspectedName) == "idr.coraza.egress" && lib.head (tlsFilters decryptedName) == "idr.coraza.egress") "Coraza must inspect each decrypted request of its client."
+  && lib.assertMsg (!(lib.elem "idr.coraza.egress" (connectFilters (outerManager inspectedName "idr-forward-proxy")))
+    && lib.elem "idr.coraza.egress" (connectFilters (lib.head (lib.head combinedListeners.${staticEgress}.filter_chains).filters).typed_config)) "Only forward proxy CONNECT requests skip egress Coraza."
+  && lib.assertMsg (lib.any (cluster: cluster.name == "idr-certificates") (tlsFile "envoy.json").static_resources.clusters
+    && lib.any (extension: extension.name == "envoy.bootstrap.internal_listener") (tlsFile "envoy.json").bootstrap_extensions) "A forward proxy must have the signer's cluster and internal listeners from its start."
   && lib.assertMsg ((file "envoy.json").node.metadata.domain_matchers == [1 2 1] && lib.length (file "envoy.json").node.metadata.virtual_hosts == 2) "Lists named like Envoy's own fields must merge only where Envoy has them."
   && lib.assertMsg ((file "envoy.json").admin.address.pipe.path == "/run/idr-envoy-proxy/admin") "Setting an admin field must keep the admin socket."
   && lib.assertMsg (lib.length (file "envoy.json").node.metadata.resources.clusters == 2 && !((file "envoy.json").node.metadata.credential ? sds_config)) "Metadata must stay as written."

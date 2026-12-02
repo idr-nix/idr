@@ -1,0 +1,631 @@
+top: {lib, ...}: {
+  perSystem = {pkgs, ...}: let
+    # Route publicly scoped origin addresses only on the test LAN.
+    public4 = "93.184.216.34";
+    public6 = "2606:2800:220:1::1";
+    alpha6 = "fd45:6849:d7ce:1::1";
+    beta6 = "fd45:6849:d7ce:1::2";
+    runtime4 = "customer.example.test";
+    runtime6 = "customer-v6.example.test";
+    named = "allowlisted.example.test";
+    wrongCertificate = "wrong-cert.example.test";
+    privateOrigin = "private.example.test";
+    gatewayId = "666666666666";
+    workerId = "777777777777";
+    outsiderId = "999999999999";
+    port = 3128;
+    limitedPort = 3129;
+    inspectedPort = 3131;
+    decryptedPort = 3132;
+    unverifiedPort = 3133;
+    ingressPort = 8081;
+    staticPort = 8082;
+    ingress = "fixture-ingress";
+    staticEgress = "fixture-static-egress";
+    staticDomain = "static.example.test";
+    typed = type: {"@type" = "type.googleapis.com/envoy.extensions.${type}";};
+    appChain = name: {
+      inherit name;
+      filters = [
+        {
+          name = "envoy.filters.network.http_connection_manager";
+          typed_config =
+            typed "filters.network.http_connection_manager.v3.HttpConnectionManager"
+            // {
+              stat_prefix = name;
+              rds.route_config_name = ingress;
+              http_filters = [
+                {
+                  name = "envoy.filters.http.router";
+                  typed_config = typed "filters.http.router.v3.Router";
+                }
+              ];
+            };
+        }
+      ];
+    };
+    proxy = "http://${gatewayId}.mesh:${toString port}";
+    limitedProxy = "http://${gatewayId}.mesh:${toString limitedPort}";
+    records = "/run/forward-proxy-hosts";
+    pki = pkgs.runCommand "envoy-forward-proxy-pki" {nativeBuildInputs = [pkgs.openssl];} ''
+      mkdir $out
+      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+        -subj /CN=forward-proxy-test-ca -keyout ca.key -out $out/ca.pem
+      openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -subj /CN=${runtime4} -keyout $out/origin.key -out origin.csr
+      printf 'subjectAltName=DNS:${runtime4},DNS:${runtime6},DNS:${named}\n' > extensions
+      openssl x509 -req -in origin.csr -CA $out/ca.pem -CAkey ca.key -CAcreateserial -days 3650 \
+        -extfile extensions -out $out/origin.pem
+    '';
+    handshakeProbe = pkgs.writeText "forward-proxy-handshake.py" ''
+      from contextlib import closing
+      from http.client import HTTPConnection, HTTPResponse
+      import ssl
+
+      origin = "${named}"
+      for name, protocol, expected in [
+          (origin, "http/1.1", True),
+          (None, "http/1.1", False),
+          (origin, "mqtt", False),
+      ]:
+          with closing(HTTPConnection("${gatewayId}.mesh", ${toString inspectedPort}, timeout=8)) as proxy:
+              proxy.set_tunnel(origin, 443)
+              proxy.connect()
+              context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+              # The curl checks verify trust. This probe tests handshake selection.
+              context.check_hostname = False
+              context.verify_mode = ssl.CERT_NONE
+              context.set_alpn_protocols([protocol])
+              try:
+                  with context.wrap_socket(proxy.sock, server_hostname=name):
+                      accepted = True
+              except (ssl.SSLError, ConnectionResetError):
+                  accepted = False
+              assert accepted == expected, (name, protocol, accepted)
+
+      with closing(HTTPConnection("${gatewayId}.mesh", ${toString decryptedPort}, timeout=8)) as proxy:
+          proxy.set_tunnel("${runtime4}", 443)
+          proxy.connect()
+          context = ssl.create_default_context(cafile="/etc/ssl/certs/ca-certificates.crt")
+          with context.wrap_socket(proxy.sock, server_hostname="${runtime6}") as connection:
+              connection.sendall(b"GET /hook HTTP/1.1\r\nHost: ${runtime4}\r\nConnection: close\r\n\r\n")
+              with closing(HTTPResponse(connection)) as response:
+                  response.begin()
+                  assert response.status == 403, response.status
+    '';
+    idle = {
+      process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
+      systemd.service = {
+        wantedBy = lib.mkOverride 900 [];
+        serviceConfig.DynamicUser = true;
+      };
+    };
+  in {
+    checks.envoy-forward-proxy = pkgs.testers.runNixOSTest ({meshFixture, ...}: let
+      alpha4 = meshFixture.instances.alpha.address;
+      appAddress = "${meshFixture.instances.alpha.id}.mesh";
+      psk.exec = "printf %s ${meshFixture.psk}";
+    in {
+      imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
+      name = "envoy-forward-proxy";
+      defaults.environment.systemPackages = [pkgs.dig];
+
+      nodes.alpha = {
+        networking = {
+          interfaces.eth1 = {
+            ipv4.addresses = [
+              {
+                address = public4;
+                prefixLength = 32;
+              }
+            ];
+            ipv6.addresses = [
+              {
+                address = alpha6;
+                prefixLength = 64;
+              }
+              {
+                address = public6;
+                prefixLength = 128;
+              }
+            ];
+          };
+          firewall.allowedTCPPorts = [53 80 443 8443 20000];
+          firewall.allowedUDPPorts = [53];
+        };
+        services.dnsmasq = {
+          enable = true;
+          resolveLocalQueries = false;
+          settings = {
+            no-resolv = true;
+            no-hosts = true;
+            listen-address = alpha4;
+            bind-dynamic = true;
+            local = "/example.test/";
+            local-ttl = 1;
+            addn-hosts = records;
+          };
+        };
+        systemd.tmpfiles.rules = ["f ${records} 0644 root root -"];
+        services.nginx = {
+          enable = true;
+          appendHttpConfig = ''
+            map $server_addr $origin_address {
+              ${public4} public;
+              ${public6} public;
+              default private;
+            }
+            map "$http_x_forwarded_for:$http_x_envoy_external_address" $client_address_header {
+              ":" "";
+              default ":client-address-present";
+            }
+          '';
+          virtualHosts.origin = {
+            default = true;
+            addSSL = true;
+            sslCertificate = "${pki}/origin.pem";
+            sslCertificateKey = "${pki}/origin.key";
+            locations."= /hook".return = ''200 "$scheme:$host:$origin_address$client_address_header"'';
+          };
+          virtualHosts.origin-ports = {
+            addSSL = true;
+            listen = [
+              {
+                addr = "0.0.0.0";
+                port = 8443;
+                ssl = true;
+              }
+              {
+                addr = "[::]";
+                port = 8443;
+                ssl = true;
+              }
+              {
+                addr = "0.0.0.0";
+                port = 20000;
+                ssl = true;
+              }
+              {
+                addr = "[::]";
+                port = 20000;
+                ssl = true;
+              }
+            ];
+            sslCertificate = "${pki}/origin.pem";
+            sslCertificateKey = "${pki}/origin.key";
+            locations."= /hook".return = ''200 "$scheme:$host:$origin_address$client_address_header"'';
+          };
+        };
+        system.services = {
+          # The fixture's mesh app serves its own HTTP origin on port 8080.
+          app = {
+            imports = [top.self.modules.service.envoy-gateways];
+            idr.envoy.gateways.public = {
+              id = gatewayId;
+              inherit psk;
+              ingress.routes = ingress;
+              ingress.envoy.resources = {
+                routes = [
+                  {
+                    name = ingress;
+                    virtual_hosts = [
+                      {
+                        name = "fixture-app";
+                        domains = ["*"];
+                        routes = [
+                          {
+                            match.prefix = "/";
+                            route.cluster = "fixture-app";
+                          }
+                        ];
+                      }
+                    ];
+                  }
+                ];
+                clusters = [
+                  {
+                    name = "fixture-app";
+                    type = "STRICT_DNS";
+                    dns_lookup_family = "V6_ONLY";
+                    load_assignment = {
+                      cluster_name = "fixture-app";
+                      endpoints = [
+                        {
+                          lb_endpoints = [
+                            {
+                              endpoint.address.socket_address = {
+                                address = appAddress;
+                                port_value = 8080;
+                              };
+                            }
+                          ];
+                        }
+                      ];
+                    };
+                  }
+                ];
+              };
+            };
+          };
+          worker = {config, ...}: {
+            imports = [top.self.modules.service.envoy-gateways idle];
+            idr.mesh.id = workerId;
+            idr.envoy.gateways.outbound = {
+              id = gatewayId;
+              inherit psk;
+              egress.listeners = [];
+              egress.forwardProxies = {
+                public = {
+                  allowPublic = true;
+                  ports = [8443];
+                  tls = false;
+                };
+                limited = {
+                  port = limitedPort;
+                  hostnames = [named];
+                  tls = false;
+                  envoy.httpConnectionManager.stream_idle_timeout = "30s";
+                  envoy.cluster.connect_timeout = "3s";
+                };
+                wide = {
+                  port = 3130;
+                  allowPublic = true;
+                  allPorts = true;
+                  tls = false;
+                };
+                inspected = {
+                  port = inspectedPort;
+                  hostnames = [named];
+                };
+                decrypted = {
+                  port = decryptedPort;
+                  allowPublic = true;
+                  ports = [8443];
+                  tlsPassthrough = true;
+                };
+                unverified = {
+                  port = unverifiedPort;
+                  hostnames = [wrongCertificate];
+                  tlsVerifyUpstream = false;
+                };
+              };
+              # Only decrypted requests show Coraza their headers.
+              egress.coraza = {
+                mode = "block";
+                crs = false;
+                beforeCRS = [''SecRule REQUEST_HEADERS:X-Policy-Test "@streq marked" "id:10001,phase:1,deny,status:403,log"''];
+              };
+            };
+            systemd.service.environment = {
+              HTTPS_PROXY = config.idr.envoy.gateways.outbound.egress.forwardProxies.public.url;
+              SECONDARY_PROXY = config.idr.envoy.gateways.outbound.egress.forwardProxies.limited.url;
+              WIDE_PROXY = config.idr.envoy.gateways.outbound.egress.forwardProxies.wide.url;
+            };
+          };
+          named = {config, ...}: {
+            imports = [top.self.modules.service.envoy-gateways idle];
+            idr.mesh.id = "888888888888";
+            idr.envoy.gateways.outbound = {
+              id = gatewayId;
+              inherit psk;
+              egress.domains = [staticDomain];
+              egress.listeners = [staticEgress];
+              egress.envoy.resources.listeners = [
+                {
+                  name = staticEgress;
+                  filter_chains = [(appChain staticEgress)];
+                }
+              ];
+              egress.forwardProxy = {
+                hostnames = [named];
+                allowHttp = true;
+                tls = false;
+              };
+              egress.forwardProxies.decrypted = {
+                port = decryptedPort;
+                allowPublic = true;
+              };
+            };
+            systemd.service.environment = {
+              HTTPS_PROXY = config.idr.envoy.gateways.outbound.egress.forwardProxy.url;
+              http_proxy = config.idr.envoy.gateways.outbound.egress.forwardProxy.url;
+            };
+          };
+          outsider = {
+            imports = [top.self.modules.service.mesh idle];
+            idr.mesh = {
+              id = outsiderId;
+              peers.${gatewayId}.psk = meshFixture.secret "psk";
+            };
+            systemd.service.environment.HTTPS_PROXY = proxy;
+          };
+        };
+      };
+
+      nodes.beta = {nodes, ...}: {
+        networking = {
+          interfaces.eth1 = {
+            ipv6.addresses = [
+              {
+                address = beta6;
+                prefixLength = 64;
+              }
+            ];
+            ipv4.routes = [
+              {
+                address = public4;
+                prefixLength = 32;
+                via = alpha4;
+              }
+            ];
+            ipv6.routes = [
+              {
+                address = public6;
+                prefixLength = 128;
+                via = alpha6;
+              }
+            ];
+          };
+          firewall.filterForward = true;
+        };
+        idr.mesh.internet.nameservers = [alpha4];
+        system.services.gateway = {
+          imports = [
+            top.self.modules.service.envoy
+            nodes.alpha.system.services.app.idr.envoy.gateways.public.module
+            nodes.alpha.system.services.worker.idr.envoy.gateways.outbound.module
+            nodes.alpha.system.services.named.idr.envoy.gateways.outbound.module
+          ];
+          idr.forwardProxy = {
+            enable = true;
+            # The test origin's CA, for the requests that the gateway decrypts.
+            caBundle = "${pki}/ca.pem";
+          };
+          idr.envoy = {
+            caSecret = meshFixture.secret "egress-ca";
+            httpRedirect.enable = false;
+            resources.listeners = [
+              {
+                name = ingress;
+                address.socket_address = {
+                  address = "::";
+                  port_value = ingressPort;
+                };
+                filter_chains = [(appChain ingress)];
+              }
+              {
+                name = staticEgress;
+                address.socket_address = {
+                  address = "::";
+                  port_value = staticPort;
+                };
+              }
+            ];
+          };
+          idr.mesh = {
+            id = gatewayId;
+            publish = [
+              {
+                proto = "tcp";
+                port = ingressPort;
+              }
+            ];
+            peers.${outsiderId} = {
+              psk = meshFixture.secret "psk";
+              # Admit the outsider to the port to exercise Envoy's source check.
+              inbound = [
+                {
+                  proto = "tcp";
+                  inherit port;
+                }
+              ];
+            };
+          };
+          systemd.service.wantedBy = lib.mkOverride 900 [];
+        };
+        systemd.tmpfiles.rules = ["C /run/mesh-test-secrets/egress-ca 0400 root root - ${pkgs.writeText "egress-ca" "public-test-forward-proxy-ca"}"];
+      };
+
+      testScript =
+        meshFixture.script
+        + ''
+          import shlex
+
+          curl = "${lib.getExe pkgs.curl} --silent --show-error --connect-timeout 4 --max-time 8 --cacert ${pki}/ca.pem"
+          gateway_admin = f"{curl} --fail --unix-socket /run/idr-envoy-gateway/admin"
+          gateway_ingress = f"{curl} --fail --noproxy '*' 'http://[${beta6}]:${toString ingressPort}/'"
+          static_request = inside(f"{curl} --fail --noproxy '*' 'http://${staticDomain}:${toString staticPort}/'", "named")
+          dns_stats = f"{gateway_admin} 'http://localhost/stats?format=json&filter=dns_address_filter_out'"
+          worker_rejects = (
+              '[.stats[] | select(.name | startswith("dns_cache.idr-forward-proxy-${workerId}")) | .value] | add // 0'
+          )
+          webhook = "https://${runtime4}/hook"
+          webhook_v6 = "https://${runtime6}/hook"
+
+          def proxy_request(service, url, extra="--fail", secondary=False):
+              command = f"{curl} {extra} {shlex.quote(url)}"
+              if secondary:
+                  command = "${lib.getExe pkgs.bash} -c " + shlex.quote(f'HTTPS_PROXY="$SECONDARY_PROXY" exec {command}')
+              return inside(command, service).replace("--net --", "--net --env --")
+
+          def wide_request(url, extra="--fail"):
+              command = "${lib.getExe pkgs.bash} -c " + shlex.quote(f'HTTPS_PROXY="$WIDE_PROXY" exec {curl} {extra} {shlex.quote(url)}')
+              return inside(command, "worker").replace("--net --", "--net --env --")
+
+          def set_records(ipv4, ipv6):
+              hosts = f"{ipv4} ${runtime4}\n{ipv6} ${runtime6}\n${public4} ${named} ${wrongCertificate}\n${alpha4} ${privateOrigin}\n"
+              alpha.succeed(f"printf %s {shlex.quote(hosts)} > ${records}", "systemctl reload dnsmasq.service")
+              for name, record, address in [("${runtime4}", "A", ipv4), ("${runtime6}", "AAAA", ipv6)]:
+                  beta.wait_until_succeeds(
+                      inside(f"dig +short +time=1 +tries=1 @${alpha4} {name} {record}", "gateway")
+                      + f" | grep -Fx {address}",
+                      timeout=30,
+                  )
+
+          def connect_result(service, url, secondary=False, extra=""):
+              return alpha.execute(proxy_request(
+                  service, url, f"{extra} --output /dev/null --write-out 'CONNECT %{{http_connect}}'", secondary=secondary,
+              ))
+
+          setup_mesh()
+          alpha.wait_for_unit("nginx.service")
+          alpha.wait_for_unit("dnsmasq.service")
+          beta.succeed("systemctl start gateway.service")
+          wait_registered(beta, "gateway")
+          alpha.succeed("systemctl start worker.service named.service outsider.service")
+          for service in ["worker", "named", "outsider"]:
+              wait_registered(alpha, service)
+
+          with subtest("route ingress and static egress on the forward proxy gateway to a mesh app"):
+              assert alpha.wait_until_succeeds(gateway_ingress, timeout=60).strip() == "alpha"
+              assert alpha.wait_until_succeeds(static_request, timeout=60).strip() == "alpha"
+              alpha.fail(f"{curl} --noproxy '*' 'http://[${beta6}]:${toString port}/'")
+
+          with subtest("tunnel verified HTTPS to runtime DNS names over IPv4 and IPv6"):
+              set_records("${public4}", "${public6}")
+              for url, host in [(webhook, "${runtime4}"), (webhook_v6, "${runtime6}")]:
+                  assert alpha.wait_until_succeeds(proxy_request("worker", url), timeout=60).strip() == f"https:{host}:public"
+
+          with subtest("a grant's ports and allPorts reach HTTPS on other ports"):
+              custom = alpha.wait_until_succeeds(proxy_request("worker", "https://${runtime4}:8443/hook"), timeout=60)
+              assert custom.strip() == "https:${runtime4}:public", custom
+              wide = alpha.wait_until_succeeds(wide_request("https://${runtime4}:20000/hook"), timeout=60)
+              assert wide.strip() == "https:${runtime4}:public", wide
+              status, output = connect_result("named", "https://${named}:8443/hook")
+              assert status != 0 and "CONNECT 403" in output, (status, output)
+
+          with subtest("one worker selects between proxy listeners with independent policies"):
+              allowed = proxy_request("worker", "https://${named}/hook", secondary=True)
+              assert alpha.wait_until_succeeds(allowed, timeout=60).strip() == "https:${named}:public"
+              status, output = connect_result("worker", webhook, secondary=True)
+              assert status != 0 and "CONNECT 403" in output, (status, output)
+
+              beta.succeed(
+                  f"{gateway_admin} http://localhost/config_dump"
+                  + " | jq -e 'any(.. | objects; .stat_prefix? == \"idr-forward-proxy-${toString limitedPort}-${workerId}\" and .stream_idle_timeout? == \"30s\")"
+                  + " and any(.. | objects; .name? == \"idr-forward-proxy-${toString limitedPort}-${workerId}\" and .connect_timeout? == \"3s\")'"
+              )
+
+          with subtest("give each peer only its configured protocol and hostname access"):
+              https = alpha.wait_until_succeeds(proxy_request("named", "https://${named}/hook"), timeout=60)
+              assert https.strip() == "https:${named}:public", https
+              # The origin flags nonempty X-Forwarded-For and X-Envoy-External-Address headers.
+              http = alpha.wait_until_succeeds(proxy_request("named", "http://${named}/hook"), timeout=60)
+              assert http.strip() == "http:${named}:public", http
+              status, output = connect_result("named", "https://${named}/hook", extra="--proxy ${limitedProxy}")
+              assert status == 7 and "CONNECT 000" in output, (status, output)
+              for service, url in [("named", webhook), ("worker", "https://${runtime4}:80/hook")]:
+                  status, output = connect_result(service, url)
+                  assert status != 0 and "CONNECT 403" in output, (status, output)
+              result = alpha.succeed(proxy_request(
+                  "worker", "http://${runtime4}/hook",
+                  "--proxy ${proxy} --output /dev/null --write-out '%{http_code}'",
+              ))
+              assert result.strip() == "403", result
+
+              # The outsider has a mesh route and a firewall opening.
+              wait_mesh_idle(alpha, "outsider")
+              wait_mesh_idle(beta, "gateway")
+              alpha.wait_until_succeeds(inside("getent ahostsv6 ${gatewayId}.mesh", "outsider"), timeout=60)
+
+              def outsider_rejected(last):
+                  status, output = connect_result("outsider", webhook)
+                  if status == 28 and not last:
+                      return False
+                  assert status in (52, 56) and "CONNECT 000" in output, (status, output)
+                  return True
+
+              retry(outsider_rejected, timeout_seconds=60)
+
+          with subtest("keep the worker offline outside the proxy"):
+              for url, name, address in [(webhook, "${runtime4}", "${public4}"), (webhook_v6, "${runtime6}", "[${public6}]")]:
+                  extra = f"--fail --noproxy '*' --resolve {shlex.quote(f'{name}:443:{address}')}"
+                  beta.succeed(f"{curl} {extra} {url}")
+                  alpha.fail(proxy_request("worker", url, extra))
+
+          with subtest("block refreshed DNS answers pointing to reachable private addresses"):
+              for url, name, address in [(webhook, "${runtime4}", "${alpha4}"), (webhook_v6, "${runtime6}", "[${alpha6}]")]:
+                  direct = f"{curl} --fail --noproxy '*' --resolve {shlex.quote(f'{name}:443:{address}')} {url}"
+                  assert beta.succeed(direct).strip() == f"https:{name}:private"
+
+              initial = int(beta.succeed(f"{dns_stats} | jq {shlex.quote(worker_rejects)}"))
+              set_records("${alpha4}", "${alpha6}")
+              # The pinned resolver refreshes each address after 60 seconds. Envoy keeps the last permitted address.
+              beta.wait_until_succeeds(
+                  f"{dns_stats} | jq -e " + shlex.quote(f"({worker_rejects}) >= {initial + 2}"), timeout=100,
+              )
+              assert alpha.succeed(proxy_request("worker", webhook)).strip() == "https:${runtime4}:public"
+              assert alpha.succeed(proxy_request("worker", webhook_v6)).strip() == "https:${runtime6}:public"
+
+          with subtest("reject private destinations on their first lookup and as IP literals"):
+              for host in ["${privateOrigin}", "${alpha4}", "[${alpha6}]"]:
+                  status, output = connect_result("worker", f"https://{host}/hook")
+                  assert status != 0 and "CONNECT 503" in output, (host, status, output)
+
+          # The worker trusts its egress's CA and the system's, not the origin's:
+          # a request that succeeds without --cacert was decrypted.
+          tls_curl = "${lib.getExe pkgs.curl} --silent --show-error --connect-timeout 4 --max-time 8"
+
+          def tls_request(port, url, extra="--fail", service="worker"):
+              return inside(f"{tls_curl} --proxy http://${gatewayId}.mesh:{port} {extra} {shlex.quote(url)}", service)
+
+          def tls_code(port, url, extra=""):
+              return alpha.succeed(tls_request(port, url, f"{extra} --output /dev/null --write-out '%{{http_code}}'")).strip()
+
+          with subtest("decrypt a hostname grant's HTTPS, check each request against its policy and Coraza"):
+              reply = alpha.wait_until_succeeds(tls_request(${toString inspectedPort}, "https://${named}/hook"), timeout=90)
+              assert reply.strip() == "https:${named}:public", reply
+              assert tls_code(${toString inspectedPort}, "https://${named}/hook", "-H 'X-Policy-Test: marked'") == "403"
+              # A grant without tls carries the same request encrypted, past Coraza.
+              plain = alpha.succeed(proxy_request("worker", "https://${named}/hook", "--fail -H 'X-Policy-Test: marked'", secondary=True))
+              assert plain.strip() == "https:${named}:public", plain
+              # A tunnel to an allowed name carries no request for another.
+              assert tls_code(${toString inspectedPort}, "https://${named}/hook", "-H 'Host: ${runtime4}'") == "403"
+              # Without tlsPassthrough, a tunnel that is not HTTPS is refused.
+              status, output = alpha.execute(tls_request(${toString inspectedPort}, "http://${named}:443/hook", "--proxytunnel"))
+              assert status != 0, (status, output)
+              alpha.succeed(inside("${lib.getExe pkgs.python3} ${handshakeProbe}", "worker"))
+
+          with subtest("decrypt any public name with a certificate signed for it on demand"):
+              # This grant's own DNS cache has kept no earlier public address.
+              set_records("${public4}", "${public6}")
+              reply = alpha.wait_until_succeeds(tls_request(${toString decryptedPort}, webhook), timeout=90)
+              assert reply.strip() == "https:${runtime4}:public", reply
+              verbose = alpha.succeed(tls_request(${toString decryptedPort}, webhook, "--fail --verbose --output /dev/null") + " 2>&1")
+              assert "gateway signer CA" in verbose, verbose
+              assert tls_code(${toString decryptedPort}, webhook, "-H 'X-Policy-Test: marked'") == "403"
+              # A client that offers no protocol by ALPN is decrypted too.
+              reply = alpha.succeed(tls_request(${toString decryptedPort}, webhook_v6, "--fail --no-alpn"))
+              assert reply.strip() == "https:${runtime6}:public", reply
+              peer = alpha.succeed(tls_request(${toString decryptedPort}, webhook_v6, service="named"))
+              assert peer.strip() == "https:${runtime6}:public", peer
+              assert tls_code(${toString decryptedPort}, webhook, "-H 'Host: ${runtime6}'") == "403"
+              custom_port = "https://${runtime4}:8443/hook"
+              reply = alpha.succeed(tls_request(${toString decryptedPort}, custom_port))
+              assert reply.strip() == "https:${runtime4}:public", reply
+              assert tls_code(${toString decryptedPort}, custom_port, "-H 'Host: ${runtime4}'") == "403"
+              # With tlsPassthrough, what is not HTTPS reaches the destination as
+              # it is: plain HTTP to its HTTPS port, which nginx answers itself.
+              assert tls_code(${toString decryptedPort}, "http://${runtime4}:443/hook", "--proxytunnel") == "400"
+
+          with subtest("skip upstream certificate verification for a selected grant"):
+              # The origin's certificate is trusted by the gateway and lacks this name.
+              url = "https://${wrongCertificate}/hook"
+              assert tls_code(${toString decryptedPort}, url) == "503"
+              reply = alpha.succeed(tls_request(${toString unverifiedPort}, url))
+              assert reply.strip() == "https:${wrongCertificate}:public", reply
+              assert tls_code(${toString unverifiedPort}, url, "-H 'X-Policy-Test: marked'") == "403"
+
+          with subtest("reload the gateway serving the mesh app and the forward proxy"):
+              gateway_pid = "systemctl show gateway.service --property=MainPID --value"
+              pid = beta.succeed(gateway_pid)
+              beta.succeed("systemctl reload gateway.service")
+              assert beta.succeed(gateway_pid) == pid
+              assert alpha.succeed(gateway_ingress).strip() == "alpha"
+              assert alpha.succeed(static_request).strip() == "alpha"
+              assert alpha.succeed(proxy_request("named", "https://${named}/hook")).strip() == "https:${named}:public"
+              assert alpha.succeed(tls_request(${toString decryptedPort}, webhook)).strip() == "https:${runtime4}:public"
+        '';
+    });
+  };
+}

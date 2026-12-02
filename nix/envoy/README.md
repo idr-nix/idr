@@ -30,32 +30,45 @@ Each entry takes one `id`, one `psk`, and an `ingress` block, an `egress`
 block, or both. Each direction defaults to `null`. Setting `ingress = {};`
 enables ingress with its defaults. Declare each gateway mesh ID once.
 
-For example, this worker receives requests through a public gateway and
-calls a partner API through a second gateway. The worker module declares the
-names and the traffic each gateway serves.
+For example, this worker receives requests through a public gateway. It
+sends webhook deliveries and partner API calls through two different
+proxies. Both proxies use port 3128 and have distinct mesh addresses.
+The worker module declares the names and the traffic each gateway serves.
 
 ```nix
 # In the worker service module, alongside its process declaration
 top: {config, ...}: {
   imports = [top.inputs.idr.modules.service.envoy-gateways];
   idr.envoy.gateways = {
-    public.ingress.envoy.resources = {
-      routes = [{
-        name = config.idr.envoy.gateways.public.ingress.routes;
-        virtual_hosts = [{
-          name = "worker";
-          domains = ["worker.example.com"];
-          routes = [{match.prefix = "/"; route.cluster = "worker";}];
+    public = {
+      ingress.envoy.resources = {
+        routes = [{
+          name = config.idr.envoy.gateways.public.ingress.routes;
+          virtual_hosts = [{
+            name = "worker";
+            domains = ["worker.example.com"];
+            routes = [{match.prefix = "/"; route.cluster = "worker";}];
+          }];
         }];
-      }];
-      # ... the cluster worker, which leads to this service
+        # ... the cluster worker, which leads to this service
+      };
+      egress = {
+        listeners = [];
+        forwardProxy.allowPublic = true;
+      };
     };
-    partner.egress = {
-      domains = ["api.partner.example.com"];
-      # ... this service's filter chain on the partner gateway's listener
+    partner = {
+      egress = {
+        listeners = [];
+        forwardProxy.hostnames = ["api.partner.example.com"];
+      };
     };
   };
   idr.mesh.peers.${config.idr.envoy.gateways.public.id}.inbound = [{proto = "tcp"; port = 8080;}];
+  systemd.service.environment = {
+    HTTPS_PROXY = config.idr.envoy.gateways.public.egress.forwardProxy.url;
+    PARTNER_PROXY_URL = config.idr.envoy.gateways.partner.egress.forwardProxy.url;
+  };
 }
 ```
 
@@ -79,13 +92,15 @@ system.services.worker = {
 };
 ```
 
-The public gateway imports `worker.idr.envoy.gateways.public.module`. Its
-HTTPS listener serves `worker.example.com` using its configured certificate
-and the `https` route table. The partner gateway imports
-`worker.idr.envoy.gateways.partner.module`. Each gateway receives only the
-routes, certificates and secrets in its entry. For static egress, list each
-destination in the serving gateway's `egress.domains`. The workload trusts
-each CA requested by an entry's TLS settings.
+The public gateway imports `worker.idr.envoy.gateways.public.module` once
+for both directions. Its HTTPS listener serves `worker.example.com` using
+its configured certificate and the `https` route table.
+The partner gateway imports `worker.idr.envoy.gateways.partner.module`.
+Both enable `idr.forwardProxy` and supply `idr.envoy.caSecret` for their
+decrypting grants. Each gateway receives only the routes, certificates,
+secrets and grants in its entry. For static egress, list each destination in
+the serving gateway's `egress.domains`. The workload trusts each CA requested
+by an entry's TLS settings.
 
 Each ingress and egress block can set its own inspection policy.
 [Coraza HTTP inspection](../coraza/README.md)
@@ -102,7 +117,8 @@ The following options are relative to `idr.envoy.gateways.<name>`.
 | `ingress.routes` | Route table for the application. Defaults to `"https"`. Use this name when adding virtual hosts in `ingress.envoy`. |
 | `egress.domains` | Domains that the application resolves to this gateway. |
 | `egress.tls` | Domains from `egress.domains` reached over HTTPS. The gateway issues `tls:<domain>` for each, and the application trusts its CA. |
-| `egress.listeners` | Listeners the application uses. Defaults to `["http"]`, or `["http" "https"]` when `egress.tls` is nonempty. |
+| `egress.listeners` | Listeners the application uses. Defaults to `["http"]`, or `["http" "https"]` when `egress.tls` is nonempty. Set to `[]` for forward proxy access alone. |
+| `egress.forwardProxy`, `egress.forwardProxies.<grant>` | Destination policy and listener port for a forward proxy grant. The application's HTTP client uses the grant's `url`. |
 | `ingress.secrets`, `egress.secrets` | Secret sources the gateway reads and exposes as named generic Envoy secrets. |
 | `ingress.envoy`, `egress.envoy` | Native Envoy configuration contributed to the corresponding direction, including listeners, virtual hosts, and clusters. |
 | `module` | The gateway imports this module from the workload to configure the mesh peer and serve the selected directions. |
@@ -135,6 +151,153 @@ In role files created by [`idr-mk-role`](../../docs/mk-role.md), the generated
 `nixos-module.nix`. Put the service configuration inside the role's
 `config = lib.mkIf cfg.enable { ... };` block. A `# ...` comment marks
 settings omitted from an excerpt.
+
+#### Forward proxy for runtime destinations
+
+The project's `webhook-worker` service on `worker-1` sends webhooks to URLs
+that customers register at runtime. Leave `idr.mesh.internet.enable` disabled
+on the worker. In this example, both grants use the same gateway ID and PSK.
+
+For each grant, choose `allowPublic` for any public destination or `hostnames`
+for exact, case-insensitive DNS names. Each grant for the same workload on the same gateway needs a
+different listener port. The default is 3128.
+
+```nix
+# nix/role/webhook-worker/nixos-module.nix
+top: {config, lib, ...}: let
+  roleName = "webhook-worker-${(lib.importJSON ./meta.json).id}";
+  cfg = config.idr.roles.${roleName};
+in {
+  key = toString ./nixos-module.nix;
+  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the webhook worker role";
+
+  config = lib.mkIf cfg.enable {
+    system.services.webhook-worker = {config, ...}: {
+      imports = [
+        top.self.modules.service.webhook-worker
+        top.inputs.idr.modules.service.envoy-gateways
+      ];
+      idr.mesh.id = "bbbbbbbbbbbb";
+      idr.envoy.gateways.outbound = {
+        id = "cccccccccccc";
+        psk.sopsFile = ./webhook-egress-psk.enc.json;
+        egress.listeners = [];
+        egress.forwardProxies = {
+          public.allowPublic = true;
+          partner = {
+            port = 3129;
+            hostnames = ["api.partner.example.com"];
+            envoy.cluster.connect_timeout = "3s";
+          };
+        };
+      };
+      systemd.service.environment = {
+        HTTPS_PROXY = config.idr.envoy.gateways.outbound.egress.forwardProxies.public.url;
+        PARTNER_PROXY_URL = config.idr.envoy.gateways.outbound.egress.forwardProxies.partner.url;
+      };
+    };
+  };
+}
+```
+
+The worker uses `HTTPS_PROXY` for webhooks and passes `PARTNER_PROXY_URL`
+explicitly to its HTTP client for partner requests. Each URL has the form
+`http://<gateway-id>.mesh:<port>`.
+
+Enable the forward proxy on the gateway and import the worker's
+`idr.envoy.gateways.outbound.module` once to serve both grants. Keep the proxy ports mesh-only.
+The same Envoy service can publish separate ingress listeners and serve
+static egress listeners. List only the static egress listeners in a client's
+`idr.envoy.gateways.outbound.egress.listeners`. Clients can share a proxy port, and Envoy selects
+each client's policy by its mesh source address.
+
+```nix
+# nix/role/webhook-egress/nixos-module.nix
+top: {config, lib, ...}: let
+  roleName = "webhook-egress-${(lib.importJSON ./meta.json).id}";
+  cfg = config.idr.roles.${roleName};
+  worker = top.self.nixosConfigurations.worker-1.config.system.services.webhook-worker;
+in {
+  key = toString ./nixos-module.nix;
+  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the webhook egress role";
+
+  config = lib.mkIf cfg.enable {
+    system.services.webhook-egress = {config, ...}: {
+      imports = [
+        top.inputs.idr.modules.service.envoy
+        worker.idr.envoy.gateways.outbound.module
+      ];
+      idr.mesh.id = "cccccccccccc";
+      idr.forwardProxy.enable = true;
+      idr.secrets-source.egress-ca = {sopsFile = ./egress-ca.enc.json; key = "passphrase";};
+      idr.envoy.caSecret = config.idr.secrets.egress-ca;
+    };
+  };
+}
+```
+
+Enable each role on its machine using the ID in its `meta.json`. Configure
+reachable DNS resolvers on the gateway machine. [Mesh internet access](../mesh/README.md#internet-access)
+
+Envoy filters IPv4 and IPv6 addresses before admitting them to the
+forward-proxy DNS cache. The filter covers IP literals and refreshed DNS
+answers. It blocks mesh, private, loopback, link-local, and reserved
+addresses, including known metadata endpoints. The filter applies to the
+forward proxy's upstream clusters.
+
+Set `idr.forwardProxy.blockedDestinations` for protected IPs or networks
+that use public addresses. Include public addresses that destination NAT
+redirects to protected networks. Envoy checks the destination before the
+host routes or translates it. If a DNS refresh returns only blocked
+addresses, Envoy can retain the previous allowed address. [Envoy DNS cache settings](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/extensions/common/dynamic_forward_proxy/v3/dns_cache.proto#extensions-common-dynamic-forward-proxy-v3-dnscacheconfig)
+
+- For HTTPS, the worker sends HTTP/1.1 `CONNECT` over the encrypted mesh.
+  The gateway permits TCP tunnels only to port 443 unless the grant lists
+  other ports. The grant checks the requested host and port. [Envoy CONNECT support](https://www.envoyproxy.io/docs/envoy/v1.40.2/intro/arch_overview/http/upgrades#connect-support)
+- For plaintext HTTP to port 80, set `allowHttp = true` on the grant and use
+  its URL as `http_proxy`. The same destination policy applies.
+
+Webhook URLs can use other ports. List each one in the grant's `ports` to
+allow HTTPS on it and, with `allowHttp`, plain HTTP on it too. Set
+`allPorts = true` to lift the port restriction entirely. Both apply beside
+the default ports, and every tunnel still goes through the address filter.
+
+Have the worker validate customer URLs and redirect targets, sign deliveries,
+and handle retries.
+
+Each grant accepts these native Envoy fields under `envoy`.
+
+| Group | Fields |
+|---|---|
+| `httpConnectionManager` | `access_log`, `stream_idle_timeout`, `request_headers_timeout` |
+| `cluster` | `connect_timeout`, `circuit_breakers` |
+| `dnsCache` | `max_hosts`, `host_ttl`, `dns_query_timeout`, `dns_cache_circuit_breaker` |
+
+Forward proxy grants decrypt HTTPS by default with the egress's CA, which
+the worker trusts. The gateway needs `idr.envoy.caSecret`. The egress CA
+can sign for any DNS name. Hostname grants use certificates issued for their
+configured names, and `allowPublic` grants obtain them on demand.
+
+The gateway requires the TLS server name and decrypted request hostname to
+match the CONNECT hostname, and the request port to match the CONNECT port.
+It also checks the grant's destinations and applies the worker's
+`idr.envoy.gateways.outbound.egress.coraza`, then connects to the destination over TLS and verifies
+its certificate against
+`idr.forwardProxy.caBundle`, the system's CAs by default. Envoy uses the TLS
+ClientHello to check for a server name and an HTTP protocol in ALPN, and also
+accepts HTTPS clients that omit ALPN. Set `tlsPassthrough = true` to pass
+unmatched tunnels through uninspected. Set `tls = false` to tunnel TLS
+directly to the destination, including for clients that pin certificates
+or present their own.
+
+Set `tlsVerifyUpstream = false` on a decrypting grant to skip the origin's
+certificate chain and hostname checks. The upstream connection is encrypted
+without authenticating the origin. The worker verifies the certificate that
+the egress CA issues for the requested hostname.
+
+For a single grant, `idr.envoy.gateways.outbound.egress.forwardProxy` accepts the same settings and
+provides `idr.envoy.gateways.outbound.egress.forwardProxy.url`. Its `port` must match
+`idr.forwardProxy.port` on the gateway.
 
 #### Add an API key at the egress
 

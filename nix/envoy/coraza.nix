@@ -227,6 +227,7 @@ in {
     resources,
     attachments,
     callers,
+    forwardProxyListeners ? [],
     canReach,
     staticClusters ? [],
     port,
@@ -317,6 +318,12 @@ in {
         overrides = picks.policies;
       })
     callers;
+    # An internal listener's connections have no mesh source to match, but
+    # each is of the one caller that the listener is bound to.
+    boundBy = lib.listToAttrs (concatMap (caller:
+      lib.optionals (caller.policy != null)
+      (map (listener: lib.nameValuePair listener caller) (caller.boundListeners or [])))
+    callers);
     hasPolicy = caller: caller.policy != null || lib.any (policy: policy != null) (lib.attrValues caller.overrides);
     activeCallers = lib.filter hasPolicy egressPicks;
     # Scope the HCM matcher to its listener's callers even where two
@@ -496,10 +503,12 @@ in {
       # Every HTTP chain on a selected listener checks the socket's actual
       # source address. Static reachability is only an attachment diagnostic.
       scope = scopes.${listener.name} or null;
-      add = upgrade: filters: let
+      bound = boundBy.${listener.name or ""} or null;
+      # The forward proxy's destination policy handles CONNECT handshakes.
+      add = upgrade: tunnel: filters: let
         reserved =
           optional inspectIngress (ingressFilter upgrade)
-          ++ optional (scope != null) egressFilter
+          ++ optional (scope != null || bound != null) egressFilter
           ++ optional (scope != null && scope.routed != []) (egressName scope upgrade);
         credential = item:
           (item.name or null)
@@ -513,7 +522,19 @@ in {
         # The two matchers have disjoint source ranges. A neighbor adding
         # route overrides never moves a default-only caller past a mutation.
         outbound =
-          if scope == null
+          if tunnel
+          then filters
+          else if bound != null
+          then
+            [
+              (processor egressFilter {
+                grpc_service = grpc // {initial_metadata = metadata "egress" bound upgrade;};
+                processing_mode = processing bound.policy upgrade;
+                failure_mode_allow = bound.policy.mode == "detect";
+              })
+            ]
+            ++ filters
+          else if scope == null
           then filters
           else
             optional (scope.early != []) (egress egressFilter scope.early upgrade)
@@ -553,8 +574,9 @@ in {
           enabled = false;
         })
         missing;
+      proxyListener = lib.elem listener.name forwardProxyListeners;
     in
-      if !inspectIngress && scope == null
+      if !inspectIngress && scope == null && bound == null
       then filter
       else
         filter
@@ -562,7 +584,7 @@ in {
           typed_config =
             manager
             // {
-              ${native} = add false filters;
+              ${native} = add false false filters;
             }
             // optionalAttrs (manager ? route_config) {
               route_config = protectTable location manager.route_config;
@@ -571,7 +593,7 @@ in {
               ${upgradeField} = map (item:
                 item
                 // {
-                  filters = add true (
+                  filters = add true (proxyListener && lib.toLower (item.upgrade_type or item.upgradeType) == "connect") (
                     if (item.filters or []) == []
                     then filters
                     else item.filters

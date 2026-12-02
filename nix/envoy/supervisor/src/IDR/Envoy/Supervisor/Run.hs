@@ -23,6 +23,7 @@ import IDR.Common.File (readOptionalFile)
 import IDR.Common.Log (describe, logLine, trySync)
 import IDR.Envoy.Supervisor.Admin (serving)
 import IDR.Envoy.Supervisor.Runtime
+import IDR.Envoy.Supervisor.Signer qualified as Signer
 import IDR.Envoy.Supervisor.Types
 import MAlonzo.Code.IDR.Envoy.Supervisor.Foreign (decideExit, decideLaunch, decideProgress)
 import System.Exit (ExitCode (..), exitFailure, exitSuccess)
@@ -101,6 +102,8 @@ answer (Runtime root) asked' succeeded text = put (BL.toStrict (encode (Outcome 
 
 run :: Runtime -> FilePath -> Int -> IO ()
 run runtime'@(Runtime root) directory base = do
+  -- Envoy's certificates for names it learns as clients ask for them.
+  void (forkIO (Signer.serve runtime'))
   exits <- newChan
   first <- fingerprint runtime' directory Installed
   time <- now
