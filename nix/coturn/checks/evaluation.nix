@@ -1,0 +1,146 @@
+# What evaluation alone shows of coturn gateways: the ports that they publish
+# and open, the peers that mesh relays may reach, and the settings that the
+# module refuses.
+top: {lib, ...}: {
+  perSystem = {
+    pkgs,
+    system,
+    ...
+  }: let
+    secret = name: {
+      path = "/run/secrets/${name}";
+      group = "root";
+      reloadTarget = "secrets.target";
+      restartTarget = "secrets.target";
+    };
+    evaluate = services:
+      (top.inputs.nixpkgs.lib.nixosSystem {
+        inherit system;
+        specialArgs = {inherit (top) inputs;};
+        modules = [
+          {
+            imports = builtins.attrValues {inherit (top.self.modules.nixos) mesh sops secrets systemd;};
+            idr.mesh.etcd.main = {
+              ipv6Prefix = "fd5a:1c3e:9b27";
+              endpoint = "http://localhost:2379";
+            };
+            system.services = services;
+          }
+        ];
+      })
+      .config;
+    gateway = settings: {
+      imports = [top.self.modules.service.coturn];
+      idr.mesh.id = "444444444444";
+      idr.coturn = settings;
+    };
+    failed = config: map (assertion: assertion.message) (lib.filter (assertion: !assertion.assertion) (config.assertions ++ lib.concatMap (service: service.assertions or []) (lib.attrValues config.system.services)));
+    internet =
+      (evaluate {
+        turn = gateway {
+          public.sources = ["203.0.113.0/24"];
+          settings = {
+            realm = "turn.example.com";
+            use-auth-secret = true;
+            static-auth-secret = secret "rest";
+            cert = secret "tls";
+            pkey = secret "tls";
+            no-dtls = true;
+            min-port = 50000;
+            max-port = 50999;
+          };
+        };
+      })
+      .system
+      .services
+      .turn;
+    meshGateway = evaluate {
+      media = {
+        imports = [top.self.modules.service.mesh];
+        idr.mesh = {
+          id = "555555555555";
+          peers."444444444444".psk = secret "psk";
+        };
+        process.argv = ["/bin/true"];
+      };
+      turn = gateway {
+        relay = "mesh";
+        relayTo = ["555555555555"];
+        public.enable = false;
+        settings = {
+          realm = "turn.example.com";
+          lt-cred-mech = true;
+          no-tcp-relay = true;
+        };
+        database.users."turn.example.com".alice = secret "alice";
+      };
+    };
+    turn = meshGateway.system.services.turn;
+    refusing = failed (evaluate {
+      turn = gateway {
+        relayTo = ["555555555555"];
+        settings = {
+          realm = "turn.example.com";
+          use-auth-secret = true;
+          user = "alice:secret";
+          external-ip = "192.0.2.1";
+          relay-ip = "192.0.2.1";
+        };
+      };
+    });
+    data = builtins.fromJSON (builtins.unsafeDiscardStringContext turn.configData."coturn.json".text);
+    # Without a credential mechanism, coturn would relay for anyone.
+    open = failed (evaluate {turn = gateway {};});
+    tokens = failed (evaluate {
+      turn = gateway {
+        settings = {
+          realm = "turn.example.com";
+          oauth = true;
+          no-auth = true;
+          prometheus-path = "/other";
+        };
+      };
+    });
+  in {
+    checks.coturn-evaluation = assert lib.assertMsg (lib.sort lib.lessThan (map (entry: "${entry.proto}/${toString (
+          if lib.isInt entry.port
+          then entry.port
+          else entry.port.from
+        )}/${lib.concatStrings entry.sources}")
+        internet.idr.mesh.publish)
+      == [
+        "tcp/3478/203.0.113.0/24"
+        "tcp/50000/"
+        "tcp/5349/203.0.113.0/24"
+        "udp/3478/203.0.113.0/24"
+        "udp/50000/"
+      ]) "An internet gateway publishes its listeners, TLS without DTLS, to their sources, and its relay ports to any.";
+    assert lib.assertMsg (internet.idr.mesh.internet.enable && lib.all (entry: entry.port.from == 1024) internet.idr.mesh.internet.allow) "An internet gateway's relays reach the internet from port 1024 up.";
+    assert lib.assertMsg (lib.elem "192.168.0.0-192.168.255.255" internet.idr.coturn.settings.denied-peer-ip) "An internet gateway denies private peers by default.";
+    assert lib.assertMsg (turn.idr.mesh.publish == [] && !turn.idr.mesh.internet.enable) "A mesh gateway without public listeners publishes nothing and has no internet.";
+    assert lib.assertMsg (turn.idr.coturn.settings.allowed-peer-ip == ["fd5a:1c3e:9b27:5555:5555:5555::-fd5a:1c3e:9b27:5555:5555:5555:ffff:ffff"]) "A mesh gateway allows the ranges of relayTo.";
+    assert lib.assertMsg (turn.idr.mesh.peers."555555555555".inbound
+      == [
+        {
+          proto = "udp";
+          port = {
+            from = 20000;
+            to = 29999;
+          };
+        }
+      ]) "relayTo peers reach the UDP relay ports, and only these without TCP relays.";
+    assert lib.assertMsg (data.database.users
+      == [
+        {
+          realm = "turn.example.com";
+          name = "alice";
+          secret = "s-${builtins.substring 0 16 (builtins.hashString "sha256" "/run/secrets/alice")}";
+        }
+      ]) "Database users reach the supervisor by their secret's name.";
+    assert lib.assertMsg (lib.hasInfix "/run/secrets/alice" turn.configData.secrets.text) "Root copies the secrets of the database.";
+    assert lib.assertMsg (lib.any (lib.hasInfix "relays for anyone") open) "The module refuses a gateway without a credential mechanism: ${builtins.toJSON open}";
+    assert lib.assertMsg (lib.all (fragment: lib.any (lib.hasInfix fragment) tokens) ["oauth needs lt-cred-mech" "prometheus-path"]) "The module refuses oauth without lt-cred-mech, and another Prometheus path: ${builtins.toJSON tokens}";
+    assert lib.assertMsg (lib.all (fragment: lib.any (lib.hasInfix fragment) refusing) ["relay-ip, external-ip" "checks only TURN REST API credentials" "relayTo needs relay = \"mesh\"" "must be a peer"]) "The module refuses settings that it owns, users with use-auth-secret, and relayTo without mesh mode or peers: ${builtins.toJSON refusing}";
+      pkgs.runCommand "coturn-evaluation" {} "touch $out";
+  };
+}

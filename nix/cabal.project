@@ -13,3 +13,4 @@ packages:
   sip/supervisor
   sip/valkey-loaded
   ceph/programs
+  coturn/supervisor

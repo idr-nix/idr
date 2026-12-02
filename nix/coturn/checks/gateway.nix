@@ -1,0 +1,233 @@
+# coturn gateways on beta, one relaying to the internet and one into the mesh,
+# for clients on alpha's host, which stands in for the internet, and for a
+# mesh service there, which allocates over the mesh and receives relayed
+# media.
+top: {lib, ...}: {
+  perSystem = {pkgs, ...}: let
+    coturn = top.self.packages.${pkgs.stdenv.hostPlatform.system}.coturn;
+    turnId = "777777777777";
+    meshTurnId = "888888888888";
+    mediaId = "555555555555";
+    certificate = name:
+      pkgs.runCommand "coturn-test-${name}.pem" {nativeBuildInputs = [pkgs.openssl];} ''
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout key.pem -out cert.pem -subj /CN=${name} -days 3650
+        cat cert.pem key.pem > $out
+      '';
+  in {
+    checks.coturn-gateway = pkgs.testers.runNixOSTest ({meshFixture, ...}: {
+      imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
+      name = "coturn-gateway";
+
+      defaults = {
+        environment.systemPackages = [coturn pkgs.openssl pkgs.iproute2 pkgs.conntrack-tools];
+        systemd.tmpfiles.rules = [
+          "C /run/mesh-test-secrets/turn-rest 0400 root root - ${pkgs.writeText "turn-rest" "north"}"
+          "C /run/mesh-test-secrets/turn-db 0400 root root - ${pkgs.writeText "turn-db" "south"}"
+          "C /run/mesh-test-secrets/turn-tls 0400 root root - ${certificate "one"}"
+        ];
+      };
+
+      nodes = {
+        # The internet's clients and peers, on the host, and a mesh service
+        # that uses the internet gateway as a client and receives media that the
+        # mesh gateway relays.
+        alpha = {
+          networking.firewall.enable = false;
+          system.services.media = {
+            imports = [top.self.modules.service.mesh];
+            idr.mesh = {
+              id = mediaId;
+              peers.${turnId}.psk = meshFixture.secret "psk";
+              peers.${meshTurnId} = {
+                psk = meshFixture.secret "psk";
+                inbound = [
+                  {
+                    proto = "udp";
+                    port = {
+                      from = 3480;
+                      to = 3481;
+                    };
+                  }
+                ];
+              };
+            };
+            process.argv = [(lib.getExe' coturn "turnutils_peer") "-p" "3480"];
+            systemd.service = {
+              wantedBy = lib.mkOverride 900 [];
+              serviceConfig.DynamicUser = true;
+            };
+          };
+        };
+        beta = {
+          networking.firewall.filterForward = true;
+          # Internet access from the mesh needs a name server, which nothing
+          # asks here.
+          idr.mesh.internet.nameservers = ["192.168.1.1"];
+          system.services.turn = {
+            imports = [top.self.modules.service.coturn];
+            idr.mesh = {
+              id = turnId;
+              peers.${mediaId}.psk = meshFixture.secret "psk";
+            };
+            idr.coturn.settings = {
+              realm = "turn.test";
+              use-auth-secret = true;
+              static-auth-secret = meshFixture.secret "turn-rest";
+              cert = meshFixture.secret "turn-tls";
+              pkey = meshFixture.secret "turn-tls";
+              min-port = 20000;
+              max-port = 20255;
+              # Allocations that clients leave end soon, so that generations
+              # drain within the test.
+              max-allocate-lifetime = 60;
+              # The test's internet is a private network.
+              denied-peer-ip = ["10.0.0.0-10.255.255.255"];
+            };
+            systemd.service.wantedBy = lib.mkOverride 900 [];
+          };
+          system.services.turnmesh = {
+            imports = [top.self.modules.service.coturn];
+            idr.mesh = {
+              id = meshTurnId;
+              peers.${mediaId}.psk = meshFixture.secret "psk";
+            };
+            idr.coturn = {
+              relay = "mesh";
+              relayTo = [mediaId];
+              settings = {
+                realm = "turn.test";
+                use-auth-secret = true;
+                listening-port = 3479;
+                no-tcp-relay = true;
+              };
+              database.secrets."turn.test" = [(meshFixture.secret "turn-db")];
+            };
+            systemd.service.wantedBy = lib.mkOverride 900 [];
+          };
+        };
+      };
+
+      testScript = ''
+        ${meshFixture.script}
+        import json
+
+        def status(unit):
+            return json.loads(beta.succeed(f"cat /run/idr-coturn-{unit}/status.json"))["content"]
+
+        def generations(unit, state=None):
+            return [g for g in status(unit)["generations"] if state is None or g["state"] == state]
+
+        def current(unit):
+            found = generations(unit, "current")
+            assert len(found) == 1, found
+            return found[0]
+
+        def client(arguments, server="192.168.1.2", machine=alpha):
+            return machine.succeed(f"turnutils_uclient -c --no-even-port {arguments} {server} 2>&1")
+
+        def lossless(output):
+            assert "Total lost packets 0 (0.000000%)" in output, output
+
+        def mesh_address(machine, service):
+            return machine.succeed(inside("${pkgs.iproute2}/bin/ip -6 -o address show dev idr-mesh scope global | awk '{print $4}' | cut -d/ -f1 | head -1", service)).strip()
+
+        setup_mesh()
+        alpha.succeed("systemctl start media.service")
+        beta.succeed("systemctl start turn.service turnmesh.service")
+        for machine, service in [(alpha, "media"), (beta, "turn"), (beta, "turnmesh")]:
+            wait_registered(machine, service)
+        for unit in ["turn", "turnmesh"]:
+            beta.wait_until_succeeds(f"test -s /run/idr-coturn-{unit}/status.json", timeout=60)
+        alpha.succeed("systemd-run --unit=peer turnutils_peer -L 192.168.1.1 -p 3480")
+
+        with subtest("a client on the internet relays through the internet gateway to a peer there, also over TLS"):
+            lossless(client("-W north -u first -e 192.168.1.1 -r 3480 -n 50 -z 20"))
+            lossless(client("-S -W north -u secure -e 192.168.1.1 -r 3480 -n 20 -z 20 -p 5349"))
+            # Two clients that both relay reach each other through the gateway.
+            lossless(client("-y -m 2 -W north -u pair -n 20 -z 20"))
+            assert "CN=one" in alpha.succeed("echo | openssl s_client -connect 192.168.1.2:5349 2>/dev/null | openssl x509 -noout -subject")
+
+        with subtest("allocations go on through a new generation, which takes new ones, and the old one stops once they have ended"):
+            first = current("turn")
+            alpha.succeed("systemd-run --unit=long turnutils_uclient -c --no-even-port -W north -u long -e 192.168.1.1 -r 3480 -n 1000 -z 20 192.168.1.2")
+            alpha.succeed("systemd-run --unit=tcp-long turnutils_uclient -T -W north -u tcplong -n 1000 -z 20 192.168.1.2")
+            beta.wait_until_succeeds("test $(jq '[.content.generations[] | select(.state == \"current\") | .allocations] | add' /run/idr-coturn-turn/status.json) -ge 3", timeout=30)
+            # A new shared secret, as a deployment brings it, needs a new
+            # generation: the running one keeps the old one for its
+            # allocations.
+            beta.succeed("cp ${pkgs.writeText "turn-rest" "north2"} /run/mesh-test-secrets/turn-rest")
+            beta.succeed("systemctl reload turn.service", timeout=150)
+            second = current("turn")
+            assert second["slot"] != first["slot"], (first, second)
+            assert [g["slot"] for g in generations("turn", "draining")] == [first["slot"]], status("turn")
+            # Clients whose flows conntrack forgets, as after a long silence,
+            # return to the generation that answered them.
+            beta.succeed("nsenter --net=/run/idr-mesh-netns/turn/namespace conntrack -D -p udp; true")
+            lossless(client("-W north2 -u after -e 192.168.1.1 -r 3480 -n 20 -z 20"))
+            alpha.fail("turnutils_uclient -c --no-even-port -W north -u stale -e 192.168.1.1 -r 3480 -n 5 -z 20 192.168.1.2 2>&1 | grep -q 'Total lost packets 0 '")
+            for unit in ["long", "tcp-long"]:
+                alpha.wait_until_fails(f"systemctl is-active {unit}", timeout=60)
+                lossless(alpha.succeed(f"journalctl -u {unit} -o cat"))
+            beta.wait_until_succeeds("test $(jq '.content.generations | length' /run/idr-coturn-turn/status.json) -eq 1", timeout=120)
+            beta.fail(f"kill -0 {first['pid']}")
+            assert current("turn")["pid"] == second["pid"]
+
+        with subtest("renewed certificates reach the running generation without a new one"):
+            before = current("turn")
+            beta.succeed("cp ${certificate "two"} /run/mesh-test-secrets/turn-tls")
+            beta.succeed("systemctl reload turn.service", timeout=150)
+            assert "CN=two" in alpha.succeed("echo | openssl s_client -connect 192.168.1.2:5349 2>/dev/null | openssl x509 -noout -subject")
+            assert current("turn")["pid"] == before["pid"], status("turn")
+            assert len(generations("turn")) == 1, status("turn")
+
+        with subtest("a restarted supervisor finds its generation again, which goes on serving"):
+            before = current("turn")
+            main = beta.succeed("systemctl show turn.service --property=MainPID --value").strip()
+            beta.succeed("systemctl kill --kill-whom=main --signal=SIGKILL turn.service")
+            beta.wait_until_succeeds(f"test \"$(systemctl show turn.service --property=MainPID --value)\" != {main} && systemctl is-active turn.service", timeout=30)
+            beta.wait_until_succeeds("test $(jq '.content.time' /run/idr-coturn-turn/status.json) -gt $(( $(date +%s) - 3 ))", timeout=30)
+            assert current("turn")["pid"] == before["pid"], status("turn")
+            lossless(client("-W north2 -u restarted -e 192.168.1.1 -r 3480 -n 20 -z 20"))
+
+        with subtest("a mesh service allocates over the mesh and gets media from the internet through the public relay"):
+            gateway = status("turn")["addresses"]["mesh"]
+            lossless(alpha.succeed(inside(f"${lib.getExe' coturn "turnutils_uclient"} -c --no-even-port -W north2 -u media -e 192.168.1.1 -r 3480 -n 20 -z 20 {gateway} 2>&1", "media")))
+
+        with subtest("the mesh gateway relays a client on the internet into the mesh service of relayTo, over IPv6, and nowhere else"):
+            media = mesh_address(alpha, "media")
+            app = mesh_address(alpha, "app")
+            lossless(client(f"-W south -u inward -e {media} -r 3480 -n 20 -z 20 -p 3479"))
+            refused = alpha.succeed(f"turnutils_uclient -c --no-even-port -W south -u elsewhere -e {app} -r 8080 -n 5 -z 20 -p 3479 192.168.1.2 2>&1 || true")
+            assert "error 403" in refused, refused
+
+        with subtest("the user database changes in place"):
+            before = current("turnmesh")
+            beta.succeed("cp ${pkgs.writeText "turn-db" "south2"} /run/mesh-test-secrets/turn-db")
+            beta.succeed("systemctl reload turnmesh.service", timeout=150)
+            media = mesh_address(alpha, "media")
+            lossless(client(f"-W south2 -u renewed -e {media} -r 3480 -n 20 -z 20 -p 3479"))
+            alpha.fail(f"turnutils_uclient -c --no-even-port -W south -u old -e {media} -r 3480 -n 5 -z 20 -p 3479 192.168.1.2 2>&1 | grep -q 'Total lost packets 0 '")
+            assert current("turnmesh")["pid"] == before["pid"], status("turnmesh")
+
+        with subtest("a change that cannot apply fails the reload, shows in the status, and leaves the generation alone"):
+            before = current("turn")
+            beta.succeed("cp ${pkgs.writeText "turn-rest" "broken\nsecret"} /run/mesh-test-secrets/turn-rest")
+            beta.fail("systemctl reload turn.service", timeout=150)
+            assert "line break" in status("turn")["problem"], status("turn")
+            beta.wait_until_succeeds("grep -q '^idr_coturn_problem{gateway=\"turn\"} 1' /run/idr-coturn-turn/metrics.prom", timeout=15)
+            assert current("turn")["pid"] == before["pid"], status("turn")
+            beta.succeed("cp ${pkgs.writeText "turn-rest" "north2"} /run/mesh-test-secrets/turn-rest")
+            beta.succeed("systemctl reload turn.service", timeout=150)
+            assert status("turn")["problem"] is None, status("turn")
+            assert current("turn")["pid"] == before["pid"], status("turn")
+            lossless(client("-W north2 -u fixed -e 192.168.1.1 -r 3480 -n 20 -z 20"))
+
+        with subtest("the metrics show the generations and coturn's own metrics by slot"):
+            metrics = beta.succeed("cat /run/idr-coturn-turn/metrics.prom")
+            assert 'idr_coturn_generations{gateway="turn",state="current"} 1' in metrics, metrics
+            assert 'turn_total_allocations{gateway="turn",slot="' in metrics, metrics
+            assert 'idr_coturn_forced_stops_total{gateway="turn"} 0' in metrics, metrics
+      '';
+    });
+  };
+}

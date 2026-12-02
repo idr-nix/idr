@@ -34,6 +34,7 @@
 - [Envoy](./nix/envoy/README.md)
 - [agentgateway](./nix/agentgateway/README.md)
 - [SIP gateways](./nix/sip/README.md)
+- [TURN and STUN gateways](./nix/coturn/README.md)
 - [Ceph](./nix/ceph/README.md)
 
 # Module options

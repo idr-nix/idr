@@ -1,0 +1,70 @@
+--- a/src/apps/relay/ns_ioalib_engine_impl.c
++++ b/src/apps/relay/ns_ioalib_engine_impl.c
+@@ -1384,6 +1384,31 @@
+ }
+ 
+ /*
++ * Bind an exclusive TCP socket, which never listens, to the relay port on
++ * 127.0.0.1. TCP relay sockets take SO_REUSEPORT, which connections to peers
++ * (RFC 6062) need, so another process of the same user could bind the same
++ * relay port and take connections meant for this one; its lock fails instead.
++ */
++static int lock_relay_port(ioa_socket_handle s, int port) {
++  struct sockaddr_in lock_addr;
++  memset(&lock_addr, 0, sizeof(lock_addr));
++  lock_addr.sin_family = AF_INET;
++  lock_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++  lock_addr.sin_port = htons((uint16_t)port);
++  const evutil_socket_t fd = socket(AF_INET, SOCK_STREAM, 0);
++  if (fd < 0) {
++    return -1;
++  }
++  if (bind(fd, (const struct sockaddr *)&lock_addr, sizeof(lock_addr)) < 0) {
++    socket_closesocket(fd);
++    return -1;
++  }
++  s->port_lock_fd = fd;
++  s->port_locked = true;
++  return 0;
++}
++
++/*
+  * Open a single UDP socket bound to relay_addr:port, optionally set
+  * SO_REUSEPORT, register mp_relay_input_handler, and store the handle in
+  * *sock_out. The REUSEPORT call is defensive (per-thread base+2i ports are
+@@ -1708,7 +1733,8 @@
+         sock_bind_to_device((*rtp_s)->fd, (unsigned char *)e->relay_ifname);
+ 
+         addr_set_port(&local_addr, port);
+-        if (bind_ioa_socket(*rtp_s, &local_addr, (transport == STUN_ATTRIBUTE_TRANSPORT_TCP_VALUE)) >= 0) {
++        if (bind_ioa_socket(*rtp_s, &local_addr, (transport == STUN_ATTRIBUTE_TRANSPORT_TCP_VALUE)) >= 0 &&
++            (transport != STUN_ATTRIBUTE_TRANSPORT_TCP_VALUE || lock_relay_port(*rtp_s, port) == 0)) {
+           break;
+         } else {
+           IOA_CLOSE_SOCKET(*rtp_s);
+@@ -2091,6 +2117,11 @@
+       socket_closesocket(s->fd);
+       s->fd = -1;
+     }
++
++    if (s->port_locked) {
++      socket_closesocket(s->port_lock_fd);
++      s->port_locked = false;
++    }
+   }
+ }
+ 
+--- a/src/apps/relay/ns_ioalib_impl.h
++++ b/src/apps/relay/ns_ioalib_impl.h
+@@ -282,6 +282,11 @@
+   /* <<== RFC 6062 */
+   void *special_session;
+   size_t special_session_size;
++  /* A TCP relay port is also held by an exclusive socket on 127.0.0.1, so
++   * that another turnserver process of the same user, which SO_REUSEPORT
++   * would let share the port, moves on to another one. */
++  bool port_locked;
++  evutil_socket_t port_lock_fd;
+ };
+ 
+ typedef struct _timer_event {

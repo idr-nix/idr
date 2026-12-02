@@ -1,0 +1,299 @@
+## TURN and STUN gateways
+
+A TURN gateway runs coturn on the [service mesh](../mesh/README.md). Clients
+use STUN to discover their public address and TURN to allocate a relay.
+Choose `idr.coturn.relay` for the peer the client needs to reach.
+
+- `"internet"` (default) gives clients, including mesh services, a public
+  relay address for calls to internet peers.
+- `"mesh"` lets internet clients reach the services in `idr.coturn.relayTo`
+  through a relay on the gateway's mesh address. Clients that omit the address
+  family get an IPv6 relay.
+
+To offer both modes, run two gateway services with different mesh IDs. Give
+them different listening ports if both publish listeners on the same machine.
+
+### Configure a gateway
+
+The `turn` role below relays to a mesh media server and accepts time-limited
+credentials. Point `turn.example.com` in public DNS at the public address
+of each gateway machine. In the `turn` role, declare a certificate for that
+name and put the TURN REST secret and mesh preshared key (PSK) in separate
+SOPS files.
+See [roles](../../docs/mk-role.md) and [certificates](../certs/README.md#use-a-certificate).
+
+Import `inputs.idr.modules.service.coturn` in the gateway service. For an
+internet gateway, omit `relay` and `relayTo` and declare mesh peers only for
+services that use the gateway over the mesh.
+
+```nix
+# nix/role/turn/nixos-module.nix
+top: {config, lib, ...}: let
+  inherit (lib.importJSON ./meta.json) id;
+  roleName = "turn-${id}";
+  cfg = config.idr.roles.${roleName};
+  mediaId = (lib.importJSON ../media/meta.json).id;
+  certificate = config.idr.certs."tls-${id}";
+in {
+  key = toString ./nixos-module.nix;
+  options.idr.roles.${roleName} = {
+    enable = lib.mkEnableOption "the TURN gateway";
+    realm = lib.mkOption {type = lib.types.str; default = "turn.example.com";};
+    listeningPort = lib.mkOption {type = lib.types.port; default = 3478;};
+  };
+
+  config = lib.mkIf cfg.enable {
+    idr.certs-source = [top.config.idr.certs."tls-${id}"];
+    system.services.turn = {config, ...}: {
+      imports = [top.inputs.idr.modules.service.coturn];
+      idr.mesh.id = id;
+      idr.mesh.peers.${mediaId}.psk = {sopsFile = ./media-psk.enc.json; key = "psk";};
+      idr.secrets-source.rest = {sopsFile = ./rest.enc.json; key = "rest";};
+
+      idr.coturn = {
+        relay = "mesh";
+        relayTo = [mediaId];
+        settings = {
+          realm = cfg.realm;
+          listening-port = cfg.listeningPort;
+          cert = certificate.cert;
+          pkey = certificate.certKey;
+          use-auth-secret = true;
+          no-tcp-relay = true;
+        };
+        database.secrets.${cfg.realm} = [config.idr.secrets.rest];
+      };
+    };
+  };
+}
+```
+
+For each service in `relayTo`, declare its 12-digit lowercase hexadecimal
+mesh ID and PSK in the gateway's `idr.mesh.peers`. Leave the peer's `etcd`
+unset to use the gateway's cluster. In the media role, import the gateway's peer
+module to share the PSK. Set the media server's own
+`idr.mesh.peers.<gateway-id>.inbound` to the port or range it listens on.
+One UDP port is enough if the server uses it for all calls. Have it
+announce its mesh address and media port to clients in its ICE candidates.
+
+```nix
+# nix/role/media/nixos-module.nix
+top: {config, lib, ...}: let
+  inherit (lib.importJSON ./meta.json) id;
+  roleName = "media-${id}";
+  cfg = config.idr.roles.${roleName};
+  gatewayId = (lib.importJSON ../turn/meta.json).id;
+in {
+  key = toString ./nixos-module.nix;
+  options.idr.roles.${roleName} = {
+    enable = lib.mkEnableOption "the media server";
+    mediaPort = lib.mkOption {type = lib.types.port; default = 50000;};
+  };
+
+  config = lib.mkIf cfg.enable {
+    system.services.media = {
+      imports = [
+        top.inputs.idr.modules.service.mesh
+        top.self.nixosConfigurations.turn-1.config.system.services.turn.idr.mesh.peers.${id}.module
+      ];
+      idr.mesh.id = id;
+      idr.mesh.peers.${gatewayId}.inbound = [{proto = "udp"; port = cfg.mediaPort;}];
+      # Configure the media server here to listen on cfg.mediaPort.
+    };
+  };
+}
+```
+
+Set `idr.roles."turn-<id>".enable` to `true` on `turn-1` and any replicas.
+Set `idr.roles."media-<id>".enable` to `true` on the media machine. Use the
+ID from each role's `meta.json`.
+
+### Applications and credentials
+
+In the role that issues TURN credentials, reference the gateway's REST secret
+source. This makes the application's machine a recipient of the same SOPS
+file and gives the service the same key.
+
+```nix
+# In nix/role/app/nixos-module.nix
+system.services.app.idr.secrets-source.rest =
+  top.self.nixosConfigurations.turn-1.config.system.services.turn.idr.secrets-source.rest;
+```
+
+Read the secret at `config.idr.secrets.rest.path`. With the default
+separator, the username is `<expiry>:<user-id>`, with expiry in Unix
+seconds. For the password, compute HMAC-SHA1 over the whole username
+using the REST secret as the key, then Base64-encode the result. Clients
+need an unexpired credential to start a session and can refresh an
+existing allocation after expiry.
+
+Give clients the username, password and URIs for the listeners they use.
+
+| Service | URI |
+|---|---|
+| STUN | `stun:turn.example.com:3478` |
+| TURN over UDP | `turn:turn.example.com:3478?transport=udp` |
+| TURN over TCP | `turn:turn.example.com:3478?transport=tcp` |
+| TURN over TLS | `turns:turn.example.com:5349?transport=tcp` |
+
+For long-term passwords, set `lt-cred-mech = true` and supply users in
+`database.users` or `settings.user`. Set `settings.realm` for either
+credential mechanism. Use separate gateways if you offer both. TURN requires
+credentials unless you explicitly allow anonymous relaying with
+`no-auth = true`. Set `stun-only = true` for STUN alone.
+
+On the example gateway, any valid credential grants access to the media ports
+of every service in `relayTo`. Use separate gateways for different sets of peers.
+
+### Listeners and relay ports
+
+| Under `idr.coturn.settings` | Default ports | Who can reach them |
+|---|---|---|
+| `listening-port` | 3478, UDP and TCP | Mesh peers at `<gateway-id>.mesh` and public clients. |
+| `tls-listening-port` | 5349, DTLS over UDP and TLS over TCP | The same clients, when both `cert` and `pkey` are set. |
+| `min-port`, `max-port` | 20000–29999, UDP and TCP | Internet mode publishes relay ports to any source, even with private listeners. Mesh mode opens them only to peers in `relayTo`. |
+
+Listeners accept any public source by default. Restrict them with
+`idr.coturn.public.sources` or set `idr.coturn.public.enable = false` for
+mesh-only listeners. Keep at least one listener enabled and choose listening
+ports outside the relay range. With `no-tcp-relay = true`, the gateway opens
+only UDP relay ports. Clients can still allocate a UDP relay through a TCP
+or TLS listener.
+
+Each allocation uses a relay port, so an instance holds at most 10000
+allocations at once by default. Widen the range or add instances for more
+capacity. A SIP gateway uses the same default range for `idr.sip.gateway.mediaPorts`.
+On a machine running both SIP and an internet TURN gateway, give them different
+ranges. Evaluation rejects overlapping published ranges for the same protocol.
+A mesh TURN gateway can share the SIP range because it leaves its relay ports
+unpublished.
+
+Public listeners and internet relays need a public host address and a
+workload publish-link address of the same family. Internet relays advertise
+the first address of each family in `idr.mesh.publicAddresses`, or the first
+the mesh discovers. Use the address the host sends from in each family.
+See [published ports](../mesh/README.md#published-ports).
+
+An internet relay sends to each call's peer, which may be at any address
+and port. The gateway can therefore send UDP to ports 1024–65535 anywhere,
+and TCP when TCP relays are enabled. This outbound permission opens no
+inbound ports. Coturn still limits destinations with `denied-peer-ip`,
+which by default covers private and other special-purpose ranges. A mesh
+gateway with public listeners gets the same outbound UDP access to reach
+clients after an idle flow expires. With mesh relays and mesh-only
+listeners, the gateway needs no internet access.
+
+### Coturn settings
+
+Write `turnserver.conf` options under `idr.coturn.settings`. A flag takes
+`true` to enable it or `false` to omit it. Give a string or integer for a
+value and a list for a repeated option. Use literal ports and booleans for
+settings that determine which ports open.
+
+For a static REST secret, keep the source in the TURN role and replace
+its `database.secrets` entry with a setting that takes the secret reference.
+
+```nix
+# In system.services.turn in nix/role/turn/nixos-module.nix
+idr.secrets-source.rest = {sopsFile = ./rest.enc.json; key = "rest";};
+idr.coturn.settings.static-auth-secret = config.idr.secrets.rest;
+```
+
+When the gateway starts coturn, it writes the secret's content into coturn's
+private configuration. The secret never enters the Nix store. File settings
+(`cert`, `pkey`, `dh-file` and `CA-file`) receive the secret's path.
+Text values, including secrets used as text, must fit on one line and
+must not end with a semicolon.
+
+The gateway rejects two kinds of settings.
+
+- **The gateway sets** `listening-ip`, `relay-ip`, `external-ip`, `pidfile`,
+  `log-file`, `simple-log`, the CLI address and port, and the Prometheus
+  listener. Declaring `database` also selects `userdb` and rules out other
+  database backends.
+- **Unsupported settings** include device binding, `keep-address-family`,
+  process identity and daemon options, `drain-min-allocations`, `syslog`,
+  `no-stdout-log`, `web-admin`, alternate and multiplexed listeners,
+  `rfc5780`, `aux-server`, `udp-self-balance`, `tcp-proxy-port`, and
+  Prometheus path and TLS options.
+
+The gateway exports coturn's metrics from every generation through its
+metrics file. You can set `prometheus-username-labels` to include usernames.
+
+### User database
+
+`idr.coturn.database` manages a local SQLite database on each gateway machine.
+With `use-auth-secret`, list the accepted REST secret references in
+`secrets.<realm>`. For long-term users, set `users.<realm>.<name>` to the
+password reference. Use `realmOptions` for per-realm bandwidth and quotas,
+`allowedPeerIps` and `deniedPeerIps` for peer ranges, and `origins` to map
+origins to realms. For third-party tokens, set `oauthKeys` and enable both
+`oauth` and `lt-cred-mech` in `settings`.
+
+For a separately managed database, leave `database = null` and set the
+connection in `settings`, for example with `psql-userdb`. Pass the whole
+connection string as a secret reference if it contains a password.
+
+#### Rotate a REST secret
+
+1. Deploy both the old and new references in `database.secrets.<realm>`
+   on every gateway instance.
+2. Once every instance accepts both, switch the applications that issue
+   credentials to the new secret.
+3. Remove the old reference once the last credential signed with it has expired.
+
+With `settings.static-auth-secret`, use a list of both references during
+the overlap. Adding or removing a static secret starts a new generation.
+
+### Deployments
+
+Changing the coturn package or its startup configuration starts a new
+coturn process, called a generation. This includes changes to text
+secrets and advertised relay addresses. The deployment waits for the
+replacement to serve new clients. If it fails to start, the deployment
+fails and the current generation keeps serving.
+
+Existing allocations stay with the old generation while it drains.
+Renewing a certificate at the same path or updating the contents of the
+declared database takes effect in all running generations without a replacement.
+
+| Under `idr.coturn` | Default | How it affects a deployment |
+|---|---|---|
+| `slots` | 8 | Maximum concurrent generations, at least 2. If a replacement needs a slot and all are full, the oldest draining generation stops with its allocations. |
+| `slotPorts.from` | 61000 | First internal port. Allow eight consecutive ports per slot, ending by 65535 and clear of listener and relay ports. When moving the range, leave room for generations still using the old ports. |
+| `drainLimit` | `null` | By default a generation drains until its allocations end. Set a positive number of seconds to stop it after that time, ending any remaining allocations. |
+
+Each generation counts `user-quota` and `total-quota` separately. During a
+drain, TURN mobility (a change of client address or port) and new TCP relay
+data connections can fail for an old allocation. Redeeming an old
+generation's even-port `RESERVATION-TOKEN` from a new client address or
+port can also fail.
+
+Removing listener or relay ports can interrupt calls that use them.
+Stopping the service, restarting its mesh namespace or rebooting ends all
+allocations on that instance.
+
+### Monitoring
+
+On the gateway machine, `/run/idr-coturn-<service>/status.json` shows the
+addresses, each generation's state and allocation count, and any problem
+applying the configuration. A `null` allocation count means unavailable.
+
+The same directory holds `metrics.prom`. Set the machine's
+`idr.mesh.metrics.textfileDirectory` to the directory watched by
+node_exporter's textfile collector. Every series has an `gateway` label with
+the service name. Coturn's own series also have `slot` and `state` labels.
+For relay capacity, sum `turn_total_allocations` across generations on each
+instance and compare it with the size of its relay range.
+See [mesh monitoring](../mesh/README.md#monitoring).
+
+| Metric | What it shows | Example alert condition |
+|---|---|---|
+| `idr_coturn_generations` | Generations by `state` (`current`, `draining`, `stopping`). | |
+| `idr_coturn_slots_free` | Slots available for new generations. | Fewer than 2. |
+| `idr_coturn_oldest_drain_seconds` | Age of the oldest drain, or 0. | More than 86400 seconds. |
+| `idr_coturn_forced_stops_total` | Draining generations stopped to free a slot. | `increase(idr_coturn_forced_stops_total[1h]) > 0` |
+| `idr_coturn_start_failures_total` | Failed attempts to start a replacement or switch traffic to it. | |
+| `idr_coturn_problem` | 1 while the gateway cannot apply the requested configuration. | 1 for ten minutes. |
+| `idr_coturn_database_applied_timestamp_seconds` | Unix time of the last database update, or 0. | |
+| `idr_coturn_status_timestamp_seconds` | Unix time when the metrics file was written. | `time() - idr_coturn_status_timestamp_seconds > 120` |
