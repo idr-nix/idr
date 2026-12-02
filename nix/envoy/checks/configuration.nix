@@ -482,6 +482,226 @@
         listeners;
     };
   };
+  # Policies require both a selected gateway and an HTTP attachment there.
+  mentionsCoraza = text: message: lib.hasInfix "coraza" (lib.toLower message) && lib.hasInfix text message;
+  # The matching route has identical contents in all three definitions.
+  # Module priorities decide its owner, even when the whole vhost is equal.
+  ownershipRoutes = domain: [
+    {
+      name = "http";
+      virtual_hosts = [
+        {
+          name = "orders";
+          domains = [domain];
+          routes = [
+            {
+              match.prefix = "/";
+              direct_response.status = 200;
+            }
+          ];
+        }
+      ];
+    }
+  ];
+  owner = id: settings: {
+    imports = [top.self.modules.service.envoy-gateways];
+    idr.mesh.id = id;
+    process.argv = ["true"];
+    idr.envoy.gateways.public = {
+      id = "555555555555";
+      psk.exec = "printf %s public-test-psk";
+      ingress = settings;
+    };
+  };
+  routeOwners =
+    (meshMachine {
+      first = owner "333333333333" {
+        coraza = {};
+        envoy.resources.routes = lib.mkDefault (ownershipRoutes "first.test");
+      };
+      second = owner "444444444444" {envoy.resources.routes = ownershipRoutes "second.test";};
+    }).system.services;
+  shadowedIngress = fromRole: let
+    routerOnly = lib.recursiveUpdate manager {typed_config.http_filters = [(lib.last manager.typed_config.http_filters)];};
+    domain =
+      if fromRole
+      then "first.test"
+      else "second.test";
+    ingress =
+      (meshMachine {
+        ingress = {
+          imports = [routeOwners.first.idr.envoy.gateways.public.module] ++ lib.optional (!fromRole) routeOwners.second.idr.envoy.gateways.public.module;
+          idr.mesh.id = "555555555555";
+          idr.envoy.httpRedirect.enable = false;
+          idr.envoy.resources = {
+            routes = lib.mkIf fromRole (ownershipRoutes domain);
+            listeners = [
+              {
+                name = "http";
+                address.socket_address = {
+                  address = "::";
+                  port_value = 8000;
+                };
+                filter_chains = [{filters = [routerOnly];}];
+              }
+            ];
+          };
+        };
+      }).system.services.ingress;
+    routeFile = lib.head (lib.filter (lib.hasPrefix "xds/routes/") (lib.attrNames ingress.configData));
+    table = lib.head (builtins.fromJSON ingress.configData.${routeFile}.source.text).resources;
+    host = lib.head table.virtual_hosts;
+  in
+    host.domains
+    == [domain]
+    && !(((lib.head host.routes).typed_per_filter_config or {}) ? "idr.coraza.ingress")
+    && lib.any (mentionsCoraza "333333333333") (failed ingress);
+  # Replicas export fully evaluated policies. Re-importing the same ordered
+  # SecLang rules from another machine must never double their rule IDs.
+  replicaPolicy = {
+    crs = false;
+    beforeCRS = ["SecAction \"id:101,phase:1,pass,nolog\""];
+    afterCRS = ["SecAction \"id:102,phase:2,pass,nolog\""];
+  };
+  replica = unit: policy:
+    (meshMachine {
+      ${unit} = {
+        imports = [
+          (owner "333333333333" {
+            coraza = policy;
+            # Both replicas contribute the same (unnamed) route.
+            envoy.resources.routes = [
+              {
+                name = "http";
+                virtual_hosts = [
+                  {
+                    name = "orders";
+                    routes = [
+                      {
+                        match.prefix = "/";
+                        direct_response.status = 200;
+                      }
+                    ];
+                  }
+                ];
+              }
+            ];
+          })
+        ];
+        idr.envoy.gateways.public.egress.coraza = policy;
+      };
+    }).system.services.${
+      unit
+    };
+  replicaGateway = secondPolicy: let
+    first = replica "first" replicaPolicy;
+    second = replica "second" secondPolicy;
+  in
+    (meshMachine {
+      gateway = {
+        imports = map (app: app.idr.envoy.gateways.public.module) [first second];
+        idr.mesh.id = "555555555555";
+        idr.envoy.httpRedirect.enable = false;
+        idr.envoy.resources = {
+          routes = [
+            {
+              name = "http";
+              virtual_hosts = [
+                {
+                  name = "orders";
+                  domains = ["*"];
+                }
+              ];
+            }
+          ];
+          listeners = [
+            {
+              name = "http";
+              address.socket_address = {
+                address = "::";
+                port_value = 8000;
+              };
+              filter_chains = [
+                {
+                  name = "callers";
+                  filter_chain_match.direct_source_prefix_ranges = [(top.idr-lib.envoySourceRange first.idr.mesh)];
+                  filters = [(lib.recursiveUpdate manager {typed_config.http_filters = [(lib.last manager.typed_config.http_filters)];})];
+                }
+              ];
+            }
+          ];
+        };
+      };
+    }).system.services.gateway;
+  agreeing = replicaGateway replicaPolicy;
+  replicaPolicies = lib.attrValues agreeing.idr.coraza.policies;
+  tcpClient = conditions:
+    (meshMachine {
+      app = {
+        imports = [
+          (egressApp "333333333333" {
+            tcp = [
+              {
+                name = "tcp";
+                filter_chain_match = conditions;
+              }
+            ];
+          })
+        ];
+        idr.envoy.gateways.outbound.egress.coraza = {};
+      };
+    }).system.services.app;
+  tcpEgress = tcpMatch: httpMatch:
+    (meshMachine {
+      egress = {
+        imports = [(tcpClient tcpMatch).idr.envoy.gateways.outbound.module];
+        idr.mesh.id = "555555555555";
+        idr.envoy.resources.listeners = [
+          {
+            name = "tcp";
+            address.socket_address = {
+              address = "::";
+              port_value = 8000;
+            };
+            filter_chains = lib.optional (httpMatch != null) {
+              name = "http";
+              filters = [manager];
+              filter_chain_match =
+                httpMatch
+                // {
+                  direct_source_prefix_ranges = [
+                    {
+                      address_prefix = "::";
+                      prefix_len = 0;
+                    }
+                  ];
+                };
+            };
+          }
+        ];
+      };
+    }).system.services.egress;
+  # Where their source ranges overlap, the L4 chain can cover all of an
+  # HTTP chain's names and destinations, or just some of them.
+  domainMatch = {
+    server_names = ["*.example.com"];
+    prefix_ranges = [
+      {
+        address_prefix = "fdb4:cb46:ef1:5555::";
+        prefix_len = 64;
+      }
+    ];
+  };
+  apiMatch = {
+    server_names = ["api.example.com"];
+    prefix_ranges = [
+      {
+        address_prefix = "fdb4:cb46:ef1:5555:5555:5555::";
+        prefix_len = 96;
+      }
+    ];
+  };
+  refused = tcpMatch: httpMatch: lib.any (mentionsCoraza "333333333333") (failed (tcpEgress tcpMatch httpMatch));
   named = name: server: {
     inherit name;
     filter_chain_match.server_names = [server];
@@ -699,7 +919,15 @@
 in
   import ./gateways.nix {inherit lib top meshMachine failed;}
   && lib.assertMsg ((file "envoy.json").node.metadata.weights == [1 2 1]) "Opaque lists must keep their order and repeated elements."
+  && lib.assertMsg (refused {} null && refused {} {} && refused domainMatch apiMatch) "An egress must identify services without a reachable HTTP chain, including when a more specific TCP chain takes all matching names and addresses."
+  && lib.assertMsg (!(refused apiMatch domainMatch)) "An HTTP chain serving additional names and addresses remains a valid Coraza attachment."
+  && lib.assertMsg (!(lib.elem "coraza" service.idr.mesh.units)) "A gateway without opted-in applications needs no processor."
   && lib.assertMsg (map (route: route.match.prefix) (lib.head hosts).routes == ["/a" "/b"]) "Routes that share a name must both stay."
+  && lib.assertMsg (shadowedIngress false) "An opted-out application's winning route must not inherit the policy of a lower-priority application."
+  && lib.assertMsg (shadowedIngress true) "A gateway role's winning route must not inherit the policy of an identical lower-priority application route."
+  && lib.assertMsg (import ./coraza-routes.nix {inherit lib meshMachine owner manager failed;}) "Coraza route overrides must resolve uniquely within the application's own ingress routes or its reachable egress tables."
+  && lib.assertMsg (lib.length replicaPolicies == 1 && (lib.head replicaPolicies).beforeCRS == replicaPolicy.beforeCRS && (lib.head replicaPolicies).afterCRS == replicaPolicy.afterCRS && !(lib.any (mentionsCoraza "") (failed agreeing))) "A gateway must accept the same effective policy from both replicas without doubling its SecLang directives."
+  && lib.assertMsg (!(builtins.tryEval (builtins.deepSeq (replicaGateway (replicaPolicy // {mode = "block";})).idr.coraza.policies true)).success) "Replicas with different Coraza policies for one gateway must report a configuration conflict."
   && lib.assertMsg (formatter.secret_configs.token ? sds_config) "A %SECRET()% formatter's secret must load from its file."
   && lib.assertMsg (lib.hasPrefix builtins.storeDir bundle.validation_context.trusted_ca.filename) "A file that Nix writes must stay a path."
   && lib.assertMsg (lib.any (lib.hasInfix "listener http: absent") (failed missing)) "A matcher that leads to a missing filter chain must fail evaluation."

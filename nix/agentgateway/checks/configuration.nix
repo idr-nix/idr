@@ -133,6 +133,235 @@
   named = name: lib.findFirst (secret: secret.name == credential name) null settings.secrets;
 
   only = configuration: failed (evaluated [configuration]);
+  corazaGateway = server: evaluated [{idr.agentgateway-server = server;}];
+  protected = {
+    gateways.default.port = 8080;
+    routes = [
+      {
+        name = "api";
+        backends = [{host = "origin.mesh:80";}];
+      }
+      {
+        name = "plain";
+        backends = [{host = "plain.mesh:80";}];
+      }
+    ];
+    coraza.routes.api = {
+      mode = "block";
+      crs = false;
+    };
+  };
+  protectedConfig = builtins.fromJSON (file (corazaGateway protected) "config.json");
+  defaultCaller = default: {
+    inherit default;
+    routes = {};
+    endpoints = {};
+  };
+  callerService = id: settings: {
+    imports = [top.self.modules.service.agentgateway];
+    idr.mesh.id = id;
+    idr.agentgateway =
+      {
+        id = "222222222222";
+        psk.exec = "printf psk";
+      }
+      // settings;
+  };
+  # A native route may have the same name as an implicit feature. Both
+  # clients use the normal generated gateway module to declare their choices.
+  selectiveGateway = first: second: let
+    clients =
+      (machine {
+        first = callerService "333333333333" first;
+        second = callerService "444444444444" second;
+        gateway = {
+          imports = [clients.first.idr.agentgateway.module clients.second.idr.agentgateway.module];
+          idr.mesh.id = "222222222222";
+          idr.agentgateway-server = {
+            gateways = {
+              default.port = 8080;
+              wire = {
+                port = 9000;
+                protocol = "TCP";
+              };
+            };
+            routes = [
+              {
+                name = "base";
+                backends = [{host = "base.mesh:80";}];
+              }
+              {
+                name = "llm";
+                backends = [{host = "application.mesh:80";}];
+              }
+              {
+                name = "external";
+                policies.extProc.host = "external.mesh:9000";
+              }
+              {
+                name = "unattached";
+                gateways = ["wire"];
+                backends = [{host = "other.mesh:80";}];
+              }
+            ];
+            llm.models = [];
+          };
+        };
+      }).system.services;
+  in
+    clients.gateway;
+  selected = selectiveGateway {
+    coraza = {
+      mode = "block";
+      crs = false;
+      requestBody = false;
+    };
+    corazaRoutes = {
+      llm = {};
+      external = null;
+    };
+    corazaEndpoints.llm = null;
+  } {corazaRoutes.base = {responseBody = true;};};
+  selectedNative = builtins.fromJSON (file selected "config.json");
+  selectedRoute = name: lib.findFirst (r: r.name == name) null selectedNative.routes;
+  # Every caller branch of a route points at its effective CIDR-to-policy
+  # table. Neither of these routes has a static policy or fallback branch.
+  callerPolicies = name: let
+    entries = (selectedRoute name).policies.extProc.conditional;
+    groups = lib.unique (map (e: builtins.fromJSON e.metadataContext."agentgateway.dev.grpc_initial_metadata".idr-coraza-callers) entries);
+  in
+    assert lib.length groups == 1 && lib.all (e: e ? condition) entries;
+      lib.mapAttrs (_: id: selected.idr.coraza.policies.${id}) selected.idr.coraza.callerGroups.${lib.head groups};
+  defaultSelection = callerPolicies "base";
+  replacement = callerPolicies "llm";
+  firstRange = "fd00:1234:5678:3333:3333:3333::/96";
+  secondRange = "fd00:1234:5678:4444:4444:4444::/96";
+  allOff = selectiveGateway {
+    corazaRoutes.llm = null;
+    corazaEndpoints.llm = null;
+  } {};
+  # Two instances with the same mesh identity contribute to one gateway.
+  # The gateway must see an explicit declaration from the opted-out replica.
+  replicas = first: second: let
+    replicaModule = settings: (machine {client = callerService "333333333333" settings;}).system.services.client.idr.agentgateway.module;
+  in
+    (evaluated [(replicaModule first) (replicaModule second)]).idr.agentgateway-server.coraza.callers.${firstRange};
+  replicaOptIn = {corazaRoutes.api = {mode = "block";};};
+  invalidSelectors = failed (selectiveGateway {
+    corazaRoutes = {
+      missing = null;
+      unattached = {};
+    };
+    corazaEndpoints.mcp = null;
+  } {});
+  invalidEndpointKey =
+    failed
+    (machine {
+      client = callerService "333333333333" {corazaEndpoints.tools = {};};
+    }).system.services.client;
+  # Two callers use the same header-only request policy on a route. One
+  # blocks on its request body, the other inspects its body in detect mode.
+  # The fallback retains the route's header-only request processing.
+  trailerModes = let
+    service = evaluated [
+      ({config, ...}: let
+        route = config.idr.agentgateway-server.coraza.routes.api;
+      in {
+        idr.agentgateway-server = lib.recursiveUpdate protected {
+          coraza.routes.api = {
+            requestBody = false;
+            responseBody = true;
+          };
+          coraza.callers = {
+            "fd00:1234:5678:3333:3333:3333::/96" = defaultCaller (route // {requestBody = true;});
+            "fd00:1234:5678:4444:4444:4444::/96" = defaultCaller (
+              route
+              // {
+                requestBody = true;
+                mode = "detect";
+              }
+            );
+          };
+        };
+      })
+    ];
+    routes = (builtins.fromJSON (file service "config.json")).routes;
+    entries = (lib.head routes).policies.extProc.conditional;
+  in
+    lib.listToAttrs (map (entry: let
+      inherit (entry.processingOptions) requestBodyMode requestTrailerMode responseTrailerMode;
+    in
+      lib.nameValuePair requestBodyMode [requestTrailerMode responseTrailerMode])
+    entries);
+  refusedCoraza = text: changes:
+    lib.any (lib.hasInfix text) (failed (corazaGateway (protected // changes)));
+  nativeProcessor = name: {
+    target.route = {
+      inherit name;
+      namespace = "default";
+    };
+    policy.extProc.host = "external.mesh:9000";
+  };
+
+  # All the native targets in one standalone gateway, including LLM/MCP's
+  # generated routes. A diagnostic names exactly the policies competing
+  # with the caller's extProc.
+  nativeTargets = let
+    listener = {
+      gatewayName = "default";
+      gatewayNamespace = "default";
+    };
+    route = namespace: name: {inherit namespace name;};
+    api = route "apps" "api";
+  in {
+    all-listeners.gateway = listener;
+    anonymous.route = route "default" "route1";
+    application.route = api;
+    kind.route = api // {kind = "HTTPRoute";};
+    listener.gateway = listener // {listenerName = "default";};
+    llm.route = route "internal" "llm:request";
+    mcp.route = route "internal" "default";
+    port.gateway = listener // {port = 8080;};
+    rule.route = api // {ruleName = "primary";};
+    wrong-llm-namespace.route = route "default" "llm:request";
+    wrong-mcp-namespace.route = route "default" "default";
+    wrong-namespace.route = api // {namespace = "default";};
+  };
+  targetErrors = failed (evaluated [
+    ({config, ...}: {
+      idr.agentgateway-server = {
+        inherit (protected) gateways;
+        routes = [
+          {
+            name = "api";
+            namespace = "apps";
+            ruleName = "primary";
+            matches = [{path.pathPrefix = "/api";}];
+            backends = [{host = "origin.mesh:80";}];
+          }
+          {
+            matches = [{path.pathPrefix = "/anonymous";}];
+            backends = [{host = "other.mesh:80";}];
+          }
+        ];
+        llm.models = [];
+        mcp.targets = [];
+        coraza.routes.api = {};
+        coraza.callers."fd00:1234:5678:3333:3333:3333::/96" = defaultCaller config.idr.agentgateway-server.coraza.routes.api;
+        policies =
+          lib.mapAttrsToList (label: target: {
+            name = {
+              namespace = "test";
+              name = label;
+            };
+            inherit target;
+            policy.extProc.host = "external.mesh:9000";
+          })
+          nativeTargets;
+      };
+    })
+  ]);
+  overlappingTargets = lib.filter (name: lib.any (lib.hasInfix "policies.test/${name}.policy.extProc") targetErrors) (lib.attrNames nativeTargets);
 
   # An application that adds a model with its own key to the gateway, and the
   # gateway that imports its module.
@@ -506,6 +735,70 @@ in
   assert lib.all (model: lib.hasPrefix "@IDR_SECRETS@/secret-" model.params.apiKey.file) hubConfig.llm.models;
   assert lib.length (lib.unique (map (model: model.params.apiKey.file) hubConfig.llm.models)) == 3;
   assert (lib.head hubConfig.routes).policies.requestHeaderModifier.set.template == "blue";
+  # An ordinary gateway has no Coraza attachment; enabling it for one named
+  # route preserves the others and keeps IDR's settings out of native JSON.
+  assert !((lib.head hubConfig.routes).policies ? extProc);
+  assert failed selected == [];
+  assert lib.attrNames defaultSelection == [firstRange secondRange];
+  assert defaultSelection.${firstRange}.mode == "block" && !defaultSelection.${firstRange}.requestBody;
+  assert defaultSelection.${secondRange}.responseBody;
+  assert lib.attrNames replacement == [firstRange];
+  assert replacement.${firstRange}.mode == "detect" && replacement.${firstRange}.crs && replacement.${firstRange}.requestBody;
+  assert !((selectedNative.llm.policies or {}) ? extProc);
+  assert (selectedRoute "external").policies.extProc == {host = "external.mesh:9000";};
+  assert lib.all (name: lib.any (message: lib.hasInfix "corazaRoutes" message && lib.hasInfix name message) invalidSelectors) ["missing" "unattached"];
+  assert lib.any (message: lib.hasInfix "corazaEndpoints" message && lib.hasInfix "mcp" message) invalidSelectors;
+  assert lib.any (message: lib.hasInfix "corazaEndpoints" message && lib.hasInfix "tools" message) invalidEndpointKey;
+  assert failed allOff == [] && allOff.idr.coraza.policies == {} && allOff.idr.coraza.callerGroups == {};
+  assert (replicas replicaOptIn replicaOptIn).routes.api.mode == "block";
+  assert !(builtins.tryEval (builtins.deepSeq (replicas {} replicaOptIn) true)).success;
+  assert !(protectedConfig ? coraza);
+  assert lib.any (route: route.name == "api" && route.policies ? extProc) protectedConfig.routes;
+  assert lib.any (route: route.name == "plain" && !((route.policies or {}) ? extProc)) protectedConfig.routes;
+  assert trailerModes
+  == {
+    buffered = ["send" "skip"];
+    bufferedPartial = ["skip" "skip"];
+    none = ["skip" "skip"];
+  };
+  assert failed (corazaGateway protected) == [];
+  assert refusedCoraza "must name an existing" {coraza.routes.missing = {};};
+  assert refusedCoraza "must name an existing" {
+    gateways.default = {
+      port = 8080;
+      protocol = "TCP";
+    };
+  };
+  assert refusedCoraza "native extProc" {
+    routes = [
+      {
+        name = "api";
+        policies.extProc.host = "external.example:9000";
+      }
+    ];
+  };
+  assert refusedCoraza "native extProc" {policies = [(nativeProcessor "api")];};
+  assert failed (corazaGateway (protected // {policies = [(nativeProcessor "plain")];})) == [];
+  assert overlappingTargets == ["all-listeners" "anonymous" "application" "listener" "llm" "mcp"];
+  assert refusedCoraza "native extProc" {
+    routes = [
+      {
+        name = "api";
+        backends = [{routeGroup = "subroutes";}];
+      }
+    ];
+    routeGroups = [
+      {
+        name = "subroutes";
+        routes = [
+          {
+            name = "child";
+            policies.extProc.host = "external.mesh:9000";
+          }
+        ];
+      }
+    ];
+  };
   assert lib.length hubSettings.secrets == 4 && lib.all (secret: lib.hasInfix "agentgateway-333333333333-" secret.source) hubSettings.secrets;
   assert hubConfig.gateways.template.port == 8081;
   assert lib.any (recipient: recipient.file == ./configuration.nix && recipient.recipientMachines == ["another-project"]) shared.system.services.client.idr.secrets-recipients;

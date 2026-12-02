@@ -8,6 +8,16 @@ top: {
   inherit (lib) mkOption types;
   inherit (top.idr-lib) isSecret;
   cfg = config.idr.envoy;
+  coraza = import ./coraza.nix {inherit lib;};
+  # Each application has already evaluated its ordered SecLang directives.
+  # Multiple replicas of one mesh ID must contribute the same policy.
+  contributedPolicy = types.nullOr (types.attrs // {merge = lib.mergeEqualOption;});
+  contributedRoutes = mkOption {
+    # Compare the whole normalized map. Replicas must agree even when one
+    # omits a key for which the other explicitly turns inspection off.
+    type = types.attrs // {merge = lib.mergeEqualOption;};
+    default = {};
+  };
   # Service modules receive no pkgs; the service manager's package tells the
   # machine's system.
   inherit (systemdPackage.stdenv.hostPlatform) system;
@@ -136,7 +146,7 @@ top: {
     then lib.concatLists (lib.imap0 (position: inner: camelCased "${path}[${toString position}]" inner) value)
     else [];
 
-  bootstrap = builtins.removeAttrs cfg ["gateways" "package" "args" "drainOnStop" "httpRedirect" "metrics" "resources" "caSecret" "issued" "sources"];
+  bootstrap = builtins.removeAttrs cfg ["gateways" "package" "args" "drainOnStop" "httpRedirect" "metrics" "resources" "caSecret" "issued" "sources" "coraza"];
   # On an egress, which only applications reach, idr picks each listener's
   # filter chain by a matcher that it builds from the chains'
   # filter_chain_match: first by the connection's direct source, so that an
@@ -568,18 +578,87 @@ top: {
         filter_chain_matcher = picked.matcher;
         filter_chains = map (chain: builtins.removeAttrs chain ["filter_chain_match"]) chains;
       };
+  # A wider HTTP chain may serve other callers while a more-specific chain
+  # takes every connection from this one. Use the same normalized matches as
+  # the listener's matcher. More-specific ranges shadow the wider chain only
+  # where their remaining match conditions cover its traffic.
+  prefixAt = length: range: cidr (range.value // {prefix_len = length;});
+  encloses = wider: narrower:
+    wider.value.prefix_len <= narrower.value.prefix_len && (prefixAt wider.value.prefix_len narrower).key == wider.key;
+  covered = region: ranges:
+    lib.any (other: encloses other region) ranges
+    || (let
+      inside = lib.filter (encloses region) ranges;
+      child = prefixAt (region.value.prefix_len + 1);
+      halves = builtins.groupBy (range: (child range).key) inside;
+    in
+      lib.length (lib.attrNames halves) == 2 && lib.all (part: covered (child (lib.head part)) part) (lib.attrValues halves));
+  canReach = listener: chain: caller: let
+    app = cidr caller;
+    sourceRanges = item:
+      map cidr (lib.attrValues (valuesOf (lib.head levels) (withSources listener item)));
+    coversMatches = other:
+      lib.all (level: let
+        accepts = valuesOf level other;
+        required = valuesOf level chain;
+        # The server-name matcher tests suffixes on dot boundaries. A
+        # wildcard also includes more-specific wildcard subdomains.
+        coversName = name:
+          lib.any (pattern: let
+            suffix = lib.removePrefix "*" pattern;
+          in
+            pattern
+            == name
+            || (pattern == "*" && name != "")
+            || (lib.hasPrefix "*." pattern && name != suffix && lib.hasSuffix suffix name))
+          (lib.attrNames accepts);
+        ranges = map cidr (lib.attrValues accepts);
+      in
+        if accepts == {}
+        then true
+        else if required == {}
+        then false
+        else if level.kind == "names"
+        then lib.all coversName (lib.attrNames required)
+        else if level.kind == "ip"
+        then lib.all (range: covered (cidr range) ranges) (lib.attrValues required)
+        else builtins.intersectAttrs accepts required == required) (lib.tail levels);
+    competing = lib.concatMap sourceRanges (lib.filter (other: (other.name or null) != (chain.name or null) && coversMatches other) (listener.filter_chains or []));
+    serves = range: let
+      part =
+        if encloses app range
+        then range
+        else app;
+    in
+      (encloses app range || encloses range app)
+      && !covered part (lib.filter (other: other.value.prefix_len > range.value.prefix_len) competing);
+  in
+    app != null && lib.any serves (sourceRanges chain);
+  inspected = coraza.render {
+    inherit (cfg) resources;
+    staticClusters = bootstrap.static_resources.clusters or [];
+    attachments = cfg.coraza;
+    inherit (config.idr.coraza) port;
+    service = unit;
+    callers = lib.mapAttrsToList (service: source: {
+      inherit service;
+      inherit (source) range listeners corazaRoutes;
+      policy = source.coraza;
+    }) (lib.filterAttrs (_: source: source.coraza != null || source.corazaRoutes != {}) cfg.sources);
+    inherit canReach;
+  };
   resources =
     if egress
     then
-      cfg.resources
+      inspected.resources
       // {
         listeners = map (listener:
           if listener ? filter_chains
           then egressListener listener
           else listener)
-        cfg.resources.listeners;
+        inspected.resources.listeners;
       }
-    else cfg.resources;
+    else inspected.resources;
   # What evaluation refuses on an egress, by the listeners as written.
   unshared = lib.concatMap (listener: let
     chains = map (withSources listener) (listener.filter_chains or []);
@@ -690,6 +769,7 @@ top: {
   };
   directory = pkgs.linkFarm "idr-envoy-configuration" (stored
     // {
+      coraza-load = config.idr.coraza.loader;
       # Issues the certificates of a service with caSecret; nothing otherwise.
       ca-helper =
         if cfg.caSecret != null
@@ -857,7 +937,7 @@ top: {
 in {
   _class = "service";
   key = toString ./service-module.nix;
-  imports = [top.self.modules.service.envoy-gateways];
+  imports = [top.self.modules.service.envoy-gateways top.self.modules.service.coraza];
 
   options.idr.envoy = mkOption {
     description = ''
@@ -872,6 +952,37 @@ in {
     type = types.submodule {
       freeformType = types.attrsOf json;
       options = {
+        coraza = {
+          routes = mkOption {
+            type = types.attrsOf (types.attrsOf (types.attrsOf coraza.shared.type));
+            default = {};
+            description = "Coraza policies for gateway-owned HTTP routes, by route table, virtual host, and route name.";
+          };
+          applications = mkOption {
+            type = types.attrsOf (types.submodule {
+              options = {
+                policy = mkOption {type = contributedPolicy;};
+                corazaRoutes = contributedRoutes;
+                local = mkOption {
+                  type = types.bool;
+                  default = true;
+                };
+                routes = mkOption {
+                  type = types.listOf types.str;
+                  default = [];
+                  apply = lib.unique;
+                };
+                ambiguous = mkOption {
+                  type = types.listOf types.str;
+                  default = [];
+                };
+              };
+            });
+            default = {};
+            internal = true;
+            description = "Ingress applications' policies and the HTTP routes each contributes to the gateway.";
+          };
+        };
         package = mkOption {
           type = types.package;
           default = top.self.packages.${system}.envoy;
@@ -946,6 +1057,15 @@ in {
           type = types.attrsOf (types.submodule {
             options = {
               range = mkOption {type = types.attrsOf types.anything;};
+              coraza = mkOption {
+                type = contributedPolicy;
+                default = null;
+              };
+              corazaRoutes = contributedRoutes;
+              listeners = mkOption {
+                type = types.listOf types.str;
+                default = [];
+              };
               chains = mkOption {
                 type = types.listOf types.str;
                 default = [];
@@ -1008,6 +1128,10 @@ in {
           };
         };
     })
+    {
+      idr.coraza.policies = inspected.policies;
+      assertions = inspected.assertions;
+    }
     {
       assertions = [
         {
@@ -1256,11 +1380,14 @@ in {
           RuntimeDirectory = runtimeDirectory;
           RuntimeDirectoryMode = "0700";
           ExecStartPre =
-            ["+${supervisor} pin ${config.configData.generation.path} ${startDirectory}"]
+            [
+              "+${supervisor} pin ${config.configData.generation.path} ${startDirectory}"
+              "+${startDirectory}/coraza-load start"
+            ]
             ++ rootSteps startDirectory
             ++ ["${supervisor} prepare ${startDirectory}"];
           ExecStartPost = ["${supervisor} started" (report startDirectory)];
-          ExecReload = rootSteps directory ++ ["${supervisor} reload ${directory}" (report directory)];
+          ExecReload = ["+${directory}/coraza-load reload"] ++ rootSteps directory ++ ["${supervisor} reload ${directory}" (report directory)];
           ExecStop = lib.mkIf (cfg.drainOnStop > 0) "${supervisor} stop ${toString cfg.drainOnStop}";
           # A stopped or removed Envoy leaves no statistics behind.
           ExecStopPost = "-+${lib.getExe' pkgs.coreutils "rm"} --force ${startDirectory}" + lib.optionalString (cfg.metrics.textfileDirectory != null) " ${metricsFile}";

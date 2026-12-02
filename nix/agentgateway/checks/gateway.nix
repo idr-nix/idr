@@ -77,6 +77,8 @@ top: {lib, ...}: {
       };
     };
   in {
+    checks.agentgateway-coraza = pkgs.testers.runNixOSTest (import ./coraza.nix {inherit top lib pkgs;});
+
     checks.agentgateway-gateway = pkgs.testers.runNixOSTest ({meshFixture, ...}: let
       # The mesh addresses of a service's instances, for a rule by source.
       range = id:

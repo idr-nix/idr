@@ -459,6 +459,11 @@ top: {lib, ...}: {
               idr.envoy.gateways.public = {
                 id = ingressId;
                 inherit psk;
+                ingress.coraza = {
+                  mode = "block";
+                  crs = false;
+                  afterCRS = [''SecRule REQUEST_HEADERS:X-Policy-Test "@streq marked" "id:10001,phase:1,deny,status:403,log"''];
+                };
                 # As a declaration in idr.certs.
                 ingress.certificates = [
                   {
@@ -594,18 +599,30 @@ top: {lib, ...}: {
                       retry(lambda _: admin_failures(source) > before, timeout_seconds=30)
               beta.fail(get("2001:db8:1::1", host="${statusDomain}", path="/"))
 
+          with subtest("the application's policy protects both HTTPS and HTTP/3"):
+              options = "--no-fail --output /dev/null --write-out '%{http_code}' -H 'X-Policy-Test: marked'"
+              for http3 in [False, True]:
+                  assert beta.succeed(get("2001:db8:1::1", options=options, http3=http3)).strip() == "403"
+
           with subtest("a WebSocket stays open past Envoy's default route timeout"):
               # Vaultwarden's anonymous notification hub accepts any token.
-              reply = beta.succeed(
-                  "curl --noproxy '*' --silent --http1.1 --include --no-buffer --max-time 17 --cacert /tmp/ca.pem"
+              beta.succeed(
+                  "(rc=0; curl --noproxy '*' --silent --http1.1 --include --no-buffer --max-time 17 --cacert /tmp/ca.pem"
                   + " --resolve ${domain}:443:[2001:db8:1::1]"
                   + " --header 'Connection: Upgrade' --header 'Upgrade: websocket'"
                   + " --header 'Sec-WebSocket-Version: 13' --header 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=='"
-                  + " 'https://${domain}/notifications/anonymous-hub?Token=test' || echo \"exit=$?\""
+                  + " 'https://${domain}/notifications/anonymous-hub?Token=test' > /tmp/websocket || rc=$?;"
+                  + " echo $rc > /tmp/websocket-exit) </dev/null >/dev/null 2>&1 &"
               )
-              assert "HTTP/1.1 101" in reply, reply
+              beta.wait_until_succeeds("grep -F 'HTTP/1.1 101' /tmp/websocket", timeout=10)
+              # The handshake has passed Coraza, and the upgraded connection
+              # stays open without holding an external-processing stream.
+              alpha.wait_until_succeeds("curl -fsS --unix-socket /run/idr-envoy-ingress/admin "
+                                        + "'http://localhost/stats?filter=upstream_rq_active' "
+                                        + "| grep -Fx 'cluster.idr-coraza.upstream_rq_active: 0'", timeout=8)
+              beta.fail("test -e /tmp/websocket-exit")
               # Still open when curl gave up after 17 seconds.
-              assert reply.strip().endswith("exit=28"), reply
+              beta.wait_until_succeeds("grep -Fx 28 /tmp/websocket-exit", timeout=30)
 
           with subtest("only a certificate's domains get a certificate"):
               assert subject() == "subject=CN=first", subject()

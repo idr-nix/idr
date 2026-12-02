@@ -15,9 +15,13 @@ top: {
     inherit lib;
     inherit (top) idr-lib;
   } ["idr" "agentgateway"];
+  coraza = import ../coraza/policy.nix {inherit lib;};
+  overrides = types.attrsOf (types.nullOr coraza.type);
+  hasCoraza = cfg.coraza != null || cfg.corazaRoutes != {} || cfg.corazaEndpoints != {};
+  unknownEndpoints = lib.subtractLists ["llm" "mcp"] (lib.attrNames cfg.corazaEndpoints);
 
   # agentgateway's own configuration: what is not idr's.
-  native = builtins.removeAttrs cfg ["id" "psk" "names" "tls" "recipientMachines" "module"];
+  native = builtins.removeAttrs cfg ["id" "psk" "names" "tls" "recipientMachines" "module" "coraza" "corazaRoutes" "corazaEndpoints"];
 
   isObject = value: lib.isAttrs value && !(value ? outPath);
   # A secret source in the configuration, as in idr.secrets-source: read
@@ -105,6 +109,14 @@ top: {
   # two may be on different machines.
   refused = [
     {
+      assertion = !hasCoraza || cfg.id != null;
+      message = "Service ${toString meshId} needs idr.agentgateway.id to use coraza, corazaRoutes or corazaEndpoints.";
+    }
+    {
+      assertion = unknownEndpoints == [];
+      message = "idr.agentgateway.corazaEndpoints entries ${lib.concatStringsSep ", " unknownEndpoints} for service ${toString meshId} must be llm or mcp.";
+    }
+    {
       assertion = lib.all (name: lib.elem name cfg.names) cfg.tls;
       message = "idr.agentgateway.tls of service ${toString meshId} may list only names of idr.agentgateway.names.";
     }
@@ -132,60 +144,8 @@ top: {
   # only then.
   chosen = gateway: gateway.idr.mesh.id == cfg.id && gateway.idr.mesh.ipv6Prefix != null && toString gateway.idr.mesh.ipv6Prefix == meshPrefix;
 
-  # The ports of a gateway's configuration that serve requests, as
-  # agentgateway attaches LLM, MCP and the routes: to the gateways that they
-  # name, a listener by its gateway's port; without any, to the gateway named
-  # `default` where it serves their kind; and LLM and MCP otherwise to their
-  # own port, or to the fixed one. A gateway that only the UI uses is not
-  # among them.
-  served = server: let
-    gateways =
-      if lib.isAttrs (server.gateways or null)
-      then lib.filterAttrs (_: lib.isAttrs) server.gateways
-      else {};
-    portOf = reference: let
-      gateway = gateways.${lib.head (lib.splitString "/" reference)} or {};
-    in
-      lib.optional (lib.isInt (gateway.port or null)) gateway.port;
-    # A gateway serves HTTP, unless it or each of its listeners serves TCP or
-    # TLS only.
-    kinds = gateway: let
-      listeners = lib.filter lib.isAttrs (lib.toList (gateway.listeners or []));
-    in
-      map (item:
-        if lib.elem (item.protocol or null) ["TCP" "TLS"]
-        then "tcp"
-        else "http") (
-        if listeners == []
-        then [gateway]
-        else listeners
-      );
-    byDefault = kind: gateways ? default && lib.elem kind (kinds gateways.default);
-    named = section: lib.filter lib.isString (lib.toList (section.gateways or []));
-    simple = fixed: usable: section:
-      if named section != []
-      then lib.concatMap portOf (named section)
-      else if lib.isInt (section.port or null)
-      then [section.port]
-      else if usable section && byDefault "http"
-      then portOf "default"
-      else [fixed];
-    routed = kind: section:
-      lib.concatMap portOf (
-        if named section != []
-        then named section
-        else lib.optional (byDefault kind) "default"
-      );
-    attrs = value: lib.optional (lib.isAttrs value) value;
-    list = value:
-      if lib.isList value
-      then lib.filter lib.isAttrs value
-      else [];
-  in
-    lib.unique (lib.concatMap (simple 4000 (llm: (llm.tls or null) == null)) (attrs (server.llm or null))
-      ++ lib.concatMap (simple 3000 (_: true)) (attrs (server.mcp or null))
-      ++ lib.concatMap (routed "http") (list (server.routes or null))
-      ++ lib.concatMap (routed "tcp") (list (server.tcpRoutes or null)));
+  # The ports of routes, LLM and MCP that clients reach at this gateway.
+  listeners = import ./listeners.nix {inherit lib;};
 in {
   _class = "service";
   key = toString ./client.nix;
@@ -204,6 +164,21 @@ in {
     type = types.submodule {
       freeformType = types.attrsOf format.json;
       options = {
+        coraza = mkOption {
+          type = types.nullOr coraza.type;
+          default = null;
+          description = "Default Coraza policy for this application's calls to HTTP routes, LLM and MCP endpoints at its agentgateway. The gateway identifies its caller by the connecting mesh address.";
+        };
+        corazaRoutes = mkOption {
+          type = overrides;
+          default = {};
+          description = "Caller policy by named top-level HTTP route on the selected agentgateway. An omitted name inherits coraza. A policy replaces that default and null turns off the caller policy on this route. A gateway-owned route policy still applies.";
+        };
+        corazaEndpoints = mkOption {
+          type = overrides;
+          default = {};
+          description = "Caller policy for the selected agentgateway's llm or mcp section. An omitted endpoint inherits coraza. A policy replaces that default and null turns off the caller policy at the endpoint.";
+        };
         id = mkOption {
           type = types.nullOr (types.strMatching "[0-9a-f]{12}");
           default = null;
@@ -288,16 +263,27 @@ in {
       idr.mesh.peers = lib.mkIf (chosen gateway.config) {
         ${meshId} = {
           inherit (cfg) psk;
-          inbound = map (port: {
-            proto = "tcp";
-            inherit port;
-          }) (served gateway.config.idr.agentgateway-server);
+          inbound =
+            map (port: {
+              proto = "tcp";
+              inherit port;
+            })
+            (listeners gateway.config.idr.agentgateway-server).ports;
         };
       };
       idr.secrets-source = lib.mkIf (chosen gateway.config) (lib.listToAttrs (map (entry: lib.nameValuePair (named entry.path) (builtins.removeAttrs entry.source ["asPath"])) sources));
       idr.agentgateway-server = lib.mkIf (chosen gateway.config) (lib.mkMerge [
         (replace gateway.config.idr.secrets [] native)
         {issued = cfg.tls;}
+        # Replicas share a mesh identity. Include an opted-out replica so
+        # that the gateway can diagnose a disagreement with another one.
+        (lib.optionalAttrs (config.idr.mesh.ipv6Prefix != null) {
+          coraza.callers.${top.idr-lib.meshRange config.idr.mesh} = {
+            default = cfg.coraza;
+            routes = cfg.corazaRoutes;
+            endpoints = cfg.corazaEndpoints;
+          };
+        })
       ]);
     };
   };

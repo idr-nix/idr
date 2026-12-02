@@ -16,9 +16,17 @@ top: {
     inherit lib;
     inherit (top) idr-lib;
   } ["idr" "agentgateway-server"];
+  policy = import ../coraza/policy.nix {inherit lib;};
 
   # agentgateway's own configuration: what is not idr's.
-  native = builtins.removeAttrs cfg ["package" "args" "drainOnStop" "threadPerCore" "oidcCookieSecret" "issued"];
+  coraza = import ./coraza.nix {
+    inherit lib policy;
+    inherit (cfg.coraza) callers routes;
+    settings = builtins.removeAttrs cfg ["package" "args" "drainOnStop" "threadPerCore" "oidcCookieSecret" "issued" "coraza"];
+    inherit (config.idr.coraza) port;
+    gateway = config.idr.mesh.id;
+  };
+  native = coraza.settings;
 
   # Where agentgateway reads a file: the `file` of a value that may also be
   # text, the certificate, key and authority of TLS settings, and the tokens
@@ -250,6 +258,7 @@ top: {
     environment = environment // lib.optionalAttrs (cfg.oidcCookieSecret != null) {OIDC_COOKIE_SECRET = lib.concatStrings (lib.genList (_: "0") 64);};
   };
   directory = pkgs.linkFarm "idr-agentgateway-configuration" (stored
+    // {coraza-load = config.idr.coraza.loader;}
     # A build for another platform cannot run agentgateway.
     // lib.optionalAttrs (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) {inherit validated;});
   # Pin the generation for all startup commands, including the privileged
@@ -265,7 +274,7 @@ top: {
 in {
   _class = "service";
   key = toString ./server.nix;
-  imports = [top.self.modules.service.mesh];
+  imports = [top.self.modules.service.mesh top.self.modules.service.coraza];
 
   options.idr.agentgateway-server = mkOption {
     description = ''
@@ -288,6 +297,21 @@ in {
     type = types.submodule {
       freeformType = types.attrsOf format.json;
       options = {
+        coraza = {
+          routes = mkOption {
+            type = types.attrsOf policy.type;
+            default = {};
+            description = "Coraza policy for every caller of a named HTTP route in routes, by its name.";
+          };
+          callers = mkOption {
+            # Check the entire declaration, including absent and explicitly
+            # disabled route policies, when replicas share one identity.
+            type = types.attrsOf (types.attrs // {merge = lib.mergeEqualOption;});
+            internal = true;
+            default = {};
+            description = "Each gateway client's default Coraza policy and its route and endpoint overrides, keyed by the CIDR of its mesh service.";
+          };
+        };
         package = mkOption {
           type = types.package;
           default = top.self.packages.${system}.agentgateway;
@@ -347,7 +371,7 @@ in {
   };
 
   config = {
-    assertions = [
+    assertions = lib.flatten [
       {
         assertion = lib.all (argument: !lib.hasInfix "\n" argument) cfg.args;
         message = "idr.agentgateway-server.args must not contain newlines.";
@@ -382,7 +406,10 @@ in {
         assertion = lib.stringLength runtime <= 80;
         message = "idr.agentgateway-server: the service's name ${unit} is too long for the paths of agentgateway's sockets.";
       }
+      coraza.assertions
     ];
+
+    idr.coraza = {inherit (coraza) policies callerGroups;};
 
     # One certificate for the names of all applications: a gateway presents
     # one. Without an authority, the mesh's assertion tells why none is issued.
@@ -422,12 +449,13 @@ in {
         StateDirectoryMode = "0700";
         ExecStartPre = [
           "+${supervisor} pin ${config.configData.generation.path} ${startDirectory}"
+          "+${startDirectory}/coraza-load start"
           # Root reads the secrets for agentgateway's user.
           "+${supervisor} secrets ${startDirectory}"
           "${supervisor} prepare ${startDirectory}"
         ];
         ExecStartPost = ["${supervisor} started"];
-        ExecReload = ["+${supervisor} secrets ${directory}" "${supervisor} reload ${directory}"];
+        ExecReload = ["+${directory}/coraza-load reload" "+${supervisor} secrets ${directory}" "${supervisor} reload ${directory}"];
         ExecStopPost = "-+${lib.getExe' pkgs.coreutils "rm"} --force ${startDirectory}";
         # The supervisor tells its processes to end their connections.
         KillMode = "mixed";

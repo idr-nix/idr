@@ -118,6 +118,7 @@ in {
         ${meshId} = {
           range = top.idr-lib.envoySourceRange mesh;
           chains = unsourced;
+          inherit (egress) coraza corazaRoutes listeners;
         };
       };
     };

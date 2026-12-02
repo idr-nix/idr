@@ -8,6 +8,23 @@ top: {
   mesh = config.idr.mesh;
   meshId = mesh.id;
   idType = types.strMatching "[0-9a-f]{12}";
+  coraza = import ./coraza.nix {inherit lib;};
+  policyOption = direction:
+    mkOption {
+      type = types.nullOr coraza.shared.type;
+      default = null;
+      description = "Coraza policy for this service's HTTP traffic at its ${direction}.";
+    };
+  routePolicies = direction:
+    mkOption {
+      type = types.attrsOf (types.nullOr coraza.shared.type);
+      default = {};
+      description = ''
+        Overrides of this application's Coraza policy by Envoy HTTP route name at its ${direction}.
+        An unlisted route inherits the direction's policy. A policy replaces it for
+        the selected route, and null turns off this application's inspection there.
+      '';
+    };
   secretsOption = gateway:
     mkOption {
       type = types.attrsOf top.idr-lib.types.secretSource;
@@ -39,6 +56,8 @@ top: {
     sources;
 
   directionOptions = direction: {
+    coraza = policyOption direction;
+    corazaRoutes = routePolicies direction;
     secrets = secretsOption direction;
   };
   ingressOptions =
@@ -84,7 +103,7 @@ top: {
         '';
       };
     };
-  ingressConfig = import ./ingress.nix {inherit top lib sopsFileOf;};
+  ingressConfig = import ./ingress.nix {inherit top lib meshId coraza sopsFileOf;};
   egressFor = import ./egress.nix {inherit top lib mesh;};
 
   connection = name: {

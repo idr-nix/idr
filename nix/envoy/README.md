@@ -87,6 +87,9 @@ routes, certificates and secrets in its entry. For static egress, list each
 destination in the serving gateway's `egress.domains`. The workload trusts
 each CA requested by an entry's TLS settings.
 
+Each ingress and egress block can set its own inspection policy.
+[Coraza HTTP inspection](../coraza/README.md)
+
 #### Gateway options
 
 The following options are relative to `idr.envoy.gateways.<name>`.

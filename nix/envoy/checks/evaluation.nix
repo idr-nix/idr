@@ -55,6 +55,7 @@ top: {lib, ...}: {
   in {
     checks.envoy-evaluation = assert import ./configuration.nix args;
     assert import ./gateway-recipients.nix args;
+    assert lib.assertMsg (import ./coraza-overrides.nix {inherit lib;}) "Envoy must reserve Coraza's per-filter configuration on each table its egress filter serves.";
       pkgs.runCommand "envoy-evaluation" {} "touch $out";
 
     checks.envoy-build-validation = pkgs.runCommand "envoy-build-validation" {} ''

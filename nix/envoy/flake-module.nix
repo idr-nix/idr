@@ -1,5 +1,5 @@
 top: {lib, ...}: {
-  imports = top.idr-lib.importApplyAll top [./checks/egress.nix ./checks/evaluation.nix ./checks/ingress.nix];
+  imports = top.idr-lib.importApplyAll top [./checks/coraza.nix ./checks/egress.nix ./checks/evaluation.nix ./checks/ingress.nix];
 
   flake.modules.service = {
     envoy = lib.modules.importApply ./service-module.nix top;

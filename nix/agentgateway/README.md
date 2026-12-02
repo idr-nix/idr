@@ -3,6 +3,9 @@
 Run [agentgateway](https://agentgateway.dev) as a gateway for LLM providers,
 MCP servers and agents on the [IDR service mesh](../mesh/README.md).
 
+For HTTP inspection on selected client workloads and incoming routes, see
+[Coraza HTTP inspection](../coraza/README.md).
+
 Import `modules.service.agentgateway-server` into a modular service. Set
 `gateways`, `routes`, `backends`, `policies`, `llm`, `mcp` and `config`
 directly under `idr.agentgateway-server`. Use agentgateway's own format, as
