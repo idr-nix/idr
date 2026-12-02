@@ -8,6 +8,7 @@ module IDR.Sip.Supervisor.Run
 where
 
 import Control.Concurrent (threadDelay)
+import Control.Concurrent.Async (concurrently_)
 import Control.Monad (filterM, forM_, unless, void, when)
 import Data.Aeson (FromJSON (..), ToJSON (..), object, withObject, (.:), (.=))
 import Data.List (sortOn)
@@ -82,9 +83,9 @@ run :: FilePath -> IO ()
 run from = do
   paths' <- paths
   self <- ownProgram
-  net <- addresses
   gateway <- settings from
-  let context = Context paths' from net (kamailioPorts gateway)
+  net <- addresses (privateAddresses gateway)
+  let context = Context paths' from net (privateAddresses gateway) (recovery gateway) (kamailioPorts gateway)
   adopted <- loadGenerations paths'
   -- Over generations that it adopts, a new supervisor loads every table and
   -- the certificates once.
@@ -113,26 +114,28 @@ run from = do
   -- The calls of a gateway that restarted.
   loadDialogs context (slot current)
   before <- recordsDeletedAt paths'
-  loop
-    context
-    self
-    State
-      { generations = running,
-        applied = applied',
-        loaded = loaded',
-        reloadFailures = 0,
-        failed = ("", 0),
-        desired = wanted',
-        started = since current,
-        loadAt = Nothing,
-        states = Map.empty,
-        refreshHealth = False,
-        pending = if fresh then [] else allTables,
-        tick = 0,
-        records' = kept {deletedAt = Just (fromMaybe before (deletedAt kept))},
-        lonelyChecks = 0,
-        held = []
-      }
+  let withReadiness = if recovery gateway then concurrently_ (recoveryHeartbeat paths' (gatewayId gateway)) else id
+  withReadiness $
+    loop
+      context
+      self
+      State
+        { generations = running,
+          applied = applied',
+          loaded = loaded',
+          reloadFailures = 0,
+          failed = ("", 0),
+          desired = wanted',
+          started = since current,
+          loadAt = Nothing,
+          states = Map.empty,
+          refreshHealth = False,
+          pending = if fresh then [] else allTables,
+          tick = 0,
+          records' = kept {deletedAt = Just (fromMaybe before (deletedAt kept))},
+          lonelyChecks = 0,
+          held = []
+        }
 
 loop :: Context -> FilePath -> State -> IO ()
 loop context self state0 = do
@@ -141,6 +144,8 @@ loop context self state0 = do
   threadDelay 2000000
   gateway <- settings from
   when (kamailioPorts gateway /= first context) $ logLine "Kamailio's ports changed; it restarts" >> exitSuccess
+  when (privateAddresses gateway /= privateBinds context) $ logLine "the SIP gateway's private addresses changed; it restarts" >> exitSuccess
+  when (recovery gateway /= recovering context) $ logLine "the SIP gateway's recovery mode changed; it restarts" >> exitSuccess
   current <- currentOf (generations state0)
   running <- alive (pid current)
   unless running $ logLine "the current Kamailio exited" >> exitFailure

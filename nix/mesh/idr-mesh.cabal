@@ -68,6 +68,7 @@ executable idr-mesh
     IDR.Mesh.PublicKey
     IDR.Mesh.Publish
     IDR.Mesh.Sharing
+    IDR.Mesh.Singleton
     IDR.Mesh.SocketActivation
     IDR.Mesh.Status
     IDR.Mesh.WireGuard
@@ -88,6 +89,7 @@ executable idr-mesh
     , base                  >=4.18  && <5
     , base64-bytestring     >=1.2.1
     , bytestring
+    , clock
     , containers
     , crypton
     , directory

@@ -42,7 +42,7 @@ import Effectful.Exception (finally, trySync)
 import Effectful.Reader.Static (Reader, asks)
 import IDR.Mesh.Common (atomicWrite, describe, encodeState, listIfPresent, readJson, removeIfExists)
 import IDR.Mesh.Common qualified as Common
-import IDR.Mesh.Duration (Seconds, parseSeconds, secondsValue)
+import IDR.Mesh.Duration (Seconds, bootMicros, parseSeconds, secondsValue)
 import IDR.Mesh.Effects
 import IDR.Mesh.Etcd qualified as E
 import IDR.Mesh.Etcd.Config (Server (..))
@@ -94,7 +94,8 @@ clusterOf prefix = do
 data Registration = Registration
   { mesh :: Peer.MeshPrefix,
     declared :: (Peer.ServiceId, Set Peer.ServiceId),
-    workloadKey :: Peer.PublicKey
+    workloadKey :: Peer.PublicKey,
+    singleton :: Maybe Inventory.Singleton
   }
   deriving (Eq)
 
@@ -145,29 +146,55 @@ register ns registration published =
     attempt = do
       result <- trySync (registerOnce ns registration published)
       either (logFailure (NS.serviceName ns)) pure result
-      threadDelay 5000000
+      case (singleton registration, result) of
+        (Just _, Right ()) -> threadDelay 2000000 -- A candidate waiting for the slot.
+        (Just _, Left _) -> threadDelay 10000000 -- Give a healthy standby time to claim it.
+        _ -> threadDelay 5000000
 
 registerOnce :: (Registering es) => NS.Workload -> Registration -> TVar Published -> Eff es ()
-registerOnce ns (Registration prefix (service, peers) key) published = do
-  Cluster {server, leaseTTL} <- clusterOf prefix
+registerOnce ns (Registration prefix (service, peers) key single) published = do
+  Cluster {server, leaseTTL = clusterTTL} <- clusterOf prefix
+  let elected = isJust single
+  -- Keep failover within the service's liveness budget even in a cluster
+  -- that normally retains registrations for a minute or longer.
+  leaseTTL <- if elected then either (liftIO . fail) pure (parseSeconds 10 15 (show (min 15 (secondsValue clusterTTL)))) else pure clusterTTL
   liftIO (removeIfExists (markerOf name) >> createDirectoryIfMissing True (stateOf name))
   let identity ident = Attempt prefix service ident key
   markUnselected name identity
   withEtcd (E.withMeshEtcd server) $ do
     initial <- readTVarIO published
     value <- payload key initial
-    let selected = checkSelection name prefix service peers
-    Claim {claimed, lease, written} <-
-      exclusive name (claim leaseTTL (journalOf name) (idFileOf name) identity value selected)
-    keepAlive lease $ do
-      liftIO $ do
-        Netd.request (Netd.Address ns (instanceId claimed))
-        atomicWrite (markerOf name) (encodeState registeredVersion (instanceId claimed))
-      -- Keep renewing this lease even if retiring an old instance needs a new
-      -- connection.
-      concurrently_
-        (republish key published claimed lease written initial)
-        (concurrently_ (retireOthers name claimed) (campaign ns prefix service claimed lease leaseTTL))
+    let selected = checkSelection name prefix service peers single
+    owned <- exclusive name (claim leaseTTL (journalOf name) (idFileOf name) elected identity value selected)
+    forM_ owned $ \Claim {claimed, lease, written} -> do
+      epoch <- liftIO bootMicros
+      let fence = Netd.Fence ns prefix service key epoch
+          -- Deadlines come only from acknowledgments of this registration's
+          -- own keepalive. A successful read is not a lease renewal.
+          pulse deadline = do
+            now <- liftIO bootMicros
+            until' <- liftIO deadline
+            -- A stalled netd must not keep the election while the kernel
+            -- has already fenced it. Stop renewing if it cannot confirm
+            -- a refresh within the lifetime of the previous permit.
+            liftIO $ Netd.requestWithin 5 (fence (Just (min (now + 6000000) (until' - 1500000))))
+          keep = keepAlive lease $ \deadline -> do
+            if elected then pulse deadline else liftIO (Netd.request (Netd.Address ns (instanceId claimed)))
+            liftIO $ do
+              atomicWrite (markerOf name) (encodeState registeredVersion (instanceId claimed))
+            let registration =
+                  concurrently_
+                    (republish key published claimed lease written initial)
+                    (concurrently_ (retireOthers name claimed) (campaign ns prefix service claimed lease leaseTTL))
+            if elected then concurrently_ (forever (threadDelay 1000000 >> pulse deadline)) registration else registration
+          -- Netd acknowledges only after closing the packet gates and
+          -- confirming that the member units have stopped. Otherwise the
+          -- etcd lease expires naturally.
+          yield = do
+            cleared <- liftIO (Common.trySync (Netd.requestWithin 5 (fence Nothing)))
+            when (isRight cleared) $ void (trySync (race (threadDelay 3000000) (revoke lease)))
+            liftIO (removeIfExists (markerOf name))
+      if elected then keep `finally` yield else keep
   where
     name = NS.serviceName ns
 
@@ -200,15 +227,16 @@ payload key p = do
       ]
 
 -- The workload still runs this service, with these peers, in this mesh.
-checkSelection :: String -> Peer.MeshPrefix -> Peer.ServiceId -> Set Peer.ServiceId -> IO ()
-checkSelection name prefix service peers = do
+checkSelection :: String -> Peer.MeshPrefix -> Peer.ServiceId -> Set Peer.ServiceId -> Maybe Inventory.Singleton -> IO ()
+checkSelection name prefix service peers single = do
   current <- readJson (Inventory.settingsFile name)
   inventory <- Inventory.readInventory
   let sameScope = selectedScope name inventory == Just (prefix, service)
       sameDeclarations =
         Peer.settingsId current == service
           && Map.keysSet (Peer.settingsPeers current) == peers
-  unless (sameScope && sameDeclarations) $
+      sameElection = (Map.lookup name (Inventory.services inventory) >>= Inventory.singleton) == single
+  unless (sameScope && sameDeclarations && sameElection) $
     fail "Mesh service declarations changed during registration"
 
 -- Republishes a changed value, only over the registration this agent wrote.

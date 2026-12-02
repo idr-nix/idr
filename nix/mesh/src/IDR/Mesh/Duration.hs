@@ -1,6 +1,7 @@
-module IDR.Mesh.Duration (Seconds, parseSeconds, secondsValue, milliseconds) where
+module IDR.Mesh.Duration (Seconds, parseSeconds, secondsValue, milliseconds, bootMicros) where
 
 import Data.Int (Int64)
+import System.Clock (Clock (Boottime), getTime, toNanoSecs)
 import Text.Read (readMaybe)
 
 newtype Seconds = Seconds Int64
@@ -15,3 +16,8 @@ secondsValue (Seconds n) = n
 
 milliseconds :: Seconds -> Integer
 milliseconds seconds = toInteger (secondsValue seconds) * 1000
+
+-- Includes time spent suspended. A machine that resumes after the etcd
+-- lease expired cannot use a pre-suspend confirmation to renew its fence.
+bootMicros :: IO Integer
+bootMicros = (`div` 1000) . toNanoSecs <$> getTime Boottime

@@ -1,0 +1,162 @@
+import ipaddress
+import shlex
+
+
+def route_command(command, workload):
+    if workload is None:
+        return command
+    return f"ip netns exec idr-mesh-{workload} {command}"
+
+
+def exchange(destination, transport="tcp", port=permitted, source=None, source_port=None, size=48):
+    command = f"{traffic} exchange {transport} {destination} {port} --size {size}"
+    if source is not None:
+        command += f" --source {source}"
+    if source_port is not None:
+        command += f" --source-port {source_port}"
+    return command
+
+
+def expect_sender(machine, command, address, workload=None):
+    output = machine.wait_until_succeeds(route_command(command, workload), timeout=45)
+    assert ipaddress.ip_address(output.strip()) == ipaddress.ip_address(address), output
+
+
+def initiate(name):
+    customer.wait_until_succeeds(f"swanctl --initiate --timeout 8 --child {name}", timeout=90)
+    beta.wait_until_succeeds(f"test -f /run/idr-ipsec/{name}/ready")
+
+
+def capture(machine, unit, interface, workload=None):
+    path = f"/run/{unit}.pcap"
+    command = route_command(f"{tcpdump} -Z root -U -Q out -s 128 -i {interface} -w {path}", workload)
+    machine.succeed(f"systemd-run --unit={unit} -p KillSignal=SIGINT {command}")
+    machine.wait_until_succeeds(f"journalctl -b -u {unit} -o cat | grep -F 'listening on'", timeout=20)
+    return path
+
+
+setup_mesh()
+customer.wait_for_unit("strongswan-swanctl.service")
+customer.wait_for_unit("ipsec-test-traffic.service")
+beta.succeed("systemctl start " + " ".join(f"{name}.service" for name in sites))
+alpha.succeed("systemctl start " + " ".join(f"{site['work']}.service" for site in sites.values()))
+for name, site in sites.items():
+    for machine, unit in [(beta, name), (alpha, site["work"])]:
+        try:
+            wait_registered(machine, unit)
+        except Exception:
+            print(machine.succeed("journalctl -b -n 75 -o cat -u idr-mesh-agent -u idr-mesh-netd"))
+            raise
+    customer.wait_until_succeeds(f"swanctl --list-conns --ike {name} | grep -F 'IKEv2'")
+
+outside = capture(beta, "outside", "eth1")
+fallback = capture(alpha, "fallback", "idr-publish", "work4")
+
+with subtest("native IPv4 and IPv6 traffic in both directions over each authenticated site"):
+    for name, site in sites.items():
+        initiate(name)
+        for work_ip, remote_ip in zip(site["workload"], site["customer"], strict=True):
+            for proto, size in [("tcp", 131072), ("udp", 1180)]:
+                # Ordinary workloads leave source address selection to Linux.
+                expect_sender(alpha, exchange(remote_ip, proto, size=size), work_ip, site["work"])
+                expect_sender(customer, exchange(work_ip, proto, source=remote_ip, size=size), remote_ip)
+
+with subtest("an IPv6 workload learns the MTU of the protected path"):
+    site = sites["site6"]
+    beta.succeed("ip -n idr-mesh-site6 link set dev ipsec0 mtu 1280")
+    destination = site["customer"][1]
+    probe = exchange(destination, "udp", size=1300) + " --pmtu"
+    reported = alpha.succeed(route_command(probe, site["work"]))
+    assert int(reported.strip()) == 1280, reported
+    expect_sender(alpha, exchange(destination, "udp", size=1200), site["workload"][1], site["work"])
+
+with subtest("both directions enforce the declared port and workload identity"):
+    site = sites["site4"]
+    work_ip, remote_ip = site["workload"][0], site["customer"][0]
+    # The server on each side really is listening on the forbidden port.
+    expect_sender(alpha, exchange(work_ip, port=restricted, source=work_ip), work_ip, site["work"])
+    expect_sender(customer, exchange(remote_ip, port=restricted, source=remote_ip), remote_ip)
+    for proto in ["tcp", "udp"]:
+        alpha.fail(route_command(exchange(remote_ip, proto, port=restricted), site["work"]))
+        customer.fail(exchange(work_ip, proto, port=restricted, source=remote_ip))
+    # The remote port is chosen by the customer in a media negotiation.
+    expect_sender(alpha, exchange(remote_ip, "udp", port=restricted, source=work_ip, source_port=media_port), work_ip, site["work"])
+    alpha.fail(route_command(exchange(remote_ip, "udp", port=restricted, source=work_ip, source_port=media_port + 1), site["work"]))
+    alpha.fail(route_command(exchange(remote_ip), "app"))
+    # An application on another site also has a working tunnel and an
+    # internet route, but no attachment to site4.
+    alpha.fail(route_command(exchange(remote_ip), "work6"))
+    # The wrong inner source still falls within IKE's broad local selector.
+    # No datagram may reach the customer, even if replies cannot return.
+    wrong = "10.44.0.99"
+    alpha.succeed(f"ip -n idr-mesh-work4 address add {wrong}/32 dev lo")
+    alpha.fail(route_command(exchange(remote_ip, "udp", source=wrong), "work4"))
+    customer.fail(f"journalctl -b -u ipsec-test-traffic -o cat | grep -Fx {wrong}")
+
+with subtest("a fresh CHILD_SA carries traffic after rekeying"):
+    for name, site in sites.items():
+        def inbound_spi():
+            output = customer.succeed(f"swanctl --list-sas --ike {name}")
+            return [line.split()[1] for line in output.splitlines() if line.split()[:1] == ["in"]]
+
+        before = inbound_spi()
+        assert len(before) == 1, before
+        customer.succeed(f"swanctl --rekey --child {name}")
+        retry(lambda _: bool(set(inbound_spi()) - set(before)), timeout_seconds=30)
+        expect_sender(alpha, exchange(site["customer"][0]), site["workload"][0], site["work"])
+
+with subtest("loss of one tunnel leaves its protected networks unreachable through public egress"):
+    site = sites["site4"]
+    # The public path can reach the very same customer machine and port.
+    expect_sender(alpha, exchange(site["customerOuter"]), "192.168.1.1", site["work"])
+    customer.succeed("swanctl --terminate --ike site4 --timeout 10")
+    beta.wait_until_fails("test -f /run/idr-ipsec/site4/ready")
+    for remote_ip in site["customer"]:
+        alpha.fail(route_command(exchange(remote_ip), "work4"))
+    expect_sender(alpha, exchange(sites["site6"]["customer"][1]), sites["site6"]["workload"][1], "work6")
+
+with subtest("the gateway reloads its PSK and requires the replacement for new IKE associations"):
+    replacement = "public-ipsec-test-key-two"
+    beta.succeed(
+        f"printf %s {replacement} >/run/mesh-test-secrets/key4",
+        "systemctl reload idr-ipsec-vpn-site4.service",
+    )
+    customer.fail("swanctl --initiate --timeout 8 --child site4")
+    customer.succeed(
+        f"sed -i 's/{old_psk}/{replacement}/' /run/ipsec-test/site4.conf",
+        "swanctl --load-creds --clear --noprompt",
+    )
+    initiate("site4")
+    expect_sender(alpha, exchange(sites["site4"]["customer"][0]), sites["site4"]["workload"][0], "work4")
+
+with subtest("only the site's current CA can authenticate its certificate peer"):
+    customer.succeed("swanctl --terminate --ike site6 --timeout 10")
+    beta.wait_until_fails("test -f /run/idr-ipsec/site6/ready")
+    beta.succeed(
+        f"install -m 0400 {unrelated_ca} /run/mesh-test-secrets/ca",
+        "systemctl reload idr-ipsec-vpn-site6.service",
+    )
+    # Same gateway, customer identity and leaf certificate. The original
+    # authority may still be in the shared IKE daemon's certificate cache.
+    customer.fail("swanctl --initiate --timeout 8 --child site6")
+    beta.succeed(
+        f"install -m 0400 {accepted_ca} /run/mesh-test-secrets/ca",
+        "systemctl reload idr-ipsec-vpn-site6.service",
+    )
+    initiate("site6")
+    expect_sender(alpha, exchange(sites["site6"]["customer"][1]), sites["site6"]["workload"][1], "work6")
+
+with subtest("only ESP and UDP-encapsulated ESP carry protected payloads on the physical link"):
+    beta.succeed("systemctl stop outside.service")
+    alpha.succeed("systemctl stop fallback.service")
+
+    def packets(machine, path, expression):
+        return machine.succeed(f"tcpdump -nn -r {path} -c 1 {shlex.quote(expression)} 2>/dev/null").strip()
+
+    assert packets(beta, outside, "ip and udp dst port 4500 and udp[8:4] != 0 and greater 800")
+    assert packets(beta, outside, "ip6 and ip6[6] == 50 and greater 800")
+    for site in sites.values():
+        networks = site["localSubnets"] + site["remoteSubnets"]
+        assert not packets(beta, outside, " or ".join(f"net {subnet}" for subnet in networks))
+    assert packets(alpha, fallback, "tcp and dst host 192.168.1.3 and dst port 11771")
+    assert not packets(alpha, fallback, " or ".join(f"dst net {subnet}" for subnet in sites["site4"]["remoteSubnets"]))

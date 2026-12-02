@@ -78,6 +78,10 @@ data Request
   | -- Which leases of its service, by mesh and service ID, the workload
     -- holds; see `Lease`.
     Leases NS.Workload MeshPrefix ServiceId [Lease]
+  | -- Monotonic registration epoch and deadline. Nothing closes the grant.
+    Fence NS.Workload MeshPrefix ServiceId PublicKey Integer (Maybe Integer)
+  | -- Stop a workload whose kernel permit has already expired.
+    Expire NS.Workload
   deriving (Generic)
 
 instance ToJSON Request

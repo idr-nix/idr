@@ -70,10 +70,10 @@ revokeLease lease = client >>= \c -> unsafeEff_ (E.revokeLease c lease)
 
 -- Runs the action once the lease is confirmed and renews the lease until it is
 -- lost, which ends the scope with an exception.
-keepAlive :: (Etcd :> es, IOE :> es) => E.Lease -> Eff es () -> Eff es a
+keepAlive :: (Etcd :> es, IOE :> es) => E.Lease -> (IO Integer -> Eff es ()) -> Eff es a
 keepAlive lease action = do
   c <- client
-  withEffToIO concurrently $ \unlift -> E.keepAlive c lease (\_ -> void (unlift action))
+  withEffToIO concurrently $ \unlift -> E.keepAlive c lease (void . unlift . action)
 
 -- Calls the handler with each batch of changed keys, after the checkpoint
 -- revision, on the connection the watch currently uses.

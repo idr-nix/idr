@@ -56,12 +56,22 @@
           system.services.gateway = {
             imports = [top.self.modules.service.mesh config.system.services.voice.idr.sip.gateways.main.module];
             idr.mesh.id = "444444444444";
+            idr.sip.gateway.recovery = {
+              key = {exec = "printf %s test-only-shared-key-for-recovering-calls";};
+              store = {
+                id = "555555555555";
+                port = 6381;
+                psk = {exec = "printf %s test-only-store-psk";};
+              };
+            };
           };
+          system.services.calls.imports = [config.system.services.gateway.idr.sip.gateway.recovery.store.module];
         })
       ];
     })
     .config;
   listed = map (entry: {inherit (entry) file recipientMachines;}) config.idr.secrets-recipients;
+  inherit (config.system.services) calls gateway;
 in
   lib.assertMsg (listed
     == [
@@ -71,3 +81,17 @@ in
       }
     ]) "An application must list its gateways' secret files with their machines of other projects."
   && lib.assertMsg (lib.any (entry: entry.proto == "udp" && entry.port == 506) config.system.services.gateway.idr.mesh.internet.allow) "A gateway must reach a UDP trunk on a port below 1024."
+  && lib.assertMsg
+  (gateway.idr.mesh.singleton.enable
+    && calls.idr.mesh.id == "555555555555"
+    && calls.idr.sip.callStore.gatewayAddress == gateway.idr.mesh.singleton.address
+    && gateway.idr.mesh.peers."555555555555".psk == calls.idr.mesh.peers."444444444444".psk
+    && calls.idr.mesh.peers."444444444444".inbound
+    == [
+      {
+        proto = "tcp";
+        port = 6381;
+      }
+    ]
+    && !(calls.idr.secrets-source ? sip-recovery-key))
+  "The SIP call store must accept the active gateway on its selected port and receive only the mesh peer key."

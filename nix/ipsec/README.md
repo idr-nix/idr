@@ -1,0 +1,143 @@
+## IPsec gateways
+
+An IPsec gateway connects mesh workloads to one customer site over IKEv2.
+Workloads send private traffic to the IPsec gateway over WireGuard.
+
+### Configure the IPsec gateway
+
+Configure the mesh and enable nftables on the participating machines.
+[Mesh setup](../mesh/README.md)
+
+This IPsec gateway connects a SIP gateway at `100.64.10.1` to a customer trunk at
+`192.168.40.10`. On the customer gateway, use `192.168.40.0/24` as the
+local selector and `100.64.10.0/24` as the remote selector. Give each
+attached workload its own address and mesh peer entry. Both machines must
+be able to read the WireGuard PSK source. Keep it separate from the IKE
+credential shared with the customer.
+[Runtime secrets](../secrets/README.md#secret-references-or-sources)
+
+```nix
+# On vpn-1
+top: {...}: let
+  sipId = "222222222222";
+in {
+  networking.nftables.enable = true;
+  system.services.customer-vpn = {
+    imports = [top.inputs.idr.modules.service.ipsec];
+    idr.mesh = {
+      id = "111111111111";
+      peers.${sipId}.psk = {sopsFile = ./sip-mesh.enc.json; key = "psk";};
+    };
+    idr.ipsec = {
+      localAddress = "203.0.113.1";
+      remoteAddresses = ["198.51.100.9"];
+      localId = "@our-gateway";
+      remoteId = "@customer-gateway";
+      authentication.psk = {sopsFile = ./customer-ike.enc.json; key = "psk";};
+      localSubnets = ["100.64.10.0/24"];
+      remoteSubnets = ["192.168.40.0/24"];
+      attachments.${sipId} = {
+        addresses = ["100.64.10.1"];
+        inbound = [
+          {proto = "udp"; port = 5060;}
+          {proto = "udp"; port = {from = 20000; to = 29999;};}
+        ];
+        outbound = [{proto = "udp"; port = 5060;}];
+        outboundLocal = [{proto = "udp"; port = {from = 20000; to = 29999;};}];
+      };
+    };
+  };
+}
+```
+
+| Attachment rule | Allows a new flow |
+|---|---|
+| `inbound` | From the customer to a workload destination port |
+| `outbound` | From the workload to a customer destination port |
+| `outboundLocal` | From a workload source port to a customer port, such as a negotiated media port |
+
+Each list starts empty. Replies to allowed flows pass, including after IPsec gateway
+takeover. Set the attachment's `remoteSubnets` to restrict customer destinations.
+
+### Connect the customer site
+
+Allow UDP 500 and 4500 between the IKE endpoints, plus IP protocol 50 for
+native ESP. Set `forceEncapsulation = true` if the peer requires ESP over
+UDP. The IPsec gateway initiates by default. Set `initiate = false` for a responder.
+
+For certificate authentication, replace `authentication.psk` with
+`authentication.certificate` (leaf-first PEM chain), `authentication.privateKey`
+(matching unencrypted PEM key) and `authentication.ca` (trusted customer CA).
+Each IKE credential accepts a runtime secret reference or source. After
+rotation, new IKE authentications use the replacement. For immediate
+reauthentication, end the IKE association once both sides have the new credentials.
+
+Set `ikeProposals`, `espProposals`, `ikeRekeyTime` and `childRekeyTime`
+to match the peer. Empty proposal lists use strongSwan's defaults.
+Sites on one machine share a strongSwan daemon and have separate XFRM
+interfaces. Give each PSK site its own remote IKE identity.
+
+### Attach a workload
+
+Import the generated module into the workload on any machine in the same
+mesh cluster.
+
+```nix
+system.services.private-sip.imports = let
+  ipsec = top.self.nixosConfigurations.vpn-1.config.system.services.customer-vpn;
+in [
+  ipsec.idr.ipsec.attachments."222222222222".module
+];
+```
+
+The module assigns `idr.ipsecAttachment.addresses` at startup. The SIP and
+TURN guides show how to use these addresses and derive the port rules.
+[Private SIP carriers](../sip/README.md#private-carriers) ·
+[Private TURN over IPsec](../coturn/README.md#private-turn-over-ipsec)
+
+### Connect IPv4 and IPv6 hosts
+
+Choose the IKE endpoint family independently of the protected networks.
+With a fixed `localAddress`, use remote endpoints in that address family.
+For a dual-stack workload, assign an address and negotiate selectors for
+each family. SIP, SDP and TURN advertise addresses in their payloads, so
+give those gateways a native address in each family they advertise.
+
+### Configure failover
+
+Set `idr.ipsec.ha.enable = true` on both IPsec gateway machines. Use the same
+mesh ID, attachments, traffic selectors, IKE identities and credentials.
+Choose how the customer reaches the active IPsec gateway.
+
+- **Separate public IPs.** Set each IPsec gateway's `localAddress` to its own
+  address. Configure the customer to accept both for the same IKE identity.
+- **Floating public IP.** Set `localAddress` to the floating IP and route
+  it to the active machine. To recover from a partition, the hosting network
+  must move delivery even if the previous machine still holds the address.
+  If a systemd service moves the address, add its name without `.service`
+  to `idr.mesh.singleton.units`. Order it before
+  `idr-ipsec-vpn-<service>.service` and withdraw the address on stop.
+  [Floating IP power-loss and handoff test](checks/failover.nix)
+
+Traffic pauses while the new owner takes over and negotiates fresh security
+associations. A silent peer failure also waits for strongSwan to detect it.
+[Mesh ownership](../mesh/README.md#a-single-active-instance)
+
+Set `failover = true` on an attachment to move the workload's mesh and
+private addresses between replicas.
+[SIP call recovery](../sip/README.md#recover-a-udp-trunk-call-on-another-machine)
+
+### Check a deployment
+
+Run these commands as root on the active IPsec gateway.
+
+```sh
+systemctl status idr-ipsec-vpn-customer-vpn.service
+swanctl --list-sas --uri unix:///run/idr-ipsec/charon.vici
+nsenter --net=/run/idr-mesh-netns/customer-vpn/namespace ip route
+nsenter --net=/run/idr-mesh-netns/customer-vpn/namespace ip -6 route
+```
+
+Send traffic to an allowed address, protocol and port. Check that the
+installed CHILD_SA covers the expected prefixes and that its packet
+counters increase on both peers.

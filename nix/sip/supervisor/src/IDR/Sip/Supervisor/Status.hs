@@ -5,10 +5,12 @@ module IDR.Sip.Supervisor.Status
     keepFree,
     recordsDeletedAt,
     writeStatus,
+    recoveryHeartbeat,
   )
 where
 
-import Control.Monad (foldM, forM, when)
+import Control.Concurrent (threadDelay)
+import Control.Monad (foldM, forM, forever, when)
 import Data.Aeson (Value, object, (.=))
 import Data.Bits ((.&.))
 import Data.ByteString.Char8 qualified as BC
@@ -23,7 +25,7 @@ import Data.Text.Encoding qualified as TE
 import Data.Time.Clock (getCurrentTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
-import IDR.Common.File (readOptionalFile)
+import IDR.Common.File (readOptionalFile, removeIfExists)
 import IDR.Common.Log (describe, logLine, trySync)
 import IDR.Sip.Network (Network (..), Public (..))
 import IDR.Sip.Stored (cached, formatVersion)
@@ -33,6 +35,7 @@ import IDR.Sip.Supervisor.Gateway
 import IDR.Sip.Supervisor.Generations
 import IDR.Sip.Supervisor.Lookup
 import IDR.Sip.Supervisor.Rpc
+import IDR.Sip.Valkey qualified as Valkey
 import System.Directory (doesPathExist, listDirectory, removeDirectory, removeFile)
 import System.DiskSpace (DiskUsage (..), getDiskUsage)
 import System.FilePath (makeRelative, splitDirectories, takeDirectory, takeFileName, (</>))
@@ -149,6 +152,19 @@ keepFree at' of' = do
       emptied <- trySync (removeDirectory parent)
       either (const (pure ())) (const (prune root (takeDirectory parent))) emptied
 
+-- Refresh independently of collecting per-call and per-application metrics.
+-- The mesh elector checks the age too, so a stalled supervisor loses the
+-- lease even if its last probe succeeded.
+recoveryHeartbeat :: Paths -> Text -> IO ()
+recoveryHeartbeat paths' service = forever $ do
+  media <- rpc paths' ["rtpengine.ping", "all"]
+  store <- Valkey.valkey 0 ["GET", "idr-sip:gateway"]
+  let ready = runtime paths' </> "ready"
+      storeUp = (store >>= Valkey.text) == Just (TE.encodeUtf8 service)
+      mediaUp = succeeded media && "status: success" `elem` map T.strip (T.lines (output media))
+  if mediaUp && storeUp then saveText ready "ready\n" else removeIfExists ready
+  threadDelay 3000000
+
 -- What the gateway does now: status.json for people and metrics.prom for
 -- Prometheus, in the runtime directory.
 writeStatus :: Context -> Health -> Integer -> [Generation] -> Kept -> IO ()
@@ -177,7 +193,7 @@ writeStatus context _ started generations records' = do
     pure (named, described)
   registered <- fromMaybe Map.empty <$> cached (runtime paths' </> "registered.json") :: IO (Map Text Text)
   registrations' <- forM (Map.toList (registrations gateway)) $ \(named, account) -> do
-    registered' <- registeredUser paths' named
+    registered' <- registeredUser paths' (recovery gateway) named
     held <- holds named
     flags <- if held then (`rpcValue` "flags") <$> ask ["uac.reg_info", "l_uuid", "s:" <> registered'] else pure Nothing
     pure

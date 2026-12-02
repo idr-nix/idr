@@ -21,6 +21,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import IDR.Common.Log (logLine, trySync)
 import IDR.Coturn.Supervisor.Base
+import IDR.Coturn.Supervisor.Network (listenerAddresses)
 import IDR.Coturn.Supervisor.Settings
 import IDR.Sip.Network (bracket', deviceAddresses, ipv4, ipv6, meshDevice, publishDevice)
 import IDR.Sip.Stored (Stored (..), cached, store, unwrap)
@@ -84,7 +85,7 @@ switch from supervisor = do
         next <- case (asked, meshes) of
           (Just found, Just mesh') -> do
             let before = maybe [] doneLive done
-                rules = nftRules gateway found (map fst before) mesh' (if public gateway then catMaybes [ipv4 link, ipv6 link] else [])
+                rules = nftRules gateway found (map fst before) (listenerAddresses gateway mesh' (catMaybes [ipv4 link, ipv6 link]))
             -- Applied again when the request or the addresses change.
             if Just (request found, rules) == fmap (\d -> (doneRequest d, doneRules d)) done
               then pure done
@@ -131,8 +132,8 @@ pinSize Dtls = 65536
 -- that outlasts its conntrack entry. A slot's pins go with its generation.
 -- What a generation sends first, as after such a silence, leaves from the
 -- public port, so that the client's answer finds its way back.
-nftRules :: Gateway -> Wanted -> [Slot] -> Text -> [Text] -> Text
-nftRules gateway to before mesh' links =
+nftRules :: Gateway -> Wanted -> [Slot] -> [Text] -> Text
+nftRules gateway to before addresses =
   T.unlines $
     ["table inet idr-coturn {"]
       ++ [ "  set " <> pins pin l3 of' <> " { type " <> address l3 <> " . inet_service . " <> address l3 <> "; flags dynamic, timeout; size " <> shown (pinSize pin) <> "; }"
@@ -158,14 +159,14 @@ nftRules gateway to before mesh' links =
          ]
       ++ ["  }", "  chain prerouting {"]
       ++ [ "    " <> family at' <> " daddr " <> at' <> " udp dport " <> shown port <> " " <> family at' <> " saddr . udp sport . " <> family at' <> " daddr @" <> pins pin (family at') of' <> " dnat " <> family at' <> " to " <> bracket' at' <> ":" <> shown (slotPort base of' kind)
-         | at' <- mesh' : links,
+         | at' <- addresses,
            (port, kind) <- udpListeners,
            (of', base) <- live to,
            of' /= current to,
            pin <- [minBound .. maxBound]
          ]
       ++ [ "    " <> family at' <> " daddr " <> at' <> " " <> proto <> " dport " <> shown port <> " dnat " <> family at' <> " to " <> bracket' at' <> ":" <> shown (slotPort currentBase (current to) kind)
-         | at' <- mesh' : links,
+         | at' <- addresses,
            (proto, Just port, kind) <-
              [ ("udp", udp (listeners gateway), Listening),
                ("tcp", tcp (listeners gateway), Listening),
@@ -175,7 +176,7 @@ nftRules gateway to before mesh' links =
          ]
       ++ ["  }", "  chain postrouting {"]
       ++ [ "    " <> family at' <> " saddr " <> at' <> " udp sport " <> shown (slotPort base of' kind) <> " snat " <> family at' <> " to " <> bracket' at' <> ":" <> shown port
-         | at' <- mesh' : links,
+         | at' <- addresses,
            (port, kind) <- udpListeners,
            (of', base) <- live to
          ]

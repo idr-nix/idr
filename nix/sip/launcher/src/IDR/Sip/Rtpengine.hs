@@ -34,6 +34,7 @@ import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy qualified as BL
 import Data.Char (isSpace)
 import Data.Maybe (catMaybes, fromMaybe, isJust)
+import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import IDR.Common.File (Durability (Atomic), privateFile, readOptionalFile, removeIfExists, write)
@@ -102,12 +103,12 @@ instance ToJSON Request where
 
 data Media = Media {from :: Int, to :: Int}
 
-newtype Gateway = Gateway Media
+data Gateway = Gateway Media [Text] Bool
 
 instance FromJSON Gateway where
   parseJSON = withObject "gateway" $ \o -> do
     media <- o .: "media"
-    Gateway <$> (Media <$> media .: "from" <*> media .: "to")
+    Gateway <$> (Media <$> media .: "from" <*> media .: "to") <*> o .:? "privateAddresses" .!= [] <*> o .:? "recovery" .!= False
 
 ngPort, cliPort :: Int
 ngPort = 2223
@@ -199,8 +200,8 @@ pidOf file = do
 -- the calls of that one's rtpengine.
 start :: FilePath -> FilePath -> Database -> Maybe Database -> IO (Maybe ProcessID)
 start directory program on previous = do
-  Gateway media <- decoded (directory </> "gateway.json") >>= maybe (fail "gateway.json does not tell the media ports") pure
-  network <- addresses
+  Gateway media private recovery <- decoded (directory </> "gateway.json") >>= maybe (fail "gateway.json does not tell the media ports") pure
+  network <- addresses private
   runtime <- getEnv "RUNTIME_DIRECTORY"
   let interface name link address = (\l a -> "--interface=" ++ name ++ "/" ++ T.unpack l ++ "!" ++ T.unpack a) <$> link <*> address
       interfaces =
@@ -222,6 +223,12 @@ start directory program on previous = do
       -- their SDP and its keys, which only the gateway's recording daemon reads,
       -- as one of rtpengine's group.
       spool = runtime </> "recordings"
+  -- Each key of the active media database is one session. Count them
+  -- before a cold restore so Kamailio only starts once media is available.
+  expected <-
+    if recovery && previous == Nothing
+      then saved on >>= maybe (fail "The recovery store did not report its media sessions") pure
+      else pure 0
   removeIfExists pidfile
   createDirectoryIfMissing True spool
   setFileMode spool 0o750
@@ -242,11 +249,11 @@ start directory program on previous = do
       let wait :: Int -> IO (Maybe ProcessID)
           wait 0 = do
             pidOf pidfile >>= mapM_ end
-            logLine ("rtpengine on database " ++ show (index on) ++ " does not answer")
+            logLine ("rtpengine on database " ++ show (index on) ++ " did not become ready with " ++ show expected ++ " saved sessions")
             pure Nothing
           wait left = do
             written <- pidOf pidfile
-            answers <- isJust <$> sessions on
+            answers <- maybe False (>= expected) <$> sessions on
             if isJust written && answers then pure written else threadDelay 250000 >> wait (left - 1)
       wait 40
   where

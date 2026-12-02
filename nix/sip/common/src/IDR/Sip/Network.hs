@@ -17,11 +17,11 @@ where
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (bracket)
-import Data.Aeson (FromJSON (..), Value, eitherDecodeStrict', withObject, (.!=), (.:), (.:?))
+import Data.Aeson (FromJSON (..), Value, eitherDecodeStrict', withObject, (.!=), (.:?))
 import Data.Aeson.Types (Parser, parseMaybe)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import IDR.Common.File (readOptionalFile)
@@ -38,23 +38,30 @@ publishDevice = "idr-publish"
 
 -- Global addresses of a device in the workload's namespace.
 deviceAddresses :: String -> IO [Text]
-deviceAddresses device = do
+deviceAddresses device = localAddresses ["dev", device]
+
+-- Read the kernel's spelling, also for a configured IPv6 address written
+-- in full. Ignore addresses that are still awaiting duplicate detection.
+localAddresses :: [String] -> IO [Text]
+localAddresses selector = do
   -- Not through a child that closes every descriptor: that takes minutes under
   -- a service's limit, which this program leaves to the programs it starts.
-  (status, shown) <- outputOf "ip" ["-json", "address", "show", "dev", device]
-  pure $ case (status, eitherDecodeStrict' shown) of
-    (ExitSuccess, Right (first : _)) -> fromMaybe [] (parseMaybe usable first)
+  (status, shown) <- outputOf "ip" (["-json", "address", "show"] ++ selector)
+  pure $ case (status, eitherDecodeStrict' shown :: Either String [Value]) of
+    (ExitSuccess, Right devices) -> concatMap (fromMaybe [] . parseMaybe usable) devices
     _ -> []
   where
     usable :: Value -> Parser [Text]
     usable = withObject "link" $ \o -> do
       found <- o .:? "addr_info" .!= []
-      mapMaybe id <$> mapM address found
+      catMaybes <$> mapM address found
     address = withObject "address" $ \o -> do
-      scope <- o .: "scope" :: Parser Text
+      -- Some iproute2 releases leave an empty object for an address that
+      -- the "to" selector skipped.
+      scope <- o .:? "scope" :: Parser (Maybe Text)
       tentative <- o .:? "tentative" .!= False
-      local <- o .: "local"
-      pure (if scope == "global" && not tentative then Just local else Nothing)
+      local <- o .:? "local"
+      pure (if scope == Just "global" && not tentative then local else Nothing)
 
 ipv4, ipv6 :: [Text] -> Maybe Text
 ipv4 = listToMaybe . filter (not . T.any (== ':'))
@@ -77,18 +84,24 @@ publicAddresses = do
         Nothing -> []
   pure (Public (ipv4 listed) (ipv6 listed))
 
--- The mesh address, and for each family the host's public address and the
--- workload's address on the link that the host forwards it to.
+-- For each external family, the advertised address and the local socket
+-- address. A private attachment binds its advertised address directly.
 data Network = Network {mesh :: Text, link4 :: Maybe Text, link6 :: Maybe Text, public :: Public}
 
--- The workload's addresses, once the mesh has given them.
-addresses :: IO Network
-addresses = wait (120 :: Int)
+-- Wait for both the mesh and the external network. In private mode the
+-- attachment may come up later, including when a standby takes ownership.
+addresses :: [Text] -> IO Network
+addresses private = wait (120 :: Int)
   where
     wait left = do
       meshes <- ipv6 <$> deviceAddresses meshDevice
-      link <- deviceAddresses publishDevice
-      known <- publicAddresses
+      (known, link) <-
+        if null private
+          then (,) <$> publicAddresses <*> deviceAddresses publishDevice
+          else do
+            bound <- mapM (\addr -> listToMaybe <$> localAddresses ["to", T.unpack addr]) private
+            let found = catMaybes bound
+            pure (Public (ipv4 private) (ipv6 private), found)
       let linked family address = isNothing (address known) || isJust (family link)
       case meshes of
         Just found
@@ -97,7 +110,7 @@ addresses = wait (120 :: Int)
             linked ipv6 public6 ->
               pure (Network found (public4 known >> ipv4 link) (public6 known >> ipv6 link) known)
         _
-          | left <= 0 -> fail "the workload has no mesh address, the host no public address, or the workload no link address for it"
+          | left <= 0 -> fail "the SIP gateway is missing its mesh address or an external address it needs to bind"
           | otherwise -> threadDelay 1000000 >> wait (left - 1)
 
 -- An address as a URI's host.

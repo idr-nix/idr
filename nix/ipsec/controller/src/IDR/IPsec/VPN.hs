@@ -1,0 +1,323 @@
+-- Manage an IPsec gateway's XFRM interface and its connection in the host IKE daemon.
+module IDR.IPsec.VPN (run) where
+
+import Control.Concurrent (threadDelay)
+import Control.Exception (catch, finally, throwIO)
+import Control.Monad (filterM, forM_, forever, unless, when)
+import Data.Aeson
+import Data.Aeson.Types (parseMaybe)
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BC
+import Data.List (find)
+import Data.Maybe (catMaybes, fromMaybe)
+import Data.PEM (PEM (..), pemParseBS, pemWriteBS)
+import Data.Set qualified as S
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Text.Encoding (encodeUtf8)
+import Data.X509 (decodeSignedCertificate)
+import IDR.Common.File (Durability (Atomic), listIfPresent, optionalFile, privateFile, readOptionalFile, readRegularFile, removeIfExists, touch, write)
+import IDR.Common.Process (callChild, filterBytes)
+import IDR.IPsec.Identity qualified as Identity
+import IDR.IPsec.Network
+import IDR.IPsec.Vici qualified as Vici
+import System.Directory (doesDirectoryExist, doesPathExist, getSymbolicLinkTarget)
+import System.Exit (ExitCode (ExitSuccess))
+import System.FileLock (SharedExclusive (Exclusive), withFileLock)
+import System.FilePath ((</>))
+import System.Posix.Files (getSymbolicLinkStatus, isSymbolicLink)
+import Text.Read (readMaybe)
+
+data Credentials = PSK FilePath | Certificate FilePath FilePath FilePath
+
+instance FromJSON Credentials where
+  parseJSON = withObject "IKE credentials" $ \o ->
+    o .:? "psk" >>= \case
+      Just path -> pure (PSK path)
+      Nothing -> Certificate <$> o .: "certificate" <*> o .: "privateKey" <*> o .: "ca"
+
+data Site = Site
+  { siteName :: String,
+    interfaceId :: String,
+    localAddress :: Maybe Text,
+    remoteAddresses :: [Text],
+    localId :: Text,
+    remoteId :: Text,
+    localSubnets :: [Text],
+    remoteSubnets :: [Text],
+    credentials :: Credentials,
+    ikeProposals :: [Text],
+    espProposals :: [Text],
+    ikeRekeyTime :: Text,
+    childRekeyTime :: Text,
+    dpdDelay :: Text,
+    initiate :: Bool,
+    forceEncapsulation :: Bool
+  }
+
+instance FromJSON Site where
+  parseJSON = withObject "IPsec site" $ \o ->
+    Site
+      <$> o .: "name"
+      <*> o .: "ifId"
+      <*> o .: "localAddress"
+      <*> o .: "remoteAddresses"
+      <*> o .: "localId"
+      <*> o .: "remoteId"
+      <*> o .: "localSubnets"
+      <*> o .: "remoteSubnets"
+      <*> o .: "credentials"
+      <*> o .: "ikeProposals"
+      <*> o .: "espProposals"
+      <*> o .: "ikeRekeyTime"
+      <*> o .: "childRekeyTime"
+      <*> o .: "dpdDelay"
+      <*> o .: "initiate"
+      <*> o .: "forceEncapsulation"
+
+runtime, xfrm, protocol :: String
+runtime = "/run/idr-ipsec"
+xfrm = "ipsec0"
+protocol = "242"
+
+guardMetric :: Int
+guardMetric = 42760
+
+connectionName :: Site -> ByteString
+connectionName site = BC.pack ("idr-site-" ++ siteName site)
+
+siteFile :: Site -> FilePath -> FilePath
+siteFile site file = runtime </> siteName site </> file
+
+withCredentialLock :: IO a -> IO a
+withCredentialLock action = withFileLock (runtime </> ".credentials.lock") Exclusive (const action)
+
+field :: ByteString -> ByteString -> (ByteString, Vici.Field)
+field name value = (name, Vici.Atom value)
+
+textList :: ByteString -> [Text] -> (ByteString, Vici.Field)
+textList key values = (key, Vici.Items (map encodeUtf8 values))
+
+optionalList :: ByteString -> [Text] -> Vici.Message
+optionalList key values = [textList key values | not (null values)]
+
+command :: Vici.Connection -> ByteString -> Vici.Message -> IO ()
+command ike op args = Vici.request ike op args >> pure ()
+
+discardUnusedKeys :: Vici.Connection -> IO ()
+discardUnusedKeys ike = do
+  -- VICI keys are global. Retain keys until their last active site is gone.
+  directories <- filterM doesDirectoryExist . map (runtime </>) =<< listIfPresent runtime
+  used <- S.fromList . catMaybes <$> traverse (readOptionalFile . (</> "key-id")) directories
+  keys <- Vici.values "keys" <$> Vici.request ike "get-keys" []
+  forM_ keys $ \key ->
+    unless (key `S.member` used) $ command ike "unload-key" [field "id" key]
+
+revokeShared :: Vici.Connection -> ByteString -> IO ()
+revokeShared ike name = do
+  shared <- Vici.values "keys" <$> Vici.request ike "get-shared" []
+  when (name `elem` shared) $ command ike "unload-shared" [field "id" name]
+
+readCertificates :: FilePath -> IO [PEM]
+readCertificates path = do
+  certificates <- either fail pure . pemParseBS =<< readRegularFile path
+  let chain = filter ((== "CERTIFICATE") . pemName) certificates
+  forM_ chain $ \pem -> either fail (const (pure ())) (decodeSignedCertificate (pemContent pem))
+  pure chain
+
+publicKey :: [String] -> ByteString -> IO ByteString
+publicKey args input = do
+  (status, output, _) <- filterBytes "openssl" args input
+  unless (status == ExitSuccess) $ fail "Could not extract IKE public key"
+  pure output
+
+loadCredentials :: Site -> Vici.Connection -> IO (Vici.Message, Vici.Message, Maybe ByteString)
+loadCredentials site ike = case credentials site of
+  PSK path -> do
+    secret <- stripSuffix "\r" . stripSuffix "\n" <$> readRegularFile path
+    when (BS.null secret) $ fail "The site PSK is empty"
+    command ike "load-shared"
+      [field "id" (connectionName site), field "type" "IKE", field "data" secret, textList "owners" [remoteId site]]
+    pure ([field "auth" "psk"], [field "auth" "psk"], Nothing)
+  Certificate certPath keyPath caPath -> do
+    chain <- readCertificates certPath
+    cas <- readCertificates caPath
+    case (chain, cas) of
+      (leaf : intermediates, _ : _) -> do
+        key <- readRegularFile keyPath
+        certified <- publicKey ["x509", "-pubkey", "-noout"] (pemWriteBS leaf)
+        actual <- publicKey ["pkey", "-pubout", "-passin", "pass:"] key
+        unless (certified == actual) $ fail "The local IKE certificate and private key do not match"
+        forM_ (intermediates ++ cas) $ \ca ->
+          command ike "load-cert" [field "type" "X509", field "flag" "CA", field "data" (pemContent ca)]
+        response <- Vici.request ike "load-key" [field "type" "any", field "data" key]
+        keyId <- maybe (fail "VICI did not return an ID for the loaded key") pure (Vici.atom "id" response)
+        -- Per-connection trust still applies when sites share the daemon.
+        pure
+          ( [field "auth" "pubkey", ("certs", Vici.Items [pemContent leaf])],
+            [field "auth" "pubkey", ("cacerts", Vici.Items (map pemContent cas))],
+            Just keyId
+          )
+      _ -> fail "Both the local certificate and trusted CA bundle must be nonempty"
+  where
+    stripSuffix suffix value = fromMaybe value (BS.stripSuffix suffix value)
+
+load :: Site -> Vici.Connection -> IO ()
+load site ike = withCredentialLock (install `finally` discardUnusedKeys ike)
+  where
+    name = connectionName site
+    install = do
+      (localAuth, remoteAuth, keyId) <- loadCredentials site ike
+      let start = if initiate site then "start" else "none"
+          encapsulation = if forceEncapsulation site then "yes" else "no"
+          seconds key = field key . encodeUtf8
+          idField = field "id" . encodeUtf8
+          sameFamily = T.isInfixOf ":"
+          remotes = case localAddress site of
+            Nothing -> remoteAddresses site
+            Just address -> filter ((== sameFamily address) . sameFamily) (remoteAddresses site)
+          child =
+            [ textList "local_ts" (localSubnets site),
+              textList "remote_ts" (remoteSubnets site),
+              field "if_id_in" (BC.pack (interfaceId site)),
+              field "if_id_out" (BC.pack (interfaceId site)),
+              seconds "rekey_time" (childRekeyTime site),
+              field "start_action" start,
+              field "close_action" start,
+              field "dpd_action" (if initiate site then "restart" else "clear")
+            ] ++ optionalList "esp_proposals" (espProposals site)
+          connection =
+            [ field "version" "2",
+              field "mobike" "no",
+              field "keyingtries" "0",
+              field "encap" encapsulation,
+              textList "local_addrs" [fromMaybe "%any" (localAddress site)],
+              textList "remote_addrs" remotes,
+              seconds "rekey_time" (ikeRekeyTime site),
+              seconds "dpd_delay" (dpdDelay site),
+              ("local", Vici.Section (idField (localId site) : localAuth)),
+              ("remote", Vici.Section (idField (remoteId site) : remoteAuth)),
+              ("children", Vici.Section [(name, Vici.Section child)])
+            ] ++ optionalList "proposals" (ikeProposals site)
+          keyFile = siteFile site "key-id"
+      command ike "load-conn" [(name, Vici.Section connection)]
+      case keyId of
+        Nothing -> removeIfExists keyFile
+        Just key -> do
+          file <- privateFile keyFile
+          write Atomic Nothing file key
+          revokeShared ike name
+
+listSAs :: Vici.Connection -> Vici.Message -> IO [Vici.Message]
+listSAs ike = Vici.stream ike "list-sas" "list-sa"
+
+unload :: Site -> Vici.Connection -> IO ()
+unload site ike = withCredentialLock (withdraw `finally` revoke)
+  where
+    name = connectionName site
+    withdraw = do
+      conns <- Vici.values "conns" <$> Vici.request ike "get-conns" []
+      when (name `elem` conns) $ command ike "unload-conn" [field "name" name]
+      sas <- listSAs ike [field "ike" name]
+      forM_ sas $ \sa -> do
+        unique <- maybe (fail "VICI did not return an IKE SA identifier") pure (Vici.atom "uniqueid" (Vici.entries name sa))
+        let selector = field "ike-id" unique
+        -- A powered-down peer cannot acknowledge a DELETE. A failed
+        -- termination is harmless only if unloading already removed the SA.
+        (Vici.stream ike "terminate" "control-log" [selector, field "force" "yes"] >> pure ())
+          `catch` \(err :: Vici.Rejected) -> do
+            remaining <- listSAs ike [selector]
+            unless (null remaining) $ throwIO err
+    revoke = revokeShared ike name `finally` do
+      removeIfExists (siteFile site "key-id")
+      discardUnusedKeys ike
+
+owned :: Site -> Link -> Bool
+owned site link =
+  kind link == Just "xfrm"
+    && case parseMaybe (.: "if_id") (info link) of
+      Just (String value) -> readMaybe (T.unpack value) == expected
+      Just (Number value) -> maybe False ((== value) . fromInteger) expected
+      _ -> False
+  where
+    expected = readMaybe (interfaceId site) :: Maybe Integer
+
+gatewayLink :: Site -> Bool -> IO ()
+gatewayLink site remove = do
+  entry <- optionalFile (getSymbolicLinkStatus published)
+  available <- case entry of
+    Just status | isSymbolicLink status -> do
+      target <- getSymbolicLinkTarget published
+      if target == pin then doesPathExist pin else pure False
+    _ -> pure False
+  unless (available || remove) $ fail ("Missing namespace for " ++ name)
+  inside <- if available then find ((== xfrm) . interfaceName) <$> links ns else pure Nothing
+  outside <- find ((== staging) . interfaceName) <$> links []
+  forM_ (catMaybes [inside, outside]) $ \link ->
+    unless (owned site link) $ fail ("Refusing to change unrelated interface " ++ interfaceName link)
+  if remove
+    then do
+      forM_ inside $ \_ -> inMesh ["link", "del", "dev", xfrm]
+      forM_ outside $ \_ -> ip ["link", "del", "dev", staging]
+    else do
+      networks <- S.fromList <$> traverse (\prefix -> maybe (fail "Invalid remote subnet") pure (parsePrefix prefix)) (remoteSubnets site)
+      forM_ networks $ \prefix -> guardRoute "replace" prefix
+      case inside of
+        Just _ -> pure ()
+        Nothing -> do
+          when (null outside) $ ip ["link", "add", "name", staging, "type", "xfrm", "if_id", interfaceId site]
+          ip ["link", "set", "dev", staging, "netns", namespace, "name", xfrm]
+      inMesh ["link", "set", "dev", xfrm, "up"]
+      forM_ networks $ \prefix ->
+        inMesh [family prefix, "route", "replace", show prefix, "dev", xfrm, "metric", "50", "proto", protocol]
+      -- Leave the reject routes in place on stop. On reconfiguration,
+      -- retire only the prefixes withdrawn from this namespace.
+      installed <- routes ns "unreachable" protocol guardMetric
+      forM_ installed $ \(prefix, _) ->
+        unless (prefix `S.member` networks) $ guardRoute "del" prefix
+  where
+    name = siteName site
+    namespace = "idr-mesh-" ++ name
+    staging = "ix" ++ drop 2 (interfaceId site)
+    pin = "/run/idr-mesh-netns" </> name </> "namespace"
+    published = "/run/netns" </> namespace
+    ns = ["-n", namespace]
+    inMesh args = ip (ns ++ args)
+    guardRoute op prefix =
+      inMesh [family prefix, "route", op, "unreachable", show prefix, "metric", show guardMetric, "proto", protocol]
+
+clearKernel :: Site -> IO ()
+clearKernel site = callChild "idr-ipsec-clear-xfrm" [interfaceId site]
+
+runSite :: Site -> IO ()
+runSite site = do
+  removeIfExists ready
+  Vici.withConnection $ \ike -> do
+    -- A killed daemon can lose its VICI inventory before its ESP SAs expire.
+    unload site ike
+    clearKernel site
+    gatewayLink site False
+    load site ike
+    forever $ do
+      sas <- listSAs ike [field "ike" name]
+      let children = [child | sa <- sas, (_, Vici.Section child) <- Vici.entries "child-sas" (Vici.entries name sa)]
+      if any installed children then touch ready else removeIfExists ready
+      threadDelay 1000000
+  where
+    ready = siteFile site "ready"
+    name = connectionName site
+    installed child = Vici.atom "state" child == Just "INSTALLED" && Vici.atom "name" child == Just name
+
+run :: String -> FilePath -> IO ()
+run "identities" profile = Identity.validate profile
+run action profile = do
+  site <- readProfile profile
+  case action of
+    "run" -> runSite site
+    "reload" -> Vici.withConnection (load site)
+    "stop" -> do
+      removeIfExists (siteFile site "ready")
+      gatewayLink site True `finally`
+        (Vici.withConnectionIfAvailable (unload site) `finally` clearKernel site)
+    _ -> fail ("Unknown IPsec VPN action " ++ action)

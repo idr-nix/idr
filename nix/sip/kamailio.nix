@@ -18,5 +18,5 @@
 kamailio.overrideAttrs (previous: {
   modules = previous.modules ++ ["jwt" "websocket" "jansson" "db_redis" "ndb_redis"];
   buildInputs = previous.buildInputs ++ [hiredis jansson libjwt libunistring];
-  patches = (previous.patches or []) ++ [./kamailio-tls-server-name.patch ./kamailio-redis-timeout.patch ./kamailio-sipdump-drop.patch];
+  patches = (previous.patches or []) ++ [./kamailio-tls-server-name.patch ./kamailio-redis-timeout.patch ./kamailio-sipdump-drop.patch ./kamailio-topoh-ipv6.patch];
 })

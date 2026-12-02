@@ -52,7 +52,7 @@ import IDR.Mesh.Common qualified as Common
 import IDR.Mesh.Desired qualified as D
 import IDR.Mesh.Dns qualified as Dns
 import IDR.Mesh.Effects
-import IDR.Mesh.Identity (InstanceId, ServiceId, serviceIdText)
+import IDR.Mesh.Identity (InstanceId, ServiceId, serviceIdText, singletonInstance)
 import IDR.Mesh.Inventory qualified as Inventory
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.Netd
@@ -63,6 +63,7 @@ import IDR.Mesh.PSK.Keys (keys)
 import IDR.Mesh.PeerData (Settings (settingsId, settingsPrefix))
 import IDR.Mesh.Sharing (sharedDirectory)
 import IDR.Mesh.Sharing qualified as Sharing
+import IDR.Mesh.Singleton qualified as Singleton
 import IDR.Mesh.SocketActivation (requireSocket, withActivatedSockets)
 import Network.Socket
   ( Family (AF_UNIX),
@@ -78,6 +79,7 @@ import System.Directory (createDirectoryIfMissing, doesFileExist, removePathForc
 import System.FilePath (dropExtension, takeExtension, (</>))
 import System.Posix.Files (setFileMode)
 import System.Posix.Signals (Handler (Catch), installHandler, sigTERM)
+import System.Posix.User (getUserEntryForName, userID)
 import System.Timeout (timeout)
 
 -- The inclusive WireGuard port range.
@@ -187,9 +189,17 @@ answer n conn = do
   reply <- case eitherDecodeStrict' <$> received of
     Nothing -> pure (Failed "Timed out reading a netd request")
     Just (Left err) -> pure (Failed ("Invalid netd request: " ++ err))
-    Just (Right r)
-      | uid /= Just 0 && not (unprivileged r) -> pure (Failed "Netd request not permitted")
-      | otherwise -> either (Failed . describe) (const Done) <$> trySync (perform n r)
+    Just (Right r) -> do
+      -- The socket group includes mesh operators. Only the agent that holds
+      -- the etcd credentials may open an elected workload's packet paths.
+      allowed <- case r of
+        Fence {} | uid /= Just 0 -> do
+          agent <- liftIO (Common.trySync (getUserEntryForName "idr-mesh-agent"))
+          pure (either (const False) (\entry -> Just (fromIntegral (userID entry)) == uid) agent)
+        _ -> pure (uid == Just 0 || unprivileged r)
+      if allowed
+        then either (Failed . describe) (const Done) <$> trySync (perform n r)
+        else pure (Failed "Netd request not permitted")
   case reply of
     Failed message -> logLine message
     Done -> pure ()
@@ -210,6 +220,19 @@ perform n = \case
   Started ns -> locked (NS.serviceName ns) (startedWith ns)
   Report ns name fingerprints -> locked (NS.serviceName ns) (reportOwn ns name fingerprints)
   Leases ns prefix service leases -> locked (NS.serviceName ns) (liftIO (inventoryEntry ns >>= \entry -> Shared.describeLeases (NS.serviceName ns) entry (prefix, service) leases))
+  Fence ns prefix service key generation end -> case end of
+    Nothing -> do
+      members <- locked (NS.serviceName ns) (liftIO (Singleton.surrender ns generation))
+      liftIO (Singleton.awaitStop members)
+    Just until' -> locked (NS.serviceName ns) . liftIO $ do
+      entry <- inventoryEntry ns
+      current <- readStatus (NS.serviceName ns)
+      unless (Inventory.id entry == service && Inventory.ipv6Prefix entry == prefix && (publicKey <$> current) == Just key) $
+        fail "Singleton grant for a different workload identity"
+      case Inventory.singleton entry of
+        Just cfg -> Singleton.grant ns entry cfg generation until'
+        Nothing -> fail "Workload is not a singleton candidate"
+  Expire ns -> locked (NS.serviceName ns) (liftIO (Singleton.expire ns))
 
 -- Work on one workload never overlaps. It starts by writing the workload's
 -- pending key stores. Work that reads them fails while they cannot be
@@ -305,8 +328,10 @@ up ns = do
   configured <- liftIO (readJson (Apply.settings (paths ns)))
   let service = settingsId configured
   registered <- liftIO (readState instanceVersion (instanceFile ns))
+  inventory <- liftIO Inventory.readInventory
+  let candidate = Map.lookup (NS.serviceName ns) (Inventory.services inventory) >>= Inventory.singleton
   case registered of
-    Just (owner, ident) | owner == service -> address ns configured ident
+    Just (owner, ident) | owner == service && ident /= singletonInstance && not (isJust candidate) -> address ns configured ident
     Just _ -> liftIO (mapM_ removeIfExists [instanceFile ns, desiredFile ns])
     Nothing -> pure ()
   -- Up is not ordered after the secrets, so it keeps the last readable keys.
@@ -318,6 +343,8 @@ up ns = do
 -- the removed key, so the next Up waits for the agent's desired state.
 down :: (Server es) => NS.Workload -> Eff es ()
 down ns = do
+  closed <- liftIO (Common.trySync (Singleton.withdraw ns))
+  either (logLine . ("Closing singleton during namespace removal: " ++) . describe) pure closed
   liftIO $ do
     removeIfExists (statusFile (NS.serviceName ns))
     Netns.remove ns

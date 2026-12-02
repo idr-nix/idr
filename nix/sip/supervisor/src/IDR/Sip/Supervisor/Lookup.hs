@@ -125,10 +125,10 @@ holds name = do
     Nothing -> False
 
 -- The user of the address that an account registers. It is secret, as only
--- the provider learns it, and differs between machines.
-registeredUser :: Paths -> Text -> IO Text
-registeredUser at name = do
-  secret <- key at "registration"
+-- the provider learns it. Candidates of a recoverable gateway use the same one.
+registeredUser :: Paths -> Bool -> Text -> IO Text
+registeredUser at recoverable name = do
+  secret <- key at recoverable "registration"
   pure (T.take 16 (sha256 (TE.encodeUtf8 (secret <> ":" <> name))))
 
 data Target = Target {targetAddress :: Text, targetPort :: Int} deriving (Eq)

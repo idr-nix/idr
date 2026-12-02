@@ -1,5 +1,5 @@
 top: {lib, ...}: {
-  imports = top.idr-lib.importApplyAll top [./checks/gateway.nix ./checks/trunks.nix ./checks/media.nix ./checks/records.nix];
+  imports = top.idr-lib.importApplyAll top [./checks/gateway.nix ./checks/trunks.nix ./checks/media.nix ./checks/private.nix ./checks/call-store.nix ./checks/records.nix];
 
   flake.modules.service = {
     sip = lib.modules.importApply ./app.nix top;
@@ -20,6 +20,8 @@ top: {lib, ...}: {
       - nix/sip/kamailio-sipdump-drop.patch: sipdump writes no message that
         its event route drops, received or sent (its event route ran without
         the context whose drop flag it checks).
+      - nix/sip/kamailio-topoh-ipv6.patch: topoh's per-socket mask encloses
+        IPv6 hosts in brackets in Via, Contact and Record-Route headers.
       - nix/sip/rtpengine-restore.patch: calls restored from Redis keep the
         SRTP indexes of what they send (the commented-out out_srtp_index in
         daemon/redis.c), the SRTP keys of their DTLS handshakes instead of

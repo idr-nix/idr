@@ -121,6 +121,50 @@ top: {
       proto = "tcp";
       port = relayPorts;
     };
+  privateRelay = cfg.relay == "private";
+  privateListenerEntries = lib.optionals cfg.privateListeners listenerEntries;
+  privateRelayEntries = lib.optionals (privateRelay && !(set "stun-only")) (lib.filter (entry: entry.proto != "udp" || !(set "no-udp-relay")) relayEntries);
+  ip = import ../ipsec/addresses.nix {inherit lib;};
+  privateAllowed = map (network: let bounds = ip.bounds network; in "${bounds.first}-${bounds.last}") cfg.privatePeers;
+  deniedAll = ["0.0.0.0-255.255.255.255" "::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"];
+  privateFamilies = lib.filter (family: family.addresses != []) (map (family: let
+    matches = address: (lib.hasInfix ":" address) == (family == "ip6");
+  in {
+    inherit family;
+    addresses = lib.filter matches cfg.privateAddresses;
+    peers = lib.filter matches cfg.privatePeers;
+  }) ["ip" "ip6"]);
+  nftPorts = port:
+    if lib.isInt port
+    then toString port
+    else "${toString port.from}-${toString port.to}";
+  nftSet = values: "{ ${lib.concatStringsSep ", " values} }";
+  nftChain = name: rules: ''
+    chain ${name} {
+      ${lib.concatStringsSep "\n  " rules}
+    }
+  '';
+  # The private side may use the configured listener and relay ports. Match
+  # the original listener port after the switch DNATs it to a generation.
+  privateFirewall =
+    nftChain "input" (["type filter hook input priority filter; policy accept;" ''iifname "lo" accept'']
+      ++ map (net: "${net.family} daddr ${nftSet net.addresses} jump input_${net.family}") privateFamilies)
+    + lib.concatMapStrings (net:
+      nftChain "input_${net.family}" (
+        lib.concatMap (peer: map (entry: "${net.family} saddr ${peer} ${entry.proto} dport ${nftPorts entry.port} accept") privateRelayEntries) net.peers
+        ++ map (entry: "${entry.proto} dport ${nftPorts entry.port} drop") privateRelayEntries
+        ++ ["ct state established,related accept"]
+        # A relay sending first over an IPv6 LAN needs on-link Neighbor Discovery.
+        ++ lib.optional (net.family == "ip6") "ip6 hoplimit 255 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept"
+        ++ map (entry: "meta l4proto ${entry.proto} ct original proto-dst ${nftPorts entry.port} accept") privateListenerEntries
+        ++ ["drop"]
+      ))
+    privateFamilies
+    + lib.optionalString privateRelay (
+      nftChain "output" (["type filter hook output priority filter; policy accept;"]
+        ++ lib.concatMap (net: map (entry: "${net.family} saddr ${nftSet net.addresses} ${entry.proto} sport ${nftPorts entry.port} jump relay_${net.family}") privateRelayEntries) privateFamilies)
+      + lib.concatMapStrings (net: nftChain "relay_${net.family}" (map (peer: "${net.family} daddr ${peer} return") net.peers ++ ["drop"])) privateFamilies
+    );
   slotWidth = 8;
   slotRange = {
     inherit (cfg.slotPorts) from;
@@ -211,7 +255,7 @@ top: {
     };
 
   data = {
-    inherit (cfg) relay slots drainLimit;
+    inherit (cfg) relay slots drainLimit privateAddresses privateListeners;
     inherit listeners relayPorts tcpRelays;
     public = cfg.public.enable;
     slotPorts = cfg.slotPorts.from;
@@ -257,15 +301,20 @@ in {
     };
 
     relay = mkOption {
-      type = types.enum ["internet" "mesh"];
-      default = "internet";
+      type = types.enum ["internet" "mesh" "private"];
+      default =
+        if cfg.privateAddresses == []
+        then "internet"
+        else "private";
+      defaultText = "private when privateAddresses are set, otherwise internet";
       description = ''
         Where the gateway's relays are. With `"internet"`, on the host's public
         addresses, for peers on the internet: clients there, and mesh
         services that allocate over the mesh. With `"mesh"`, on the gateway's mesh
         address, for clients on the internet that reach the mesh services of
-        `relayTo`; allocations without an address family are IPv6 then. An
-        installation that needs both runs two gateways.
+        `relayTo`; allocations without an address family are IPv6 then.
+        With `"private"`, on the workload's `privateAddresses`, for
+        the networks in `privatePeers`. Each gateway has one relay mode.
       '';
     };
 
@@ -281,11 +330,36 @@ in {
       '';
     };
 
+    privateAddresses = mkOption {
+      type = types.listOf (types.addCheck types.str ip.isUnicast);
+      default = [];
+      example = ["10.80.0.10" "fdad:40::10"];
+      description = "Assigned addresses of this workload on the private network, such as its IPsec attachment addresses. Give bare IPv4 or IPv6 addresses.";
+    };
+    privateListeners = mkOption {
+      type = types.bool;
+      default = cfg.privateAddresses != [];
+      defaultText = "true when privateAddresses are set";
+      description = "Whether clients on the private network can allocate at privateAddresses.";
+    };
+    privatePeers = mkOption {
+      type = types.listOf (types.addCheck types.str ip.isNetwork);
+      default = [];
+      example = ["10.81.2.0/24" "fdad:41::42"];
+      description = "Addresses or CIDRs whose media may use a private relay. Each needs a privateAddresses entry of its address family.";
+    };
+    ipsecRules = mkOption {
+      readOnly = true;
+      type = types.attrsOf (types.listOf types.attrs);
+      description = "IPsec attachment rules for the private listeners and relays, derived from their ports and protocols.";
+    };
+
     public = {
       enable = mkOption {
         type = types.bool;
-        default = true;
-        description = "Whether the host's addresses forward the listening ports to the gateway. Without, only mesh peers reach it.";
+        default = cfg.privateAddresses == [];
+        defaultText = "true when privateAddresses are empty";
+        description = "Whether the host's addresses forward the listening ports to the gateway.";
       };
       sources = mkOption {
         type = types.listOf types.nonEmptyStr;
@@ -461,6 +535,26 @@ in {
         message = "idr.coturn.relayTo needs relay = \"mesh\".";
       }
       {
+        assertion = (privateRelay || cfg.privateListeners) == (cfg.privateAddresses != []);
+        message = "A private coturn listener or relay needs assigned privateAddresses, and privateAddresses need a listener or relay.";
+      }
+      {
+        assertion = lib.allUnique (map ip.normalized cfg.privateAddresses);
+        message = "Addresses in idr.coturn.privateAddresses must be distinct.";
+      }
+      {
+        assertion = (privateRelay || cfg.privatePeers == []) && (!privateRelay || set "stun-only" || cfg.privatePeers != []);
+        message = "A private coturn relay needs its allowed privatePeers, and privatePeers need a private relay.";
+      }
+      {
+        assertion = lib.all (peer: lib.any (addr: (lib.hasInfix ":" peer) == (lib.hasInfix ":" addr)) cfg.privateAddresses) cfg.privatePeers;
+        message = "Each family of idr.coturn.privatePeers needs an address of its family in privateAddresses.";
+      }
+      {
+        assertion = !privateRelay || (settings.allowed-peer-ip == privateAllowed && settings.denied-peer-ip == deniedAll);
+        message = "Use idr.coturn.privatePeers for the address ranges that a private relay grants permissions to.";
+      }
+      {
         assertion = lib.all (id: mesh.peers.${id}.psk != null && mesh.peers.${id}.etcd == null) cfg.relayTo;
         message = "Each service of idr.coturn.relayTo must be a peer in idr.mesh.peers of the gateway's own cluster.";
       }
@@ -523,12 +617,26 @@ in {
         allocation-default-address-family = lib.mkDefault "ipv6";
         # Only the services of relayTo, whose ranges coturn allows although
         # they are unique-local.
-        denied-peer-ip = lib.mkDefault ["0.0.0.0-255.255.255.255" "::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"];
+        denied-peer-ip = lib.mkDefault deniedAll;
         allowed-peer-ip = map meshRange cfg.relayTo;
+      })
+      (lib.mkIf privateRelay {
+        allowed-peer-ip = lib.mkDefault privateAllowed;
+        denied-peer-ip = lib.mkDefault deniedAll;
+      })
+      (lib.mkIf (privateRelay && !lib.any (addr: !(lib.hasInfix ":" addr)) cfg.privateAddresses) {
+        allocation-default-address-family = lib.mkDefault "ipv6";
       })
     ];
 
+    idr.coturn.ipsecRules = {
+      inbound = privateListenerEntries ++ privateRelayEntries;
+      outbound = [];
+      outboundLocal = lib.filter (entry: entry.proto == "udp") privateListenerEntries ++ privateRelayEntries;
+    };
+
     idr.mesh = {
+      nftables.tables.coturn_private = lib.mkIf (cfg.privateAddresses != []) {content = privateFirewall;};
       # Every peer may use the gateway over the mesh, as a client.
       firewall.input = ''
         meta l4proto { tcp, udp } ct original proto-dst { ${lib.concatMapStringsSep ", " toString listenerPorts} } accept

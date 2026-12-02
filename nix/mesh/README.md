@@ -420,6 +420,39 @@ Programs that do not start without an IPv4 interface run with
 `idr.mesh.ipv4Placeholder = true`, which gives the workload the address
 `192.0.0.8` on an interface of its own. Nothing is reachable through it.
 
+### A single active instance
+
+Set `idr.mesh.singleton.enable = true` on each candidate. Use the same
+cluster, service ID and peers on every machine. The elected machine holds
+an etcd lease and starts the main service and its `idr.mesh.units`. Peers
+use one IPv6 address ending in `ffff:ffff`. On takeover they learn the new
+owner's endpoint and WireGuard key. Nix modules can read the address from
+`idr.mesh.singleton.address`.
+
+Set `idr.mesh.etcd.<cluster>.leaseTTLSeconds` to at least 10. The owner
+requests the smaller of that value and 15 seconds. A standby needs an
+etcd quorum and can take over once the granted lease expires or the owner
+releases it. Each lease confirmation permits traffic for up to six seconds,
+bounded by the lease deadline. If the agent stalls, the kernel blocks traffic
+crossing the workload's network namespace and the gateway's declared IKE/ESP flows.
+A clean handover closes these paths and waits briefly for the member units
+to stop. If a stop fails or takes longer, the old lease expires.
+
+To start and stop additional host services with the owner, list their names
+without `.service` in `idr.mesh.singleton.units`. Host resources outside
+the fenced packet paths need their own mechanism for enforcing ownership
+when a machine or stop hook stalls. For a health check, point
+`idr.mesh.singleton.readyFile` at a file the workload maintains under
+`/run`. Set `readyMaxAgeSeconds` for a file the workload refreshes. If the
+file stays missing or stale for `healthTimeoutSeconds` (45 by default),
+the owner yields. IPsec gateways also block IKE and ESP on their inactive
+public endpoints. [IPsec gateways](../ipsec/README.md)
+
+Check ownership with `systemctl is-active idr-mesh-active@<service>.target`.
+A standby keeps its namespace ready. To take a candidate out of rotation
+for maintenance, stop `idr-mesh-netns@<service>.service`. Start it again
+when the machine can serve.
+
 ### Monitoring
 
 Run `idr-mesh status` as root to print each workload's mesh state as JSON.

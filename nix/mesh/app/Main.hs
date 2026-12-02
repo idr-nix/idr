@@ -16,6 +16,7 @@ import IDR.Mesh.Netd.Server qualified as Server
 import IDR.Mesh.Netd.Shared qualified as Shared
 import IDR.Mesh.Port (parsePort)
 import IDR.Mesh.Publish qualified as Publish
+import IDR.Mesh.Singleton qualified as Singleton
 import IDR.Mesh.Status qualified as Status
 import Options.Applicative
 
@@ -33,6 +34,8 @@ commands =
       subcommand "netd" "Serve privileged mesh requests on the activated socket" $
         Server.serve <$> netd,
       subcommand "ctl" "Send a request to idr-mesh netd" ctl,
+      subcommand "singleton-monitor" "Stop an active workload when its registration expires" $
+        Singleton.monitor <$> readArg "SERVICE" NS.parseService,
       subcommand "status" "Print each workload's mesh state as JSON; needs root" (pure Status.printStatus),
       subcommand "metrics" "Write mesh metrics for node-exporter's textfile collector; needs root" $
         Status.writeMetrics <$> arg "FILE",

@@ -7,6 +7,7 @@ top: {lib, ...}: {
     ./checks/lifecycle.nix
     ./checks/psk.nix
     ./checks/publish.nix
+    ./checks/singleton.nix
     ./checks/transport.nix
   ];
 

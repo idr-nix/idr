@@ -76,6 +76,25 @@ top: {lib, ...}: {
       };
     };
     turn = meshGateway.system.services.turn;
+    privateGateway = settings: (evaluate {turn = gateway ({settings.no-auth = true;} // settings);}).system.services.turn;
+    private = privateGateway {
+      privateAddresses = ["10.80.0.10" "fdad:40::10"];
+      privatePeers = ["10.81.2.0/24" "fdad:41::42"];
+      settings = {
+        realm = "turn.example.com";
+        lt-cred-mech = true;
+        no-tcp-relay = true;
+      };
+    };
+    onlyListener = privateGateway {
+      relay = "mesh";
+      privateAddresses = ["10.80.0.10"];
+    };
+    onlyRelay = privateGateway {
+      privateAddresses = ["fdad:40::10"];
+      privatePeers = ["fdad:41::/64"];
+      privateListeners = false;
+    };
     refusing = failed (evaluate {
       turn = gateway {
         relayTo = ["555555555555"];
@@ -101,6 +120,17 @@ top: {lib, ...}: {
         };
       };
     });
+    invalidPrivate = failed (evaluate {
+      turn = gateway {
+        relay = "private";
+        privateAddresses = ["10.80.0.10"];
+        privatePeers = ["fdad:41::/64"];
+        settings = {
+          no-auth = true;
+          allowed-peer-ip = "0.0.0.0-255.255.255.255";
+        };
+      };
+    });
   in {
     checks.coturn-evaluation = assert lib.assertMsg (lib.sort lib.lessThan (map (entry: "${entry.proto}/${toString (
           if lib.isInt entry.port
@@ -118,6 +148,20 @@ top: {lib, ...}: {
     assert lib.assertMsg (internet.idr.mesh.internet.enable && lib.all (entry: entry.port.from == 1024) internet.idr.mesh.internet.allow) "An internet gateway's relays reach the internet from port 1024 up.";
     assert lib.assertMsg (lib.elem "192.168.0.0-192.168.255.255" internet.idr.coturn.settings.denied-peer-ip) "An internet gateway denies private peers by default.";
     assert lib.assertMsg (turn.idr.mesh.publish == [] && !turn.idr.mesh.internet.enable) "A mesh gateway without public listeners publishes nothing and has no internet.";
+    assert lib.assertMsg (private.idr.coturn.relay == "private" && private.idr.mesh.publish == [] && !private.idr.mesh.internet.enable) "The private gateway binds its attachment without publishing on the host.";
+    assert lib.assertMsg (private.idr.coturn.settings.allowed-peer-ip == ["10.81.2.0-10.81.2.255" "fdad:41:0:0:0:0:0:42-fdad:41:0:0:0:0:0:42"]) "Private peers include the entire IPv4 CIDR and the single permitted IPv6 endpoint.";
+    assert lib.assertMsg (map (entry: entry.port) onlyListener.idr.coturn.ipsecRules.inbound == [3478 3478]) "A private listener with mesh relays opens only listener ports on its attachment.";
+    assert lib.assertMsg (lib.all (entry:
+        entry.port
+        == {
+          from = 20000;
+          to = 29999;
+        })
+      onlyRelay.idr.coturn.ipsecRules.inbound
+      && lib.length onlyRelay.idr.coturn.ipsecRules.inbound == 2
+      && onlyRelay.idr.coturn.settings.allocation-default-address-family == "ipv6") "A private IPv6 relay with mesh-only listeners opens its relay range on the attachment.";
+    assert lib.assertMsg (lib.length private.idr.coturn.ipsecRules.inbound == 3 && lib.length private.idr.coturn.ipsecRules.outboundLocal == 2 && lib.all (entry: entry.proto == "udp") private.idr.coturn.ipsecRules.outboundLocal && private.idr.coturn.ipsecRules.outbound == []) "A private UDP relay permits outbound traffic from its own listener and relay range.";
+    assert lib.assertMsg (lib.all (fragment: lib.any (lib.hasInfix fragment) invalidPrivate) ["Each family" "Use idr.coturn.privatePeers"]) "The private relay refuses unavailable address families and conflicting peer rules.";
     assert lib.assertMsg (turn.idr.coturn.settings.allowed-peer-ip == ["fd5a:1c3e:9b27:5555:5555:5555::-fd5a:1c3e:9b27:5555:5555:5555:ffff:ffff"]) "A mesh gateway allows the ranges of relayTo.";
     assert lib.assertMsg (turn.idr.mesh.peers."555555555555".inbound
       == [

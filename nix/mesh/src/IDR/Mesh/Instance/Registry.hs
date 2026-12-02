@@ -5,11 +5,12 @@
 module IDR.Mesh.Instance.Registry (Claim (..), claim, publishPending) where
 
 import Control.Monad (forM_, guard, mfilter, void, when)
-import Data.Aeson (decodeStrict', toJSON, withObject, (.:))
+import Data.Aeson (decodeStrict', encode, toJSON, withObject, (.:))
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.ByteString.Lazy qualified as BL
 import Data.Int (Int64)
 import Data.Maybe (isJust)
 import Data.Text (Text)
@@ -62,16 +63,19 @@ claim ::
   Seconds ->
   FilePath ->
   FilePath ->
+  Bool ->
   (Peer.InstanceId -> Attempt) ->
   ByteString ->
   IO () ->
-  Eff es Claim
-claim leaseTTL journal idFile identity value checkSelection = do
+  Eff es (Maybe Claim)
+claim leaseTTL journal idFile singleton identity value checkSelection = do
   saved <- liftIO (savedInstanceId idFile)
-  maybe allocate pure (mfilter (/= Peer.localInstance) saved) >>= tryClaim (128 :: Int)
+  let ordinary ident = ident /= Peer.localInstance && ident /= Peer.singletonInstance
+  ident <- if singleton then pure Peer.singletonInstance else maybe allocate pure (mfilter ordinary saved)
+  tryClaim (128 :: Int) ident
   where
     allocate = liftIO $ do
-      ident <- Peer.instanceIdFromWord32 <$> randomRIO (1, maxBound)
+      ident <- Peer.instanceIdFromWord32 <$> randomRIO (1, maxBound - 1)
       durableWrite Nothing idFile (encodeState instanceIdVersion ident)
       pure ident
 
@@ -83,10 +87,10 @@ claim leaseTTL journal idFile identity value checkSelection = do
       (_, (current, retired)) <- readSnapshot (slots attempt)
       ours <- ownedByUs attempt current
       if not ours
-        then allocate >>= tryClaim (remaining - 1)
+        then if singleton then pure Nothing else allocate >>= tryClaim (remaining - 1)
         else do
           result <- write attempt (ownership attempt current) retired
-          maybe (tryClaim (remaining - 1) ident) pure result
+          if singleton then pure result else maybe (tryClaim (remaining - 1) ident) (pure . Just) result
 
     -- After a reboot the slot can still hold this registrar's previous key
     -- until that lease expires. Its journal entry proves the slot is ours.
@@ -100,14 +104,17 @@ claim leaseTTL journal idFile identity value checkSelection = do
     write attempt observed retired = do
       let key = registrationKey attempt
           marker = markerKey attempt
+          -- This separate lease key outlives early retirement of a discovery
+          -- record. Only a fenced owner can surrender it before expiry.
+          owner = Peer.servicePrefix (meshPrefix attempt) (serviceId attempt) <> "singleton"
       cluster <- clusterId
       liftIO (remember journal cluster attempt)
       lease' <- grant (secondsValue leaseTTL)
       liftIO checkSelection `onException` revoke lease'
       result <-
         transaction
-          [unchanged key observed, unchangedEntry marker retired]
-          [E.Put key value (Just (E.leaseId lease')), E.Delete marker]
+          ([unchanged key observed, unchangedEntry marker retired] ++ [E.Missing owner | singleton])
+          ([E.Put key value (Just (E.leaseId lease')), E.Delete marker] ++ [E.Put owner (BL.toStrict (encode (publicKey attempt))) (Just (E.leaseId lease')) | singleton])
       case result of
         Just revision -> do
           -- The retirement lease held only the marker this claim deleted.

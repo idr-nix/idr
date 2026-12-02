@@ -1,7 +1,7 @@
 ## SIP gateways
 
 A SIP gateway connects applications on the [service mesh](../mesh/README.md)
-to SIP trunks and to phones on the internet. The gateway runs Kamailio for SIP
+to SIP trunks and phones on public or private networks. The gateway runs Kamailio for SIP
 signaling and rtpengine for media relay in a single mesh workload.
 The application and the phone or trunk can use different SIP transports,
 media encryption settings and IP versions. When needed, rtpengine can
@@ -222,10 +222,11 @@ top: {...}: {
 
 | Option | Purpose |
 |---|---|
-| `idr.sip.gateway.udp.port`, `idr.sip.gateway.tcp.port` | The gateway listens for public SIP traffic on port `5060` over both UDP and TCP by default. Set either port to `null` to disable that listener. |
-| `idr.sip.gateway.tls.certificates` | Map each gateway certificate’s name to its JSON SOPS file, for example `{"tls-sip" = ./certs.enc.json;}`. Adding a certificate enables public SIP over TLS. Trunks using `"tls"` also require this setting. The gateway verifies the provider’s certificate using the system’s trusted CAs. |
-| `idr.sip.gateway.tls.port` | Public port for SIP over TLS. Defaults to `5061` when at least one gateway certificate is configured. |
-| `idr.sip.gateway.wss.port` | Public port for SIP signaling over secure WebSocket (WSS). Set a port, for example `8443`, to enable the listener. It uses `idr.sip.gateway.tls.certificates`. The default `null` disables it. |
+| `idr.sip.gateway.udp.port`, `idr.sip.gateway.tcp.port` | UDP and TCP signaling ports for phones and trunks. Both default to `5060`. Set either to `null` to disable it. |
+| `idr.sip.gateway.privateAddresses` | Native addresses on the private carrier network, up to one per family. The default `[]` selects the public network. |
+| `idr.sip.gateway.tls.certificates` | Map each gateway certificate’s name to its JSON SOPS file, for example `{"tls-sip" = ./certs.enc.json;}`. Adding a certificate enables SIP over TLS. Trunks using `"tls"` also require this setting. The gateway verifies the provider’s certificate using the system’s trusted CAs. |
+| `idr.sip.gateway.tls.port` | Listener port for SIP over TLS. Defaults to `5061` when at least one gateway certificate is configured. |
+| `idr.sip.gateway.wss.port` | Listener port for SIP signaling over secure WebSocket (WSS). Set a port, for example `8443`, to enable the listener. It uses `idr.sip.gateway.tls.certificates`. The default `null` disables it. |
 | `idr.sip.gateway.mediaPorts.from`, `idr.sip.gateway.mediaPorts.to` | UDP port range the gateway uses to relay media. Defaults to `20000` through `29999`, inclusive. A typical audio call uses four ports, one for RTP and one for RTCP on each side of the call. |
 | `idr.sip.gateway.kamailioPorts.from` | First of 80 consecutive ports Kamailio uses internally. The default range is `64919` through `64998`. Choose a range clear of the gateway’s public SIP and media ports and the mesh SIP ports `5060` and `5061`. Changing this setting restarts Kamailio. |
 | `idr.sip.gateway.transcoding` | Enabled by default. If the caller offers no audio codec both sides accept, rtpengine can convert between supported codecs. Set to `false` to require a common audio codec. Trunks and client groups using `dtmf = "inband"` require transcoding. |
@@ -249,12 +250,12 @@ group’s authentication requirements still apply. If authentication fails
 while the IP is banned, the gateway blocks new emergency calls from that IP for
 the rest of the ban.
 
-The gateway publishes a SIP listener only when at least one trunk or client
+A public gateway publishes a SIP listener only when at least one trunk or client
 group uses its transport. It opens that listener to the combined `sources` of
 those trunks and groups. If any of them leaves `sources` empty, the listener
 is open to every source IP. The UDP media port range is open to every source IP.
 
-At startup, the gateway uses the first public IPv4 address and the first public
+At startup, a public gateway uses the first public IPv4 address and the first public
 IPv6 address that the service mesh reports for the host. If the mesh reports
 only one address family, the gateway uses that family alone.
 
@@ -267,6 +268,45 @@ or receive a `481` response, the gateway sends `BYE` to both sides.
 
 Even with `pings` disabled, the gateway sends `BYE` to both sides if neither
 sends media for one minute. For calls on hold, that timeout is one hour.
+
+### Private carriers
+
+Use separate gateway services and mesh IDs for private and public carriers.
+On the IPsec gateway, take the attachment's port rules from the configured
+private SIP service, `sip`.
+[Configure the IPsec gateway](../ipsec/README.md#configure-the-ipsec-gateway)
+
+```nix
+idr.ipsec.attachments."222222222222" = {
+  addresses = ["100.64.10.1"];
+  inherit (sip.idr.sip.gateway.ipsecRules) inbound outbound outboundLocal;
+};
+```
+
+In the voice application, declare `idr.sip.gateways.customer` with that mesh ID.
+Set the trunk's `host` to the carrier's private IP or a name the gateway can
+resolve. Set its `domain` and permitted `sources` as for a public trunk.
+On the SIP gateway, import the IPsec attachment alongside the application's
+module. Here `ipsec` and `voice` are the IPsec gateway and application services.
+
+```nix
+system.services.private-sip = {config, ...}: {
+  imports = [
+    ipsec.idr.ipsec.attachments."222222222222".module
+    voice.idr.sip.gateways.customer.module
+  ];
+  idr.sip.gateway.privateAddresses = config.idr.ipsecAttachment.addresses;
+};
+```
+
+Kamailio and rtpengine use the private addresses for SIP listeners,
+registration contacts and SDP. An IPv4 carrier can reach an IPv6 mesh
+application. The gateway enforces trunk and client `sources` on the private
+listeners. Its default configuration publishes no host ports and requests
+no internet access.
+
+For bearer-token phones, provide a route to the issuer's HTTPS discovery
+and signing-key endpoints.
 
 ### Records
 
@@ -439,3 +479,56 @@ Replacing or restarting rtpengine interrupts media for active browser calls
 because rtpengine restores the call without its ICE session state. The browser
 stops sending media on the old path 30 seconds after its last successful
 consent check.
+
+### Recover a UDP trunk call on another machine
+
+Run the same private gateway on two machines and one dedicated Valkey call
+store on a third. Both candidates need the same mesh ID, private addresses,
+signaling ports, media range and application configuration.
+
+Set `failover = true` on the IPsec attachment. On both gateway machines,
+add the recovery configuration to the private gateway. Generate one shared
+key with `openssl rand -hex 32` and save it in SOPS. Use a separate
+WireGuard PSK for the store.
+
+```nix
+# In system.services.private-sip on both candidates
+idr.sip.gateway.recovery = {
+  key = {sopsFile = ./sip-recovery.enc.json; key = "key";};
+  store = {
+    id = "c01157a7e001";
+    psk = {sopsFile = ./store-peer.enc.json; key = "psk";};
+  };
+};
+```
+
+Recovery enables single-owner operation and derives keys for topology
+hiding, Digest nonces and registered contacts from the shared secret.
+Drain calls before switching from the gateway's local Valkey or rotating
+the shared key. Existing route headers depend on it.
+
+Import the generated store module on the third machine.
+
+```nix
+# On the call-store machine
+system.services.sip-calls.imports = [
+  top.self.nixosConfigurations.gateway-1.config.system.services.private-sip.idr.sip.gateway.recovery.store.module
+];
+```
+
+The store saves dialogs and media sessions under
+`/var/lib/idr-sip-store-<store-id>`. It listens on mesh TCP port 6379 by
+default. Change it with `recovery.store.port`. A SOPS source supplies
+the peer PSK to both services. For a runtime reference, also set
+`idr.mesh.peers.<gateway-id>.psk` on the store.
+
+The new owner restores the negotiated RTP sockets of confirmed UDP trunk
+calls before accepting new calls. The endpoints and store must stay available,
+and routing and takeover must complete within the 60-second media timeout.
+TCP, TLS and WebSocket peers must reconnect. Browser media also requires ICE
+renegotiation.
+
+The active gateway refreshes `/run/idr-sip-<unit>/ready` while Kamailio can
+reach rtpengine and the store confirms the gateway ID. A store outage can
+lose new call state. A prolonged outage can cause the owner to yield, and
+recovery must then wait for the store.

@@ -40,7 +40,7 @@ import IDR.Common.File (Durability (Atomic), privateFile, readOptionalFile, remo
 import IDR.Common.Log (describe, logLine, trySync)
 import IDR.Coturn.Supervisor.Base
 import IDR.Coturn.Supervisor.Metrics (Exporter, allocations, healthy, scrape)
-import IDR.Coturn.Supervisor.Network (Addresses (..))
+import IDR.Coturn.Supervisor.Network (Addresses (..), listenerAddresses)
 import IDR.Coturn.Supervisor.Settings
 import IDR.Sip.Stored (Stored (..), cached, store, stored)
 import Network.Socket qualified as Socket
@@ -232,8 +232,8 @@ launch context gateway addresses of' text = do
           exported <- healthy (exporter context) (slotPort (slotPorts gateway) of' Prometheus)
           probes <- sequence probes'
           pure (if exported && and probes then Just () else Nothing)
-    host = meshAddress addresses
-    probes' =
+    probes' = concatMap probesAt (listenerAddresses gateway (meshAddress addresses) [])
+    probesAt host =
       [stun host (slotPort (slotPorts gateway) of' Listening) | stunProbe gateway, isJust (udp (listeners gateway))]
         ++ [connects host (slotPort (slotPorts gateway) of' Listening) | isJust (tcp (listeners gateway))]
         ++ [connects host (slotPort (slotPorts gateway) of' TlsListening) | isJust (tls (listeners gateway))]

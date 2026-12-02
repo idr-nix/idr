@@ -14,6 +14,7 @@ module IDR.Mesh.Identity
     parseInstanceId,
     instanceIdFromWord32,
     localInstance,
+    singletonInstance,
     serviceIdText,
     instanceIdText,
     lowerHex,
@@ -82,6 +83,11 @@ instanceIdFromWord32 n = InstanceId (T.justifyRight 8 '0' (T.pack (showHex n "")
 -- No registration claims it.
 localInstance :: InstanceId
 localInstance = instanceIdFromWord32 0
+
+-- Active/standby services use the same address on every candidate. Their
+-- endpoint and public key identify the elected machine to WireGuard.
+singletonInstance :: InstanceId
+singletonInstance = instanceIdFromWord32 maxBound
 
 serviceIdText :: ServiceId -> Text
 serviceIdText (ServiceId t) = t

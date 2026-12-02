@@ -8,6 +8,9 @@ top: {
 }: let
   inherit (lib) mkOption types;
   cfg = config.idr.sip.gateway;
+  private = cfg.privateAddresses != [];
+  ipv6 = lib.hasInfix ":";
+  ipsecTypes = import ../ipsec/options.nix {inherit lib;};
   inherit (systemdPackage.stdenv.hostPlatform) system;
   pkgs = top.inputs.nixpkgs.legacyPackages.${system};
   meshId = config.idr.mesh.id;
@@ -238,6 +241,7 @@ top: {
 
   # What the supervisor turns into Kamailio's tables.
   data = {
+    inherit (cfg) privateAddresses;
     apps =
       lib.mapAttrs (id: app: {
         set = setOf id;
@@ -326,6 +330,7 @@ top: {
     # The gateway's own service, whose instances share registrations.
     id = config.idr.mesh.id;
     replicas = cfg.replicas.psk != null;
+    recovery = cfg.recovery != null;
     inherit (cfg) drainLimit emergencyNumbers;
     # Each Kamailio's CDR files and SIP captures, when the gateway has them.
     cdrs =
@@ -435,6 +440,71 @@ top: {
       port = wssPort;
     }
   ];
+  mediaRule = {
+    proto = "udp";
+    port = cfg.mediaPorts;
+  };
+  trunkDestination = trunk: {
+    proto =
+      if trunk.transport == "udp"
+      then "udp"
+      else "tcp";
+    port =
+      if trunk.port == null
+      then {
+        from = 1;
+        to = 65535;
+      }
+      else trunk.port;
+  };
+  clientDestinations =
+    # Clients over TCP, when the gateway opens a connection to them.
+    lib.optional (lib.any (client:
+      lib.any offers (
+        if client.transports == null
+        then ["tcp" "tls" "wss"]
+        else lib.remove "udp" client.transports
+      )) (lib.attrValues clients)) {
+      proto = "tcp";
+      port = {
+        from = 1024;
+        to = 65535;
+      };
+    }
+    # OpenID providers, for their keys.
+    ++ map (issuer: let
+      # The authority's port, after a bracketed IPv6 address too.
+      authority = builtins.match "https://(\\[[^]]+]|[^]/:[]+)(:([0-9]+))?([/?#].*)?" issuer;
+      port =
+        if authority == null
+        then null
+        else lib.elemAt authority 2;
+    in {
+      proto = "tcp";
+      port =
+        if port != null
+        then lib.toInt port
+        else 443;
+    }) (lib.unique (lib.concatMap (client: lib.optional (client.authentication != null && client.authentication.oidc != null) client.authentication.oidc.issuer) (lib.attrValues clients)));
+  # The public link filters before DNAT. On a private attachment enforce
+  # the same listener/source pairs, and keep the internal slot ports closed.
+  privateInput = local: let
+    family =
+      if ipv6 local
+      then "ip6"
+      else "ip";
+    allowed = entry: let
+      sources = lib.filter (source: ipv6 source == ipv6 local) entry.sources;
+      from = lib.optionalString (sources != []) "${family} saddr { ${lib.concatStringsSep ", " sources} } ";
+    in
+      lib.optionalString (sources != [] || entry.sources == []) "${from}meta l4proto ${entry.proto} ct original proto-dst ${toString entry.port} accept\n";
+  in ''
+    chain private_${family} {
+      ct state established,related accept
+      ${lib.concatMapStrings allowed publicPorts}meta l4proto udp ct original proto-dst ${toString cfg.mediaPorts.from}-${toString cfg.mediaPorts.to} accept
+      meta l4proto { udp, tcp } drop
+    }
+  '';
   tlsPort =
     if cfg.tls.certificates != {}
     then cfg.tls.port
@@ -821,9 +891,24 @@ top: {
 in {
   _class = "service";
   key = toString ./gateway.nix;
-  imports = [top.self.modules.service.mesh recordUnits];
+  imports = [top.self.modules.service.mesh recordUnits (lib.modules.importApply ./recovery.nix top)];
 
   options.idr.sip.gateway = {
+    ipsecRules = mkOption {
+      type = types.submodule {options = lib.genAttrs ["inbound" "outbound" "outboundLocal"] (_: mkOption {type = ipsecTypes.rules;});};
+      readOnly = true;
+      description = "The attachment rules for this gateway's signaling and negotiated media, to include in the IPsec gateway's declaration.";
+    };
+    privateAddresses = mkOption {
+      type = types.listOf ipsecTypes.address;
+      default = [];
+      example = ["10.60.0.10" "fd12:3456:789a::10"];
+      description = ''
+        Local addresses on the private carrier network, at most one per family.
+        The gateway binds and advertises these for signaling and media. An empty
+        list selects the public addresses published by the mesh.
+      '';
+    };
     udp.port = mkOption {
       type = types.nullOr types.port;
       default = 5060;
@@ -1058,7 +1143,21 @@ in {
   };
 
   config = {
+    idr.sip.gateway.ipsecRules = {
+      inbound = lib.unique (map (entry: {inherit (entry) proto port;}) publicPorts ++ [mediaRule]);
+      outbound = lib.unique (map trunkDestination (lib.attrValues trunks) ++ clientDestinations);
+      outboundLocal =
+        [mediaRule]
+        ++ lib.optional (cfg.udp.port != null && lib.any (client: client.transports == null || lib.elem "udp" client.transports) (lib.attrValues clients)) {
+          proto = "udp";
+          port = cfg.udp.port;
+        };
+    };
     assertions = [
+      {
+        assertion = lib.allUnique (map ipv6 cfg.privateAddresses);
+        message = "idr.sip.gateway.privateAddresses supports one local address per IP family.";
+      }
       {
         assertion = cfg.mediaPorts.from < cfg.mediaPorts.to;
         message = "idr.sip.gateway.mediaPorts.from must be below mediaPorts.to.";
@@ -1192,26 +1291,30 @@ in {
         # The applications' modules give their keys.
         (lib.genAttrs appIds (_: {
           inbound =
-            signalling
-            ++ [
-              {
-                proto = "udp";
-                port = cfg.mediaPorts;
-              }
-            ];
+            signalling ++ [mediaRule];
         }))
       ];
-      publish =
-        publicPorts
-        ++ [
-          {
-            proto = "udp";
-            port = cfg.mediaPorts;
-          }
-        ];
+      publish = lib.optionals (!private) (publicPorts ++ [mediaRule]);
+      nftables.tables.sip_private = lib.mkIf private {
+        family = "inet";
+        content =
+          lib.concatMapStrings privateInput cfg.privateAddresses
+          + ''
+            chain input {
+              type filter hook input priority filter; policy accept;
+              ${lib.concatMapStringsSep "\n" (ip: let
+              family =
+                if ipv6 ip
+                then "ip6"
+                else "ip";
+            in "${family} daddr ${ip} jump private_${family}")
+            cfg.privateAddresses}
+            }
+          '';
+      };
       # Media goes to any address and port that a party offers, and the gateway
       # reaches trunks and resolves their names.
-      internet = {
+      internet = lib.mkIf (!private) {
         enable = true;
         allow =
           [
@@ -1236,47 +1339,8 @@ in {
               to = 1023;
             };
           }
-          ++ lib.mapAttrsToList (_: trunk: {
-            proto =
-              if trunk.transport == "udp"
-              then "udp"
-              else "tcp";
-            port =
-              if trunk.port == null
-              then {
-                from = 1;
-                to = 65535;
-              }
-              else trunk.port;
-          }) (lib.filterAttrs (_: trunk: trunk.transport != "udp") trunks)
-          # Clients over TCP, when the gateway opens a connection to them.
-          ++ lib.optional (lib.any (client:
-            lib.any offers (
-              if client.transports == null
-              then ["tcp" "tls" "wss"]
-              else lib.remove "udp" client.transports
-            )) (lib.attrValues clients)) {
-            proto = "tcp";
-            port = {
-              from = 1024;
-              to = 65535;
-            };
-          }
-          # OpenID providers, for their keys.
-          ++ map (issuer: let
-            # The authority's port, after a bracketed IPv6 address too.
-            authority = builtins.match "https://(\\[[^]]+]|[^]/:[]+)(:([0-9]+))?([/?#].*)?" issuer;
-            port =
-              if authority == null
-              then null
-              else lib.elemAt authority 2;
-          in {
-            proto = "tcp";
-            port =
-              if port != null
-              then lib.toInt port
-              else 443;
-          }) (lib.unique (lib.concatMap (client: lib.optional (client.authentication != null && client.authentication.oidc != null) client.authentication.oidc.issuer) (lib.attrValues clients)));
+          ++ map trunkDestination (lib.filter (trunk: trunk.transport != "udp") (lib.attrValues trunks))
+          ++ clientDestinations;
       };
       # The recording daemon takes rtpengine's packets in the workload.
       units = ["rtpengine" "valkey" "recording"];
@@ -1363,7 +1427,7 @@ in {
       description = "rtpengine of the SIP gateway ${unit}";
       # A change starts a new rtpengine, which takes the calls over; a
       # restarted one takes them back from Valkey, with their ports.
-      restartTriggers = [(builtins.toJSON cfg.mediaPorts)];
+      restartTriggers = [(builtins.toJSON cfg.mediaPorts)] ++ lib.optional private (builtins.toJSON cfg.privateAddresses);
       reloadIfChanged = true;
       stopIfChanged = false;
       wants = ["${unit}-valkey.service"];
@@ -1389,7 +1453,7 @@ in {
     # The calls of rtpengine, for the next rtpengine: in memory, and in its
     # runtime directory while it restarts. Valkey and Redis both have
     # redis-server.
-    systemd.services.valkey = {
+    systemd.services.valkey = lib.mkIf (cfg.recovery == null) {
       description = "Valkey of the SIP gateway ${unit}";
       stopIfChanged = false;
       serviceConfig = {

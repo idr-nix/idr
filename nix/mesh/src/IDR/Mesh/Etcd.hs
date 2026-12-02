@@ -49,6 +49,7 @@ import Control.Monad (forever, replicateM, unless, void, when, zipWithM)
 import Control.Monad.Trans.State.Strict (StateT (..))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.IORef (atomicWriteIORef, newIORef, readIORef)
 import Data.Int (Int64)
 import Data.List (uncons)
 import Data.Maybe (catMaybes, fromMaybe, isNothing, listToMaybe)
@@ -59,7 +60,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as T
-import GHC.Clock (getMonotonicTimeNSec)
+import IDR.Mesh.Duration (bootMicros)
 import IDR.Mesh.Etcd.Config (Server)
 import IDR.Mesh.Etcd.Connection
 import IDR.Mesh.Etcd.Types
@@ -242,9 +243,6 @@ decodeKey = either (const Nothing) Just . T.decodeUtf8'
 
 data Lease = Lease {leaseId :: LeaseId, leaseTTL :: Int64, expiresAt :: Integer}
 
-monotonicMicros :: IO Integer
-monotonicMicros = (`div` 1000) . toInteger <$> getMonotonicTimeNSec
-
 -- Count from the request, so time spent in flight cannot extend a lease.
 leaseAt :: Integer -> LeaseId -> Int64 -> Lease
 leaseAt sent ident ttl = Lease ident ttl (sent + toInteger ttl * 1000000)
@@ -252,7 +250,7 @@ leaseAt sent ident ttl = Lease ident ttl (sent + toInteger ttl * 1000000)
 grant :: Client -> Int64 -> IO Lease
 grant client seconds = do
   when (seconds <= 0) $ fail "Invalid etcd lease TTL"
-  sent <- monotonicMicros
+  sent <- bootMicros
   let method = Proxy @(Protobuf P.Lease "leaseGrant")
   response <- unary client method (defMessage & #ttl .~ seconds)
   checkCluster client (getProto response ^. #maybe'header)
@@ -279,13 +277,13 @@ instance Exception LeaseFailure where
 
 -- | Each stream authenticates afresh. The callback spans reconnects and runs
 -- once, after etcd confirms the registration's own lease.
-keepAlive :: Client -> Lease -> (Int64 -> IO ()) -> IO a
+keepAlive :: Client -> Lease -> (IO Integer -> IO ()) -> IO a
 keepAlive client initial confirmed = do
   acks <- newEmptyMVar
   let ident = leaseId initial
       method = Proxy @(Protobuf P.Lease "leaseKeepAlive")
       renew call previousTTL = do
-        sent <- monotonicMicros
+        sent <- bootMicros
         -- A coalescing proxy may wait a full third of the TTL for its
         -- upstream renewal. Allow half the TTL and keep time for reconnect.
         response <- deadlineMicros (ttlFraction previousTTL 2) $ do
@@ -303,15 +301,19 @@ keepAlive client initial confirmed = do
       -- Only a matching positive reply advances the deadline. Waiting here
       -- also bounds blocked authentication, stream startup and retries.
       await previous = do
-        now <- monotonicMicros
+        now <- bootMicros
         let remaining = expiresAt previous - now
         when (remaining <= 0) $ throwIO LeaseExpired
         next <- timeout (fromInteger (min remaining 60000000)) (takeMVar acks)
         maybe (await previous) pure next
-      maintain previous = await previous >>= maintain
+      maintain confirmedUntil previous = do
+        next <- await previous
+        atomicWriteIORef confirmedUntil (expiresAt next)
+        maintain confirmedUntil next
       whileConfirmed = do
         first <- await initial
-        fst <$> concurrently (maintain first) (confirmed (leaseTTL first))
+        confirmedUntil <- newIORef (expiresAt first)
+        fst <$> concurrently (maintain confirmedUntil first) (confirmed (readIORef confirmedUntil))
   snd <$> concurrently sessions whileConfirmed
 
 -- A fraction of a TTL in microseconds.

@@ -46,7 +46,10 @@ top: {
   # inventory keys, including when a subservice has the empty name.
   collect = name: service:
     lib.optionalAttrs ((service.idr or {}) ? mesh) {
-      ${name} = {inherit (service.idr.mesh) id etcd peers publish internet firewall nftables shared reloadOnShared ipv4Placeholder units weight leases metricsFile tls;};
+      ${name} = {
+        inherit (service.idr.mesh) id etcd peers publish internet firewall nftables shared reloadOnShared ipv4Placeholder units weight leases metricsFile tls;
+        singleton = service.idr.mesh.singleton or {enable = false;};
+      };
     }
     // lib.concatMapAttrs (child: collect (lib.concatStringsSep "-" (lib.filter (part: part != "") [name child]))) service.services;
   # Each PSK becomes a local secret: a source, or an alias of a reference.
@@ -106,6 +109,11 @@ top: {
     declared
     // {
       inherit cluster peers links;
+      singleton =
+        declared.singleton
+        // {
+          units = lib.unique ([name] ++ map (unit: "${name}-${unit}") declared.units ++ (declared.singleton.units or []));
+        };
       ipv6Prefix = prefixOf cluster;
       settingsFile = pkgs.writeText "idr-mesh-settings.json" (builtins.toJSON {
         inherit (declared) id;
@@ -130,6 +138,7 @@ in {
   key = toString ./nixos-module.nix;
 
   imports = with lib.modules; [
+    (importApply ./singleton.nix {inherit setupExe meshServices;})
     (importApply ./health.nix {inherit meshExe;})
     (importApply ./netd.nix {inherit meshExe;})
     (importApply ./netns.nix {inherit setupExe meshServices;})
@@ -293,6 +302,16 @@ in {
         # Only a unit that defines a reload command is reloaded.
         reload = service.reloadOnShared && toString (config.systemd.services.${name}.serviceConfig.ExecReload or "") != "";
         inherit (service) weight leases;
+        singleton =
+          if service.singleton.enable
+          then {
+            inherit (service.singleton) readyFile readyMaxAgeSeconds healthTimeoutSeconds units;
+            hostTable =
+              if service.singleton.outerPeers == []
+              then null
+              else (import ./singleton-rules.nix {inherit lib;}).hostTable name;
+          }
+          else null;
       }) (lib.filterAttrs (name: _: config.systemd.services.${name}.enable) meshServices);
     };
     assertions = let
@@ -305,7 +324,7 @@ in {
       }
       {
         # The agent reports a held lease every two seconds, for half the TTL.
-        assertion = lib.all (service: service.leases == [] || !(known service.cluster) || cfg.etcd.${service.cluster}.leaseTTLSeconds >= 10) services;
+        assertion = lib.all (service: (service.leases == [] && !service.singleton.enable) || !(known service.cluster) || cfg.etcd.${service.cluster}.leaseTTLSeconds >= 10) services;
         message = "Mesh services with leases need an etcd cluster in idr.mesh.etcd whose leaseTTLSeconds is at least 10.";
       }
       {

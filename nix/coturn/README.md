@@ -4,14 +4,17 @@ A TURN gateway runs coturn on the [service mesh](../mesh/README.md). Clients
 use STUN to discover their public address and TURN to allocate a relay.
 Choose `idr.coturn.relay` for the peer the client needs to reach.
 
-- `"internet"` (default) gives clients, including mesh services, a public
-  relay address for calls to internet peers.
-- `"mesh"` lets internet clients reach the services in `idr.coturn.relayTo`
-  through a relay on the gateway's mesh address. Clients that omit the address
-  family get an IPv6 relay.
+| Relay mode | Address returned to the client | Reachable peers |
+|---|---|---|
+| `"internet"` | Public address | Internet peers |
+| `"mesh"` | Gateway's mesh IPv6 address | Services in `relayTo` |
+| `"private"` | Assigned private address | Hosts or networks in `privatePeers` |
 
-To offer both modes, run two gateway services with different mesh IDs. Give
-them different listening ports if both publish listeners on the same machine.
+The default is `"internet"`, or `"private"` when `privateAddresses` is set.
+Mesh and IPv6-only private relays default to IPv6 when clients omit the
+address family. Give each relay mode its own gateway service and mesh ID.
+Use different listening ports for gateways that publish listeners on the same
+host.
 
 ### Configure a gateway
 
@@ -108,6 +111,58 @@ Set `idr.roles."turn-<id>".enable` to `true` on `turn-1` and any replicas.
 Set `idr.roles."media-<id>".enable` to `true` on the media machine. Use the
 ID from each role's `meta.json`.
 
+### Private TURN over IPsec
+
+To relay media to a customer server, assign the TURN gateway an address in
+the server's IP family. Use the port rules from `turn`, the configured
+TURN service.
+[Configure the IPsec gateway](../ipsec/README.md#configure-the-ipsec-gateway)
+
+```nix
+idr.ipsec.attachments."777777777777" = {
+  addresses = ["10.80.0.10"];
+  inherit (turn.idr.coturn.ipsecRules) inbound outbound outboundLocal;
+};
+```
+
+On the TURN machine, import the attachment from the configured IPsec
+gateway service, `ipsec`. Use customer networks reachable through the attachment in
+`privatePeers`.
+
+```nix
+system.services.turn = {config, ...}: {
+  imports = [
+    top.inputs.idr.modules.service.coturn
+    ipsec.idr.ipsec.attachments."777777777777".module
+  ];
+  idr.secrets-source.rest = {sopsFile = ./turn-rest.enc.json; key = "rest";};
+  idr.coturn = {
+    privateAddresses = config.idr.ipsecAttachment.addresses;
+    privatePeers = ["10.81.2.0/24"];
+    settings = {
+      realm = "turn.customer.example";
+      use-auth-secret = true;
+      static-auth-secret = config.idr.secrets.rest;
+      no-tcp-relay = true;
+    };
+  };
+};
+```
+
+Private addresses enable private listeners and disable public listeners by
+default. Give customer clients a TURN URI such as `turn:10.80.0.10:3478`
+or use a DNS name for that address. Set `privateListeners = false` to
+serve clients through the mesh listener alone.
+
+To connect private clients to a mesh media server, keep the private listener,
+set `relay = "mesh"` and list the server in `relayTo`. Permit the gateway on
+the server's mesh media ports. An IPv4 client can then receive an IPv6 relay
+candidate for that server. [Mesh relay setup](#configure-an-gateway)
+
+An IPsec rekey preserves running allocations. A tunnel outage interrupts
+media until routing returns. After an allocation expires or the TURN machine
+fails, the client must allocate again and renegotiate its ICE candidate.
+
 ### Applications and credentials
 
 In the role that issues TURN credentials, reference the gateway's REST secret
@@ -149,14 +204,14 @@ of every service in `relayTo`. Use separate gateways for different sets of peers
 
 | Under `idr.coturn.settings` | Default ports | Who can reach them |
 |---|---|---|
-| `listening-port` | 3478, UDP and TCP | Mesh peers at `<gateway-id>.mesh` and public clients. |
+| `listening-port` | 3478, UDP and TCP | Mesh peers at `<gateway-id>.mesh` and clients on enabled public or private listeners. |
 | `tls-listening-port` | 5349, DTLS over UDP and TLS over TCP | The same clients, when both `cert` and `pkey` are set. |
-| `min-port`, `max-port` | 20000–29999, UDP and TCP | Internet mode publishes relay ports to any source, even with private listeners. Mesh mode opens them only to peers in `relayTo`. |
+| `min-port`, `max-port` | 20000–29999, UDP and TCP | Peers allowed by the [relay mode](#turn-and-stun-gateways). |
 
-Listeners accept any public source by default. Restrict them with
-`idr.coturn.public.sources` or set `idr.coturn.public.enable = false` for
-mesh-only listeners. Keep at least one listener enabled and choose listening
-ports outside the relay range. With `no-tcp-relay = true`, the gateway opens
+Public listeners accept any public source by default. Restrict them with
+`idr.coturn.public.sources` or turn them off with
+`idr.coturn.public.enable = false`. Keep at least one listener enabled and
+choose listening ports outside the relay range. With `no-tcp-relay = true`, the gateway opens
 only UDP relay ports. Clients can still allocate a UDP relay through a TCP
 or TLS listener.
 

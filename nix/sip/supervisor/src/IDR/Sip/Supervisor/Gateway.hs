@@ -208,12 +208,14 @@ data Gateway = Gateway
     clients :: Map Text Client,
     registrations :: Map Text Account,
     listeners :: Listeners,
+    privateAddresses :: [Text],
     origins :: [Text],
     tls :: Tls,
     kamailioPorts :: Int,
     meshPrefix :: Text,
     gatewayId :: Text,
     replicas :: Bool,
+    recovery :: Bool,
     drainLimit :: Maybe Integer,
     emergencyNumbers :: [Text],
     cdrs :: Maybe Cdrs,
@@ -230,12 +232,14 @@ instance FromJSON Gateway where
       <*> o .: "clients"
       <*> o .: "registrations"
       <*> o .: "listeners"
+      <*> o .:? "privateAddresses" .!= []
       <*> o .: "origins"
       <*> o .: "tls"
       <*> (o .: "kamailioPorts" >>= (.: "from"))
       <*> o .: "meshPrefix"
       <*> o .: "id"
       <*> o .: "replicas"
+      <*> o .:? "recovery" .!= False
       <*> o .:? "drainLimit"
       <*> o .: "emergencyNumbers"
       <*> o .:? "cdrs"

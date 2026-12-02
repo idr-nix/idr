@@ -1,0 +1,23 @@
+--- a/src/modules/topoh/topoh_mod.c
++++ b/src/modules/topoh/topoh_mod.c
+@@ -369 +369,14 @@
+-	if(pkg_str_dup(&socket_strings->ip, socket_ip)) {
++	/* The core stores an IPv6 socket address without the brackets that a
++	 * SIP URI host and a Via sent-by need. Keep the same spelling in the
++	 * prefixes and in the value that recognizes a masked header. */
++	if(socket_ip->len > 0 && socket_ip->s[0] != '['
++			&& memchr(socket_ip->s, ':', socket_ip->len) != NULL) {
++		socket_strings->ip.len = socket_ip->len + 2;
++		socket_strings->ip.s = pkg_malloc(socket_strings->ip.len + 1);
++		if(socket_strings->ip.s == NULL) {
++			PKG_MEM_ERROR_FMT("socket_strings.ip\n");
++			goto error;
++		}
++		snprintf(socket_strings->ip.s, socket_strings->ip.len + 1, "[%.*s]",
++				socket_ip->len, socket_ip->s);
++	} else if(pkg_str_dup(&socket_strings->ip, socket_ip)) {
+@@ -373,2 +386,2 @@
+-	th_build_via_prefix(&socket_strings->via_prefix, socket_ip);
+-	th_build_uri_prefix(&socket_strings->uri_prefix, socket_ip);
++	th_build_via_prefix(&socket_strings->via_prefix, &socket_strings->ip);
++	th_build_uri_prefix(&socket_strings->uri_prefix, &socket_strings->ip);

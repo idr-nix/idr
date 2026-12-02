@@ -267,6 +267,50 @@ in {
       description = "Ports of the host's addresses to forward to this workload. Connections from other machines keep their client address.";
     };
 
+    singleton = {
+      enable = lib.mkEnableOption "running a single active instance with a stable mesh address";
+      address = mkOption {
+        type = types.nullOr types.str;
+        readOnly = true;
+        default =
+          if cfg.singleton.enable && cfg.ipv6Prefix != null
+          then "${cfg.ipv6Prefix}:${lib.concatMapStringsSep ":" (offset: builtins.substring offset 4 cfg.id) [0 4 8]}:ffff:ffff"
+          else null;
+        defaultText = lib.literalMD "the service's mesh prefix with instance suffix `ffff:ffff` when singleton mode is enabled";
+        description = "Mesh IPv6 address held by the elected instance.";
+      };
+      units = mkOption {
+        type = types.listOf (types.strMatching "[A-Za-z0-9_@.-]+");
+        default = [];
+        description = "Additional host systemd services, by full name without .service, to start and stop with the active instance. Traffic outside the workload and the declared IKE/ESP flows needs independent fencing.";
+      };
+      outerPeers = mkOption {
+        type = types.listOf (types.strMatching "[0-9A-Fa-f:.]+");
+        default = [];
+        description = "Literal external IKE peer addresses whose UDP 500/4500 and ESP traffic belongs to this instance and must be fenced on the host.";
+      };
+      outerAddresses = mkOption {
+        type = types.listOf (types.strMatching "[0-9A-Fa-f:.]+");
+        default = [];
+        description = "Local endpoint addresses for outerPeers. Supply each peer's address family, or leave the list empty to apply the fence on all local addresses.";
+      };
+      readyFile = mkOption {
+        type = types.nullOr (types.strMatching "/run/[^[:space:]]+");
+        default = null;
+        description = "Readiness file maintained by the active service. If it stays absent for the health timeout, this machine fences the workload and yields to another candidate.";
+      };
+      readyMaxAgeSeconds = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = null;
+        description = "For a readiness file refreshed as a heartbeat, its maximum age in seconds. By default its presence signals readiness.";
+      };
+      healthTimeoutSeconds = mkOption {
+        type = top.idr-lib.types.atLeast 5;
+        default = 45;
+        description = "Seconds allowed to establish or recover readiness on the elected machine.";
+      };
+    };
+
     leases = mkOption {
       type = types.listOf sharedName;
       default = [];
@@ -400,6 +444,13 @@ in {
 
   config.assertions = [
     {
+      assertion =
+        !cfg.singleton.enable
+        || cfg.singleton.outerAddresses == []
+        || lib.all (peer: lib.any (local: (lib.hasInfix ":" local) == (lib.hasInfix ":" peer)) cfg.singleton.outerAddresses) cfg.singleton.outerPeers;
+      message = "idr.mesh.singleton.outerAddresses must include an address of each family in outerPeers or be empty.";
+    }
+    {
       assertion = lib.all (id: builtins.match serviceIdPattern id != null) (lib.attrNames cfg.peers);
       message = "idr.mesh.peers keys must be twelve lowercase hexadecimal digits.";
     }
@@ -428,6 +479,10 @@ in {
       message = "idr.mesh.tls.certificates are named with lowercase letters, digits and dashes.";
     }
   ];
+
+  config.idr.mesh.nftables.tables.idr_singleton = lib.mkIf cfg.singleton.enable {
+    content = (import ./singleton-rules.nix {inherit lib;}).workload;
+  };
 
   # The instances share their authority as the value ca.
   config.idr.mesh.shared = lib.mkIf (cfg.tls.caSecret != null) ["ca"];

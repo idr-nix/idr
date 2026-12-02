@@ -46,6 +46,7 @@ in
       base
       base64-bytestring
       bytestring
+      clock
       containers
       crypton
       directory

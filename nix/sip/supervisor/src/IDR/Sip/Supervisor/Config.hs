@@ -48,6 +48,8 @@ data Context = Context
   { at :: Paths,
     directory :: FilePath,
     network :: Network,
+    privateBinds :: [Text],
+    recovering :: Bool,
     -- The first port of the gateway's kamailioPorts: generations run on these
     -- ports from start to end.
     first :: Int
@@ -89,8 +91,8 @@ instance FromJSON Peers where
 -- files and SIP captures apart from those of another start of the slot.
 instanceConfig :: Context -> Gateway -> Slot -> Maybe Text -> Maybe Int -> Text -> IO Text
 instanceConfig context gateway slot remote previous writer = do
-  topology <- key (at context) "topology"
-  nonces <- key (at context) "nonces"
+  topology <- key (at context) (recovery gateway) "topology"
+  nonces <- key (at context) (recovery gateway) "nonces"
   let net = network context
       own = mesh net
       to = port' context slot
@@ -102,9 +104,13 @@ instanceConfig context gateway slot remote previous writer = do
         [(value, "")] -> value
         _ -> 1
       families = [(link, shownPublic) | (Just link, Just shownPublic) <- [(link4 net, public4 (public net)), (link6 net, public6 (public net))]]
+      -- topoh looks up the mask for each socket by its name when the gateway
+      -- advertises both address families to private carriers.
+      maskPerSocket = length (privateAddresses gateway) > 1
+      socketName name = if maskPerSocket then " name \"" <> name <> "\"" else ""
       -- The offset of each transport's socket from the slot's port.
       publicLines =
-        [ "listen=" <> (if over == "wss" then "tls" else over) <> ":" <> bracket' link <> ":" <> shown (to + offset) <> " advertise " <> bracket' shownPublic <> ":" <> shown advertised
+        [ "listen=" <> (if over == "wss" then "tls" else over) <> ":" <> bracket' link <> ":" <> shown (to + offset) <> " advertise " <> bracket' shownPublic <> ":" <> shown advertised <> socketName (over <> if T.any (== ':') link then "6" else "4")
         | (link, shownPublic) <- families,
           (over, offset) <- [("udp", 0), ("tcp", 0), ("tls", 1), ("wss", 2)],
           Just advertised <- [listener (listeners gateway) over]
@@ -124,7 +130,9 @@ instanceConfig context gateway slot remote previous writer = do
           define "PUBLIC4" (fromMaybe "" (public4 (public net))),
           define "PUBLIC6" (fromMaybe "" (public6 (public net))),
           define "LINK_NETWORKS" (T.intercalate "," (catMaybes [(<> "/32") <$> link4 net, (<> "/128") <$> link6 net])),
-          define "MASK_IP" (bracket' mask),
+          -- An empty topoh mask uses the socket's advertised address, so a
+          -- dual-stack private gateway stays reachable in the carrier's family.
+          define "MASK_IP" (if maskPerSocket then "" else bracket' mask),
           define "MASK_KEY" topology,
           define "AUTH_SECRET" nonces,
           define "RPC_SOCKET" ("unix:" <> T.pack (config </> "kamailio.ctl")),
@@ -149,6 +157,9 @@ instanceConfig context gateway slot remote previous writer = do
           -- instance, which tells it of the others.
           define "DMQ_LOCAL" ("sip:[" <> own <> "]:5060")
         ]
+          -- A newly elected gateway restores its dialogs while starting. A
+          -- replacement on the same machine loads the draining ones later.
+          ++ ["#!define RESTORE_DIALOGS" | recovery gateway && previous == Nothing]
           ++ maybe [] (\found -> ["#!define REMOTE", define "DMQ_REMOTE" ("sip:[" <> found <> "]:5060")]) remote
           -- The generation that it takes over from, which keeps the
           -- connections that it has: the same address, which DMQ takes for
@@ -161,8 +172,8 @@ instanceConfig context gateway slot remote previous writer = do
           ++ [define "CAPTURES_PREFIX" ("sip-" <> shown slot <> "-" <> writer <> "-") | isJust (captures gateway)]
           -- The same for every generation here, which pings the machine's
           -- phones.
-          ++ ["server_id=" <> shown serverId, "listen=tcp:[" <> own <> "]:" <> shown to]
-          ++ ["listen=tls:[" <> own <> "]:" <> shown (to + 1) | meshTls (tls gateway)]
+          ++ ["server_id=" <> shown serverId, "listen=tcp:[" <> own <> "]:" <> shown to <> socketName "mesh-tcp"]
+          ++ ["listen=tls:[" <> own <> "]:" <> shown (to + 1) <> socketName "mesh-tls" | meshTls (tls gateway)]
           -- Every generation's mesh ports, and the gateway's, are this one's
           -- too: it takes over the calls of those that are gone.
           ++ ["alias=[" <> own <> "]:5060", "alias=[" <> own <> "]:5061"]
@@ -172,7 +183,7 @@ instanceConfig context gateway slot remote previous writer = do
       -- socket's address, which is not the mesh's then. The mesh's TCP and
       -- TLS sockets stay the defaults of their family.
       isUdp = ("listen=udp:" `T.isPrefixOf`)
-  pure (T.unlines (filter isUdp publicLines ++ ["listen=udp:[" <> own <> "]:" <> shown to] ++ listens ++ filter (not . isUdp) publicLines))
+  pure (T.unlines (filter isUdp publicLines ++ ["listen=udp:[" <> own <> "]:" <> shown to <> socketName "mesh-udp"] ++ listens ++ filter (not . isUdp) publicLines))
 
 -- The certificate that the gateway presents where it has none of its names, as
 -- on the mesh: made once for the gateway on this machine.

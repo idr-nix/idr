@@ -82,7 +82,7 @@ shown = T.pack . show
 redirect :: Gateway -> Wanted -> IO Bool
 redirect gateway to = do
   meshes <- ipv6 <$> deviceAddresses meshDevice
-  link <- deviceAddresses publishDevice
+  link <- if null (privateAddresses gateway) then deviceAddresses publishDevice else pure (privateAddresses gateway)
   case meshes of
     Nothing -> pure False
     Just own -> do

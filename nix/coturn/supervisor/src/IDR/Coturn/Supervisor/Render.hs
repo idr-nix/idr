@@ -16,7 +16,7 @@ import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import IDR.Common.Log (trySync)
 import IDR.Coturn.Supervisor.Base
-import IDR.Coturn.Supervisor.Network (Addresses (..), linkAddress)
+import IDR.Coturn.Supervisor.Network (Addresses (..), linkAddress, listenerAddresses)
 import IDR.Coturn.Supervisor.Settings
 import System.FilePath ((</>))
 
@@ -25,6 +25,8 @@ ownKeys :: [Text]
 ownKeys = ["listening-port", "tls-listening-port"]
 
 render :: Paths -> Gateway -> Addresses -> Slot -> IO (Either String Text)
+render _ gateway addresses _ | privateAt addresses /= privateAddresses gateway = pure (Left "waiting for the configured private addresses")
+render _ gateway addresses _ | (relay gateway == Internet || public gateway) && null (linkAddress addresses) = pure (Left "waiting for a published address")
 render at gateway addresses slot = do
   given <- forM (filter ((`notElem` ownKeys) . keyOf) (lines' gateway)) $ \case
     Flag key -> pure (Right key)
@@ -51,13 +53,14 @@ render at gateway addresses slot = do
     relays = case relay gateway of
       Internet -> linkAddress addresses
       Mesh -> [meshAddress addresses]
+      Private -> privateAt addresses
     external =
       if relay gateway == Internet
         then [public' <> "/" <> private | (Just public', Just private) <- [(public4 addresses, link4 addresses), (public6 addresses, link6 addresses)]]
         else []
     own =
       ["listening-port=" <> port' Listening, "tls-listening-port=" <> port' TlsListening]
-        ++ map ("listening-ip=" <>) ((if public gateway then linkAddress addresses else []) ++ [meshAddress addresses])
+        ++ map ("listening-ip=" <>) (listenerAddresses gateway (meshAddress addresses) (linkAddress addresses))
         ++ map ("relay-ip=" <>) relays
         ++ map ("external-ip=" <>) external
         ++ ["prometheus", "prometheus-address=127.0.0.1", "prometheus-port=" <> port' Prometheus]

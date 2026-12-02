@@ -217,8 +217,9 @@ loop context self state0 = do
     saveGenerations paths' (generations state0)
     executeFile (supervisor found) False ["run", from context] Nothing
   now' <- seconds
-  -- The addresses every five seconds, which change rarely.
-  looked <- if tick state0 `mod` 5 == 0 then lookAround gateway else pure Nothing
+  -- A reload may introduce private addresses that the previous gateway never
+  -- checked. Otherwise poll occasionally for changes, as of a public IP.
+  looked <- if asked || tick state0 `mod` 5 == 0 then lookAround gateway else pure Nothing
   let addresses' = fromMaybe (addresses state0) looked
   -- Generations that have exited free their slots, and their flows end.
   remaining <- filterM running (generations state0)

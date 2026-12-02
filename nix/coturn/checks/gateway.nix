@@ -7,6 +7,7 @@ top: {lib, ...}: {
     coturn = top.self.packages.${pkgs.stdenv.hostPlatform.system}.coturn;
     turnId = "777777777777";
     meshTurnId = "888888888888";
+    privateTurnId = "999999999999";
     mediaId = "555555555555";
     certificate = name:
       pkgs.runCommand "coturn-test-${name}.pem" {nativeBuildInputs = [pkgs.openssl];} ''
@@ -38,6 +39,7 @@ top: {lib, ...}: {
             idr.mesh = {
               id = mediaId;
               peers.${turnId}.psk = meshFixture.secret "psk";
+              peers.${privateTurnId}.psk = meshFixture.secret "psk";
               peers.${meshTurnId} = {
                 psk = meshFixture.secret "psk";
                 inbound = [
@@ -104,6 +106,24 @@ top: {lib, ...}: {
             };
             systemd.service.wantedBy = lib.mkOverride 900 [];
           };
+          system.services.turnprivate = {
+            imports = [top.self.modules.service.coturn];
+            idr.mesh = {
+              id = privateTurnId;
+              peers.${mediaId}.psk = meshFixture.secret "psk";
+            };
+            idr.coturn = {
+              privateAddresses = ["172.29.0.1" "fdad:29::1"];
+              privatePeers = ["172.29.0.2" "fdad:29::/64"];
+              settings = {
+                realm = "turn.test";
+                static-auth-secret = meshFixture.secret "turn-rest";
+                listening-port = 3491;
+                no-tcp-relay = true;
+              };
+            };
+            systemd.service.wantedBy = lib.mkOverride 900 [];
+          };
         };
       };
 
@@ -139,6 +159,48 @@ top: {lib, ...}: {
         for unit in ["turn", "turnmesh"]:
             beta.wait_until_succeeds(f"test -s /run/idr-coturn-{unit}/status.json", timeout=60)
         alpha.succeed("systemd-run --unit=peer turnutils_peer -L 192.168.1.1 -p 3480")
+
+        with subtest("private TURN allocates on the attached interface for both address families"):
+            # A private client and media peer on an isolated link. The IPsec
+            # integration check exercises the encrypted transport.
+            beta.succeed("systemctl start --no-block turnprivate.service")
+            ns = "/run/idr-mesh-netns/turnprivate/namespace"
+            beta.wait_until_succeeds(f"test -e {ns}")
+            beta.succeed(
+                "ip netns add customer",
+                f"ip link add turn-attachment netns {ns} type veth peer name lan netns customer",
+                f"nsenter --net={ns} ip link set turn-attachment up",
+                f"nsenter --net={ns} ip address add 172.29.0.1/24 dev turn-attachment",
+                f"nsenter --net={ns} ip address add fdad:29::1/64 dev turn-attachment nodad",
+                "ip -n customer link set lo up",
+                "ip -n customer link set lan up",
+                "ip -n customer address add 172.29.0.2/24 dev lan",
+                "ip -n customer address add fdad:29::2/64 dev lan nodad",
+            )
+            beta.wait_until_succeeds("jq -e '.content.generations[] | select(.state == \"current\")' /run/idr-coturn-turnprivate/status.json")
+            sites = [("-X", "172.29.0.1", "172.29.0.2"), ("-x", "fdad:29::1", "fdad:29::2")]
+            for index, (_, _, peer) in enumerate(sites):
+                beta.succeed(f"systemd-run --unit=customer-media{index} ip netns exec customer ${lib.getExe' coturn "turnutils_peer"} -L {peer} -p 3480")
+            # Before any private client contacts the gateway, a mesh client
+            # sends to each media peer from a relay on the attachment. The
+            # IPv6 relay must learn the peer from its Neighbor Advertisement.
+            neigh = f"nsenter --net={ns} ip -6 neigh"
+            target = "to fdad:29::2 dev turn-attachment"
+            beta.succeed(f"{neigh} flush {target}", f'test -z "$({neigh} show {target})"')
+            gateway = mesh_address(beta, "turnprivate")
+            for flags, _, peer in sites:
+                lossless(alpha.succeed(inside(f"${lib.getExe' coturn "turnutils_uclient"} -c --no-even-port -W north -u mesh -p 3491 {flags} -e {peer} -r 3480 -n 20 -z 20 {gateway} 2>&1", "media")))
+            beta.succeed(f"{neigh} show {target} | grep -w lladdr")
+            beta.fail("ip netns exec customer ${lib.getExe' pkgs.iputils "ping"} -6 -c 1 -W 1 fdad:29::1")
+            private_client = "ip netns exec customer turnutils_uclient -c --no-even-port -v -W north -u private -p 3491 -n 20 -z 20"
+            for flags, server, peer in sites:
+                output = beta.succeed(f"{private_client} {flags} -e {peer} -r 3480 {server} 2>&1")
+                lossless(output)
+                assert f"Received relay addr: {server}:" in output, output
+            refused = beta.succeed(f"{private_client} -X -e 172.29.0.3 -r 3480 172.29.0.1 2>&1 || true")
+            assert "error 403" in refused, refused
+            beta.fail("ip netns exec customer timeout 2 bash -c 'exec 3<>/dev/tcp/172.29.0.1/61000'")
+            alpha.fail("timeout 2 bash -c 'exec 3<>/dev/tcp/192.168.1.2/3491'")
 
         with subtest("a client on the internet relays through the internet gateway to a peer there, also over TLS"):
             lossless(client("-W north -u first -e 192.168.1.1 -r 3480 -n 50 -z 20"))

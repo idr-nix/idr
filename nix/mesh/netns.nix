@@ -45,7 +45,7 @@
       overrideStrategy = "asDropin";
       enableDefaultPath = false;
       # A new service ID or mesh gives the workload a new namespace.
-      environment = withoutStorePaths // {IDR_MESH_IDENTITY = "${service.id} ${toString service.ipv6Prefix}";};
+      environment = withoutStorePaths // {IDR_MESH_IDENTITY = "${service.id} ${toString service.ipv6Prefix}${lib.optionalString service.singleton.enable " singleton"}";};
     })
   meshServices;
 in {

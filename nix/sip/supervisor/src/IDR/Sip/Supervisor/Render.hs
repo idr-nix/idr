@@ -210,9 +210,8 @@ render at directory network = do
       ]
   -- Registrations: every instance takes calls to the addresses it registers,
   -- and the holder of an account's lease registers it.
-  link6 <- ipv6 <$> deviceAddresses publishDevice
   accounts <- forM (Map.toList (registrations gateway)) $ \(named, account) -> do
-    registered <- registeredUser at named
+    registered <- registeredUser at (recovery gateway) named
     held <- holds named
     let (reached, kept) = registrar seen (public network) (Map.lookup named targets) account
         to = if held then reached else Nothing
@@ -222,7 +221,7 @@ render at directory network = do
         advertised = listener (listeners gateway) (transport account)
         -- TCP and TLS have one default socket for each family, which for
         -- IPv6 is the mesh's.
-        socket found' = case (link6, advertised) of
+        socket found' = case (link6 network, advertised) of
           (Just link, Just to') | transport account /= "udp", T.any (== ':') (targetAddress found') -> Just (transport account <> ":[" <> link <> "]:" <> shown to')
           _ -> Nothing
         -- Not while this host has no address of the registrar's family.

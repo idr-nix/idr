@@ -16,17 +16,18 @@ module IDR.Coturn.Supervisor.Settings
   )
 where
 
-import Data.Aeson (FromJSON (..), withObject, withText, (.:), (.:?))
+import Data.Aeson (FromJSON (..), withObject, withText, (.!=), (.:), (.:?))
 import Data.Text (Text)
 import IDR.Common.State (readJson)
 import System.FilePath ((</>))
 
-data Relay = Internet | Mesh deriving (Eq, Show)
+data Relay = Internet | Mesh | Private deriving (Eq, Show)
 
 instance FromJSON Relay where
   parseJSON = withText "relay" $ \case
     "internet" -> pure Internet
     "mesh" -> pure Mesh
+    "private" -> pure Private
     _ -> fail "no relay of the gateway"
 
 -- The public ports of each kind of listener, which the switch sends to a
@@ -98,6 +99,8 @@ data Gateway = Gateway
     drainLimit :: Maybe Integer,
     listeners :: Listeners,
     public :: Bool,
+    privateAddresses :: [Text],
+    privateListeners :: Bool,
     slotPorts :: Int,
     maxLifetime :: Int,
     cli :: Bool,
@@ -121,6 +124,8 @@ instance FromJSON Gateway where
       <*> o .:? "drainLimit"
       <*> o .: "listeners"
       <*> o .: "public"
+      <*> o .:? "privateAddresses" .!= []
+      <*> o .:? "privateListeners" .!= False
       <*> o .: "slotPorts"
       <*> o .: "maxLifetime"
       <*> o .: "cli"

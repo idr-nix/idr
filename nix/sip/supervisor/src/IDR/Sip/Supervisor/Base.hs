@@ -41,7 +41,9 @@ module IDR.Sip.Supervisor.Base
   )
 where
 
+import Control.Monad (when)
 import Crypto.Hash (Digest, SHA256, hash)
+import Crypto.MAC.HMAC (HMAC (hmacGetDigest), hmac)
 import Crypto.Random (getRandomBytes)
 import Data.Aeson (FromJSON (..), ToJSON (..), eitherDecodeStrict', encode)
 import Data.ByteString (ByteString)
@@ -115,11 +117,15 @@ slotRegistrations at slot = state at </> ("registrations-" ++ show slot)
 trim :: String -> String
 trim = dropWhile isSpace . reverse . dropWhile isSpace . reverse
 
--- A random key kept for the gateway on this machine, so that every Kamailio
--- instance here shares it: topology hiding and authentication nonces made by
--- one are understood by the others.
-key :: Paths -> String -> IO Text
-key at name = do
+-- On failover the new gateway must understand existing Record-Route headers,
+-- nonces and registered contacts. Derive separate printable keys for them.
+key :: Paths -> Bool -> String -> IO Text
+key at True name = do
+  seed <- BS.readFile (runtime at </> "secrets" </> "sip-recovery-key")
+  when (BS.length seed < 32) $ fail "The SIP recovery key must contain at least 32 bytes"
+  let label = TE.encodeUtf8 ("idr-sip/" <> T.pack name)
+  pure (T.take 32 (T.pack (show (hmacGetDigest (hmac seed label :: HMAC SHA256)))))
+key at False name = do
   let file = state at </> name
   kept <- readOptionalFile file
   case kept of
