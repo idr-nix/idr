@@ -946,6 +946,13 @@ in
   # Only the gateway that the application chose gets its configuration.
   assert lib.any (lib.hasInfix "imports the idr.agentgateway.module") (failed misplaced.gateway);
   assert misplaced.gateway.idr.mesh.peers == {};
+  # A data directory goes onto the gateway's state directory.
+  assert let
+    placed = machine {gateway = gateway [{idr.dataDir = "/p1/gateway";}];};
+  in
+    placed.systemd.services.gateway.unitConfig.RequiresMountsFor
+    == [''"/var/lib/private/idr-agentgateway-gateway"'' ''"/p1/gateway"'']
+    && lib.any (mount: mount.what == "/p1/gateway/data" && mount.where == "/var/lib/private/idr-agentgateway-gateway") placed.systemd.mounts;
   assert top.idr-lib.meshRange {
     ipv6Prefix = "fd00:1234:5678";
     id = "aaaabbbbcccc";

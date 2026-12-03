@@ -46,14 +46,20 @@ in {
           olcRootDN = "cn=admin,${directory.suffix}";
           olcSuffix = directory.suffix;
           olcReadOnly = "TRUE";
-          olcAccess = [
-            ''
-              {0}to *
-                 by dn.base="uid=admin,ou=users,${directory.suffix}" write
-                 by self read
-                 by * search
-            ''
-          ];
+          # Readers search and read entries for others, as an application
+          # that looks up users and groups does; password hashes stay as
+          # before for them.
+          olcAccess = let
+            rule = lines: lib.concatStringsSep "\n   " lines + "\n";
+            admin = ''by dn.base="uid=admin,ou=users,${directory.suffix}" write'';
+            readers = map (uid: ''by dn.base="${directory.userDN {inherit uid;}}" read'') instance.readers;
+          in
+            if instance.readers == []
+            then [(rule ["{0}to *" admin "by self read" "by * search"])]
+            else [
+              (rule ["{0}to attrs=userPassword" admin "by self read" "by * search"])
+              (rule (["{1}to *" admin "by self read"] ++ readers ++ ["by * search"]))
+            ];
         };
         "olcDatabase={2}monitor".attrs = {
           olcDatabase = "{2}monitor";

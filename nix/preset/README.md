@@ -45,8 +45,12 @@ The default machine template resets the root filesystem on every boot, using
 a reboot are stored under `/persist` or on separately mounted persistent
 filesystems.
 
-Prefer separate ZFS datasets for application data so snapshots and filesystem
-properties can be managed per workload.
+Use a separate ZFS dataset when a workload needs its own snapshots or
+filesystem properties. ZFS mounts a child dataset under its parent's
+mountpoint by default. If a pool is used only for native ZFS mounts, list
+it in `boot.zfs.extraPools` so NixOS imports it at boot. A modular service
+that supports `idr.dataDir` can use the mounted dataset or a directory
+under `/persist`. [Service data directories](../systemd/README.md#data-directories-of-modular-services)
 
 The base preset enables `disko-zfs` for Disko ZFS pools. Deployments create
 missing filesystem datasets and apply configured properties. Undeclared datasets
@@ -134,16 +138,13 @@ containers.example.config = {pkgs, ...}: {
 };
 ```
 
-Prefer a separate ZFS dataset for application data and bind-mount it into the
-container. For example, using the generated `p1` pool for a service that stores
-data in `/var/lib/my-app`:
+Use `bindMounts` to expose the host's dataset at the path the container
+uses. With the generated `p1` pool, ZFS mounts `p1/my-app` at `/p1/my-app`
+on the host. This declaration makes it writable at `/var/lib/my-app`
+inside the container.
 
 ```nix
-disko.devices.zpool.p1.datasets.my-app = {
-  type = "zfs_fs";
-  options.mountpoint = "legacy";
-  mountpoint = "/p1/my-app";
-};
+disko.devices.zpool.p1.datasets.my-app.type = "zfs_fs";
 
 containers.example.bindMounts."/var/lib/my-app" = {
   hostPath = "/p1/my-app";

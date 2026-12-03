@@ -33,6 +33,7 @@
   - [Mesh operations](./docs/mesh-operations.md)
 - [Envoy](./nix/envoy/README.md)
 - [agentgateway](./nix/agentgateway/README.md)
+- [Authelia](./nix/authelia/README.md)
 - [Coraza HTTP inspection](./nix/coraza/README.md)
 - [IPsec gateways](./nix/ipsec/README.md)
 - [SIP gateways](./nix/sip/README.md)

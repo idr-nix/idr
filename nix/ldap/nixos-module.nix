@@ -83,6 +83,16 @@ in {
           defaultText = lib.literalExpression ''"ldap.''${config.secondLevelDomain}.''${config.topLevelDomain}"'';
           description = "DNS name for local access to this instance.";
         };
+        readers = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [];
+          example = ["authelia"];
+          description = ''
+            `uid`s of directory users that may read every entry, except password
+            hashes, such as the account an application binds as to look up users
+            and groups. Other users read only their own entries.
+          '';
+        };
         users = lib.mkOption {
           type = lib.types.attrsOf (lib.types.submodule ./user.nix);
           default = {};

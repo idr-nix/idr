@@ -301,7 +301,7 @@ in
     # Type
 
 
-        types.jsonMergedBy :: { key :: [String] -> String | [[String]] | Null, unique :: [String] -> Bool, description :: String } -> { json :: OptionType, jsonList :: OptionType }
+        types.jsonMergedBy :: { key :: [String] -> String | [[String]] | Null, unique :: [String] -> Bool, atomTypes :: [OptionType], description :: String } -> { json :: OptionType, jsonList :: OptionType }
 
 
     Types for a program's own configuration format, given as JSON values:
@@ -312,22 +312,21 @@ in
     values first appear, and elements without one stay as they are. Other
     lists concatenate; those that `unique` names keep equal elements once.
     Elements may be wrapped in mkIf, mkMerge or a priority, as definitions.
+    `atomTypes` can add types checked before objects, such as secret references
+    that merge as a whole.
     */
     types.jsonMergedBy = {
       key,
       unique ? (_: false),
+      atomTypes ? [],
       description ? "list of JSON values",
     }: let
       json =
-        lib.types.nullOr (lib.types.oneOf [
-          lib.types.bool
-          lib.types.int
-          lib.types.float
-          lib.types.str
-          lib.types.path
-          (lib.types.attrsOf json)
-          jsonList
-        ])
+        lib.types.nullOr (lib.types.oneOf (
+          [lib.types.bool lib.types.int lib.types.float lib.types.str lib.types.path]
+          ++ atomTypes
+          ++ [(lib.types.attrsOf json) jsonList]
+        ))
         // {description = "JSON value";};
       jsonList = lib.types.mkOptionType {
         name = "jsonList";

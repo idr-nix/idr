@@ -283,10 +283,11 @@ Prometheus metrics. The default is `"[::]:15020"`. A mesh peer can scrape
 `http://<mesh id>.mesh:15020/metrics` at that address when its entry on the
 gateway lists the port in `inbound`.
 
-To keep a SQLite database, name a file under
-`/var/lib/idr-agentgateway-<service>` in `config.database.url`. On a machine whose root
-file system does not last, persist `/var/lib/private/idr-agentgateway-<service>`
-for it.
+For SQLite, set `config.database.url` to a database file under the gateway's
+state directory, `/var/lib/idr-agentgateway-<service>`. Set `idr.dataDir` to a
+dedicated directory on persistent storage. On the host, the database file
+is under `<idr.dataDir>/data`.
+[Service data directories](../systemd/README.md#data-directories-of-modular-services)
 
 IDR sets `config.adminAddr` and `config.readinessAddr` to Unix sockets.
 It rejects settings for either address and for `config.xdsAddress` and

@@ -65,3 +65,20 @@ Updates to the referenced secrets restart the container.
 For a user bind, use `uid=<uid>,ou=users,dc=example,dc=com` with that user's
 password. Anonymous binds are disabled. Ordinary users can read their own
 entries; the directory administrator can read the full directory.
+
+An application that looks up users and groups binds as a directory user of
+its own. List its `uid` in `readers`: it can read every entry except password
+hashes.
+
+```nix
+idr.ldap.main = {
+  # ...
+  readers = ["portal"];
+  users.portal = {
+    firstName = "Portal";
+    lastName = "Service";
+    mail = "portal@example.com";
+    hashedPassword = "$6$...";
+  };
+};
+```

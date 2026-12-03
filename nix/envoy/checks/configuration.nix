@@ -296,6 +296,95 @@
     .system
     .services
     .proxy;
+  # A route that turns on an authorization filter, served by connection
+  # managers with the given HTTP filters and upgrades.
+  guarded = filters: upgrades: perFilter:
+    (machine {
+      proxy = envoy {
+        idr.envoy.resources = {
+          listeners = [
+            {
+              name = "guarded";
+              address.socket_address = {
+                address = "::";
+                port_value = 8080;
+              };
+              filter_chains = [
+                {
+                  name = "plain";
+                  filters = [
+                    {
+                      name = "envoy.filters.network.http_connection_manager";
+                      typed_config =
+                        typed "filters.network.http_connection_manager.v3.HttpConnectionManager"
+                        // {
+                          stat_prefix = "guarded";
+                          rds.route_config_name = "guarded";
+                          http_filters =
+                            map (name: {
+                              inherit name;
+                              disabled = true;
+                              typed_config = typed "filters.http.ext_authz.v3.ExtAuthz";
+                            })
+                            filters
+                            ++ [
+                              {
+                                name = "envoy.filters.http.router";
+                                typed_config = typed "filters.http.router.v3.Router";
+                              }
+                            ];
+                          upgrade_configs = upgrades;
+                        };
+                    }
+                  ];
+                }
+              ];
+            }
+          ];
+          routes = [
+            {
+              name = "guarded";
+              virtual_hosts = [
+                {
+                  name = "app";
+                  domains = ["*"];
+                  routes = [
+                    {
+                      match.prefix = "/";
+                      direct_response.status = 200;
+                      typed_per_filter_config = perFilter;
+                    }
+                  ];
+                }
+              ];
+            }
+          ];
+        };
+      };
+    })
+    .system
+    .services
+    .proxy;
+  authz = "envoy.filters.http.ext_authz";
+  enabling.${authz} = typed "filters.http.ext_authz.v3.ExtAuthzPerRoute" // {check_settings = {};};
+  disabling.${authz} = typed "filters.http.ext_authz.v3.ExtAuthzPerRoute" // {disabled = true;};
+  wrapped = optional: {
+    ${authz} = {
+      "@type" = "type.googleapis.com/envoy.config.route.v3.FilterConfig";
+      is_optional = optional;
+      config = enabling.${authz};
+    };
+  };
+  unguardedFailures = filters: upgrades: perFilter: lib.filter (lib.hasInfix "which Envoy then skips") (failed (guarded filters upgrades perFilter));
+  upgradeWithoutAuthz = {
+    upgrade_type = "websocket";
+    filters = [
+      {
+        name = "envoy.filters.http.router";
+        typed_config = typed "filters.http.router.v3.Router";
+      }
+    ];
+  };
   # A SOPS secret that Envoy uses, whose changes a deployment reloads Envoy
   # for and waits for.
   sopsReload =
@@ -1380,6 +1469,12 @@ in
   && lib.assertMsg (lib.any (lib.hasInfix "not in static_resources.listeners") (failed staticListener)) "A static listener must fail evaluation."
   && lib.assertMsg (lib.sort lib.lessThan mentioned.shared.recipientMachines == ["first" "second"]) "Mentions of one certificate must add up their recipients."
   && lib.assertMsg (!(builtins.tryEval (builtins.deepSeq conflicting true)).success) "One certificate with different files must fail evaluation."
+  && lib.assertMsg (lib.any (lib.hasInfix "route table guarded: envoy.filters.http.ext_authz") (unguardedFailures [] [] enabling)) "A route that turns on a filter its connection manager lacks must fail evaluation."
+  && lib.assertMsg (unguardedFailures [authz] [] enabling == [] && unguardedFailures [] [] disabling == [] && unguardedFailures [authz] [{upgrade_type = "websocket";}] enabling == []) "Routes whose filters run, or that turn off a missing filter, must pass."
+  && lib.assertMsg (unguardedFailures [] [] (wrapped true) == [] && unguardedFailures [] [] (wrapped false) != []) "Only an explicitly optional filter wrapper may refer to a missing filter."
+  && lib.assertMsg (lib.all (perFilter:
+    lib.any (lib.hasInfix "envoy.filters.http.ext_authz (in upgrades)")
+    (unguardedFailures [authz] [upgradeWithoutAuthz] perFilter)) [enabling (wrapped true)]) "An upgrade must include any installed filter that a route turns on, including one with optional configuration."
   && lib.assertMsg (sopsReload
     == [
       (builtins.toJSON {

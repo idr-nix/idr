@@ -187,9 +187,11 @@ top: {
   in
     other ? ${field} && !(lib.elem (lib.init path ++ [other.${field}]) machine);
   half = entry: halfAt entry.path;
+  # So does an OIDC policy that leaves its endpoints or keys to discovery.
+  discovers = value: value ? issuer && value ? clientId && !(value ? authorizationEndpoint && value ? tokenEndpoint && value ? jwks);
   fetches = value:
     if isObject value
-    then value ? url || lib.any fetches (lib.attrValues value)
+    then value ? url || discovers value || lib.any fetches (lib.attrValues value)
     else lib.isList value && lib.any fetches value;
   # A path where agentgateway takes text is one that it never opens.
   unknown = entry:
@@ -274,7 +276,12 @@ top: {
 in {
   _class = "service";
   key = toString ./server.nix;
-  imports = [top.self.modules.service.mesh top.self.modules.service.coraza];
+  imports = [
+    top.self.modules.service.mesh
+    top.self.modules.service.coraza
+    # Where an operator's idr.dataDir goes, with idr's systemd module.
+    ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectory) {idr.stateDirectory = "/var/lib/private/${runtimeDirectory}";};})
+  ];
 
   options.idr.agentgateway-server = mkOption {
     description = ''

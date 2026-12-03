@@ -24,9 +24,31 @@ top: {lib, ...}: {
         virtualisation.podman.enable = false;
         boot.supportedFilesystems = ["zfs"];
         boot.zfs.devNodes = lib.mkForce "/dev";
+        boot.zfs.extraPools = ["p1"];
         disko.devices.zpool.p1 = {
           type = "zpool";
-          rootFsOptions.mountpoint = "none";
+          rootFsOptions = {
+            mountpoint = "/p1";
+            canmount = "off";
+          };
+          datasets.workload.type = "zfs_fs";
+        };
+        system.services.workload = {
+          idr.dataDir = "/p1/workload";
+          idr.dataDirMount = true;
+          idr.stateDirectory = "/var/lib/private/workload";
+          process.argv = [
+            pkgs.runtimeShell
+            "-c"
+            "printf deployed > \"$STATE_DIRECTORY/deployed\""
+          ];
+          systemd.service.serviceConfig = {
+            Type = "oneshot";
+            Restart = "no";
+            RemainAfterExit = true;
+            DynamicUser = true;
+            StateDirectory = "workload";
+          };
         };
         environment.persistence."/persist".directories = ["/var/lib/nixos"];
         systemd.services.initialize-test-pool = {
@@ -42,7 +64,7 @@ top: {lib, ...}: {
           };
           script = ''
             if ! zpool list p1; then
-              zpool import -N -d /dev p1 || zpool create -f -O mountpoint=none p1 /dev/vdb
+              zpool import -N -d /dev p1 || zpool create -f -O mountpoint=/p1 -O canmount=off p1 /dev/vdb
             fi
           '';
         };
@@ -65,6 +87,14 @@ top: {lib, ...}: {
           virtualisation.fileSystems."/p1/my-app" = {
             device = "p1/my-app";
             fsType = "zfs";
+          };
+          disko.devices.zpool.p1.datasets.moved = {
+            type = "zfs_fs";
+            options.mountpoint = "/p1/moved-data";
+          };
+          system.services.workload.idr = {
+            dataDir = lib.mkForce "/p1/moved-data/app";
+            dataDirMount = lib.mkForce "/p1/moved-data";
           };
           environment.persistence."/persist".directories = [
             {
@@ -92,7 +122,21 @@ top: {lib, ...}: {
       testScript = ''
         start_all()
         machine.wait_for_unit("multi-user.target")
+
+        with subtest("ZFS mounts the inherited data directory on reboot"):
+            machine.wait_for_unit("workload.service")
+            assert machine.succeed("cat /p1/workload/data/deployed") == "deployed"
+            machine.succeed("rm /p1/workload/data/deployed")
+            machine.shutdown()
+            machine.start()
+            machine.wait_for_unit("multi-user.target")
+            machine.wait_for_unit("workload.service")
+            machine.fail("findmnt --fstab --mountpoint /p1/workload")
+            assert machine.succeed("findmnt -n -o SOURCE --mountpoint /p1/workload").strip() == "p1/workload"
+            assert machine.succeed("cat /p1/workload/data/deployed") == "deployed"
+
         machine.fail("zfs list p1/my-app")
+        machine.fail("zfs list p1/moved")
         machine.succeed("zfs create -o mountpoint=none p1/keep-me")
 
         with subtest("activate a new dataset declaration on a running server"):
@@ -115,6 +159,23 @@ top: {lib, ...}: {
             machine.succeed("su -s /bin/sh my-app -c 'printf deployed > /p1/my-app/deployed'")
             assert machine.succeed("cat /p1/my-app/deployed") == "deployed"
             machine.fail("systemctl is-active emergency.target")
+
+        with subtest("the workload switches to a native ZFS mount with a custom path"):
+            machine.wait_for_unit("workload.service")
+            machine.fail("findmnt --fstab --mountpoint /p1/moved-data")
+            assert machine.succeed("zfs get -H -o value mountpoint p1/moved").strip() == "/p1/moved-data"
+            assert machine.succeed("findmnt -n -o SOURCE --mountpoint /p1/moved-data").strip() == "p1/moved"
+            assert machine.succeed("cat /p1/moved-data/app/data/deployed") == "deployed"
+
+        with subtest("an unavailable native dataset leaves the underlying filesystem alone"):
+            machine.succeed("systemctl stop workload.service var-lib-private-workload.mount")
+            machine.succeed("zfs unmount p1/moved")
+            machine.fail("findmnt --mountpoint /p1/moved-data")
+            machine.fail("systemctl start workload.service")
+            machine.fail("test -e /p1/moved-data/app")
+            machine.succeed("zfs mount p1/moved")
+            machine.succeed("systemctl start workload.service")
+            assert machine.succeed("cat /p1/moved-data/app/data/deployed") == "deployed"
       '';
     };
   };

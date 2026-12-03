@@ -55,8 +55,11 @@ must survive reboots.
 ### Service users
 
 Prefer `DynamicUser = true;` in `systemd.services.<name>.serviceConfig`.
-For persistent data, set `StateDirectory = "<name>";` and mount or bind-mount
-the data's ZFS dataset at `/var/lib/private/<name>`.
+Set `StateDirectory = "<name>";` for files the service keeps across restarts.
+In a modular service, declare `idr.stateDirectory = "/var/lib/private/<name>";`
+so the role can select persistent storage with `idr.dataDir`. For a regular
+systemd service, provide persistent storage at the private path.
+[Service data directories](../nix/systemd/README.md#data-directories-of-modular-services)
 
 If the service cannot use `DynamicUser`, define its user and group with explicit
 `uid` and `gid`, and select them with `User` and `Group` in `serviceConfig`.

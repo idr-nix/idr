@@ -770,6 +770,56 @@ top: {
     lib.optional (missing != [] && (listener.fcds_config or null) == null) "listener ${listener.name or "?"}: ${lib.concatStringsSep ", " missing}")
   resources.listeners;
 
+  # Route tables that turn on an HTTP filter by its per-filter configuration
+  # that a connection manager serving them lacks. Envoy ignores such
+  # configuration, so a filter that guards the routes, such as an
+  # authorization check, would not run. A filter that the manager has must
+  # also be in the filters of each of its upgrades, which take upgraded
+  # requests instead. As written: idr's own filters, such as Coraza's, come
+  # later.
+  unguarded = let
+    httpManager = filter: (filter.typed_config."@type" or null) == "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager";
+    tables = lib.listToAttrs (map (table: lib.nameValuePair table.name table) cfg.resources.routes);
+    names = filters: map (filter: filter.name or "") filters;
+    optional = settings:
+      (settings."@type" or null)
+      == "type.googleapis.com/envoy.config.route.v3.FilterConfig"
+      && (settings.is_optional or settings.isOptional or false) == true;
+    # Per-filter configuration at any depth of a table, outside metadata, as
+    # on virtual hosts, routes, weighted clusters and matchers' routes.
+    enabled = value:
+      if isObject value
+      then
+        lib.concatLists (lib.mapAttrsToList (field: inner:
+          if lib.elem field ["typed_per_filter_config" "typedPerFilterConfig"] && isObject inner
+          then
+            lib.mapAttrsToList (name: settings: {
+              inherit name;
+              required = !(isObject settings && optional settings);
+            }) (lib.filterAttrs (_: settings: !(isObject settings && (settings.disabled or false) == true)) inner)
+          else if lib.elem field ["metadata" "typed_metadata" "typedMetadata"]
+          then []
+          else enabled inner)
+        value)
+      else if lib.isList value
+      then lib.concatMap enabled value
+      else [];
+    check = listener: chain: filter: let
+      manager = filter.typed_config;
+      table = manager.route_config or manager.routeConfig or (tables.${manager.rds.route_config_name or ""} or {});
+      filters = names (manager.http_filters or manager.httpFilters or []);
+      upgrades = lib.filter (upgrade: upgrade != []) (map (upgrade: names (upgrade.filters or [])) (manager.upgrade_configs or manager.upgradeConfigs or []));
+      wanted = enabled table;
+      lacking = lib.subtractLists filters (lib.unique (names (lib.filter (entry: entry.required) wanted)));
+      skipped = lib.filter (name: lib.elem name filters && lib.any (upgrade: !(lib.elem name upgrade)) upgrades) (lib.unique (names wanted));
+    in
+      lib.optional (lacking != [] || skipped != []) "listener ${listener.name or "?"}, filter chain ${chain.name or "unnamed"}, route table ${table.name or "inline"}: ${lib.concatStringsSep ", " (lacking ++ map (name: "${name} (in upgrades)") skipped)}";
+  in
+    lib.concatMap (listener:
+      lib.concatMap (chain: lib.concatMap (check listener chain) (lib.filter httpManager (chain.filters or [])))
+      ((listener.filter_chains or []) ++ lib.optional ((listener.default_filter_chain or null) != null) listener.default_filter_chain))
+    cfg.resources.listeners;
+
   # A store path, such as a file that Nix writes, is data rather than an
   # object.
   isObject = value: lib.isAttrs value && !(value ? outPath);
@@ -1299,6 +1349,10 @@ in {
           # the name that Envoy's statistics give it.
           assertion = statCollisions == [];
           message = "idr.envoy: these route tables or secrets have the same name in Envoy's statistics, which writes `:` as `_`: ${lib.concatMapStringsSep "; " (lib.concatStringsSep ", ") statCollisions}";
+        }
+        {
+          assertion = unguarded == [];
+          message = "idr.envoy: these route tables turn on HTTP filters that a connection manager serving them lacks, which Envoy then skips. Add the filters to its http_filters, and to the filters of each of its upgrade_configs, or remove their typed_per_filter_config:\n${lib.concatStringsSep "\n" unguarded}";
         }
         {
           assertion = missingChains == [];

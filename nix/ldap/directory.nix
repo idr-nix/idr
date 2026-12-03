@@ -18,7 +18,7 @@
     then hash
     else "{CRYPT}${hash}";
 in {
-  inherit suffix;
+  inherit suffix userDN;
   entries =
     [
       {

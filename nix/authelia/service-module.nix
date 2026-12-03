@@ -1,0 +1,600 @@
+# Authelia as a mesh workload: its own configuration format, with secrets
+# that reach it as systemd credentials, never through the store.
+top: {
+  config,
+  lib,
+  systemdPackage,
+  ...
+}: let
+  inherit (lib) mkOption types;
+  inherit (top.idr-lib) isSecret;
+  cfg = config.idr.authelia;
+  # Service modules receive no pkgs; the service manager's package tells the
+  # machine's system.
+  inherit (systemdPackage.stdenv.hostPlatform) system;
+  pkgs = top.inputs.nixpkgs.legacyPackages.${system};
+  authelia = lib.getExe cfg.package;
+
+  # idr's systemd module names the unit; without it, the directory of the
+  # configuration data has its name.
+  unit = config.systemd.unitName or (baseNameOf (dirOf config.configData."authelia.yml".path));
+  # The dynamic user and state directory, of at most 31 characters, as user
+  # names are.
+  instance =
+    if builtins.match "[A-Za-z0-9_-]{1,22}" unit != null
+    then "authelia-${unit}"
+    else "authelia-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
+  state = "/var/lib/${instance}";
+  credentials = "/run/credentials/${unit}.service";
+
+  # Settings that Authelia takes from a file named by an environment
+  # variable, `AUTHELIA_<KEY>_FILE`: those of Authelia 4.39 whose key ends in
+  # key, secret, password, token or certificate_chain, outside lists.
+  fileKeys = [
+    "authentication_backend.ldap.password"
+    "authentication_backend.ldap.tls.certificate_chain"
+    "authentication_backend.ldap.tls.private_key"
+    "duo_api.integration_key"
+    "duo_api.secret_key"
+    "identity_providers.oidc.hmac_secret"
+    "identity_providers.oidc.issuer_certificate_chain"
+    "identity_providers.oidc.issuer_private_key"
+    "identity_validation.reset_password.jwt_secret"
+    "notifier.smtp.password"
+    "notifier.smtp.tls.certificate_chain"
+    "notifier.smtp.tls.private_key"
+    "session.redis.high_availability.sentinel_password"
+    "session.redis.password"
+    "session.redis.tls.certificate_chain"
+    "session.redis.tls.private_key"
+    "session.secret"
+    "storage.encryption_key"
+    "storage.mysql.password"
+    "storage.mysql.tls.certificate_chain"
+    "storage.mysql.tls.private_key"
+    "storage.postgres.password"
+    "storage.postgres.ssl.key"
+    "storage.postgres.tls.certificate_chain"
+    "storage.postgres.tls.private_key"
+  ];
+  credentialOf = key: "authelia-${lib.replaceStrings ["." "_"] ["-" "-"] key}";
+  variableOf = key: "AUTHELIA_${lib.toUpper (lib.replaceStrings ["."] ["_"] key)}_FILE";
+
+  # Use Authelia's own identities where they are defined. Other list entries
+  # can opt into merging with an IDR-only _id. Position is independent of ID.
+  belowSettings = loc:
+    if loc == []
+    then []
+    else if lib.take 3 loc == ["idr" "authelia" "settings"]
+    then lib.drop 3 loc
+    else belowSettings (lib.tail loc);
+  inherit
+    (top.idr-lib.types.jsonMergedBy {
+      description = "list of Authelia configuration values, merged by ID";
+      atomTypes = [(types.addCheck top.idr-lib.types.secret isSecret // {merge = lib.mergeEqualOption;})];
+      key = loc: let
+        path = belowSettings loc;
+      in
+        if path == ["identity_providers" "oidc" "clients"]
+        then "client_id"
+        else if path == ["identity_providers" "oidc" "jwks"]
+        then "key_id"
+        else if path == ["session" "cookies"]
+        then "domain"
+        else "_id";
+    })
+    json
+    ;
+
+  isObject = value: lib.isAttrs value && !(value ? outPath) && !(isSecret value);
+  at = path: value:
+    if path == []
+    then value
+    else if isObject value && value ? ${lib.head path}
+    then at (lib.tail path) value.${lib.head path}
+    else null;
+  defined = path: at path cfg.settings != null;
+
+  # Scalar secret references use Authelia's _FILE variables, as sources do.
+  scalarReferences = lib.filterAttrs (_: isSecret) (lib.genAttrs fileKeys (key: at (lib.splitString "." key) cfg.settings));
+  plaintextScalars = lib.filter (key: defined (lib.splitString "." key) && !(scalarReferences ? ${key})) fileKeys;
+  duplicateSecrets = lib.attrNames (lib.intersectAttrs scalarReferences cfg.secrets);
+  scalarSecretMessage = "idr.authelia.settings of service ${unit}: give ${lib.concatStringsSep ", " plaintextScalars} as runtime secret references or in idr.authelia.secrets.";
+  duplicateSecretMessage = "idr.authelia of service ${unit}: ${lib.concatStringsSep ", " duplicateSecrets} are defined in both settings and secrets.";
+
+  # The remaining references are rendered with Authelia's template filter.
+  found = value:
+    if isSecret value
+    then [value]
+    else if isObject value
+    then lib.concatMap found (lib.attrValues value)
+    else if lib.isList value
+    then lib.concatMap found value
+    else [];
+  references = found settings;
+  hashed = text: builtins.substring 0 16 (builtins.hashString "sha256" text);
+  referenceCredential = secret: "authelia-ref-${hashed (toString secret.path)}";
+  # Within a list, Authelia reads secrets through its template filter, which
+  # puts a file's content, without trailing newlines, in a double-quoted YAML
+  # string.
+  marker = secret: "@@idr-authelia-secret-${hashed (toString secret.path)}@@";
+  templated = references != [];
+
+  # Defaults that depend on what the settings give, and what idr owns.
+  provided = {
+    server.address = "tcp://[::]:${toString cfg.port}${basePath}";
+  };
+  defaults =
+    lib.optionalAttrs (!(lib.any (backend: defined ["storage" backend]) ["local" "mysql" "postgres"])) {
+      storage.local.path = "${state}/db.sqlite3";
+    }
+    // lib.optionalAttrs (!(lib.any (notifier: defined ["notifier" notifier]) ["filesystem" "smtp"])) {
+      notifier.filesystem.filename = "${state}/notification.txt";
+    }
+    // lib.optionalAttrs (cfg.usersFile != null) {
+      authentication_backend = {
+        file.path = "${credentials}/authelia-users";
+        # Authelia cannot write the file, which the deployment gives.
+        password_reset.disable = true;
+        password_change.disable = true;
+      };
+    };
+  clean = value:
+    if isObject value
+    then lib.mapAttrs (_: clean) (lib.filterAttrs (_: inner: inner != null) value)
+    else if lib.isList value
+    then
+      map (item:
+        clean (
+          if isObject item
+          then builtins.removeAttrs item ["_id"]
+          else item
+        ))
+      value
+    else value;
+  settings = clean (lib.updateManyAttrsByPath (lib.mapAttrsToList (key: _: {
+      path = lib.splitString "." key;
+      update = _: null;
+    })
+    scalarReferences)
+  cfg.settings);
+  effective = lib.recursiveUpdate (lib.recursiveUpdate defaults settings) provided;
+  marked = value:
+    if isSecret value
+    then marker value
+    else if isObject value
+    then lib.mapAttrs (_: marked) value
+    else if lib.isList value
+    then map marked value
+    else value;
+  # JSON is YAML. With the template filter, Authelia treats `{{` as the start
+  # of an action, so the configuration's own `{{` become actions that print it.
+  text = let
+    plain = builtins.toJSON (marked effective);
+    secrets = lib.unique references;
+  in
+    if templated
+    then
+      lib.replaceStrings
+      (map (secret: "\"${marker secret}\"") secrets)
+      (map (secret: "{{ secret \"${credentials}/${referenceCredential secret}\" | quote }}") secrets)
+      (lib.replaceStrings ["{{"] ["{{\"{{\"}}"] plain)
+    else plain;
+  file = assert lib.assertMsg (deprecatedSecrets == []) deprecatedSecretMessage;
+  assert lib.assertMsg (plaintextScalars == []) scalarSecretMessage;
+  assert lib.assertMsg (duplicateSecrets == []) duplicateSecretMessage;
+    pkgs.writeText "authelia-${instance}.yml" text;
+
+  start = pkgs.writers.writeNu "authelia-start" ''
+    def main [binary: string, configuration: string] {
+      let result = (^$binary config validate --config $configuration | complete)
+      if $result.exit_code != 0 {
+        print --stderr "Authelia configuration validation failed. Check the settings and runtime credentials."
+        exit $result.exit_code
+      }
+      exec $binary --config $configuration
+    }
+  '';
+
+  # The secrets that Authelia reads, as systemd credentials.
+  scalarSecrets = lib.mapAttrs (key: _: config.idr.secrets.${credentialOf key}) cfg.secrets // scalarReferences;
+  loaded =
+    lib.mapAttrs' (key: secret: lib.nameValuePair (credentialOf key) secret) scalarSecrets
+    // lib.optionalAttrs (cfg.usersFile != null) {authelia-users = config.idr.secrets.authelia-users;}
+    // lib.listToAttrs (map (secret: lib.nameValuePair (referenceCredential secret) secret) references);
+  restarts = lib.unique (map (secret: secret.restartTarget) (lib.attrValues loaded));
+
+  # Session cookies and where the portal is.
+  cookies = let
+    value = at ["session" "cookies"] cfg.settings;
+  in
+    if lib.isList value
+    then value
+    else [];
+  portalOf = cookie: let
+    url = cookie.authelia_url or null;
+    parsed =
+      if lib.isString url
+      then builtins.match "https://([a-z0-9.-]+)(:([0-9]{1,5}))?(/([A-Za-z0-9]+/?)?)?" url
+      else null;
+    port = lib.elemAt parsed 2;
+    segment = lib.elemAt parsed 4;
+  in
+    if parsed == null || (port != null && (lib.toIntBase10 port < 1 || lib.toIntBase10 port > 65535))
+    then null
+    else rec {
+      host = lib.head parsed;
+      authority = host + lib.optionalString (port != null) ":${port}";
+      path =
+        if segment == null
+        then "/"
+        else "/${lib.removeSuffix "/" segment}";
+      domains = [authority] ++ lib.optional (port != null && lib.toIntBase10 port == 443) host;
+    };
+  cookieProblems = lib.concatMap (cookie: let
+    domain = cookie.domain or null;
+    portal = portalOf cookie;
+    name = "session.cookies entry for ${toString domain}";
+  in
+    lib.optional (!(lib.isString domain) || builtins.match "[a-z0-9-]+(\\.[a-z0-9-]+)+" domain == null) "${name}: domain must be a lowercase DNS name with at least one dot"
+    ++ lib.optional (lib.isString domain && (lib.hasSuffix ".mesh" domain || domain == "mesh")) "${name}: domain must be the name browsers use, not a mesh name"
+    ++ lib.optional (portal == null) "${name}: authelia_url must be an HTTPS URL with a DNS host, an optional port, and at most one alphanumeric path segment"
+    ++ lib.optional (portal != null && lib.isString domain && portal.host != domain && !(lib.hasSuffix ".${domain}" portal.host)) "${name}: the host of authelia_url must be the domain or below it")
+  cookies;
+  portals = lib.filter (portal: portal != null) (map portalOf cookies);
+  portalDomains = lib.unique (lib.concatMap (portal: portal.domains) portals);
+  portalPaths = lib.unique (map (portal: portal.path) portals);
+  subpaths = lib.remove "/" portalPaths;
+  basePath =
+    if subpaths == []
+    then "/"
+    else lib.head subpaths;
+
+  # Secrets that only references may give: OIDC keys and plaintext client
+  # secrets, which would otherwise be in the store.
+  inList = value: path: let
+    items = at path cfg.settings;
+  in
+    if lib.isList items
+    then map (item: item.${value} or null) items
+    else [];
+  storedKeys = lib.filter (key: key != null && !(isSecret key)) (inList "key" ["identity_providers" "oidc" "jwks"]);
+  clientsPath = ["identity_providers" "oidc" "clients"];
+  plainClientSecrets = lib.filter (secret: secret != null && secret != "" && !(isSecret secret) && !(lib.isString secret && lib.hasPrefix "$" secret && !(lib.hasPrefix "$plaintext$" secret))) (inList "client_secret" clientsPath);
+  # Authelia also translates these deprecated settings after reading the file.
+  deprecatedSecrets =
+    lib.optional (defined ["jwt_secret"]) "jwt_secret (use idr.authelia.secrets.\"identity_validation.reset_password.jwt_secret\")"
+    ++ lib.optional (lib.any (secret: secret != null) (inList "secret" clientsPath)) "identity_providers.oidc.clients[].secret (use client_secret)";
+  deprecatedSecretMessage = "idr.authelia.settings of service ${unit}: deprecated secret settings: ${lib.concatStringsSep ", " deprecatedSecrets}.";
+  # Authelia maps these aliases after IDR has evaluated the settings.
+  traces = lib.any (path: at path cfg.settings == "trace") [["log" "level"] ["log_level"] ["logs_level"]];
+  serverTLS = lib.any defined [["server" "tls"] ["tls_key"] ["tls_cert"]];
+
+  ingressIds = map (gateway: gateway.id) (lib.filter (gateway: gateway.ingress != null) (lib.attrValues config.idr.envoy.gateways));
+  meshId = config.idr.mesh.id;
+  cluster = "${meshId}-authelia";
+  sharedPortalHost = cfg.portalVirtualHost != null;
+  # Only the ingress sets Authelia's forwarding metadata.
+  portalHeaders = {
+    request_headers_to_add = [
+      {
+        header = {
+          key = "x-forwarded-for";
+          value = "%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT%";
+        };
+        append_action = "OVERWRITE_IF_EXISTS_OR_ADD";
+      }
+    ];
+    request_headers_to_remove = ["x-forwarded-host" "x-forwarded-uri" "x-forwarded-method" "x-original-url" "x-original-method"];
+  };
+  portalEnvoy = routes: {
+    resources = {
+      routes = [
+        {
+          name = routes;
+          virtual_hosts = [
+            ({
+                name =
+                  if sharedPortalHost
+                  then cfg.portalVirtualHost
+                  else cluster;
+                # In a shared vhost this route must precede an app's catchall.
+                # Its exemption and headers apply only to the portal.
+                routes = lib.mkBefore (map (path:
+                  {
+                    match =
+                      if path == "/"
+                      then {prefix = "/";}
+                      else {path_separated_prefix = path;};
+                    typed_per_filter_config."envoy.filters.http.ext_authz" = {
+                      "@type" = "type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute";
+                      disabled = true;
+                    };
+                    route = {
+                      inherit cluster;
+                      # Another instance, when one has gone and the
+                      # ingress does not know it yet.
+                      retry_policy = {
+                        retry_on = "connect-failure";
+                        num_retries = 2;
+                      };
+                    };
+                  }
+                  // lib.optionalAttrs sharedPortalHost portalHeaders)
+                portalPaths);
+              }
+              // lib.optionalAttrs (!sharedPortalHost) ({domains = portalDomains;} // portalHeaders))
+          ];
+        }
+      ];
+      clusters = [
+        {
+          name = cluster;
+          type = "STRICT_DNS";
+          dns_lookup_family = "V6_ONLY";
+          per_connection_buffer_limit_bytes = 32768;
+          # A gone instance fails fast, so that a retry reaches another.
+          connect_timeout = "1s";
+          # Instances that do not answer get no requests while others do.
+          health_checks = [
+            {
+              timeout = "2s";
+              interval = "5s";
+              unhealthy_threshold = 2;
+              healthy_threshold = 1;
+              http_health_check.path = "/api/health";
+            }
+          ];
+          load_assignment = {
+            cluster_name = cluster;
+            endpoints = [
+              {
+                lb_endpoints = [
+                  {
+                    endpoint.address.socket_address = {
+                      address = "${meshId}.mesh";
+                      port_value = cfg.port;
+                    };
+                  }
+                ];
+              }
+            ];
+          };
+        }
+      ];
+    };
+  };
+in {
+  _class = "service";
+  key = toString ./service-module.nix;
+  imports = [
+    top.self.modules.service.mesh
+    top.self.modules.service.envoy-gateways
+    # Where an operator's idr.dataDir goes, with idr's systemd module.
+    ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectory) {idr.stateDirectory = "/var/lib/private/${instance}";};})
+  ];
+
+  # Each selected ingress gets the portal in its own route table.
+  options.idr.envoy.gateways = mkOption {
+    type = types.attrsOf (types.submodule {
+      options.ingress = mkOption {
+        type = types.nullOr (types.submodule ({config, ...}: {
+          config.envoy = portalEnvoy config.routes;
+        }));
+      };
+    });
+  };
+
+  options.idr.authelia = {
+    package = mkOption {
+      type = types.package;
+      default = pkgs.authelia;
+      defaultText = lib.literalExpression "pkgs.authelia";
+      description = "Authelia package to run, by default the one of idr's nixpkgs.";
+    };
+    port = mkOption {
+      type = types.port;
+      default = 9091;
+      description = "TCP port that Authelia listens on, on every address of its mesh namespace. Peers reach it at `<mesh id>.mesh` when their entry lists the port in `inbound`.";
+    };
+    settings = mkOption {
+      type = types.submodule {freeformType = types.attrsOf json;};
+      default = {};
+      description = ''
+        Authelia's configuration, in its own format. A secret reference, as
+        `config.idr.secrets.<name>` gives, can take the place of any string, such as
+        a key in `identity_providers.oidc.jwks` or a client's `client_secret`:
+        Authelia reads it on the machine. Scalar settings that Authelia can
+        read from a file also accept a source in `secrets`.
+        List entries merge by their native ID, such as `client_id`, or by an
+        `_id` on lists without a native ID. IDR removes `_id` from the
+        generated list entries. Entries keep the order of their first
+        occurrence, including the ordering of definitions by `lib.mkBefore`
+        and `lib.mkAfter`. A null setting is omitted before applying defaults.
+      '';
+    };
+    secrets = mkOption {
+      type = types.attrsOf top.idr-lib.types.secretOrSource;
+      default = {};
+      example = lib.literalExpression ''
+        {
+          "storage.encryption_key" = {sopsFile = ./authelia.enc.json; key = "storage";};
+          "authentication_backend.ldap.password" = config.idr.secrets.ldap-bind;
+        }
+      '';
+      description = ''
+        Secrets by the setting of Authelia that they give, each a secret
+        reference or source. Authelia reads each from its own file, as
+        `AUTHELIA_<KEY>_FILE` names it, without trailing newlines. A change
+        restarts Authelia. Supply `storage.encryption_key` here or as a
+        runtime secret reference in `settings`.
+      '';
+    };
+    portalVirtualHost = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "apps";
+      description = ''
+        Name of an existing Envoy virtual host in each gateway's `ingress.routes` table
+        to which Authelia adds its portal subpath. The host's declaration
+        supplies the matching authorities. By default Authelia declares
+        a dedicated virtual host.
+      '';
+    };
+    usersFile = mkOption {
+      type = types.nullOr top.idr-lib.types.secretOrSource;
+      default = null;
+      description = ''
+        Authelia's file of users and password hashes, in its YAML format, as a
+        secret reference or source. Authelia reads it as
+        `authentication_backend.file.path` and cannot change it, so users can
+        neither reset nor change their passwords. A change restarts Authelia.
+      '';
+    };
+  };
+
+  config = {
+    assertions =
+      [
+        {
+          assertion = scalarSecrets ? "storage.encryption_key";
+          message = "idr.authelia.storage.encryption_key of service ${unit} is required: Authelia encrypts its database with it. Supply it in secrets or as a runtime secret reference in settings.";
+        }
+        {
+          assertion = lib.all (key: lib.elem key fileKeys) (lib.attrNames cfg.secrets);
+          message = "idr.authelia.secrets of service ${unit} takes only the settings that Authelia reads from a file: ${lib.concatStringsSep ", " fileKeys}. Put other secrets in idr.authelia.settings as references.";
+        }
+        {
+          assertion = plaintextScalars == [];
+          message = scalarSecretMessage;
+        }
+        {
+          assertion = duplicateSecrets == [];
+          message = duplicateSecretMessage;
+        }
+        {
+          assertion = !(defined ["server" "address"]);
+          message = "idr.authelia.settings.server.address of service ${unit}: idr sets it from idr.authelia.port.";
+        }
+        {
+          assertion = !serverTLS;
+          message = "idr.authelia.settings of service ${unit} sets server TLS: the mesh encrypts connections to Authelia, and browsers' TLS ends at the ingress.";
+        }
+        {
+          assertion = !traces;
+          message = "idr.authelia.settings of service ${unit}: the trace log level can expose sensitive values.";
+        }
+        {
+          assertion = cfg.usersFile == null || !(defined ["authentication_backend" "file" "path"] || defined ["authentication_backend" "ldap"]);
+          message = "idr.authelia.usersFile of service ${unit} sets authentication_backend.file.path; leave it and authentication_backend.ldap out of the settings.";
+        }
+        {
+          assertion = cfg.usersFile == null || lib.all (path: at path cfg.settings != false) [["authentication_backend" "password_reset" "disable"] ["authentication_backend" "password_change" "disable"]];
+          message = "idr.authelia.usersFile of service ${unit} is read-only, so authentication_backend.password_reset and password_change must stay disabled.";
+        }
+        {
+          assertion = cookieProblems == [];
+          message = "idr.authelia.settings of service ${unit}:\n${lib.concatStringsSep "\n" cookieProblems}";
+        }
+        {
+          assertion = lib.length subpaths <= 1;
+          message = "idr.authelia.settings.session.cookies of service ${unit}: Authelia supports one non-root portal path per instance.";
+        }
+        {
+          assertion = storedKeys == [];
+          message = "idr.authelia.settings.identity_providers.oidc.jwks of service ${unit}: give each key as a secret reference, not as text or a file in the store.";
+        }
+        {
+          assertion = plainClientSecrets == [];
+          message = "idr.authelia.settings.identity_providers.oidc.clients of service ${unit}: a client_secret in the settings must be a digest, as `authelia crypto hash generate` prints, or a secret reference.";
+        }
+        {
+          assertion = deprecatedSecrets == [];
+          message = deprecatedSecretMessage;
+        }
+        {
+          # Each marker stands for one reference.
+          assertion = lib.length (lib.splitString "@@idr-authelia-secret-" (builtins.toJSON (marked settings))) == lib.length references + 1;
+          message = "idr.authelia.settings of service ${unit} contains text that idr uses to place secrets: @@idr-authelia-secret-.";
+        }
+      ]
+      ++ lib.optionals (ingressIds != []) [
+        {
+          assertion = portalDomains != [];
+          message = "The ingress of service ${unit} serves Authelia's portal at session.cookies' authelia_url, which the settings lack.";
+        }
+        {
+          assertion = !sharedPortalHost || (subpaths != [] && !(lib.elem "/" portalPaths));
+          message = "idr.authelia.portalVirtualHost of service ${unit} requires a portal subpath for each cookie.";
+        }
+      ];
+
+    idr.secrets-source =
+      lib.mapAttrs' (key: value: lib.nameValuePair (credentialOf key) value) cfg.secrets
+      // lib.optionalAttrs (cfg.usersFile != null) {authelia-users = cfg.usersFile;};
+
+    configData."authelia.yml".source = file;
+
+    # systemd gives ExecStartPre and ExecStart separate credential snapshots.
+    # Validate privately and then replace the launcher in the same process,
+    # so Authelia starts with the snapshot that was just validated.
+    process.argv = [start authelia file];
+
+    systemd.service = {
+      description = "Authelia authentication portal ${unit}";
+      # Authelia reads its credentials when it starts, so a changed secret
+      # restarts it.
+      wants = restarts;
+      after = restarts;
+      partOf = restarts;
+      environment =
+        lib.mapAttrs' (key: _: lib.nameValuePair (variableOf key) "${credentials}/${credentialOf key}") scalarSecrets
+        // lib.optionalAttrs templated {X_AUTHELIA_CONFIG_FILTERS = "template";};
+      serviceConfig = {
+        # Started once its credentials are in place.
+        Type = "exec";
+        DynamicUser = true;
+        User = instance;
+        StateDirectory = instance;
+        StateDirectoryMode = "0700";
+        UMask = "0077";
+        LoadCredential = lib.mapAttrsToList (name: secret: "${name}:${toString secret.path}") loaded;
+        # Started once Authelia answers; failed once it has gone.
+        ExecStartPost = "${pkgs.writers.writeNu "authelia-ready" (builtins.readFile ./ready.nu)} \$MAINPID http://127.0.0.1:${toString cfg.port}/api/health";
+        Restart = "always";
+        RestartSec = "5s";
+        # Authelia ends its requests on SIGTERM.
+        TimeoutStopSec = "30s";
+        PrivateTmp = true;
+        PrivateDevices = true;
+        ProtectClock = true;
+        ProtectControlGroups = true;
+        ProtectHome = true;
+        ProtectHostname = true;
+        ProtectKernelLogs = true;
+        ProtectKernelModules = true;
+        ProtectKernelTunables = true;
+        ProtectProc = "invisible";
+        LockPersonality = true;
+        MemoryDenyWriteExecute = true;
+        RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_UNIX"];
+        RestrictRealtime = true;
+        RestrictSUIDSGID = true;
+        SystemCallArchitectures = "native";
+        SystemCallErrorNumber = "EPERM";
+        SystemCallFilter = ["@system-service" "~@cpu-emulation" "~@debug" "~@keyring" "~@memlock" "~@obsolete" "~@privileged" "~@setuid"];
+      };
+    };
+
+    # The ingress reaches the portal, which it serves at the hosts of the
+    # cookies' authelia_url.
+    idr.mesh.peers = lib.genAttrs ingressIds (_: {
+      inbound = [
+        {
+          proto = "tcp";
+          inherit (cfg) port;
+        }
+      ];
+    });
+  };
+}
