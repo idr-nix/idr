@@ -235,20 +235,19 @@ in {
 
     devshell.startup_env = lib.mkForce ''
       ${lib.optionalString (cfg.flakeSource != null) ''
-        # Upstream uses the caller's directory inside nix develop and direnv. Like Nix's
-        # own flake lookup, take the nearest enclosing flake.nix without leaving the
-        # Git repository. Only the entered flake's own flake.nix counts, so a shell
-        # started by flake reference inside another project never writes into it.
-        # Otherwise keep the caller's directory.
-        if [[ -n ''${IN_NIX_SHELL:-} || ''${DIRENV_IN_ENVRC:-} = 1 ]]; then
-          __idr_root=$PWD
-          until [[ -e "$__idr_root/flake.nix" || -e "$__idr_root/.git" || -z "$__idr_root" ]]; do
-            __idr_root=''${__idr_root%/*}
-          done
-          if ${pkgs.diffutils}/bin/cmp -s "$__idr_root/flake.nix" ${lib.escapeShellArg "${cfg.flakeSource}/flake.nix"}; then
-            PRJ_ROOT=''${__idr_root:-/}
+        # Find the enclosing flake without leaving the Git repository. Project
+        # reminders use the match even when nix run falls back to a store path.
+        __idr_checkout_root=$PWD
+        until [[ -e "$__idr_checkout_root/flake.nix" || -e "$__idr_checkout_root/.git" || -z "$__idr_checkout_root" ]]; do
+          __idr_checkout_root=''${__idr_checkout_root%/*}
+        done
+        if ${pkgs.diffutils}/bin/cmp -s "$__idr_checkout_root/flake.nix" ${lib.escapeShellArg "${cfg.flakeSource}/flake.nix"}; then
+          __idr_checkout_root=''${__idr_checkout_root:-/}
+          if [[ -n ''${IN_NIX_SHELL:-} || ''${DIRENV_IN_ENVRC:-} = 1 ]]; then
+            PRJ_ROOT=$__idr_checkout_root
           fi
-          unset __idr_root
+        else
+          unset __idr_checkout_root
         fi
       ''}
       if [[ -f "$PRJ_ROOT/.env" ]]; then

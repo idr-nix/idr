@@ -35,10 +35,11 @@ top: {lib, ...}: {
 
         with subtest("bootstrap the public IDR URL without SSH credentials"):
             machine.succeed("test ! -e /home/operator/.ssh/id_ed25519")
-            machine.succeed(
-                "su - operator -c 'GIT_SSH_COMMAND=false GIT_TERMINAL_PROMPT=0 nix run \"git+https://github.com/idr-nix/idr\" -- idr-mk-project path/to/project'",
+            output = machine.succeed(
+                "su - operator -c 'GIT_SSH_COMMAND=false GIT_TERMINAL_PROMPT=0 nix run \"git+https://github.com/idr-nix/idr\" -- idr-mk-project path/to/project 2>&1'",
                 timeout=600,
             )
+            assert "IDR reminders need review" not in output, output
             machine.succeed(
                 "su - operator -c 'cd path/to/project && test -f .env && "
                 "git ls-files --error-unmatch flake.nix flake.lock .envrc .gitignore'"
