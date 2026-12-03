@@ -1,6 +1,6 @@
 top: {...}: {
   config = {
-    systemd.network.networks."{{ example_mac }}" = {
+    systemd.network.networks."00-{{ example_mac }}" = {
       matchConfig.MACAddress = "{{ example_mac }}";
       address = [
         "192.0.2.10/24"
