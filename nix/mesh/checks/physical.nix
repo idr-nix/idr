@@ -1,0 +1,350 @@
+top: {lib, ...}: {
+  perSystem = {pkgs, ...}: {
+    checks.mesh-physical = pkgs.testers.runNixOSTest ({meshFixture, ...}: {
+      imports = [(lib.modules.importApply ./fixture.nix {inherit top;})];
+      name = "mesh-physical";
+      nodes.alpha = {
+        networking.interfaces.eth1.ipv6.addresses = [
+          {
+            address = "2001:db8:1::1";
+            prefixLength = 64;
+          }
+        ];
+        services.dnsmasq = {
+          enable = true;
+          settings = {
+            interface = "eth1";
+            bind-interfaces = true;
+            address = "/physical.test/192.168.1.1";
+          };
+        };
+        networking.firewall.allowedUDPPorts = [53 60006 60007];
+      };
+      nodes.beta = {
+        networking.interfaces.eth1.ipv6.addresses = [
+          {
+            address = "2001:db8:1::2";
+            prefixLength = 64;
+          }
+        ];
+        # Only the uplink manager learns this DNS address.
+        systemd.network.netdevs.test-bridge.netdevConfig = {
+          Kind = "bridge";
+          Name = "uplink0";
+        };
+        systemd.network.networks."05-test-member" = {
+          matchConfig.Name = "eth1";
+          bridge = ["uplink0"];
+        };
+        systemd.network.networks."05-test-bridge" = {
+          matchConfig.Name = "uplink0";
+          address = ["192.168.1.2/24" "2001:db8:1::2/64"];
+          dns = ["192.168.1.1"];
+        };
+        idr.mesh.internet.nameservers = ["192.168.1.1"];
+        boot.initrd = {
+          systemd.network.enable = true;
+          availableKernelModules = ["virtio_net"];
+          systemd.network.netdevs.test-bridge.netdevConfig = {
+            Kind = "bridge";
+            Name = "uplink0";
+          };
+          systemd.network.networks."10-member" = {
+            matchConfig.Name = "eth1";
+            bridge = ["uplink0"];
+          };
+          systemd.network.networks."10-uplink" = {
+            matchConfig.Name = "uplink0";
+            address = ["192.168.1.2/24"];
+          };
+          systemd.services.check-initrd-uplink = {
+            wantedBy = ["initrd.target"];
+            before = ["initrd.target" "initrd-switch-root.target"];
+            after = ["systemd-networkd.service"];
+            unitConfig.DefaultDependencies = false;
+            serviceConfig = {
+              Type = "oneshot";
+              ExecStart = [
+                "${pkgs.systemd}/lib/systemd/systemd-networkd-wait-online -i uplink0:routable --timeout=60"
+                "${pkgs.coreutils}/bin/test ! -e /run/netns/physical"
+                "${pkgs.coreutils}/bin/touch /run/initrd-uplink-ready"
+              ];
+            };
+          };
+        };
+        idr.network.physical.enable = true;
+        services.openssh.enable = true;
+        system.services.app.idr.mesh.publish = [
+          {
+            proto = "tcp";
+            port = {
+              from = 8080;
+              to = 8081;
+            };
+            sources = ["192.168.1.1/32" "2001:db8:1::1/128"];
+          }
+        ];
+        specialisation.ingressOnly.configuration = {
+          idr.network.physical.rootLink = {
+            enable = true;
+            publish = [
+              {
+                proto = "tcp";
+                port = 8084;
+              }
+              {
+                proto = "udp";
+                port = 8085;
+              }
+            ];
+          };
+          system.services.app.idr.mesh.publish = [
+            {
+              proto = "tcp";
+              port = 8083;
+            }
+            {
+              proto = "udp";
+              port = 8086;
+            }
+          ];
+        };
+        specialisation.drainLast.configuration = {
+          system.services.app.idr.mesh.publish = lib.mkForce [];
+          idr.network.physical.rootLink = {
+            enable = true;
+            publish = [
+              {
+                proto = "tcp";
+                port = 8080;
+              }
+              {
+                proto = "udp";
+                port = 8086;
+              }
+            ];
+          };
+        };
+        specialisation.migration.configuration = {
+          systemd.network.networks."90-unused".matchConfig.Name = "unused";
+          idr.network.physical.rootLink = {
+            enable = true;
+            internet.enable = true;
+            publish = [
+              {
+                proto = "tcp";
+                port = 8083;
+                sources = ["192.168.1.1/32" "2001:db8:1::1/128"];
+              }
+              {
+                proto = "udp";
+                port = {
+                  from = 8085;
+                  to = 8086;
+                };
+              }
+            ];
+          };
+          system.services.app.idr.mesh = {
+            publish = [
+              {
+                proto = "tcp";
+                port = 8082;
+              }
+            ];
+            internet = {
+              enable = true;
+              allow = [
+                {
+                  proto = "tcp";
+                  port = 2379;
+                }
+                {
+                  proto = "udp";
+                  port = {
+                    from = 60006;
+                    to = 60008;
+                  };
+                  destinations = ["192.168.1.1"];
+                }
+              ];
+            };
+          };
+        };
+        systemd.services.root-keepalive = {
+          wantedBy = ["multi-user.target"];
+          serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 -m http.server 8083 --bind :: --protocol HTTP/1.1 --directory ${pkgs.writeTextDir "index.html" "root"}";
+        };
+        systemd.services.root-http = {
+          wantedBy = ["multi-user.target"];
+          serviceConfig.ExecStart = "${lib.getExe pkgs.busybox} httpd -f -p [::]:8084 -h ${pkgs.writeTextDir "index.html" "root"}";
+        };
+      };
+      testScript =
+        meshFixture.script
+        + ''
+          setup_mesh()
+          beta.succeed("test -e /run/initrd-uplink-ready", "ip -n physical addr show uplink0 | grep 192.168.1.2")
+          assert beta.succeed("stat -c '%a:%U' /run/idr-physical").strip() == "700:root"
+          beta.fail("ip link show eth1", "ip -4 route get 1.1.1.1", "ip -6 route get 2606:4700:4700::1111")
+          beta.succeed(etcd + f"--user=root:public-test-root get {scope} --prefix --limit=1 -w json | jq -e '.count > 0'")
+          beta.succeed("ip -n idr-mesh-app link show idr-mesh")
+          alpha.wait_until_succeeds(request("beta"))
+          beta.wait_until_succeeds(request("alpha"))
+          def fetch(port):
+              return f"curl -fsS --max-time 3 http://192.168.1.2:{port}/"
+          alpha.succeed(fetch(8080), "curl -gfsS --max-time 3 http://[2001:db8:1::2]:8080/")
+          alpha.succeed("ip address add 192.168.1.42/24 dev eth1")
+          alpha.fail("curl --interface 192.168.1.42 -fsS --max-time 2 http://192.168.1.2:8080/")
+          publish_ip = beta.succeed("jq -r .state.workloadAddress4 /run/idr-mesh-publish/app/state.json").strip()
+          beta.fail(f"ip netns exec physical curl -fsS --max-time 2 http://{publish_ip}:8080/")
+          alpha.fail(fetch(8083))
+          # Send exchanges on one TCP session across both switches. Also
+          # establish new connections to the unchanged HTTP port throughout.
+          beta.succeed("systemd-run --unit=echo ip netns exec idr-mesh-app ${pkgs.socat}/bin/socat TCP-LISTEN:8081,reuseaddr,fork EXEC:${pkgs.coreutils}/bin/cat")
+          alpha.succeed("systemd-run --unit=continuity ${pkgs.python3}/bin/python3 ${pkgs.writeText "continuity.py" ''
+            import socket
+            import time
+            import urllib.request
+            from pathlib import Path
+
+            with socket.create_connection(("192.168.1.2", 8081), timeout=5) as stream:
+                while not Path("/run/end-continuity").exists():
+                    stream.sendall(b"x")
+                    assert stream.recv(1) == b"x"
+                    with urllib.request.urlopen("http://192.168.1.2:8080/", timeout=5) as reply:
+                        assert reply.read().strip() in (b"beta", b"root")
+                    Path("/run/continuity-ready").touch()
+                    time.sleep(0.1)
+          ''}")
+          alpha.wait_until_succeeds("test -e /run/continuity-ready")
+          networkd = beta.succeed("systemctl show idr-physical-networkd -p InvocationID --value")
+          beta.fail("ip link show uplink0")
+          pid = beta.succeed("systemctl show -p InvocationID --value app")
+          port = beta.succeed("ip netns exec idr-mesh-app wg show idr-mesh listen-port").strip()
+          beta.succeed(f"ip netns exec physical ss -uln 'sport = :{port}' | grep ':{port} '")
+          beta.fail(f"ss -uln 'sport = :{port}' | grep ':{port} '")
+          alpha.wait_until_succeeds("ssh-keyscan -T 2 192.168.1.2 2>/dev/null | grep ssh-")
+
+          def udp(source=60005):
+              # Reuse the same five-tuple on both sides of the handoff.
+              probe = "${pkgs.python3}/bin/python3 ${pkgs.writeText "udp-client.py" ''
+            import socket
+            import sys
+
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(3)
+                sock.bind(("192.168.1.1", int(sys.argv[1])))
+                sock.connect(("192.168.1.2", 8086))
+                sock.send(b"packet")
+                print(sock.recv(128).decode())
+          ''}"
+              return alpha.succeed(f"{probe} {source}").strip()
+
+          # TURN relays can also send first from their published port.
+          datagrams = "${pkgs.python3}/bin/python3 ${pkgs.writeText "udp-receiver.py" ''
+            import select
+            import socket
+            import sys
+
+            name = sys.argv[1]
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp.bind(("", 8086))
+            control = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            control.bind("/run/test-udp-" + name)
+            while True:
+                for sock in select.select([udp, control], [], [])[0]:
+                    data, peer = sock.recvfrom(1024)
+                    if sock == control:
+                        udp.sendto(b"hello", ("192.168.1.1", int(data)))
+                    else:
+                        udp.sendto(name.encode() + b"-" + data, peer)
+          ''}"
+          beta.succeed(f"systemd-run --unit=root-datagrams {datagrams} root")
+          beta.succeed(f"systemd-run --unit=mesh-datagrams ip netns exec idr-mesh-app {datagrams} mesh")
+
+          def public_source(sender, port):
+              cmd = "${pkgs.python3}/bin/python3 ${pkgs.writeText "udp-peer.py" ''
+            from pathlib import Path
+            import socket
+            import sys
+
+            port = int(sys.argv[1])
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.bind(("", port))
+            Path(f"/run/peer-{port}-ready").touch()
+            data, (_, source) = s.recvfrom(128)
+            assert data == b"hello"
+            Path(f"/run/peer-{port}-source").write_text(str(source))
+          ''}"
+              alpha.succeed(f"systemd-run --unit=peer-{port} {cmd} {port}")
+              alpha.wait_until_succeeds(f"test -f /run/peer-{port}-ready")
+              beta.succeed(f"echo {port} | ${pkgs.socat}/bin/socat -u - UNIX-SENDTO:/run/test-udp-{sender}")
+              return int(alpha.wait_until_succeeds(f"cat /run/peer-{port}-source", timeout=10))
+          beta.succeed("/run/booted-system/specialisation/migration/bin/switch-to-configuration test")
+          assert alpha.wait_until_succeeds(fetch(8083)).strip() == "root"
+          assert public_source("root", 60006) == 8086
+          assert public_source("mesh", 60007) != 8086
+          assert udp() == "root-packet"
+          assert alpha.succeed("curl -gfsS --max-time 3 http://[2001:db8:1::2]:8083/").strip() == "root"
+          beta.succeed("ping -6 -c1 2001:db8:1::1")
+          beta.succeed("ip route get 1.1.1.1 | grep idr-physical", "ping -c1 192.168.1.1")
+          beta.wait_until_succeeds("getent ahostsv4 physical.test | grep 192.168.1.1")
+          beta.succeed(inside("getent ahostsv4 physical.test | grep 192.168.1.1"))
+          assert beta.succeed("systemctl show -p InvocationID --value app") == pid
+          # Move one published port to a ready workload. Keep an HTTP/1.1
+          # connection to the host listener open until new clients reach mesh.
+          beta.succeed("systemd-run --unit=mesh-http ip netns exec idr-mesh-app ${lib.getExe pkgs.busybox} httpd -f -p [::]:8083 -h ${pkgs.writeTextDir "index.html" "mesh"}")
+          alpha.succeed("systemd-run --unit=drain ${pkgs.python3}/bin/python3 ${pkgs.writeText "drain.py" ''
+            from http.client import HTTPConnection
+            from pathlib import Path
+            import time
+
+            http = HTTPConnection("192.168.1.2", 8083, timeout=5)
+            http.connect()
+            stream = http.sock
+            while not Path("/run/drained").exists():
+                http.request("GET", "/")
+                assert http.getresponse().read() == b"root" and http.sock is stream
+                fresh = HTTPConnection("192.168.1.2", 8083, timeout=0.5)
+                fresh.request("GET", "/")
+                assert fresh.getresponse().read() in (b"root", b"mesh")
+                fresh.close()
+                Path("/run/draining").touch()
+                time.sleep(0.1)
+          ''}")
+          alpha.wait_until_succeeds("test -e /run/draining")
+          beta.succeed("/run/booted-system/specialisation/ingressOnly/bin/switch-to-configuration test")
+          beta.fail("ip route get 192.168.1.1 ipproto tcp", "ping -c1 -W1 192.168.1.1")
+          beta.succeed('test -z "$(ip -4 route show default)"')
+          assert udp(60006) == "mesh-packet"
+          assert udp() == "mesh-packet"
+          assert alpha.succeed(fetch(8083)).strip() == "mesh"
+          assert alpha.succeed(fetch(8084)).strip() == "root"
+          assert beta.succeed("systemctl show idr-physical-networkd -p InvocationID --value") == networkd
+          beta.succeed("systemctl restart systemd-resolved")
+          assert alpha.succeed(fetch(8084)).strip() == "root"
+          alpha.succeed("touch /run/drained")
+          alpha.wait_until_fails("systemctl is-active --quiet drain")
+          alpha.succeed("test $(systemctl show drain --property=Result --value) = success")
+          # Hand off the last mesh publications in the other direction.
+          # The TCP echo stream must keep its veth until it drains.
+          beta.succeed("systemd-run --unit=root-destination ${lib.getExe pkgs.busybox} httpd -f -p [::]:8080 -h ${pkgs.writeTextDir "index.html" "root"}")
+          beta.succeed("/run/booted-system/specialisation/drainLast/bin/switch-to-configuration test")
+          assert alpha.succeed(fetch(8080)).strip() == "root"
+          assert udp() == "root-packet"
+          alpha.succeed("touch /run/end-continuity")
+          alpha.wait_until_fails("systemctl is-active --quiet continuity")
+          alpha.succeed("test $(systemctl show continuity --property=Result --value) = success")
+          # Expire closed HTTP connections without waiting for TCP TIME_WAIT.
+          beta.succeed("ip netns exec physical ${pkgs.conntrack-tools}/bin/conntrack -D -p tcp --state TIME_WAIT || true")
+          beta.wait_until_fails("ip -n idr-mesh-app link show idr-publish", timeout=150)
+          beta.succeed("/run/booted-system/bin/switch-to-configuration test")
+          beta.fail("ip link show idr-physical", "ip route get 1.1.1.1")
+          alpha.fail(fetch(8083))
+          alpha.succeed(fetch(8080), request("beta"))
+          assert beta.succeed("systemctl show -p InvocationID --value app") == pid
+        '';
+    });
+  };
+}

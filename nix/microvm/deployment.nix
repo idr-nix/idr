@@ -37,7 +37,8 @@
     # Record the running system as the latest predecessor before deploying.
     ${machine.pkgs.nix}/bin/nix-env --profile /nix/var/nix/profiles/system \
       --set "$(${machine.pkgs.coreutils}/bin/readlink -f /run/current-system)"
-    exec ${activation}/activate-rs activate ${activation} \
+    # This entry point checked the guest before setting its profile above.
+    exec ${lib.getExe' deployRs "activate"} activate ${activation} \
       --profile-path /nix/var/nix/profiles/system --auto-rollback --magic-rollback \
       --confirm-timeout 30 --temp-path "$1"
   '';

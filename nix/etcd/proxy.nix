@@ -5,6 +5,7 @@ top: {
   utils,
   ...
 }: let
+  physical = import ../preset/network/units.nix {inherit config lib;};
   cfg = config.idr.etcd;
   proxies = lib.filterAttrs (_: proxy: proxy.enable) cfg.proxy;
   address = name: top.idr-lib.mkLocalIPv6 "idr-etcd-proxy-${name}";
@@ -40,13 +41,23 @@ in {
     };
     networking.hosts = lib.mapAttrs' (name: _: lib.nameValuePair (address name) ["${name}.etcd.internal"]) proxies;
 
+    # Keep the usual local address available to host clients while the
+    # actual proxy dials its upstreams from the uplink namespace.
+    systemd.sockets = lib.mkIf physical.enabled (lib.mapAttrs' (name: _:
+      lib.nameValuePair "idr-etcd-local-${name}" {
+        wantedBy = ["sockets.target"];
+        listenStreams = ["[${address name}]:${port}"];
+        socketConfig.FreeBind = true;
+      })
+    proxies);
+
     systemd.services =
       lib.mapAttrs' (name: proxy:
-        lib.nameValuePair "idr-etcd-proxy-${name}" {
+        lib.nameValuePair "idr-etcd-proxy-${name}" (physical.client {
           description = "etcd gRPC proxy ${name}";
           wantedBy = ["multi-user.target"];
-          requires = [deviceUnit];
-          after = [deviceUnit "network.target"];
+          requires = [deviceUnit] ++ lib.optional physical.enabled "idr-etcd-proxy-addresses.service";
+          after = [deviceUnit "network.target"] ++ lib.optional physical.enabled "idr-etcd-proxy-addresses.service";
           path = [pkgs.coreutils];
           # grpc-proxy's --cacert also checks an absent client certificate. Use Go's trust store.
           environment = lib.optionalAttrs (proxy.caCert != null) {
@@ -80,10 +91,31 @@ in {
               ]
               ++ proxy.extraArgs);
           };
-        })
+        }))
       proxies
+      // lib.optionalAttrs physical.enabled ({
+          idr-etcd-proxy-addresses = physical.service {
+            description = "Local etcd proxy addresses in physical";
+            serviceConfig = {
+              Type = "oneshot";
+              RemainAfterExit = true;
+              ExecStart = lib.mapAttrsToList (name: _: "${pkgs.iproute2}/bin/ip -6 addr replace ${address name}/128 dev lo nodad") proxies;
+            };
+          };
+        }
+        // lib.mapAttrs' (name: _:
+          lib.nameValuePair "idr-etcd-local-${name}" (physical.service {
+            description = "Connect host clients to the local etcd proxy ${name}";
+            requires = ["idr-etcd-proxy-${name}.service"];
+            after = ["idr-etcd-proxy-${name}.service"];
+            serviceConfig = {
+              DynamicUser = true;
+              ExecStart = "${config.systemd.package}/lib/systemd/systemd-socket-proxyd ${name}.etcd.internal:${port}";
+            };
+          }))
+        proxies)
       // lib.mapAttrs' (name: proxy:
-        lib.nameValuePair "idr-etcd-trust-proxy-${name}" {
+        lib.nameValuePair "idr-etcd-trust-proxy-${name}" (physical.client {
           description = "Forget replaced certificates of etcd proxy ${name}";
           path = [pkgs.coreutils pkgs.openssl config.systemd.package];
           serviceConfig = {
@@ -92,7 +124,7 @@ in {
               ++ [trust "settle" (trustState name) "${proxy.caCert}" "idr-etcd-proxy-${name}.service" (metricsFile name)]
               ++ map (endpoint: "${top.idr-lib.normalizeHost endpoint.domain}:${toString endpoint.port}") proxy.endpoints);
           };
-        })
+        }))
       trusting;
     systemd.timers = lib.mapAttrs' (name: _:
       lib.nameValuePair "idr-etcd-trust-proxy-${name}" {

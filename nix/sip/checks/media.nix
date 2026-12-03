@@ -116,6 +116,7 @@ top: {lib, ...}: {
             system.services.fax = fax meshFixture;
           };
           beta = {nodes, ...}: {
+            idr.network.physical.enable = true;
             # Internet access from the mesh needs a name server, which nothing
             # asks here: the provider has an address.
             idr.mesh.internet.nameservers = ["192.168.1.1"];

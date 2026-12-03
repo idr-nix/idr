@@ -162,6 +162,7 @@ in {
     systemd.services.sops-install-secrets = lib.mkIf (config.sops.secrets != {}) {
       after = ["systemd-tmpfiles-setup.service"];
     };
+    idr.network.physical.enable = lib.mkDefault false;
     networking.useDHCP = false;
     networking.nftables.enable = true;
     environment.systemPackages = [pkgs.curl pkgs.etcd pkgs.jq pkgs.nftables pkgs.wireguard-tools];

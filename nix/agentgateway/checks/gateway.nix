@@ -203,6 +203,7 @@ top: {lib, ...}: {
           # The gateway's role: its ports, the provider's model with its key,
           # and the MCP server.
           beta = {nodes, ...}: {
+            idr.network.physical.enable = true;
             system.services.gateway = {config, ...}: {
               imports = [nodes.alpha.system.services.chat.idr.agentgateway.module];
               idr.mesh.tls.caSecret = meshFixture.secret "gateway-ca";

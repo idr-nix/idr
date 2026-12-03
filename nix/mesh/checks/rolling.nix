@@ -12,7 +12,7 @@ top: {lib, ...}: {
       ];
       name = "mesh-rolling";
       nodes =
-        lib.mapAttrs (name: specialisation: let
+        lib.mapAttrs (name: node: let
           instance = body: {
             imports = [
               (meshFixture.mkService {
@@ -41,19 +41,23 @@ top: {lib, ...}: {
             };
           };
         in {
-          inherit specialisation;
+          imports = [node];
           # alpha runs a second instance of the same service.
           system.services =
             {rolling = instance name;}
             // lib.optionalAttrs (name == "alpha") {rolling-2 = instance "alpha-2";};
         }) {
-          alpha.rollback.configuration = {
+          alpha.specialisation.rollback.configuration = {
             system.services.rolling.idr.mesh.rolling.wait = false;
             systemd.services.rolling.environment.ROLLING_TEST_VERSION = "A";
             # The test starts the worker after the rollback has been staged.
             systemd.services.idr-mesh-roll-worker-rolling.wantedBy = lib.mkForce [];
           };
-          beta = {};
+          beta = {
+            idr.network.physical.enable = true;
+            idr.mesh.etcd.main.endpoint = lib.mkForce "https://etcd-alpha.example.test:2379";
+            security.pki.certificateFiles = [../../devshell/checks/fixtures/etcd/ca.pem];
+          };
         };
       testScript =
         meshFixture.script
@@ -130,6 +134,7 @@ top: {lib, ...}: {
               assert inv(alpha) != before
 
           with subtest("maintenance turns are operation specific"):
+              beta.fail("ip route get 192.168.1.1")
               alpha.succeed("idr-mesh turn acquire rolling work-a", "idr-mesh turn confirm rolling work-a")
               beta.fail("idr-mesh turn acquire rolling work-b")
               beta.succeed("idr-mesh turn release rolling work-b")

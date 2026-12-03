@@ -12,13 +12,15 @@ top: {
 in {
   key = toString ./nixos-module.nix;
 
-  imports = top.idr-lib.importApplyAll top [
-    ./options.nix
-    ./server.nix
-    ./proxy.nix
-    ./rbac.nix
-    ./persistence.nix
-  ];
+  imports =
+    [../preset/network/physical.nix]
+    ++ top.idr-lib.importApplyAll top [
+      ./options.nix
+      ./server.nix
+      ./proxy.nix
+      ./rbac.nix
+      ./persistence.nix
+    ];
 
   config = lib.mkIf cfg.enable {
     networking.hosts = lib.zipAttrs (map (endpoint: {

@@ -8,6 +8,7 @@
   pkgs,
   ...
 }: let
+  physical = import ../preset/network/units.nix {inherit config lib;};
   enabled = lib.filterAttrs (_: service: service.rolling.enable) meshServices;
   deferred = lib.filterAttrs (_: service: !service.rolling.wait) enabled;
   # These directives are ignored or handled as reloads by the NixOS service
@@ -119,7 +120,7 @@ in {
     };
     systemd.services =
       {
-        "idr-mesh-turn@" = {
+        "idr-mesh-turn@" = physical.client {
           description = "Process one local mesh turn request";
           after = meshEtcd.targets;
           serviceConfig = {

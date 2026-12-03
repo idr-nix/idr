@@ -322,6 +322,7 @@ top: {lib, ...}: {
           };
           # The egress role: its listener, and the applications' modules.
           beta = {nodes, ...}: {
+            idr.network.physical.enable = true;
             system.services.egress = {
               imports = [
                 top.self.modules.service.envoy
@@ -460,7 +461,7 @@ top: {lib, ...}: {
             assert reply.strip() == "chat:", reply
             first = json.loads(beta.succeed(f"cat {shared}.json"))["value"]
             ca = first["certificates"][0]
-            assert ca.splitlines()[1] in alpha.succeed(bundle("chat"))
+            alpha.succeed(f"{bundle('chat')} | grep -F {shlex.quote(ca.splitlines()[1])} >/dev/null")
             # speech has no TLS domains, so it trusts only the system's certificates.
             alpha.succeed(f"cmp <({bundle('speech')}) /etc/ssl/certs/ca-certificates.crt")
             beta.succeed("systemctl is-active egress-certificates.timer", "jq -e .services.egress.reload /etc/idr-mesh/services.json")
@@ -515,7 +516,7 @@ top: {lib, ...}: {
             alpha.succeed(admin + f"put {scope}${egressId}/shared/ca < ${replacementCa}/value.json")
             replacement = alpha.succeed("cat ${replacementCa}/ca.pem")
             alpha.wait_until_succeeds(f"{bundle('chat')} | grep -qF '{replacement.splitlines()[1]}'", timeout=60)
-            assert ca.splitlines()[1] not in alpha.succeed(bundle("chat"))
+            alpha.fail(f"{bundle('chat')} | grep -F {shlex.quote(ca.splitlines()[1])} >/dev/null")
             alpha.wait_until_succeeds(https("chat"), timeout=60)
             unchanged(running)
 

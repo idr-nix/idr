@@ -62,6 +62,7 @@ top: {lib, ...}: {
           };
         };
         beta = {
+          idr.network.physical.enable = true;
           networking.firewall.filterForward = true;
           # Internet access from the mesh needs a name server, which nothing
           # asks here.

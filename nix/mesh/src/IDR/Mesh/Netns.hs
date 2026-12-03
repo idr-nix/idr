@@ -33,7 +33,7 @@ create ns privateKey = do
   NS.create handle
   links <- NS.json handle ["ip", "-json", "link", "show"] :: IO [Object]
   names <- either fail pure $ traverse (parseEither (.: "ifname")) links
-  -- Create from the host namespace so WireGuard's UDP socket stays there.
+  -- netd runs in the uplink namespace. WireGuard keeps its UDP socket there.
   unless (("idr-mesh" :: Text) `elem` names) $
     ip ["link", "add", "dev", "idr-mesh", "netns", NS.path handle, "type", "wireguard"]
   setPrivateKey ns privateKey
@@ -42,7 +42,7 @@ create ns privateKey = do
 
 remove :: NS.Workload -> IO ()
 remove ns = do
-  -- Close the host UDP socket even if a straggler keeps the namespace alive.
+  -- Close the transport UDP socket even if a straggler keeps the namespace alive.
   pinned <- NS.available handle
   when pinned $ do
     devices <- NS.output handle ["wg", "show", "interfaces"]

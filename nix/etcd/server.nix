@@ -5,6 +5,11 @@ top: {
   utils,
   ...
 }: let
+  physical = import ../preset/network/units.nix {inherit config lib;};
+  manager =
+    if physical.enabled
+    then "idr-physical-networkd"
+    else "systemd-networkd";
   cfg = config.idr.etcd;
   instances = lib.listToAttrs (lib.concatLists (lib.mapAttrsToList (clusterName: cluster:
     lib.mapAttrsToList (name: instance:
@@ -15,7 +20,10 @@ top: {
   # Only privileged processes may bind it, so no local process can take over a
   # member's peer traffic while the member is down.
   peerPort = 1023;
-  deviceUnit = "sys-subsystem-net-devices-${utils.escapeSystemdPath interface}.device";
+  deviceUnit =
+    if physical.enabled
+    then "${manager}.service"
+    else "sys-subsystem-net-devices-${utils.escapeSystemdPath interface}.device";
   networkSecrets =
     {idr-etcd-private-key = cfg.privateNetwork.privKey;}
     // lib.listToAttrs (lib.imap0 (index: peer:
@@ -78,22 +86,38 @@ top: {
         port = peerPort;
       }) (lib.attrValues instance.peers))
     (lib.attrValues instances);
+  inputRules = lib.concatMapStringsSep "\n" (rule: let
+    family =
+      if lib.hasInfix ":" rule.source
+      then "ip6"
+      else "ip";
+  in
+    lib.optionalString (rule ? interface) ''iifname "${rule.interface}" ''
+    + "${family} saddr ${rule.source} "
+    + lib.optionalString (rule ? destination) "${family} daddr ${rule.destination} "
+    + "${rule.protocol} dport ${toString rule.port} accept")
+  rules;
 in {
   config = lib.mkIf (cfg.enable && instances != {}) {
+    idr.network.physical = lib.mkIf physical.enabled {
+      netdevs.${interface} = "private";
+      extraInputRules = inputRules;
+      reservedPorts =
+        [
+          {
+            proto = "udp";
+            port = cfg.privateNetwork.listenPort;
+          }
+        ]
+        ++ map (instance: {
+          proto = "tcp";
+          port = instance.publicPort;
+        }) (lib.attrValues instances);
+    };
     networking.useNetworkd = true;
     networking.firewall = {
-      extraInputRules = lib.mkIf config.networking.nftables.enable (lib.concatMapStringsSep "\n" (rule: let
-        family =
-          if lib.hasInfix ":" rule.source
-          then "ip6"
-          else "ip";
-      in
-        lib.optionalString (rule ? interface) ''iifname "${rule.interface}" ''
-        + "${family} saddr ${rule.source} "
-        + lib.optionalString (rule ? destination) "${family} daddr ${rule.destination} "
-        + "${rule.protocol} dport ${toString rule.port} accept")
-      rules);
-      extraCommands = lib.mkIf (!config.networking.nftables.enable) (lib.concatMapStringsSep "\n" (rule:
+      extraInputRules = lib.mkIf (!physical.enabled && config.networking.nftables.enable) inputRules;
+      extraCommands = lib.mkIf (!physical.enabled && !config.networking.nftables.enable) (lib.concatMapStringsSep "\n" (rule:
         lib.escapeShellArgs ([
             (
               if lib.hasInfix ":" rule.source
@@ -162,7 +186,7 @@ in {
 
     systemd.services =
       {
-        systemd-networkd = {
+        ${manager} = {
           wants = networkTargets;
           # networkd starts before sysinit, so restart targets alone do not
           # guarantee that SOPS and generated credentials exist yet.
@@ -172,12 +196,12 @@ in {
         # New keys apply to the interface in place. Restarting networkd would
         # renew every peer's session, and it reads the keys again when it
         # restarts for other reasons.
-        idr-etcd-wg-keys = {
+        idr-etcd-wg-keys = physical.service {
           description = "Apply etcd WireGuard keys";
           wantedBy = ["multi-user.target"];
           bindsTo = [deviceUnit];
           wants = networkTargets;
-          after = [deviceUnit "systemd-networkd.service"] ++ networkTargets;
+          after = [deviceUnit "${manager}.service"] ++ networkTargets;
           partOf = networkTargets;
           serviceConfig = {
             Type = "oneshot";
@@ -186,6 +210,8 @@ in {
               [(lib.getExe' pkgs.wireguard-tools "wg") "set" interface "private-key" (toString cfg.privateNetwork.privKey.path)]
               ++ lib.concatMap (peer: ["peer" peer.pubKey "preshared-key" (toString peer.psk.path)]) cfg.privateNetwork.peers
             );
+            Restart = "on-failure";
+            RestartSec = "2s";
             CapabilityBoundingSet = ["CAP_NET_ADMIN"];
           };
         };
@@ -201,11 +227,11 @@ in {
           else lib.unique [instance.cert.restartTarget instance.certKey.restartTarget];
         peerURL = address: "http://${top.idr-lib.normalizeHost address}:${toString peerPort}";
       in
-        lib.nameValuePair unitName {
+        lib.nameValuePair unitName (physical.client {
           description = "etcd member ${name}";
           wantedBy = ["multi-user.target"];
-          requires = [deviceUnit];
-          wants = targets;
+          requires = lib.optional (!physical.enabled) deviceUnit;
+          wants = targets ++ lib.optional physical.enabled deviceUnit;
           after = [deviceUnit "network.target"] ++ targets;
           environment = {
             ETCD_NAME = instance.name;
@@ -253,7 +279,7 @@ in {
             IOSchedulingClass = "best-effort";
             IOSchedulingPriority = 2;
           };
-        })
+        }))
       instances
       // lib.concatMapAttrs (name: instance: {
         # Active once it has issued, so that a deployment with another

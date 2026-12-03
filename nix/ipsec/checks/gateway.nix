@@ -126,6 +126,7 @@ top: {lib, ...}: {
           sites;
         };
         beta = {
+          idr.network.physical.enable = true;
           imports = [top.self.modules.nixos.ipsec];
           networking.interfaces.eth1.ipv6.addresses = [
             {

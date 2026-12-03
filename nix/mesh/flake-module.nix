@@ -7,6 +7,8 @@ top: {lib, ...}: {
     ./checks/lifecycle.nix
     ./checks/psk.nix
     ./checks/publish.nix
+    ./checks/physical.nix
+    ./checks/live-migration.nix
     ./checks/readiness-protocols.nix
     ./checks/rolling.nix
     ./checks/singleton.nix

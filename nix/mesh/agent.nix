@@ -9,6 +9,7 @@
   utils,
   ...
 }: let
+  physical = import ../preset/network/units.nix {inherit config lib;};
   cfg = config.idr.mesh;
   port = toString cfg.portRange.from;
   # Journals and instance IDs. A dynamic user's state lives below /var/lib/private.
@@ -33,7 +34,7 @@ in {
       # netd accepts the agent's requests from this group.
       users.groups.idr-mesh = {};
 
-      systemd.sockets.idr-mesh-agent = {
+      systemd.sockets.idr-mesh-agent = physical.socket {
         description = "Mesh host network notifications";
         wantedBy = ["sockets.target"];
         socketConfig = {
@@ -46,7 +47,7 @@ in {
       # Collects the host's transport addresses, registers every up workload,
       # discovers its peers, probes their health and retires removed workloads.
       # It asks netd for the privileged work.
-      systemd.services.idr-mesh-agent = {
+      systemd.services.idr-mesh-agent = physical.client {
         description = "Mesh agent";
         wantedBy = ["multi-user.target"];
         requires = ["idr-mesh-agent.socket"];

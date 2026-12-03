@@ -4,6 +4,7 @@ top: {
   pkgs,
   ...
 }: let
+  physical = import ../preset/network/units.nix {inherit lib config;};
   cfg = config.idr.etcd;
   reconcile = pkgs.writers.writeNu "idr-etcd-rbac" (builtins.readFile ./setup-users.nu);
   # What the controller trusts: the configured certificate, and those before
@@ -43,7 +44,7 @@ in {
             rbac.users;
         };
       in
-        lib.nameValuePair name {
+        lib.nameValuePair name (physical.client {
           description = "Reconcile etcd users and roles";
           wantedBy = ["multi-user.target"];
           wants = ["network-online.target"] ++ restartTargets;
@@ -86,7 +87,7 @@ in {
             ProtectHome = true;
             UMask = "0077";
           };
-        })
+        }))
       managed
       # The controller runs only when something changed, so the certificates
       # before the configured one are forgotten by a unit of its own. The
@@ -94,7 +95,7 @@ in {
       // lib.mapAttrs' (clusterName: cluster: let
         name = "idr-etcd-rbac-${clusterName}";
       in
-        lib.nameValuePair "idr-etcd-trust-rbac-${clusterName}" {
+        lib.nameValuePair "idr-etcd-trust-rbac-${clusterName}" (physical.client {
           description = "Forget replaced certificates of the etcd RBAC controller of ${clusterName}";
           path = [pkgs.coreutils pkgs.openssl];
           serviceConfig = {
@@ -103,7 +104,7 @@ in {
               ++ [trust "settle" (trustState name) "${cluster.rbac.caCert}" "" ""]
               ++ map (endpoint: "${top.idr-lib.normalizeHost endpoint.domain}:${toString endpoint.port}") cluster.rbac.endpoints);
           };
-        })
+        }))
       trusting;
     systemd.timers = lib.mapAttrs' (clusterName: _:
       lib.nameValuePair "idr-etcd-trust-rbac-${clusterName}" {

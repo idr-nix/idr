@@ -3,6 +3,8 @@ top: {
   flake-parts-lib,
   ...
 }: {
+  imports = [./network/check.nix];
+
   flake.modules.nixos.preset = flake-parts-lib.importApply ./nixos-module.nix top;
 
   idr.reminders.ovmf-nvme-boot = {

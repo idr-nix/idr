@@ -64,6 +64,7 @@ top: {lib, ...}: {
         };
 
         nodes.server = {pkgs, ...}: {
+          idr.network.physical.enable = true;
           services.openssh = {
             enable = true;
             hostKeys = [
@@ -105,6 +106,7 @@ top: {lib, ...}: {
         };
 
         nodes.client = {pkgs, ...}: {
+          imports = [../../preset/network/physical.nix];
           virtualisation = {
             emptyDiskImages = [512];
             useBootLoader = true;
@@ -124,6 +126,7 @@ top: {lib, ...}: {
             };
           };
           specialisation.encrypted.configuration = {
+            idr.network.physical.enable = true;
             idr.disk-unlock.client = {
               enable = true;
               interval = 2;
@@ -184,8 +187,8 @@ top: {lib, ...}: {
               client.shutdown()
               client.start()
               client.wait_for_console_text("Please enter passphrase for disk cryptroot")
-              server.wait_until_succeeds("nc -z -w 2 client 2222")
-              server.fail("nc -z -w 2 client 22")
+              server.wait_until_succeeds("ip netns exec physical nc -z -w 2 client 2222")
+              server.fail("ip netns exec physical nc -z -w 2 client 22")
 
           with subtest("initrd retries and the server decrypts and sends the authorized disk key"):
               server.succeed("systemctl start idr-disk-unlock.socket")
@@ -197,9 +200,11 @@ top: {lib, ...}: {
               )
 
           with subtest("the unlock identity does not grant ordinary root SSH access"):
-              client.wait_for_unit("sshd.service")
+              client.wait_for_unit("sshd.socket")
+              client.succeed("ip -n physical link show eth1")
+              client.fail("ip link show eth1")
               status, output = server.execute(
-                  "ssh -F /dev/null -i ${serverKey} -o BatchMode=yes -o IdentitiesOnly=yes "
+                  "ip netns exec physical ssh -F /dev/null -i ${serverKey} -o BatchMode=yes -o IdentitiesOnly=yes "
                   "-o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 root@client true 2>&1"
               )
               assert status == 255 and "Permission denied (publickey" in output, output

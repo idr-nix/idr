@@ -36,6 +36,7 @@ top: {lib, ...}: {
       in {
         # Generation switching registers its closure in the guest store.
         virtualisation.writableStore = true;
+        idr.network.physical.enable = true;
         # A new root password, as a secret reference.
         systemd.tmpfiles.rules = [
           "d /run/etcd-rbac-test 0750 root root -"
@@ -78,9 +79,11 @@ top: {lib, ...}: {
         start_all()
         for name, machine in [("alpha", alpha), ("beta", beta), ("gamma", gamma)]:
             machine.wait_for_unit(f"idr-etcd-main@{name}.service")
-        admin = "etcdctl --user=root:public-test-root "
-        application = "etcdctl --user=application:public-test-application "
+        admin = "ip netns exec physical etcdctl --user=root:public-test-root "
+        application = "ip netns exec physical etcdctl --user=application:public-test-application "
         alpha.wait_until_succeeds(admin + "user get application")
+        alpha.succeed("ip -n physical link show idr-etcd-wg", "ip netns exec physical wg show idr-etcd-wg latest-handshakes | grep -Eq '[[:space:]][1-9][0-9]+$'")
+        alpha.fail("ip link show idr-etcd-wg")
         controller = "idr-etcd-rbac-main.service"
         alpha.wait_for_unit(controller)
         alpha.succeed(application + "put /application/message initial")
@@ -95,13 +98,13 @@ top: {lib, ...}: {
             assert json.loads(alpha.succeed(admin + "role list --write-out=json"))["roles"] == [
                 "application", "audit", "monitor", "retired", "root"
             ]
-            monitor = "etcdctl --user=monitor:public-test-application "
+            monitor = "ip netns exec physical etcdctl --user=monitor:public-test-application "
             alpha.succeed(admin + "put /status healthy")
             assert alpha.succeed(monitor + "get /status --print-value-only").strip() == "healthy"
             alpha.fail(monitor + "put /status denied", monitor + "get /application/message")
 
         with subtest("enforce prefix, exact-key, and half-open range permissions"):
-            alpha.fail("etcdctl get /application/message")
+            alpha.fail("ip netns exec physical etcdctl get /application/message")
             assert alpha.succeed(application + "get /application/message --print-value-only").strip() == "initial"
             alpha.fail(application + "put /application-other denied")
             alpha.succeed(admin + "put /status healthy", admin + "put /range/a first", admin + "put /range/m middle")
@@ -122,7 +125,7 @@ top: {lib, ...}: {
             assert json.loads(alpha.succeed(admin + "user get application --write-out=json"))["roles"] == ["application"]
             assert alpha.succeed(application + "get /application/message --print-value-only").strip() == "initial"
             alpha.fail(application + "put /application/message denied", application + "get /status")
-            alpha.fail("etcdctl --user=retired:public-test-application get /retired/key")
+            alpha.fail("ip netns exec physical etcdctl --user=retired:public-test-application get /retired/key")
             alpha.wait_for_unit(controller)
             old_invocation = alpha.succeed(f"systemctl show {controller} --property=InvocationID --value").strip()
             old_unit = alpha.succeed(f"systemctl show {controller} --property=FragmentPath --value").strip()
@@ -130,7 +133,7 @@ top: {lib, ...}: {
 
         with subtest("reconcile a changed password through its secret restart target"):
             alpha.succeed("/run/booted-system/specialisation/password/bin/switch-to-configuration test", timeout=180)
-            new_application = "etcdctl --user=application:public-test-updated "
+            new_application = "ip netns exec physical etcdctl --user=application:public-test-updated "
             alpha.wait_until_succeeds(new_application + "get /application/message")
             alpha.wait_for_unit(controller)
             assert alpha.succeed(new_application + "get /application/message --print-value-only").strip() == "initial"
@@ -142,7 +145,7 @@ top: {lib, ...}: {
 
         with subtest("change the root password from the one that last worked"):
             alpha.succeed("/run/booted-system/specialisation/root/bin/switch-to-configuration test", timeout=180)
-            rotated = "etcdctl --user=root:public-test-root-rotated "
+            rotated = "ip netns exec physical etcdctl --user=root:public-test-root-rotated "
             alpha.wait_until_succeeds(rotated + "user list")
             alpha.fail(admin + "user list")
             alpha.wait_for_unit(controller)

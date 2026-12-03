@@ -14,10 +14,25 @@ preset. It also sets `idr.preset.base.defaultSopsFile` to the machine's
 `secrets.enc.json`.
 
 The defaults include systemd-networkd with DHCP, nftables, key-based SSH access,
-declarative users, Fail2ban, ZFS scrubbing, and Podman. The firewall also filters
-forwarded traffic: allow it through `networking.firewall.extraForwardRules`. Network and SSH access on
-port `2222` are also configured in the initrd so disks can be unlocked remotely.
+declarative users, Fail2ban, ZFS scrubbing, and Podman. The initrd configures
+the uplink in the root namespace for SSH disk unlock on port `2222`. After
+unlock, the uplink and management SSH socket use the `physical` namespace.
+SSH sessions run in root. The optional `idr.network.physical.rootLink`
+provides published ports and internet access for services in root.
 Root SSH access is controlled through the [team configuration](../../docs/team-input.md#ssh-access).
+
+Wi-Fi interfaces move together with their radio. Use
+`idr.network.physical.excludedInterfaces` for private interfaces such as a
+hotspot on the same radio, or for devices such as USB gadgets that stay in root.
+IDR places the auto-detecting NixOS WPA supplicant in `physical`. Configure
+per-interface supplicants or other Wi-Fi managers for that namespace when using
+them with moved radios.
+
+Set `idr.network.physical.liveMigration = true` for a one-time live switch
+from the root network. Run the switch locally (for example in tmux). Moving
+the uplink can interrupt SSH. The oneshot preserves the workload namespaces
+and can be disabled after the switch. With its default of `false`, use a boot
+deployment for the initial cutover.
 
 An on-screen unlock keyboard is enabled for systemd initrds without Plymouth.
 Set `boot.initrd.unl0kr.enable = false;` to disable it. Touchscreen drivers must

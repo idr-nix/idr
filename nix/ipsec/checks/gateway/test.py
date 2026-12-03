@@ -30,6 +30,8 @@ def initiate(name):
 def capture(machine, unit, interface, workload=None):
     path = f"/run/{unit}.pcap"
     command = route_command(f"{tcpdump} -Z root -U -Q out -s 128 -i {interface} -w {path}", workload)
+    if machine == beta and workload is None:
+        command = "ip netns exec physical " + command
     machine.succeed(f"systemd-run --unit={unit} -p KillSignal=SIGINT {command}")
     machine.wait_until_succeeds(f"journalctl -b -u {unit} -o cat | grep -F 'listening on'", timeout=20)
     return path

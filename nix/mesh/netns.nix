@@ -51,7 +51,7 @@
 in {
   config = lib.mkIf cfg.enable {
     boot.kernelModules = ["wireguard"];
-    networking.firewall.allowedUDPPortRanges = [
+    networking.firewall.allowedUDPPortRanges = lib.mkIf (!config.idr.network.physical.enable) [
       {
         from = cfg.portRange.from + 1;
         to = cfg.portRange.to;

@@ -8,6 +8,9 @@
 }: let
   services = lib.filterAttrs (_: service: service.singleton.enable) meshServices;
   rules = import ./singleton-rules.nix {inherit lib;};
+  physical = config.idr.network.physical.enable;
+  outer = lib.filterAttrs (_: service: service.singleton.outerPeers != []) services;
+  hostTables = lib.mapAttrs' (name: service: lib.nameValuePair (rules.hostTable name) (rules.host service.singleton.outerAddresses service.singleton.outerPeers)) outer;
   marker = name: "/run/idr-mesh-apply/${name}/active";
   target = name: "idr-mesh-active@${name}";
 in {
@@ -48,11 +51,11 @@ in {
         };
       })
     services);
-    networking.nftables.tables = lib.mapAttrs' (name: service:
-      lib.nameValuePair (rules.hostTable name) {
+    networking.nftables.tables = lib.mkIf (!physical) (lib.mapAttrs (_: content: {
         family = "inet";
-        content = rules.host service.singleton.outerAddresses service.singleton.outerPeers;
+        inherit content;
       })
-    (lib.filterAttrs (_: service: service.singleton.outerPeers != []) services);
+      hostTables);
+    idr.network.physical.tables = lib.mkIf physical hostTables;
   };
 }

@@ -138,6 +138,7 @@ in {
   key = toString ./nixos-module.nix;
 
   imports = with lib.modules; [
+    ../preset/network/physical.nix
     (importApply ./singleton.nix {inherit setupExe meshServices;})
     (importApply ./health.nix {inherit meshExe;})
     (importApply ./netd.nix {inherit meshExe;})

@@ -33,6 +33,7 @@ import Effectful.Reader.Static (Reader, asks, runReader)
 import GHC.Conc (threadWaitReadSTM)
 import GHC.Generics (Generic)
 import IDR.Common.Certificate (Fingerprint, fingerprintText)
+import IDR.Common.Process (callChild, readChild)
 import IDR.Mesh.Addresses qualified as Addresses
 import IDR.Mesh.Apply qualified as Apply
 import IDR.Mesh.Common
@@ -65,6 +66,7 @@ import IDR.Mesh.Sharing (sharedDirectory)
 import IDR.Mesh.Sharing qualified as Sharing
 import IDR.Mesh.Singleton qualified as Singleton
 import IDR.Mesh.SocketActivation (requireSocket, withActivatedSockets)
+import IDR.Mesh.WireGuard qualified as WG
 import Network.Socket
   ( Family (AF_UNIX),
     Socket,
@@ -210,6 +212,7 @@ perform :: (Server es) => Integer -> Request -> Eff es ()
 perform n = \case
   Up ns -> workload ns (up ns)
   Down ns -> locked (NS.serviceName ns) (down ns)
+  MigrateTransport ns -> workload ns (migrateTransport ns)
   Apply ns -> workload ns (reapply ns)
   Desired ns desired -> workload ns (desire n ns desired)
   Address ns ident -> locked (NS.serviceName ns) (assign ns ident)
@@ -336,6 +339,24 @@ up ns = do
     Nothing -> pure ()
   -- Up is not ordered after the secrets, so it keeps the last readable keys.
   liftIO (stored ns) >>= converge PSK.KeepLast ns Nothing
+
+-- Only the opt-in live migration installs this helper. Serialize the cutover
+-- with peer updates, singleton grants and namespace removal.
+migrateTransport :: (Server es) => NS.Workload -> Eff es ()
+migrateTransport ns = do
+  present <- liftIO (NS.available (NS.Pinned ns))
+  when present $ do
+    let helper = "/etc/idr-mesh/bin/migrate-transport"
+        name = NS.serviceName ns
+    result <- liftIO (readChild helper ["replace", name])
+    unless (result == "completed\n") $ do
+      liftIO (WG.setPrivateKey ns (keysDirectory ns </> "private-key"))
+      Config {firstPort, lastPort} <- asks config
+      lock <- asks ports
+      liftIO $ withMVar lock (\_ -> Netns.allocatePort ns firstPort lastPort)
+      liftIO (callChild helper ["restore", name])
+      liftIO (stored ns) >>= converge PSK.KeepLast ns Nothing
+      liftIO (callChild helper ["finish", name])
 
 -- The next Up creates new keys. A peer that initiates then sees a new key and
 -- starts a fresh handshake, instead of keeping a session with the removed link

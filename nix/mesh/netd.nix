@@ -1,11 +1,21 @@
 {meshExe}: {
   config,
   lib,
+  pkgs,
   ...
 }: let
+  physical = import ../preset/network/units.nix {inherit config lib;};
+  # Enter only the network namespace: netd must pin workloads in the host mount namespace.
+  enter = lib.optionalString physical.enabled "${pkgs.util-linux}/bin/nsenter --net=${physical.path} -- ";
   cfg = config.idr.mesh;
 in {
   config = lib.mkIf cfg.enable {
+    environment.etc."idr-mesh/bin/migrate-transport" = lib.mkIf (physical.enabled && config.idr.network.physical.liveMigration) {
+      source = pkgs.writers.writeNu "idr-mesh-migrate-transport" {
+        makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.coreutils pkgs.iproute2 pkgs.procps pkgs.util-linux pkgs.wireguard-tools])];
+      } (builtins.readFile ./migrate-transport.nu);
+    };
+
     # Workload status files. The agent watches the directory from boot.
     systemd.tmpfiles.rules = ["d /run/idr-mesh-netd 0755 root root -"];
 
@@ -27,15 +37,15 @@ in {
     # the agent.
     systemd.services.idr-mesh-netd = {
       description = "Mesh network daemon";
-      requires = ["idr-mesh-netd.socket"];
-      after = ["idr-mesh-netd.socket" "systemd-modules-load.service"];
+      requires = ["idr-mesh-netd.socket"] ++ (physical.dependencies.requires or []);
+      after = ["idr-mesh-netd.socket" "systemd-modules-load.service"] ++ (physical.dependencies.after or []);
       # A switch restarts it once removed workloads are stopped, instead of
       # stopping it and its socket alongside them, so their ctl down reaches it.
       stopIfChanged = false;
       # Port retries recognize the kernel's address-in-use error message.
       environment.LC_ALL = "C";
       serviceConfig = {
-        ExecStart = "${meshExe} netd ${toString (cfg.portRange.from + 1)} ${toString cfg.portRange.to}";
+        ExecStart = "${enter}${meshExe} netd ${toString (cfg.portRange.from + 1)} ${toString cfg.portRange.to}";
         # CAP_CHOWN gives workloads' shared directories the agent's group.
         CapabilityBoundingSet = ["CAP_CHOWN" "CAP_NET_ADMIN" "CAP_NET_BIND_SERVICE" "CAP_SYS_ADMIN" "CAP_DAC_OVERRIDE" "CAP_DAC_READ_SEARCH"];
         NoNewPrivileges = true;

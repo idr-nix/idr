@@ -7,6 +7,11 @@ _top: {
   pkgs,
   ...
 }: let
+  physical = import ../preset/network/units.nix {inherit config lib;};
+  firewall =
+    if physical.enabled
+    then "idr-physical-firewall.service"
+    else "nftables.service";
   collect = name: service:
     lib.optionalAttrs (service.idr.ipsec.enable or false) {
       ${name} = service.idr.ipsec // {mesh = service.idr.mesh;};
@@ -84,6 +89,14 @@ _top: {
       '')
     site.remoteAddresses)
   sites);
+  transport = ''
+    chain input {
+      type filter hook input priority filter - 15; policy accept;
+      ${inputRules}
+      udp dport { 500, 4500 } drop
+      meta l4proto esp drop
+    }
+  '';
   siteUnit = name: site: let
     profile = pkgs.writeText "idr-ipsec-${name}.json" (builtins.toJSON {
       inherit name;
@@ -96,13 +109,13 @@ _top: {
       then "idr-mesh-active@${name}.target"
       else "${name}.service";
   in
-    lib.nameValuePair "idr-ipsec-vpn-${name}" {
+    lib.nameValuePair "idr-ipsec-vpn-${name}" (physical.service {
       description = "IPsec connection for mesh IPsec gateway ${name}";
       wantedBy = [owner];
       wants = [daemon] ++ site.credentialStartTargets;
-      bindsTo = [netns "nftables.service"];
-      after = [daemon netns "nftables.service"] ++ site.credentialStartTargets ++ site.credentialTargets;
-      partOf = [netns owner "nftables.service"];
+      bindsTo = [netns firewall];
+      after = [daemon netns firewall] ++ site.credentialStartTargets ++ site.credentialTargets;
+      partOf = [netns owner firewall];
       path = [pkgs.iproute2 pkgs.openssl clearXfrm];
       unitConfig = {
         ReloadPropagatedFrom = site.credentialTargets;
@@ -125,7 +138,7 @@ _top: {
         ReadWritePaths = ["/run/idr-ipsec"];
         RestrictAddressFamilies = ["AF_NETLINK" "AF_UNIX" "AF_INET" "AF_INET6"];
       };
-    };
+    });
 in {
   key = toString ./vpn.nix;
   config = lib.mkIf (config.idr.mesh.enable && sites != {}) {
@@ -135,7 +148,7 @@ in {
         message = "IDR IPsec gateways own the host's IKE ports. Disable the host strongSwan service before enabling a gateway.";
       }
       {
-        assertion = config.networking.nftables.enable;
+        assertion = physical.enabled || config.networking.nftables.enable;
         message = "IDR IPsec gateways require networking.nftables.enable for their peer-specific host firewall.";
       }
       {
@@ -171,30 +184,37 @@ in {
       ${buildController} vpn identities ${identitySet}
       cp ${identitySet} "$out"
     '';
-    networking.firewall.extraInputRules = inputRules;
+    networking.firewall.extraInputRules = lib.mkIf (!physical.enabled) inputRules;
+    idr.network.physical = lib.mkIf physical.enabled {
+      extraInputRules = inputRules;
+      tables.idr_ipsec_transport = transport;
+      reservedPorts = [
+        {
+          proto = "udp";
+          port = 500;
+        }
+        {
+          proto = "udp";
+          port = 4500;
+        }
+      ];
+    };
     # Even a machine that opens a wider set of UDP ports can only serve IKE
     # and ESP from its configured peers. Run before conntrack's established
     # shortcut so removing an endpoint takes effect immediately.
-    networking.nftables.tables.idr_ipsec_transport = {
+    networking.nftables.tables.idr_ipsec_transport = lib.mkIf (!physical.enabled) {
       family = "inet";
-      content = ''
-        chain input {
-          type filter hook input priority filter - 15; policy accept;
-          ${inputRules}
-          udp dport { 500, 4500 } drop
-          meta l4proto esp drop
-        }
-      '';
+      content = transport;
     };
     systemd.services =
       lib.mapAttrs' siteUnit sites
       // {
-        idr-ipsec-charon = {
+        idr-ipsec-charon = physical.service {
           description = "IKEv2 daemon for IDR IPsec gateways";
           wants = ["network-online.target"];
-          bindsTo = ["nftables.service"];
-          partOf = ["nftables.service"];
-          after = ["network-online.target" "nftables.service" "systemd-modules-load.service"];
+          bindsTo = [firewall];
+          partOf = [firewall];
+          after = ["network-online.target" firewall "systemd-modules-load.service"];
           environment.STRONGSWAN_CONF = charonConfig;
           # If charon restarts, the active site controllers reload their own
           # credentials and connections, including responder-only profiles.

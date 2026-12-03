@@ -4,6 +4,7 @@ top: {
   pkgs,
   ...
 }: let
+  physical = import ../preset/network/units.nix {inherit lib config;};
   cfg = config.idr.disk-unlock.server;
   members = lib.filterAttrs (_: member: builtins.elem "unlock-server" (member.groups or [])) top.idr-lib.team;
   member = members.${cfg.member};
@@ -59,7 +60,16 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
-    networking.firewall.allowedTCPPorts = [port];
+    networking.firewall.allowedTCPPorts = lib.mkIf (!physical.enabled) [port];
+    idr.network.physical = lib.mkIf physical.enabled {
+      extraInputRules = physical.uplinkRules "iif" "tcp dport ${toString port} accept";
+      reservedPorts = [
+        {
+          proto = "tcp";
+          inherit port;
+        }
+      ];
+    };
 
     sops.secrets = lib.mapAttrs' (name: target:
       lib.nameValuePair "idr-disk-unlock-${name}" {
@@ -69,14 +79,14 @@ in {
       })
     targets;
 
-    systemd.sockets.idr-disk-unlock = {
+    systemd.sockets.idr-disk-unlock = physical.socket {
       description = "Disk-unlock notifications";
       wantedBy = ["sockets.target"];
       listenStreams = [(toString port)];
       socketConfig.Accept = true;
     };
 
-    systemd.services."idr-disk-unlock@" = {
+    systemd.services."idr-disk-unlock@" = physical.client {
       description = "Unlock a configured machine";
       wants = lib.optional config.sops.useSystemdActivation "sops-install-secrets.service";
       after = lib.optional config.sops.useSystemdActivation "sops-install-secrets.service";

@@ -55,6 +55,7 @@ import System.Timeout (timeout)
 data Request
   = Up NS.Workload
   | Down NS.Workload
+  | MigrateTransport NS.Workload
   | -- Re-apply the stored desired state, for example with changed secrets.
     Apply NS.Workload
   | -- Store and apply the agent's desired state.

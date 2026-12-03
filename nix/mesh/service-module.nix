@@ -8,31 +8,7 @@ top: {
   serviceIdPattern = "[0-9a-f]{12}";
   sharedName = types.strMatching "[a-z0-9][a-z0-9-]{0,62}";
   names = lib.concatMap (peer: peer.names) (lib.attrValues cfg.peers);
-  ports = description:
-    mkOption {
-      type = types.either (types.ints.between 1 65535) (types.submodule {
-        options = {
-          from = mkOption {
-            type = types.ints.between 1 65535;
-            description = "First port of the range.";
-          };
-          to = mkOption {
-            type = types.ints.between 1 65535;
-            description = "Last port of the range.";
-          };
-        };
-      });
-      example = {
-        from = 50000;
-        to = 60000;
-      };
-      inherit description;
-    };
-  proto = description:
-    mkOption {
-      type = types.enum ["tcp" "udp"];
-      inherit description;
-    };
+  inherit (import ../preset/network/ports.nix {inherit lib;}) ports proto publish;
   # Where a unit of the workload runs, by the main unit's name.
   workload = name: {
     # Wanted, not required: a start that fails for a required unit is never
@@ -250,28 +226,7 @@ in {
       description = "Whether to reload the workload when a shared value that it reads changes: one of its own service, or one listed in `peers.<id>.shared`. Only a unit that defines a reload command is reloaded; no unit is restarted.";
     };
 
-    publish = mkOption {
-      type = types.listOf (types.submodule {
-        options = {
-          proto = proto "Transport protocol of the published port.";
-          port = ports "Port, or range of ports, on the host's addresses, forwarded to the same port of the workload.";
-          sources = mkOption {
-            type = types.listOf types.nonEmptyStr;
-            default = [];
-            example = ["203.0.113.0/24" "2001:db8::/32"];
-            description = "Addresses or networks that may connect to the port; any when empty.";
-          };
-        };
-      });
-      default = [];
-      example = [
-        {
-          proto = "tcp";
-          port = 443;
-        }
-      ];
-      description = "Ports of the host's addresses to forward to this workload. Connections from other machines keep their client address.";
-    };
+    inherit publish;
 
     singleton = {
       enable = lib.mkEnableOption "running a single active instance with a stable mesh address";

@@ -37,8 +37,9 @@ idr.etcd.clusters.main.rbac = lib.mkMerge [
 ];
 ```
 
-Leave `publicAddresses` empty (the default) to discover publicly routable host
-addresses.
+Leave `publicAddresses` empty (the default) to discover publicly routable
+addresses on the uplink. On machines using the default `physical` namespace,
+WireGuard keeps its UDP socket there and its interface in the workload.
 
 `portRange` defaults to `30000`-`32767`. The first port is reserved for UDP health
 checks; WireGuard instances use the remaining ports.
@@ -280,7 +281,7 @@ idr.mesh.peers."222222222222" = {
 link. Connections to `444444444444.mesh` go through the linked peer.
 `444444444444` sees them as coming from `333333333333` and opens ports
 to that peer to accept them. Adding or removing a link does not
-restart the workloads. Routes need Linux 6.17 or later.
+restart the workloads.
 
 ### Published ports
 
@@ -298,10 +299,13 @@ idr.mesh.publish = [
 Connections from other machines keep the client's address. A port with
 `sources` accepts them from those addresses or networks only. The workload still
 cannot open connections other than to its peers. Changing the ports does not
-restart the workload. Publishing needs the nftables firewall with
-`networking.firewall.filterForward`, both on in the base preset, and Linux 6.17
-or later. Each port and protocol belongs to one workload per machine, so ports
-and ranges must not overlap.
+restart the workload. Mesh manages the forwarding rules in `physical`.
+With `idr.network.physical.enable = false`,
+enable the nftables firewall and `networking.firewall.filterForward`. Each port and protocol belongs to one workload per machine, so ports
+and ranges must not overlap. When a port moves between running receivers in
+`physical`, new TCP connections go to the new receiver and established
+connections can drain on the old one. UDP datagrams switch receivers even
+when the sender keeps using the same source port.
 
 If the link addresses overlap a local network, change
 `idr.mesh.published.ipv4Prefix` (default `10.201`, a /16) or
@@ -332,8 +336,7 @@ The connections leave with the host's address; others fail at once. Without
 `destinations`, any address is allowed. The workload resolves names outside the
 mesh with the machine's `idr.mesh.internet.nameservers`, by default
 `networking.nameservers`. Changing the access does not restart the workload. Like
-published ports, it needs the nftables firewall with
-`networking.firewall.filterForward` and Linux 6.17 or later.
+published ports, it uses a veth to the uplink namespace.
 
 ### Firewall
 

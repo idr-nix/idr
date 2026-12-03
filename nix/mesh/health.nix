@@ -3,15 +3,17 @@
   lib,
   ...
 }: let
+  physical = import ../preset/network/units.nix {inherit config lib;};
   cfg = config.idr.mesh;
   port = toString cfg.portRange.from;
   # NixOS replaces the socket when its listen addresses change.
   socket = "idr-mesh-health-${port}-dual";
 in {
   config = lib.mkIf cfg.enable {
-    networking.firewall.allowedUDPPorts = [cfg.portRange.from];
+    networking.firewall.allowedUDPPorts = lib.mkIf (!physical.enabled) [cfg.portRange.from];
+    idr.network.physical.extraInputRules = lib.mkIf physical.enabled (physical.uplinkRules "iif" "udp dport ${port}-${toString cfg.portRange.to} accept");
 
-    systemd.sockets.${socket} = {
+    systemd.sockets.${socket} = physical.socket {
       description = "Mesh UDP health listener";
       aliases = ["idr-mesh-health.socket"];
       wantedBy = ["sockets.target"];

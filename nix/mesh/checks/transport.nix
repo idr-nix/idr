@@ -9,7 +9,8 @@ top: {lib, ...}: {
       imports = [(lib.modules.importApply ./fixture.nix {inherit top;})];
       name = "mesh-transport";
       nodes =
-        lib.mapAttrs (_: publicAddresses: {
+        lib.mapAttrs (name: publicAddresses: {
+          idr.network.physical.enable = name == "beta";
           idr.mesh.publicAddresses = lib.mkForce [];
           # Discovery excludes documentation prefixes; these aliases stay on the test LAN.
           networking.interfaces.eth1 = {
@@ -59,8 +60,14 @@ top: {lib, ...}: {
               )
               alpha.wait_until_succeeds(registration_query(name) + " | jq -e " + predicate, timeout=60)
 
+          def underlay(machine, *commands):
+              prefix = "ip netns exec physical " if machine == beta else ""
+              return machine.succeed(*(prefix + cmd for cmd in commands))
+
+          assert underlay(beta, "sysctl -n net.ipv6.conf.eth1.keep_addr_on_down").strip() == "1"
+
           def packets(family):
-              result = json.loads(client.succeed(f"nft -j list counter inet mesh_test_transport {family}"))
+              result = json.loads(underlay(client, f"nft -j list counter inet mesh_test_transport {family}"))
               return next(entry["counter"]["packets"] for entry in result["nftables"] if "counter" in entry)
 
           with subtest("discover public addresses, prefer IPv6, and carry application traffic"):
@@ -74,16 +81,16 @@ top: {lib, ...}: {
               server_name = instances[client_name]["peer"]
               client, server = members[client_name], members[server_name]
               port = records[server_name]["port"]
-              client.succeed(
+              underlay(client,
                   "nft add table inet mesh_test_transport",
                   "nft 'add chain inet mesh_test_transport output { type filter hook output priority -50; policy accept; }'",
               )
               for family in ["ipv4", "ipv6"]:
-                  client.succeed(
+                  underlay(client,
                       f"nft add counter inet mesh_test_transport {family}",
                       f"nft add rule inet mesh_test_transport output meta nfproto {family} udp dport {port} counter name {family}",
                   )
-              server.succeed(
+              underlay(server,
                   "nft add table inet mesh_test_transport",
                   "nft 'add chain inet mesh_test_transport input { type filter hook input priority -50; policy accept; }'",
                   f"nft add rule inet mesh_test_transport input ip daddr {addresses[server_name][1]} udp dport 30000-32767 drop",
@@ -97,7 +104,7 @@ top: {lib, ...}: {
               }
 
           with subtest("fail over established traffic when the preferred address fails its UDP health check"):
-              server.succeed(
+              underlay(server,
                   "nft flush chain inet mesh_test_transport input",
                   f"nft add rule inet mesh_test_transport input ip6 daddr {addresses[server_name][0]} udp dport 30000-32767 drop",
               )
@@ -106,9 +113,9 @@ top: {lib, ...}: {
               assert json.loads(base64.b64decode(registration(server_name)["value"]))["publicAddresses"] == addresses[server_name]
 
           with subtest("refresh discovery after an uplink disconnects and reconnects"):
-              server.succeed("ip link set eth1 down")
+              underlay(server, "ip link set eth1 down")
               server.wait_until_succeeds("jq -e '.state.publicAddresses == []' /run/idr-mesh-addresses/addresses.json", timeout=30)
-              server.succeed("ip link set eth1 up")
+              underlay(server, "ip link set eth1 up")
               wait_addresses(server_name, addresses[server_name])
               client.wait_until_succeeds(request(server_name), timeout=60)
 
@@ -116,7 +123,7 @@ top: {lib, ...}: {
               for name in [server_name, client_name]:
                   previous = addresses[name][1]
                   replacement = previous.rsplit(".", 1)[0] + "." + str(int(previous.rsplit(".", 1)[1]) + 10)
-                  members[name].succeed(
+                  underlay(members[name],
                       f"ip address del {previous}/24 dev eth1",
                       f"ip address add {replacement}/24 dev eth1",
                   )
@@ -131,7 +138,7 @@ top: {lib, ...}: {
               file_before = client.succeed("stat -c '%i:%y' /run/idr-mesh-addresses/addresses.json")
               revision_before = registration(client_name)["mod_revision"]
               collector_before = collections(client)
-              client.succeed(
+              underlay(client,
                   "ip link add mesh-test type wireguard",
                   "ip link set mesh-test up",
                   "ip link set mesh-test netns idr-mesh-app",

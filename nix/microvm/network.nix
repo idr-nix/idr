@@ -2,6 +2,7 @@ top: {
   config,
   lib,
   pkgs,
+  options,
   ...
 }: let
   inherit (lib) mkIf mkOption types;
@@ -125,6 +126,9 @@ in {
   };
 
   config = lib.mkMerge [
+    (lib.optionalAttrs (options ? idr.network.physical) {
+      idr.network.physical.netdevs."40-idr-microvm" = mkIf (vms != {}) "root";
+    })
     (mkIf (vms != {}) {
       assertions = [
         {

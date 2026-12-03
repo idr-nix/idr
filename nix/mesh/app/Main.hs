@@ -75,6 +75,8 @@ ctl =
         send Netd.Up,
       subcommand "down" "Remove a workload's namespace" $
         Netd.requestDown <$> service,
+      subcommand "migrate-transport" "Recreate a running workload's WireGuard transport in physical" $
+        send Netd.MigrateTransport,
       subcommand "apply" "Apply a workload's declarations and stored desired state again" $
         send Netd.Apply,
       subcommand "prepare" "Remove a starting workload's outdated shared values and trusted certificates" $
