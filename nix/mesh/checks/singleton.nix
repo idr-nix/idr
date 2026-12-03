@@ -1,16 +1,12 @@
 # Releasing a singleton lease early requires all the host units' cleanup
 # to have completed as well as the packet gates to have closed.
 top: {lib, ...}: {
-  perSystem = {
-    pkgs,
-    system,
-    ...
-  }: let
+  perSystem = {pkgs, ...}: let
     id = "888888888888";
     familiesValid = addresses: let
       cfg =
         (top.inputs.nixpkgs.lib.nixosSystem {
-          inherit system;
+          inherit (pkgs.pkgsLinux.stdenv.hostPlatform) system;
           modules = [
             {
               imports = builtins.attrValues {inherit (top.self.modules.nixos) mesh secrets sops systemd;};
@@ -53,20 +49,20 @@ top: {lib, ...}: {
                 healthTimeoutSeconds = 5;
               };
             };
-            process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
+            process.argv = [(lib.getExe' pkgs.pkgsLinux.coreutils "sleep") "infinity"];
           };
           systemd.tmpfiles.rules = ["f /run/ready-for-election 0644 root root -"];
           systemd.services.host-resource.serviceConfig = {
             Type = "oneshot";
             RemainAfterExit = true;
-            ExecStart = lib.getExe' pkgs.coreutils "true";
+            ExecStart = lib.getExe' pkgs.pkgsLinux.coreutils "true";
             ExecStop = pkgs.writeShellScript "release-host-resource" ''
               set -eu
               # A cleanup hook can itself need netd's lock for this workload.
               /etc/idr-mesh/bin/idr-mesh ctl ensure owner
-              ${lib.getExe' pkgs.coreutils "touch"} /run/releasing-host-resource
+              ${lib.getExe' pkgs.pkgsLinux.coreutils "touch"} /run/releasing-host-resource
               while ! test -e /run/finish-host-stop; do
-                ${lib.getExe' pkgs.coreutils "sleep"} 0.05
+                ${lib.getExe' pkgs.pkgsLinux.coreutils "sleep"} 0.05
               done
               test ! -e /run/fail-host-stop
             '';

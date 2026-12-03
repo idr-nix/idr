@@ -27,9 +27,7 @@ top: {lib, ...}: {
           sharedDirectories.project-archive = {
             source = toString project;
             target = projectDirectory;
-            securityModel = "none";
           };
-          fileSystems.${projectDirectory}.options = ["ro"];
         };
 
         defaults = {pkgs, ...}: {

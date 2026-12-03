@@ -122,9 +122,14 @@ directory. Only root may write to it. Configure these alerts.
 
 Start the configured members to bootstrap the cluster. Changing `peers` does
 not update membership in an existing database; use etcd's
-[runtime membership operations](https://etcd.io/docs/v3.6/op-guide/runtime-configuration/)
+[runtime membership operations](https://etcd.io/docs/v3.7/op-guide/runtime-configuration/)
 when adding or removing members.
 For a member registered with `etcdctl member add`, set `initialClusterState = "existing"`.
+
+NixOS 26.11 moves the default etcd package from 3.6 to 3.7. For an existing
+cluster, verify that every member runs at least 3.6.11, take a snapshot, then
+upgrade one member at a time and check cluster health between members.
+See the [etcd 3.7 upgrade guide](https://etcd.io/docs/v3.7/upgrades/upgrade_3_7/).
 
 ### Users and roles
 

@@ -114,12 +114,12 @@
         })
         {
           networking.hostName = "worker";
-          system.stateVersion = "26.05";
+          system.stateVersion = "26.11";
           boot.loader.timeout = 0;
           hardware.enableRedistributableFirmware = false;
           virtualisation.podman.enable = false;
           services.fail2ban.enable = false;
-          services.journald.extraConfig = lib.mkIf management "ForwardToConsole=yes";
+          services.journald.settings.Journal.ForwardToConsole = lib.mkIf management true;
           services.openssh.enable = lib.mkIf offlineDeployment (lib.mkForce false);
           system.activationScripts.recordManagementGeneration = lib.mkIf management ''
             echo ${generation} > /run/idr-test-activated-generation

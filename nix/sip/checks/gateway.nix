@@ -1,7 +1,8 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
-    sipp = lib.getExe pkgs.sipp;
-    lk = lib.getExe pkgs.livekit-cli;
+    inherit (pkgs) pkgsLinux;
+    sipp = lib.getExe pkgsLinux.sipp;
+    lk = lib.getExe pkgsLinux.livekit-cli;
     hosts = {
       alpha.address = "2001:db8:1::1";
       beta.address = "2001:db8:1::2";
@@ -10,10 +11,10 @@ top: {lib, ...}: {
     gatewayId = "555555555555";
     # LiveKit as the application: its server, its SIP service, and the
     # credentials of its API.
-    livekit-sip = pkgs.callPackage ./livekit-sip.nix {};
+    livekit-sip = pkgsLinux.callPackage ./livekit-sip.nix {};
     apiKey = "gateway-test";
     apiSecret = "secretsecretsecretsecretsecretsecret";
-    livekitServer = pkgs.writeText "livekit.yaml" (builtins.toJSON {
+    livekitServer = pkgsLinux.writeText "livekit.yaml" (builtins.toJSON {
       port = 7880;
       bind_addresses = ["127.0.0.1"];
       rtc = {
@@ -28,7 +29,7 @@ top: {lib, ...}: {
       redis.address = "127.0.0.1:6379";
       keys.${apiKey} = apiSecret;
     });
-    livekitSip = pkgs.writeText "sip.yaml" (builtins.toJSON {
+    livekitSip = pkgsLinux.writeText "sip.yaml" (builtins.toJSON {
       api_key = apiKey;
       api_secret = apiSecret;
       ws_url = "ws://127.0.0.1:7880";
@@ -42,13 +43,13 @@ top: {lib, ...}: {
     });
     # What a participant of the room publishes, which LiveKit plays into its
     # calls.
-    tone = pkgs.runCommand "tone.ogg" {nativeBuildInputs = [pkgs.ffmpeg-headless];} ''
+    tone = pkgsLinux.runCommand "tone.ogg" {nativeBuildInputs = [pkgsLinux.ffmpeg-headless];} ''
       ffmpeg -loglevel error -f lavfi -i sine=frequency=440:duration=1800 -c:a libopus -frame_duration 20 -page_duration 20000 tone.ogg
       mv tone.ogg $out
     '';
     # baresip as a browser: over secure WebSocket, from the page that the
     # gateway allows.
-    browserPkgs = pkgs.appendOverlays [
+    browserPkgs = pkgsLinux.appendOverlays [
       (_: prev: {
         libre = prev.libre.overrideAttrs (old: {
           postPatch =
@@ -59,7 +60,7 @@ top: {lib, ...}: {
         });
       })
     ];
-    baresipDir = import ./baresip.nix {inherit pkgs;};
+    baresipDir = import ./baresip.nix {pkgs = pkgsLinux;};
     phones = {
       # The gateway as the outbound proxy, as phones often have it.
       phone = baresipDir {
@@ -106,7 +107,7 @@ top: {lib, ...}: {
     # certificate of its own CA, which providers over TLS present too, and its
     # token for the user oidcuser; and the same token signed with another key.
     issuer = "https://192.168.1.1:8444";
-    oidc = pkgs.runCommand "oidc-fixture" {nativeBuildInputs = [pkgs.openssl pkgs.xxd];} ''
+    oidc = pkgsLinux.runCommand "oidc-fixture" {nativeBuildInputs = [pkgsLinux.openssl pkgsLinux.xxd];} ''
       mkdir -p $out/www/.well-known
       openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out $out/ca.pem -days 36500 -subj /CN=idp-ca -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign
       openssl req -newkey rsa:2048 -nodes -keyout idp.key -out idp.csr -subj /CN=192.168.1.1
@@ -133,7 +134,7 @@ top: {lib, ...}: {
       printf '%s.%s.%s' "$header" "$claims" "$forged" > $out/forged
     '';
     # The OpenID provider's web server.
-    idp = pkgs.writeText "idp.py" ''
+    idp = pkgsLinux.writeText "idp.py" ''
       import functools, http.server, ssl
       handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory="${oidc}/www")
       server = http.server.ThreadingHTTPServer(("192.168.1.1", 8444), handler)
@@ -144,12 +145,12 @@ top: {lib, ...}: {
     '';
     # An application's call to [service]@[domain], as the provider's.
     appCalls = builtins.replaceStrings ["INVITE sip:[service]@[remote_ip]:[remote_port]" "To: <sip:[to]@[remote_ip]:[remote_port]>"] ["INVITE sip:[service]@[domain]" "To: <sip:[service]@[domain]>"] (builtins.readFile ./provider-uac.xml);
-    appUac = pkgs.writeText "app-uac.xml" appCalls;
+    appUac = pkgsLinux.writeText "app-uac.xml" appCalls;
     # The application's call in A-law, which the provider does not speak.
-    appAlaw = pkgs.writeText "app-alaw.xml" (builtins.replaceStrings ["RTP/AVP 0 101" "a=rtpmap:0 PCMU/8000"] ["RTP/AVP 8 101" "a=rtpmap:8 PCMA/8000"] appCalls);
+    appAlaw = pkgsLinux.writeText "app-alaw.xml" (builtins.replaceStrings ["RTP/AVP 0 101" "a=rtpmap:0 PCMU/8000"] ["RTP/AVP 8 101" "a=rtpmap:8 PCMA/8000"] appCalls);
     # A provider that rings for 25 seconds before it answers, from behind NAT:
     # its answer has a private Contact.
-    slowProvider = pkgs.writeText "provider-slow.xml" (builtins.replaceStrings ["Contact: <sip:provider@[local_ip]:[local_port]>" ''<label id="answer" />''] [
+    slowProvider = pkgsLinux.writeText "provider-slow.xml" (builtins.replaceStrings ["Contact: <sip:provider@[local_ip]:[local_port]>" ''<label id="answer" />''] [
       "Contact: <sip:provider@10.99.0.1:5070>"
       ''
         <label id="answer" />
@@ -171,16 +172,16 @@ top: {lib, ...}: {
     ] (builtins.readFile ./provider-uas.xml));
     # Whether a SIPp trace on stdin has a received message with both texts,
     # status and cseq.
-    receivedReply = pkgs.writeText "received-reply.awk" ''
+    receivedReply = pkgsLinux.writeText "received-reply.awk" ''
       function check() { if (block ~ /message received/ && index(block, status) && index(block, cseq)) found = 1 }
       /^-+ / { check(); block = "" }
       { block = block $0 "\n" }
       END { check(); exit !found }
     '';
     # A registration with a token, accepted or challenged.
-    bearerRefused = pkgs.writeText "bearer-refused.xml" (builtins.replaceStrings [''<recv response="200" />''] [''<recv response="401" />''] (builtins.readFile ./bearer.xml));
+    bearerRefused = pkgsLinux.writeText "bearer-refused.xml" (builtins.replaceStrings [''<recv response="200" />''] [''<recv response="401" />''] (builtins.readFile ./bearer.xml));
     # A browser's registration over WebSocket (RFC 7118).
-    browserRegister = pkgs.writeText "register" (builtins.replaceStrings ["\n"] ["\r\n"] ''
+    browserRegister = pkgsLinux.writeText "register" (builtins.replaceStrings ["\n"] ["\r\n"] ''
       REGISTER sip:web.example.test SIP/2.0
       Via: SIP/2.0/WSS df7jal23ls0d.invalid;branch=z9hG4bK56sdasks
       Max-Forwards: 70
@@ -224,7 +225,7 @@ top: {lib, ...}: {
         inherit name;
 
         defaults = {
-          environment.systemPackages = [pkgs.baresip pkgs.jq pkgs.websocat pkgs.sipp pkgs.tcpdump pkgs.netcat-openbsd pkgs.curl top.self.packages.${pkgs.stdenv.hostPlatform.system}.kamailio];
+          environment.systemPackages = [pkgsLinux.baresip pkgsLinux.jq pkgsLinux.websocat pkgsLinux.sipp pkgsLinux.tcpdump pkgsLinux.netcat-openbsd pkgsLinux.curl top.self.packages.${pkgsLinux.stdenv.hostPlatform.system}.kamailio];
           networking.firewall.filterForward = true;
         };
 
@@ -385,21 +386,21 @@ top: {lib, ...}: {
                     RestartSec = 2;
                   };
                 };
-                systemd.services.server = livekitUnit "${lib.getExe' pkgs.livekit "livekit-server"} --config ${livekitServer}";
-                systemd.services.redis = livekitUnit "${lib.getExe' pkgs.valkey "redis-server"} --bind 127.0.0.1 --port 6379 --save '' --appendonly no";
+                systemd.services.server = livekitUnit "${lib.getExe' pkgsLinux.livekit "livekit-server"} --config ${livekitServer}";
+                systemd.services.redis = livekitUnit "${lib.getExe' pkgsLinux.valkey "redis-server"} --bind 127.0.0.1 --port 6379 --save '' --appendonly no";
               };
               systemd.services =
                 lib.mapAttrs (name: config: {
                   serviceConfig.ExecStart = "${lib.getExe (
                     if name == "browser"
                     then browserPkgs.baresip
-                    else pkgs.baresip
+                    else pkgsLinux.baresip
                   )} -f ${config}";
                   serviceConfig.WorkingDirectory = "/tmp";
                 })
                 phones
                 // {
-                  idp.serviceConfig.ExecStart = "${lib.getExe pkgs.python3} ${idp}";
+                  idp.serviceConfig.ExecStart = "${lib.getExe pkgsLinux.python3} ${idp}";
                 };
             };
             # The gateway, published on both families.

@@ -52,7 +52,7 @@
       flake = false;
     };
 
-    nixpkgs.url = "git+https://github.com/NixOS/nixpkgs?shallow=1&ref=nixos-26.05";
+    nixpkgs.url = "git+https://github.com/NixOS/nixpkgs?shallow=1&ref=nixos-26.11";
 
     nixpkgs-unstable.url = "git+https://github.com/NixOS/nixpkgs?shallow=1&ref=nixos-unstable";
 
@@ -133,7 +133,7 @@
     };
 
     home-manager = {
-      url = "git+https://github.com/nix-community/home-manager?shallow=1&ref=release-26.05";
+      url = "git+https://github.com/nix-community/home-manager?shallow=1&ref=release-26.11";
       inputs = {
         nixpkgs.follows = "nixpkgs";
       };

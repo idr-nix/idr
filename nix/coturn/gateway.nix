@@ -91,9 +91,9 @@ top: {
       then null
       else get "tls-listening-port" 5349;
     dtls =
-      if set "no-dtls" || !hasCertificate
-      then null
-      else get "tls-listening-port" 5349;
+      if hasCertificate && set "dtls"
+      then get "tls-listening-port" 5349
+      else null;
   };
   listenerEntries = lib.concatLists (lib.mapAttrsToList (kind: port:
     lib.optional (port != null) {

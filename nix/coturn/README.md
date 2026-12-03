@@ -205,7 +205,7 @@ of every service in `relayTo`. Use separate gateways for different sets of peers
 | Under `idr.coturn.settings` | Default ports | Who can reach them |
 |---|---|---|
 | `listening-port` | 3478, UDP and TCP | Mesh peers at `<gateway-id>.mesh` and clients on enabled public or private listeners. |
-| `tls-listening-port` | 5349, DTLS over UDP and TLS over TCP | The same clients, when both `cert` and `pkey` are set. |
+| `tls-listening-port` | 5349, TLS over TCP and optional DTLS over UDP | The same clients, when both `cert` and `pkey` are set. Set `dtls = true` to enable DTLS. |
 | `min-port`, `max-port` | 20000–29999, UDP and TCP | Peers allowed by the [relay mode](#turn-and-stun-gateways). |
 
 Public listeners accept any public source by default. Restrict them with

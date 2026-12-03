@@ -5,9 +5,9 @@
   config,
   hostPkgs,
   lib,
-  pkgs,
   ...
 }: let
+  pkgs = config.node.pkgs;
   prefix = "fdb4:cb46:0ef1";
   # alpha runs a one-member etcd cluster with the etcd module's public test
   # certificates. Its RBAC controller manages each machine's user and role,
@@ -146,7 +146,6 @@ in {
   nodeDefaults.virtualisation = {
     memorySize = 1024;
     cores = 2;
-    msize = 262144;
   };
 
   defaults = {config, ...}: {
@@ -165,7 +164,7 @@ in {
     };
     networking.useDHCP = false;
     networking.nftables.enable = true;
-    environment.systemPackages = [pkgs.curl pkgs.etcd.deps.etcdctl pkgs.jq pkgs.nftables pkgs.wireguard-tools];
+    environment.systemPackages = [pkgs.curl pkgs.etcd pkgs.jq pkgs.nftables pkgs.wireguard-tools];
     systemd.tmpfiles.rules = [
       "d /var/lib/sops-nix 0700 root root -"
       "C /var/lib/sops-nix/key.txt 0400 root root - ${../../devshell/checks/fixtures/runtime-secrets/key.txt}"

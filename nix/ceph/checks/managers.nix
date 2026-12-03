@@ -2,12 +2,8 @@
 # schedules with their retention, and the schedules that empty RBD's trash.
 # A change to the declaration changes them, and those that leave it go.
 top: {lib, ...}: {
-  perSystem = {
-    pkgs,
-    self',
-    ...
-  }: let
-    common = import ./common.nix {inherit top lib self';};
+  perSystem = {pkgs, ...}: let
+    common = import ./common.nix {inherit top lib;};
     declaration = common.cluster {
       idr.ceph.cluster = {
         fs.shared.snap_schedules."/" = {

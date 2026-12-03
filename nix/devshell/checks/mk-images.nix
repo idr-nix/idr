@@ -29,7 +29,7 @@ top: {lib, ...}: {
         nodeDefaults.virtualisation.sharedDirectories.test-output = lib.mkIf isDarwin {
           source = ''"$out"'';
           target = "/tmp/test-output";
-          securityModel = "none";
+          writable = true;
         };
 
         defaults = {pkgs, ...}: {

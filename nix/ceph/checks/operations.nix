@@ -2,12 +2,9 @@
 # daemons restart one at a time while a client keeps writing, keys are
 # rotated, and an encrypted OSD is added.
 top: {lib, ...}: {
-  perSystem = {
-    pkgs,
-    self',
-    ...
-  }: let
-    common = import ./common.nix {inherit top lib self';};
+  perSystem = {pkgs, ...}: let
+    guestPkgs = pkgs.pkgsLinux;
+    common = import ./common.nix {inherit top lib;};
     probe = {
       idr.ceph.clients.probe = {
         meshId = "e5e5e5e5e5e5";
@@ -43,8 +40,8 @@ top: {lib, ...}: {
       imports = [top.self.modules.service.mesh declared.idr.ceph.clients.probe.module common.manual];
       idr.mesh.id = "e5e5e5e5e5e5";
       process.argv = [
-        (pkgs.writeShellScript "probe-writes" ''
-          export PATH=${lib.makeBinPath [pkgs.ceph pkgs.coreutils]}
+        (guestPkgs.writeShellScript "probe-writes" ''
+          export PATH=${lib.makeBinPath [guestPkgs.ceph guestPkgs.coreutils]}
           count=0
           while true; do
             count=$((count + 1))

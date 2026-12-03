@@ -1,11 +1,7 @@
 # Check the public interface from both sides of a generated attachment. The
 # credential references here point to fixture paths on the gateway only.
 top: {lib, ...}: {
-  perSystem = {
-    pkgs,
-    system,
-    ...
-  }: let
+  perSystem = {pkgs, ...}: let
     gatewayId = "111111111111";
     workloadId = "222222222222";
     key = {
@@ -42,7 +38,7 @@ top: {lib, ...}: {
     };
     evaluate = extra:
       (top.inputs.nixpkgs.lib.nixosSystem {
-        inherit system;
+        inherit (pkgs.pkgsLinux.stdenv.hostPlatform) system;
         specialArgs = {inherit (top) inputs;};
         modules = [
           ({config, ...}: {

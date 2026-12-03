@@ -3,20 +3,20 @@
 # refuses what agentgateway refuses, with dummies for the files that it reads
 # on the machine.
 top: {lib, ...}: {
-  perSystem = {
-    pkgs,
-    self',
-    ...
-  }: let
+  perSystem = {pkgs, ...}: let
+    inherit (pkgs) pkgsLinux;
     args = {
       inherit top lib;
-      inherit (pkgs.stdenv.hostPlatform) system;
+      inherit (pkgsLinux.stdenv.hostPlatform) system;
     };
-    validation = import ../validation.nix {inherit pkgs lib;};
-    command = pkgs.writeText "command" "${lib.getExe self'.packages.agentgateway}\n";
+    validation = import ../validation.nix {
+      inherit lib;
+      pkgs = pkgsLinux;
+    };
+    command = pkgsLinux.writeText "command" "${lib.getExe top.self.packages.${args.system}.agentgateway}\n";
     # A gateway that serves TLS, and a route.
     configuration = changes:
-      pkgs.writeText "validate.json" (builtins.toJSON (lib.recursiveUpdate {
+      pkgsLinux.writeText "validate.json" (builtins.toJSON (lib.recursiveUpdate {
           gateways.default = {
             port = 8443;
             protocol = "HTTPS";
@@ -38,7 +38,7 @@ top: {lib, ...}: {
     checks.agentgateway-evaluation = assert import ./configuration.nix args;
       pkgs.runCommand "agentgateway-evaluation" {} "touch $out";
 
-    checks.agentgateway-build-validation = pkgs.runCommand "agentgateway-build-validation" {} ''
+    checks.agentgateway-build-validation = pkgsLinux.runCommand "agentgateway-build-validation" {} ''
       ${validate false (configuration {})}
       ! ${validate false (configuration {routes = [{backends = 5;}];})} 2> refused.log
       grep --quiet "agentgateway refuses this configuration" refused.log

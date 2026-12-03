@@ -29,7 +29,7 @@ def main [
   }
 
   let configured_escape = if ("IDR_SERIAL_ESCAPE" in $env) and (not ($env.IDR_SERIAL_ESCAPE | is-empty)) {
-    $env.IDR_SERIAL_ESCAPE | str downcase
+    $env.IDR_SERIAL_ESCAPE | str lowercase
   } else {
     "ctrl-z"
   }

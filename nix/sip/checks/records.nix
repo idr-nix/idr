@@ -1,8 +1,9 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
+    inherit (pkgs) pkgsLinux;
     voiceId = "666666666666";
     gatewayId = "777777777777";
-    baresipDir = import ./baresip.nix {inherit pkgs;};
+    baresipDir = import ./baresip.nix {pkgs = pkgsLinux;};
     # The application, which answers calls and calls out with a tone of
     # 1000 Hz.
     app = baresipDir {
@@ -32,7 +33,7 @@ top: {lib, ...}: {
       name = "sip-records";
 
       defaults = {
-        environment.systemPackages = [pkgs.tcpdump pkgs.netcat-openbsd pkgs.jq pkgs.sox pkgs.minio-client pkgs.curl];
+        environment.systemPackages = [pkgsLinux.tcpdump pkgsLinux.netcat-openbsd pkgsLinux.jq pkgsLinux.sox pkgsLinux.curl];
         networking.firewall.filterForward = true;
         virtualisation.memorySize = lib.mkForce 1536;
       };
@@ -40,6 +41,7 @@ top: {lib, ...}: {
       nodes = {
         # The application, the provider and an S3 service.
         alpha = {
+          environment.systemPackages = [pkgsLinux.awscli2];
           networking.firewall.enable = false;
           system.services.voice = {
             imports = [top.self.modules.service.sip];
@@ -64,25 +66,25 @@ top: {lib, ...}: {
                 recording = true;
               };
             };
-            process.argv = [(lib.getExe pkgs.baresip) "-f" app];
+            process.argv = [(lib.getExe pkgsLinux.baresip) "-f" app];
             systemd.service = {
               wantedBy = lib.mkOverride 900 [];
               serviceConfig = {
                 DynamicUser = true;
                 WorkingDirectory = "/tmp";
-                ExecStartPre = import ./mesh-address.nix {inherit pkgs;};
+                ExecStartPre = import ./mesh-address.nix {pkgs = pkgsLinux;};
                 Restart = "always";
                 RestartSec = 2;
               };
             };
           };
           systemd.services.provider.serviceConfig = {
-            ExecStart = "${lib.getExe pkgs.baresip} -f ${provider}";
+            ExecStart = "${lib.getExe pkgsLinux.baresip} -f ${provider}";
             WorkingDirectory = "/tmp";
           };
           # An S3 service on a directory: nixpkgs marks its MinIO insecure.
           systemd.services.s3.serviceConfig = {
-            ExecStart = "${lib.getExe pkgs.versitygw} --access records --secret records-secret --port :9000 posix /var/lib/s3";
+            ExecStart = "${lib.getExe pkgsLinux.versitygw} --access records --secret records-secret --port :9000 posix /var/lib/s3";
             StateDirectory = "s3";
           };
         };
@@ -148,10 +150,12 @@ top: {lib, ...}: {
             for unit in ["voice", "provider"]:
                 alpha.wait_until_succeeds(f"test $(journalctl -u {unit} | grep -c terminated) -gt {terminated[unit]}", timeout=30)
 
+        s3 = "AWS_ACCESS_KEY_ID=records AWS_SECRET_ACCESS_KEY=records-secret AWS_DEFAULT_REGION=us-east-1 aws --endpoint-url http://127.0.0.1:9000 s3"
+
         # The objects of a prefix of the bucket, downloaded.
         def download(prefix):
             # Nothing yet, until the first upload.
-            alpha.execute(f"rm -rf /tmp/s3/{prefix} && mkdir -p /tmp/s3/{prefix} && mc cp --recursive local/records/{prefix}/ /tmp/s3/{prefix}/")
+            alpha.execute(f"rm -rf /tmp/s3/{prefix} && mkdir -p /tmp/s3/{prefix} && {s3} cp --recursive s3://records/{prefix}/ /tmp/s3/{prefix}/")
             return f"/tmp/s3/{prefix}"
 
         def cdrs():
@@ -170,9 +174,9 @@ top: {lib, ...}: {
         beta.wait_until_succeeds(f"grep -q '^idr_sip_instances_healthy{{gateway=\"gateway\",application=\"${voiceId}\"}} 1' {metrics}", timeout=90)
         # Kamailio takes rtpengine for gone for up to a minute when it starts
         # before rtpengine answers; a ping finds it.
-        beta.wait_until_succeeds("test $(${lib.getExe' top.self.packages.${pkgs.stdenv.hostPlatform.system}.kamailio "kamcmd"} -s unix:/run/idr-sip-gateway/kamailio.ctl rtpengine.ping all | grep -c success) -gt 0", timeout=60)
+        beta.wait_until_succeeds("test $(${lib.getExe' top.self.packages.${pkgsLinux.stdenv.hostPlatform.system}.kamailio "kamcmd"} -s unix:/run/idr-sip-gateway/kamailio.ctl rtpengine.ping all | grep -c success) -gt 0", timeout=60)
         alpha.wait_for_open_port(9000)
-        alpha.succeed("mc alias set local http://127.0.0.1:9000 records records-secret && mc mb local/records")
+        alpha.succeed(f"{s3} mb s3://records")
 
         with subtest("calls through a trunk that records them, in both directions"):
             talk(lambda: app("/dial sip:+4930555@carrier.test"), lambda: app("/hangup"))

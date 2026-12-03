@@ -128,7 +128,6 @@ in {
           efi.canTouchEfiVariables = lib.mkDefault false;
         };
         initrd = {
-          systemd.enable = lib.mkDefault true;
           # The unencrypted boot disk needs no initrd network or remote unlock.
           systemd.network.enable = lib.mkOverride 900 false;
           network.enable = lib.mkOverride 900 false;

@@ -2,12 +2,8 @@
 # find each other, the declared state is applied, and a client service uses
 # RADOS, an RBD image and CephFS.
 top: {lib, ...}: {
-  perSystem = {
-    pkgs,
-    self',
-    ...
-  }: let
-    common = import ./common.nix {inherit top lib self';};
+  perSystem = {pkgs, ...}: let
+    common = import ./common.nix {inherit top lib;};
     declaration = common.cluster {};
     # The cluster without its client, a pool, its filesystem and a monitor.
     reduced = let

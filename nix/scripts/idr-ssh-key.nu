@@ -33,11 +33,11 @@ def "main load" [machine: string] {
 
 def "main agent" [] {
   # Leave the watchdog running after its readiness message reaches the caller.
-  "" | ssh-agent -a $env.IDR_SSH_AUTH_SOCK $nu.current-exe -n --no-std-lib --no-history $script_path watch e> /dev/null
-    | lines
-    | each { exit 0 }
-    | ignore
-  exit 1
+  let ready = ("" | ssh-agent -a $env.IDR_SSH_AUTH_SOCK $nu.current-exe -n --no-std-lib --no-history $script_path watch e> /dev/null
+    | lines | first)
+  if $ready != "ready" {
+    exit 1
+  }
 }
 
 def "main watch" [] {

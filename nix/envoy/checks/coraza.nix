@@ -61,7 +61,7 @@ top: {lib, ...}: {
         crs = false;
         afterCRS = [(marker 10006)];
       };
-      backend = pkgs.writeText "coraza-test-backend.py" ''
+      backend = pkgs.pkgsLinux.writeText "coraza-test-backend.py" ''
         import asyncio
         from aiohttp import web
 
@@ -260,7 +260,7 @@ top: {lib, ...}: {
         formatters = secretFormatter "upstream-key";
       };
       idle = {
-        process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
+        process.argv = [(lib.getExe' pkgs.pkgsLinux.coreutils "sleep") "infinity"];
         systemd.service.wantedBy = lib.mkOverride 900 [];
       };
     in {
@@ -271,7 +271,7 @@ top: {lib, ...}: {
         system.services = {
           app = {
             imports = [(client "first" ingressPolicy null)];
-            process.argv = lib.mkForce [(lib.getExe (pkgs.python3.withPackages (ps: [ps.aiohttp]))) backend];
+            process.argv = lib.mkForce [(lib.getExe (pkgs.pkgsLinux.python3.withPackages (ps: [ps.aiohttp]))) backend];
             idr.envoy.gateways.public.ingress = {
               envoy.resources.routes = table (map (name: namedRoute name "/first/${name}") ["inherit" "replace" "off" "required"]);
               corazaRoutes = {

@@ -28,7 +28,7 @@ top: {lib, ...}: {
         nodeDefaults.virtualisation.sharedDirectories.test-output = lib.mkIf isDarwin {
           source = ''"$out"'';
           target = archiveDirectory;
-          securityModel = "none";
+          writable = true;
         };
 
         testScript = ''

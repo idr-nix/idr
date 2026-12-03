@@ -13,5 +13,5 @@ executable idr-sip-valkey-loaded
   build-depends:
     , base
     , directory
-    , hedis
+    , hedis      >=0.16
     , time

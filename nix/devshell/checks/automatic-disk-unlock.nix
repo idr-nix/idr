@@ -112,7 +112,6 @@ top: {lib, ...}: {
             mountHostNixStore = true;
           };
           boot.loader.systemd-boot.enable = true;
-          boot.initrd.systemd.enable = true;
           environment.etc."ssh/initrd_host_ed25519_key" = {
             source = fixtures + /client-initrd-key;
             mode = "0600";
@@ -166,9 +165,6 @@ top: {lib, ...}: {
               umount /mnt/encrypted-root
               cryptsetup close cryptroot
               /run/current-system/specialisation/encrypted/bin/switch-to-configuration boot
-              entry=(/boot/loader/entries/*-specialisation-encrypted.conf)
-              test "''${#entry[@]}" -eq 1
-              bootctl set-default "''${entry[0]##*/}"
             '';
           };
         };

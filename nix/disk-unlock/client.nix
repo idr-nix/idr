@@ -42,7 +42,6 @@ in {
         };
       };
       systemd = {
-        enable = true;
         users.root.shell = "/bin/systemd-tty-ask-password-agent";
         storePaths = ["${pkgs.netcat}/bin/nc"];
         services = lib.mapAttrs' (name: member:

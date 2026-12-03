@@ -1,5 +1,6 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
+    guestPkgs = pkgs.pkgsLinux;
     domain = "api.example.test";
     # Another name of the API, which an application also calls over HTTPS.
     alias = "alias.example.test";
@@ -16,7 +17,7 @@ top: {lib, ...}: {
     rotatedSecret = "public-test-egress-ca-rotated";
     # Another shared CA of a later generation, as an instance with the rotated
     # secret could propose.
-    replacementCa = pkgs.runCommand "envoy-egress-replacement-ca" {nativeBuildInputs = [pkgs.openssl pkgs.jq];} ''
+    replacementCa = guestPkgs.runCommand "envoy-egress-replacement-ca" {nativeBuildInputs = [guestPkgs.openssl guestPkgs.jq];} ''
       mkdir $out
       openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out ca.key
       openssl req -x509 -new -key ca.key -subj /CN=replacement-ca -days 3650 -out $out/ca.pem
@@ -30,7 +31,7 @@ top: {lib, ...}: {
     lostSecret = "public-test-egress-ca-lost";
     # A CA that the replacement signs, as an instance whose passphrase is lost
     # with it proposed: the egress cannot open it.
-    lostCa = pkgs.runCommand "envoy-egress-lost-ca" {nativeBuildInputs = [pkgs.openssl pkgs.jq];} ''
+    lostCa = guestPkgs.runCommand "envoy-egress-lost-ca" {nativeBuildInputs = [guestPkgs.openssl guestPkgs.jq];} ''
       mkdir $out
       jq -r '.keys[0]' ${replacementCa}/value.json | openssl pkey -passin pass:${rotatedSecret} -out signer.key
       openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out ca.key
@@ -45,7 +46,7 @@ top: {lib, ...}: {
         > $out/value.json
     '';
     # A CA unrelated to the egress's, under a passphrase it has only later.
-    unrelatedCa = pkgs.runCommand "envoy-egress-unrelated-ca" {nativeBuildInputs = [pkgs.openssl pkgs.jq];} ''
+    unrelatedCa = guestPkgs.runCommand "envoy-egress-unrelated-ca" {nativeBuildInputs = [guestPkgs.openssl guestPkgs.jq];} ''
       mkdir $out
       openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out ca.key
       openssl req -x509 -new -key ca.key -subj /CN=unrelated-ca -days 3650 -out $out/ca.pem
@@ -54,7 +55,7 @@ top: {lib, ...}: {
         '{generation: 200, certificates: [$certificate], keys: [$key]}' > $out/value.json
     '';
     # A CA and the stand-in API's certificate, made for this test only.
-    pki = pkgs.runCommand "envoy-egress-pki" {nativeBuildInputs = [pkgs.openssl];} ''
+    pki = guestPkgs.runCommand "envoy-egress-pki" {nativeBuildInputs = [guestPkgs.openssl];} ''
       mkdir $out
       openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
         -subj /CN=envoy-egress-test-ca -keyout ca.key -out $out/ca.pem
@@ -102,7 +103,7 @@ top: {lib, ...}: {
       };
     };
     idle = {
-      process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
+      process.argv = [(lib.getExe' guestPkgs.coreutils "sleep") "infinity"];
       systemd.service = {
         wantedBy = lib.mkOverride 900 [];
         serviceConfig.DynamicUser = true;
@@ -372,7 +373,7 @@ top: {lib, ...}: {
             };
             # The API's address is fixed in the cluster; these resolve nothing.
             idr.mesh.internet.nameservers = [hosts.alpha.address];
-            systemd.tmpfiles.rules = ["C /run/mesh-test-secrets/egress-ca 0400 root root - ${pkgs.writeText "egress-ca" caSecret}"];
+            systemd.tmpfiles.rules = ["C /run/mesh-test-secrets/egress-ca 0400 root root - ${guestPkgs.writeText "egress-ca" caSecret}"];
           };
         }
       ];
@@ -483,7 +484,7 @@ top: {lib, ...}: {
             assert value["certificates"][1] == ca and len(value["cross"]) == 1, value
             rotated = value["certificates"][0]
             for cert in [ca, rotated, value["cross"][0]["certificate"]]:
-                expiry = beta.succeed(f"printf %s {shlex.quote(cert)} | ${lib.getExe pkgs.openssl} x509 -noout -enddate")
+                expiry = beta.succeed(f"printf %s {shlex.quote(cert)} | ${lib.getExe guestPkgs.openssl} x509 -noout -enddate")
                 assert expiry.strip() == "notAfter=Dec 31 23:59:59 9999 GMT", expiry
             alpha.succeed(f"printf %s '{rotated}' > /run/mesh-test-rotated.crt")
             # The egress issues with the new CA, and serves the cross-certificate.

@@ -1,12 +1,8 @@
 # Many services of one machine that use the cluster, started together and
 # again: each gets the monitors' addresses, and so its ceph.conf.
 top: {lib, ...}: {
-  perSystem = {
-    pkgs,
-    self',
-    ...
-  }: let
-    common = import ./common.nix {inherit top lib self';};
+  perSystem = {pkgs, ...}: let
+    common = import ./common.nix {inherit top lib;};
     names = map (index: "c${toString index}") (lib.range 1 8);
     meshIdOf = name: lib.concatStrings (lib.genList (_: "${lib.removePrefix "c" name}d") 6);
     declaration = common.cluster {

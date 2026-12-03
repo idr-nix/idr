@@ -30,7 +30,9 @@ in {
     config,
     pkgs,
     ...
-  }: {
+  }: let
+    useVirtiofs = config.virtualisation.host.pkgs.stdenv.hostPlatform.isLinux;
+  in {
     imports = with top.self.modules.nixos; [sops secrets certs etcd];
     _module.args.inputs = top.inputs;
     virtualisation = {
@@ -62,6 +64,12 @@ in {
             fsType = "none";
             options = ["bind"];
           };
+        "/nix/.ro-store" = lib.mkIf config.virtualisation.useNixStoreImage {
+          device = "/dev/disk/by-label/nix-store";
+          fsType = "erofs";
+          options = ["ro"];
+          neededForBoot = true;
+        };
         "/nix/.rw-store" = lib.mkIf (config.virtualisation.writableStore && config.virtualisation.writableStoreUseTmpfs) {
           fsType = "tmpfs";
           options = ["mode=0755"];
@@ -71,11 +79,18 @@ in {
       // lib.mapAttrs' (tag: share:
         lib.nameValuePair share.target {
           device = tag;
-          fsType = "9p";
+          fsType =
+            if useVirtiofs
+            then "virtiofs"
+            else "9p";
           neededForBoot = true;
-          options =
-            ["trans=virtio" "version=9p2000.L" "msize=${toString config.virtualisation.msize}" "x-systemd.requires=modprobe@9pnet_virtio.service"]
-            ++ lib.optional (tag == "nix-store") "cache=${config.virtualisation.nixStore9pCache}";
+          options = lib.mkIf (!useVirtiofs || !share.writable) (
+            lib.optionals (!useVirtiofs) (
+              ["trans=virtio" "version=9p2000.L" "msize=16384" "x-systemd.requires=modprobe@9pnet_virtio.service"]
+              ++ lib.optional (tag == "nix-store") "cache=loose"
+            )
+            ++ lib.optional (!share.writable) "ro"
+          );
         })
       config.virtualisation.sharedDirectories;
     # Only nodes that switch generations need Nix in the guest.

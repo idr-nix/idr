@@ -67,7 +67,7 @@ top: {lib, ...}: {
           ''
           else ''
             machine.succeed("test -x /run/wrappers/bin/qemu-bridge-helper && test ! -u /run/wrappers/bin/qemu-bridge-helper")
-            assert "cap_net_admin" in machine.succeed("${pkgs.libcap.out}/bin/getcap /run/wrappers/bin/qemu-bridge-helper")
+            assert "cap_net_admin" in machine.succeed("${config.node.pkgs.libcap.out}/bin/getcap /run/wrappers/bin/qemu-bridge-helper")
           ''
         }
         machine.wait_until_succeeds(

@@ -15,7 +15,7 @@
       url = "file+file:///dev/null";
       flake = false;
     };
-    nixpkgs.url = "git+https://github.com/NixOS/nixpkgs?shallow=1&ref=nixos-26.05";
+    nixpkgs.url = "git+https://github.com/NixOS/nixpkgs?shallow=1&ref=nixos-26.11";
     nixpkgs-unstable.url = "git+https://github.com/NixOS/nixpkgs?shallow=1&ref=nixos-unstable";
     flake-parts.url = "git+https://github.com/hercules-ci/flake-parts?shallow=1";
     systems.url = "git+https://github.com/nix-systems/default?shallow=1";

@@ -22,9 +22,7 @@ top: {lib, ...}: {
           sharedDirectories.project-archive = {
             source = toString archive;
             target = projectDirectory;
-            securityModel = "none";
           };
-          fileSystems.${projectDirectory}.options = ["ro"];
         };
         defaults = {pkgs, ...}: let
           interruptedConversion = pkgs.writeShellScriptBin "qemu-img" ''

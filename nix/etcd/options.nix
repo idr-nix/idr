@@ -302,7 +302,7 @@ in {
           package =
             package
             // {
-              default = pkgs.etcd.deps.etcdserver.overrideAttrs (old: {
+              default = pkgs.etcd.overrideAttrs (old: {
                 patches =
                   (old.patches or [])
                   ++ [
@@ -312,7 +312,7 @@ in {
                     ./grpc-proxy-watch-auth.patch
                   ];
               });
-              defaultText = "pkgs.etcd.deps.etcdserver with gRPC proxy patches";
+              defaultText = "pkgs.etcd with gRPC proxy patches";
             };
           enable = mkOption {
             type = types.bool;

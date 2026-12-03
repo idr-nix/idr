@@ -3,12 +3,8 @@
 # group with a zone of its own. Users and objects that the master zone has
 # reach the other zone through the gateways' sync.
 top: {lib, ...}: {
-  perSystem = {
-    pkgs,
-    self',
-    ...
-  }: let
-    common = import ./common.nix {inherit top lib self';};
+  perSystem = {pkgs, ...}: let
+    common = import ./common.nix {inherit top lib;};
     second = "d0d0d0d0d0d0";
     # The gateways of the master zone and of the other zone.
     master = "b2b2b2b2b2b2";

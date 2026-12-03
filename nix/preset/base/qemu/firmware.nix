@@ -2,6 +2,8 @@
   lib,
   stdenv,
   OVMF,
+  edk2,
+  fetchFromGitHub,
 }:
 if stdenv.hostPlatform.isAarch64
 then
@@ -34,5 +36,23 @@ then
           INF MdeModulePkg/Bus/Ata/AtaBusDxe/AtaBusDxe.inf'
       '';
   }))
+  .fd
+else if stdenv.hostPlatform.isx86_64
+then
+  (OVMF.override {
+    # OVMF 202611 skips NVMe disks with a nonzero EUI-64 when QEMU
+    # advertises zero in their boot paths. See the ovmf-nvme-boot reminder.
+    edk2 = edk2.overrideAttrs (final: {
+      version = "202602";
+      __intentionallyOverridingVersion = true;
+      srcWithVendoring = fetchFromGitHub {
+        owner = "tianocore";
+        repo = "edk2";
+        tag = "edk2-stable${final.version}";
+        fetchSubmodules = true;
+        hash = "sha256-TeMGpqVpXYRaeLjjg/aWHjtvfJpEfauA7Xg7dfe3XNg=";
+      };
+    });
+  })
   .fd
 else OVMF.fd

@@ -131,7 +131,7 @@ top: {lib, ...}: {
                           f"echo {previous} > {state}/current")
             alpha.succeed(deployment("first"), timeout=180)
             alpha.wait_for_unit("gateway-coraza.service")
-            engine = "${builtins.hashString "sha256" (lib.getExe top.self.packages.${pkgs.stdenv.hostPlatform.system}.idr-coraza)}"
+            engine = "${builtins.hashString "sha256" (lib.getExe top.self.packages.${pkgs.pkgsLinux.stdenv.hostPlatform.system}.idr-coraza)}"
             alpha.succeed(f"test -f {state}/engines/{engine}/current && test -f {state}/{previous}.json")
             expect(403, 200)
 

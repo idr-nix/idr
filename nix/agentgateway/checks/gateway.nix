@@ -1,5 +1,6 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
+    inherit (pkgs) pkgsLinux;
     domain = "api.example.test";
     # The name that applications call the gateway by.
     name = "llm.example.test";
@@ -20,7 +21,7 @@ top: {lib, ...}: {
     # writes it.
     uiUsers = "admin:$2y$05$uxEMxDh5eEFu/tXNoU4ASuddnUM0L9Bp4ZRZwRRD3nGTy0lYdRsg.\n";
     # A CA and the stand-in provider's certificate, made for this test only.
-    pki = pkgs.runCommand "agentgateway-pki" {nativeBuildInputs = [pkgs.openssl];} ''
+    pki = pkgsLinux.runCommand "agentgateway-pki" {nativeBuildInputs = [pkgsLinux.openssl];} ''
       mkdir $out
       openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
         -subj /CN=agentgateway-test-ca -keyout ca.key -out $out/ca.pem
@@ -30,12 +31,12 @@ top: {lib, ...}: {
       openssl x509 -req -in api.csr -CA $out/ca.pem -CAkey ca.key -CAcreateserial -days 3650 \
         -extfile extensions -out $out/api.pem
     '';
-    python = pkgs.python3.withPackages (packages: [packages.mcp]);
+    python = pkgsLinux.python3.withPackages (packages: [packages.mcp]);
     # An MCP server with one tool.
-    tools = pkgs.writeText "tools.py" ''
-      from mcp.server.fastmcp import FastMCP
+    tools = pkgsLinux.writeText "tools.py" ''
+      from mcp.server.mcpserver import MCPServer
 
-      mcp = FastMCP("tools", host="::", port=8000)
+      mcp = MCPServer("tools")
 
 
       @mcp.tool()
@@ -44,19 +45,19 @@ top: {lib, ...}: {
           return a + b
 
 
-      mcp.run(transport="streamable-http")
+      mcp.run(transport="streamable-http", host="::", port=8000)
     '';
     # Lists the tools of an MCP server, and calls the one that adds.
-    client = pkgs.writeText "client.py" ''
+    client = pkgsLinux.writeText "client.py" ''
       import asyncio
       import sys
 
       from mcp import ClientSession
-      from mcp.client.streamable_http import streamablehttp_client
+      from mcp.client.streamable_http import streamable_http_client
 
 
       async def main():
-          async with streamablehttp_client(sys.argv[1]) as (read, write, _):
+          async with streamable_http_client(sys.argv[1]) as (read, write):
               async with ClientSession(read, write) as session:
                   await session.initialize()
                   listed = await session.list_tools()
@@ -70,14 +71,17 @@ top: {lib, ...}: {
       asyncio.run(main())
     '';
     idle = {
-      process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
+      process.argv = [(lib.getExe' pkgsLinux.coreutils "sleep") "infinity"];
       systemd.service = {
         wantedBy = lib.mkOverride 900 [];
         serviceConfig.DynamicUser = true;
       };
     };
   in {
-    checks.agentgateway-coraza = pkgs.testers.runNixOSTest (import ./coraza.nix {inherit top lib pkgs;});
+    checks.agentgateway-coraza = pkgs.testers.runNixOSTest (import ./coraza.nix {
+      inherit top lib;
+      pkgs = pkgsLinux;
+    });
 
     checks.agentgateway-gateway = pkgs.testers.runNixOSTest ({meshFixture, ...}: let
       # The mesh addresses of a service's instances, for a rule by source.
@@ -174,7 +178,7 @@ top: {lib, ...}: {
                 };
               };
             };
-            environment.systemPackages = [python pkgs.openssl];
+            environment.systemPackages = [python pkgsLinux.openssl];
             networking.firewall.allowedTCPPorts = [443];
             services.nginx = {
               enable = true;
@@ -293,12 +297,12 @@ top: {lib, ...}: {
             # The provider's address is fixed in the model; these resolve nothing.
             idr.mesh.internet.nameservers = [hosts.alpha.address];
             systemd.tmpfiles.rules = [
-              "C /run/mesh-test-secrets/gateway-ca 0400 root root - ${pkgs.writeText "gateway-ca" "public-test-gateway-ca"}"
-              "C /run/mesh-test-secrets/provider-key 0400 root root - ${pkgs.writeText "provider-key" providerKey}"
-              "C /run/mesh-test-secrets/not-a-certificate 0400 root root - ${pkgs.writeText "not-a-certificate" "none"}"
-              "C /run/mesh-test-secrets/ui-users 0400 root root - ${pkgs.writeText "ui-users" uiUsers}"
-              "C /run/mesh-test-secrets/oidc-cookie 0400 root root - ${pkgs.writeText "oidc-cookie" (lib.concatStrings (lib.genList (_: "ab") 32))}"
-              "C /run/mesh-test-secrets/oidc-client 0400 root root - ${pkgs.writeText "oidc-client" "public-test-oidc-client"}"
+              "C /run/mesh-test-secrets/gateway-ca 0400 root root - ${pkgsLinux.writeText "gateway-ca" "public-test-gateway-ca"}"
+              "C /run/mesh-test-secrets/provider-key 0400 root root - ${pkgsLinux.writeText "provider-key" providerKey}"
+              "C /run/mesh-test-secrets/not-a-certificate 0400 root root - ${pkgsLinux.writeText "not-a-certificate" "none"}"
+              "C /run/mesh-test-secrets/ui-users 0400 root root - ${pkgsLinux.writeText "ui-users" uiUsers}"
+              "C /run/mesh-test-secrets/oidc-cookie 0400 root root - ${pkgsLinux.writeText "oidc-cookie" (lib.concatStrings (lib.genList (_: "ab") 32))}"
+              "C /run/mesh-test-secrets/oidc-client 0400 root root - ${pkgsLinux.writeText "oidc-client" "public-test-oidc-client"}"
             ];
             # Deployments: one adds a model, one names a certificate that is
             # none, one changes a startup setting, one does so with an
@@ -573,7 +577,7 @@ top: {lib, ...}: {
         };
         systemd.service.wantedBy = lib.mkOverride 900 [];
       };
-      authority = "C /run/mesh-test-secrets/gateway-ca 0400 root root - ${pkgs.writeText "gateway-ca" "public-test-gateway-ca"}";
+      authority = "C /run/mesh-test-secrets/gateway-ca 0400 root root - ${pkgsLinux.writeText "gateway-ca" "public-test-gateway-ca"}";
     in {
       imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
       name = "agentgateway-replicas";
@@ -774,7 +778,7 @@ top: {lib, ...}: {
               };
               systemd.service.wantedBy = lib.mkOverride 900 [];
             };
-            systemd.tmpfiles.rules = ["C /run/mesh-test-secrets/partner-key 0400 root root - ${pkgs.writeText "partner-key" "public-test-partner-key"}"];
+            systemd.tmpfiles.rules = ["C /run/mesh-test-secrets/partner-key 0400 root root - ${pkgsLinux.writeText "partner-key" "public-test-partner-key"}"];
           };
         }
       ];

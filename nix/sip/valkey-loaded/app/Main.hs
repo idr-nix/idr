@@ -30,4 +30,4 @@ main =
       wait
     _ -> die "Usage: idr-sip-valkey-loaded SNAPSHOT"
   where
-    at = Redis.defaultConnectInfo {Redis.connectHost = "127.0.0.1", Redis.connectPort = Redis.PortNumber 6379, Redis.connectTimeout = Just 2}
+    at = Redis.defaultConnectInfo {Redis.connectAddr = Redis.ConnectAddrHostPort "127.0.0.1" 6379, Redis.connectTimeout = Just 2}

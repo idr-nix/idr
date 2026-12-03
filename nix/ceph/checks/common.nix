@@ -3,7 +3,6 @@
 {
   top,
   lib,
-  self',
 }: rec {
   key = name: {
     sopsFile = ./fixtures/keys.enc.json;
@@ -116,7 +115,7 @@
     # The kernel's client takes the cluster's keys since Linux 7.0.
     boot.kernelPackages = pkgs.linuxPackages_latest;
     virtualisation.emptyDiskImages = [2048 2048];
-    environment.systemPackages = [pkgs.ceph pkgs.cryptsetup pkgs.acl pkgs.attr self'.packages.idr-ceph-admin];
+    environment.systemPackages = [pkgs.ceph pkgs.cryptsetup pkgs.acl pkgs.attr top.self.packages.${pkgs.stdenv.hostPlatform.system}.idr-ceph-admin];
     idr.mesh = lib.mkIf (name == "gamma") {
       publicAddresses = ["192.168.1.3"];
       etcd.main = {

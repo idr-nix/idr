@@ -63,7 +63,7 @@ in
       process
       proto-lens-etcd
       proto-lens
-      memory
+      ram
       random
       stm
       haskellPackages.systemd

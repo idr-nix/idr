@@ -13,5 +13,5 @@ library
   exposed-modules:  IDR.Cabal.Agda
   build-depends:
     , base
-    , Cabal     >=3.12 && <3.13
+    , Cabal     ^>=3.14
     , filepath

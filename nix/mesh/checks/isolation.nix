@@ -1,36 +1,37 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
+    inherit (pkgs) pkgsLinux;
     hosts = {
       alpha.address = "2001:db8:1::1";
       beta.address = "2001:db8:1::2";
     };
-    probe = pkgs.writeScript "mesh-isolation-probe" ''
-      #!${lib.getExe' pkgs.busybox "sh"}
+    probe = pkgsLinux.writeScript "mesh-isolation-probe" ''
+      #!${lib.getExe' pkgsLinux.busybox "sh"}
       exit_code() { "$@" >/dev/null 2>&1; printf '%s' "$?"; }
-      probe_socket() { exit_code ${lib.getExe' pkgs.netcat-openbsd "nc"} -U -z -w 1 "$1"; }
-      interface=$(exit_code ${lib.getExe' pkgs.iproute2 "ip"} link set dev idr-mesh down)
-      namespace=$(exit_code ${lib.getExe' pkgs.util-linux "unshare"} --net ${lib.getExe' pkgs.coreutils "true"})
-      body=$(${lib.getExe pkgs.curl} --noproxy '*' --fail --silent --connect-timeout 2 --max-time 4 http://333333333333.mesh:8080/)
+      probe_socket() { exit_code ${lib.getExe' pkgsLinux.netcat-openbsd "nc"} -U -z -w 1 "$1"; }
+      interface=$(exit_code ${lib.getExe' pkgsLinux.iproute2 "ip"} link set dev idr-mesh down)
+      namespace=$(exit_code ${lib.getExe' pkgsLinux.util-linux "unshare"} --net ${lib.getExe' pkgsLinux.coreutils "true"})
+      body=$(${lib.getExe pkgsLinux.curl} --noproxy '*' --fail --silent --connect-timeout 2 --max-time 4 http://333333333333.mesh:8080/)
       peer=$?
       printf 'Content-Type: application/json\r\n\r\n'
-      exec ${lib.getExe pkgs.jq} -nc --rawfile status /proc/self/status \
+      exec ${lib.getExe pkgsLinux.jq} -nc --rawfile status /proc/self/status \
         --argjson interfaceChange "$interface" --argjson namespaceChange "$namespace" \
         --arg peerBody "$body" --argjson peerStatus "$peer" \
         --argjson nscdStatus "[$(probe_socket /run/nscd/socket),$(probe_socket /var/run/nscd/socket)]" \
-        --argjson userStatus "$(exit_code ${lib.getExe' pkgs.coreutils "id"} -un)" '$ARGS.named'
+        --argjson userStatus "$(exit_code ${lib.getExe' pkgsLinux.coreutils "id"} -un)" '$ARGS.named'
     '';
-    appRoot = pkgs.linkFarm "mesh-isolation-app" [
+    appRoot = pkgsLinux.linkFarm "mesh-isolation-app" [
       {
         name = "index.html";
-        path = pkgs.writeText "mesh-isolation-index" "alpha";
+        path = pkgsLinux.writeText "mesh-isolation-index" "alpha";
       }
       {
         name = "cgi-bin/probe";
         path = probe;
       }
     ];
-    probeRoot = pkgs.writeTextDir "index.html" "reachable";
-    httpd = root: port: "${lib.getExe pkgs.busybox} httpd -f -p [::]:${toString port} -h ${root}";
+    probeRoot = pkgsLinux.writeTextDir "index.html" "reachable";
+    httpd = root: port: "${lib.getExe pkgsLinux.busybox} httpd -f -p [::]:${toString port} -h ${root}";
   in {
     checks.mesh-isolation = pkgs.testers.runNixOSTest ({meshFixture, ...}: {
       imports = [
@@ -39,7 +40,7 @@ top: {lib, ...}: {
       name = "mesh-isolation";
 
       defaults = {
-        environment.systemPackages = [pkgs.dig pkgs.openssl];
+        environment.systemPackages = [pkgsLinux.dig pkgsLinux.openssl];
         networking.firewall.allowedTCPPorts = [8081];
         systemd.services.mesh-isolation-host-probe = {
           wantedBy = ["multi-user.target"];
@@ -85,7 +86,7 @@ top: {lib, ...}: {
                   port = 8444;
                 }
               ];
-              systemd.service.serviceConfig.ExecStartPre = "+${lib.getExe pkgs.bash} -c '${lib.getExe' pkgs.util-linux "nsenter"} --net=/run/idr-mesh-netns/tlsd/namespace ${lib.getExe pkgs.nftables} list chain inet idr_mesh_firewall mesh_input | ${lib.getExe pkgs.gnugrep} -q 8444'";
+              systemd.service.serviceConfig.ExecStartPre = "+${lib.getExe pkgsLinux.bash} -c '${lib.getExe' pkgsLinux.util-linux "nsenter"} --net=/run/idr-mesh-netns/tlsd/namespace ${lib.getExe pkgsLinux.nftables} list chain inet idr_mesh_firewall mesh_input | ${lib.getExe pkgsLinux.gnugrep} -q 8444'";
             };
           };
           systemd.services.nscd.unitConfig.ConditionPathExists = lib.mkIf (name == "alpha") "/run/mesh-test-start-nscd";
@@ -113,7 +114,7 @@ top: {lib, ...}: {
                     onRenew = "restart";
                   };
                   process.argv = lib.mkForce [
-                    (lib.getExe pkgs.openssl)
+                    (lib.getExe pkgsLinux.openssl)
                     "s_server"
                     "-accept"
                     "[::]:8443"
@@ -172,10 +173,10 @@ top: {lib, ...}: {
                 IPAddressDeny = ["any"];
                 IPAddressAllow = ["${meshFixture.prefix}:3333:3333:3333::/96"];
                 # Marks each reload.
-                ExecReload = "+${lib.getExe' pkgs.coreutils "touch"} /run/mesh-test-reloaded";
+                ExecReload = "+${lib.getExe' pkgsLinux.coreutils "touch"} /run/mesh-test-reloaded";
               };
               app.process.argv = lib.mkForce [
-                (lib.getExe pkgs.busybox)
+                (lib.getExe pkgsLinux.busybox)
                 "httpd"
                 "-f"
                 "-p"
@@ -279,7 +280,7 @@ top: {lib, ...}: {
               assert all(status != 0 for status in result["nscdStatus"])
               assert result["userStatus"] == 0
               for socket in ["/run/nscd/socket", "/var/run/nscd/socket"]:
-                  alpha.fail(f"nsenter --target {dns_pid} --mount --net -- ${lib.getExe' pkgs.netcat-openbsd "nc"} -U -z -w 1 {socket}")
+                  alpha.fail(f"nsenter --target {dns_pid} --mount --net -- ${lib.getExe' pkgsLinux.netcat-openbsd "nc"} -U -z -w 1 {socket}")
               return result
 
           with subtest("DNS views expose only declared peers over both UDP and TCP"):
@@ -323,7 +324,7 @@ top: {lib, ...}: {
               alpha.succeed("test -d /run/nscd", "test ! -S /run/nscd/socket", "touch /run/mesh-test-start-nscd")
               for action in ["start", "restart", "stop", "start"]:
                   alpha.succeed(f"systemctl {action} nscd.service")
-                  socket = "${lib.getExe' pkgs.netcat-openbsd "nc"} -U -z -w 1 /run/nscd/socket"
+                  socket = "${lib.getExe' pkgsLinux.netcat-openbsd "nc"} -U -z -w 1 /run/nscd/socket"
                   if action == "stop":
                       alpha.fail(socket)
                   else:
@@ -372,7 +373,7 @@ top: {lib, ...}: {
           with subtest("a workload accepts from its peers only what its firewall allows"):
               beta_app = alpha.succeed(inside(f"dig +short {instances['beta']['id']}.mesh AAAA")).strip()
               for port in [8082, 8083]:
-                  beta.succeed(namespace("idr-mesh-app", f"${lib.getExe pkgs.busybox} httpd -p [::]:{port} -h ${probeRoot}"))
+                  beta.succeed(namespace("idr-mesh-app", f"${lib.getExe pkgsLinux.busybox} httpd -p [::]:{port} -h ${probeRoot}"))
 
               # Refused at once, not left to time out.
               def refused(port):
@@ -540,7 +541,7 @@ top: {lib, ...}: {
               alpha.succeed(
                   "rm -f /run/mesh-test-continue",
                   "mkdir -p /run/systemd/system/app.service.d",
-                  "printf '[Service]\\nExecStartPre=${lib.getExe pkgs.bash} -c \"until [ -e /run/mesh-test-continue ]; do ${lib.getExe' pkgs.coreutils "sleep"} 0.2; done\"\\n' > /run/systemd/system/app.service.d/slow.conf",
+                  "printf '[Service]\\nExecStartPre=${lib.getExe pkgsLinux.bash} -c \"until [ -e /run/mesh-test-continue ]; do ${lib.getExe' pkgsLinux.coreutils "sleep"} 0.2; done\"\\n' > /run/systemd/system/app.service.d/slow.conf",
                   "systemctl daemon-reload",
                   "systemctl restart --no-block app.service",
               )
@@ -556,11 +557,11 @@ top: {lib, ...}: {
               alpha.succeed("rm -r /run/systemd/system/app.service.d", "systemctl daemon-reload")
 
           with subtest("a proposal that etcd keeps rejecting shows as pending"):
-              pending = "idr-mesh status | ${lib.getExe pkgs.jq} -e '.workloads.app.pendingProposals == "
+              pending = "idr-mesh status | ${lib.getExe pkgsLinux.jq} -e '.workloads.app.pendingProposals == "
               beta.wait_until_succeeds(pending + "[]'", timeout=30)
               # Larger than etcd's request limit.
               beta.succeed(
-                  "head -c 2000000 /dev/zero | tr '\\0' a | ${lib.getExe pkgs.jq} -Rc '{replaces: null, value: .}' | install -m 0640 -g idr-mesh /dev/stdin /var/lib/idr-mesh/drafts/greeting.json",
+                  "head -c 2000000 /dev/zero | tr '\\0' a | ${lib.getExe pkgsLinux.jq} -Rc '{replaces: null, value: .}' | install -m 0640 -g idr-mesh /dev/stdin /var/lib/idr-mesh/drafts/greeting.json",
                   f"mv -T /var/lib/idr-mesh/drafts/greeting.json {proposals}/greeting.json",
               )
               beta.wait_until_succeeds("journalctl -u idr-mesh-agent.service --grep 'could not store the proposal for greeting'", timeout=60)
@@ -575,7 +576,7 @@ top: {lib, ...}: {
               alpha.succeed(failed + "false'")
               alpha.succeed(
                   "mkdir -p /run/systemd/system/app.service.d",
-                  "printf '[Service]\\nExecReload=\\nExecReload=${lib.getExe' pkgs.coreutils "false"}\\n' > /run/systemd/system/app.service.d/fail.conf",
+                  "printf '[Service]\\nExecReload=\\nExecReload=${lib.getExe' pkgsLinux.coreutils "false"}\\n' > /run/systemd/system/app.service.d/fail.conf",
                   "systemctl daemon-reload",
               )
               alpha.fail("systemctl reload app.service")

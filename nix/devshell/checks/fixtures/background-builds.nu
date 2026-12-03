@@ -152,7 +152,7 @@ def finish [process: record --failure] {
   ensure (($result.exit_code == 0) != $failure) $"Unexpected result: ($result | to nuon)"
 }
 
-def run [project: record generation: string arguments: list<string> --sources: record] {
+def run-build-command [project: record generation: string arguments: list<string> --sources: record] {
   let process = command $project $generation $arguments --sources $sources
   finish $process
 }
@@ -217,18 +217,18 @@ def scenarios [directory: string manager: string] {
   let targets = $kinds | each {|kind| $project.roots | path join $kind | path expand }
   rm ($project.roots | path join search-options) ($project.roots | path join documentation)
   ^ln -s $targets.1 ($project.roots | path join documentation)
-  run $project first [start ...$kinds]
+  run-build-command $project first [start ...$kinds]
   ensure (($kinds | each {|kind| $project.roots | path join $kind | path expand }) == $targets) "start did not repair roots"
   rm ($project.roots | path join search-options)
-  run $project first [wait search-options]
+  run-build-command $project first [wait search-options]
   ensure (($project.roots | path join search-options | path expand) == $targets.1) "wait did not repair its root"
   print "same-source reloads restore missing and incorrect roots"
 
-  run $project second [start ...$kinds]
+  run-build-command $project second [start ...$kinds]
   started $project second $kinds
   ensure (($kinds | each {|kind| open --raw (marker $project second $kind cache-home) }) == $caches) "project changes replaced cache directories"
   ensure ($kinds | all {|kind| root-is $project first $kind }) "old roots disappeared during rebuild"
-  run $project second [ready search-options]
+  run-build-command $project second [ready search-options]
   let generation = command $project second [generate]
   pending $generation
   release $project second $kinds
@@ -237,7 +237,7 @@ def scenarios [directory: string manager: string] {
   check-generation $project second
   print "previous outputs remain available until replacements succeed"
 
-  run $project failed [start documentation]
+  run-build-command $project failed [start documentation]
   started $project failed [documentation]
   let generation = command $project failed [generate]
   pending $generation
@@ -247,7 +247,7 @@ def scenarios [directory: string manager: string] {
   check-generation $project second
 
   let empty = project ($directory | path join "failed first use") $manager
-  run $empty failed [start search-options]
+  run-build-command $empty failed [start search-options]
   started $empty failed [search-options]
   let search = command $empty failed [ready search-options]
   pending $search
@@ -255,17 +255,17 @@ def scenarios [directory: string manager: string] {
   finish $search --failure
   ensure (not ($empty.roots | path join search-options | path exists)) "failed build published a root"
   rm (marker $empty failed search-options fail)
-  run $empty failed [start search-options]
-  run $empty failed [ready search-options]
+  run-build-command $empty failed [start search-options]
+  run-build-command $empty failed [ready search-options]
   published $empty failed [search-options]
   print "build failures preserve old results and unblock first use with an error"
 
   for kind in $kinds { touch (marker $project stale $kind spawn-child) }
-  run $project stale [start ...$kinds]
+  run-build-command $project stale [start ...$kinds]
   started $project stale $kinds
   let generation = command $project stale [generate]
   pending $generation
-  run $project latest [start ...$kinds]
+  run-build-command $project latest [start ...$kinds]
   started $project latest $kinds
   for kind in $kinds {
     stopped $project stale $kind pid
@@ -276,15 +276,15 @@ def scenarios [directory: string manager: string] {
   release $project latest $kinds
   finish $generation
   published $project latest $kinds
-  run $project latest [generate]
+  run-build-command $project latest [generate]
   check-generation $project latest
   print "overlapping reloads terminate obsolete process groups and publish the latest source"
 
-  run $project disabled [start ...$kinds]
+  run-build-command $project disabled [start ...$kinds]
   started $project disabled $kinds
   let generation = command $project disabled [generate]
   pending $generation
-  run $project disabled [start]
+  run-build-command $project disabled [start]
   finish $generation --failure
   for kind in $kinds {
     stopped $project disabled $kind pid
@@ -306,19 +306,19 @@ def scenarios [directory: string manager: string] {
   started $concurrent batch-new $kinds
   release $concurrent batch-new $kinds
   published $concurrent batch-new $kinds
-  run $concurrent batch-new [generate]
+  run-build-command $concurrent batch-new [generate]
   check-generation $concurrent batch-new
   print "concurrent reloads register complete source batches"
 
   let interrupted = project ($directory | path join "interrupted worker") $manager
-  run $interrupted restart [start documentation]
+  run-build-command $interrupted restart [start documentation]
   started $interrupted restart [documentation]
   let group = open --raw (marker $interrupted restart documentation group) | into int
   ensure ($group != (process-group)) "worker shares the test runner's process group"
   ^kill -KILL -- $"-($group)"
   release $interrupted restart [documentation]
-  run $interrupted restart [start documentation]
-  run $interrupted restart [generate]
+  run-build-command $interrupted restart [start documentation]
+  run-build-command $interrupted restart [generate]
   published $interrupted restart [documentation]
   check-generation $interrupted restart
   print "an abruptly killed worker does not leave a stale lock"
@@ -326,23 +326,23 @@ def scenarios [directory: string manager: string] {
   let dependencies = project ($directory | path join "stable dependency") $manager
   let dependency_kinds = [documentation example-machine]
   mut sources = {documentation: old-project example-machine: fixed-input}
-  run $dependencies old-project [start ...$dependency_kinds] --sources $sources
+  run-build-command $dependencies old-project [start ...$dependency_kinds] --sources $sources
   started $dependencies old-project [documentation]
   started $dependencies fixed-input [example-machine]
   let group = open --raw (marker $dependencies fixed-input example-machine group)
   $sources.documentation = "new-project"
-  run $dependencies new-project [start ...$dependency_kinds] --sources $sources
+  run-build-command $dependencies new-project [start ...$dependency_kinds] --sources $sources
   started $dependencies new-project [documentation]
   ensure (alive (open --raw (marker $dependencies fixed-input example-machine pid) | into int)) "project change stopped an unchanged dependency"
   release $dependencies new-project [documentation]
   release $dependencies fixed-input [example-machine]
-  run $dependencies new-project [wait] --sources $sources
+  run-build-command $dependencies new-project [wait] --sources $sources
   published $dependencies fixed-input [example-machine]
   $sources.documentation = "newer-project"
-  run $dependencies newer-project [start ...$dependency_kinds] --sources $sources
+  run-build-command $dependencies newer-project [start ...$dependency_kinds] --sources $sources
   started $dependencies newer-project [documentation]
   release $dependencies newer-project [documentation]
-  run $dependencies newer-project [wait] --sources $sources
+  run-build-command $dependencies newer-project [wait] --sources $sources
   ensure ((open --raw (marker $dependencies fixed-input example-machine group)) == $group) "project change rebuilt a completed dependency"
   check-generation $dependencies newer-project
   print "fixed-source dependencies survive project changes without cancellation or rebuilding"

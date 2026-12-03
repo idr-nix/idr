@@ -109,8 +109,6 @@ in {
       virtualisation.vmVariantWithDisko.virtualisation.fileSystems = {
         "${cfg.impermanence.persistDir}" = lib.mkForce config.fileSystems."${cfg.impermanence.persistDir}";
       };
-
-      boot.initrd.systemd.enable = true;
     })
 
     (lib.mkIf (rootSubvolume != null) {

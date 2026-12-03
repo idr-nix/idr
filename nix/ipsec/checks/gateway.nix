@@ -1,6 +1,7 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
-    traffic = "${lib.getExe pkgs.python3} ${./gateway/traffic.py}";
+    guestPkgs = pkgs.pkgsLinux;
+    traffic = "${lib.getExe guestPkgs.python3} ${./gateway/traffic.py}";
     permitted = 11771;
     restricted = 11772;
     mediaPort = 16041;
@@ -8,7 +9,7 @@ top: {lib, ...}: {
     rule = port: map (proto: {inherit proto port;}) ["tcp" "udp"];
     psk = "public-ipsec-test-key-one";
     # These ephemeral test keys sign only the public VM fixtures.
-    certs = pkgs.runCommand "ipsec-test-credentials" {nativeBuildInputs = [pkgs.openssl];} ''
+    certs = guestPkgs.runCommand "ipsec-test-credentials" {nativeBuildInputs = [guestPkgs.openssl];} ''
       mkdir "$out"
       openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
         -subj '/CN=IPsec test authority' -days 36500 \
@@ -92,7 +93,7 @@ top: {lib, ...}: {
     }: {
       imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
       name = "ipsec-gateway";
-      defaults.environment.systemPackages = [pkgs.tcpdump];
+      defaults.environment.systemPackages = [guestPkgs.tcpdump];
 
       nodes = {
         alpha = {
@@ -109,7 +110,7 @@ top: {lib, ...}: {
             lib.nameValuePair site.work {
               imports = [nodes.beta.system.services.${name}.idr.ipsec.attachments.${site.workId}.module];
               process.argv =
-                [(lib.getExe pkgs.python3) "${./gateway/traffic.py}" "listen" "--addresses"]
+                [(lib.getExe guestPkgs.python3) "${./gateway/traffic.py}" "listen" "--addresses"]
                 ++ site.workload ++ ["--ports"] ++ testPorts;
               systemd.service = {
                 wantedBy = lib.mkOverride 900 [];
@@ -133,7 +134,7 @@ top: {lib, ...}: {
             }
           ];
           systemd.tmpfiles.rules =
-            ["C /run/mesh-test-secrets/key4 0400 root root - ${pkgs.writeText "ipsec-test-psk" psk}"]
+            ["C /run/mesh-test-secrets/key4 0400 root root - ${guestPkgs.writeText "ipsec-test-psk" psk}"]
             ++ lib.mapAttrsToList (key: path: "C /run/mesh-test-secrets/${key} 0400 root root - ${path}") (credentials "gateway");
           system.services =
             lib.mapAttrs (name: site: {
@@ -196,7 +197,7 @@ top: {lib, ...}: {
         + ''
           sites = json.loads('${builtins.toJSON sites}')
           traffic = "${traffic}"
-          tcpdump = "${lib.getExe pkgs.tcpdump}"
+          tcpdump = "${lib.getExe guestPkgs.tcpdump}"
           permitted, restricted, media_port = ${toString permitted}, ${toString restricted}, ${toString mediaPort}
           old_psk = "${psk}"
           accepted_ca = "${certs}/ca.pem"

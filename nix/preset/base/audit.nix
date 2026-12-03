@@ -18,7 +18,7 @@ in {
       security.auditd = {
         enable = lib.mkDefault true;
       };
-      services.journald.audit = lib.mkDefault true;
+      services.journald.settings.Journal.Audit = lib.mkDefault true;
     })
   ]);
 }

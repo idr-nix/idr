@@ -3,12 +3,8 @@
 # volume gets a new key in place of its old one; an OSD that exists takes a
 # device for its RocksDB.
 top: {lib, ...}: {
-  perSystem = {
-    pkgs,
-    self',
-    ...
-  }: let
-    common = import ./common.nix {inherit top lib self';};
+  perSystem = {pkgs, ...}: let
+    common = import ./common.nix {inherit top lib;};
     changes = {
       idr.ceph = {
         # A crashed daemon tells little of what it did before.

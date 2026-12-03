@@ -1,12 +1,8 @@
 # All of a cluster's machines are off, and start again: the cluster forms
 # from what its monitors and OSDs kept, with its data.
 top: {lib, ...}: {
-  perSystem = {
-    pkgs,
-    self',
-    ...
-  }: let
-    common = import ./common.nix {inherit top lib self';};
+  perSystem = {pkgs, ...}: let
+    common = import ./common.nix {inherit top lib;};
     declaration = common.cluster {};
   in {
     checks.ceph-recovery = pkgs.testers.runNixOSTest {

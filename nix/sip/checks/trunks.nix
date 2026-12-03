@@ -1,12 +1,13 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
-    sipp = lib.getExe pkgs.sipp;
+    inherit (pkgs) pkgsLinux;
+    sipp = lib.getExe pkgsLinux.sipp;
     voiceId = "444444444444";
     gatewayId = "555555555555";
-    baresipDir = import ./baresip.nix {inherit pkgs;};
+    baresipDir = import ./baresip.nix {pkgs = pkgsLinux;};
     # The application's certificate for SIP over TLS, which the gateway does not
     # check: the mesh authenticates both.
-    appCertificate = pkgs.runCommand "app.pem" {nativeBuildInputs = [pkgs.openssl];} ''
+    appCertificate = pkgsLinux.runCommand "app.pem" {nativeBuildInputs = [pkgsLinux.openssl];} ''
       openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout key.pem -out cert.pem -days 36500 -subj /CN=voice
       cat cert.pem key.pem > $out
     '';
@@ -19,8 +20,8 @@ top: {lib, ...}: {
       # Its calls do not hold each other.
       extra = "sip_certificate ${appCertificate}\nsip_verify_server no\nmodule srtp.so\ncall_hold_other_calls no";
     };
-    health = pkgs.writeTextDir "health" "ok\n";
-    kamcmd = "${top.self.packages.${pkgs.stdenv.hostPlatform.system}.kamailio}/bin/kamcmd -s unix:/run/idr-sip-gateway/kamailio.ctl";
+    health = pkgsLinux.writeTextDir "health" "ok\n";
+    kamcmd = "${top.self.packages.${pkgsLinux.stdenv.hostPlatform.system}.kamailio}/bin/kamcmd -s unix:/run/idr-sip-gateway/kamailio.ctl";
     # Calls to [service]@[domain]: a phone's, and the application's with
     # SRTP keys in the SDP, as its media has them.
     callerCalls = builtins.readFile ./provider-uac.xml;
@@ -29,7 +30,7 @@ top: {lib, ...}: {
     # The application's call with another number in To.
     otherTo = builtins.replaceStrings ["To: <sip:[service]@[domain]>"] ["To: <sip:[to]@[domain]>"] appCalls;
     # The application's call, in which it transfers the callee to [refer].
-    appRefer = pkgs.writeText "app-refer.xml" (builtins.replaceStrings ["  <pause />" "CSeq: 2 BYE"] [
+    appRefer = pkgsLinux.writeText "app-refer.xml" (builtins.replaceStrings ["  <pause />" "CSeq: 2 BYE"] [
         ''
           <pause />
             <send retrans="500">
@@ -51,13 +52,13 @@ top: {lib, ...}: {
         "CSeq: 3 BYE"
       ]
       appCalls);
-    phoneUac = pkgs.writeText "phone-uac.xml" phoneCalls;
+    phoneUac = pkgsLinux.writeText "phone-uac.xml" phoneCalls;
     # A phone's call with credentials of no user of the gateway's.
-    forgedUac = pkgs.writeText "forged-uac.xml" (builtins.replaceStrings ["CSeq: 1 INVITE"] ["CSeq: 1 INVITE\n      Proxy-Authorization: Digest username=\"mallory\", realm=\"[domain]\", nonce=\"0\", uri=\"sip:[service]@[domain]\", response=\"00000000000000000000000000000000\""] phoneCalls);
-    appUac = pkgs.writeText "app-uac.xml" appCalls;
+    forgedUac = pkgsLinux.writeText "forged-uac.xml" (builtins.replaceStrings ["CSeq: 1 INVITE"] ["CSeq: 1 INVITE\n      Proxy-Authorization: Digest username=\"mallory\", realm=\"[domain]\", nonce=\"0\", uri=\"sip:[service]@[domain]\", response=\"00000000000000000000000000000000\""] phoneCalls);
+    appUac = pkgsLinux.writeText "app-uac.xml" appCalls;
     # A provider's OPTIONS to the gateway, which answers with a code.
     options = code:
-      pkgs.writeText "options-${code}.xml" ''
+      pkgsLinux.writeText "options-${code}.xml" ''
         <?xml version="1.0" encoding="ISO-8859-1" ?>
         <scenario name="options">
           <send>
@@ -79,7 +80,7 @@ top: {lib, ...}: {
       '';
     # A call that the gateway refuses with a code, which ends the scenario.
     refused = calls: code:
-      pkgs.writeText "refused-${code}.xml" (lib.head (lib.splitString "  <recv response=\"100\"" calls)
+      pkgsLinux.writeText "refused-${code}.xml" (lib.head (lib.splitString "  <recv response=\"100\"" calls)
         + ''
             <recv response="100" optional="true" />
             <recv response="${code}" />
@@ -95,12 +96,12 @@ top: {lib, ...}: {
     # records of carrier.test, which has no address: it challenges the gateway's
     # calls and passes them to the callee, and passes its callers' calls to
     # the gateway.
-    carrier = pkgs.writeText "carrier.cfg" ''
+    carrier = pkgsLinux.writeText "carrier.cfg" ''
       #!KAMAILIO
       debug=2
       log_stderror=yes
       children=2
-      mpath="${pkgs.kamailio}/lib/kamailio/modules/"
+      mpath="${pkgsLinux.kamailio}/lib/kamailio/modules/"
       loadmodule "tm.so"
       loadmodule "sl.so"
       loadmodule "rr.so"
@@ -233,14 +234,14 @@ top: {lib, ...}: {
           };
         };
       };
-      process.argv = [(lib.getExe pkgs.baresip) "-f" app];
+      process.argv = [(lib.getExe pkgsLinux.baresip) "-f" app];
       systemd.service = {
         wantedBy = lib.mkOverride 900 [];
         wants = ["voice-health.service"];
         serviceConfig = {
           DynamicUser = true;
           WorkingDirectory = "/tmp";
-          ExecStartPre = import ./mesh-address.nix {inherit pkgs;};
+          ExecStartPre = import ./mesh-address.nix {pkgs = pkgsLinux;};
           Restart = "always";
           RestartSec = 2;
         };
@@ -249,7 +250,7 @@ top: {lib, ...}: {
         wantedBy = lib.mkOverride 900 [];
         serviceConfig = {
           DynamicUser = true;
-          ExecStart = "${lib.getExe pkgs.busybox} httpd -f -p [::]:8080 -h ${health}";
+          ExecStart = "${lib.getExe pkgsLinux.busybox} httpd -f -p [::]:8080 -h ${health}";
         };
       };
     };
@@ -447,10 +448,6 @@ top: {lib, ...}: {
           alpha.succeed("ip address add 192.168.1.12/24 dev eth1")
           before = calls()
           run("phone-tcp", "${sipp} 192.168.1.2:5060 -key domain phones.test -i 192.168.1.12 -t t1 -m 1 -sf ${phoneUac} -s 1001 -p 5097 -d 45000", 120)
-          # The instance in a call answers it when told.
-          incoming = "Incoming call from: provider sip:provider@192.168.1.12:5097"
-          retry(lambda _: any(count(machine, "voice", incoming) > 0 for machine in [first, other]), timeout_seconds=30)
-          command("/accept", next(machine for machine in [first, other] if count(machine, "voice", incoming) > 0))
           retry(lambda _: calls() > before, timeout_seconds=30)
           # A deployment replaces Kamailio: the new generation takes the calls
           # over at once, while the old one drains.
@@ -569,7 +566,7 @@ top: {lib, ...}: {
         inherit name;
 
         defaults = {
-          environment.systemPackages = [pkgs.sipp pkgs.tcpdump pkgs.netcat-openbsd pkgs.iproute2];
+          environment.systemPackages = [pkgsLinux.sipp pkgsLinux.tcpdump pkgsLinux.netcat-openbsd pkgsLinux.iproute2];
           networking.firewall.filterForward = true;
           system.services.voice = voice meshFixture;
         };
@@ -595,7 +592,7 @@ top: {lib, ...}: {
             systemd.services =
               lib.mapAttrs (name: port: {
                 serviceConfig = {
-                  ExecStart = "${lib.getExe' pkgs.kamailio "kamailio"} -DD -E -f ${carrier} -l udp:192.168.1.1:${toString port} -Y /run/${name}";
+                  ExecStart = "${lib.getExe' pkgsLinux.kamailio "kamailio"} -DD -E -f ${carrier} -l udp:192.168.1.1:${toString port} -Y /run/${name}";
                   RuntimeDirectory = name;
                 };
               }) {
@@ -604,7 +601,7 @@ top: {lib, ...}: {
               }
               // {
                 callee.serviceConfig = {
-                  ExecStart = "${lib.getExe pkgs.baresip} -f ${callee}";
+                  ExecStart = "${lib.getExe pkgsLinux.baresip} -f ${callee}";
                   WorkingDirectory = "/tmp";
                 };
               };

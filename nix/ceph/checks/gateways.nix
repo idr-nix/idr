@@ -2,12 +2,8 @@
 # serves S3 to a declared user, and an NFS server exports the filesystem. A
 # user that leaves the configuration keeps its bucket and loses its access.
 top: {lib, ...}: {
-  perSystem = {
-    pkgs,
-    self',
-    ...
-  }: let
-    common = import ./common.nix {inherit top lib self';};
+  perSystem = {pkgs, ...}: let
+    common = import ./common.nix {inherit top lib;};
     gateway = "b2b2b2b2b2b2";
     nfs = "d4d4d4d4d4d4";
     consumer = "f6f6f6f6f6f6";

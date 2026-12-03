@@ -85,6 +85,6 @@ in {
       }
     ];
     packages = [idr-age-key idr-setup-machine pkgs.ssh-to-age];
-    idr.additionalPaths = [pkgs.remarshal_0_17];
+    idr.additionalPaths = [pkgs.remarshal];
   };
 }

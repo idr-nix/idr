@@ -6,7 +6,7 @@
   layout =
     (pkgs.nixos {
       imports = [diskoModule];
-      system.stateVersion = "26.05";
+      system.stateVersion = "26.11";
       disko.enableConfig = false;
       disko.devices.disk.existing = {
         type = "disk";

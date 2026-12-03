@@ -24,7 +24,7 @@ export def workspace-id [] {
     } else {
       "00000000"
     }
-  } | str downcase
+  } | str lowercase
 
   if $workspace_id !~ '^[0-9a-f]{8}$' {
     error make {msg: "IDR_WORKSPACE_ID must contain 8 hexadecimal digits."}

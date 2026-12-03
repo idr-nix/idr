@@ -3,11 +3,11 @@ top: {lib, ...}: {
   in {
     checks.mesh-connectivity = assert import ./peer-module.nix {
       inherit top lib;
-      inherit (pkgs.stdenv.hostPlatform) system;
+      inherit (pkgs.pkgsLinux.stdenv.hostPlatform) system;
     };
     assert import ./password-recipients.nix {
       inherit top lib;
-      inherit (pkgs.stdenv.hostPlatform) system;
+      inherit (pkgs.pkgsLinux.stdenv.hostPlatform) system;
     };
       pkgs.testers.runNixOSTest ({meshFixture, ...}: {
         imports = [(lib.modules.importApply ./fixture.nix {inherit top;})];

@@ -7,7 +7,6 @@
 }: let
   common = import ./common.nix {
     inherit top lib;
-    self' = {};
   };
   machine = services:
     (top.inputs.nixpkgs.lib.nixosSystem {

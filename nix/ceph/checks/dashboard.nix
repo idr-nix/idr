@@ -2,12 +2,8 @@
 # states, and its certificate. A change to the declaration changes the
 # users, and a user that someone made by hand goes.
 top: {lib, ...}: {
-  perSystem = {
-    pkgs,
-    self',
-    ...
-  }: let
-    common = import ./common.nix {inherit top lib self';};
+  perSystem = {pkgs, ...}: let
+    common = import ./common.nix {inherit top lib;};
     ssl = {
       cert = common.key "dashboard-cert";
       certKey = common.key "dashboard-cert-key";

@@ -27,6 +27,6 @@ library
 
   build-depends:
     , aeson
-    , hedis
+    , hedis    >=0.16
     , process
     , text

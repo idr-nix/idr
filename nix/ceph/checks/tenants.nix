@@ -2,12 +2,8 @@
 # as declared; two services each use a CephFS subvolume of their own, and
 # neither reaches the other's; a tenant's key is replaced under its mount.
 top: {lib, ...}: {
-  perSystem = {
-    pkgs,
-    self',
-    ...
-  }: let
-    common = import ./common.nix {inherit top lib self';};
+  perSystem = {pkgs, ...}: let
+    common = import ./common.nix {inherit top lib;};
     tenant = name: meshId: {
       inherit meshId;
       psk = common.key "client-psk";
@@ -76,7 +72,7 @@ top: {lib, ...}: {
           inherit name;
         };
       };
-      process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
+      process.argv = [(lib.getExe' pkgs.pkgsLinux.coreutils "sleep") "infinity"];
       systemd.service.serviceConfig.DynamicUser = true;
     };
     services = machine: ceph:

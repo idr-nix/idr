@@ -3,6 +3,7 @@
 # customer's stock NixOS strongSwan service.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
+    guestPkgs = pkgs.pkgsLinux;
     gatewayId = "aaaaaaaaaaaa";
     sipId = "bbbbbbbbbbbb";
     turnInId = "cccccccccccc";
@@ -23,7 +24,7 @@ top: {lib, ...}: {
     };
     # Only this synthetic external site uses this IKE credential.
     siteKey = "public-test-ipsec-services";
-    coturn = top.self.packages.${pkgs.stdenv.hostPlatform.system}.coturn;
+    coturn = top.self.packages.${guestPkgs.stdenv.hostPlatform.system}.coturn;
     udp = port: {
       inherit port;
       proto = "udp";
@@ -36,7 +37,7 @@ top: {lib, ...}: {
       from = 22000;
       to = 22199;
     };
-    baresipDir = import ../../sip/checks/baresip.nix {inherit pkgs;};
+    baresipDir = import ../../sip/checks/baresip.nix {pkgs = guestPkgs;};
     voice = baresipDir {
       listen = "[::]:5060";
       account = "<sip:app@voice.test>;regint=0;answermode=auto;catchall=yes";
@@ -60,7 +61,7 @@ top: {lib, ...}: {
         attach = id: nodes.east.system.services.gateway.idr.ipsec.attachments.${id}.module;
       in {
         virtualisation.memorySize = lib.mkForce 2048;
-        systemd.tmpfiles.rules = ["C /run/mesh-test-secrets/turn-rest 0400 root root - ${pkgs.writeText "ipsec-turn-rest" "public-test-turn"}"];
+        systemd.tmpfiles.rules = ["C /run/mesh-test-secrets/turn-rest 0400 root root - ${guestPkgs.writeText "ipsec-turn-rest" "public-test-turn"}"];
         system.services = {
           sip = {config, ...}: {
             imports = [nodes.alpha.system.services.voice.idr.sip.gateways.main.module (attach sipId)];
@@ -160,7 +161,7 @@ top: {lib, ...}: {
       defaults = {
         imports = [top.self.modules.nixos.ipsec];
         networking.firewall.filterForward = true;
-        environment.systemPackages = [coturn pkgs.iproute2 pkgs.tcpdump pkgs.netcat-openbsd];
+        environment.systemPackages = [coturn guestPkgs.iproute2 guestPkgs.tcpdump guestPkgs.netcat-openbsd];
       };
       nodes =
         lib.mapAttrs gateway candidates
@@ -188,15 +189,15 @@ top: {lib, ...}: {
                     };
                   };
                 };
-                process.argv = [(lib.getExe pkgs.baresip) "-f" voice];
+                process.argv = [(lib.getExe guestPkgs.baresip) "-f" voice];
                 systemd.service = {
                   wantedBy = lib.mkOverride 900 [];
                   serviceConfig = {
                     DynamicUser = true;
                     WorkingDirectory = "/tmp";
-                    ExecStartPre = pkgs.writeShellScript "wait-for-voice-address" ''
-                      until ${pkgs.iproute2}/bin/ip -6 -o addr show dev idr-mesh scope global | ${pkgs.gnugrep}/bin/grep -q ' inet6 '; do
-                        ${pkgs.coreutils}/bin/sleep 0.25
+                    ExecStartPre = guestPkgs.writeShellScript "wait-for-voice-address" ''
+                      until ${guestPkgs.iproute2}/bin/ip -6 -o addr show dev idr-mesh scope global | ${guestPkgs.gnugrep}/bin/grep -q ' inet6 '; do
+                        ${guestPkgs.coreutils}/bin/sleep 0.25
                       done
                     '';
                   };
@@ -250,7 +251,7 @@ top: {lib, ...}: {
               after = ["handset-network.service"];
             };
             systemd.services.handset-network = {
-              path = [pkgs.iproute2];
+              path = [guestPkgs.iproute2];
               serviceConfig = {
                 Type = "oneshot";
                 RemainAfterExit = true;
@@ -274,7 +275,7 @@ top: {lib, ...}: {
               requires = ["handset-network.service"];
               after = ["handset-network.service"];
               serviceConfig = {
-                ExecStart = "${pkgs.iproute2}/bin/ip netns exec handset ${lib.getExe pkgs.baresip} -f ${handset}";
+                ExecStart = "${guestPkgs.iproute2}/bin/ip netns exec handset ${lib.getExe guestPkgs.baresip} -f ${handset}";
                 WorkingDirectory = "/tmp";
               };
             };

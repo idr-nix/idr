@@ -50,7 +50,7 @@ in {
       cores = 2;
     };
     networking.useDHCP = false;
-    containers.ldap-main.config.system.stateVersion = "26.05";
+    containers.ldap-main.config.system.stateVersion = "26.11";
     environment.systemPackages = [pkgs.openldap pkgs.openssl];
     environment.variables.LDAPTLS_CACERT = "${credentials}/ca.pem";
     environment.etc."ldap-test/password".source = "${credentials}/initial-password";
@@ -67,6 +67,8 @@ in {
       sshKeyPaths = [];
     };
     sops.gnupg.sshKeyPaths = [];
+    # The encrypted files are generated at build time and decrypted in the VM.
+    sops.validateSopsFiles = false;
     sops.useSystemdActivation = true;
     systemd.tmpfiles.rules = [
       "d /var/lib/sops-nix 0700 root root -"

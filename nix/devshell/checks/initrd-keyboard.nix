@@ -13,8 +13,7 @@ top: {lib, ...}: {
         baseOption
         keyboardModule
         {
-          boot.initrd.systemd.enable = lib.mkDefault true;
-          system.stateVersion = "26.05";
+          system.stateVersion = "26.11";
         }
         extra
       ]).config;
@@ -24,7 +23,6 @@ top: {lib, ...}: {
       {idr.preset.base.enable = false;}
       {boot.isContainer = true;}
       {boot.initrd.enable = false;}
-      {boot.initrd.systemd.enable = false;}
       {boot.plymouth.enable = true;}
       {boot.initrd.unl0kr.enable = false;}
     ];
@@ -70,7 +68,6 @@ top: {lib, ...}: {
             useEFIBoot = true;
           };
           boot.loader.systemd-boot.enable = true;
-          boot.initrd.systemd.enable = true;
           boot.initrd.systemd.extraBin.pgrep = "${pkgs.procps}/bin/pgrep";
           environment.systemPackages = [pkgs.cryptsetup];
 

@@ -11,7 +11,7 @@ top: {lib, ...}: {
       nix/etcd/grpc-proxy-disable-kv-cache.patch and its entry in
       nix/etcd/options.nix. Keep the regression tests.
     '';
-    lastReviewedAt = 1792540800; # 2026-10-21 UTC
+    lastReviewedAt = 1796300772; # 2026-12-03 UTC
     reviewIntervalSec = 7 * 24 * 60 * 60;
   };
 
@@ -41,7 +41,7 @@ top: {lib, ...}: {
       pass, remove nix/etcd/grpc-proxy-watch-auth.patch and its entry in
       nix/etcd/options.nix. Keep the regression tests.
     '';
-    lastReviewedAt = 1792725574; # 2026-10-23 UTC
+    lastReviewedAt = 1796300772; # 2026-12-03 UTC
     reviewIntervalSec = 30 * 24 * 60 * 60;
   };
 }

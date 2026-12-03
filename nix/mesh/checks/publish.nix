@@ -1,13 +1,14 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
-    socat = lib.getExe pkgs.socat;
+    guestPkgs = pkgs.pkgsLinux;
+    socat = lib.getExe guestPkgs.socat;
     hosts = {
       alpha.address = "2001:db8:1::1";
       beta.address = "2001:db8:1::2";
     };
     # Answers each connection or datagram with the client's address, on a
     # published and an unpublished port.
-    echo = pkgs.writeShellScript "mesh-publish-echo" ''
+    echo = guestPkgs.writeShellScript "mesh-publish-echo" ''
       for proto in TCP6 UDP6; do
         for port in 8443 8444; do
           ${socat} -T 5 "$proto-LISTEN:$port,ipv6only=0,fork,reuseaddr" SYSTEM:'echo "$SOCAT_PEERADDR"' &
@@ -15,14 +16,14 @@ top: {lib, ...}: {
       done
       wait -n
     '';
-    probeRoot = pkgs.writeTextDir "index.html" "reachable";
+    probeRoot = guestPkgs.writeTextDir "index.html" "reachable";
   in {
     checks.mesh-publish = pkgs.testers.runNixOSTest ({meshFixture, ...}: {
       imports = [(lib.modules.importApply ./fixture.nix {inherit top;})];
       name = "mesh-publish";
 
       defaults = {
-        environment.systemPackages = [pkgs.socat];
+        environment.systemPackages = [guestPkgs.socat];
         networking.firewall.filterForward = true;
         # 8090 is open too, but outside the internet access tested below.
         networking.firewall.allowedTCPPorts = [8081 8090];
@@ -30,7 +31,7 @@ top: {lib, ...}: {
           lib.nameValuePair "mesh-publish-host-probe-${port}" {
             wantedBy = ["multi-user.target"];
             serviceConfig = {
-              ExecStart = "${lib.getExe pkgs.busybox} httpd -f -p [::]:${port} -h ${probeRoot}";
+              ExecStart = "${lib.getExe guestPkgs.busybox} httpd -f -p [::]:${port} -h ${probeRoot}";
               DynamicUser = true;
             };
           }) ["8081" "8090"]);
@@ -77,7 +78,7 @@ top: {lib, ...}: {
             };
             systemd.services.helper = {
               serviceConfig = {
-                ExecStart = "${lib.getExe' pkgs.coreutils "sleep"} infinity";
+                ExecStart = "${lib.getExe' guestPkgs.coreutils "sleep"} infinity";
                 DynamicUser = true;
               };
             };
@@ -89,7 +90,7 @@ top: {lib, ...}: {
               id = "666666666666";
               leases = ["one"];
             };
-            process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
+            process.argv = [(lib.getExe' guestPkgs.coreutils "sleep") "infinity"];
             systemd.service = {
               wantedBy = lib.mkOverride 900 [];
               serviceConfig.DynamicUser = true;
@@ -117,7 +118,7 @@ top: {lib, ...}: {
                 ];
               };
             };
-            process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
+            process.argv = [(lib.getExe' guestPkgs.coreutils "sleep") "infinity"];
             systemd.service = {
               wantedBy = lib.mkOverride 900 [];
               serviceConfig.DynamicUser = true;

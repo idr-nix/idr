@@ -3,20 +3,20 @@
 # validation while building refuses what Envoy refuses, with dummies for the
 # files that Envoy reads on the machine.
 top: {lib, ...}: {
-  perSystem = {
-    pkgs,
-    self',
-    ...
-  }: let
+  perSystem = {pkgs, ...}: let
+    inherit (pkgs) pkgsLinux;
     args = {
       inherit top lib;
-      inherit (pkgs.stdenv.hostPlatform) system;
+      inherit (pkgsLinux.stdenv.hostPlatform) system;
     };
-    validation = import ../validation.nix {inherit pkgs lib;};
-    command = pkgs.writeText "command" "${lib.getExe self'.packages.envoy}\n";
+    validation = import ../validation.nix {
+      inherit lib;
+      pkgs = pkgsLinux;
+    };
+    command = pkgsLinux.writeText "command" "${lib.getExe top.self.packages.${args.system}.envoy}\n";
     # A listener that serves TLS with a certificate and key from the machine.
     bootstrap = listener:
-      pkgs.writeText "validate.json" (builtins.toJSON {
+      pkgsLinux.writeText "validate.json" (builtins.toJSON {
         static_resources.listeners = [
           (lib.recursiveUpdate {
               name = "tls";
@@ -58,7 +58,7 @@ top: {lib, ...}: {
     assert lib.assertMsg (import ./coraza-overrides.nix {inherit lib;}) "Envoy must reserve Coraza's per-filter configuration on each table its egress filter serves.";
       pkgs.runCommand "envoy-evaluation" {} "touch $out";
 
-    checks.envoy-build-validation = pkgs.runCommand "envoy-build-validation" {} ''
+    checks.envoy-build-validation = pkgsLinux.runCommand "envoy-build-validation" {} ''
       ${validate (bootstrap {})} valid
       ! ${validate (bootstrap typo)} refused 2> refused.log
       grep --quiet "Envoy refuses this configuration" refused.log
@@ -167,7 +167,7 @@ top: {lib, ...}: {
                     }
                   ];
                   validation_context = {
-                    trusted_ca.filename = "${pkgs.writeTextDir "etc/ssl/certs/ca-bundle.crt" "garbage"}/etc/ssl/certs/ca-bundle.crt";
+                    trusted_ca.filename = "${pkgsLinux.writeTextDir "etc/ssl/certs/ca-bundle.crt" "garbage"}/etc/ssl/certs/ca-bundle.crt";
                     # Within the store path's text, not the store path.
                     watched_directory.path = "/etc";
                   };
@@ -185,7 +185,7 @@ top: {lib, ...}: {
       })} stored 2> stored.log
       grep --quiet "Envoy refuses this configuration" stored.log
       # So does a file that Envoy watches on the machine.
-      ${validate (pkgs.writeText "validate.json" (builtins.toJSON {
+      ${validate (pkgsLinux.writeText "validate.json" (builtins.toJSON {
         layered_runtime.layers = [
           {
             name = "disk";

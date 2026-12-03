@@ -91,23 +91,23 @@ executable idr-mesh
     , bytestring
     , clock
     , containers
-    , crypton
+    , crypton               >=1.1
     , directory
     , effectful
     , effectful-core
     , filepath
-    , grapesy
+    , grapesy               >=1.2
     , hinotify
     , http2
     , idr-common
     , iproute
-    , memory
     , network
     , network-uri
     , optparse-applicative
     , process
     , proto-lens
     , proto-lens-etcd
+    , ram
     , random
     , stm
     , systemd

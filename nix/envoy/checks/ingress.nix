@@ -1,5 +1,6 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
+    guestPkgs = pkgs.pkgsLinux;
     domain = "vault.example.test";
     statusDomain = "status.example.test";
     # Certificates as idr-update-certs saves them, told apart by subject:
@@ -160,7 +161,7 @@ top: {lib, ...}: {
           alpha = {nodes, ...}: {
             # The ingress's session ticket keys.
             systemd.tmpfiles.rules = [
-              "C /run/mesh-test-secrets/ticket-keys 0440 root root - ${pkgs.runCommand "ticket-keys" {} "head -c 80 /dev/urandom > $out"}"
+              "C /run/mesh-test-secrets/ticket-keys 0440 root root - ${guestPkgs.runCommand "ticket-keys" {} "head -c 80 /dev/urandom > $out"}"
               # node-exporter's textfile directory, for Envoy's statistics.
               "d /var/lib/textfile 0755 root root -"
             ];
@@ -445,9 +446,9 @@ top: {lib, ...}: {
           };
           # The Vaultwarden role: the environment and its secrets.
           beta = {
-            environment.systemPackages = [pkgs.openssl];
+            environment.systemPackages = [guestPkgs.openssl];
             systemd.tmpfiles.rules = [
-              "C /run/mesh-test-secrets/admin-token 0400 root root - ${pkgs.writeText "admin-token" "public-test-admin-token"}"
+              "C /run/mesh-test-secrets/admin-token 0400 root root - ${guestPkgs.writeText "admin-token" "public-test-admin-token"}"
             ];
             system.services.vaultwarden = {
               imports = [vaultwarden];
@@ -491,7 +492,7 @@ top: {lib, ...}: {
 
           def get(address, path="/alive", host="${domain}", options="", http3=False):
               target = f"[{address}]" if ":" in address else address
-              curl = "${lib.getExe' pkgs.curlHTTP3 "curl"} --http3-only" if http3 else "curl"
+              curl = "${lib.getExe guestPkgs.curl} --http3-only" if http3 else "curl"
               return (
                   f"{curl} --noproxy '*' --fail --silent --show-error --max-time 4 --cacert /tmp/ca.pem "
                   + f"--resolve {host}:443:{target} {options} https://{host}{path}"

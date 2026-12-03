@@ -4,13 +4,14 @@
 # media.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
-    coturn = top.self.packages.${pkgs.stdenv.hostPlatform.system}.coturn;
+    inherit (pkgs) pkgsLinux;
+    coturn = top.self.packages.${pkgsLinux.stdenv.hostPlatform.system}.coturn;
     turnId = "777777777777";
     meshTurnId = "888888888888";
     privateTurnId = "999999999999";
     mediaId = "555555555555";
     certificate = name:
-      pkgs.runCommand "coturn-test-${name}.pem" {nativeBuildInputs = [pkgs.openssl];} ''
+      pkgsLinux.runCommand "coturn-test-${name}.pem" {nativeBuildInputs = [pkgsLinux.openssl];} ''
         openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout key.pem -out cert.pem -subj /CN=${name} -days 3650
         cat cert.pem key.pem > $out
       '';
@@ -20,10 +21,10 @@ top: {lib, ...}: {
       name = "coturn-gateway";
 
       defaults = {
-        environment.systemPackages = [coturn pkgs.openssl pkgs.iproute2 pkgs.conntrack-tools];
+        environment.systemPackages = [coturn pkgsLinux.openssl pkgsLinux.iproute2 pkgsLinux.conntrack-tools];
         systemd.tmpfiles.rules = [
-          "C /run/mesh-test-secrets/turn-rest 0400 root root - ${pkgs.writeText "turn-rest" "north"}"
-          "C /run/mesh-test-secrets/turn-db 0400 root root - ${pkgs.writeText "turn-db" "south"}"
+          "C /run/mesh-test-secrets/turn-rest 0400 root root - ${pkgsLinux.writeText "turn-rest" "north"}"
+          "C /run/mesh-test-secrets/turn-db 0400 root root - ${pkgsLinux.writeText "turn-db" "south"}"
           "C /run/mesh-test-secrets/turn-tls 0400 root root - ${certificate "one"}"
         ];
       };
@@ -77,6 +78,7 @@ top: {lib, ...}: {
               static-auth-secret = meshFixture.secret "turn-rest";
               cert = meshFixture.secret "turn-tls";
               pkey = meshFixture.secret "turn-tls";
+              dtls = true;
               min-port = 20000;
               max-port = 20255;
               # Allocations that clients leave end soon, so that generations
@@ -149,7 +151,7 @@ top: {lib, ...}: {
             assert "Total lost packets 0 (0.000000%)" in output, output
 
         def mesh_address(machine, service):
-            return machine.succeed(inside("${pkgs.iproute2}/bin/ip -6 -o address show dev idr-mesh scope global | awk '{print $4}' | cut -d/ -f1 | head -1", service)).strip()
+            return machine.succeed(inside("${pkgsLinux.iproute2}/bin/ip -6 -o address show dev idr-mesh scope global | awk '{print $4}' | cut -d/ -f1 | head -1", service)).strip()
 
         setup_mesh()
         alpha.succeed("systemctl start media.service")
@@ -191,7 +193,7 @@ top: {lib, ...}: {
             for flags, _, peer in sites:
                 lossless(alpha.succeed(inside(f"${lib.getExe' coturn "turnutils_uclient"} -c --no-even-port -W north -u mesh -p 3491 {flags} -e {peer} -r 3480 -n 20 -z 20 {gateway} 2>&1", "media")))
             beta.succeed(f"{neigh} show {target} | grep -w lladdr")
-            beta.fail("ip netns exec customer ${lib.getExe' pkgs.iputils "ping"} -6 -c 1 -W 1 fdad:29::1")
+            beta.fail("ip netns exec customer ${lib.getExe' pkgsLinux.iputils "ping"} -6 -c 1 -W 1 fdad:29::1")
             private_client = "ip netns exec customer turnutils_uclient -c --no-even-port -v -W north -u private -p 3491 -n 20 -z 20"
             for flags, server, peer in sites:
                 output = beta.succeed(f"{private_client} {flags} -e {peer} -r 3480 {server} 2>&1")
@@ -202,9 +204,10 @@ top: {lib, ...}: {
             beta.fail("ip netns exec customer timeout 2 bash -c 'exec 3<>/dev/tcp/172.29.0.1/61000'")
             alpha.fail("timeout 2 bash -c 'exec 3<>/dev/tcp/192.168.1.2/3491'")
 
-        with subtest("a client on the internet relays through the internet gateway to a peer there, also over TLS"):
+        with subtest("an internet client relays to an internet peer over plain TURN, DTLS, and TLS"):
             lossless(client("-W north -u first -e 192.168.1.1 -r 3480 -n 50 -z 20"))
-            lossless(client("-S -W north -u secure -e 192.168.1.1 -r 3480 -n 20 -z 20 -p 5349"))
+            for transport in ["-S", "-t -S"]:
+                lossless(client(f"{transport} -W north -u secure -e 192.168.1.1 -r 3480 -n 20 -z 20 -p 5349"))
             # Two clients that both relay reach each other through the gateway.
             lossless(client("-y -m 2 -W north -u pair -n 20 -z 20"))
             assert "CN=one" in alpha.succeed("echo | openssl s_client -connect 192.168.1.2:5349 2>/dev/null | openssl x509 -noout -subject")
@@ -217,7 +220,7 @@ top: {lib, ...}: {
             # A new shared secret, as a deployment brings it, needs a new
             # generation: the running one keeps the old one for its
             # allocations.
-            beta.succeed("cp ${pkgs.writeText "turn-rest" "north2"} /run/mesh-test-secrets/turn-rest")
+            beta.succeed("cp ${pkgsLinux.writeText "turn-rest" "north2"} /run/mesh-test-secrets/turn-rest")
             beta.succeed("systemctl reload turn.service", timeout=150)
             second = current("turn")
             assert second["slot"] != first["slot"], (first, second)
@@ -264,7 +267,7 @@ top: {lib, ...}: {
 
         with subtest("the user database changes in place"):
             before = current("turnmesh")
-            beta.succeed("cp ${pkgs.writeText "turn-db" "south2"} /run/mesh-test-secrets/turn-db")
+            beta.succeed("cp ${pkgsLinux.writeText "turn-db" "south2"} /run/mesh-test-secrets/turn-db")
             beta.succeed("systemctl reload turnmesh.service", timeout=150)
             media = mesh_address(alpha, "media")
             lossless(client(f"-W south2 -u renewed -e {media} -r 3480 -n 20 -z 20 -p 3479"))
@@ -273,12 +276,12 @@ top: {lib, ...}: {
 
         with subtest("a change that cannot apply fails the reload, shows in the status, and leaves the generation alone"):
             before = current("turn")
-            beta.succeed("cp ${pkgs.writeText "turn-rest" "broken\nsecret"} /run/mesh-test-secrets/turn-rest")
+            beta.succeed("cp ${pkgsLinux.writeText "turn-rest" "broken\nsecret"} /run/mesh-test-secrets/turn-rest")
             beta.fail("systemctl reload turn.service", timeout=150)
             assert "line break" in status("turn")["problem"], status("turn")
             beta.wait_until_succeeds("grep -q '^idr_coturn_problem{gateway=\"turn\"} 1' /run/idr-coturn-turn/metrics.prom", timeout=15)
             assert current("turn")["pid"] == before["pid"], status("turn")
-            beta.succeed("cp ${pkgs.writeText "turn-rest" "north2"} /run/mesh-test-secrets/turn-rest")
+            beta.succeed("cp ${pkgsLinux.writeText "turn-rest" "north2"} /run/mesh-test-secrets/turn-rest")
             beta.succeed("systemctl reload turn.service", timeout=150)
             assert status("turn")["problem"] is None, status("turn")
             assert current("turn")["pid"] == before["pid"], status("turn")

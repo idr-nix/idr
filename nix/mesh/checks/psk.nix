@@ -1,11 +1,12 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
+    guestPkgs = pkgs.pkgsLinux;
     fixture = settings: lib.modules.importApply ./fixture.nix ({inherit top;} // settings);
     newPsk = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
     nextPsk = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
-    traffic = pkgs.writers.writeNu "mesh-test-traffic" ''
+    traffic = guestPkgs.writers.writeNu "mesh-test-traffic" ''
       def --wrapped main [command: string, ...args: string] {
-        $env.PATH = "${lib.makeBinPath [pkgs.util-linux pkgs.coreutils pkgs.curl]}" | split row (char esep)
+        $env.PATH = "${lib.makeBinPath [guestPkgs.util-linux guestPkgs.coreutils guestPkgs.curl]}" | split row (char esep)
         loop {
           let result = run-external $command ...$args | complete
           if $result.exit_code != 0 {
@@ -16,7 +17,7 @@ top: {lib, ...}: {
       }
     '';
     helpers = meshFixture: let
-      keyFiles = lib.mapAttrs (name: value: toString (pkgs.writeText "mesh-test-psk-${name}" value)) {
+      keyFiles = lib.mapAttrs (name: value: toString (guestPkgs.writeText "mesh-test-psk-${name}" value)) {
         old = meshFixture.psk;
         new = newPsk;
         next = nextPsk;
@@ -104,7 +105,7 @@ top: {lib, ...}: {
         nodes.beta = {
           system.services.app.idr.mesh.peers.${meshFixture.instances.alpha.id}.psk = lib.mkForce (meshFixture.secret "other-psk");
           systemd.tmpfiles.rules = [
-            "C /run/mesh-test-secrets/other-psk 0400 root root - ${pkgs.writeText "mesh-test-other-psk" newPsk}"
+            "C /run/mesh-test-secrets/other-psk 0400 root root - ${guestPkgs.writeText "mesh-test-other-psk" newPsk}"
           ];
         };
         testScript =

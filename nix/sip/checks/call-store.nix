@@ -1,6 +1,7 @@
 # The store survives independently and authorizes only the singleton's mesh address.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
+    inherit (pkgs) pkgsLinux;
     gatewayId = "444444444444";
     storeId = "555555555555";
     bound = "10.87.6.2";
@@ -11,7 +12,7 @@ top: {lib, ...}: {
     in {
       imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
       name = "sip-call-store";
-      defaults.environment.systemPackages = [pkgs.valkey];
+      defaults.environment.systemPackages = [pkgsLinux.valkey];
       nodes = {
         alpha = {nodes, ...}: {
           system.services.calls = {
@@ -73,8 +74,8 @@ top: {lib, ...}: {
 
         with subtest("reconnecting the active writer removes half-open connections from a previous activation"):
             address = beta.succeed(inside("getent ahostsv6 ${storeId}.mesh | head -1 | cut -d' ' -f1", "gateway")).strip()
-            beta.succeed(f"systemd-run --unit=old-writer nsenter --net={namespace} ${lib.getExe' pkgs.valkey "redis-cli"} -h {address} -p 6381 -n 6 BLPOP old 0")
-            alpha.succeed("systemd-run --unit=local-reader nsenter --net=/run/idr-mesh-netns/calls/namespace ${lib.getExe' pkgs.valkey "redis-cli"} -h ::1 -p 6381 -n 7 BLPOP local 0")
+            beta.succeed(f"systemd-run --unit=old-writer nsenter --net={namespace} ${lib.getExe' pkgsLinux.valkey "redis-cli"} -h {address} -p 6381 -n 6 BLPOP old 0")
+            alpha.succeed("systemd-run --unit=local-reader nsenter --net=/run/idr-mesh-netns/calls/namespace ${lib.getExe' pkgsLinux.valkey "redis-cli"} -h ::1 -p 6381 -n 7 BLPOP local 0")
             clients = inside("redis-cli -h ::1 -p 6381 --raw CLIENT LIST", "calls")
             old = clients + " | grep ' db=6 ' | grep -q ' cmd=blpop '"
             local = clients + " | grep ' db=7 ' | grep -q ' cmd=blpop '"

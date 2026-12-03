@@ -3,12 +3,8 @@
 # profile's rule; an image's snapshot and its clone. A change to the
 # declaration takes another snapshot, a protected one.
 top: {lib, ...}: {
-  perSystem = {
-    pkgs,
-    self',
-    ...
-  }: let
-    common = import ./common.nix {inherit top lib self';};
+  perSystem = {pkgs, ...}: let
+    common = import ./common.nix {inherit top lib;};
     layout = snapshots: {
       idr.ceph.cluster = {
         osds."0".device_class = "ssd";

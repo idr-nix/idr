@@ -1,10 +1,11 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
-    sipp = lib.getExe pkgs.sipp;
+    inherit (pkgs) pkgsLinux;
+    sipp = lib.getExe pkgsLinux.sipp;
     voiceId = "666666666666";
     faxId = "888888888888";
     gatewayId = "777777777777";
-    baresipDir = import ./baresip.nix {inherit pkgs;};
+    baresipDir = import ./baresip.nix {pkgs = pkgsLinux;};
     # The voice application, on alpha: it answers calls and calls out, and
     # sends and receives DTMF as RFC 4733 events, as baresip always does.
     app = baresipDir {
@@ -37,13 +38,13 @@ top: {lib, ...}: {
           dtmf = "inband";
         };
       };
-      process.argv = [(lib.getExe pkgs.baresip) "-f" app];
+      process.argv = [(lib.getExe pkgsLinux.baresip) "-f" app];
       systemd.service = {
         wantedBy = lib.mkOverride 900 [];
         serviceConfig = {
           DynamicUser = true;
           WorkingDirectory = "/tmp";
-          ExecStartPre = import ./mesh-address.nix {inherit pkgs;};
+          ExecStartPre = import ./mesh-address.nix {pkgs = pkgsLinux;};
           Restart = "always";
           RestartSec = 2;
         };
@@ -52,7 +53,7 @@ top: {lib, ...}: {
     # The fax application, on alpha, which does audio fax only: SIPp
     # scenarios that the test runs in its network namespace. Its health
     # check is its main process.
-    health = pkgs.writeTextDir "health" "ok\n";
+    health = pkgsLinux.writeTextDir "health" "ok\n";
     fax = meshFixture: {
       imports = [top.self.modules.service.sip];
       idr.mesh.id = faxId;
@@ -83,27 +84,27 @@ top: {lib, ...}: {
           };
         };
       };
-      process.argv = [(lib.getExe pkgs.busybox) "httpd" "-f" "-p" "[::]:8080" "-h" health];
+      process.argv = [(lib.getExe pkgsLinux.busybox) "httpd" "-f" "-p" "[::]:8080" "-h" health];
       systemd.service = {
         wantedBy = lib.mkOverride 900 [];
         serviceConfig.DynamicUser = true;
       };
     };
     # The provider's audio, PCMA, from SIPp's examples.
-    withAudio = name: file: pkgs.writeText name (builtins.replaceStrings ["[pcap]"] ["${pkgs.sipp.src}/pcap/g711a.pcap"] (builtins.readFile file));
+    withAudio = name: file: pkgsLinux.writeText name (builtins.replaceStrings ["[pcap]"] ["${pkgsLinux.sipp.src}/pcap/g711a.pcap"] (builtins.readFile file));
     faxUac = withAudio "fax-uac.xml" ./fax-uac.xml;
     faxRefusedUac = withAudio "fax-refused-uac.xml" ./fax-refused-uac.xml;
   in {
     checks.sip-media = assert import ./evaluation.nix {
       inherit top lib;
-      inherit (pkgs.stdenv.hostPlatform) system;
+      inherit (pkgsLinux.stdenv.hostPlatform) system;
     };
       pkgs.testers.runNixOSTest ({meshFixture, ...}: {
         imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
         name = "sip-media";
 
         defaults = {
-          environment.systemPackages = [pkgs.sipp pkgs.tcpdump pkgs.netcat-openbsd pkgs.iproute2];
+          environment.systemPackages = [pkgsLinux.sipp pkgsLinux.tcpdump pkgsLinux.netcat-openbsd pkgsLinux.iproute2];
           networking.firewall.filterForward = true;
         };
 
@@ -191,13 +192,14 @@ top: {lib, ...}: {
           # the first with all of some texts was.
           def messages(pcap):
               shown = alpha.succeed(f"tcpdump -tt -n -A -r {pcap} 'udp port 5060 or udp portrange 5070-5080' 2>/dev/null")
-              found = []
+              found: list[tuple[float, str]] = []
               for line in shown.splitlines():
                   start = re.match(r"^(\d+\.\d+) ", line)
                   if start:
-                      found.append([float(start.group(1)), ""])
+                      found.append((float(start.group(1)), ""))
                   elif found:
-                      found[-1][1] += line + "\n"
+                      timestamp, text = found[-1]
+                      found[-1] = (timestamp, text + line + "\n")
               return found
 
           def sent(found, *texts, after=0):

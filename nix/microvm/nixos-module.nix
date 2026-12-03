@@ -523,7 +523,7 @@ in {
         options vfio_iommu_type1 dma_entry_limit=33554432
       '';
       boot.initrd.availableKernelModules = optionals (pciVMs != {}) ["vfio" "vfio_iommu_type1" "vfio_pci"];
-      boot.initrd.systemd.services.idr-microvm-pci = mkIf (config.boot.initrd.systemd.enable && pciVMs != {}) {
+      boot.initrd.systemd.services.idr-microvm-pci = mkIf (config.boot.initrd.enable && pciVMs != {}) {
         description = "Reserve assigned MicroVM PCI functions before driver probing";
         wantedBy = ["initrd.target"];
         before = ["systemd-udev-trigger.service"];

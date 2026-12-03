@@ -3,12 +3,8 @@
 # image of the first by its mirror snapshots, and a CephFS mirror of the
 # first gives the snapshots of a directory to a filesystem of the second.
 top: {lib, ...}: {
-  perSystem = {
-    pkgs,
-    self',
-    ...
-  }: let
-    common = import ./common.nix {inherit top lib self';};
+  perSystem = {pkgs, ...}: let
+    common = import ./common.nix {inherit top lib;};
     second = "d0d0d0d0d0d0";
     # A pool of the second cluster, which has one OSD.
     single = {

@@ -5,12 +5,8 @@
 # account of the gateway, with its root, a user whose
 # managed policy says what it may do, and a role.
 top: {lib, ...}: {
-  perSystem = {
-    pkgs,
-    self',
-    ...
-  }: let
-    common = import ./common.nix {inherit top lib self';};
+  perSystem = {pkgs, ...}: let
+    common = import ./common.nix {inherit top lib;};
     gateway = "b2b2b2b2b2b2";
     consumer = "f6f6f6f6f6f6";
     accessKey = "AKIAIDRCEPHTEST00001";

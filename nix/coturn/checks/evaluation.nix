@@ -2,11 +2,7 @@
 # and open, the peers that mesh relays may reach, and the settings that the
 # module refuses.
 top: {lib, ...}: {
-  perSystem = {
-    pkgs,
-    system,
-    ...
-  }: let
+  perSystem = {pkgs, ...}: let
     secret = name: {
       path = "/run/secrets/${name}";
       group = "root";
@@ -15,7 +11,7 @@ top: {lib, ...}: {
     };
     evaluate = services:
       (top.inputs.nixpkgs.lib.nixosSystem {
-        inherit system;
+        inherit (pkgs.pkgsLinux.stdenv.hostPlatform) system;
         specialArgs = {inherit (top) inputs;};
         modules = [
           {
@@ -45,7 +41,6 @@ top: {lib, ...}: {
             static-auth-secret = secret "rest";
             cert = secret "tls";
             pkey = secret "tls";
-            no-dtls = true;
             min-port = 50000;
             max-port = 50999;
           };

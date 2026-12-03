@@ -29,7 +29,6 @@ top: {lib, ...}: {
         };
         boot.loader.systemd-boot.enable = true;
         boot.loader.timeout = 0;
-        boot.initrd.systemd.enable = true;
       };
 
       nodes.zfs = {config, ...}: {

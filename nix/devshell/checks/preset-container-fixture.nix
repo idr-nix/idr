@@ -24,6 +24,6 @@
     virtualisation.podman.enable = false;
     environment.systemPackages = [pkgs.curl];
 
-    containers.example.config.system.stateVersion = "26.05";
+    containers.example.config.system.stateVersion = "26.11";
   };
 }

@@ -113,11 +113,16 @@ def make-authority [cert_name: string, cert: record] {
 
 def account-exists [email: string] {
   let server = $env.LEGO_SERVER? | default "https://acme-v02.api.letsencrypt.org/directory"
-  let server_host = $server | url parse | get host
-  let account_dir = [$env.LEGO_PATH "accounts" $server_host $email] | path join
+  # Lego keeps an account under its server's host and port, with "_" for ":".
+  # A server given by Lego's short name is not matched: its accounts start serially.
+  let authority = $server | parse --regex '^[a-zA-Z][a-zA-Z0-9+.-]*://(?<authority>[^/?#]+)' | get -o authority.0
+  if $authority == null {
+    return false
+  }
+  let account_dir = [$env.LEGO_PATH "accounts" ($authority | str replace --all --regex '[:\\]' "_") $email] | path join
 
   let account_file_exists = [$account_dir "account.json"] | path join | path exists
-  let key_file_exists = [$account_dir "keys" $"($email).key"] | path join | path exists
+  let key_file_exists = [$account_dir $"($email).key"] | path join | path exists
   $account_file_exists and $key_file_exists
 }
 
@@ -125,13 +130,16 @@ def issue-cert [cert_name: string, cert: record] {
   let cert_env = $cert.envRename | items {|k,v| {$k: ($env | get $v)}} | reduce --fold {} {|it acc| $acc | merge $it}
 
   with-env $cert_env {
-    let flags = $cert.legoFlags ++ (if "--dns" not-in $cert.legoFlags or "--dns.propagation-wait" in $cert.legoFlags {[]} else {[
-      "--dns.propagation-wait"
+    let flags = $cert.legoFlags ++ (if "--dns" not-in $cert.legoFlags or "--dns.propagation.wait" in $cert.legoFlags {[]} else {[
+      "--dns.propagation.wait"
       "180s"
     ]})
 
+    # A certificate that is due here is issued now, for exactly its declared
+    # domains: Lego's own renewal window, its merging of the saved
+    # certificate's domains and its random delay off a terminal do not apply.
     do --capture-errors {
-      lego --pem -a -m $cert.email ...($flags) ...($cert.domains | each {|d| ["-d" $d]} | flatten) run
+      lego run --renew-force --force-cert-domains --no-random-sleep --pem -a -m $cert.email ...($flags) ...($cert.domains | each {|d| ["-d" $d]} | flatten)
     }
 
     {cert_name: $cert_name, cert: $cert}

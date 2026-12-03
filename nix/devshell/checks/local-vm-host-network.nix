@@ -40,7 +40,6 @@ top: {lib, ...}: {
           virtualisation = {
             memorySize = lib.mkDefault 12288;
             diskSize = 32768;
-            msize = 1048576;
             qemu.options = lib.mkAfter [
               "-cpu host"
               ''-smp "$(if [ "''${NIX_BUILD_CORES:-0}" -gt 0 ]; then printf '%s' "$NIX_BUILD_CORES"; else ${lib.getExe' hostPkgs.coreutils "nproc"}; fi)"''

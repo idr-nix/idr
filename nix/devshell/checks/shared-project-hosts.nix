@@ -112,7 +112,7 @@ top: {lib, ...}: {
                 config = {
                   imports = [nestedDefaults definition];
                   nixpkgs.pkgs = config.node.pkgs;
-                  system.stateVersion = "26.05";
+                  system.stateVersion = "26.11";
                   nix.settings.eval-cores = lib.mkForce 2;
                 };
               })

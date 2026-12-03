@@ -5,6 +5,20 @@ top: {
 }: {
   flake.modules.nixos.preset = flake-parts-lib.importApply ./nixos-module.nix top;
 
+  idr.reminders.ovmf-nvme-boot = {
+    description = ''
+      Try nixpkgs' current OVMF for x86_64 local VMs. OVMF 202611 skipped
+      installed NVMe disks with nonzero EUI-64 identifiers when the
+      installer ISO was attached.
+
+      Run copy-extra-files and local-vm-installation with the current
+      OVMF. Once installed disks boot first and wiped disks still boot
+      the installer, remove the 202602 pin and this reminder.
+    '';
+    lastReviewedAt = 1796317323; # 2026-12-03 UTC
+    reviewIntervalSec = 182 * 24 * 60 * 60;
+  };
+
   perSystem = {pkgs, ...}: {
     legacyPackages.idrQemuBuilders = {
       inherit (pkgs) writeShellApplication writeText;

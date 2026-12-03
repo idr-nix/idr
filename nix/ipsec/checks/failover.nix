@@ -2,6 +2,7 @@
 # machines. The two tests model different public networks and failure modes.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
+    guestPkgs = pkgs.pkgsLinux;
     gatewayId = "aaaaaaaaaaaa";
     clientId = "bbbbbbbbbbbb";
     customerOuter = "192.168.1.3";
@@ -25,7 +26,7 @@ top: {lib, ...}: {
         to = 8081;
       };
     };
-    traffic = ["${pkgs.python3}/bin/python3" "${./gateway/traffic.py}"];
+    traffic = ["${guestPkgs.python3}/bin/python3" "${./gateway/traffic.py}"];
     psk = "public-test-failover-ike-key";
     hostGate = "idr_singleton_" + builtins.substring 0 16 (builtins.hashString "sha256" "gateway");
     test = floating:
@@ -42,10 +43,10 @@ top: {lib, ...}: {
             Type = "oneshot";
             RemainAfterExit = true;
             ExecStart = [
-              "${pkgs.iproute2}/bin/ip address replace ${floatingOuter}/32 dev eth1"
-              "${pkgs.iputils}/bin/arping -q -U -I eth1 -c 2 ${floatingOuter}"
+              "${guestPkgs.iproute2}/bin/ip address replace ${floatingOuter}/32 dev eth1"
+              "${guestPkgs.iputils}/bin/arping -q -U -I eth1 -c 2 ${floatingOuter}"
             ];
-            ExecStop = "${pkgs.iproute2}/bin/ip address del ${floatingOuter}/32 dev eth1";
+            ExecStop = "${guestPkgs.iproute2}/bin/ip address del ${floatingOuter}/32 dev eth1";
           };
         };
         replica = address: {
@@ -135,7 +136,7 @@ top: {lib, ...}: {
             systemd.services.delayed-reply = {
               wants = ["network-online.target"];
               after = ["network-online.target"];
-              serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${./failover/flow.py} server ${customerIP} ${clientIP}";
+              serviceConfig.ExecStart = "${guestPkgs.python3}/bin/python3 ${./failover/flow.py} server ${customerIP} ${clientIP}";
             };
           };
         };
@@ -152,10 +153,10 @@ top: {lib, ...}: {
             customer_outer = "${customerOuter}"
             workload_ip = "${clientIP}"
             host_gate = "${hostGate}"
-            socat = "${lib.getExe pkgs.socat}"
+            socat = "${lib.getExe guestPkgs.socat}"
             candidates = {"beta": "${candidates.beta}", "west": "${candidates.west}"}
             echo_client = "${lib.concatStringsSep " " traffic} exchange"
-            held_flow = "${pkgs.python3}/bin/python3 ${./failover/flow.py} workload ${customerIP} ${clientIP}"
+            held_flow = "${guestPkgs.python3}/bin/python3 ${./failover/flow.py} workload ${customerIP} ${clientIP}"
           ''
           + builtins.readFile ./failover/test.py;
       });

@@ -50,6 +50,7 @@ import Control.Exception
     mask,
     onException,
     throwIO,
+    toException,
     tryJust,
   )
 import Control.Monad (forM_, forever, guard, join, mfilter, unless, void, when)
@@ -75,6 +76,7 @@ import IDR.Mesh.IP (numericHostIP, parseHost)
 import IDR.Mesh.Port (parsePort)
 import Network.GRPC.Client qualified as G
 import Network.GRPC.Common
+import Network.GRPC.Common.Exception (withoutAnnotations)
 import Network.GRPC.Common.Protobuf
 import Network.HTTP2.Client qualified as H2
 import Network.TLS (TLSError (Error_EOF, Error_TCP_Terminate), TLSException (..))
@@ -486,7 +488,7 @@ candidateUnavailable cause
       Terminated _ _ reason -> closed reason
       Uncontextualized reason -> closed reason
       _ -> False
-  | Just (G.ServerDisconnected inner _) <- fromException cause = wrapped inner
+  | Just (G.ServerDisconnected inner _) <- fromException cause = withoutAnnotations inner (wrapped . toException)
   | otherwise = case fromException cause of
       Just H2.ConnectionIsClosed -> True
       Just H2.ConnectionIsTimeout -> True

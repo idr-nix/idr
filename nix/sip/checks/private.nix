@@ -2,13 +2,14 @@
 # carry media to an application on another machine over the IPv6 mesh.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
+    inherit (pkgs) pkgsLinux;
     voiceId = "666666666666";
     gatewayId = "777777777777";
     gateway4 = "10.87.6.2";
     gateway6 = "fd03:87:6::2";
     carrier4 = "10.87.6.1";
     carrier6 = "fd03:87:6::1";
-    app = import ./baresip.nix {inherit pkgs;} {
+    app = import ./baresip.nix {pkgs = pkgsLinux;} {
       listen = "[::]:5060";
       account = "<sip:app@voice.test>;regint=0;answermode=auto;catchall=yes";
       control = 5600;
@@ -17,7 +18,7 @@ top: {lib, ...}: {
     checks.sip-private = pkgs.testers.runNixOSTest ({meshFixture, ...}: {
       imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
       name = "sip-private";
-      nodes.alpha.environment.systemPackages = [pkgs.sipp];
+      nodes.alpha.environment.systemPackages = [pkgsLinux.sipp];
       nodes.alpha.system.services.voice = {
         imports = [top.self.modules.service.sip];
         idr.mesh.id = voiceId;
@@ -35,12 +36,12 @@ top: {lib, ...}: {
             sources = [carrier4 carrier6];
           };
         };
-        process.argv = [(lib.getExe pkgs.baresip) "-f" app];
+        process.argv = [(lib.getExe pkgsLinux.baresip) "-f" app];
         systemd.service = {
           wantedBy = lib.mkOverride 900 [];
           serviceConfig.DynamicUser = true;
           serviceConfig.WorkingDirectory = "/tmp";
-          serviceConfig.ExecStartPre = import ./mesh-address.nix {inherit pkgs;};
+          serviceConfig.ExecStartPre = import ./mesh-address.nix {pkgs = pkgsLinux;};
         };
       };
       nodes.beta = {
@@ -76,7 +77,7 @@ top: {lib, ...}: {
             message = "A private UDP trunk needs its SIP ports and locally allocated media ports through the site.";
           }
         ];
-        environment.systemPackages = [pkgs.sipp pkgs.tcpdump pkgs.iproute2];
+        environment.systemPackages = [pkgsLinux.sipp pkgsLinux.tcpdump pkgsLinux.iproute2];
         networking.firewall.trustedInterfaces = ["carrier"];
         system.services.gateway = {
           imports = [nodes.alpha.system.services.voice.idr.sip.gateways.main.module];

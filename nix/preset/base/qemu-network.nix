@@ -19,7 +19,7 @@ in {
     services.openssh.authorizedKeysFiles = lib.mkIf config.services.openssh.enable (
       lib.mkAfter ["/run/idr-qemu-ssh/%u"]
     );
-    boot.initrd.systemd = lib.mkIf config.boot.initrd.systemd.enable {
+    boot.initrd.systemd = lib.mkIf config.boot.initrd.enable {
       network.enable = lib.mkDefault true;
       services.idr-qemu-network = services.network;
       services.sshd = lib.mkIf config.boot.initrd.network.ssh.enable {

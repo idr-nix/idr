@@ -25,7 +25,7 @@ valkey database arguments = do
     Just (Right (Left refused)) -> Just (reply refused)
     _ -> Nothing
   where
-    at = Redis.defaultConnectInfo {Redis.connectHost = "127.0.0.1", Redis.connectPort = Redis.PortNumber 6379, Redis.connectDatabase = toInteger database, Redis.connectTimeout = Just 5}
+    at = Redis.defaultConnectInfo {Redis.connectAddr = Redis.ConnectAddrHostPort "127.0.0.1" 6379, Redis.connectDatabase = toInteger database, Redis.connectTimeout = Just 5}
 
 reply :: Redis.Reply -> Reply
 reply = \case
