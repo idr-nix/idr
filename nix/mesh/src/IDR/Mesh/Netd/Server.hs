@@ -354,7 +354,7 @@ down ns = do
   cleared <- trySync . liftIO $ do
     configured <- optionalFile (readJson (Apply.settings (paths ns)))
     dns <- readDns
-    forM_ configured $ \c -> writeRouted dns ns (Apply.forwarded c) []
+    forM_ configured $ \c -> writeRouted dns ns (Apply.forwarded c) Map.empty
   either (logLine . ("Could not clear forwarded DNS zones: " ++) . describe) pure cleared
 
 -- Apply runs after the workload's secret targets, so an unreadable credential
@@ -513,10 +513,11 @@ finish ns outcome = do
   publish ns outcome
   describePeers ns outcome
   dns <- readDns
+  let serving = Apply.serving outcome
   forM_ (Map.lookup (NS.serviceName ns) (views dns)) $ \z -> do
-    Dns.writeZone (serverAddress z) (zone z) (Apply.installed outcome)
-    Dns.writeNames (serverAddress z) (namesZone z) (Apply.named outcome)
-  writeRouted dns ns (Apply.forwarding outcome) (Apply.installed outcome)
+    Dns.writeZone (serverAddress z) (zone z) serving
+    Dns.writeNames (serverAddress z) (namesZone z) (Apply.named outcome) serving
+  writeRouted dns ns (Apply.forwarding outcome) serving
 
 -- The workload's peer instances and the host's public addresses, for the
 -- workload to read. A workload not in the inventory, as one being removed,
@@ -528,12 +529,12 @@ describePeers ns outcome = do
     inventory <- Inventory.readInventory
     host <- readSaved Addresses.addressesVersion Addresses.addressesFile
     forM_ (Map.lookup (NS.serviceName ns) (Inventory.services inventory)) $ \service ->
-      Shared.describePeers (NS.serviceName ns) service (Apply.installed outcome) (Apply.weights outcome) (maybe [] Addresses.advertised host)
+      Shared.describePeers (NS.serviceName ns) service (Apply.installed outcome) (Apply.weights outcome) (Apply.readiness outcome) (maybe [] Addresses.advertised host)
   either (Common.logLine . (("Could not describe the peers of " ++ NS.serviceName ns ++ ": ") ++) . describe) pure result
 
 -- Each view only takes the zone of a routed service from the workload it
 -- reaches the service through.
-writeRouted :: Dns -> NS.Workload -> [(String, [ServiceId])] -> [(ServiceId, Text)] -> IO ()
+writeRouted :: Dns -> NS.Workload -> [(String, [ServiceId])] -> Map ServiceId (Map Text Int) -> IO ()
 writeRouted dns ns forwarding installed =
   forM_ forwarding $ \(client, services) -> forM_ services $ \service -> do
     let target = do
@@ -542,7 +543,7 @@ writeRouted dns ns forwarding installed =
           guard (router r == Just (NS.serviceName ns))
           pure (serverAddress z, routedZone r)
     forM_ target $ \(server, path) ->
-      Dns.writeRouted server path service [at | (s, at) <- installed, s == service]
+      Dns.writeRouted server path service (Map.findWithDefault Map.empty service installed)
 
 publish :: NS.Workload -> Apply.Outcome -> IO ()
 publish ns outcome = do

@@ -48,9 +48,10 @@ top: {lib, ...}: {
         system.services = {
           app = {
             idr.mesh.peers."444444444444".psk = meshFixture.secret "psk";
+            idr.mesh.peers."333333333333".names = ["replicas.example.test" "*.replicas.example.test"];
             systemd.service.wantedBy = ["multi-user.target"];
           };
-          inherit replica;
+          replica = lib.recursiveUpdate replica {idr.mesh.weight = 7000;};
         };
         specialisation = {
           # alpha as the RBAC host, deployed for a change that removes beta's
@@ -73,6 +74,7 @@ top: {lib, ...}: {
             "idr-mesh-dns-link@app".environment.IDR_MESH_TEST = "updated";
             idr-mesh-dns-netns.environment.IDR_MESH_TEST = "updated";
           };
+          updated-units.configuration.system.services.replica.idr.mesh.weight = lib.mkForce 70;
           revoke.configuration.system.services = lib.mkForce {
             app = client "222222222222" ["333333333333"];
             inherit replica;
@@ -101,6 +103,7 @@ top: {lib, ...}: {
         system.services = {
           app = {
             idr.mesh.peers."333333333333".psk = meshFixture.secret "psk";
+            idr.mesh.weight = 700;
             systemd.service.wantedBy = ["multi-user.target"];
           };
           keeper = keeper "222222222222";
@@ -167,6 +170,17 @@ top: {lib, ...}: {
           def expect_dns(machine, service_id, addresses, service="app"):
               retry(lambda _: dns_answers(machine, service_id, service) == set(addresses), timeout_seconds=60)
 
+          def expect_weighted(name, preferred, other):
+              # Ask CoreDNS directly, bypassing libc's caching and address ordering.
+              query = inside("${lib.getExe' pkgs.pkgsLinux.dig "dig"} +short +tries=1 +time=1 -f -")
+              batch = f"seq 96 | sed 's/.*/{name}. AAAA/' | {query}"
+              def weighted(_):
+                  ips = [str(ipaddress.IPv6Address(ip)) for ip in alpha.succeed(batch).splitlines() if ":" in ip]
+                  return (len(ips) == 192
+                          and all(set(ips[i:i+2]) == {preferred, other} for i in range(0, 192, 2))
+                          and ips[::2].count(preferred) >= 72)
+              retry(weighted, timeout_seconds=30)
+
           def expect_response(machine, target, body, service="app"):
               machine.wait_until_succeeds(request(target, service) + f" | grep -Fx '{body}'", timeout=90)
 
@@ -207,6 +221,8 @@ top: {lib, ...}: {
               expect_dns(alpha, "333333333333", [record["address"] for record in replicas])
               local_replica = registration(alpha, "replica")
               remote_replica = registration(beta)
+              for name in ["333333333333.mesh", "replicas.example.test", "www.replicas.example.test"]:
+                  expect_weighted(name, local_replica["address"], remote_replica["address"])
               expect_response(alpha, local_replica["address"], "replica")
               expect_response(alpha, remote_replica["address"], "beta")
               expect_dns(alpha, "333333333333", [remote_replica["address"]], "replica")
@@ -311,6 +327,8 @@ top: {lib, ...}: {
               deploy(alpha, "updated-units")
               for unit in units:
                   assert invocation(alpha, unit) == invocations[unit], unit
+              # The same two addresses now have the opposite 10:1 preference.
+              expect_weighted("333333333333.mesh", current_beta["address"], local_replica["address"])
               # Either instance of the service answers.
               assert alpha.succeed(request("beta")).strip() in ["beta", "replica"]
               # The links were applied again in place.

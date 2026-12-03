@@ -48,6 +48,7 @@ executable idr-mesh
     IDR.Mesh.Identity
     IDR.Mesh.Instance
     IDR.Mesh.Instance.Journal
+    IDR.Mesh.Instance.Readiness
     IDR.Mesh.Instance.Registry
     IDR.Mesh.Inventory
     IDR.Mesh.IP
@@ -67,10 +68,14 @@ executable idr-mesh
     IDR.Mesh.PSK.Secret
     IDR.Mesh.PublicKey
     IDR.Mesh.Publish
+    IDR.Mesh.Readiness
+    IDR.Mesh.Rolling
+    IDR.Mesh.Rolling.Turn
     IDR.Mesh.Sharing
     IDR.Mesh.Singleton
     IDR.Mesh.SocketActivation
     IDR.Mesh.Status
+    IDR.Mesh.UnitState
     IDR.Mesh.WireGuard
     MAlonzo.Code.Agda.Builtin.Bool
     MAlonzo.Code.Agda.Builtin.Equality

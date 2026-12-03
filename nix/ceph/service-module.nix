@@ -27,6 +27,7 @@ top: {
   unit = baseNameOf directory;
   runtime = "idr-ceph-${unit}";
   state = "/var/lib/${runtime}";
+  rollState = "idr-ceph-roll-${unit}";
   identity = "${lib.replaceStrings [":"] ["-"] (toString config.idr.mesh.ipv6Prefix)}-${meshId}";
   shared = "/var/lib/idr-mesh/shared/${unit}/${identity}";
 
@@ -238,6 +239,10 @@ top: {
     roll = {
       stored = "${shared}/values/${meshId}/roll.json";
       proposal = "${shared}/proposals/roll.json";
+      turn = {
+        workload = unit;
+        journal = "/var/lib/${rollState}/${identity}.json";
+      };
     };
     keys = {
       value = "/run/idr-mesh/shared/${meshId}/monkey.json";
@@ -1976,6 +1981,9 @@ in {
           partOf = ["${unit}.service"];
           serviceConfig = {
             ExecStart = "${node} roll ${directory}/node.json";
+            ExecStopPost = "${node} stop-roll ${directory}/node.json";
+            StateDirectory = rollState;
+            StateDirectoryMode = "0700";
             NetworkNamespacePath = "/run/idr-mesh-netns/${unit}/namespace";
             RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
             Restart = "always";

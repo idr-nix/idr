@@ -90,7 +90,13 @@ data Entry = Entry
 
 data Range = Key Text | Prefix Text deriving (Eq, Show)
 
-data Compare = Missing Text | Modified Text Revision deriving (Eq, Show)
+data Compare
+  = Missing Text
+  | Modified Text Revision
+  | -- Every surviving key in this prefix must predate or equal the
+    -- snapshot. Pair with an exact comparison for any key that must survive.
+    PrefixThrough Text Revision
+  deriving (Eq, Show)
 
 data Change = Put Text ByteString (Maybe LeaseId) | Delete Text deriving (Eq, Show)
 
@@ -127,6 +133,14 @@ compareRequest (Modified key revision) =
     & #key .~ T.encodeUtf8 key
     & #target .~ P.Compare'MOD
     & #modRevision .~ revisionNumber revision
+compareRequest (PrefixThrough prefix' revision) =
+  let (start, end) = bounds (Prefix prefix')
+   in defMessage
+        & #key .~ start
+        & #rangeEnd .~ end
+        & #target .~ P.Compare'MOD
+        & #result .~ P.Compare'LESS
+        & #modRevision .~ (min (maxBound - 1) (revisionNumber revision) + 1)
 
 changeRequest :: Change -> P.RequestOp
 changeRequest (Put key value lease) =

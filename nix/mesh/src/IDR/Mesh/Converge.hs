@@ -1,4 +1,5 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE OverloadedStrings #-}
 
 -- The agent's side of convergence for one workload: discovery, the desired
 -- state derived from it, and handing that state to netd.
@@ -31,6 +32,7 @@ import IDR.Mesh.PeerData
 import IDR.Mesh.Peers (Discovery (Discovery), discover)
 import IDR.Mesh.Probe (Target (..))
 import IDR.Mesh.Proposals (submitProposals)
+import IDR.Mesh.Readiness qualified as R
 import IDR.Mesh.Sharing qualified as Sharing
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((<.>), (</>))
@@ -232,7 +234,8 @@ desiredState scope inbound failing s =
           D.agreed = agreed p,
           D.present = peerPresent p && any peerPresent self,
           D.endpoint = endpoint p,
-          D.weight = Just (peerWeight p)
+          D.weight = Just (peerWeight p),
+          D.readiness = Just (peerReadiness p)
         }
     -- Needs this end's advert for the peer's service and the peer's advert
     -- for this one.
@@ -254,13 +257,24 @@ desiredState scope inbound failing s =
 defaultMaxInstances :: Int
 defaultMaxInstances = 4096
 
--- The discovered peers this workload uses: of each peer service, the instances
--- whose registrations changed least recently, up to its limit.
+-- Prefer instances accepting new work, retaining the old stable ordering
+-- among equals. An instance that loses its place while draining keeps its
+-- tunnel, so that work it accepted can still reach it. Bound the total
+-- transport peers to twice the limit.
 usedPeers :: Scope -> Snapshot -> [Peer]
 usedPeers scope s = concatMap keep (Map.toList (Map.fromListWith (++) [(peerServiceId p, [p]) | p <- snapPeers s]))
   where
-    keep (service, ps) =
-      take (Map.findWithDefault defaultMaxInstances service (limits scope)) (sortOn (\p -> (peerRevision p, peerSlot p)) ps)
+    keep (service, ps) = chosen ++ extra
+      where
+        limit = max 0 (Map.findWithDefault defaultMaxInstances service (limits scope))
+        -- Only one instance per ID, even across a machine restore.
+        instances = Map.elems (Map.fromListWith better [(peerInstanceId p, p) | p <- ps])
+        better a b = if order a <= order b then a else b
+        order p = (not (serving p), not (peerPresent p), older p)
+        older p = (peerRevision p, peerSlot p)
+        serving = R.eligible . peerReadiness
+        (chosen, rest) = splitAt limit (sortOn (\p -> (not (serving p), older p)) instances)
+        extra = take limit [p | p <- rest, R.state (peerReadiness p) == "draining"]
 
 -- The addresses of an instance that are probed and tried, at most four of those
 -- it advertises.

@@ -34,6 +34,7 @@ in
       directory
       filepath
       grapesy
+      hinotify
       http-client
       http-types
       idr-common

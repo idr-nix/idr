@@ -16,6 +16,7 @@ library
     IDR.Common.Log
     IDR.Common.MeshValue
     IDR.Common.Process
+    IDR.Common.Readiness
     IDR.Common.State
 
   other-modules:    IDR.Common.File.Acl
@@ -26,6 +27,8 @@ library
     , base
     , base64-bytestring
     , bytestring
+    , clock
+    , containers
     , crypton
     , crypton-x509
     , directory

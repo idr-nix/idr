@@ -421,6 +421,45 @@ top: {lib, ...}: {
           beta.wait_until_succeeds("journalctl -t kamailio | grep -q 'transfers a call to sip:+4930556@limited.test, which t-${voiceId}-limited does not allow'", timeout=10)
 
     '';
+    callDrain = ''
+      with subtest("a draining application finishes its dialog while new calls reach the other replica"):
+          invocation = "systemctl show voice.service -p InvocationID --value"
+          original = alpha.succeed(invocation).strip()
+          command("/dial sip:+4930558@carrier.test;transport=tls")
+          alpha.wait_until_succeeds("journalctl -u callee | grep -q 'Call established'", timeout=30)
+          retry(lambda _: established(alpha) == 1, timeout_seconds=30)
+
+          old_address = ipaddress.ip_address(mesh_address(alpha, "voice", "${voiceId}"))
+          other_address = ipaddress.ip_address(mesh_address(beta, "voice", "${voiceId}"))
+
+          def withdrawn(_):
+              peers = json.loads(beta.succeed(inside("cat /run/idr-mesh/peers/${voiceId}.json", "gateway")))
+              ready = [ipaddress.ip_address(entry["address"]) for entry in peers["instances"]]
+              draining = [ipaddress.ip_address(entry["address"]) for entry in peers["members"]
+                          if entry["state"] == "draining" and entry["checks"].get("sip") == "pass"]
+              return ready == [other_address] and draining == [old_address]
+
+          alpha.wait_for_unit("idr-mesh-drain@voice.service")
+          alpha.succeed("systemctl restart --no-block voice.service")
+          retry(withdrawn, timeout_seconds=60)
+          beta.wait_until_succeeds("test $(${kamcmd} dispatcher.list | grep -c 'URI:') -eq 1", timeout=30)
+          call(1)
+          accepted = [established(machine) for machine in (alpha, beta)]
+          assert accepted == [1, 1], accepted
+
+          # A re-INVITE from the withdrawn address and a BYE back to it.
+          command("/hold")
+          alpha.wait_until_succeeds("journalctl -u carrier1 | grep -q 'carrier: in-dialog INVITE with CSeq'", timeout=30)
+          held = cseqs("carrier1", "carrier: in-dialog INVITE")[-1]
+          alpha.wait_until_succeeds(f"journalctl -u carrier1 | grep -q 'carrier: ACK with CSeq {held}$'", timeout=30)
+          ended = count(alpha, "voice", "terminated")
+          alpha.succeed("echo '/hangup' | nc -u -w1 127.0.0.1 5601")
+          alpha.wait_until_succeeds(f"test $(journalctl -u voice | grep -c terminated) -gt {ended}", timeout=30)
+          assert alpha.succeed(invocation).strip() == original
+
+          retry(lambda _: alpha.succeed(invocation).strip() not in ("", original), timeout_seconds=90)
+          beta.wait_until_succeeds(healthy(2), timeout=90)
+    '';
     replacement = ''
       with subtest("calls that outlive a Kamailio replacement end when a party is gone, or when no side sends media"):
           # A caller that answers pings, at the instance that the gateway gives
@@ -560,7 +599,7 @@ top: {lib, ...}: {
           beta.wait_until_succeeds("grep -q '^idr_sip_records_deleted_total{gateway=\"gateway\"} [1-9]' /run/idr-sip-gateway/metrics.prom", timeout=30)
           beta.succeed("systemctl is-active gateway.service")
     '';
-    trunksCheck = name: subtests:
+    trunksCheck = name: subtests: voiceConfig:
       pkgs.testers.runNixOSTest ({meshFixture, ...}: {
         imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
         inherit name;
@@ -568,7 +607,7 @@ top: {lib, ...}: {
         defaults = {
           environment.systemPackages = [pkgsLinux.sipp pkgsLinux.tcpdump pkgsLinux.netcat-openbsd pkgsLinux.iproute2];
           networking.firewall.filterForward = true;
-          system.services.voice = voice meshFixture;
+          system.services.voice.imports = [(voice meshFixture) voiceConfig];
         };
 
         nodes = {
@@ -754,8 +793,14 @@ top: {lib, ...}: {
           + subtests;
       });
   in {
-    checks.sip-trunks = trunksCheck "sip-trunks" main;
-    checks.sip-replacement = trunksCheck "sip-replacement" replacement;
-    checks.sip-supervision = trunksCheck "sip-supervision" supervision;
+    checks.sip-trunks = trunksCheck "sip-trunks" main {};
+    checks.sip-call-drain = trunksCheck "sip-call-drain" callDrain {
+      idr.mesh.rolling = {
+        enable = true;
+        drainSeconds = 60;
+      };
+    };
+    checks.sip-replacement = trunksCheck "sip-replacement" replacement {};
+    checks.sip-supervision = trunksCheck "sip-supervision" supervision {};
   };
 }

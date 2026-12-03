@@ -3,11 +3,11 @@
 -- Root's part on a machine, beside the workload: it tells the mesh the
 -- addresses of the machine's monitors, and it
 -- restarts the machine's daemons that run with an older configuration or
--- package, one at a time in the whole cluster: under the cluster's lock, a
--- shared value of the mesh, and each only once Ceph says that the cluster
+-- package, one at a time in the whole cluster, under the mesh turn and the
+-- shared lock that older deployments use. Each restarts once Ceph says it
 -- can do without it. A deployment so changes all machines at once, and the
 -- cluster keeps serving.
-module IDR.Ceph.Node.Roll (roll) where
+module IDR.Ceph.Node.Roll (roll, stopRoll) where
 
 import Control.Monad (forever, unless, when)
 import Data.Aeson (FromJSON (..), ToJSON (..), Value, eitherDecodeStrict', object, withObject, (.:), (.=))
@@ -15,7 +15,7 @@ import Data.Aeson.Types (parseMaybe)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
-import Data.List (sortOn)
+import Data.List (find, sortOn)
 import Data.Map.Strict qualified as M
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -25,6 +25,7 @@ import IDR.Ceph.Command (command)
 import IDR.Ceph.Mesh
 import IDR.Ceph.Node.Run (agreed, cephArguments, declaredKey, privateStage, proposeMons, rekeyDue, sealNote, sealStamp, stamp, storeKeyring)
 import IDR.Ceph.Node.Settings
+import IDR.Ceph.Node.Turn qualified as Turn
 import IDR.Ceph.Types
 import IDR.Common.File (Private, readOptionalFile)
 import IDR.Common.Log (describe, logLine, trySync)
@@ -109,6 +110,22 @@ current context = do
 
 systemctl :: [String] -> IO (ExitCode, BS.ByteString)
 systemctl = readProcessBytes CloseStderr "systemctl"
+
+-- Read all three properties together. An enqueued restart can outlive the
+-- roll controller or its systemctl client. The invocation tells whether the
+-- old process is still the one running after a lost reply.
+data UnitState = UnitState {activeState :: BS.ByteString, invocation :: Text, hasJob :: Bool} deriving (Eq)
+
+observe :: String -> IO UnitState
+observe name' = do
+  (status, shown) <- systemctl ["show", "--all", "--property=ActiveState,InvocationID,Job", name' ++ ".service"]
+  unless (status == ExitSuccess) $ fail ("Could not observe " ++ name')
+  let fields = map (BC.break (== '=')) (BC.lines shown)
+      field key = maybe (fail ("Missing " ++ BC.unpack key ++ " for " ++ name')) (pure . BC.drop 1) (lookup key fields)
+  UnitState <$> field "ActiveState" <*> (TE.decodeUtf8 <$> field "InvocationID") <*> (not . BS.null <$> field "Job")
+
+isRunning :: UnitState -> Bool
+isRunning observed = activeState observed == "active" && not (T.null (invocation observed))
 
 -- Whether the daemon runs with another generation than the configuration's.
 -- One that does not run takes the configuration when it starts.
@@ -230,6 +247,128 @@ restart context this = do
   pause 5
   wait' 5
 
+-- Resume a journaled restart. The shared lock is held on entry. It also keeps
+-- older controllers out while machines in a cluster are upgraded separately
+-- or rolled back. Both locks are checked after potentially slow Ceph queries.
+-- Waiting uses the outer loop: it continues handling addresses, monitor key
+-- agreements, and renewing the shared lock throughout a slow systemd job.
+advance :: Context -> IORef [String] -> TurnSettings -> Turn.Attempt -> IO ()
+advance context waiting cfg attempt = do
+  let settings' = settings context
+      daemonUnit = Turn.daemonUnit attempt
+      finish = Turn.finish cfg attempt >> release context >> writeIORef waiting []
+  observed <- observe daemonUnit
+  case find ((== daemonUnit) . unit) (daemons settings') of
+    -- Deletion in a newer declaration completes a pending retirement only
+    -- after its process and any queued stop have finished.
+    Nothing -> when (not (hasJob observed) && activeState observed `elem` ["inactive", "failed"]) finish
+    Just _ | not (Turn.submitted attempt) && (not (isRunning observed) || invocation observed /= Turn.before attempt) -> finish
+    Just d -> do
+      held <- Turn.acquire cfg attempt
+      if not held
+        then do
+          report waiting ["turn", daemonUnit] ("Waiting for the mesh turn to restart " ++ daemonUnit)
+          release context
+        else when (not (hasJob observed) && isRunning observed) $ do
+          let changed = invocation observed /= Turn.before attempt
+          back <- if changed then serves settings' d else pure False
+          stale <- outdated settings' d
+          if back || (not changed && not stale)
+            then do
+              same <- (== observed) <$> observe daemonUnit
+              when same finish
+            else when stale $ do
+              refusal <- mayStop settings' d
+              case refusal of
+                Just reason -> do
+                  -- A refusal before the old daemon stopped frees the turn
+                  -- for another daemon that Ceph can do without.
+                  unless changed finish
+                  report waiting [daemonUnit, reason] ("Cannot restart " ++ daemonUnit ++ ": " ++ reason)
+                Nothing -> do
+                  Turn.markSubmitted cfg attempt
+                  same <- (== observed) <$> observe daemonUnit
+                  safe <- secure context
+                  confirmed <- if same && safe then Turn.confirm cfg attempt else pure False
+                  when confirmed $ do
+                    logLine ("Restarting " ++ daemonUnit ++ " in the mesh turn")
+                    -- The daemon may have been stopped by hand or another
+                    -- operation may already have queued a job for it.
+                    (status, _) <- systemctl ["--no-block", "--job-mode=fail", "try-restart", daemonUnit ++ ".service"]
+                    unless (status == ExitSuccess) $ logLine ("Could not queue the restart of " ++ daemonUnit)
+
+report :: IORef [String] -> [String] -> String -> IO ()
+report waiting reasons message = do
+  told <- readIORef waiting
+  when (told /= reasons) $ writeIORef waiting reasons >> logLine message
+
+schedule :: Context -> IORef [String] -> IO ()
+schedule context waiting = do
+  let settings' = settings context
+      cfg = meshTurn (lock settings')
+      underLock action = do
+        held <- acquire context
+        when held action
+  pending <- pendingRestart settings'
+  case pending of
+    Just (t, attempt) -> underLock (advance context waiting t attempt)
+    Nothing -> do
+      stale <- sortOn kind <$> filterOutdated (daemons settings')
+      if null stale
+        then release context >> writeIORef waiting []
+        else underLock $ do
+          answers <- upToFirst (mayStop settings') stale
+          case [d | (d, Nothing) <- answers] of
+            next : _ ->
+              case cfg of
+                Nothing -> do
+                  -- A running controller can see the previous release's
+                  -- node.json while a rollback replaces its unit.
+                  safe <- secure context
+                  when safe $ restart context next
+                Just t -> do
+                  observed <- observe (unit next)
+                  when (isRunning observed && not (hasJob observed)) $ do
+                    attempt <- Turn.begin t (unit next) (invocation observed)
+                    advance context waiting t attempt
+            [] -> do
+              release context
+              let reasons = [unit d ++ " (" ++ reason ++ ")" | (d, Just reason) <- answers]
+              report waiting reasons ("The cluster cannot do without these now, their restarts wait: " ++ unwords reasons)
+  where
+    -- Each one's answer, up to the first that may stop.
+    upToFirst _ [] = pure []
+    upToFirst ask (d : rest) = ask d >>= \answer -> ((d, answer) :) <$> maybe (pure []) (const (upToFirst ask rest)) answer
+    filterOutdated = foldr (\d rest -> outdated (settings context) d >>= \o -> (if o then (d :) else id) <$> rest) (pure [])
+
+pendingRestart :: Settings -> IO (Maybe (TurnSettings, Turn.Attempt))
+pendingRestart settings' = case meshTurn (lock settings') of
+  Nothing -> pure Nothing
+  Just cfg -> fmap ((cfg,) <$>) (Turn.pending cfg)
+
+-- The controller can stop while the daemon and the mesh agent stay up.
+-- Release a turn that has not disrupted anything, or whose replacement
+-- already serves. Keep the journal so a new controller reconciles exactly
+-- this operation. An unresolved restart still reserves its turn.
+stopRoll :: FilePath -> IO ()
+stopRoll path = do
+  settings' <- readSettings path
+  pending <- pendingRestart settings'
+  case pending of
+    Nothing -> pure ()
+    Just (cfg, attempt) -> do
+      let name' = Turn.daemonUnit attempt
+      observed <- observe name'
+      safe <- case find ((== name') . unit) (daemons settings') of
+        _ | not (Turn.submitted attempt) -> pure True
+        _ | hasJob observed -> pure False
+        _ | invocation observed == Turn.before attempt -> pure True
+        Nothing -> pure (activeState observed `elem` ["inactive", "failed"])
+        Just d -> if isRunning observed then serves settings' d else pure False
+      when safe $ do
+        same <- (== observed) <$> observe name'
+        when same $ Turn.release cfg attempt
+
 -- Starts a unit that has never run since the machine started: one that a
 -- deployment added to a running service, which nothing else starts. A unit
 -- that someone stopped stays stopped.
@@ -268,37 +407,14 @@ roll path = do
           -- not hear each other, so the cluster is without its monitors
           -- for the moment in which they restart.
           mapM_ (rekey settings') [d | d <- daemons settings', kind d == Mon]
-          let context = Context settings' staged (addressText own) released
-          stale <- sortOn kind <$> filterOutdated settings' (daemons settings')
-          if null stale
-            then release context >> writeIORef waiting []
-            else do
-              locked <- acquire context
-              when locked $ do
-                -- The first that the cluster can do without. While there is
-                -- none, other machines get their turn.
-                answers <- upToFirst (mayStop settings') stale
-                case [d | (d, Nothing) <- answers] of
-                  -- The answers may have taken long: the lock is confirmed, and
-                  -- renewed, right before the restart.
-                  next : _ -> do
-                    writeIORef waiting []
-                    still <- secure context
-                    when still $ restart context next
-                  [] -> do
-                    release context
-                    told <- readIORef waiting
-                    let reasons = [unit d ++ " (" ++ reason ++ ")" | (d, Just reason) <- answers]
-                    when (told /= reasons) $ do
-                      writeIORef waiting reasons
-                      logLine ("The cluster cannot do without these now, their restarts wait: " ++ unwords reasons)
+          -- After rollback an older controller will wait for an in-flight
+          -- restart's term instead of assuming it owns this controller's lock.
+          let owner = case meshTurn (lock settings') of
+                Nothing -> addressText own
+                Just _ -> "mesh-turn/" <> addressText own
+          schedule (Context settings' staged owner released) waiting
     either (logLine . ("Restarts: " ++) . describe) pure outcome
     pause 5
-  where
-    -- Each one's answer, up to the first that may stop.
-    upToFirst _ [] = pure []
-    upToFirst ask (d : rest) = ask d >>= \answer -> ((d, answer) :) <$> maybe (pure []) (const (upToFirst ask rest)) answer
-    filterOutdated settings' = foldr (\d rest -> outdated settings' d >>= \o -> (if o then (d :) else id) <$> rest) (pure [])
 
 -- Tells the cluster's machines which key of the monitors this machine has
 -- been given, for each of its monitors, in a value that the mesh shares.

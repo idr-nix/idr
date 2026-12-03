@@ -37,7 +37,7 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import Effectful
 import Effectful.Concurrent (Concurrent, threadDelay)
 import Effectful.Concurrent.Async (concurrently_, mapConcurrently, race)
-import Effectful.Concurrent.STM (atomically, readTVarIO)
+import Effectful.Concurrent.STM (atomically, newTVarIO, readTVarIO)
 import Effectful.Exception (finally, trySync)
 import Effectful.Reader.Static (Reader, asks)
 import IDR.Mesh.Common (atomicWrite, describe, encodeState, listIfPresent, readJson, removeIfExists)
@@ -48,6 +48,7 @@ import IDR.Mesh.Etcd qualified as E
 import IDR.Mesh.Etcd.Config (Server (..))
 import IDR.Mesh.Etcd.Effect
 import IDR.Mesh.Instance.Journal
+import IDR.Mesh.Instance.Readiness qualified as Readiness
 import IDR.Mesh.Instance.Registry
 import IDR.Mesh.Inventory qualified as Inventory
 import IDR.Mesh.Namespace qualified as NS
@@ -95,7 +96,8 @@ data Registration = Registration
   { mesh :: Peer.MeshPrefix,
     declared :: (Peer.ServiceId, Set Peer.ServiceId),
     workloadKey :: Peer.PublicKey,
-    singleton :: Maybe Inventory.Singleton
+    singleton :: Maybe Inventory.Singleton,
+    healthChecked :: Bool
   }
   deriving (Eq)
 
@@ -152,19 +154,21 @@ register ns registration published =
         _ -> threadDelay 5000000
 
 registerOnce :: (Registering es) => NS.Workload -> Registration -> TVar Published -> Eff es ()
-registerOnce ns (Registration prefix (service, peers) key single) published = do
+registerOnce ns registration published = do
   Cluster {server, leaseTTL = clusterTTL} <- clusterOf prefix
   let elected = isJust single
   -- Keep failover within the service's liveness budget even in a cluster
   -- that normally retains registrations for a minute or longer.
   leaseTTL <- if elected then either (liftIO . fail) pure (parseSeconds 10 15 (show (min 15 (secondsValue clusterTTL)))) else pure clusterTTL
+  let mode = Readiness.identify (healthChecked registration)
+  usable <- newTVarIO Nothing
   liftIO (removeIfExists (markerOf name) >> createDirectoryIfMissing True (stateOf name))
   let identity ident = Attempt prefix service ident key
   markUnselected name identity
   withEtcd (E.withMeshEtcd server) $ do
     initial <- readTVarIO published
-    value <- payload key initial
-    let selected = checkSelection name prefix service peers single
+    value <- payload mode key initial
+    let selected = checkSelection name registration
     owned <- exclusive name (claim leaseTTL (journalOf name) (idFileOf name) elected identity value selected)
     forM_ owned $ \Claim {claimed, lease, written} -> do
       epoch <- liftIO bootMicros
@@ -182,11 +186,14 @@ registerOnce ns (Registration prefix (service, peers) key single) published = do
             if elected then pulse deadline else liftIO (Netd.request (Netd.Address ns (instanceId claimed)))
             liftIO $ do
               atomicWrite (markerOf name) (encodeState registeredVersion (instanceId claimed))
-            let registration =
-                  concurrently_
-                    (republish key published claimed lease written initial)
-                    (concurrently_ (retireOthers name claimed) (campaign ns prefix service claimed lease leaseTTL))
-            if elected then concurrently_ (forever (threadDelay 1000000 >> pulse deadline)) registration else registration
+            -- Keep renewing this lease even if retiring an old instance needs
+            -- a new connection.
+            let running =
+                  concurrently_ (Readiness.observe name claimed lease mode usable) $
+                    concurrently_
+                      (republish mode key published claimed lease written initial)
+                      (concurrently_ (retireOthers name claimed) (campaign ns prefix service claimed lease leaseTTL (Readiness.permitsLease mode claimed usable)))
+            if elected then concurrently_ (forever (threadDelay 1000000 >> pulse deadline)) running else running
           -- Netd acknowledges only after closing the packet gates and
           -- confirming that the member units have stopped. Otherwise the
           -- etcd lease expires naturally.
@@ -197,6 +204,7 @@ registerOnce ns (Registration prefix (service, peers) key single) published = do
       if elected then keep `finally` yield else keep
   where
     name = NS.serviceName ns
+    Registration prefix (service, _) key single _ = registration
 
 -- Marks the saved instance ID's intent for retirement if its service is no
 -- longer selected.
@@ -211,12 +219,12 @@ markUnselected name identity = do
       when (unselected inventory name i) (markRetiring file)
 
 -- The registration value.
-payload :: (Reader Registrar :> es, IOE :> es) => Peer.PublicKey -> Published -> Eff es ByteString
-payload key p = do
+payload :: (Reader Registrar :> es, IOE :> es) => Readiness.Mode -> Peer.PublicKey -> Published -> Eff es ByteString
+payload mode key p = do
   health <- asks healthPort
   when (port p == health) $ liftIO (fail "Mesh health and WireGuard ports must differ")
   pure . BL.toStrict . encode $
-    object
+    object $
       [ "publicKey" .= key,
         "publicAddresses" .= addresses p,
         "peers" .= adverts p,
@@ -225,23 +233,29 @@ payload key p = do
         "reports" .= reports p,
         "weight" .= weight p
       ]
+        ++ Readiness.metadata mode
 
 -- The workload still runs this service, with these peers, in this mesh.
-checkSelection :: String -> Peer.MeshPrefix -> Peer.ServiceId -> Set Peer.ServiceId -> Maybe Inventory.Singleton -> IO ()
-checkSelection name prefix service peers single = do
+checkSelection :: String -> Registration -> IO ()
+checkSelection name (Registration prefix (service, peers) _ single checked) = do
   current <- readJson (Inventory.settingsFile name)
   inventory <- Inventory.readInventory
   let sameScope = selectedScope name inventory == Just (prefix, service)
       sameDeclarations =
         Peer.settingsId current == service
           && Map.keysSet (Peer.settingsPeers current) == peers
-      sameElection = (Map.lookup name (Inventory.services inventory) >>= Inventory.singleton) == single
-  unless (sameScope && sameDeclarations && sameElection) $
+      sameMode = case Map.lookup name (Inventory.services inventory) of
+        Just entry ->
+          Inventory.singleton entry == single
+            && Inventory.healthChecked entry == checked
+        Nothing -> False
+  unless (sameScope && sameDeclarations && sameMode) $
     fail "Mesh service declarations changed during registration"
 
 -- Republishes a changed value, only over the registration this agent wrote.
 republish ::
   (Registering es, Etcd :> es) =>
+  Readiness.Mode ->
   Peer.PublicKey ->
   TVar Published ->
   Attempt ->
@@ -249,12 +263,12 @@ republish ::
   E.Revision ->
   Published ->
   Eff es a
-republish key published claimed lease = loop
+republish mode key published claimed lease = loop
   where
     slot = registrationKey claimed
     loop written current = do
       next <- atomically (readTVar published >>= \p -> if p == current then retry else pure p)
-      value <- payload key next
+      value <- payload mode key next
       rewritten <- transaction [E.Modified slot written] [E.Put slot value (Just (E.leaseId lease))]
       case rewritten of
         Just revision -> loop revision next
@@ -353,8 +367,9 @@ campaign ::
   Attempt ->
   E.Lease ->
   Seconds ->
+  Eff es Bool ->
   Eff es a
-campaign ns prefix service claimed lease ttl =
+campaign ns prefix service claimed lease ttl canHold =
   go [] `finally` release
   where
     name = NS.serviceName ns
@@ -374,9 +389,11 @@ campaign ns prefix service claimed lease ttl =
         Right inventory -> do
           -- Only while the workload is still this service: a deployment can
           -- give its name to another.
-          let names = case Map.lookup name (Inventory.services inventory) of
+          let declaredNames = case Map.lookup name (Inventory.services inventory) of
                 Just entry | (Inventory.ipv6Prefix entry, Inventory.id entry) == (prefix, service) -> Inventory.leases entry
                 _ -> []
+          available <- if null declaredNames then pure False else canHold
+          let names = if available then declaredNames else []
               withdrawn = filter (`notElem` names) previous
           if null names && null withdrawn
             then pure []

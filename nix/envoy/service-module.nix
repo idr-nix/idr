@@ -147,7 +147,7 @@ top: {
     then lib.concatLists (lib.imap0 (position: inner: camelCased "${path}[${toString position}]" inner) value)
     else [];
 
-  bootstrap = builtins.removeAttrs cfg ["gateways" "package" "args" "drainOnStop" "httpRedirect" "metrics" "resources" "caSecret" "issued" "sources" "coraza" "signer"];
+  bootstrap = builtins.removeAttrs cfg ["gateways" "package" "args" "drainOnStop" "httpRedirect" "metrics" "meshClusters" "resources" "caSecret" "issued" "sources" "coraza" "signer"];
   # On a mesh-only egress listener, idr picks the
   # filter chain by a matcher that it builds from the chains'
   # filter_chain_match: first by the connection's direct source, so that an
@@ -908,13 +908,49 @@ top: {
   # makes Envoy read no other.
   routeFile = name: "xds/routes/${hashed name}/route.json";
   secretFile = name: "xds/secrets/${hashed name}/secret.json";
-  source = file: {
+  fileSource = path: {
     path_config_source = {
-      path = "${runtime}/${file}";
-      watched_directory.path = dirOf "${runtime}/${file}";
+      inherit path;
+      watched_directory.path = dirOf path;
     };
     resource_api_version = "V3";
   };
+  source = file: fileSource "${runtime}/${file}";
+
+  # Each subscription identifies one declared peer at one application port.
+  # Clusters using different TLS or HTTP settings can share the assignment.
+  endpointName = target: "idr-mesh-${target.peer}-${toString target.port}";
+  meshCluster = name: target: let
+    subscription = endpointName target;
+  in {
+    inherit name;
+    type = "EDS";
+    eds_cluster_config = {
+      service_name = subscription;
+      eds_config = source "xds/endpoints/${subscription}/endpoints.json";
+    };
+    common_lb_config.healthy_panic_threshold.value = 0;
+  };
+  # The build and on-machine configuration checks can run before the first
+  # live endpoint file exists. Validate the same EDS cluster with an empty
+  # assignment in the store.
+  validateCluster = cluster: let
+    target = cfg.meshClusters.${cluster.name or ""} or null;
+  in
+    if target == null
+    then cluster
+    else let
+      assignment = pkgs.writeText "mesh-endpoints.json" (builtins.toJSON {
+        version_info = "empty";
+        resources = [
+          {
+            "@type" = "type.googleapis.com/envoy.config.endpoint.v3.ClusterLoadAssignment";
+            cluster_name = endpointName target;
+          }
+        ];
+      });
+    in
+      lib.recursiveUpdate cluster {eds_cluster_config.eds_config = fileSource (toString assignment);};
 
   # Secret references become files; validation reads the staged ones, which
   # are only installed once valid. Route tables and secrets of resources,
@@ -997,7 +1033,12 @@ top: {
             static_resources =
               static
               // lib.genAttrs ["listeners" "clusters" "secrets"] (kind:
-                (static.${kind} or []) ++ map (prepare false) resources.${kind});
+                (static.${kind} or [])
+                ++ map (prepare false) (
+                  if kind == "clusters"
+                  then map validateCluster resources.clusters
+                  else resources.${kind}
+                ));
           });
       command = lib.concatLines ([(lib.getExe cfg.package)] ++ cfg.args);
       "secrets.json" = builtins.toJSON (map (secret: {
@@ -1151,6 +1192,33 @@ in {
             with `service`.
           '';
         };
+        meshClusters = mkOption {
+          type = types.attrsOf (types.submodule {
+            options = {
+              peer = mkOption {
+                type = types.strMatching "[0-9a-f]{12}";
+                description = "ID of the declared mesh peer that supplies this cluster's endpoints.";
+              };
+              port = mkOption {
+                type = types.ints.between 1 65535;
+                description = "Application port Envoy connects to on each instance of the peer.";
+              };
+            };
+          });
+          default = {};
+          example = {
+            orders = {
+              peer = "333333333333";
+              port = 8080;
+            };
+          };
+          description = ''
+            Envoy clusters supplied by mesh endpoint discovery, keyed by cluster name.
+            The supervisor publishes each peer's instance addresses, weights and
+            serving state to a watched EDS file. Add other cluster settings in
+            `resources.clusters` under the same name.
+          '';
+        };
         caSecret = mkOption {
           type = types.nullOr top.idr-lib.types.secret;
           default = null;
@@ -1300,6 +1368,10 @@ in {
     }
     {
       assertions = [
+        {
+          assertion = lib.all (target: config.idr.mesh.peers ? ${target.peer}) (lib.attrValues cfg.meshClusters);
+          message = "Each idr.envoy.meshClusters peer must be declared in idr.mesh.peers.";
+        }
         {
           assertion = lib.all (argument: !lib.hasInfix "\n" argument) cfg.args;
           message = "idr.envoy.args must not contain newlines.";
@@ -1536,6 +1608,7 @@ in {
         id = lib.mkDefault unit;
         cluster = lib.mkDefault unit;
       };
+      idr.envoy.resources.clusters = lib.mapAttrsToList meshCluster cfg.meshClusters;
 
       configData =
         lib.mapAttrs (_: source: {inherit source;}) stored

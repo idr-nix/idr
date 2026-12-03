@@ -5,7 +5,7 @@
 -- stores and WireGuard peers. The agent's desired state can only name
 -- instances of declared services; netd derives their addresses and chooses
 -- every secret.
-module IDR.Mesh.Apply (Paths (..), Outcome (..), apply, forwarded) where
+module IDR.Mesh.Apply (Paths (..), Outcome (..), serving, apply, forwarded) where
 
 import Control.Monad (forM, forM_, unless)
 import Data.Aeson
@@ -31,6 +31,7 @@ import IDR.Mesh.Netd qualified as Netd
 import IDR.Mesh.PSK qualified as PSK
 import IDR.Mesh.PSK.Secret (Secret, secretHash, secretKey)
 import IDR.Mesh.PeerData
+import IDR.Mesh.Readiness qualified as R
 import IDR.Mesh.WireGuard qualified as WG
 
 -- Where one workload's declarations, PSK key stores and PSK status live.
@@ -51,8 +52,9 @@ data Outcome = Outcome
     installed :: [(ServiceId, Text)],
     -- The installed peers' weights, by mesh address; linked peers weigh 1.
     weights :: Map Text Int,
-    -- The names that resolve to those peers, with their mesh addresses.
-    named :: [(Text, Text)],
+    readiness :: Map Text R.Readiness,
+    -- DNS aliases declared for peer services and local links.
+    named :: [(Text, ServiceId)],
     -- The linked workloads, and the installed peer services this workload
     -- forwards for each.
     forwarding :: [(String, [ServiceId])]
@@ -65,6 +67,17 @@ data Install = Install
     keys :: PSK.Keys,
     target :: Maybe Text
   }
+
+-- Addresses for new work. Draining peers retain their tunnel and stay in the
+-- full membership view. Linked workloads retain their direct addressing.
+serving :: Outcome -> Map ServiceId (Map Text Int)
+serving outcome =
+  Map.fromListWith
+    Map.union
+    [ (service, Map.singleton at (Map.findWithDefault 1 at (weights outcome)))
+    | (service, at) <- installed outcome,
+      R.eligible (Map.findWithDefault R.ready at (readiness outcome))
+    ]
 
 -- Without a desired state only declarations, routes and key stores are
 -- applied. The previous desired state tells which endpoints moved.
@@ -84,23 +97,25 @@ apply unreadable ns paths previous desired = do
       linked = Map.toList (settingsLinks configured)
       linkAddress (service, link) = meshAddress (linkPrefix link) service localInstance
       linkPeers = [(service, linkAddress l) | l@(service, _) <- linked]
-      linkNamed = [(name, linkAddress l) | l@(_, link) <- linked, name <- linkNames link]
+      names =
+        [(name, service) | (service, aliases) <- Map.toList (settingsNames configured), name <- aliases]
+          ++ [(name, service) | (service, link) <- linked, name <- linkNames link]
   interface <- WG.readInterface ns prefix
   current <- revokeUndeclared ns declared (WG.peers interface)
   reconcileRoutes ns prefix declared
   (stores, changed) <- PSK.syncKeys unreadable (keyStore paths) declarations desired
   let ownKey = WG.ownKey interface
-      outcome switch installed' weights' named' =
-        Outcome ownKey (WG.listenPort interface) (fmap PSK.advert stores) changed switch installed' weights' named' (forwarded configured)
+      outcome switch installed' weights' health' =
+        Outcome ownKey (WG.listenPort interface) (fmap PSK.advert stores) changed switch installed' weights' health' names (forwarded configured)
   case desired of
-    Nothing -> pure (outcome Nothing linkPeers Map.empty linkNamed)
+    Nothing -> pure (outcome Nothing linkPeers Map.empty Map.empty)
     Just d -> do
       peers <- installable prefix declared ownKey stores d
       later <- install ns paths current (maybe Set.empty (moved d) previous) peers
-      let names i = Map.findWithDefault [] (D.service (peer i)) (settingsNames configured)
       let weights' = Map.fromList [(address i, fromMaybe 1 (D.weight (peer i))) | i <- peers]
-      pure . outcome later ([(D.service (peer i), address i) | i <- peers] ++ linkPeers) weights' $
-        [(name, address i) | i <- peers, name <- names i] ++ linkNamed
+          health i = fromMaybe R.ready (D.readiness (peer i))
+          health' = Map.fromList [(address i, health i) | i <- peers]
+      pure (outcome later ([(D.service (peer i), address i) | i <- peers] ++ linkPeers) weights' health')
 
 -- The linked workloads that this one forwards peer services for, with those
 -- services.

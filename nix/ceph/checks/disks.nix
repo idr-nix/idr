@@ -47,11 +47,19 @@ top: {lib, ...}: {
           with subtest("a daemon's crash report reaches the cluster"):
               beta.wait_for_unit("ceph-crash.service", timeout=60)
               crashed = beta.succeed("systemctl show ceph-osd-1.service --property=MainPID --value").strip()
+              beta.succeed("touch /run/before-osd-crash")
               beta.succeed("systemctl kill --signal=SEGV --kill-whom=main ceph-osd-1.service")
-              beta.wait_until_succeeds("ls /var/lib/private/idr-ceph-ceph/crash | grep -v posted", timeout=60)
-              # It looks for reports when it starts, and every ten minutes.
+              # A monitor's boot-time report may already be in the spool.
+              crash_id = beta.wait_until_succeeds(
+                  "find /var/lib/private/idr-ceph-ceph/crash -name done -newer /run/before-osd-crash "
+                  """-execdir jq -er 'select(.entity_name == "osd.1") | .crash_id' meta ';' | grep .""",
+                  timeout=60,
+              ).strip()
+              # It looks for reports when it starts, and every ten minutes,
+              # with a key that the cluster must know by then.
+              alpha.wait_until_succeeds(admin + "auth get client.crash", timeout=120)
               beta.succeed("systemctl restart ceph-crash.service")
-              alpha.wait_until_succeeds(admin + "crash ls --format json | jq -e 'length >= 1 and .[0].entity_name == \"osd.1\"'", timeout=120)
+              alpha.wait_until_succeeds(admin + f"crash info {crash_id} | jq -e '.entity_name == \"osd.1\"'", timeout=120)
               # The OSD runs again before the next deployment looks at its unit.
               beta.wait_until_succeeds(f"systemctl is-active ceph-osd-1.service && test \"$(systemctl show ceph-osd-1.service --property=MainPID --value)\" != {crashed}", timeout=120)
               alpha.wait_until_succeeds(admin + "osd dump --format json | jq -e '[.osds[] | select(.up == 1)] | length == 3'", timeout=120)

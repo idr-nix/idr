@@ -5,6 +5,7 @@ module IDR.Ceph.Node.Settings
   ( Settings (..),
     MonSettings (..),
     RollSettings (..),
+    TurnSettings (..),
     KeySettings (..),
     Daemon (..),
     Disk (..),
@@ -61,7 +62,11 @@ data MonSettings = MonSettings
     monKeyring :: Maybe FilePath
   }
 
-data RollSettings = RollSettings {lockStored :: FilePath, lockProposal :: FilePath}
+data RollSettings = RollSettings {lockStored :: FilePath, lockProposal :: FilePath, meshTurn :: Maybe TurnSettings}
+
+-- The turn belongs to the main workload; its root controller keeps this
+-- daemon restart across a restart of the controller itself.
+data TurnSettings = TurnSettings {turnWorkload :: String, turnJournal :: FilePath}
 
 data Daemon = Daemon
   { kind :: Kind,
@@ -98,7 +103,10 @@ instance FromJSON MonSettings where
     MonSettings <$> o .: "declared" <*> o .: "local" <*> o .: "value" <*> o .: "stored" <*> o .: "proposal" <*> o .:? "keyring"
 
 instance FromJSON RollSettings where
-  parseJSON = withObject "roll settings" $ \o -> RollSettings <$> o .: "stored" <*> o .: "proposal"
+  parseJSON = withObject "roll settings" $ \o -> RollSettings <$> o .: "stored" <*> o .: "proposal" <*> o .:? "turn"
+
+instance FromJSON TurnSettings where
+  parseJSON = withObject "mesh turn" $ \o -> TurnSettings <$> o .: "workload" <*> o .: "journal"
 
 instance FromJSON Daemon where
   parseJSON = withObject "daemon" $ \o -> do

@@ -3,9 +3,9 @@
 
 module IDR.Mesh.Peers (Discovery (..), discover, snapshotVersion) where
 
-import Control.Monad (filterM, join, mfilter, unless, when)
+import Control.Monad (filterM, guard, join, mfilter, unless, when)
 import Data.Aeson
-import Data.Aeson.Types (parseEither)
+import Data.Aeson.Types (parseEither, parseMaybe)
 import Data.ByteString qualified as BS
 import Data.Either (lefts, rights)
 import Data.IORef (newIORef, readIORef, writeIORef)
@@ -25,6 +25,7 @@ import IDR.Mesh.Etcd.Config (Server)
 import IDR.Mesh.Etcd.Effect
 import IDR.Mesh.Etcd.Types (toRevision)
 import IDR.Mesh.PeerData
+import IDR.Mesh.Readiness qualified as R
 import MAlonzo.Code.IDR.Mesh.Foreign qualified as Retention
 
 -- A workload watches its declared peer services and its own service, whose
@@ -66,6 +67,8 @@ data Observation
   = Registered Peer
   | Retired Retirement
   | Shared ServiceId T.Text SharedValue
+  | Health ServiceId InstanceId E.LeaseId R.Report
+  | Draining ServiceId R.Drain
 
 -- A malformed record: a whole registration slot, or one key in that slot.
 type Malformed = (ServiceId, InstanceId, Maybe PublicKey)
@@ -80,10 +83,18 @@ decodeEntry mesh service entry = do
       -- Links on a machine use the local instance, which no registration claims.
       i <- mfilter (/= localInstance) (hush (parseInstanceId rawId))
       let registration = do
-            leased
+            unless (isJust (E.entryLease entry)) (Left "Mesh registration without a lease")
             value <- eitherDecodeStrict' bytes
             parseEither (parseRegistration mesh service i rev) value
       pure (either (const (Left (service, i, Nothing))) (Right . Registered) registration)
+    ["health", rawId] -> do
+      i <- hush (parseInstanceId rawId)
+      lease <- E.entryLease entry
+      Right . Health service i lease <$> decodeStrict' bytes
+    ["turns", "restart"] -> do
+      _ <- E.entryLease entry
+      value <- decodeStrict' bytes
+      Right . Draining service <$> parseMaybe R.parseDrain value
     ["retirements", rawId, keyId] -> do
       i <- hush (parseInstanceId rawId)
       key <- hush (publicKeyFromHex keyId)
@@ -100,7 +111,6 @@ decodeEntry mesh service entry = do
   where
     rev = E.entryRevision entry
     bytes = E.entryValue entry
-    leased = unless (isJust (E.entryLease entry)) (Left "Mesh registration without a lease")
     hush = either (const Nothing) Just
 
 -- Reads every watched service at one revision and keeps what retention allows.
@@ -191,7 +201,25 @@ retain ::
 retain d cluster revision denied records malformed previous =
   Snapshot cluster revision self peers retirements shared (Set.fromList denied) relied holdouts unlisted
   where
-    fresh = [p | Registered p <- records]
+    fresh = [observed p | Registered p <- records]
+    health = Map.fromList [((s, i), h) | Health s i _ h <- records]
+    drains = Map.fromList [((s, R.instanceId turn), turn) | Draining s turn <- records]
+    -- A lost registration keeps its last known state during a control-plane
+    -- outage.
+    observed p =
+      p
+        { peerReadiness =
+            if not (peerPresent p)
+              then peerReadiness p
+              else
+                let report = do
+                      h <- Map.lookup (peerSlot p) health
+                      guard (R.owner h == peerPublicKey p)
+                      pure h
+                    status = if peerHealthChecked p then maybe R.unknown R.readiness report else R.ready
+                    isDraining t = R.publicKey t == peerPublicKey p && maybe True (== R.oldInvocation t) (report >>= R.invocation)
+                 in if any isDraining (Map.lookup (peerSlot p) drains) then status {R.state = "draining"} else status
+        }
     valid p =
       let (service, i) = peerSlot p
           slot key = (service, i, key)
@@ -208,7 +236,7 @@ retain d cluster revision denied records malformed previous =
         && Map.findWithDefault 0 (peerPublicKey p) claims <= 1
     keyUnclaimed p = Map.notMember (peerPublicKey p) claims
     addressUnclaimed p = Set.notMember (peerAddress p) freshAddresses
-    markAbsent p = p {peerPresent = False}
+    markAbsent p = observed (p {peerPresent = False})
     reconcile =
       Retention.reconcile () admissible stillDeclared keyUnclaimed addressUnclaimed markAbsent
     peers = filter (not . peerRetired retirements) (reconcile fresh (foldMap snapPeers previous))

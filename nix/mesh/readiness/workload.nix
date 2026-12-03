@@ -1,0 +1,50 @@
+top: {
+  config,
+  lib,
+  systemdPackage,
+  ...
+}: let
+  cfg = config.idr.mesh;
+  enrolled = cfg.healthChecks != {} || cfg.rolling.enable;
+  pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
+  run = lib.getExe (pkgs.callPackage ./. {});
+  settings = import ./settings.nix {inherit lib pkgs;} cfg.healthChecks;
+  wrap = name: original: let
+    parts = builtins.match "[[:space:]]*([-:!+]*)(.*)" (toString original);
+    flags = builtins.elemAt parts 0;
+    # builtins.match drops string context: keep the program in the closure.
+    command = lib.addContextFrom (toString original) (builtins.elemAt parts 1);
+  in
+    if command == ""
+    then ""
+    else assert lib.assertMsg (builtins.match "[@|].*" command == null) "The readiness checks of ${name} need a foreground executable. Use a wrapper for an ExecStart that requests a shell or a custom argv[0]."; "${flags}${run} launch ${settings} /run/idr-mesh-readiness/${name}/status.json -- ${command}";
+in {
+  _class = "service";
+  config = lib.mkIf enrolled {
+    # Wrap the final command including a direct ExecStart override. Preserve
+    # service-manager execution flags and substitutions, and leave start
+    # pre/post steps, signals and the main PID under systemd's control.
+    systemd.service = {name, ...}: {
+      options.serviceConfig = lib.mkOption {
+        apply = service:
+          service
+          // {
+            ExecStart = assert lib.assertMsg (builtins.elem (service.Type or "simple") ["simple" "exec" "notify" "notify-reload" "dbus" "idle"]) "The readiness checks of ${name} require a foreground service.";
+              map (wrap name) (lib.toList service.ExecStart);
+          };
+      };
+      config.serviceConfig = lib.mkMerge [
+        {RuntimeDirectory = ["idr-mesh-readiness/${name}"];}
+        # Not simple: its start would run the readiness ExecStartPost of
+        # rolling restarts while the program still sets up its credentials.
+        (lib.mkIf cfg.rolling.enable {
+          Type = lib.mkOverride 999 (
+            if config.notificationProtocol.systemd
+            then "notify"
+            else "exec"
+          );
+        })
+      ];
+    };
+  };
+}

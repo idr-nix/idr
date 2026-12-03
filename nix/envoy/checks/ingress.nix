@@ -78,8 +78,18 @@ top: {lib, ...}: {
             inherit (cfg) port;
           }
         ];
+        idr.mesh.healthChecks.admission = {
+          exec = ["${lib.getExe' guestPkgs.coreutils "test"}" "!" "-e" "/run/pause-vaultwarden"];
+          intervalSeconds = 1;
+          successThreshold = 1;
+          failureThreshold = 1;
+        };
 
         # For the ingress: a virtual host in its route table, and a cluster.
+        idr.envoy.gateways.public.ingress.envoy.meshClusters.${name} = {
+          peer = config.idr.mesh.id;
+          inherit (cfg) port;
+        };
         idr.envoy.gateways.public.ingress.envoy.resources = {
           routes = [
             {
@@ -109,28 +119,6 @@ top: {lib, ...}: {
                   ];
                 }
               ];
-            }
-          ];
-          clusters = [
-            {
-              inherit name;
-              type = "STRICT_DNS";
-              dns_lookup_family = "V6_ONLY";
-              load_assignment = {
-                cluster_name = name;
-                endpoints = [
-                  {
-                    lb_endpoints = [
-                      {
-                        endpoint.address.socket_address = {
-                          address = "${config.idr.mesh.id}.mesh";
-                          port_value = cfg.port;
-                        };
-                      }
-                    ];
-                  }
-                ];
-              };
             }
           ];
         };
@@ -604,6 +592,20 @@ top: {lib, ...}: {
               options = "--no-fail --output /dev/null --write-out '%{http_code}' -H 'X-Policy-Test: marked'"
               for http3 in [False, True]:
                   assert beta.succeed(get("2001:db8:1::1", options=options, http3=http3)).strip() == "403"
+
+          with subtest("mesh readiness withdraws and restores an upstream without an Envoy reload"):
+              original = envoys()
+              eds = "/run/idr-envoy-ingress/xds/endpoints/idr-mesh-${vaultwardenId}-8000/endpoints.json"
+              state = f"jq -er '.resources[0].endpoints[0].lb_endpoints[0].health_status' {eds}"
+              status = get("2001:db8:1::1", options="--no-fail --output /dev/null --write-out '%{http_code}'")
+              alpha.succeed(f"test $({state}) = HEALTHY")
+              beta.succeed("touch /run/pause-vaultwarden")
+              alpha.wait_until_succeeds(f"test $({state}) = UNHEALTHY", timeout=60)
+              beta.wait_until_succeeds(f'test "$({status})" = 503', timeout=30)
+              beta.succeed("rm /run/pause-vaultwarden")
+              alpha.wait_until_succeeds(f"test $({state}) = HEALTHY", timeout=60)
+              beta.wait_until_succeeds(get("2001:db8:1::1"), timeout=30)
+              assert envoys() == original
 
           with subtest("a WebSocket stays open past Envoy's default route timeout"):
               # Vaultwarden's anonymous notification hub accepts any token.

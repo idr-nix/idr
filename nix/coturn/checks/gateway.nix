@@ -189,7 +189,10 @@ top: {lib, ...}: {
             neigh = f"nsenter --net={ns} ip -6 neigh"
             target = "to fdad:29::2 dev turn-attachment"
             beta.succeed(f"{neigh} flush {target}", f'test -z "$({neigh} show {target})"')
+            wait_registered(beta, "turnprivate")
             gateway = mesh_address(beta, "turnprivate")
+            # The mesh client has the gateway as a peer before it sends.
+            alpha.wait_until_succeeds(inside(f"${pkgsLinux.wireguard-tools}/bin/wg show idr-mesh allowed-ips | grep -F {gateway}/128", "media"), timeout=60)
             for flags, _, peer in sites:
                 lossless(alpha.succeed(inside(f"${lib.getExe' coturn "turnutils_uclient"} -c --no-even-port -W north -u mesh -p 3491 {flags} -e {peer} -r 3480 -n 20 -z 20 {gateway} 2>&1", "media")))
             beta.succeed(f"{neigh} show {target} | grep -w lladdr")

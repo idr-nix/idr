@@ -657,6 +657,15 @@ in {
     # them access to.
     idr.secrets-recipients = lib.concatMap (gateway: sopsFiles (lib.attrValues gateway.secrets)) (lib.attrValues config.idr.sip.gateways);
 
+    # Probe the application's own mesh address, just as its gateways do. An
+    # gateway-specific override describes that gateway's view of the application.
+    idr.mesh.healthChecks.sip = lib.mkIf (app.health != null && config.idr.mesh.rolling.enable) (lib.mkDefault {
+      http = {
+        host = "mesh";
+        inherit (app.health) port path;
+      };
+    });
+
     # The application reaches its trunks' and clients' domains through the
     # gateways, which reach its SIP port, its health check and its media ports.
     idr.mesh.peers = lib.mkMerge (lib.mapAttrsToList (_: gateway: {

@@ -14,6 +14,8 @@ top: {lib, ...}: {
       in
         pkgs.runCommand "mesh-etcd-cut-short" {nativeBuildInputs = [ghc pkgs.etcd];} ''
           ghc -XGHC2021 -threaded -i${../src} -outputdir build -o cut-short ${./cut-short.hs}
+          # A resolver stuck joining a worker can mask even a Haskell timeout.
+          timeout -k 5 15 ./cut-short --lookup-cancellation
           # Ports and a member of its own, which it checks before changing
           # anything: without a sandbox, other etcds may listen nearby.
           port=$((20000 + RANDOM % 20000))

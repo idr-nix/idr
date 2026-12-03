@@ -13,6 +13,22 @@ Every workload should be active, and every up one registered, with its applied
 revision equal to its discovered revision and its `deniedServices` empty. The
 [monitoring](../nix/mesh/README.md#monitoring) alerts watch the same state.
 
+### Follow a rolling restart
+
+For a workload with
+[rolling restarts](../nix/mesh/README.md#health-checks-and-rolling-restarts),
+here `orders`:
+
+```sh
+idr-mesh status | jq '.workloads.orders | {ready, checks, roll, rollout}'
+journalctl -u orders.service -u idr-mesh-drain@orders.service -u idr-mesh-roll-worker-orders.service
+```
+
+`roll.phase` is `waiting` until the workload gets its turn, then `draining`,
+`starting` and `ready`. `failed` means that the restart was canceled;
+`roll.reason` tells why. `rollout.current` is true once the workload runs the
+deployed definition and serves.
+
 ### Rotate a PSK
 
 Change the PSK secret of both services to the new key and deploy their machines
@@ -32,3 +48,5 @@ Both ends drop the link.
 | `/run/idr-mesh-agent` | Peer snapshots and unhealthy endpoints |
 | `/run/idr-mesh-apply`, `/run/idr-mesh-netd` | netd's applied state and published status |
 | `/run/idr-mesh-keys` | WireGuard keys, new on each boot or stop |
+| `/run/idr-mesh-readiness` | Each workload's latest health check results |
+| `/run/idr-mesh-roll` | Each workload's latest rolling restart |

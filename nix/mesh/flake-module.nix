@@ -7,6 +7,8 @@ top: {lib, ...}: {
     ./checks/lifecycle.nix
     ./checks/psk.nix
     ./checks/publish.nix
+    ./checks/readiness-protocols.nix
+    ./checks/rolling.nix
     ./checks/singleton.nix
     ./checks/transport.nix
   ];
@@ -25,6 +27,7 @@ top: {lib, ...}: {
       packages = {
         idr-mesh = pkgs.callPackage ./. {};
         idr-mesh-ca = pkgs.callPackage ./ca {};
+        idr-mesh-readiness = pkgs.callPackage ./readiness {};
       };
     };
 }

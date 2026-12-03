@@ -8,10 +8,9 @@ where
 
 import Control.Monad (forM, forM_, unless, when)
 import Crypto.Random (getRandomBytes)
-import Data.Aeson (FromJSON (..), Value (..), eitherDecodeStrict', encode, object, withObject, (.:), (.=))
+import Data.Aeson (FromJSON (..), Value (..), eitherDecodeStrict', withObject, (.:))
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString qualified as BS
-import Data.ByteString.Lazy qualified as BL
 import Data.Maybe (isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -19,6 +18,7 @@ import Data.Text.Encoding qualified as TE
 import IDR.Common.File (readOptionalFile, removeIfExists)
 import IDR.Envoy.Supervisor.Admin (Statistics)
 import IDR.Envoy.Supervisor.Applied
+import IDR.Envoy.Supervisor.Endpoints (prepareEndpoints, retireEndpoints)
 import IDR.Envoy.Supervisor.Runtime
 import IDR.Envoy.Supervisor.Signer qualified as Signer
 import System.Directory (createDirectoryIfMissing, doesPathExist)
@@ -56,8 +56,7 @@ resourcesOf file secrets names = do
 -- again: it may have refused it before. Its version is of exactly these
 -- resources, which the admin interface reports once Envoy has applied them.
 installResources :: [Value] -> FilePath -> IO ()
-installResources found target =
-  put (BL.toStrict (encode (object ["version_info" .= T.take 16 (sha256 (BL.toStrict (encode found))), "resources" .= found]))) target
+installResources found = put (discoveryResponse found)
 
 nameOf :: Value -> Maybe Text
 nameOf (Object resource) | Just (String name) <- KM.lookup "name" resource = Just name
@@ -110,6 +109,7 @@ install run@(Runtime root) directory before = do
         -- A new Envoy has only these; its start records them.
         removeIfExists accepted
         pure []
+  prepareEndpoints run (clusters ++ kept)
   installResources (clusters ++ kept) cds
   -- Route tables may use these from now on, also if a later step fails.
   wait [Clusters]
@@ -144,9 +144,10 @@ install run@(Runtime root) directory before = do
 -- Remembers the installed clusters once Envoy has applied them: a later
 -- deployment keeps those it removes until no route table uses them.
 accept :: Runtime -> IO ()
-accept (Runtime root) = do
+accept run@(Runtime root) = do
   installed <- BS.readFile (root </> "xds" </> "clusters" </> "cds.json")
   put installed (root </> "accepted-clusters.json")
+  retireEndpoints run
 
 -- A generation's discovery response, which has no version yet.
 newtype Unversioned = Unversioned [Value]

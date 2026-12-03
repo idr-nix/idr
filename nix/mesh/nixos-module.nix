@@ -47,7 +47,7 @@ top: {
   collect = name: service:
     lib.optionalAttrs ((service.idr or {}) ? mesh) {
       ${name} = {
-        inherit (service.idr.mesh) id etcd peers publish internet firewall nftables shared reloadOnShared ipv4Placeholder units weight leases metricsFile tls;
+        inherit (service.idr.mesh) id etcd peers publish internet firewall nftables shared reloadOnShared ipv4Placeholder units weight leases metricsFile tls healthChecks rolling;
         singleton = service.idr.mesh.singleton or {enable = false;};
       };
     }
@@ -151,6 +151,7 @@ in {
     (importApply ./agent.nix {inherit meshExe meshEtcd;})
     (importApply ./psk.nix {inherit meshExe meshServices;})
     (importApply ./metrics.nix {inherit meshExe meshServices;})
+    (importApply ./rolling.nix {inherit setupExe meshServices meshEtcd;})
   ];
 
   options.system.services = mkOption {
@@ -312,6 +313,7 @@ in {
               else (import ./singleton-rules.nix {inherit lib;}).hostTable name;
           }
           else null;
+        healthChecked = service.healthChecks != {} || service.rolling.enable;
       }) (lib.filterAttrs (name: _: config.systemd.services.${name}.enable) meshServices);
     };
     assertions = let

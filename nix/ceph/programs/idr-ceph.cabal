@@ -54,6 +54,7 @@ executable idr-ceph-node
     IDR.Ceph.Node.Roll
     IDR.Ceph.Node.Run
     IDR.Ceph.Node.Settings
+    IDR.Ceph.Node.Turn
     IDR.Ceph.Types
     MAlonzo.Code.Agda.Builtin.Bool
     MAlonzo.Code.Agda.Builtin.Equality

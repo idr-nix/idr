@@ -20,6 +20,7 @@ module IDR.Mesh.Identity
     lowerHex,
     servicePrefix,
     instanceKey,
+    membershipKey,
     meshAddress,
   )
 where
@@ -111,6 +112,11 @@ servicePrefix prefix service =
 instanceKey :: MeshPrefix -> ServiceId -> InstanceId -> Text
 instanceKey prefix service ident =
   servicePrefix prefix service <> "instances/" <> instanceIdText ident
+
+-- Updated with a managed registration's claim. A singleton observer can
+-- detect a member that joined and left between two fresh quorum reads.
+membershipKey :: MeshPrefix -> ServiceId -> Text
+membershipKey prefix service = servicePrefix prefix service <> "turns/membership"
 
 meshAddress :: MeshPrefix -> ServiceId -> InstanceId -> Text
 meshAddress prefix service ident =

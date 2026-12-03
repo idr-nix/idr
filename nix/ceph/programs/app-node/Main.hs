@@ -4,7 +4,7 @@ module Main (main) where
 import Control.Exception (SomeException, fromException, handle, throwIO)
 import GHC.IO.Encoding (mkTextEncoding, setFileSystemEncoding, setForeignEncoding, setLocaleEncoding)
 import IDR.Ceph.Node.Attach (attach, detach)
-import IDR.Ceph.Node.Roll (roll)
+import IDR.Ceph.Node.Roll (roll, stopRoll)
 import IDR.Ceph.Node.Run (await, awaitCurrent, daemon, ready, run, unlock)
 import IDR.Common.Log (describe)
 import System.Environment (getArgs)
@@ -17,13 +17,14 @@ main = reported $ do
     ["run", settings] -> run settings
     ["daemon", settings, kind, name, built, program] -> daemon settings kind name built program
     ["roll", settings] -> roll settings
+    ["stop-roll", settings] -> stopRoll settings
     ["unlock", settings, name] -> unlock settings name
     "ready" : conf : entity : filesystems -> ready conf entity filesystems
     "await" : static : file : program : rest -> await static file program rest
     ["wait", static, file] -> awaitCurrent static file
     ["attach", settings] -> attach settings
     ["detach", settings] -> detach settings
-    _ -> die "Usage: idr-ceph-node run SETTINGS | daemon SETTINGS KIND ID GENERATION PROGRAM | roll SETTINGS | unlock SETTINGS ID | ready CONF ENTITY FILESYSTEMS | attach SETTINGS | detach SETTINGS | await STATIC FILE PROGRAM ARGUMENTS | wait STATIC FILE"
+    _ -> die "Usage: idr-ceph-node run SETTINGS | daemon SETTINGS KIND ID GENERATION PROGRAM | roll SETTINGS | stop-roll SETTINGS | unlock SETTINGS ID | ready CONF ENTITY FILESYSTEMS | attach SETTINGS | detach SETTINGS | await STATIC FILE PROGRAM ARGUMENTS | wait STATIC FILE"
 
 -- A failure as its own message, without the backtrace that GHC attaches.
 reported :: IO () -> IO ()

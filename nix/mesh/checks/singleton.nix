@@ -45,8 +45,15 @@ top: {lib, ...}: {
               singleton = {
                 enable = true;
                 units = ["host-resource"];
-                readyFile = "/run/ready-for-election";
-                healthTimeoutSeconds = 5;
+                # Readiness from health checks includes the start of the unit.
+                healthTimeoutSeconds = 20;
+              };
+              # The election follows the workload's own health check.
+              healthChecks.election = {
+                exec = [(lib.getExe' pkgs.pkgsLinux.coreutils "test") "-e" "/run/ready-for-election"];
+                intervalSeconds = 1;
+                successThreshold = 1;
+                failureThreshold = 1;
               };
             };
             process.argv = [(lib.getExe' pkgs.pkgsLinux.coreutils "sleep") "infinity"];

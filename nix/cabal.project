@@ -5,6 +5,7 @@ packages:
   haskell/idr-common
   mesh
   mesh/ca
+  mesh/readiness
   ipsec/controller
   agentgateway/supervisor
   envoy/supervisor

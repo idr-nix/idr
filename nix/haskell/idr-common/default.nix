@@ -9,6 +9,8 @@
   crypton,
   crypton-x509,
   bytestring,
+  clock,
+  containers,
   directory,
   filepath,
   process,
@@ -23,7 +25,7 @@ mkDerivation {
     root = ./.;
     fileset = lib.fileset.unions [./src ./idr-common.cabal];
   };
-  libraryHaskellDepends = [aeson async base base64-bytestring bytestring crypton crypton-x509 directory filepath process random text unix];
+  libraryHaskellDepends = [aeson async base base64-bytestring bytestring clock containers crypton crypton-x509 directory filepath process random text unix];
   librarySystemDepends = [acl];
   doHaddock = false;
   enableLibraryProfiling = false;

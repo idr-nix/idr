@@ -45,7 +45,8 @@ data Service = Service
     reload :: Bool,
     weight :: Int,
     leases :: [Text],
-    singleton :: Maybe Singleton
+    singleton :: Maybe Singleton,
+    healthChecked :: Bool
   }
   deriving (Generic)
 
@@ -63,6 +64,7 @@ instance FromJSON Service where
       <*> o .:? "weight" .!= 1
       <*> o .:? "leases" .!= []
       <*> o .:? "singleton"
+      <*> o .:? "healthChecked" .!= False
 
 -- A single active replica, whose packet paths share a kernel-enforced
 -- deadline. Host IKE/ESP fencing is present only on tunnel gateways.

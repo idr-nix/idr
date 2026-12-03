@@ -47,12 +47,20 @@
   # which that peer's netd writes.
   routed = lib.mapAttrs (name: service:
     lib.concatMapAttrs (_: link:
-      lib.genAttrs link.reaches (route: {
+      lib.genAttrs link.reaches (route: let
+        # An apply from the previous router can finish after a route moves.
+        file = builtins.hashString "sha256" (builtins.toJSON [link.workload route]);
+      in {
         router = link.workload;
-        zone = "/run/idr-mesh-dns/zones/${services.${name}.hash}/routed-${route}.zone";
+        zone = "/run/idr-mesh-dns/zones/${services.${name}.hash}/routed-${file}.zone";
       }))
     service.links)
   meshServices;
+  balance = zone: ''
+    loadbalance weighted ${zone}.weights {
+      reload 1s
+    }
+  '';
   corefile = pkgs.writeText "idr-mesh-Corefile" (
     lib.concatStrings (lib.mapAttrsToList (name: service:
       ''
@@ -65,8 +73,7 @@
           file ${service.zone} mesh {
             reload 1s
           }
-          # A new order of a service's instances in each answer spreads clients.
-          loadbalance
+          ${balance service.zone}
         }
 
         # The names that the workload declares for its peers. Other names fall through
@@ -83,7 +90,7 @@
             reload 1s
             fallthrough
           }
-          loadbalance
+          ${balance service.namesZone}
           forward . [::1]:${toString refusingPort}
         }
       ''
@@ -97,7 +104,7 @@
             file ${through.zone} ${route}.mesh {
               reload 1s
             }
-            loadbalance
+            ${balance through.zone}
           }
         '')
         routed.${name}))
@@ -235,13 +242,19 @@ in {
     ];
 
     users.groups.${readerGroup} = {};
-    systemd.tmpfiles.rules = [
-      "d /run/nscd 0755 - - -"
-      "d /run/idr-mesh-dns 0750 root ${readerGroup} -"
-      # netd writes each workload's zone below from the peers it installed.
-      "d /run/idr-mesh-dns/zones 0750 root ${readerGroup} -"
-      "d /run/idr-mesh-resolv 0755 root root -"
-    ];
+    systemd.tmpfiles.rules =
+      [
+        "d /run/nscd 0755 - - -"
+        "d /run/idr-mesh-dns 0750 root ${readerGroup} -"
+        # netd writes each workload's zone below from the peers it installed.
+        "d /run/idr-mesh-dns/zones 0750 root ${readerGroup} -"
+        "d /run/idr-mesh-resolv 0755 root root -"
+      ]
+      ++ lib.concatLists (lib.mapAttrsToList (name: service:
+        # Empty weight files give equal odds until netd publishes the view.
+          map (zone: "f ${zone}.weights 0644 root root -")
+          ([service.zone service.namesZone] ++ map (r: r.zone) (lib.attrValues routed.${name})))
+      services);
     environment.etc =
       {
         "idr-mesh/dns.json".text = builtins.toJSON {

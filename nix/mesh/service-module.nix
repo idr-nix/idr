@@ -56,8 +56,14 @@ top: {
 in {
   _class = "service";
   key = toString ./service-module.nix;
+  imports = [
+    ./rolling-options.nix
+    (lib.modules.importApply ./readiness/workload.nix top)
+  ];
 
   options.idr.mesh = {
+    healthChecks = import ./readiness/options.nix lib;
+
     id = mkOption {
       type = types.strMatching serviceIdPattern;
       example = "222222222222";
@@ -297,7 +303,7 @@ in {
       readyFile = mkOption {
         type = types.nullOr (types.strMatching "/run/[^[:space:]]+");
         default = null;
-        description = "Readiness file maintained by the active service. If it stays absent for the health timeout, this machine fences the workload and yields to another candidate.";
+        description = "Readiness file maintained by the active service. If it stays absent for the health timeout, this machine fences the workload and yields to another candidate. Without it, failing idr.mesh.healthChecks do the same.";
       };
       readyMaxAgeSeconds = mkOption {
         type = types.nullOr types.ints.positive;
@@ -344,7 +350,8 @@ in {
       example = 4;
       description = ''
         This instance's capacity relative to the service's other instances,
-        for peers that balance load among them. Set it per machine.
+        for peers that balance load among them. Mesh DNS uses it to choose
+        the first address in an answer. Set it per machine.
       '';
     };
 
@@ -449,6 +456,11 @@ in {
         || cfg.singleton.outerAddresses == []
         || lib.all (peer: lib.any (local: (lib.hasInfix ":" local) == (lib.hasInfix ":" peer)) cfg.singleton.outerAddresses) cfg.singleton.outerPeers;
       message = "idr.mesh.singleton.outerAddresses must include an address of each family in outerPeers or be empty.";
+    }
+    {
+      # The election starts and stops a singleton.
+      assertion = !cfg.singleton.enable || (!cfg.rolling.enable && (cfg.healthChecks == {} || cfg.singleton.readyFile == null));
+      message = "A singleton mesh service is started and stopped by its election, so it cannot use rolling restarts. Its readiness comes from either idr.mesh.healthChecks or idr.mesh.singleton.readyFile, not both.";
     }
     {
       assertion = lib.all (id: builtins.match serviceIdPattern id != null) (lib.attrNames cfg.peers);

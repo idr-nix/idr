@@ -14,6 +14,7 @@ import IDR.Mesh.Identity (InstanceId, ServiceId)
 import IDR.Mesh.PSK.Secret (PskHash)
 import IDR.Mesh.PeerData (Advert)
 import IDR.Mesh.PublicKey (PublicKey)
+import IDR.Mesh.Readiness (Readiness)
 
 data Desired = Desired
   { -- The discovery snapshot this state derives from.
@@ -42,7 +43,9 @@ data Peer = Peer
     -- Set when this end initiates: the peer's first healthy address.
     endpoint :: Maybe Endpoint,
     -- The peer instance's relative capacity; 1 when absent.
-    weight :: Maybe Int
+    weight :: Maybe Int,
+    -- Missing in desired state written before workload health was supported.
+    readiness :: Maybe Readiness
   }
   deriving (Eq, Generic)
 

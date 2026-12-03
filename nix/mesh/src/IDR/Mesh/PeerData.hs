@@ -47,6 +47,7 @@ import IDR.Mesh.IP (maxPublicAddresses, parseIP)
 import IDR.Mesh.Identity
 import IDR.Mesh.PSK.Secret (PskHash)
 import IDR.Mesh.PublicKey
+import IDR.Mesh.Readiness qualified as R
 import System.FilePath (isAbsolute)
 
 retirementKey :: MeshPrefix -> ServiceId -> InstanceId -> PublicKey -> Text
@@ -164,7 +165,9 @@ data Peer = Peer
     -- the certificates in it that the instance relies on.
     peerReports :: Map Text (Set Text),
     -- The instance's relative capacity, for peers that balance load.
-    peerWeight :: Int
+    peerWeight :: Int,
+    peerHealthChecked :: Bool,
+    peerReadiness :: R.Readiness
   }
   deriving (Eq, Show)
 
@@ -200,7 +203,9 @@ instance ToJSON Peer where
         "registrationRevision" .= peerRevision p,
         "registrationPresent" .= peerPresent p,
         "reports" .= peerReports p,
-        "weight" .= peerWeight p
+        "weight" .= peerWeight p,
+        "healthChecked" .= peerHealthChecked p,
+        "readiness" .= peerReadiness p
       ]
 
 data Retirement = Retirement
@@ -280,7 +285,9 @@ parsePeer service ident address revision present o = do
       weight = case parseMaybe (.: "weight") o of
         Just w | w >= 1 && w <= 10000 -> w
         _ -> 1
-  pure (Peer service ident address key addresses port health (remoteAdverts o) revision present reports weight)
+  checked <- o .:? "healthChecked" .!= False
+  status <- o .:? "readiness" .!= if checked then R.unknown else R.ready
+  pure (Peer service ident address key addresses port health (remoteAdverts o) revision present reports weight checked status)
   where
     ipLiteral value = case parseIP (T.unpack value) of
       Just ip -> pure (T.pack (show ip))

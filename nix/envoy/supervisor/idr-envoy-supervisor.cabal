@@ -40,6 +40,7 @@ executable idr-envoy-supervisor
     IDR.Envoy.Supervisor.Admin
     IDR.Envoy.Supervisor.Applied
     IDR.Envoy.Supervisor.Commands
+    IDR.Envoy.Supervisor.Endpoints
     IDR.Envoy.Supervisor.Install
     IDR.Envoy.Supervisor.Run
     IDR.Envoy.Supervisor.Runtime
@@ -59,6 +60,7 @@ executable idr-envoy-supervisor
     , crypton
     , directory
     , grapesy
+    , hinotify
     , http-client
     , http-types
     , idr-envoy-sds-api

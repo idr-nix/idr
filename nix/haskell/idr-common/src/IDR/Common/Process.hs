@@ -12,14 +12,14 @@ module IDR.Common.Process
 where
 
 import Control.Concurrent.Async (wait, withAsync)
-import Control.Exception (bracket)
-import Control.Monad (unless)
+import Control.Exception (bracket, bracketOnError, finally, mask_)
+import Control.Monad (unless, void)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Maybe (catMaybes)
 import System.Exit (ExitCode (..))
 import System.IO (hClose)
-import System.IO.Error (catchIOError, isResourceVanishedError)
+import System.IO.Error (catchIOError, isDoesNotExistError, isResourceVanishedError)
 import System.Posix.Resource
 import System.Posix.Signals (sigKILL, signalProcess)
 import System.Process
@@ -30,16 +30,22 @@ data ChildStderr = InheritStderr | CloseStderr deriving (Eq)
 -- that stalled in NSS.
 readProcessBytes :: ChildStderr -> FilePath -> [String] -> IO (ExitCode, ByteString)
 readProcessBytes errors program args =
-  bracket (createProcess spec) kill $ \(_, out, _, child) -> do
+  bracketOnError (createProcess spec) abort $ \(_, out, _, child) -> do
     output <- maybe (fail ("No output pipe for " ++ program)) BS.hGetContents out
-    status <- waitForProcess child
+    -- The wait itself is interruptible. Once it reaps the child, let
+    -- process record the exit status before cancellation can run cleanup.
+    status <- mask_ (waitForProcess child)
     pure (status, output)
   where
-    -- A child that was already reaped has no PID left to signal.
-    kill (_, out, _, child) = do
-      getPid child >>= mapM_ (signalProcess sigKILL)
-      _ <- waitForProcess child
-      mapM_ hClose out
+    -- The caller is already unwinding. Preserve its exception even if a
+    -- child exited during cancellation or closing its output also fails.
+    abort (_, out, _, child) =
+      (killAndReap child `finally` mapM_ hClose out) `catchIOError` const (pure ())
+    killAndReap child = do
+      let kill pid = signalProcess sigKILL pid `catchIOError` \e ->
+            unless (isDoesNotExistError e) (ioError e)
+      getPid child >>= mapM_ kill
+      void (waitForProcess child)
     spec =
       (closed program args)
         { std_in = NoStream,

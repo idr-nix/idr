@@ -14,6 +14,7 @@ import Data.Text qualified as T
 import Data.Time.Clock.POSIX (getPOSIXTime, utcTimeToPOSIXSeconds)
 import GHC.Generics (Generic)
 import IDR.Common.Process (callChild, tryChild)
+import IDR.Common.Readiness qualified as Health
 import IDR.Common.State (Held (..), readHeld)
 import IDR.Mesh.Common (atomicWritePrivate, describe, encodeState, optionalFile, removeIfExists, trySync)
 import IDR.Mesh.Duration (bootMicros)
@@ -25,6 +26,7 @@ import IDR.Mesh.Netns qualified as Netns
 import System.Directory (getModificationTime)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
+import System.Posix.Files (readSymbolicLink)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
 
@@ -113,9 +115,21 @@ allStates acceptable units = do
 stopped :: [String] -> IO Bool
 stopped = allStates ["inactive", "failed"]
 
-healthy :: Inventory.Singleton -> IO Bool
-healthy cfg = case Inventory.readyFile cfg of
-  Nothing -> pure True
+-- The workload's readiness file, or else its own health checks, as they
+-- passed for its running invocation. systemd's link to that invocation is
+-- read, not asked for: each lease confirmation has to finish well within its
+-- deadline also while systemd is busy. A fresh report from that invocation
+-- means its process runs.
+healthy :: NS.Workload -> Inventory.Service -> Inventory.Singleton -> IO Bool
+healthy ns service cfg = case Inventory.readyFile cfg of
+  Nothing
+    | Inventory.healthChecked service -> do
+        let name = NS.serviceName ns
+        running <- optionalFile (readSymbolicLink ("/run/systemd/units/invocation:" ++ name ++ ".service"))
+        case running of
+          Just ident -> maybe False Health.ready <$> Health.readReadiness name (T.pack ident)
+          Nothing -> pure False
+    | otherwise -> pure True
   Just file -> do
     modified <- optionalFile (getModificationTime file)
     now <- getPOSIXTime
@@ -141,7 +155,7 @@ grant ns service cfg generation until' = do
       unless idle $ fail "Previous singleton services are still stopping"
   let active = previous >>= \p -> if epoch p == generation then Just p else Nothing
       healthyBefore = active >>= unhealthySince
-  ready <- healthy cfg
+  ready <- healthy ns service cfg
   let missing = if ready then Nothing else Just (fromMaybe now healthyBefore)
   when (any (\since -> now - since > Inventory.healthTimeoutSeconds cfg * 1000000) missing) $
     fail "Singleton service exceeded its readiness timeout"

@@ -17,26 +17,8 @@ top: {lib, ...}: {
       };
     };
     declaration = common.cluster probe;
-    # A setting of every daemon changes; the administrator's key and a
-    # manager's are rotated; an OSD is added.
-    changed = common.cluster (lib.recursiveUpdate probe {
-      idr.ceph = {
-        settings.global.osd_op_complaint_time = 31;
-        keys.admin = common.key "mirror-a";
-        cluster.auth = {
-          "mgr.a".key = common.key "mgr-c";
-          "osd.3".key = common.key "osd-3";
-        };
-      };
-    });
-    changedDaemons = lib.recursiveUpdate common.daemons {
-      beta.osd."3" = {
-        device = "/dev/vdc";
-        encryption.key = common.key "luks";
-      };
-    };
     # A service that writes to the cluster throughout.
-    writer = name: declared: {
+    writer = declared: {
       imports = [top.self.modules.service.mesh declared.idr.ceph.clients.probe.module common.manual];
       idr.mesh.id = "e5e5e5e5e5e5";
       process.argv = [
@@ -46,7 +28,8 @@ top: {lib, ...}: {
           while true; do
             count=$((count + 1))
             if timeout 20 rados --pool data put "probe-$((count % 8))" /etc/hostname 2>&1; then
-              echo "$count" > "$RUNTIME_DIRECTORY/written"
+              echo "$count" > "$RUNTIME_DIRECTORY/written.next"
+              mv "$RUNTIME_DIRECTORY/written.next" "$RUNTIME_DIRECTORY/written"
             else
               date +%s >> "$RUNTIME_DIRECTORY/failures"
             fi
@@ -60,80 +43,150 @@ top: {lib, ...}: {
         RuntimeDirectoryPreserve = true;
       };
     };
-  in {
-    checks.ceph-operations = pkgs.testers.runNixOSTest ({config, ...}: {
-      imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
-      name = "ceph-operations";
+    # Each deployment changes daemons on all three machines. Splitting the
+    # nine serial restarts leaves time for each cluster to boot and recover.
+    check = {
+      name,
+      restart,
+      changes,
+      daemons ? common.daemons,
+      script,
+    }: let
+      changed = common.cluster (lib.recursiveUpdate probe {
+        idr.ceph = changes // {settings = lib.genAttrs restart (_: {debug_ms = "1/5";});};
+      });
+    in
+      pkgs.testers.runNixOSTest {
+        imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
+        inherit name;
 
-      nodes =
-        lib.mapAttrs (name: local: {config, ...}: {
-          imports = [(common.machine name)];
-          system.services =
-            {ceph = common.service declaration local;}
-            // lib.optionalAttrs (name == "alpha") {probe = writer name config.system.services.ceph;};
-          specialisation.changed.configuration.system.services = lib.mkForce ({
-              ceph = common.service changed changedDaemons.${name};
-            }
-            // lib.optionalAttrs (name == "alpha") {probe = writer name config.specialisation.changed.configuration.system.services.ceph;});
-        })
-        common.daemons;
-
-      testScript =
-        common.script
-        + ''
-          import json
-
-          machines = [alpha, beta, gamma]
-          daemons = {"alpha": ["mon.a", "mgr.a", "mds.a", "osd.0"], "beta": ["mon.b", "mgr.b", "osd.1"], "gamma": ["mon.c", "osd.2"]}
-          by_name = {"alpha": alpha, "beta": beta, "gamma": gamma}
-
-          def generations():
-              return {
-                  daemon: by_name[machine].execute(f"cat /run/idr-ceph-ceph-{daemon}/generation")[1]
-                  for machine, local in daemons.items()
-                  for daemon in local
+        nodes =
+          lib.mapAttrs (name: local: {config, ...}: {
+            imports = [(common.machine name)];
+            system.services =
+              {ceph = common.service declaration local;}
+              // lib.optionalAttrs (name == "alpha") {probe = writer config.system.services.ceph;};
+            specialisation.changed.configuration.system.services = lib.mkForce ({
+                ceph = common.service changed daemons.${name};
               }
+              // lib.optionalAttrs (name == "alpha") {probe = writer config.specialisation.changed.configuration.system.services.ceph;});
+          })
+          common.daemons;
 
-          form_cluster((alpha, "probe"))
-          alpha.wait_until_succeeds(healthy, timeout=240)
-          started(alpha, "probe", 120)
-          alpha.wait_until_succeeds("test -s /run/probe/written", timeout=120)
-          # What it could not write while the cluster formed does not count.
-          alpha.succeed("rm -f /run/probe/failures")
-          before = generations()
-          old_admin = alpha.succeed(admin + "auth get-key client.admin")
-          old_manager = alpha.succeed(admin + "auth get-key mgr.a")
+        testScript =
+          common.script
+          + ''
+            machines = [alpha, beta, gamma]
+            daemons = {"alpha": ["mon.a", "mgr.a", "mds.a", "osd.0"], "beta": ["mon.b", "mgr.b", "osd.1"], "gamma": ["mon.c", "osd.2"]}
+            by_name = {"alpha": alpha, "beta": beta, "gamma": gamma}
 
-          with subtest("all machines take the change at once"):
-              for machine in machines:
-                  machine.succeed("systemd-run --unit=deploy /run/booted-system/specialisation/changed/bin/switch-to-configuration test")
-              for machine in machines:
-                  machine.wait_until_succeeds("systemctl show deploy.service --property=ActiveState --value | grep -E 'inactive|failed'", timeout=180)
-                  machine.succeed("test \"$(systemctl show deploy.service --property=Result --value)\" = success")
+            def generations():
+                return {
+                    daemon: by_name[machine].execute(f"cat /run/idr-ceph-ceph-{daemon}/generation 2>/dev/null")[1].strip()
+                    for machine, local in daemons.items()
+                    for daemon in local
+                }
 
-          with subtest("every daemon restarts with the change, one at a time"):
-              def restarted():
-                  now = generations()
-                  # A daemon that restarts has none for a moment.
-                  return all(now[daemon] not in ["", before[daemon]] for daemon in before)
-              retry(lambda _: restarted(), timeout_seconds=420)
-              # No two daemons were down together: the client wrote throughout.
-              alpha.fail("test -e /run/probe/failures")
-              alpha.succeed("test \"$(cat /run/probe/written)\" -gt 20")
-              alpha.wait_until_succeeds(healthy, timeout=240)
+            form_cluster((alpha, "probe"))
+            alpha.wait_until_succeeds(healthy, timeout=240)
+            # A new manager can still be opening authenticated connections
+            # when the monitors first report HEALTH_OK.
+            managers = admin + """mgr dump --format json | jq -e '.available and (([.active_name] + [.standbys[].name]) | sort == ["a", "b"])'"""
+            alpha.wait_until_succeeds(managers, timeout=120)
+            started(alpha, "probe", 120)
+            alpha.wait_until_succeeds("test -s /run/probe/written", timeout=120)
+            # What it could not write while the cluster formed does not count.
+            alpha.succeed("rm -f /run/probe/failures")
+            writes = int(alpha.succeed("cat /run/probe/written"))
+            before: dict[str, str] = {}
 
-          with subtest("rotated keys are the cluster's, and their daemons run with them"):
-              assert alpha.succeed(admin + "auth get-key client.admin") != old_admin
-              assert alpha.succeed(admin + "auth get-key mgr.a") != old_manager
-              alpha.wait_until_succeeds(admin + "mgr dump --format json | jq -e '([.active_name] + [.standbys[].name]) | sort == [\"a\", \"b\"]'", timeout=120)
+            def baseline(_):
+                before.update(generations())
+                return all(before.values())
 
-          with subtest("an OSD is added on an encrypted volume"):
-              alpha.wait_until_succeeds(admin + "osd dump --format json | jq -e '[.osds[] | select(.up == 1)] | length == 4'", timeout=240)
-              beta.succeed("cryptsetup status idr-ceph-ceph-osd-3 | grep -q 'type: *LUKS2'")
-              # The device holds nothing that tells what it is for.
-              beta.fail("ceph-bluestore-tool show-label --dev /dev/vdc")
-              print(json.dumps(generations()))
-        '';
-    });
+            retry(baseline, timeout_seconds=120)
+
+            def wait_for_roll():
+                affected = set(${builtins.toJSON restart})
+
+                def restarted(_):
+                    now = generations()
+                    return all(now[d] and now[d] != before[d] for d in affected)
+
+                retry(restarted, timeout_seconds=240)
+                for machine in machines:
+                    machine.wait_until_succeeds("test -z \"$(ls -A /var/lib/idr-ceph-roll-ceph)\"", timeout=90)
+                now = generations()
+                for daemon in before.keys() - affected:
+                    assert now[daemon] == before[daemon], daemon
+                alpha.wait_until_succeeds(healthy, timeout=240)
+          ''
+          + script
+          + ''
+            last = int(alpha.succeed("cat /run/probe/written"))
+            alpha.wait_until_succeeds(f"test \"$(cat /run/probe/written)\" -gt {max(writes, last, 20)}", timeout=30)
+            alpha.fail("test -e /run/probe/failures")
+          '';
+      };
+  in {
+    checks.ceph-operations = check {
+      name = "ceph-operations";
+      restart = ["mon.a" "mon.c" "mgr.a" "osd.1" "mds.a"];
+      changes = {
+        keys.admin = common.key "mirror-a";
+        cluster.auth."mgr.a".key = common.key "mgr-c";
+      };
+      script = ''
+        old_admin = alpha.succeed(admin + "auth get-key client.admin")
+        old_manager = alpha.succeed(admin + "auth get-key mgr.a")
+
+        with subtest("a held mesh turn lets deployment finish while changed Ceph daemons serve"):
+            turn = "/etc/idr-mesh/bin/idr-mesh turn"
+            gamma.wait_until_succeeds(f"{turn} acquire ceph test-ceph-maintenance", timeout=60)
+            switch("changed", [alpha, beta])
+            message = "grep -F 'Waiting for the mesh turn to restart'"
+            alpha.wait_until_succeeds(f"journalctl -u ceph-roll --no-pager | {message}", timeout=90)
+            pending = "cat /var/lib/idr-ceph-roll-ceph/*.json"
+            attempt = alpha.succeed(pending)
+            alpha.succeed("systemctl restart ceph-roll")
+            invocation = alpha.succeed("systemctl show ceph-roll -p InvocationID --value").strip()
+            alpha.wait_until_succeeds(f"journalctl _SYSTEMD_INVOCATION_ID={invocation} --no-pager | {message}", timeout=90)
+            resumed = alpha.succeed(pending)
+            assert resumed == attempt, f"{attempt} became {resumed}"
+            held = generations()
+            assert held == before, f"{before} became {held}"
+            gamma.succeed(f"{turn} release ceph test-ceph-maintenance")
+            switch("changed", [gamma])
+
+        wait_for_roll()
+
+        with subtest("rotated keys are the cluster's, and their daemons run with them"):
+            assert alpha.succeed(admin + "auth get-key client.admin") != old_admin
+            assert alpha.succeed(admin + "auth get-key mgr.a") != old_manager
+            alpha.wait_until_succeeds(managers, timeout=120)
+      '';
+    };
+
+    checks.ceph-osd-addition = check {
+      name = "ceph-osd-addition";
+      restart = ["mon.b" "mgr.b" "osd.0" "osd.2"];
+      changes.cluster.auth."osd.3".key = common.key "osd-3";
+      daemons = lib.recursiveUpdate common.daemons {
+        beta.osd."3" = {
+          device = "/dev/vdc";
+          encryption.key = common.key "luks";
+        };
+      };
+      script = ''
+        switch("changed")
+        wait_for_roll()
+
+        with subtest("an OSD is added on an encrypted volume"):
+            alpha.wait_until_succeeds(admin + "osd dump --format json | jq -e '[.osds[] | select(.up == 1)] | length == 4'", timeout=240)
+            beta.succeed("cryptsetup status idr-ceph-ceph-osd-3 | grep -q 'type: *LUKS2'")
+            # The device holds nothing that tells what it is for.
+            beta.fail("ceph-bluestore-tool show-label --dev /dev/vdc")
+      '';
+    };
   };
 }

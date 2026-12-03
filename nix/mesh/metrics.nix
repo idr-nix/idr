@@ -11,7 +11,7 @@
   cfg = config.idr.mesh;
   directory = cfg.metrics.textfileDirectory;
   # The metrics files of services that have one, by service.
-  files = lib.mapAttrs (_: service: service.metricsFile) (lib.filterAttrs (_: service: service.metricsFile != null) meshServices);
+  files = lib.mapAttrs (_: service: {source = service.metricsFile;}) (lib.filterAttrs (_: service: service.metricsFile != null) meshServices);
   copyFiles = pkgs.writers.writeNu "idr-mesh-service-metrics" ''
     # Copies each service's metrics file into the textfile directory, and
     # removes the copies of files that are gone or no longer declared. A
@@ -19,12 +19,12 @@
     # regular file is copied, never what a link leads to.
     def main [directory: string, files: string] {
       let wanted = $files | from json
-      for entry in ($wanted | transpose name source) {
+      for entry in ($wanted | transpose name spec) {
         let target = $directory | path join $"idr-service-($entry.name).prom"
         let copy = $"($target).new"
         rm --force $copy
-        if ($entry.source | path type) == "file" {
-          try { ^cp --no-dereference $entry.source $copy }
+        if ($entry.spec.source | path type) == "file" {
+          try { ^cp --no-dereference $entry.spec.source $copy }
         }
         if ($copy | path type) == "file" {
           ^chmod 0644 $copy

@@ -148,8 +148,8 @@ top: {lib, ...}: {
     appUac = pkgsLinux.writeText "app-uac.xml" appCalls;
     # The application's call in A-law, which the provider does not speak.
     appAlaw = pkgsLinux.writeText "app-alaw.xml" (builtins.replaceStrings ["RTP/AVP 0 101" "a=rtpmap:0 PCMU/8000"] ["RTP/AVP 8 101" "a=rtpmap:8 PCMA/8000"] appCalls);
-    # A provider that rings for 25 seconds before it answers, from behind NAT:
-    # its answer has a private Contact.
+    # A provider behind NAT. After sending Ringing it reads the test's FIFO,
+    # so the driver controls when its answer with a private Contact is sent.
     slowProvider = pkgsLinux.writeText "provider-slow.xml" (builtins.replaceStrings ["Contact: <sip:provider@[local_ip]:[local_port]>" ''<label id="answer" />''] [
       "Contact: <sip:provider@10.99.0.1:5070>"
       ''
@@ -167,7 +167,11 @@ top: {lib, ...}: {
             Content-Length: 0
           ]]>
         </send>
-        <pause milliseconds="25000" />
+        <nop>
+          <action>
+            <log message="[file name=/run/slow-provider-answer]" />
+          </action>
+        </nop>
       ''
     ] (builtins.readFile ./provider-uas.xml));
     # Whether a SIPp trace on stdin has a received message with both texts,
@@ -762,7 +766,9 @@ top: {lib, ...}: {
                 beta.succeed("journalctl -t kamailio | grep -B2 'src addr: 192.168.1.1:5092' | grep -q 'certificate verify failed'")
                 alpha.fail("grep -q INVITE /tmp/impostor.log")
                 leave("to-impostor")
-                alpha.succeed("systemctl stop secure impostor")
+                # Either one-call fixture may already have exited and been
+                # unloaded by systemd. Both must be stopped at this point.
+                alpha.succeed("systemctl stop secure impostor || ! systemctl is-active --quiet secure impostor")
                 # So does the gateway's registration.
                 alpha.succeed("grep -q 'REGISTER sip:' /tmp/secure-registrar.log")
                 beta.succeed("journalctl -t kamailio | grep -B2 'src addr: 192.168.1.1:5095' | grep -q 'certificate verify failed'")
@@ -833,21 +839,23 @@ top: {lib, ...}: {
                 # that it came from for its private Contact.
                 gateway = mesh_address(beta, "gateway", "${gatewayId}")
                 voice = mesh_address(alpha, "voice", "${voiceId}")
+                alpha.succeed("mkfifo /run/slow-provider-answer")
                 alpha.succeed(
                     "systemd-run --unit=slow ${sipp} -sf ${slowProvider} -i 192.168.1.1 -p 5070 -mi 192.168.1.1 -rtp_echo -m 1"
-                    + " -timeout 90 -timeout_error -trace_err -nostdin -trace_msg -message_file /tmp/slow.log"
+                    + " -timeout 120 -timeout_error -trace_err -trace_logs -nostdin -trace_msg -message_file /tmp/slow.log"
                 )
                 alpha.succeed(
                     f"systemd-run --unit=ringing nsenter --net=/run/idr-mesh-netns/voice/namespace ${sipp} -sf ${appAlaw} [{gateway}]:5060"
-                    + f" -s +15550103 -key domain provider.test -i {voice} -p 5091 -m 1 -d 6000 -timeout 60 -timeout_error -trace_err -nostdin"
+                    + f" -s +15550103 -key domain provider.test -i {voice} -p 5091 -m 1 -d 6000 -timeout 120 -timeout_error -trace_err -nostdin"
                     + " -trace_msg -message_file /tmp/ringing.log"
                 )
-                alpha.wait_until_succeeds("grep -q 'SIP/2.0 180 Ringing' /tmp/slow.log", timeout=30)
+                alpha.wait_until_succeeds("grep -q 'SIP/2.0 180 Ringing' /tmp/slow.log && grep -q 'SIP/2.0 180 Ringing' /tmp/ringing.log", timeout=30)
                 steps.append(replace("/run/booted-system/specialisation/banned/bin/switch-to-configuration test"))
                 beta.wait_until_succeeds(f"jq -e '(.content | length == 2) and any(.content[]; .state == \"draining\")' {generations}", timeout=60)
                 assert beta.succeed("systemctl show gateway --property=MainPID --value").strip() == supervisor
                 # Still ringing when the new one took over, and answered then.
                 alpha.fail("grep -q 'SIP/2.0 200 OK' /tmp/slow.log")
+                alpha.succeed("timeout 10 sh -c 'echo replaced > /run/slow-provider-answer'")
                 # The new one has the call's dialog, with the address that the
                 # answer came from for its private Contact, where pings go.
                 beta.wait_until_succeeds(rpc + "dlg.list | grep -q 'alias=192.168.1.1~5070~1'", timeout=45)

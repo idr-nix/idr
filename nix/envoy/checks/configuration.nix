@@ -24,6 +24,15 @@
     idr.mesh.id = "222222222222";
   };
   service = (machine {proxy = envoy proxy;}).system.services.proxy;
+  undeclaredUpstream =
+    (machine {
+      proxy = envoy {
+        idr.envoy.meshClusters.orders = {
+          peer = "333333333333";
+          port = 8080;
+        };
+      };
+    }).system.services.proxy;
   file = name: builtins.fromJSON (builtins.unsafeDiscardStringContext service.configData.${name}.source.text);
   failed = config: map (assertion: assertion.message) (lib.filter (assertion: !assertion.assertion) config.assertions);
   manager = {
@@ -1307,6 +1316,7 @@ in
   && lib.assertMsg (refused {} null && refused {} {} && refused domainMatch apiMatch) "An egress must identify services without a reachable HTTP chain, including when a more specific TCP chain takes all matching names and addresses."
   && lib.assertMsg (!(refused apiMatch domainMatch)) "An HTTP chain serving additional names and addresses remains a valid Coraza attachment."
   && lib.assertMsg (!(lib.elem "coraza" service.idr.mesh.units)) "A gateway without opted-in applications needs no processor."
+  && lib.assertMsg (lib.any (lib.hasInfix "meshClusters peer") (failed undeclaredUpstream)) "A mesh EDS cluster needs a declared peer."
   && lib.assertMsg (map (route: route.match.prefix) (lib.head hosts).routes == ["/a" "/b"]) "Routes that share a name must both stay."
   && lib.assertMsg (shadowedIngress false) "An opted-out application's winning route must not inherit the policy of a lower-priority application."
   && lib.assertMsg (shadowedIngress true) "A gateway role's winning route must not inherit the policy of an identical lower-priority application route."

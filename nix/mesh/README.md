@@ -80,7 +80,7 @@ Replicas share the service ID and peer declarations. To declare peering
 between replicas, add the service's own ID to `peers`.
 
 Use `333333333333.mesh` to connect to the [ports the peer opens](#firewall)
-to this service. A workload uses at most
+to this service. Mesh DNS records have a 5-second TTL. A workload uses at most
 4096 instances of each peer service; set `idr.mesh.peers.<id>.maxInstances` to
 change that.
 
@@ -99,8 +99,9 @@ idr.mesh.peers."333333333333" = {
 ```
 
 A leading `*.` covers the names below a domain that no other name matches. A
-name can belong to only one peer. The names resolve to IPv6 addresses. Changing
-them does not restart the workload.
+name can belong to only one peer. Exact names return IPv6 addresses directly.
+For a wildcard, an AAAA answer includes a CNAME to the peer's mesh name and
+its IPv6 addresses. Changing the names does not restart the workload.
 
 ### Shared values
 
@@ -384,18 +385,145 @@ These tables cover published ports and internet access. Accepted mesh packets
 still require a matching peer port or workload allow rule. Build checks lack
 workload interfaces. Use `iifname "idr-mesh"` instead of `iif`. Changes apply live.
 
+### Health checks and rolling restarts
+
+Health checks tell peers which instances of a service take new work. With
+rolling restarts, the replicas of a service restart one at a time. This
+example and the next show a [role](../../docs/mk-role.md) file; a `# ...`
+comment marks settings left out.
+
+```nix
+# nix/role/orders/nixos-module.nix
+top: {config, lib, ...}: let
+  roleName = "orders-${(lib.importJSON ./meta.json).id}";
+  cfg = config.idr.roles.${roleName};
+in {
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    system.services.orders = {
+      imports = [top.inputs.idr.modules.service.mesh];
+      # ... process, mesh ID and peers
+      idr.mesh.healthChecks.ready.http = {
+        port = 8080;
+        path = "/ready";
+      };
+      idr.mesh.rolling.enable = true;
+    };
+  };
+}
+```
+
+A check is one of `http`, `tcp`, `grpc`, `dns` or `exec`, a command that
+exits zero when the instance can take work. Checks run in the workload, the
+network ones against `::1` unless `host` names another address. Peers resolve
+the service's names to, and read under [`instances`](#workload-details), only
+the instances whose checks pass.
+
+With `idr.mesh.rolling.enable`, a restart of the unit, by a deployment or by
+`systemctl restart`, waits until every other replica of the service is ready.
+The instance then takes no new work for `drainSeconds` (35 by default) and
+restarts; the next replica follows once this one is ready again. Use the same
+checks and setting on every replica. The deployment that enables rolling
+restarts restarts running instances once without waiting for a turn; restart
+an instance that it only reloads yourself.
+
+The program must handle SIGTERM by finishing the work that it accepted and
+exiting, within its unit's `TimeoutStopSec`.
+
+A deployment waits for the restart, and fails if the workload gets no turn
+within `admissionTimeoutSeconds` (480 by default). Allow for that wait in the
+machine's [`activationTimeout`](../../docs/deployment.md#connection-settings-and-timeouts),
+or set `idr.mesh.rolling.wait = false`: the deployment then finishes at once
+and the restart follows, to the latest definition when several deployments
+follow each other. `idr-mesh status` shows under `rollout` whether a workload
+runs the deployed definition and serves (`current`), as a deployment pipeline
+can wait for, for each service that it deploys. Compare `desired` with the
+digest in the deployed system's profile, so that a later deployment that is
+current first does not count for it:
+
+```sh
+# $system is the store path of the deployed system.
+digest=$(jq -r .generation "$system/etc/idr-mesh/rolling/orders.json")
+idr-mesh status | jq -e --arg digest "$digest" '.workloads.orders.rollout | .desired == $digest and .current'
+```
+
+The metrics `idr_mesh_rollout_current` and `idr_mesh_rollout_info`, with both
+definitions' digests as labels `desired` and `running`, tell the same.
+
+### Several instances on one machine
+
+Declare the service under several names, as for a program that uses one CPU
+core:
+
+```nix
+# nix/role/orders/nixos-module.nix
+top: {config, lib, ...}: let
+  roleName = "orders-${(lib.importJSON ./meta.json).id}";
+  cfg = config.idr.roles.${roleName};
+  orders = {
+    imports = [top.inputs.idr.modules.service.mesh];
+    # ... process, mesh ID, peers and health checks
+    idr.mesh.rolling.enable = true;
+  };
+in {
+  key = toString ./nixos-module.nix;
+  # The generated enable option, with the number of instances beside it.
+  options.idr.roles.${roleName} = {
+    enable = lib.mkEnableOption "the orders role";
+    instances = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 1;
+      description = "Instances of orders on this machine.";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    system.services = lib.genAttrs (map (i: "orders-${toString i}") (lib.range 1 cfg.instances)) (_: orders);
+  };
+}
+```
+
+Each name runs an instance of the same service, with a mesh address and a
+network namespace of its own, so all listen on the same port. Peers balance
+their work over them as over replicas on other machines. With rolling
+restarts, they restart one at a time with the other replicas of the service;
+allow for every turn in `admissionTimeoutSeconds`. A published port belongs to
+one instance only. A service with a peer in another cluster runs a single
+instance on the machine. Give each instance its own `idr.mesh.metricsFile`,
+with a label that tells the instances apart on its series, and its own state
+and runtime directories, by its unit name.
+
 ### Workload details
 
 A workload reads each declared peer's instances, with their mesh addresses and
-weights, as `/run/idr-mesh/peers/<peer id>.json`:
+weights, as `/run/idr-mesh/peers/<peer id>.json`: under `instances` those that
+take new work, and under `members` all of them, with their state and
+[health checks](#health-checks-and-rolling-restarts):
 
 ```json
-{"version": 1, "instances": [{"address": "fdb4:cb46:ef1:3333:3333:3333:0:1", "weight": 4}]}
+{
+  "version": 1,
+  "instances": [{"address": "fdb4:cb46:0ef1:3333:3333:3333:0000:0001", "weight": 4}],
+  "members": [
+    {"address": "fdb4:cb46:0ef1:3333:3333:3333:0000:0001", "weight": 4, "state": "ready", "checks": {"ready": "pass"}},
+    {"address": "fdb4:cb46:0ef1:3333:3333:3333:0000:0002", "weight": 4, "state": "draining", "checks": {"ready": "pass"}}
+  ]
+}
 ```
 
-An instance's weight is its capacity relative to the service's other
-instances, for peers that balance load; set it per machine with
-`idr.mesh.weight` (default 1).
+Send new work to `instances`. Work that an instance has accepted stays with
+it while its state is `draining`. The other states are `ready`, `unready`
+and `unknown`.
+
+Set `idr.mesh.weight` per machine to publish its capacity relative to the
+service's other instances (default 1). Mesh DNS returns the eligible addresses and
+chooses the first AAAA record by weight. With weights 3 and 1, the heavier
+replica comes first in about three quarters of fresh answers. This applies to
+service IDs, declared DNS names and services reached through a linked peer.
+DNS preserves the integer ratio when its reduced weights fit in 1–255 and
+approximates it otherwise.
+Clients that cache answers or reuse connections can see a different traffic split.
 
 Further units of the service run in its workload when listed:
 
@@ -441,12 +569,14 @@ to stop. If a stop fails or takes longer, the old lease expires.
 To start and stop additional host services with the owner, list their names
 without `.service` in `idr.mesh.singleton.units`. Host resources outside
 the fenced packet paths need their own mechanism for enforcing ownership
-when a machine or stop hook stalls. For a health check, point
+when a machine or stop hook stalls. For a health check, declare
+[`idr.mesh.healthChecks`](#health-checks-and-rolling-restarts), or point
 `idr.mesh.singleton.readyFile` at a file the workload maintains under
 `/run`. Set `readyMaxAgeSeconds` for a file the workload refreshes. If the
-file stays missing or stale for `healthTimeoutSeconds` (45 by default),
-the owner yields. IPsec gateways also block IKE and ESP on their inactive
-public endpoints. [IPsec gateways](../ipsec/README.md)
+checks do not pass, or the file stays missing or stale, for
+`healthTimeoutSeconds` (45 by default), the owner yields. IPsec gateways
+also block IKE and ESP on their inactive public endpoints.
+[IPsec gateways](../ipsec/README.md)
 
 Check ownership with `systemctl is-active idr-mesh-active@<service>.target`.
 A standby keeps its namespace ready. To take a candidate out of rotation
@@ -492,6 +622,14 @@ Alert when, for several minutes:
   failed or keeps restarting; its journal says why.
 - `increase(idr_mesh_workload_restarts_total[15m]) > 0`: systemd restarted the
   workload after it exited, as after a crash.
+- `idr_mesh_workload_ready == 0`: the workload takes no new work, as when its
+  [health checks](#health-checks-and-rolling-restarts) fail or its restart
+  does not finish; `idr-mesh status` lists its `checks`.
+- `idr_mesh_roll_phase{phase="failed"} == 1`: the workload's last rolling
+  restart got no turn and was canceled, or its last stop went ahead without
+  one; `idr-mesh status` gives the reason under `roll`.
+- `idr_mesh_rollout_current == 0`, for longer than a rollout of the service
+  takes: the workload does not run its deployed definition, or does not serve.
 - `idr_mesh_unlisted > 0`: instances rely on none of the certificates of a
   shared value, such as an egress instance whose certificates applications
   reject, or an application that trusts none of them. `idr-mesh status` lists

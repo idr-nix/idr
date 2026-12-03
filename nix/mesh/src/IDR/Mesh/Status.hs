@@ -6,21 +6,23 @@
 -- needs root to read netd's state and to enter the workload namespaces.
 module IDR.Mesh.Status (printStatus, writeMetrics) where
 
+import Control.Exception (IOException, try)
+import Control.Monad (unless)
 import Data.Aeson
 import Data.Aeson.Types (Parser, parseMaybe)
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy.Char8 qualified as BLC
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, mapMaybe, maybeToList)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import GHC.Generics (Generic)
-import IDR.Common.Process (ChildStderr (CloseStderr), readProcessBytes)
+import IDR.Common.Readiness qualified as Health
 import IDR.Mesh.Addresses (addressesFile, addressesVersion)
-import IDR.Mesh.Common (atomicWriteWithMode, listIfPresent, readSaved, trySync)
+import IDR.Mesh.Common (atomicWriteWithMode, listIfPresent, readOptionalFile, readRegularFile, readSaved, trySync)
 import IDR.Mesh.Converge (defaultMaxInstances, snapshotDirectory)
 import IDR.Mesh.Firewall qualified as Firewall
 import IDR.Mesh.Instance (registeredDirectory, registeredVersion)
@@ -32,18 +34,24 @@ import IDR.Mesh.PeerData (InstanceId, ServiceId, instanceIdText, serviceIdText)
 import IDR.Mesh.Peers (snapshotVersion)
 import IDR.Mesh.Probe (Target, unhealthyFile, unhealthyVersion)
 import IDR.Mesh.Sharing (identityDirectory, proposalsDirectory)
+import IDR.Mesh.UnitState (UnitState (..), unitRunning, unitState)
 import IDR.Mesh.WireGuard qualified as WG
-import System.Exit (ExitCode (ExitSuccess))
 import System.FilePath ((<.>), (</>))
+import System.IO.Error (isDoesNotExistError)
 
 data Host = Host
   { publicAddresses :: Maybe [Text],
     unhealthyEndpoints :: [Target],
     workloads :: Map String Workload
   }
-  deriving (Generic)
 
-instance ToJSON Host
+instance ToJSON Host where
+  toJSON h =
+    object
+      [ "publicAddresses" .= publicAddresses h,
+        "unhealthyEndpoints" .= unhealthyEndpoints h,
+        "workloads" .= workloads h
+      ]
 
 data Workload = Workload
   { service :: ServiceId,
@@ -68,6 +76,15 @@ data Workload = Workload
     missingTrust :: Maybe [Text],
     -- Its unit runs, as systemd tells: not stopped, failed or restarting.
     active :: Maybe Bool,
+    invocation :: Maybe Text,
+    -- Only for a workload that has readiness checks. A missing or expired
+    -- report from a required checker makes the workload unready.
+    ready :: Maybe Bool,
+    checks :: Maybe (Map Text Text),
+    roll :: Maybe Roll,
+    -- With rolling restarts: whether the running invocation started with the
+    -- definition that the system now wants, and serves.
+    rollout :: Maybe Rollout,
     -- How often systemd restarted the unit after it exited, as after a crash.
     restarts :: Maybe Int,
     -- Only while the workload is up: its last reload failed, so it runs with
@@ -89,6 +106,45 @@ data Workload = Workload
 
 instance ToJSON Workload where
   toJSON = genericToJSON defaultOptions {fieldLabelModifier = filter (/= '\'')}
+
+-- The latest restart request. Keep its operation and reason in the
+-- JSON status and emit only the bounded phase as a metric label.
+data Roll = Roll {rollPhase :: Text, rollInvocation :: Text, rollDetail :: Value}
+
+instance FromJSON Roll where
+  parseJSON = withObject "mesh restart result" $ \o -> do
+    v <- o .: "version" :: Parser Int
+    p <- o .: "phase"
+    unless (v == 1 && p `elem` ["waiting", "draining", "starting", "ready", "failed"]) $ fail "Unknown mesh restart result"
+    Roll p <$> o .: "invocation" <*> pure (Object o)
+
+instance ToJSON Roll where
+  toJSON = rollDetail
+
+readRoll :: String -> IO (Maybe Roll)
+readRoll name = do
+  found <- trySync (readOptionalFile ("/run/idr-mesh-roll" </> name </> "result.json"))
+  pure (either (const Nothing) id found >>= decodeStrict')
+
+data Rollout = Rollout {wanted :: Maybe Text, running :: Maybe Text, current :: Bool}
+
+instance ToJSON Rollout where
+  toJSON r = object ["desired" .= wanted r, "running" .= running r, "current" .= current r]
+
+-- The definition in the system's rolling profile: Nothing without rolling
+-- restarts, Just Nothing when unreadable. A symlink into the system's /etc.
+readDesired :: String -> IO (Maybe (Maybe Text))
+readDesired name = do
+  profile <- try (readRegularFile ("/etc/idr-mesh/rolling" </> name <.> "json"))
+  pure $ case profile of
+    Left e | isDoesNotExistError (e :: IOException) -> Nothing
+    Left _ -> Just Nothing
+    Right bytes -> Just (decodeStrict' bytes >>= parseMaybe (withObject "rolling profile" (.: "generation")))
+
+-- The desired definition and the one that the running invocation started
+-- with, as its readiness report tells.
+rolloutOf :: Maybe Text -> Maybe Bool -> Maybe Text -> Rollout
+rolloutOf started ready desired = Rollout desired started (isJust desired && started == desired && ready == Just True)
 
 -- Discovered peer instances, by whether their registration is in etcd.
 data Peers = Peers {present :: Int, absent :: Int} deriving (Generic)
@@ -121,6 +177,8 @@ collect = do
 
 workload :: Integer -> String -> Inventory.Service -> IO Workload
 workload now name declared = do
+  -- Before the unit and its report, which are then at least as recent.
+  rolling <- readDesired name
   status <- readSaved Netd.statusVersion (Netd.statusFile name) :: IO (Maybe Netd.Status)
   registered <- readSaved registeredVersion (registeredDirectory </> name) :: IO (Maybe InstanceId)
   snapshot <- readSaved snapshotVersion (snapshotDirectory </> name <.> "json") :: IO (Maybe Value)
@@ -129,6 +187,10 @@ workload now name declared = do
   proposals <- if null (Inventory.shared declared) then pure Nothing else Just <$> waitingProposals name declared
   trusted <- if all null (Inventory.trust declared) then pure Nothing else Just <$> Shared.trustedFingerprints name declared
   unit <- unitState name
+  result <- readRoll name
+  health <- case (Inventory.healthChecked declared, unit >>= unitInvocation) of
+    (True, Just ident) -> Health.readReadiness name ident
+    _ -> pure Nothing
   link <- case (status, NS.parseService name) of
     -- The workload can go down while this reads its link.
     (Just _, Right ns) -> either (const Nothing) Just <$> trySync (WG.readInterface ns (Inventory.ipv6Prefix declared))
@@ -142,6 +204,16 @@ workload now name declared = do
       ignored = sum [max 0 (n - limit s) | (s, n) <- Map.toList counts]
       recent p = maybe False (\at -> now - at < recentSeconds) (WG.handshake p)
       linkPeers = Map.elems . WG.peers <$> link
+      withdrawing = case (result, unit >>= unitInvocation) of
+        (Just operation, Just ident) -> rollPhase operation `elem` ["draining", "starting"] && rollInvocation operation == ident
+        _ -> False
+      readiness =
+        if Inventory.healthChecked declared
+          then Just (not withdrawing && maybe False unitRunning unit && maybe False Health.ready health)
+          else Nothing
+  -- Also while a replacement waits for its checks, to tell which one that is.
+  let started = maybe False (\u -> unitRunning u || unitActive u == "activating") unit
+  let progress = rolloutOf (if started then health >>= Health.definition else Nothing) readiness <$> rolling
   pure
     Workload
       { service = Inventory.id declared,
@@ -156,7 +228,12 @@ workload now name declared = do
         deniedServices = snapshot >>= parseMaybe snapshotDenied,
         pendingProposals = proposals,
         missingTrust = Map.keys . Map.filter null <$> trusted,
-        active = (`elem` ["active", "reloading", "refreshing"]) . unitActive <$> unit,
+        active = unitRunning <$> unit,
+        invocation = unit >>= unitInvocation,
+        ready = readiness,
+        checks = Health.checks <$> health,
+        roll = result,
+        rollout = progress,
         restarts = unit >>= unitRestarts,
         reloadFailed = (/= "success") . unitReload <$> (unit <* status),
         firewallOutdated = Firewall.outdated <$> firewall,
@@ -189,22 +266,6 @@ waitingProposals name declared = do
   files <- listIfPresent (proposalsDirectory (identityDirectory name (Inventory.ipv6Prefix declared) (Inventory.id declared)))
   pure [value | value <- Inventory.shared declared, any ((`elem` files) . (T.unpack value <.>)) ["json", "taken"]]
 
--- What systemd tells of the workload's unit: its state, its automatic
--- restarts, and the result of its last reload, which systemd keeps until the
--- next reload or start. None when systemd does not tell.
-data UnitState = UnitState {unitActive :: BC.ByteString, unitRestarts :: Maybe Int, unitReload :: BC.ByteString}
-
-unitState :: String -> IO (Maybe UnitState)
-unitState name = do
-  (code, out) <- readProcessBytes CloseStderr "systemctl" ["show", "--property=ActiveState,NRestarts,ReloadResult", name ++ ".service"]
-  let fields = Map.fromList [(key, BC.drop 1 value) | line <- BC.lines out, let (key, value) = BC.break (== '=') line]
-      field key = Map.lookup (BC.pack key) fields
-  pure $ case (code, field "ActiveState", field "ReloadResult") of
-    (ExitSuccess, Just state, Just reload)
-      | not (BC.null state) ->
-          Just (UnitState state (field "NRestarts" >>= fmap fst . BC.readInt) reload)
-    _ -> Nothing
-
 printStatus :: IO ()
 printStatus = collect >>= BLC.putStrLn . encode
 
@@ -220,11 +281,21 @@ metrics host =
     [ family "idr_mesh_workload_up" "Whether netd has the workload's mesh namespace up." $
         each (\w -> [([], flag (up w))]),
       family "idr_mesh_workload_active" "Whether the workload's unit runs." $
-        each (\w -> [([], flag a) | Just a <- [active w]]),
+        each (\w -> [([], flag a) | a <- maybeToList (active w)]),
+      family "idr_mesh_workload_ready" "Whether the workload is ready to accept new work." $
+        each (\w -> [([], flag ok) | ok <- maybeToList (ready w)]),
       counter "idr_mesh_workload_restarts_total" "Restarts of the workload's unit after it exited, as after a crash." $
-        each (\w -> [([], n) | Just n <- [restarts w]]),
+        each (\w -> [([], n) | n <- maybeToList (restarts w)]),
       family "idr_mesh_workload_registered" "Whether the agent holds the workload's registration in etcd." $
-        each (\w -> [([], flag (maybe False (const True) (instance' w)))]),
+        each (\w -> [([], flag (isJust (instance' w)))]),
+      family "idr_mesh_roll_phase" "Latest phase of a coordinated restart." $
+        each (\w -> [([("phase", rollPhase result)], 1) | result <- maybeToList (roll w)]),
+      family "idr_mesh_rollout_current" "Whether the workload's running invocation started with the definition that the system wants, and serves." $
+        each (\w -> [([], flag (current r)) | r <- maybeToList (rollout w)]),
+      family "idr_mesh_rollout_info" "The digests of the definition that the system wants for the workload and of the one that its running invocation started with." $
+        each (\w -> [([("desired", fromMaybe "" (wanted r)), ("running", fromMaybe "" (running r))], 1) | r <- maybeToList (rollout w)]),
+      family "idr_mesh_readiness_check_pass" "Whether a workload's named readiness check passed." $
+        each (checkSamples . checks),
       family "idr_mesh_discovered_revision" "etcd revision of the workload's latest peer snapshot." $
         each (\w -> [([], fromInteger r) | Just r <- [discoveredRevision w]]),
       family "idr_mesh_applied_revision" "etcd revision of the desired state netd applied last." $
@@ -246,7 +317,7 @@ metrics host =
       family "idr_mesh_missing_trust" "Trusted peer values of which the workload's bundle holds no certificate." $
         each (\w -> [([], length m) | Just m <- [missingTrust w]]),
       family "idr_mesh_reload_failed" "Whether the up workload's last reload failed." $
-        each (\w -> [([], flag f) | Just f <- [reloadFailed w]]),
+        each (\w -> [([], flag f) | f <- maybeToList (reloadFailed w)]),
       family "idr_mesh_firewall_outdated" "Whether the up workload's firewall is not that of the configuration." $
         each (\w -> [([], flag f) | Just f <- [firewallOutdated w]]),
       counter "idr_mesh_firewall_refused_total" "New connections from the mesh that the workload's firewall refused since its rules last changed." $
@@ -266,6 +337,11 @@ metrics host =
       [ (("workload", T.pack name) : ("service", serviceIdText (service w)) : labels, value)
       | (name, w) <- Map.toList (workloads host),
         (labels, value) <- sample w
+      ]
+    checkSamples results =
+      [ ([("check", name)], flag (state == "pass"))
+      | byName <- maybeToList results,
+        (name, state) <- Map.toList byName
       ]
 
 family, counter :: String -> String -> [([(Text, Text)], Int)] -> String

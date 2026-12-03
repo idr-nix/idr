@@ -21,13 +21,14 @@ module IDR.Mesh.Etcd.Connection
     permissionDenied,
     withWatchProbe,
     expiredWatchReason,
+    withAddressRefresh,
     deadline,
     deadlineMicros,
   )
 where
 
-import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (Async, cancel, link, mapConcurrently_, waitAnySTM, withAsync)
+import Control.Concurrent (forkIO, threadDelay)
+import Control.Concurrent.Async (Async, async, cancel, link, mapConcurrently_, wait, waitAnySTM, withAsync)
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
   ( TVar,
@@ -48,9 +49,11 @@ import Control.Exception
     catch,
     fromException,
     mask,
+    mask_,
     onException,
     throwIO,
     toException,
+    try,
     tryJust,
   )
 import Control.Monad (forM_, forever, guard, join, mfilter, unless, void, when)
@@ -309,14 +312,16 @@ withAuthenticated limits route expected pinned login use =
     (winner, address, conn, (cluster, token)) <-
       deadline (commandSeconds limits) $
         selectAddress (commandSeconds limits) route pinned dial
-    losers <- filter ((/= winner) . fst) <$> readIORef opened
-    mapConcurrently_ (G.closeConnection . snd) losers
-    writeIORef opened [(winner, conn)]
+    -- selectAddress has joined every dial. A first close signals grapesy
+    -- without waiting, but a second close on the same connection blocks.
+    mask_ $ do
+      losers <- atomicModifyIORef' opened (partition ((== winner) . fst))
+      mapM_ (G.closeConnection . snd) losers
     credential <- newMVar token
     abandoned <- newIORef False
     use (Client conn route address cluster credential login limits abandoned)
   where
-    closeAll opened = readIORef opened >>= mapConcurrently_ (G.closeConnection . snd)
+    closeAll opened = readIORef opened >>= mapM_ (G.closeConnection . snd)
 
 -- getent supplies no TTL. Only a successful NSS answer grants another five
 -- seconds of fallback during resolver trouble. Concurrent lookups can finish
@@ -418,20 +423,27 @@ selectAddress seconds route pinned dial
 -- first. If it stalls, a recent answer can still renew a lease. With no usable
 -- answer, the action waits for the lookup itself.
 withResolver :: Endpoint -> IO a -> IO a
-withResolver route action = do
+withResolver route action = withAddressRefresh (refreshAddresses route) $ \first -> do
+  initial <- timeout 250000 first
+  now <- getMonotonicTimeNSec
+  available <- readTVarIO (knownAddresses route)
+  case initial of
+    Just (Left err) | not (maybe False (validAt now) available) -> throwIO err
+    _ -> action
+
+-- A cancelled NSS lookup may report a pipe or process cleanup error.
+-- Only the lookup runs in that child. Cancelling the loop while it waits
+-- joins the child once, even if the child turns cancellation into an IOError.
+withAddressRefresh :: IO () -> (IO (Either IOError ()) -> IO a) -> IO a
+withAddressRefresh lookupAddresses use = do
   first <- newEmptyMVar
   let refresh = forever $ do
-        outcome <- tryIOError (refreshAddresses route)
+        outcome <- withAsync lookupAddresses (tryIOError . wait)
         void $ tryPutMVar first outcome
         threadDelay 500000
   withAsync refresh $ \resolver -> do
     link resolver
-    initial <- timeout 250000 (readMVar first)
-    now <- getMonotonicTimeNSec
-    available <- readTVarIO (knownAddresses route)
-    case initial of
-      Just (Left err) | not (maybe False (validAt now) available) -> throwIO err
-      _ -> action
+    use (readMVar first)
 
 -- The pinned address, or every advertised one with the preferred one first.
 candidatesFor :: Maybe String -> DnsAnswer -> Either GrpcException (NonEmpty String)
@@ -516,7 +528,7 @@ unaryRPC ::
   (SupportsClientRpc rpc, RequestMetadata rpc ~ Token) =>
   IO () -> G.Connection -> Int -> Token -> Proxy rpc -> Input rpc -> IO (Output rpc)
 unaryRPC beforeSend conn seconds token method input =
-  G.withRPC conn params method $ \call -> do
+  apart (G.withRPC conn params method) $ \call -> do
     beforeSend
     G.sendFinalInput call input
     fst <$> G.recvFinalOutput call
@@ -637,4 +649,25 @@ stream client method use =
           | selectedAddress client == selectedAddress streamClient = PrimaryProbe client
           | otherwise = PinnedProbe streamClient
         params = def {G.callRequestMetadata = WithRequireLeader token}
-    G.withRPC (connection streamClient) params method (use probe)
+    apart (G.withRPC (connection streamClient) params method) (use probe)
+
+-- Leaving G.withRPC can wait without bound on a connection that makes no
+-- progress, as when etcd's proxy took a request right after a machine
+-- started and never answered it. It would hold its caller past any deadline
+-- or cancellation, without an error to log: a registration, for one, would
+-- never be written. The call runs in a thread of its own. Its caller gets the
+-- body's outcome before the call is released, and a caller that gives up
+-- leaves the call behind. Its connection is then abandoned (see `guarded`).
+apart :: ((call -> IO a) -> IO a) -> (call -> IO a) -> IO a
+apart within body = mask $ \restore -> do
+  outcome <- newEmptyMVar
+  worker <-
+    async $
+      void
+        ( within $ \call -> do
+            result <- try (restore (body call))
+            putMVar outcome result
+            either (throwIO @SomeException) pure result
+        )
+        `catch` \(err :: SomeException) -> void (tryPutMVar outcome (Left err))
+  restore (takeMVar outcome >>= either throwIO pure) `onException` forkIO (cancel worker)

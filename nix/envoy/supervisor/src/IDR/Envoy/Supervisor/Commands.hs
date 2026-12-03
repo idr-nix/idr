@@ -29,6 +29,7 @@ import IDR.Common.Log (logLine, trySync)
 import IDR.Common.Process (callChild)
 import IDR.Envoy.Supervisor.Admin (Method (..), admin)
 import IDR.Envoy.Supervisor.Applied (applied, baseline, everything)
+import IDR.Envoy.Supervisor.Endpoints (resetEndpoints)
 import IDR.Envoy.Supervisor.Install (accept, install)
 import IDR.Envoy.Supervisor.Run (Outcome (..), Request (..))
 import IDR.Envoy.Supervisor.Runtime
@@ -49,6 +50,7 @@ prepare run@(Runtime root) directory = do
   -- A runtime directory kept across restarts still holds the previous run's
   -- state, which no longer applies.
   forM_ ["stuck", "requested", "outcome", "current"] $ \file -> removeIfExists (root </> file)
+  resetEndpoints run
   validate directory
   install run directory Nothing
 

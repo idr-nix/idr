@@ -18,8 +18,9 @@
     pg_autoscale_mode = "off";
   };
 
-  # The cluster's declaration, with what a check changes in it.
-  cluster = changes:
+  # Gateway checks use the monitors and OSDs without waiting for unrelated
+  # filesystems, block images and their client's credentials to converge.
+  gatewayCluster = changes:
     lib.recursiveUpdate {
       idr.mesh.id = meshId;
       idr.ceph = {
@@ -44,6 +45,16 @@
           };
           config.global.osd_pool_default_size = 2;
           config.mon.mon_warn_on_insecure_global_id_reclaim_allowed = false;
+        };
+      };
+    }
+    changes;
+
+  # The full storage fixture used by the other cluster checks.
+  cluster = changes:
+    lib.recursiveUpdate (gatewayCluster {
+      idr.ceph = {
+        cluster = {
           pools = {
             data = {
               application.rados = {};
@@ -77,7 +88,7 @@
           };
         };
       };
-    }
+    })
     changes;
 
   # Each machine's daemons.

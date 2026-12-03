@@ -8,3 +8,5 @@ cradle:
       component: "exe:idr-mesh"
     - path: "mesh/ca"
       component: "exe:idr-mesh-ca"
+    - path: "mesh/readiness"
+      component: "exe:idr-mesh-readiness"

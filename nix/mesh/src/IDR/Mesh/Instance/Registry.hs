@@ -20,6 +20,7 @@ import IDR.Mesh.Common (describe, durableWrite, encodeState, logLine)
 import IDR.Mesh.Duration (Seconds, secondsValue)
 import IDR.Mesh.Etcd qualified as E
 import IDR.Mesh.Etcd.Effect
+import IDR.Mesh.Identity (membershipKey)
 import IDR.Mesh.Instance.Journal
 import IDR.Mesh.PeerData qualified as Peer
 import System.Random (randomRIO)
@@ -111,10 +112,17 @@ claim leaseTTL journal idFile singleton identity value checkSelection = do
       liftIO (remember journal cluster attempt)
       lease' <- grant (secondsValue leaseTTL)
       liftIO checkSelection `onException` revoke lease'
+      let managed = case decodeStrict' value of
+            Just fields -> KM.lookup "healthChecked" fields == Just (toJSON True)
+            Nothing -> False
+          membership = membershipKey (meshPrefix attempt) (serviceId attempt)
       result <-
         transaction
           ([unchanged key observed, unchangedEntry marker retired] ++ [E.Missing owner | singleton])
-          ([E.Put key value (Just (E.leaseId lease')), E.Delete marker] ++ [E.Put owner (BL.toStrict (encode (publicKey attempt))) (Just (E.leaseId lease')) | singleton])
+          ( [E.Put key value (Just (E.leaseId lease')), E.Delete marker]
+              ++ [E.Put owner (BL.toStrict (encode (publicKey attempt))) (Just (E.leaseId lease')) | singleton]
+              ++ [E.Put membership "" (Just (E.leaseId lease')) | managed]
+          )
       case result of
         Just revision -> do
           -- The retirement lease held only the marker this claim deleted.

@@ -74,6 +74,7 @@ import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.Netd (Request (Prepare, Started), appliedDirectory, requestWithin)
 import IDR.Mesh.Netd qualified as Netd
 import IDR.Mesh.PeerData (MeshPrefix, ServiceId, serviceIdText)
+import IDR.Mesh.Readiness qualified as R
 import IDR.Mesh.Sharing
 import System.Directory (createDirectory, doesDirectoryExist, doesFileExist, removePathForcibly)
 import System.Exit (ExitCode (ExitSuccess))
@@ -475,7 +476,7 @@ describeAtStart name service = do
   forM_ (Set.toList (Inventory.peers service)) $ \peer -> do
     let path = peersDirectory directory </> peerFile peer
     present <- doesFileExist path
-    unless present $ replace 0o644 path (BL.toStrict (encode (object ["version" .= fileVersion, "instances" .= ([] :: [Value])])))
+    unless present $ replace 0o644 path (BL.toStrict (encode (object ["version" .= fileVersion, "instances" .= ([] :: [Value]), "members" .= ([] :: [Value])])))
   forM_ (Inventory.leases service) $ \lease -> do
     let path = leasesDirectory directory </> leaseFile lease
     present <- doesFileExist path
@@ -487,16 +488,16 @@ describeAtStart name service = do
 -- Writes where the workload reads them the instances of each peer service it
 -- declares, with their weights, and the host's public addresses. Files of
 -- peers it no longer declares go.
-describePeers :: String -> Inventory.Service -> [(ServiceId, Text)] -> Map Text Int -> [Text] -> IO ()
-describePeers name service installed weights public = do
+describePeers :: String -> Inventory.Service -> [(ServiceId, Text)] -> Map Text Int -> Map Text R.Readiness -> [Text] -> IO ()
+describePeers name service installed weights readiness public = do
   let directory = home name service
       peers = peersDirectory directory
       -- Peers in other clusters, reached over links, are installed but not
       -- in the inventory's peers.
       declared = Set.toList (Set.union (Inventory.peers service) (Set.fromList (map fst installed)))
       file = peerFile
-      instancesOf peer =
-        [ object ["address" .= address, "weight" .= Map.findWithDefault 1 address weights]
+      entries peer =
+        [ (["address" .= address, "weight" .= Map.findWithDefault 1 address weights], Map.findWithDefault R.ready address readiness)
         | (owner, address) <- installed,
           owner == peer
         ]
@@ -506,8 +507,11 @@ describePeers name service installed weights public = do
   unless prepared $ void (ensure name service)
   makeDirectory peers 0o755 0
   makeDirectory (hostDirectory directory) 0o755 0
-  forM_ declared $ \peer ->
-    replace 0o644 (peers </> file peer) (BL.toStrict (encode (object ["version" .= fileVersion, "instances" .= instancesOf peer])))
+  forM_ declared $ \peer -> do
+    let listed = entries peer
+        instances = [object entry | (entry, h) <- listed, R.eligible h]
+        members = [object (entry ++ ["state" .= R.state h, "checks" .= R.checks h]) | (entry, h) <- listed]
+    replace 0o644 (peers </> file peer) (BL.toStrict (encode (object ["version" .= fileVersion, "instances" .= instances, "members" .= members])))
   entries <- listIfPresent peers
   forM_ entries $ \entry ->
     unless (entry `elem` map file declared) $ removeIfExists (peers </> entry)

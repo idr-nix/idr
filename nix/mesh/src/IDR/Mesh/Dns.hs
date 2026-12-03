@@ -5,12 +5,13 @@
 module IDR.Mesh.Dns (writeZone, writeNames, writeRouted, validDnsAddress) where
 
 import Control.Monad (unless, when)
-import Data.Set qualified as Set
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import IDR.Mesh.Common
-import IDR.Mesh.PeerData
+import IDR.Mesh.Identity (ServiceId, lowerHex, serviceIdText)
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath (isAbsolute, takeDirectory)
 import System.Posix.Files (setFileMode)
@@ -27,19 +28,38 @@ soaPrefix origin = origin <> " IN SOA ns.mesh. hostmaster.mesh. "
 soaSuffix :: Text
 soaSuffix = " 30 30 3600 30"
 
-renderZone :: Text -> Text -> [(Text, Text)] -> Integer -> Text
-renderZone origin nameserver records serial =
+type AddressWeights = Map Text Int
+
+renderZone :: Text -> Text -> Map Text AddressWeights -> Map Text Text -> Integer -> Text
+renderZone origin nameserver records aliases serial =
   T.unlines $
     [ "$ORIGIN " <> origin,
-      "$TTL 30",
+      "$TTL 5",
       soaPrefix origin <> T.pack (show serial) <> soaSuffix,
       origin <> " IN NS " <> host,
       host <> " IN AAAA " <> nameserver
     ]
-      ++ [name <> " IN AAAA " <> address | (name, address) <- records]
+      ++ [name <> " IN AAAA " <> address | (name, addresses) <- Map.toList records, address <- Map.keys addresses]
+      ++ [name <> " IN CNAME " <> target | (name, target) <- Map.toList aliases]
   where
     -- The nameserver's name lies in the zone.
     host = if origin == "." then "ns.mesh." else "ns." <> origin
+
+-- CoreDNS accepts weights 1..255 and gives unlisted addresses weight 1.
+-- Reduce each answer's ratio exactly when possible; otherwise round to
+-- the nearest representable weight while keeping every address selectable.
+renderWeights :: Map Text AddressWeights -> Text
+renderWeights = T.unlines . concatMap domain . Map.toList
+  where
+    domain (name, addresses) =
+      let capacity = Map.map (\w -> if w >= 1 && w <= 10000 then w else 1) addresses
+          divisor = Map.foldl' gcd 0 capacity
+          largest = Map.foldl' max 1 capacity
+          scale w
+            | largest <= 255 * divisor = w `div` divisor
+            | otherwise = max 1 ((255 * w + largest `div` 2) `div` largest)
+          entries = [ip <> " " <> T.pack (show n) | (ip, w) <- Map.toList capacity, let n = scale w, n /= 1]
+       in if null entries then [] else name : entries
 
 zoneSerial :: Text -> Text -> Either String Integer
 zoneSerial origin content =
@@ -54,35 +74,50 @@ zoneSerial origin content =
 
 -- Only the DNS readers group can enter the parent of the zone directories, so
 -- the zone itself can be readable by everyone who gets there.
-writeZoneFile :: Text -> Text -> FilePath -> [(Text, Text)] -> IO ()
-writeZoneFile origin nameserver output records = do
+writeZoneFile :: Text -> Text -> FilePath -> Map Text AddressWeights -> Map Text Text -> IO ()
+writeZoneFile origin nameserver output records aliases = do
   unless (validDnsAddress nameserver) $ fail "Mesh DNS nameserver must be a full lowercase IPv6 ULA"
   unless (isAbsolute output) $ fail "Mesh DNS zone path must be absolute"
   createDirectoryIfMissing False (takeDirectory output)
   setFileMode (takeDirectory output) 0o755
   previous <- readOptionalFile output >>= traverse (either (fail . show) pure . TE.decodeUtf8')
   serial <- either fail pure $ maybe (Right 1) (zoneSerial origin) previous
-  let render = renderZone origin nameserver (Set.toList (Set.fromList records))
+  let render = renderZone origin nameserver records aliases
       next
         | previous == Nothing || serial == 4294967295 = 1
         | otherwise = serial + 1
+      weightFile = output ++ ".weights"
+      weights = TE.encodeUtf8 (renderWeights records)
+  oldWeights <- readOptionalFile weightFile
+  when (oldWeights /= Just weights) $ atomicWriteWithMode 0o644 weightFile weights
   when (previous /= Just (render serial)) $
     atomicWriteWithMode 0o644 output (TE.encodeUtf8 (render next))
 
-writeZone :: Text -> FilePath -> [(ServiceId, Text)] -> IO ()
-writeZone nameserver output records =
-  writeZoneFile "mesh." nameserver output [(serviceIdText service <> ".mesh.", address) | (service, address) <- records]
+meshName :: ServiceId -> Text
+meshName service = serviceIdText service <> ".mesh."
+
+writeZone :: Text -> FilePath -> Map ServiceId AddressWeights -> IO ()
+writeZone nameserver output peers =
+  writeZoneFile "mesh." nameserver output (Map.mapKeys meshName peers) Map.empty
 
 -- The names the workload resolves to its installed peers, each with a peer's
 -- mesh address.
-writeNames :: Text -> FilePath -> [(Text, Text)] -> IO ()
-writeNames nameserver output records =
-  writeZoneFile "." nameserver output [(name <> ".", address) | (name, address) <- records]
+writeNames :: Text -> FilePath -> [(Text, ServiceId)] -> Map ServiceId AddressWeights -> IO ()
+writeNames nameserver output names peers =
+  writeZoneFile "." nameserver output records aliases
+  where
+    available = [(name <> ".", meshName service, addresses) | (name, service) <- names, Just addresses <- [Map.lookup service peers]]
+    -- CoreDNS matches weights against the owner of the AAAA record. Wildcard
+    -- answers acquire the query's name, so point them at a fixed owner and
+    -- include its addresses in this view to answer in one lookup.
+    wildcard = T.isPrefixOf "*."
+    records = Map.fromList [(if wildcard name then target else name, addresses) | (name, target, addresses) <- available]
+    aliases = Map.fromList [(name, target) | (name, target, _) <- available, wildcard name]
 
 -- The instances of a peer service that a linked workload forwards, in the
 -- zone of the service's name in a view that reaches it through that workload.
-writeRouted :: Text -> FilePath -> ServiceId -> [Text] -> IO ()
+writeRouted :: Text -> FilePath -> ServiceId -> AddressWeights -> IO ()
 writeRouted nameserver output service addresses =
-  writeZoneFile origin nameserver output [(origin, address) | address <- addresses]
+  writeZoneFile origin nameserver output (Map.singleton origin addresses) Map.empty
   where
-    origin = serviceIdText service <> ".mesh."
+    origin = meshName service

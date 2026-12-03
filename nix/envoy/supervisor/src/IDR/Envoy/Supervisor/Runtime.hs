@@ -23,6 +23,7 @@ module IDR.Envoy.Supervisor.Runtime
     put,
     replace,
     sha256,
+    discoveryResponse,
     fingerprint,
     Staged (..),
     now,
@@ -32,11 +33,12 @@ where
 
 import Control.Monad (unless)
 import Crypto.Hash (Digest, SHA256, hash)
-import Data.Aeson (FromJSON (..), eitherDecodeStrict', withObject, withText, (.:))
+import Data.Aeson (FromJSON (..), Value, eitherDecodeStrict', encode, object, withObject, withText, (.:), (.=))
 import Data.Bits ((.&.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
+import Data.ByteString.Lazy qualified as BL
 import Data.List (isPrefixOf, sort)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -106,6 +108,11 @@ replace from target = do
 
 sha256 :: ByteString -> Text
 sha256 content = T.pack (show (hash content :: Digest SHA256))
+
+-- The version identifies exactly the resources Envoy reads.
+discoveryResponse :: [Value] -> ByteString
+discoveryResponse resources =
+  BL.toStrict (encode (object ["version_info" .= T.take 16 (sha256 (BL.toStrict (encode resources))), "resources" .= resources]))
 
 data Staged = Staged | Installed
 

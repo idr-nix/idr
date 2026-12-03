@@ -41,8 +41,9 @@ top: {config, ...}: {
   imports = [top.inputs.idr.modules.service.envoy-gateways];
   idr.envoy.gateways = {
     public = {
-      ingress.envoy.resources = {
-        routes = [{
+      ingress.envoy = {
+        meshClusters.worker = {peer = config.idr.mesh.id; port = 8080;};
+        resources.routes = [{
           name = config.idr.envoy.gateways.public.ingress.routes;
           virtual_hosts = [{
             name = "worker";
@@ -50,7 +51,6 @@ top: {config, ...}: {
             routes = [{match.prefix = "/"; route.cluster = "worker";}];
           }];
         }];
-        # ... the cluster worker, which leads to this service
       };
       egress = {
         listeners = [];
@@ -1002,6 +1002,44 @@ route table.
   configuration, as in the [API key example](#add-an-api-key-at-the-egress).
 - In the **gateway's own Envoy configuration**, use its local
   `config.idr.secrets.<name>` directly in data source fields.
+
+### Mesh clusters
+
+To forward requests to a service on the mesh, declare a cluster in
+`idr.envoy.meshClusters`: its name, the peer's mesh ID and the port that the
+peer serves.
+
+```nix
+# nix/role/proxy/nixos-module.nix
+top: {config, lib, ...}: let
+  roleName = "proxy-${(lib.importJSON ./meta.json).id}";
+  cfg = config.idr.roles.${roleName};
+in {
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    system.services.proxy = {
+      imports = [top.inputs.idr.modules.service.envoy];
+      # ... mesh ID, listeners and a route to the cluster orders
+      idr.mesh.peers."d4d4d4d4d4d4".psk = {sopsFile = ./orders-psk.enc.json; key = "psk";};
+      idr.envoy.meshClusters.orders = {
+        peer = "d4d4d4d4d4d4";
+        port = 8080;
+      };
+    };
+  };
+}
+```
+
+Envoy balances the cluster's requests over the peer's instances by their
+[weights](../mesh/README.md#workload-details), and sends new requests only to
+the instances that take new work, as their
+[health checks](../mesh/README.md#health-checks-and-rolling-restarts) tell.
+While none does, requests to the cluster fail with status 503. Set other
+fields of the cluster, such as upstream TLS, in `idr.envoy.resources.clusters`
+under the same name. An application behind an ingress declares the cluster
+that leads to it in the gateway entry's `ingress.envoy.meshClusters`, with
+`config.idr.mesh.id` as the peer.
 
 ### Metrics
 

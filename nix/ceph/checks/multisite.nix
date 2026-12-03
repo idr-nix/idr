@@ -24,7 +24,7 @@ top: {lib, ...}: {
       mon = "allow rw";
       osd = "allow rwx";
     };
-    first = common.cluster {
+    first = common.gatewayCluster {
       idr.ceph = {
         settings.client = sync;
         clients.rgw-a = {
@@ -185,10 +185,10 @@ top: {lib, ...}: {
 
           with subtest("users and objects of the master zone reach the other zone"):
               started(alpha, "s3a", 180)
-              started(gamma, "s3b", 180)
-              gamma.wait_until_succeeds(other + "user info --uid reports | jq -e '.keys[0].access_key == \"${accessKey}\"'", timeout=240)
               alpha.wait_until_succeeds(s3(alpha, "s3a", "/orders", "-X PUT"), timeout=120)
               alpha.succeed(s3(alpha, "s3a", "/orders/first", "-T /etc/hostname"))
+              started(gamma, "s3b", 180)
+              gamma.wait_until_succeeds(other + "user info --uid reports | jq -e '.keys[0].access_key == \"${accessKey}\"'", timeout=240)
               gamma.wait_until_succeeds(s3(gamma, "s3b", "/orders/first") + " | grep alpha", timeout=240)
         '';
     };

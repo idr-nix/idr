@@ -22,6 +22,7 @@ import Data.Text.Encoding qualified as TE
 import IDR.Common.File (readOptionalFile)
 import IDR.Common.Log (describe, logLine, trySync)
 import IDR.Envoy.Supervisor.Admin (serving)
+import IDR.Envoy.Supervisor.Endpoints (withEndpointUpdates)
 import IDR.Envoy.Supervisor.Runtime
 import IDR.Envoy.Supervisor.Signer qualified as Signer
 import IDR.Envoy.Supervisor.Types
@@ -107,7 +108,7 @@ run runtime'@(Runtime root) directory base = do
   exits <- newChan
   first <- fingerprint runtime' directory Installed
   time <- now
-  loop exits State {pending = Just (Request "start" first), starting = Nothing, seen = Nothing, current = Nothing, newest = Nothing, settled = time - 60, stuck = Nothing, epoch = 0, running = [], attempts = 0, retried = time - 60}
+  withEndpointUpdates runtime' $ loop exits State {pending = Just (Request "start" first), starting = Nothing, seen = Nothing, current = Nothing, newest = Nothing, settled = time - 60, stuck = Nothing, epoch = 0, running = [], attempts = 0, retried = time - 60}
   where
     loop exits state = requests exits state >>= exited exits >>= progress >>= messages exits >>= loop exits
 

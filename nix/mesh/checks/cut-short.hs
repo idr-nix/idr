@@ -1,5 +1,6 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE ImportQualifiedPost #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedLabels #-}
 {-# LANGUAGE OverloadedStrings #-}
 
@@ -9,22 +10,31 @@
 -- that a new connection works.
 module Main (main) where
 
-import Control.Exception (SomeAsyncException, SomeException, fromException, try)
+import Control.Concurrent (newEmptyMVar, putMVar, takeMVar, threadDelay)
+import Control.Concurrent.Async (AsyncCancelled (..), cancel, waitCatch, withAsync)
+import Control.Exception (SomeAsyncException, SomeException, catch, fromException, try)
 import Control.Monad (forM_, void, when)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Maybe (isJust)
 import Data.ProtoLens.Labels ()
+import IDR.Common.Process (ChildStderr (CloseStderr), readProcessBytes)
 import IDR.Mesh.Etcd.Config (Server (Server))
-import IDR.Mesh.Etcd.Connection (Timeouts (..), connect, unary)
+import IDR.Mesh.Etcd.Connection (Timeouts (..), connect, unary, withAddressRefresh)
 import Network.GRPC.Common (GrpcError (GrpcUnavailable), GrpcException, Proxy (Proxy), grpcError)
 import Network.GRPC.Common.Protobuf (Protobuf, defMessage, (&), (.~))
 import Proto.API.Etcd qualified as P
+import System.Directory (doesDirectoryExist, doesFileExist)
 import System.Environment (getArgs)
 import System.Timeout (timeout)
 
 main :: IO ()
-main = do
-  [url, user, passwordFile] <- getArgs
+main = getArgs >>= \case
+  ["--lookup-cancellation"] -> checkLookupCancellation
+  [url, user, passwordFile] -> checkCalls url user passwordFile
+  _ -> fail "Expected --lookup-cancellation or URL USER PASSWORD_FILE."
+
+checkCalls :: String -> String -> FilePath -> IO ()
+checkCalls url user passwordFile = do
   let server = Server url user passwordFile
       range client = void (unary client (Proxy @(Protobuf P.KV "range")) (defMessage & #key .~ "k"))
       unavailable err = fmap grpcError (fromException err :: Maybe GrpcException) == Just GrpcUnavailable
@@ -47,3 +57,28 @@ main = do
   count <- readIORef refused
   when (count == 0) $ fail "No call was cut short."
   putStrLn (show count ++ " of 20 connections refused calls after one was cut short.")
+
+checkLookupCancellation :: IO ()
+checkLookupCancellation = do
+  entered <- newEmptyMVar
+  cleaned <- newEmptyMVar
+  let lookupAddresses =
+        (putMVar entered () >> threadDelay 60000000)
+          `catch` \AsyncCancelled -> putMVar cleaned () >> fail "lookup cleanup failed"
+  withAddressRefresh lookupAddresses $ \_ -> takeMVar entered
+  takeMVar cleaned
+
+  -- The child stays alive after closing stdout. Cancellation must reap it.
+  let child = "exec 1>&-; echo $$ > child.tmp; mv child.tmp child.pid; exec sleep 60"
+      awaitChild = do
+        seen <- doesFileExist "child.pid"
+        if seen then readFile "child.pid" else threadDelay 1000 >> awaitChild
+  withAsync (readProcessBytes CloseStderr "sh" ["-c", child]) $ \reader -> do
+    pid <- takeWhile (/= '\n') <$> awaitChild
+    cancel reader
+    result <- waitCatch reader
+    case result of
+      Left err | Just AsyncCancelled <- fromException err -> pure ()
+      _ -> fail "Cancelling the child lost the caller's exception."
+    alive <- doesDirectoryExist ("/proc/" ++ pid)
+    when alive $ fail "The cancelled child was not reaped."
