@@ -157,7 +157,7 @@ serve clients through the mesh listener alone.
 To connect private clients to a mesh media server, keep the private listener,
 set `relay = "mesh"` and list the server in `relayTo`. Permit the gateway on
 the server's mesh media ports. An IPv4 client can then receive an IPv6 relay
-candidate for that server. [Mesh relay setup](#configure-an-gateway)
+candidate for that server. [Mesh relay setup](#configure-a-gateway)
 
 An IPsec rekey preserves running allocations. A tunnel outage interrupts
 media until routing returns. After an allocation expires or the TURN machine
