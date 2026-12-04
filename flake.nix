@@ -31,13 +31,27 @@
       imports = (nixpkgs.lib.attrValues flakeModules) ++ [];
       systems = import inputs.systems;
 
+      idr.reminders.mdbook-readme-redirects = {
+        description = ''
+          Check whether the mdBook package from nixpkgs includes the
+          README link fix from https://github.com/rust-lang/mdBook/pull/3244.
+
+          Build the book with nixpkgs' mdBook and verify that links to README
+          chapters and their headings reach the rendered pages. Once verified,
+          remove the mdBook source override in
+          nix/idr/documentation/flake-module.nix and this reminder.
+        '';
+        lastReviewedAt = 1796410760; # 2026-12-04 UTC
+        reviewIntervalSec = 90 * 24 * 60 * 60;
+      };
+
       perSystem = {
         pkgs,
         system,
         lib,
         ...
       }: {
-        idr.documentation.assets = ["LICENSE"];
+        idr.documentation.assets = ["LICENSE" "nix/ipsec/checks/failover.nix"];
         idr.documentation.nixdoc.libs = [
           {
             path = "${self}/nix/lib/lib.nix";

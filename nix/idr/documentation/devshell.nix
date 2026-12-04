@@ -1,6 +1,9 @@
-{nixdocPackage}: {pkgs, ...}: {
+{
+  mdbookPackage,
+  nixdocPackage,
+}: {pkgs, ...}: {
   packages = [
-    pkgs.mdbook
+    mdbookPackage
     nixdocPackage
     (pkgs.writeShellApplication {
       name = "idr-generate-docs";

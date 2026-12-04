@@ -212,7 +212,20 @@ in {
       };
     in
       lib.nameValuePair type.full {
-        md = doc.optionsCommonMark;
+        md =
+          if type.full == "flake"
+          then
+            # Flake option descriptions can cross-reference standard Nix option IDs.
+            doc.optionsCommonMark.overrideAttrs (previous: {
+              extraArgs = previous.extraArgs ++ ["--anchor-style" "legacy" "--anchor-prefix" "opt-"];
+              # Keep the original headings so mdBook still generates their existing IDs.
+              buildCommand =
+                previous.buildCommand
+                + ''
+                  ${pkgs.gnused}/bin/sed -i -E 's|^(## .*) \{#(opt-[^}]+)\}$|<a id="\2"></a>\n\n\1|' "$out"
+                '';
+            })
+          else doc.optionsCommonMark;
         json = doc.optionsJSON;
         adoc = doc.optionsAsciiDoc;
       });
@@ -411,6 +424,21 @@ in {
           builds. Markdown files and book configuration are included automatically.
         '';
       };
+      mdbook.package = mkOption {
+        type = types.package;
+        default = pkgs.mdbook.overrideAttrs {
+          # Includes the fix for links to README chapters (mdBook #3244).
+          src = pkgs.fetchFromGitHub {
+            owner = "rust-lang";
+            repo = "mdBook";
+            rev = "b60b3ee736a327305ecdefd5768b42d95eb05b56";
+            hash = "sha256-1kocaY+cdWRaaj3sfpjwjEM7LZpRPtpBFvT/UrLj4r4=";
+          };
+          cargoHash = "sha256-TQuLHe3q1iUy1calH8FoFzk/4VnR9vVVs/Xf5iQ92vI=";
+        };
+        defaultText = literalMD "`pkgs.mdbook` with the fix for links to README chapters";
+        description = "mdBook package used to build the documentation and in the development shell.";
+      };
       nixdoc = {
         package = mkOption {
           description = ''
@@ -540,6 +568,7 @@ in {
         defaultText = "mk-docs package";
         default = pkgs.callPackage ./mk-docs.nix {
           stdenv = pkgs.stdenvNoCC;
+          mdbook = cfg.mdbook.package;
           src = self;
           inherit (cfg) assets;
           inherit idr-generate-docs json-docs input-json-docs;
@@ -549,6 +578,7 @@ in {
 
     config = lib.mkIf cfg.enable {
       devshells.default = flake-parts-lib.importApply ./devshell.nix {
+        mdbookPackage = cfg.mdbook.package;
         nixdocPackage = cfg.nixdoc.package;
       };
 

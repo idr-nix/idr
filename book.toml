@@ -3,7 +3,7 @@ title = "idr"
 src = "."
 
 [output.html]
-default-theme = "Ayu"
+default-theme = "ayu"
 mathjax-support = true
 
 [output.html.redirect]
