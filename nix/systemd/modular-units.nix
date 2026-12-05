@@ -2,18 +2,13 @@
 # that nixpkgs provides: `systemd.timers.<name>` and `systemd.paths.<name>` of a
 # service become the units `<service>-<name>`, and those of a sub-service also
 # carry its name. A service also learns the name of its own unit.
-{
+top: {
   config,
   lib,
   ...
 }: let
   inherit (lib) mkOption types;
-  dash = before: after:
-    if after == ""
-    then before
-    else if before == ""
-    then after
-    else "${before}-${after}";
+  dash = top.idr-lib.serviceUnitName;
   kinds = {
     timers = "timer";
     paths = "path";

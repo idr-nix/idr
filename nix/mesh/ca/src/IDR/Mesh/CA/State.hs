@@ -34,6 +34,7 @@ import IDR.Common.Certificate (Certificate, fingerprint, fingerprintText, parseP
 import IDR.Common.File (Durability (Atomic), listIfPresent, privateFile, removeIfExists, write)
 import IDR.Common.Log (logLine)
 import IDR.Common.State qualified as State
+import IDR.Mesh.CA.Settings (SpiffeId)
 import System.FilePath (takeExtension, (</>))
 
 version :: Int
@@ -105,14 +106,14 @@ readAdopted state = do
 adopt :: FilePath -> Value -> IO ()
 adopt state value = privateFile (adoptedPath state) >>= \f -> write Atomic (Just 0o600) f (State.encodeState version value)
 
--- With the names and the days that it was issued for.
-data Leaf = Leaf {leafCertificate :: Certificate, leafKey :: Text, leafNames :: [Text], leafDays :: Integer}
+-- With the names, the identity and the days that it was issued for.
+data Leaf = Leaf {leafCertificate :: Certificate, leafKey :: Text, leafNames :: [Text], leafIdentity :: Maybe SpiffeId, leafDays :: Integer}
 
 instance ToJSON Leaf where
-  toJSON l = object ["certificate" .= pem (leafCertificate l), "key" .= leafKey l, "names" .= leafNames l, "days" .= leafDays l]
+  toJSON l = object ["certificate" .= pem (leafCertificate l), "key" .= leafKey l, "names" .= leafNames l, "identity" .= leafIdentity l, "days" .= leafDays l]
 
 parseLeaf :: Value -> Parser Leaf
-parseLeaf = withObject "leaf" $ \o -> Leaf <$> (o .: "certificate" >>= either fail pure . parsePem) <*> o .: "key" <*> o .:? "names" .!= [] <*> o .:? "days" .!= 0
+parseLeaf = withObject "leaf" $ \o -> Leaf <$> (o .: "certificate" >>= either fail pure . parsePem) <*> o .: "key" <*> o .:? "names" .!= [] <*> o .:? "identity" <*> o .:? "days" .!= 0
 
 leavesDirectory :: FilePath -> FilePath
 leavesDirectory state = state </> "leaves"

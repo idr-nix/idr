@@ -18,6 +18,8 @@ top: {lib, ...}: {
     inspectedPort = 3131;
     decryptedPort = 3132;
     unverifiedPort = 3133;
+    bridgePort = 3134;
+    bridgeId = "444444444444";
     ingressPort = 8081;
     staticPort = 8082;
     ingress = "fixture-ingress";
@@ -101,7 +103,12 @@ top: {lib, ...}: {
       };
     };
   in {
-    checks.envoy-forward-proxy = pkgs.testers.runNixOSTest ({meshFixture, ...}: let
+    checks.envoy-forward-proxy = pkgs.testers.runNixOSTest ({
+      meshFixture,
+      nodes,
+      ...
+    }: let
+      bridgeProxy = nodes.alpha.idr.bridges.bridge.proxies.outbound.forwardProxies.machine.url.path;
       alpha4 = meshFixture.instances.alpha.address;
       appAddress = "${meshFixture.instances.alpha.id}.mesh";
       psk.exec = "printf %s ${meshFixture.psk}";
@@ -111,6 +118,15 @@ top: {lib, ...}: {
       defaults.environment.systemPackages = [pkgs.dig];
 
       nodes.alpha = {
+        imports = [top.self.modules.nixos.bridge];
+        idr.bridges.bridge = {
+          id = bridgeId;
+          network = "127.0.2";
+          # A public origin, through the gateway's static egress.
+          hosts = ["${runtime4}:8443"];
+          egress = "outbound";
+          ingress."9000" = "127.0.0.1:9080";
+        };
         networking = {
           interfaces.eth1 = {
             ipv4.addresses = [
@@ -167,8 +183,19 @@ top: {lib, ...}: {
             sslCertificateKey = "${pki}/origin.key";
             locations."= /hook".return = ''200 "$scheme:$host:$origin_address$client_address_header"'';
           };
+          # A program of the machine, which the bridge gives mesh peers.
+          virtualHosts.machine = {
+            listen = [
+              {
+                addr = "127.0.0.1";
+                port = 9080;
+              }
+            ];
+            locations."/".return = "200 machine";
+          };
           virtualHosts.origin-ports = {
             addSSL = true;
+            # At every address, beside the bridge's host at 8443.
             listen = [
               {
                 addr = "0.0.0.0";
@@ -250,6 +277,7 @@ top: {lib, ...}: {
           worker = {config, ...}: {
             imports = [top.self.modules.service.envoy-gateways idle];
             idr.mesh.id = workerId;
+            idr.mesh.peers.${bridgeId}.psk = psk;
             idr.envoy.gateways.outbound = {
               id = gatewayId;
               inherit psk;
@@ -331,6 +359,29 @@ top: {lib, ...}: {
               http_proxy = config.idr.envoy.gateways.outbound.egress.forwardProxy.url;
             };
           };
+          # The bridge's workload: its gateway, with a forward proxy for the
+          # machine's programs, and the worker, which reaches the machine.
+          bridge = {
+            idr.envoy.gateways.outbound = {
+              id = gatewayId;
+              inherit psk;
+              egress.forwardProxies.machine = {
+                port = bridgePort;
+                allowPublic = true;
+                tls = false;
+                passwords = [{exec = "printf %s bridge-test-password";}];
+              };
+            };
+            idr.mesh.peers.${workerId} = {
+              inherit psk;
+              inbound = [
+                {
+                  proto = "tcp";
+                  port = 9000;
+                }
+              ];
+            };
+          };
           outsider = {
             imports = [top.self.modules.service.mesh idle];
             idr.mesh = {
@@ -375,6 +426,7 @@ top: {lib, ...}: {
             nodes.alpha.system.services.app.idr.envoy.gateways.public.module
             nodes.alpha.system.services.worker.idr.envoy.gateways.outbound.module
             nodes.alpha.system.services.named.idr.envoy.gateways.outbound.module
+            nodes.alpha.system.services.bridge.idr.envoy.gateways.outbound.module
           ];
           idr.forwardProxy = {
             enable = true;
@@ -493,6 +545,19 @@ top: {lib, ...}: {
               assert wide.strip() == "https:${runtime4}:public", wide
               status, output = connect_result("named", "https://${named}:8443/hook")
               assert status != 0 and "CONNECT 403" in output, (status, output)
+
+          with subtest("a bridge gives the machine a host through the egress, a forward proxy with a password, and its port to a peer"):
+              alpha.succeed("systemctl start bridge.service")
+              wait_registered(alpha, "bridge")
+              origin = "--fail --silent --show-error --cacert ${pki}/ca.pem"
+              host = alpha.wait_until_succeeds(f"curl {origin} https://${runtime4}:8443/hook", timeout=60)
+              assert host.strip() == "https:${runtime4}:public", host
+              proxied = alpha.wait_until_succeeds(f"curl {origin} --proxy \"$(cat ${bridgeProxy})\" https://${named}/hook", timeout=60)
+              assert proxied.strip() == "https:${named}:public", proxied
+              alpha.fail(f"curl {origin} --proxy http://127.0.2.1:${toString bridgePort} https://${named}/hook")
+              alpha.fail(f"curl {origin} --proxy http://idr-0:wrong@127.0.2.1:${toString bridgePort} https://${named}/hook")
+              machine = alpha.wait_until_succeeds(inside("curl --fail --silent http://${bridgeId}.mesh:9000/", "worker"), timeout=60)
+              assert machine.strip() == "machine", machine
 
           with subtest("one worker selects between proxy listeners with independent policies"):
               allowed = proxy_request("worker", "https://${named}/hook", secondary=True)

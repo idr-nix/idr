@@ -284,6 +284,24 @@
         "url": "https://github.com/microvm-nix/microvm.nix"
       }
     },
+    "nix-grpc-store": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795873023,
+        "narHash": "sha256-GbxJA+cKCElqb+9MWWM9bw7MRryl0SmndhSf55tXO58=",
+        "ref": "refs/tags/v1.0.0",
+        "rev": "576c2ad06b765c62b5a7650dbc8392ca757f6985",
+        "shallow": true,
+        "type": "git",
+        "url": "https://github.com/Mic92/nix-grpc-store"
+      },
+      "original": {
+        "ref": "refs/tags/v1.0.0",
+        "shallow": true,
+        "type": "git",
+        "url": "https://github.com/Mic92/nix-grpc-store"
+      }
+    },
     "nixos-images": {
       "inputs": {
         "nixos-stable": [
@@ -385,6 +403,7 @@
         "home-manager": "home-manager",
         "impermanence": "impermanence",
         "microvm": "microvm",
+        "nix-grpc-store": "nix-grpc-store",
         "nixos-images": "nixos-images",
         "nixpkgs": "nixpkgs",
         "nixpkgs-unstable": "nixpkgs-unstable",

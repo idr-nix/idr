@@ -210,7 +210,7 @@ drain ns = do
       inv <- property ns "InvocationID"
       unless (lowerHex 32 inv) $ fail "The running workload has no invocation ID"
       op <- opOf j
-      serving <- (`elem` ["active", "reloading", "refreshing"]) <$> property ns "ActiveState"
+      serving <- isServing
       registered <- doesFileExist (Instance.registeredDirectory </> NS.serviceName ns)
       let start = Result op inv j (generation settings) "waiting" "Waiting for a service turn" False
       -- Nothing to withdraw: a workload between crash restarts, or one that
@@ -222,24 +222,37 @@ drain ns = do
       saveResult ns start
       let wait lastReason = do
             tryBegin ns start Turn.BeginDrain >>= \case
-              Right only -> pure only
+              Right only -> pure (Just only)
               Left why -> do
                 when (lastReason /= why) $ do
                   saveResult ns start {reason = why}
                   logLine why
                 threadDelay 1000000
-                wait why
+                -- A workload that ends while it waits, as one cut off by
+                -- hand, has nothing left to withdraw either.
+                still <- isServing
+                if still then wait why else pure Nothing
       -- A stop goes ahead without a turn after a shorter wait: it holds up
       -- the deployment or shutdown that asked for it.
       let limit = if kind j == "stop" then min 60 (admissionTimeout settings) else admissionTimeout settings
-      only <- bounded limit (wait "")
-      saveResult ns start {phase = "draining", reason = "Published withdrawal", single = only}
-      unless only $ threadDelay (drainSeconds settings * 1000000)
-      -- Bind the permission to this actual job and this invocation.
-      still <- pending ns
-      old <- property ns "InvocationID"
-      unless (still == Just j && old == invocation start) $ fail "Workload restart was superseded"
-      saveResult ns start {phase = "starting", reason = "Routing grace complete", single = only}
+      bounded limit (wait "") >>= \case
+        Nothing -> saveResult ns start {phase = "starting", reason = unannounced}
+        Just only -> do
+          saveResult ns start {phase = "draining", reason = "Published withdrawal", single = only}
+          unless only $ threadDelay (drainSeconds settings * 1000000)
+          -- Bind the permission to this actual job and this invocation.
+          still <- pending ns
+          old <- property ns "InvocationID"
+          if still == Just j && old == invocation start
+            then saveResult ns start {phase = "starting", reason = "Routing grace complete", single = only}
+            else do
+              -- One that ended meanwhile withdraws nothing more, and no
+              -- companion would give its turn back after it starts again.
+              serving <- isServing
+              when serving $ fail "Workload restart was superseded"
+              void (request Turn.Release ns start Nothing)
+              saveResult ns start {phase = "starting", reason = unannounced}
+    isServing = (`elem` ["active", "reloading", "refreshing"]) <$> property ns "ActiveState"
 
 -- An errored or killed drain helper can reach here with a leased grant.
 -- Cancel first: returning a failure from ExecStop does not veto systemd's

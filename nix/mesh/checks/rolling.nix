@@ -30,7 +30,7 @@ top: {lib, ...}: {
                 enable = true;
                 drainSeconds = 5;
                 # alpha's is waited out when its restart is refused; the others
-                # wait for two turns before their own.
+                # wait for alpha's turn before their own.
                 admissionTimeoutSeconds =
                   if body == "alpha"
                   then 22
@@ -120,6 +120,11 @@ top: {lib, ...}: {
               assert inv(beta) == before["beta"] and inv(alpha, "rolling-2") == second
               beta.succeed("ip netns exec idr-mesh-rolling curl -gfsS --noproxy '*' http://[::1]:8080/")
               alpha.succeed("ip netns exec idr-mesh-rolling-2 curl -gfsS --noproxy '*' http://[::1]:8080/")
+              # A waiting instance that ends, as one cut off by hand, has
+              # nothing to withdraw: it restarts without the turn.
+              beta.succeed("systemctl kill --kill-whom=main --signal=KILL rolling.service")
+              phase(beta, "ready")
+              alpha.succeed(f"{turn} | jq -e '.invocation == \"{old}\"'")
               alpha.succeed("rm /run/mesh-test-unready-alpha")
               phase(alpha, "ready")
               phase(alpha, "ready", "rolling-2")
@@ -133,6 +138,12 @@ top: {lib, ...}: {
               alpha.succeed(f"grep -Fx 'idr_mesh_rollout_current{{{labels}}} 1' /run/mesh-test.prom")
               alpha.succeed(f"grep -Ex 'idr_mesh_rollout_info\\{{{labels},desired=\"([0-9a-f]{{64}})\",running=\"\\1\"\\}} 1' /run/mesh-test.prom")
               assert not alpha.succeed(turn).strip()
+              # One that ends while it drains gives its turn back.
+              beta.succeed("systemctl --no-block restart rolling.service")
+              phase(beta, "draining")
+              beta.succeed("systemctl kill --kill-whom=main --signal=KILL rolling.service")
+              phase(beta, "ready")
+              alpha.wait_until_succeeds(f"test -z \"$({turn})\"", timeout=30)
 
           with subtest("a refused restart cancels the waiting systemd job and preserves its process"):
               beta.succeed("touch /run/mesh-test-unready-beta")

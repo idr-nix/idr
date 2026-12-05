@@ -21,13 +21,16 @@ top: {
     # After the deployment's rules too, when it restarts the workload: only
     # ordered, as the workload's own firewall unit applies them otherwise.
     after = ["idr-mesh-netns@${name}.service" "idr-mesh-dns-link@${name}.service" "idr-mesh-publish@${name}.service" "idr-mesh-firewall@${name}.service" "idr-mesh-firewall-refresh.service" "idr-mesh-dns.service" "systemd-tmpfiles-setup.service"];
-    serviceConfig = {
-      NetworkNamespacePath = "/run/idr-mesh-netns/${name}/namespace";
-      InaccessiblePaths = ["/run/nscd"];
-      CapabilityBoundingSet = lib.mkAfter ["~CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN"];
-      NoNewPrivileges = true;
-      RestrictNamespaces = true;
-    };
+    serviceConfig =
+      {
+        NetworkNamespacePath = "/run/idr-mesh-netns/${name}/namespace";
+        InaccessiblePaths = ["/run/nscd"];
+      }
+      // lib.optionalAttrs cfg.confine {
+        CapabilityBoundingSet = lib.mkAfter ["~CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN"];
+        NoNewPrivileges = true;
+        RestrictNamespaces = true;
+      };
   };
 in {
   _class = "service";
@@ -162,7 +165,11 @@ in {
         '';
       };
       certificates = mkOption {
-        type = types.attrsOf (types.submodule ({name, ...}: {
+        type = types.attrsOf (types.submodule ({
+          name,
+          config,
+          ...
+        }: {
           options = {
             names = mkOption {
               type = types.nonEmptyListOf types.nonEmptyStr;
@@ -173,6 +180,28 @@ in {
               type = top.idr-lib.types.atLeast 3;
               default = 7;
               description = "Days for which the certificate is valid. It is issued again each day.";
+            };
+            spiffe = mkOption {
+              type = types.nullOr (types.strMatching "[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*");
+              default = null;
+              example = "worker";
+              description = ''
+                Path of the SPIFFE ID that the certificate carries as its only
+                URI name, `spiffe://<service id>.mesh/<path>`, for a program
+                that identifies its callers by such an ID. A peer that trusts the
+                authority finds it for the trust domain `<service id>.mesh`
+                in `/run/idr-mesh/trust/spiffe.json`.
+              '';
+            };
+            spiffeId = mkOption {
+              type = types.nullOr types.str;
+              readOnly = true;
+              default =
+                if config.spiffe == null
+                then null
+                else "spiffe://${cfg.id}.mesh/${config.spiffe}";
+              defaultText = lib.literalMD "`spiffe://<service id>.mesh/<spiffe>`, or null without `spiffe`";
+              description = "The certificate's SPIFFE ID.";
             };
             cert = mkOption {
               type = types.str;
@@ -327,6 +356,19 @@ in {
       description = ''
         Further units of the service, as `systemd.services.<name>`, that run in
         its workload: with its network, DNS view and shared values.
+      '';
+    };
+
+    confine = mkOption {
+      type = types.bool;
+      default = true;
+      description = ''
+        Keep the workload's units in its network namespace. They run without
+        the capabilities that change or leave it, CAP_NET_ADMIN, CAP_NET_RAW
+        and CAP_SYS_ADMIN, without new privileges and without namespaces of
+        their own. Disable it for a program that needs them, such as
+        `modules.service.nix-daemon`'s build sandbox. A unit that runs as
+        root could then leave the namespace.
       '';
     };
 

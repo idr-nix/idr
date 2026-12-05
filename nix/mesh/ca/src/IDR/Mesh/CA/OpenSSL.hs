@@ -189,9 +189,14 @@ crossSign signing limit' ca = do
       (bytes (pem ca))
   certificate crossed
 
--- A certificate for names and addresses and its key, valid for so many days.
-newLeaf :: Signing -> [Text] -> Integer -> IO (Certificate, Text)
-newLeaf signing names days = do
+-- A certificate for names and addresses and its key, valid for so many days,
+-- with the URI that identifies its holder, if it has one. The CA's limit on
+-- names says nothing about URIs, so a CA can sign one of any domain beside
+-- its own: a verifier that finds the CA by the first URI and matches
+-- identities against all of them, as Envoy does, tells services apart by
+-- their source too.
+newLeaf :: Signing -> [Text] -> Maybe Text -> Integer -> IO (Certificate, Text)
+newLeaf signing names uri days = do
   key <- newKey
   -- No name in the subject: a verifier reads one there as a host name when the
   -- certificate has none elsewhere, and then holds an address against the
@@ -208,7 +213,7 @@ newLeaf signing names days = do
         "keyUsage=critical,digitalSignature",
         -- For a server, and for a client that a server asks for a certificate.
         "extendedKeyUsage=serverAuth,clientAuth",
-        "subjectAltName=" ++ foldr1 (\x rest -> x ++ "," ++ rest) (map alternative names),
+        "subjectAltName=" ++ foldr1 (\x rest -> x ++ "," ++ rest) (map alternative names ++ ["URI:" ++ T.unpack u | Just u <- [uri]]),
         "subjectKeyIdentifier=hash",
         "authorityKeyIdentifier=keyid"
       ]

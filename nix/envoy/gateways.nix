@@ -92,6 +92,37 @@ top: {
           role. The service's `envoy` puts its virtual hosts there.
         '';
       };
+      chain = mkOption {
+        type = types.nullOr (types.submodule {
+          options = {
+            serverNames = mkOption {
+              type = types.listOf types.nonEmptyStr;
+              example = ["builder.example.com"];
+              description = "Exact server names of this service's connections.";
+            };
+            connectionManager = mkOption {
+              type = types.attrsOf types.anything;
+              default = {};
+              example = {
+                http2_protocol_options = {
+                  initial_stream_window_size = 1048576;
+                  initial_connection_window_size = 4194304;
+                };
+              };
+              description = "Fields of Envoy's HTTP connection manager, merged over those of the chain that this one copies.";
+            };
+          };
+        });
+        default = null;
+        description = ''
+          A filter chain of this service's own on each TCP listener of
+          `tlsListeners`. A copy of the chain that the listener picks for
+          `serverNames`, named `<mesh id>-<listener>`, with
+          `connectionManager` in its HTTP connection manager. Settings of a
+          connection, such as HTTP/2 flow control windows, then change for
+          this service alone.
+        '';
+      };
       envoy = mkOption {
         type = types.deferredModule;
         default = {};
@@ -128,11 +159,14 @@ top: {
       ]
       ++ lib.optionals (egress != null) outbound.assertions;
     secretSets = lib.optional (egress != null) egress.secrets ++ lib.optional (ingress != null) ingress.secrets;
+    # The forward proxy grants' passwords, which the gateway reads too.
+    passwords = lib.optionals (egress != null) (lib.concatMap (proxy: proxy.passwords) ([egress.forwardProxy] ++ lib.attrValues egress.forwardProxies));
   in {
     inherit id assertions;
     peer = {inherit psk;} // lib.optionalAttrs (egress != null) outbound.peer;
     recipients =
       lib.concatMap (secrets: sopsFiles (lib.attrValues secrets)) secretSets
+      ++ sopsFiles passwords
       ++ lib.optionals (ingress != null) (lib.mapAttrsToList (_: certificate: {
           file = sopsFileOf certificate;
           recipientMachines = certificate.recipientMachines or [];

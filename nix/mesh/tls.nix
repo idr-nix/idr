@@ -41,6 +41,8 @@
           lib.mapAttrsToList (label: certificate: {
             inherit label;
             inherit (certificate) names days;
+            # The identity that the certificate carries, if any.
+            spiffe = certificate.spiffeId;
             certificate = "${issuedDirectory name}/${label}.pem";
             key = "${issuedDirectory name}/${label}.key";
           })

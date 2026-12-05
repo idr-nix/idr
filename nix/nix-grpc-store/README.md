@@ -1,0 +1,465 @@
+## nix-grpc-store
+
+The nix-grpc-store modules expose Nix stores and builders over gRPC. A
+store fronts one machine's nix-daemon behind an Envoy ingress. A store, a
+builder and a scheduler each run nix-grpc-daemon, the server of
+nix-grpc-store.
+
+A build farm's nodes stand behind an Envoy gateway, such as that same
+ingress. The gateway balances the nodes' builders. The farm shares outputs
+through a niks3 cache, which also picks the farm's active scheduler.
+
+| Module | Use |
+|---|---|
+| `modules.service.nix-grpc-store` | Store, builder and scheduler under `system.services.<name>`. |
+| `modules.service.nix-grpc-store-farm` | What a farm adds to its gateway, which a node's `farm.module` imports. |
+| `modules.nixos.nix-grpc-store` | Backing nix-daemons' settings, client plugin, profiles and operator commands. |
+
+A role with a store, a farm's node or a client has
+`top.inputs.idr.modules.nixos.nix-grpc-store` among its imports.
+
+### A store behind an ingress
+
+The ingress terminates TLS with the site's certificate. It reaches the
+store's nix-grpc-daemon over the mesh. Callers present [tokens](#tokens) of
+an OpenID Connect issuer. nix-grpc-daemon fetches the issuer's keys through
+an [egress](../envoy/README.md#gateways):
+
+```nix
+# nix/role/builder/nixos-module.nix
+config = lib.mkIf cfg.enable {
+  system.services.builder = {
+    imports = [top.inputs.idr.modules.service.nix-grpc-store];
+    idr.mesh.id = "b1b1b1b1b1b1";
+    idr.envoy.gateways = {
+      public = {
+        id = "e1e1e1e1e1e1";
+        psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
+      };
+      outbound = {
+        id = "e2e2e2e2e2e2";
+        psk = {sopsFile = ./egress-psk.enc.json; key = "psk";};
+      };
+    };
+    idr.nix-grpc-store = {
+      ingress = {
+        gateways = ["public"];
+        domains = ["builder.example.com"];
+      };
+      egress = "outbound";
+      oidc.providers.sso = {
+        issuer = "https://auth.example.com";
+        audience = "nix-builder";
+        rules = [
+          # People, with a second factor.
+          {bound_claims = {groups = ["developers"]; amr = ["mfa"];}; scopes = ["write"];}
+          # CI runners, by their clients at the issuer.
+          {bound_claims.client_id = ["ci-*"]; scopes = ["write"];}
+        ];
+      };
+    };
+  };
+};
+```
+
+The ingress role imports the `public` entry's module,
+`top.self.nixosConfigurations.builder-1.config.system.services.builder.idr.envoy.gateways.public.module`.
+The ingress role serves `builder.example.com` on its HTTPS listener. The
+listener offers `h2` and picks its filter chains by server name, as the
+Envoy guide's
+[public listener](../envoy/README.md#example-an-ingress-for-a-public-status-page)
+does. A client's address is `builder.example.com`.
+
+The egress role imports the `outbound` entry's module. It connects to the
+hosts that the store's settings name, here the issuer:
+
+```nix
+# nix/role/egress/nixos-module.nix
+config = lib.mkIf cfg.enable {
+  system.services.egress = {
+    imports = [
+      top.inputs.idr.modules.service.envoy
+      top.self.nixosConfigurations.builder-1.config.system.services.builder.idr.envoy.gateways.outbound.module
+    ];
+    idr.mesh = {
+      id = "e2e2e2e2e2e2";
+      internet.enable = true;
+    };
+  };
+};
+```
+
+`egress` leaves out the hosts that a mesh peer serves under its `names`,
+such as an issuer behind the ingress. If no host is left, do not set
+`egress`.
+
+Enable the store's role on one machine only. Each machine has a store of
+its own, and the ingress would mix the stores. For more than one machine,
+use a [build farm](#build-farm).
+
+Configure the store's garbage collection in the machine's Nix, with
+`nix.gc.automatic` or `min-free` and `max-free`. For a store behind a
+[nix-daemon of its own](#nix-daemons), configure it in that nix-daemon's
+settings.
+
+### Tokens
+
+`oidc` takes upstream's
+[OIDC rules](https://github.com/Mic92/nix-grpc-store/blob/v1.0.0/README.md#oidc-bearer-tokens).
+A rule gives scopes to the tokens that meet it. Each scope is a role:
+
+| Scope | Role | Allows |
+|---|---|---|
+| `read` | `read-only` | querying and downloading paths, and reading build logs |
+| `write` | `write` | also uploading signed or content-addressed paths, and building |
+| `admin` | `trusted` | also uploading unsigned paths, repairs and the raw worker protocol |
+
+A token has the highest role among the rules that it meets, in every
+provider of its issuer and one of its audiences. Bind each privileged rule
+to the callers that it is for.
+
+nix-grpc-daemon checks a token when a call starts. A call in progress, such
+as a build, outlives the token.
+
+Every reader can download any path and read every build log of the store.
+If projects must not see each other's paths, give each project machines of
+its own and a cache of its own. A nix-daemon of its own is not enough:
+every user of the machine can read its store.
+
+A `trusted` caller decides what the store's later builds contain, as
+upstream's
+[access control](https://github.com/Mic92/nix-grpc-store/blob/v1.0.0/README.md#access-control)
+describes. Treat the `trusted` role as infrastructure access.
+
+niks3 reads the same format. But in niks3, `write` publishes any path under
+the cache's key. Give niks3 an audience of its own.
+
+### Clients
+
+A client machine's nix-daemon sends its builds to the store, with a
+[token of its own](../oidc-tokens/README.md#a-machines-token). The client
+machine reaches the store and the issuer, behind the ingress, through a
+[bridge](../bridge/README.md):
+
+```nix
+# nix/role/ci/nixos-module.nix, with the oidc-tokens and bridge modules of top.inputs.idr.modules.nixos among its imports
+config = lib.mkIf cfg.enable {
+  idr.bridges.host = {
+    id = "c1c1c1c1c1c1";
+    network = "127.0.2";
+    hosts = ["builder.example.com:443" "auth.example.com:443"];
+  };
+  system.services.host.idr.mesh.peers."e1e1e1e1e1e1" = {
+    psk = {sopsFile = ./ci-psk.enc.json; key = "psk";};
+    names = ["builder.example.com" "auth.example.com"];
+  };
+  idr.oidc-tokens.builder = {
+    issuer = "https://auth.example.com";
+    clientId = "ci-1";
+    clientSecret = {sopsFile = ./secrets.enc.json; key = "oidc-client-secret";};
+    files.token.template = "$ACCESS_TOKEN";
+  };
+  idr.nix-grpc-store.client = {
+    enable = true;
+    profiles.builder = {
+      address = "builder.example.com";
+      parameters.token-file = config.idr.oidc-tokens.builder.files.token.path;
+    };
+    buildMachines.builder = {
+      profile = "builder";
+      systems = ["x86_64-linux"];
+      maxJobs = 16;
+    };
+  };
+  # With write, the store does the building.
+  nix.settings.max-jobs = 0;
+};
+```
+
+The ingress role declares the bridge as its peer, with the same PSK and
+`inbound = [{proto = "tcp"; port = 443;}];`. The issuer signs the client's
+access tokens and gives them the store's audience, as the
+[token's guide](../oidc-tokens/README.md#a-machines-token) shows. The
+store's rule for `ci-*` gives the client `write`. The build hook uploads
+the inputs that the client machine built itself. From a writer, the store
+takes only paths signed by a key that it trusts, or content-addressed
+paths. So a client with `write` leaves the building
+to the store.
+
+A developer's machine outside the mesh uses the package
+`nix-grpc-store-cli`, with Nix and the plugin, for Linux and aarch64-darwin.
+Its `withProfiles` takes profiles as `idr.nix-grpc-store.client.profiles`
+does, but with paths instead of runtime secrets. Here the profile has a
+`login` for the developer's own token:
+
+```nix
+# flake.nix of a project
+devShells.${system}.default = pkgs.mkShell {
+  packages = [
+    (inputs.idr.packages.${system}.nix-grpc-store-cli.withProfiles {
+      builder = {
+        address = "builder.example.com";
+        login = {
+          issuer = "https://auth.example.com";
+          clientId = "nix-grpc-store";
+          audience = "nix-builder";
+          scopes = ["openid" "groups"];
+        };
+      };
+    })
+  ];
+};
+```
+
+```console
+$ nix-grpc-store login builder
+$ nix-grpc-store build builder .#package
+```
+
+`login` runs [`idr-oidc-login`](../oidc-tokens/README.md#log-in-as-a-developer)
+and keeps the access token for the profile. For `idr-oidc-login`, the
+issuer has a public client, as that guide describes. If the issuer's access
+tokens are not JWTs, set `login.token = "id"`. The ID token's audience is
+the client's ID, and the store's provider names that audience.
+
+`nix-grpc-store` runs Nix against a profile:
+
+| Command | Does |
+|---|---|
+| `nix-grpc-store build builder <nix build arguments>` | evaluate here and build there (`write`). The outputs stay there. |
+| `nix-grpc-store copy-from builder <paths>` | download paths (`read-only`) |
+| `nix-grpc-store copy-to builder <paths>` | upload signed or content-addressed paths (`write`) |
+| `nix-grpc-store nix builder <nix arguments>` | any Nix command with `--store` |
+| `nix-grpc-store uri builder` | the store URI, which names only the files of credentials |
+| `nix-grpc-store doctor builder` | which certificate and token the calls present, whether the server takes them, and what failed |
+
+A profile's `parameters` are upstream's
+[URI parameters](https://github.com/Mic92/nix-grpc-store/blob/v1.0.0/README.md#uri-parameters)
+and those of every Nix store. After the server answers once, a client
+retries for `restart-grace` seconds, 120 by default, while the ingress,
+the scheduler or a builder restarts.
+
+### Build farm
+
+Enable the same farm-node role on two machines, for two builders and two
+scheduler candidates of one mesh ID. The farm's gateway balances the builds
+over the builders of the active scheduler. Provision a
+[niks3 cache](../niks3/README.md) and its S3 storage first.
+
+```nix
+# nix/role/farm-node/nixos-module.nix, with the oidc-tokens module of top.inputs.idr.modules.nixos among its imports
+config = lib.mkIf cfg.enable {
+  system.services.farm-node = {config, ...}: {
+    imports = with top.inputs.idr.modules.service; [nix-grpc-store oidc-tokens];
+    idr.mesh.id = "f1f1f1f1f1f1";
+    # The node's token for niks3's API: scheduling and publication.
+    idr.oidc-tokens.niks3 = {
+      issuer = "https://auth.example.com";
+      clientId = "farm-node";
+      clientSecret = {sopsFile = ./niks3.enc.json; key = "oidc-client-secret";};
+      egress = "outbound";
+      files.token.template = "$ACCESS_TOKEN";
+    };
+    idr.envoy.gateways = {
+      # The farm's balancer over the mesh. It reaches the active
+      # scheduler and the builder of each build. It serves
+      # farm.example.com.
+      public = {
+        id = "e1e1e1e1e1e1";
+        psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
+      };
+      outbound = {
+        id = "e2e2e2e2e2e2";
+        psk = {sopsFile = ./egress-psk.enc.json; key = "psk";};
+        # Where niks3 sends uploads.
+        egress.hosts = ["s3.example.com:443"];
+      };
+    };
+    idr.nix-grpc-store = {
+      farm = {
+        gateway = "public";
+        name = "ci";
+        domains = ["farm.example.com"];
+      };
+      egress = "outbound";
+      oidc.providers.sso = {
+        issuer = "https://auth.example.com";
+        audience = "nix-builder";
+        rules = [
+          {bound_claims.groups = ["developers"]; scopes = ["write"];}
+          {bound_claims.client_id = ["ci-*"]; scopes = ["write"];}
+        ];
+      };
+      niks3 = {
+        url = "https://niks3.example.com";
+        cacheUrl = "https://cache.example.com";
+        publicKeys = ["cache.example.com-1:..."];
+        tokenFile = config.idr.oidc-tokens.niks3.files.token;
+        # For reading a private cache.
+        cacheCredentials.password = {sopsFile = ./niks3.enc.json; key = "cache-password";};
+      };
+      # The builds go to a nix-daemon of their own.
+      backend.daemon = "farm-builds";
+    };
+  };
+  system.services.farm-builds = {
+    imports = [top.inputs.idr.modules.service.nix-daemon];
+    idr.mesh.id = "f2f2f2f2f2f2";
+    idr.envoy.gateways.outbound = {
+      id = "e2e2e2e2e2e2";
+      psk = {sopsFile = ./egress-psk.enc.json; key = "builds";};
+      egress.forwardProxies.downloads.allowPublic = true;
+    };
+    idr.nix-daemon = {
+      # A ZFS dataset of its own, or a directory that Impermanence keeps.
+      root = "/srv/farm-builds";
+      # The cache goes through this gateway entry's static egress. The
+      # downloads of fixed-output builds go through the grant.
+      egress = "outbound";
+      forwardProxy = "downloads";
+      settings = {
+        max-jobs = 8;
+        system-features = ["kvm" "big-parallel"];
+        min-free = 20 * 1024 * 1024 * 1024;
+        max-free = 100 * 1024 * 1024 * 1024;
+      };
+    };
+  };
+};
+```
+
+The ingress role imports the `farm.module` of the node's service, from one
+of the farm's machines, in place of the `public` entry's module. The
+ingress role serves the farm's domains as it serves a store's domains. The
+egress role imports the `outbound` entries' modules of both services and
+enables `idr.forwardProxy`. A client's address is `farm.example.com`.
+
+The farm reports a build as done after the cache takes its outputs. A rule
+of the cache's
+[OIDC configuration](../niks3/README.md#who-may-read-and-write) grants
+`write` to the node's client at the issuer:
+`{bound_claims.client_id = ["farm-node"]; scopes = ["write"];}`. The farm's
+calls to niks3 need only `write`.
+
+### nix-daemons
+
+The nix-daemon behind a workload is the machine's own, unless
+`backend.daemon` names a service of the same machine with
+[`modules.service.nix-daemon`](../nix-daemon/README.md). The farm's node
+above does this. That service's nix-daemon keeps a store of its own, under
+its `root`. The workload's builds, imports and roots are in that store, and
+not in the machine's `/nix/store`.
+
+The workload becomes a client of that nix-daemon. With `niks3`, the
+workload also points the nix-daemon at the farm's cache. A workload that
+needs trust, as a builder does, makes that nix-daemon trust every client
+that it has. Give such a workload a nix-daemon of its own. Other users join
+that nix-daemon only if they may be trusted.
+
+On a machine with IDR's preset, the machine's own nix-daemon has internet
+access only with `idr.network.physical.rootLink.internet.enable`. Without
+it, give the nix-daemon a [bridge](../bridge/README.md) for caches and
+downloads.
+
+### Operations
+
+Run `nix-grpc-store-ops` as root on a machine with workloads:
+
+| Command | Does |
+|---|---|
+| `status [unit]` | health, scheduler and the last drain. With `metricsListen`, also why it takes no builds (`low_disk`, `local_daemon`, `stopping`), builds in progress, failed publications and refusals. |
+| `drain <unit>` | stops taking builds, finishes and publishes the builds that clients asked for, and stops. After `stopTimeout`, it cancels the builds that remain. |
+| `restart <unit>` | a drain and a start, in the service's turn among its instances |
+| `cutoff <unit>` | ends every call and build now, and starts again |
+| `pin <unit> <name> <path>`, `unpin`, `roots` | durable roots of the store's paths |
+| `export <unit> <dir>`, `import <unit> <dir>` | the pinned closures, their roots and the build logs, as a binary cache that `nix copy` reads |
+| `preflight` | whether each workload's nix-daemon answers on its socket. It asks no server. |
+| `retire <unit> --yes` | drain and stop. `--remove-roots` drops its roots. |
+
+For a planned replacement of a farm node:
+
+1. Deploy the new workload.
+2. Check that the new workload serves.
+3. Drain the old workload.
+4. Remove the old workload's role.
+
+A builder drains for up to `stopTimeout` seconds. The scheduler can give
+the builds that the old workload did not finish to other builders. Builds
+continue while the scheduler restarts or another candidate takes its
+place.
+
+If you know outputs at deployment, retain them through the machine's Nix
+configuration or a profile. Use `pin` for paths that you select after a
+build. Outputs published to niks3 follow the cache's retention policy.
+
+The temporary roots of a client's session expire after the session is idle
+for an hour. They expire sooner when nix-grpc-daemon restarts or loses its
+connection to the nix-daemon. When a new session starts while it holds 256
+sessions, the roots of the session that was idle longest expire.
+
+`import` restores into the workload's store. To verify the export in a
+separate store, copy the closures there. Then verify every path.
+
+```console
+# nix-grpc-store-ops export builder /var/backup/builder
+# nix copy --no-check-sigs --from file:///var/backup/builder/cache --to /tmp/restore \
+    $(jq -r '.roots[].target' /var/backup/builder/roots.json)
+# nix store verify --store /tmp/restore --all --no-trust
+# nix-grpc-store-ops import builder /var/backup/builder --no-check-sigs
+```
+
+`--no-trust` checks the paths' contents without their signatures. Paths
+that the store built have no signatures, unless its nix-daemon or a farm's
+cache signed them.
+
+Upgrade the farm's niks3 first. A release of nix-grpc-store may need a newer
+niks3. Deploy the farm's machines together, including its gateways. Their
+instances restart in turn, and each builder restarts after its drain.
+
+The node's token for niks3 renews while the node runs. A deployment that
+changes only the node's `clientSecret` or the cache's password restarts no
+node. Instead, nix-grpc-daemon, its uploads and its nix-daemon read the
+files again.
+
+nix-grpc-daemon reads the `oidc` rules when it starts. So a deployment that
+changes the rules restarts the service, as a
+[rolling restart](../mesh/README.md#health-checks-and-rolling-restarts).
+A builder restarts after its drain, and the deployment does not wait for
+the drain. Until an instance restarts, it applies the old rules, also to new
+calls. Under `rollout`, `idr-mesh status` shows whether the instance runs
+the deployed definition.
+
+To apply a change at once, as when you withdraw access, deploy the change.
+Then run `cutoff` on every instance that applies the rules.
+
+A node of a farm without `tls.mesh.enable` and without `oidc` gives
+`trusted` to every call with a bearer token from the farm's domains. So
+deploy `oidc`, without `networkTrust`, first. Add `farm.domains` in a later
+deployment, once every node runs with `oidc`.
+
+### Monitoring
+
+Set `metricsListen` for Prometheus metrics, and `metricsTextfile` for
+node-exporter, as with the mesh's [metrics](../mesh/README.md#monitoring).
+
+A node that loses the lead can report old `nix_grpc_sched` values until
+its clients and builders leave. nix-grpc-store's
+[farm dashboard](https://github.com/Mic92/nix-grpc-store/blob/v1.0.0/deploy/helm/nix-grpc-farm/files/farm.json)
+takes the `max` of `queued` over the nodes. It reads `workers` and
+`clients` only from the node whose `nix_grpc_sched{kind="leader"}` is 1.
+
+The metrics name no farm. When Prometheus scrapes a farm's nodes, give them
+a label of the farm's own, such as `farm`, and aggregate by it. Alert when
+one of these conditions is true for several minutes:
+
+- `nix_grpc_unavailable{reason!="stopping"} > 0`: a builder takes no builds,
+  because of low disk space (`low_disk`) or because a nix-daemon does not
+  answer (`local_daemon`). A builder reports `stopping` while it drains, as
+  in every rolling restart.
+- `max by (farm) (nix_grpc_sched{kind="leader"}) == 0 or absent(nix_grpc_sched{kind="leader", farm="ci"})`:
+  no scheduler of a farm is active, or no nix-grpc-daemon of the farm `ci`
+  reports.
+- `increase(nix_grpc_events_total{kind="publish_failed"}[15m]) > 0`: the
+  cache did not take outputs.
+- `nix_grpc_sched_system{kind="unplaceable"} > 0`: there are builds that no
+  builder can take.

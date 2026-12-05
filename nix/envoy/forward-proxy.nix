@@ -326,6 +326,17 @@ top: {
           virtual_hosts = [(virtualHost (routes resource client))];
         };
         http_filters =
+          # A grant with passwords asks its callers for one of them.
+          lib.optional (client.users or null != null) {
+            name = "envoy.filters.http.basic_auth";
+            typed_config =
+              typed "filters.http.basic_auth.v3.BasicAuth"
+              // {
+                inherit (client) users;
+                authentication_header = "proxy-authorization";
+              };
+          }
+          ++
           # The tunnel's target, which the internal listener's connection
           # carries: its decrypted requests go there, and so do the tunnels
           # that it passes through.

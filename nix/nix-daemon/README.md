@@ -1,0 +1,79 @@
+## Nix daemons of services
+
+`modules.service.nix-daemon` runs a separate nix-daemon as an unprivileged
+mesh workload beside the machine's nix-daemon. It has no host root
+privileges. It keeps its own store paths under `root` instead of using
+paths from the machine's store. The service's nix-daemon can read the
+machine's store but cannot write to it.
+
+```nix
+# nix/role/ci/nixos-module.nix
+top: {config, lib, ...}: let
+  cfg = config.my-project.ci;
+  builds = config.system.services.farm-builds.idr.nix-daemon;
+in {
+  imports = [top.inputs.idr.modules.nixos.nix-daemon];
+  options.my-project.ci.enable = lib.mkEnableOption "the CI machine";
+
+  config = lib.mkIf cfg.enable {
+    system.services.farm-builds = {
+      imports = [top.inputs.idr.modules.service.nix-daemon];
+      idr.mesh.id = "f2f2f2f2f2f2";
+      idr.envoy.gateways.outbound = {
+        id = "e2e2e2e2e2e2";
+        psk = {sopsFile = ./egress-psk.enc.json; key = "builds";};
+        egress.forwardProxies.downloads.allowPublic = true;
+      };
+      idr.nix-daemon = {
+        root = "/srv/farm-builds";
+        egress = "outbound";
+        forwardProxy = "downloads";
+        settings = {
+          max-jobs = 8;
+          system-features = ["kvm" "big-parallel"];
+          min-free = 20 * 1024 * 1024 * 1024;
+          max-free = 100 * 1024 * 1024 * 1024;
+        };
+      };
+    };
+    # Add these settings to an existing runner and user.
+    system.services.ci-runner.systemd.service = {
+      serviceConfig.SupplementaryGroups = [builds.group];
+      environment.NIX_REMOTE = builds.store;
+    };
+    users.users.alice.extraGroups = [builds.group];
+  };
+}
+```
+
+The egress role imports the `outbound` entry's module and enables
+`idr.forwardProxy`, as the Envoy guide's
+[forward proxy](../envoy/README.md#forward-proxy-for-runtime-destinations)
+does. Set `egress` for caches and `forwardProxy` for other fixed-output
+build downloads. List the caches in `settings` or the machine's
+`nix.settings`: IDR routes those through `egress`. The service's nix-daemon
+does not inherit the machine's builders, build hooks or signing keys.
+Set its own in `settings`. Use files that its user can read.
+
+Add clients to `group`. They select the service's `store` with `NIX_REMOTE`
+or `--store`.
+
+Any client can use fixed-output builds to reach the service's mesh peers
+and egress. These builds can request proxy variables when you set
+`forwardProxy`. With `trusted`, clients can also import unsigned paths and
+override many settings for their connections. They can run `post-build-hook`
+as the service's nix-daemon user, which can read `netrcFile`. Give access
+only to clients that you trust with this.
+
+A `result` link uses `/nix/store/…`, even if only the service's store
+contains the path. Read the files under `root` or use a Nix command that
+reads store contents with `--store`. Keep `root` on its own dataset or
+[declare it for Impermanence](../preset/README.md#persistent-data).
+
+A deployment that changes the service's `settings` or the machine's
+`nix.conf` restarts the service's nix-daemon. Its socket and existing
+connections stay active.
+
+The machine's garbage collection does not reach the service's store.
+Use `min-free` and `max-free` for automatic collection. Any client can
+run `nix-store --store <store> --gc`.

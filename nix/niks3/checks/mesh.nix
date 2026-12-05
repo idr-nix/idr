@@ -10,6 +10,7 @@ top: {lib, ...}: {
       inherit (autheliaFixture) autheliaId fixtures hosts ingressId psk;
       cacheId = "777777777777";
       storeId = "888888888888";
+      publisherId = "999999999999";
       storePort = 9000;
       cacheURL = "https://cache.example.test";
       storeURL = "http://objects.example.test:${toString storePort}";
@@ -78,7 +79,7 @@ top: {lib, ...}: {
                 scopes = ["read"];
               }
               {
-                bound_claims.client_id = ["builder"];
+                bound_claims.client_id = ["builder" "publisher"];
                 scopes = ["write"];
               }
             ];
@@ -105,6 +106,7 @@ top: {lib, ...}: {
         nodes,
         ...
       }: {
+        imports = [top.self.modules.nixos.oidc-tokens];
         services.postgresql = {
           enable = true;
           ensureDatabases = ["cache"];
@@ -135,6 +137,15 @@ top: {lib, ...}: {
                 port = 443;
               }
             ];
+            idr.mesh.peers.${publisherId} = {
+              inherit psk;
+              inbound = [
+                {
+                  proto = "tcp";
+                  port = 443;
+                }
+              ];
+            };
           }
         ];
         system.services.objects = {
@@ -174,6 +185,43 @@ top: {lib, ...}: {
         };
         system.services.cache = member true;
         system.services.cache-standby = member false;
+        # A workload with a token of its own, which it reads once, when it
+        # starts, and asks the cache for what a writer may see. It reaches
+        # both through the ingress.
+        system.services.publisher = {config, ...}: let
+          token = config.idr.oidc-tokens.cache;
+        in {
+          imports = [top.self.modules.service.oidc-tokens];
+          idr.mesh.id = publisherId;
+          idr.mesh.peers.${ingressId} = {
+            inherit psk;
+            names = ["auth.example.test" "cache.example.test"];
+          };
+          idr.oidc-tokens.cache = {
+            issuer = "https://auth.example.test";
+            clientId = "publisher";
+            clientSecret = autheliaFixture.file "tester-client-secret";
+            files.token.template = "$ACCESS_TOKEN";
+          };
+          idr.secrets-restarts = [token.files.token.restartTarget];
+          process.argv = [
+            (pkgs.writers.writeNu "pins" ''
+              def main [file: path] {
+                let token = open --raw $file | str trim
+                print $"pins: (http get --headers {Authorization: $'Bearer ($token)'} ${cacheURL}/api/pins | to json --raw)"
+                loop { sleep 1hr }
+              }
+            '')
+            token.files.token.path
+          ];
+          systemd.service = {
+            wantedBy = lib.mkOverride 900 [];
+            serviceConfig = {
+              DynamicUser = true;
+              SupplementaryGroups = [token.group];
+            };
+          };
+        };
       };
 
       nodes.beta = {config, ...}: {
@@ -213,8 +261,12 @@ top: {lib, ...}: {
             ingress = {};
           };
           idr.authelia.settings.identity_providers.oidc = {
-            # A login lasts as long as the client's ID tokens.
-            lifespans.custom.cache.id_token = "8 hours";
+            # A login lasts as long as the client's ID tokens. The publisher's
+            # tokens are renewed while the test runs.
+            lifespans.custom = {
+              cache.id_token = "8 hours";
+              publisher.access_token = "40 seconds";
+            };
             claims_policies.cache.id_token = ["groups"];
             clients = [
               {
@@ -239,6 +291,16 @@ top: {lib, ...}: {
                 requested_audience_mode = "implicit";
                 access_token_signed_response_alg = "RS256";
                 token_endpoint_auth_method = "client_secret_basic";
+              }
+              {
+                client_id = "publisher";
+                client_secret = config.idr.secrets.builder-client;
+                grant_types = ["client_credentials"];
+                audience = ["cache"];
+                requested_audience_mode = "implicit";
+                access_token_signed_response_alg = "RS256";
+                token_endpoint_auth_method = "client_secret_basic";
+                lifespan = "publisher";
               }
             ];
           };
@@ -310,6 +372,52 @@ top: {lib, ...}: {
               "curl --silent --fail --header 'Authorization: Bearer ${adminToken}' ${cacheURL}" + narinfo,
               timeout=60,
           )
+
+          # A workload gets a token of its own from the issuer, which it
+          # reaches over the mesh, and starts once the token is there: once,
+          # as root, told of the token, leaves it running.
+          published = "/run/publisher-oidc-token-cache/token"
+          record = "/run/publisher-oidc-token-cache/.renewed"
+          starts = "journalctl --unit=publisher.service MESSAGE_ID=7d4958e842da4a758f6c1cdc7b36dcc5 --output=cat | wc -l"
+          listed = "journalctl --unit=publisher.service --output=cat | grep -c '^pins: '"
+          told = "systemctl show --property=ExecMainExitTimestampMonotonic --value publisher-oidc-renewed-cache.service"
+
+          def settled(before):
+              """Until root has told the publisher of a token since `before`, and the publisher has no job left."""
+              alpha.wait_until_succeeds(f"test $({told}) != {before} && test -z \"$(systemctl list-jobs --no-legend publisher.service)\"", timeout=30)
+
+          def started(count):
+              assert alpha.succeed(starts).strip() == str(count)
+              alpha.wait_until_succeeds(f"test $({listed}) = {count}", timeout=30)
+
+          before = alpha.succeed(told).strip()
+          alpha.succeed("systemctl start publisher.service")
+          alpha.succeed(f"test -s {published}")
+          settled(before)
+          started(1)
+          # Its restart leaves the token's unit running.
+          invocation_of = "systemctl show --property=InvocationID --value {}.service"
+          renewing = alpha.succeed(invocation_of.format("publisher-oidc-token-cache")).strip()
+          alpha.succeed("systemctl restart publisher.service")
+          assert alpha.succeed(invocation_of.format("publisher-oidc-token-cache")).strip() == renewing
+          started(2)
+          # The token's unit stops with it, as in a deployment, and starts
+          # again with the token of the files, which it renews when that is
+          # due. The renewal restarts the publisher.
+          first = alpha.succeed(f"cat {published}")
+          due = int(alpha.succeed(f"jq .renew_at {record}"))
+          alpha.succeed("systemctl stop publisher.service")
+          alpha.wait_until_fails("systemctl is-active --quiet publisher-oidc-token-cache.service")
+          alpha.succeed("systemctl start publisher.service")
+          started(3)
+          before = alpha.succeed(told).strip()
+          alpha.wait_until_succeeds(f"test \"$(cat {published})\" != {quote(first)}", timeout=60)
+          renewed = alpha.succeed(f"cat {published}")
+          # The clocks of the two machines may differ a little.
+          assert json.loads(base64.urlsafe_b64decode(renewed.split(".")[1] + "=="))["iat"] >= due - 5
+          settled(before)
+          started(4)
+          alpha.succeed("systemctl stop publisher.service")
 
           # A developer logs in: the command prints the issuer's address, the
           # browser signs in there and is sent back to the command, which puts

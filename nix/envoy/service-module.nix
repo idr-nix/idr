@@ -147,7 +147,7 @@ top: {
     then lib.concatLists (lib.imap0 (position: inner: camelCased "${path}[${toString position}]" inner) value)
     else [];
 
-  bootstrap = builtins.removeAttrs cfg ["gateways" "package" "args" "drainOnStop" "httpRedirect" "metrics" "meshClusters" "resources" "caSecret" "issued" "sources" "coraza" "signer"];
+  bootstrap = builtins.removeAttrs cfg ["gateways" "package" "args" "drainOnStop" "httpRedirect" "metrics" "meshClusters" "meshTls" "resources" "caSecret" "issued" "ownChains" "hostPorts" "sources" "coraza" "signer"];
   # On a mesh-only egress listener, idr picks the
   # filter chain by a matcher that it builds from the chains'
   # filter_chain_match: first by the connection's direct source, so that an
@@ -690,7 +690,92 @@ top: {
     }) (lib.filterAttrs (_: source: source.coraza != null || source.corazaRoutes != {}) cfg.sources);
     inherit canReach;
   };
-  resources =
+  # Applications' own chains. On a TCP listener that picks chains by server
+  # name, a copy of the chain that an application's names lead to, an exact
+  # name before the longest wildcard that covers it, as Envoy picks, with the
+  # application's connection manager fields; its names then lead to the copy.
+  serverNameMatchers = listener: listener.filter_chain_matcher.matcher_tree.custom_match.typed_config.domain_matchers or null;
+  chainFor = matchers: name: let
+    claims = lib.concatMap (matcher:
+      map (domain: {
+        inherit domain;
+        chain = matcher.on_match.action.typed_config.value or null;
+      }) (matcher.domains or []))
+    matchers;
+    exact = lib.filter (claim: claim.domain == name) claims;
+    covering = lib.filter (claim: claim.domain == "*" || (lib.hasPrefix "*." claim.domain && lib.hasSuffix (lib.removePrefix "*" claim.domain) name)) claims;
+    longest =
+      lib.foldl' (best: claim:
+        if best == null || lib.stringLength claim.domain > lib.stringLength best.domain
+        then claim
+        else best)
+      null
+      covering;
+  in
+    if exact != []
+    then (lib.head exact).chain
+    else if longest != null
+    then longest.chain
+    else null;
+  ownChain = id: request: listener: let
+    matchers = serverNameMatchers listener;
+    # The same service's instances may each give them.
+    serverNames = lib.unique request.serverNames;
+    bases = lib.unique (map (chainFor matchers) serverNames);
+    base = lib.findFirst (chain: chain.name or null == lib.head bases) null (listener.filter_chains or []);
+    name = "${id}-${listener.name}";
+    manager = "envoy.filters.network.http_connection_manager";
+  in {
+    ok = matchers != null && lib.length bases == 1 && base != null && lib.any (filter: filter.name or null == manager) (base.filters or []);
+    listener =
+      listener
+      // {
+        filter_chains =
+          listener.filter_chains
+          ++ [
+            (base
+              // {
+                inherit name;
+                filters = map (filter:
+                  if filter.name or null == manager
+                  then filter // {typed_config = lib.recursiveUpdate filter.typed_config request.connectionManager;}
+                  else filter)
+                base.filters;
+              })
+          ];
+        filter_chain_matcher = lib.recursiveUpdate listener.filter_chain_matcher {
+          matcher_tree.custom_match.typed_config.domain_matchers =
+            lib.filter (matcher: matcher.domains or [] != []) (map (matcher: matcher // {domains = lib.subtractLists serverNames (matcher.domains or []);}) matchers)
+            ++ [
+              {
+                domains = serverNames;
+                on_match.action = {
+                  inherit name;
+                  typed_config = {
+                    "@type" = "type.googleapis.com/google.protobuf.StringValue";
+                    value = name;
+                  };
+                };
+              }
+            ];
+        };
+      };
+  };
+  # The requests that a listener serves, which are TCP listeners'.
+  ownChainsOf = listener:
+    lib.filter (id: !(listener ? udp_listener_config) && lib.elem (listener.name or null) cfg.ownChains.${id}.listeners) (lib.attrNames cfg.ownChains);
+  withOwnChains = listener:
+    lib.foldl' (current: id: let
+      made = ownChain id cfg.ownChains.${id} current;
+    in
+      if made.ok
+      then made.listener
+      else current)
+    listener (ownChainsOf listener);
+  unmadeChains = lib.concatMap (listener:
+    map (id: "${id} on listener ${listener.name or "?"}") (lib.filter (id: !(ownChain id cfg.ownChains.${id} listener).ok) (ownChainsOf listener)))
+  served.listeners;
+  served =
     if egress
     then
       inspected.resources
@@ -702,6 +787,7 @@ top: {
         inspected.resources.listeners;
       }
     else inspected.resources;
+  resources = served // {listeners = map withOwnChains served.listeners;};
   # What evaluation refuses on an egress, by the listeners as written.
   unshared = lib.concatMap (listener: let
     chains = map (withSources listener) (listener.filter_chains or []);
@@ -1096,7 +1182,7 @@ top: {
 in {
   _class = "service";
   key = toString ./service-module.nix;
-  imports = [top.self.modules.service.envoy-gateways top.self.modules.service.coraza (lib.modules.importApply ./forward-proxy.nix top)];
+  imports = [top.self.modules.service.envoy-gateways top.self.modules.service.coraza (lib.modules.importApply ./forward-proxy.nix top) (lib.modules.importApply ./mesh-tls.nix top)];
 
   options.idr.envoy = mkOption {
     description = ''
@@ -1239,6 +1325,24 @@ in {
           internal = true;
           description = "Domains to issue certificates for with the CA of `caSecret`, as secrets named `tls:<domain>`.";
         };
+        ownChains = mkOption {
+          type = types.attrsOf (types.submodule {
+            options = {
+              serverNames = mkOption {type = types.listOf types.str;};
+              connectionManager = mkOption {type = types.attrsOf types.anything;};
+              listeners = mkOption {type = types.listOf types.str;};
+            };
+          });
+          default = {};
+          internal = true;
+          description = "By mesh ID, the applications' `ingress.chain`, with the listeners that it applies to.";
+        };
+        hostPorts = mkOption {
+          type = types.attrsOf (types.listOf types.bool);
+          default = {};
+          internal = true;
+          description = "By port, the services' `egress.hosts` that this egress serves at its listener `egress-<port>`. For each service, also whether it distinguishes its hosts there by the TLS server name.";
+        };
         signer = {
           cluster = mkOption {
             type = types.str;
@@ -1340,6 +1444,43 @@ in {
   # The daily renewal timer needs idr's systemd NixOS module, which other
   # Envoys do without.
   config = lib.mkMerge [
+    # A listener for each port of the services' egress hosts, which reads
+    # the TLS server name only where a service tells hosts apart by it: a
+    # protocol whose server speaks first would wait for it.
+    (let
+      generated = map (port: "egress-${port}") (lib.attrNames cfg.hostPorts);
+      clashes = lib.filter (listener: let
+        socket = listener.address.socket_address or {};
+      in
+        !(lib.elem (listener.name or null) generated)
+        && lib.toLower (socket.protocol or "tcp") == "tcp"
+        && cfg.hostPorts ? ${toString (socket.port_value or "")})
+      cfg.resources.listeners;
+    in {
+      assertions = [
+        {
+          assertion = clashes == [];
+          message = "idr.envoy: the listeners ${lib.concatMapStringsSep ", " (listener: listener.name or "?") clashes} take ports that egress hosts of the services need; give those hosts an egress of their own.";
+        }
+      ];
+      idr.envoy.resources.listeners = lib.mapAttrsToList (port: serverNames:
+        {
+          name = "egress-${port}";
+          address.socket_address = {
+            address = "::";
+            port_value = lib.toInt port;
+          };
+        }
+        // lib.optionalAttrs (lib.any lib.id serverNames) {
+          listener_filters = [
+            {
+              name = "envoy.filters.listener.tls_inspector";
+              typed_config."@type" = "type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector";
+            }
+          ];
+        })
+      cfg.hostPorts;
+    })
     (lib.optionalAttrs (options ? systemd.timers) {
       systemd.timers =
         lib.optionalAttrs (cfg.caSecret != null) {
@@ -1437,6 +1578,10 @@ in {
         {
           assertion = unshared == [];
           message = "idr.envoy: on this egress, a matcher picks each listener's filter chain by its sources first, which these listeners do not allow:\n${lib.concatStringsSep "\n" unshared}";
+        }
+        {
+          assertion = unmadeChains == [];
+          message = "idr.envoy: the ingress.chain of these services needs a listener that picks chains by server name, where all their names lead to one chain with an HTTP connection manager:\n${lib.concatStringsSep "\n" unmadeChains}";
         }
         {
           assertion = repeatedDomains == [];

@@ -873,6 +873,66 @@ in
     shortHash = size: text: builtins.substring 0 size (builtins.hashString "sha512" text);
 
     /**
+    The name of a modular service's unit, as nixpkgs names it: the names of
+    the service and its parents joined by `-`, without empty ones.
+
+    # Type
+
+    ```
+    serviceUnitName :: String -> String -> String
+    ```
+
+    # Arguments
+
+    parent
+    : The unit name of the parent service, `""` for a top-level one.
+
+    name
+    : The service's name under its parent.
+    */
+    serviceUnitName = parent: name:
+      if name == ""
+      then parent
+      else if parent == ""
+      then name
+      else "${parent}-${name}";
+
+    /**
+    What `f` takes from each modular service of a machine, nested services
+    included, as one list: `f` gets the service's unit name and its
+    configuration.
+
+    # Type
+
+    ```
+    concatMapServices :: (String -> AttrSet -> [a]) -> AttrSet -> [a]
+    ```
+
+    # Arguments
+
+    f
+    : A function of the unit name and the service, which returns a list.
+
+    services
+    : The machine's `system.services`.
+
+    # Example
+
+    ```nix
+    idr-lib.concatMapServices (unit: service: lib.optional (service.idr or {} ? mesh) unit) config.system.services
+    ```
+    */
+    concatMapServices = f: let
+      walk = parent: services:
+        lib.concatLists (lib.mapAttrsToList (name: service: let
+          unit = idr-lib.serviceUnitName parent name;
+        in
+          f unit service ++ walk unit service.services)
+        services);
+    in
+      walk "";
+
+    /**
     Read the domains of a certificate issued by `idr-update-certs` from its JSON
     SOPS file, where they are saved unencrypted.
 

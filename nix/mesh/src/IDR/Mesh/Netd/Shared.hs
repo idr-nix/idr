@@ -9,6 +9,8 @@
 -- \* values/<service id>/<name>.json, the values that the workload follows, of
 --   its own service and of the peers it reads;
 -- \* trust/<service id>/<name>.pem, the certificates of each trusted value alone;
+-- \* trust/spiffe.json, each service's trusted `ca` value as the authority
+--   for its SPIFFE trust domain, <service id>.mesh;
 -- \* certs/ca-certificates.crt, the system's certificates followed by those of
 --   the values it trusts, with ca-bundle.crt linking to it;
 -- \* proposals, where root proposes values and the agent's group takes them.
@@ -35,19 +37,22 @@ import Control.Concurrent (threadDelay)
 import Control.Exception (throwIO)
 import Control.Monad (forM, forM_, unless, void, when)
 import Data.Aeson
+import Data.Aeson.Key qualified as Key
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.ByteString.Base64 qualified as B64
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy qualified as BL
 import Data.List (nub)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as T
+import Data.X509 qualified as X509
 import GHC.Clock (getMonotonicTime)
 import GHC.Generics (Generic)
 import IDR.Common.Certificate qualified as Certificate
@@ -345,15 +350,45 @@ rebuild name service trusted = do
       owners = nub (map trustedOwner kept)
       ownerDirectory owner = alone </> T.unpack (serviceIdText owner)
   present <- listIfPresent alone
-  forM_ present $ \entry -> unless (entry `elem` map (T.unpack . serviceIdText) owners) (removePathForcibly (alone </> entry))
+  forM_ present $ \entry -> unless (entry == spiffeFile || entry `elem` map (T.unpack . serviceIdText) owners) (removePathForcibly (alone </> entry))
   forM_ owners $ \owner -> do
     let files = [(T.unpack (trustedName t) <.> "pem", foldMap T.encodeUtf8 (trustedCertificates t)) | t <- kept, trustedOwner t == owner]
     makeDirectory (ownerDirectory owner) 0o755 0
     before <- listIfPresent (ownerDirectory owner)
     forM_ before $ \entry -> unless (entry `elem` map fst files) (removePathForcibly (ownerDirectory owner </> entry))
     forM_ files $ \(file, contents) -> replace 0o644 (ownerDirectory owner </> file) contents
+  -- The mesh signer publishes its authority as `ca`. Other values can
+  -- contain certificates for uses such as HTTPS to an external service.
+  let spiffeAuthorities = [(trustedOwner t, trustedCertificates t) | t <- kept, trustedName t == "ca"]
+  replace 0o644 (alone </> spiffeFile) (BL.toStrict (encode (bundleMap spiffeAuthorities)))
   -- Last, as the start waits for the record: the bundle is then in place.
   writeRecord name service kept
+
+spiffeFile :: FilePath
+spiffeFile = "spiffe.json"
+
+-- A SPIFFE bundle map, as gRPC (gRFC A87) and Envoy read it: for each trust
+-- domain, <service id>.mesh, its authorities' certificates as keys of the
+-- use x509-svid. Each certificate is listed by its DER, with the kind of its
+-- key. Only RSA and EC keys are listed, and only domains with keys: a reader
+-- refuses the whole map for a key of another kind or a domain without keys.
+bundleMap :: [(ServiceId, [Text])] -> Value
+bundleMap domains =
+  object
+    [ "trust_domains"
+        .= object [Key.fromText (serviceIdText owner <> ".mesh") .= object ["keys" .= keys] | (owner, certificates) <- domains, let keys = mapMaybe key certificates, not (null keys)]
+    ]
+  where
+    key raw = do
+      -- Through idr's own reading first, which takes exactly one certificate.
+      certificate <- either (const Nothing) Just (Certificate.parsePem raw)
+      let body = T.concat (filter (not . T.isPrefixOf "-----") (map T.strip (T.lines (Certificate.pem certificate))))
+      der <- either (const Nothing) Just (B64.decode (T.encodeUtf8 body))
+      kind <- case X509.certPubKey . X509.getCertificate <$> X509.decodeSignedCertificate der of
+        Right (X509.PubKeyRSA _) -> Just ("RSA" :: Text)
+        Right (X509.PubKeyEC _) -> Just "EC"
+        _ -> Nothing
+      pure (object ["kty" .= kind, "use" .= ("x509-svid" :: Text), "x5c" .= [body]])
 
 -- Only a workload with trusted values has a record.
 writeRecord :: String -> Inventory.Service -> [Trusted] -> IO ()

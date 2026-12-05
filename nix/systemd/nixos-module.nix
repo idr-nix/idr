@@ -9,7 +9,7 @@ top: moduleArgs @ {
 in {
   key = toString ./nixos-module.nix;
 
-  imports = [./modular-units.nix ./data-directories.nix];
+  imports = [(lib.modules.importApply ./modular-units.nix top) (lib.modules.importApply ./data-directories.nix top)];
 
   options.idr.systemd.services = lib.mkOption {
     default = {};

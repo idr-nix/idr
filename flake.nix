@@ -210,6 +210,13 @@
       };
     };
 
+    # Sources only: idr builds the packages with its own nixpkgs, so the
+    # flake's inputs stay out of the lock. See nix/nix-grpc-store.
+    nix-grpc-store = {
+      url = "git+https://github.com/Mic92/nix-grpc-store?shallow=1&ref=refs/tags/v1.0.0";
+      flake = false;
+    };
+
     process-compose-flake.url = "git+https://github.com/Platonic-Systems/process-compose-flake?shallow=1";
 
     services-flake.url = "git+https://github.com/juspay/services-flake?shallow=1";

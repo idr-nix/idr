@@ -107,6 +107,19 @@
         `idr.forwardProxy.port`.
       '';
     };
+    passwords = mkOption {
+      type = types.listOf top.idr-lib.types.secretSource;
+      default = [];
+      description = ''
+        Passwords that the gateway asks of this grant's callers, besides
+        their mesh address, in `Proxy-Authorization`. They are for a workload
+        whose callers are programs that it cannot distinguish, as a bridge's. The
+        callers use the first, under the user name `idr-` and the first 16
+        hexadecimal digits of its SHA-256. To rotate one without a pause,
+        list the new one second, then first, then omit the old one, each
+        in a deployment. The gateway's machine reads them too.
+      '';
+    };
     envoy = mkOption {
       type = types.submodule (import ./forward-proxy-settings.nix {inherit lib;});
       default = {};
@@ -129,6 +142,68 @@
     proto = "tcp";
     inherit (proxy) port;
   };
+
+  # Hosts that the egress passes connections on to as they are. Modules that
+  # reach the same host, such as a token issuer, each list it.
+  hosts = lib.unique (map (entry: let
+    parts = builtins.match "(.+):([0-9]+)" entry;
+  in {
+    host = lib.toLower (lib.removeSuffix "." (lib.head parts));
+    port = lib.toInt (lib.last parts);
+  }) (egress.hosts or []));
+  hostNames = lib.unique (map (entry: entry.host) hosts);
+  byPort = lib.groupBy (entry: toString entry.port) hosts;
+  hostListener = port: "egress-${port}";
+  hostChain = entry: "${meshId}-${entry.host}-${toString entry.port}";
+  # A port of several hosts tells them apart by the TLS server name; one
+  # host alone takes every connection, of any protocol.
+  hostsEnvoy = {
+    resources = {
+      listeners =
+        lib.mapAttrsToList (port: entries: {
+          name = hostListener port;
+          filter_chains = map (entry:
+            {
+              name = hostChain entry;
+              filters = [
+                {
+                  name = "envoy.filters.network.tcp_proxy";
+                  typed_config = {
+                    "@type" = "type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy";
+                    stat_prefix = hostChain entry;
+                    cluster = hostChain entry;
+                  };
+                }
+              ];
+            }
+            // lib.optionalAttrs (lib.length entries > 1) {filter_chain_match.server_names = [entry.host];})
+          entries;
+        })
+        byPort;
+      # Resolved with the egress's name servers.
+      clusters =
+        map (entry: {
+          name = hostChain entry;
+          type = "LOGICAL_DNS";
+          load_assignment = {
+            cluster_name = hostChain entry;
+            endpoints = [
+              {
+                lb_endpoints = [
+                  {
+                    endpoint.address.socket_address = {
+                      address = entry.host;
+                      port_value = entry.port;
+                    };
+                  }
+                ];
+              }
+            ];
+          };
+        })
+        hosts;
+    };
+  };
 in {
   options = {
     domains = mkOption {
@@ -138,6 +213,20 @@ in {
       description = ''
         Domains that this service resolves to the egress, as in the mesh's
         peer `names`.
+      '';
+    };
+    hosts = mkOption {
+      type = types.listOf (types.strMatching "${dnsLabel}([.]${dnsLabel})*[.]?:[1-9][0-9]{0,4}");
+      default = [];
+      example = ["auth.example.com:443" "ldap.example.com:636"];
+      description = ''
+        Hosts outside the mesh that this service reaches by name, as
+        `host:port`. The names resolve to the egress. The egress resolves
+        them with its own name servers and forwards each connection as it is,
+        TLS included: this service verifies the host itself. The egress
+        distinguishes hosts that share a port by the TLS server name. The egress listens on
+        each port, which no other listener of it may take, and may connect
+        to it outside the mesh where `idr.mesh.internet` is enabled.
       '';
     };
     tls = mkOption {
@@ -154,8 +243,8 @@ in {
     };
     listeners = mkOption {
       type = types.listOf types.str;
-      default = ["http"] ++ lib.optional (egress.tls != []) "https";
-      defaultText = lib.literalMD ''`["http"]` when `tls` is empty and `["http" "https"]` otherwise'';
+      default = lib.optional (egress.domains != [] || egress.hosts == []) "http" ++ lib.optional (egress.tls != []) "https";
+      defaultText = lib.literalMD ''`["http"]`, with `"https"` when `tls` is not empty, and `[]` for `hosts` alone'';
       description = ''
         Names of the listeners this service uses on the egress. The egress
         must define each selected listener. Set this to `[]` for forward proxy
@@ -194,7 +283,7 @@ in {
     then proxyUrl forwardProxy.port
     else null;
   peer = {
-    names = egress.domains;
+    names = lib.unique (egress.domains ++ hostNames);
     trust = lib.optional (egress.tls != [] || lib.any (proxy: proxy.tls) proxies) "ca";
   };
   assertions =
@@ -204,17 +293,32 @@ in {
         assertion = lib.all (domain: lib.elem domain egress.domains) egress.tls;
         message = "${path}.tls may list only domains of ${path}.domains.";
       }
+      {
+        assertion = lib.all (entry: entry.port <= 65535) hosts;
+        message = "${path}.hosts lists a port above 65535.";
+      }
+      {
+        assertion = !(lib.any (name: lib.elem name egress.tls) hostNames);
+        message = "${path}.hosts passes TLS on as it is, so its hosts cannot be in ${path}.tls, whose connections the egress ends.";
+      }
     ];
 
   gatewayConfig = {
     config,
     options,
+    systemdPackage,
     ...
   }: let
+    pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
+    # A grant's passwords, as basic_auth's users file: each its own user,
+    # named after its hash, so that any listed password counts.
+    usersOf = proxy: "forward-proxy-users-${meshId}-${toString proxy.port}";
+    guarded = lib.filter (proxy: proxy.passwords != []) proxies;
     # This service's own filter chains name a listener too, without its
     # address.
     listenerNames = map (listener: listener.name or null) (lib.filter (listener: listener ? address) config.idr.envoy.resources.listeners);
     missing = lib.subtractLists listenerNames egress.listeners;
+    used = egress.listeners ++ map hostListener (lib.attrNames byPort);
     # The ports of the listeners that this service uses, which it may
     # connect to on the egress.
     inbound = lib.concatMap (listener:
@@ -226,7 +330,7 @@ in {
           port = socket.port_value;
         })
       ([(listener.address or {})] ++ map (additional: additional.address or {}) (listener.additional_addresses or [])))
-    (lib.filter (listener: lib.elem (listener.name or null) egress.listeners) config.idr.envoy.resources.listeners);
+    (lib.filter (listener: lib.elem (listener.name or null) used) config.idr.envoy.resources.listeners);
     # This service's filter chains that name no sources, as
     # `[listener, chain]` in JSON: its configuration for the egress alone tells
     # them, as the egress's merges them with others'.
@@ -234,7 +338,7 @@ in {
       # At the option's location, where lists merge by name as on the egress.
       (lib.evalModules {
         prefix = ["idr" "envoy"];
-        modules = options.idr.envoy.type.getSubModules ++ [{_module.args.name = "envoy";} egress.envoy];
+        modules = options.idr.envoy.type.getSubModules ++ [{_module.args.name = "envoy";} egress.envoy hostsEnvoy];
       })
       .config
       .resources
@@ -261,18 +365,37 @@ in {
       }
     ];
     idr.mesh.peers.${meshId}.inbound = inbound ++ map proxyInbound proxies;
+    idr.mesh.internet.allow = map (port: {
+      proto = "tcp";
+      port = lib.toInt port;
+    }) (lib.attrNames byPort);
     idr.forwardProxy.clients = lib.mkIf (proxies != []) {
-      ${meshId} = lib.listToAttrs (map (proxy: lib.nameValuePair (toString proxy.port) (proxyGrant proxy)) proxies);
+      ${meshId} = lib.listToAttrs (map (proxy:
+        lib.nameValuePair (toString proxy.port) (proxyGrant proxy
+          // lib.optionalAttrs (proxy.passwords != []) {users = config.idr.secrets.${usersOf proxy};}))
+      proxies);
     };
+    idr.secrets = lib.listToAttrs (map (proxy:
+      lib.nameValuePair (usersOf proxy) {
+        secrets = lib.listToAttrs (lib.imap0 (index: password: lib.nameValuePair "PASSWORD_${toString index}" password) proxy.passwords);
+        exec = pkgs.writers.writeNu "forward-proxy-users" ''
+          $env | transpose name value | where name =~ '^PASSWORD_[0-9]+$' | each {|entry|
+            let password = $entry.value | str trim --right --char "\n"
+            $"idr-($password | hash sha256 | str substring 0..15):{SHA}($password | ^${lib.getExe' pkgs.coreutils "sha1sum"} | split row " " | first | decode hex | encode base64)"
+          } | str join "\n"
+        '';
+      })
+    guarded);
     idr.envoy = _: {
-      imports = [egress.envoy];
+      imports = [egress.envoy hostsEnvoy];
       issued = egress.tls;
+      hostPorts = lib.mapAttrs (_: entries: [(lib.length entries > 1)]) byPort;
       sources = {
         ${meshId} = {
           range = top.idr-lib.envoySourceRange mesh;
           chains = unsourced;
           inherit (egress) coraza corazaRoutes;
-          listeners = lib.unique (egress.listeners ++ lib.filter lib.isString (map (listener: listener.name or null) declaredListeners));
+          listeners = lib.unique (used ++ lib.filter lib.isString (map (listener: listener.name or null) declaredListeners));
         };
       };
     };
