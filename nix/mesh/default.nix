@@ -49,6 +49,7 @@ in
       clock
       containers
       crypton
+      crypton-x509
       directory
       filepath
       effectful

@@ -138,6 +138,33 @@
         END { print "hosts: files dns" }
       ' "$idrNssSource" > "$out"
     '';
+  # The hosts of a workload without internet access: localhost and the
+  # machine's own names, which mean the workload itself (NixOS's localhost
+  # lines and the machine's `networking.hosts` in 127.0.0.0/24 and ::1). Any
+  # other address leads nowhere in its namespace, and as the file comes
+  # before the mesh resolver, its name would hide the mesh's.
+  hosts = pkgs.writeText "idr-mesh-hosts" (''
+      127.0.0.1 localhost
+      ::1 localhost
+    ''
+    + lib.concatStrings (lib.mapAttrsToList (address: names: "${address} ${lib.concatStringsSep " " names}\n")
+      (lib.filterAttrs (address: names: names != [] && (lib.hasPrefix "127.0.0." address || address == "::1")) config.networking.hosts)));
+  # A workload with internet access, a gateway, reaches the machine's other
+  # hosts too: the machine's /etc/hosts without loopback addresses outside
+  # 127.0.0.0/24, where a bridge has its names.
+  internetHosts =
+    pkgs.runCommand "idr-mesh-internet-hosts" {
+      idrHostsSource = config.environment.etc.hosts.source;
+    } ''
+      ${lib.getExe pkgs.buildPackages.gawk} '
+        $1 ~ /^127\./ && $1 !~ /^127\.0\.0\./ { next }
+        { print }
+      ' "$idrHostsSource" > "$out"
+    '';
+  hostsFile = name:
+    if meshServices.${name}.internet.enable
+    then "internet-hosts"
+    else "hosts";
   # With internet access, names that the mesh resolver refuses go to the
   # internet's resolvers.
   resolvs = lib.mapAttrs (name: service: let
@@ -147,11 +174,24 @@
       lib.concatMapStrings (address: "nameserver ${address}\n") ([service.serverAddress] ++ upstream)
     ))
   services;
-  # A workload binds its resolv.conf from /run, where the template copies it
-  # in place. Changing its resolvers only reloads the template's instances,
-  # and the workload keeps running and rereads the file.
+  # A workload binds its resolv.conf and hosts from /run, where the units
+  # below copy them in place. Changing them only reloads those units, and the
+  # workload keeps running and rereads the files.
+  copyHosts = "${lib.getExe' pkgs.coreutils "cp"} /etc/idr-mesh/hosts /etc/idr-mesh/internet-hosts /run/idr-mesh-resolv/";
   copyResolv = "${lib.getExe' pkgs.coreutils "cp"} /etc/idr-mesh/resolv/%i.conf /run/idr-mesh-resolv/%i.conf";
   resolvServices = {
+    idr-mesh-hosts = {
+      description = "Hosts file of the mesh workloads";
+      reloadTriggers = [hosts internetHosts];
+      requires = ["systemd-tmpfiles-setup.service"];
+      after = ["systemd-tmpfiles-setup.service"];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = copyHosts;
+        ExecReload = copyHosts;
+      };
+    };
     "idr-mesh-resolv@" = {
       description = "Mesh DNS resolvers for %i";
       reloadTriggers = lib.attrValues resolvs;
@@ -180,12 +220,13 @@
   in
     lib.genAttrs (units name) (_: {
       environment.LD_LIBRARY_PATH = lib.mkDefault "${userNss}";
-      wants = ["idr-mesh-resolv@${name}.service"];
-      after = ["idr-mesh-resolv@${name}.service"];
+      wants = ["idr-mesh-resolv@${name}.service" "idr-mesh-hosts.service"];
+      after = ["idr-mesh-resolv@${name}.service" "idr-mesh-hosts.service"];
       serviceConfig = {
         BindReadOnlyPaths = [
           "/run/idr-mesh-resolv/${name}.conf:/etc/resolv.conf"
           "${nsswitch}:/etc/nsswitch.conf"
+          "/run/idr-mesh-resolv/${hostsFile name}:/etc/hosts"
         ];
         IPAddressAllow = ["${service.serverAddress}/128"];
       };
@@ -263,6 +304,8 @@ in {
         };
         "idr-mesh/dns-server.nft".source = firewall.server;
         "idr-mesh/Corefile".source = corefile;
+        "idr-mesh/hosts".source = hosts;
+        "idr-mesh/internet-hosts".source = internetHosts;
       }
       // lib.mapAttrs' (name: resolv: lib.nameValuePair "idr-mesh/resolv/${name}.conf" {source = resolv;}) resolvs;
 

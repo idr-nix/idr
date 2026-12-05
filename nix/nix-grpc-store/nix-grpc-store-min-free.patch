@@ -1,0 +1,75 @@
+diff --git a/src/daemon/coordinator.cc b/src/daemon/coordinator.cc
+index 9b7ff05..2036ec3 100644
+--- a/src/daemon/coordinator.cc
++++ b/src/daemon/coordinator.cc
+@@ -6,6 +6,7 @@
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstdint>
++#include <exception>
+ #include <initializer_list>
+ #include <memory>
+ #include <mutex>
+@@ -34,6 +35,8 @@
+ #include <grpcpp/support/sync_stream.h>
+ 
+ #include <nix/store/globals.hh>
++#include <nix/store/local-fs-store.hh>
++#include <nix/store/store-open.hh>
+ #include <nix/util/file-system.hh>
+ 
+ #include "acl.hh"
+@@ -169,10 +172,31 @@ void Coordinator::restarting()
+     // finish, and a peer that misses the message just reconnects the old way.
+ }
+ 
++namespace {
++
++// The directory whose file system holds the backend store's paths: its real
++// store directory, which a chroot store such as `unix://...?root=/srv/nix`
++// has under its root, or the store directory for a store that keeps no
++// files of its own here. Resolving the configuration opens no connection.
++auto spaceDirOf(const Options & options) -> std::string
++{
++    try {
++        auto const config = nix::resolveStoreConfig(nix::StoreReference::parse(options.storeUri));
++        if (auto const * fsConfig = dynamic_cast<const nix::LocalFSStoreConfig *>(&*config)) {
++            return fsConfig->realStoreDir.get().string();
++        }
++    } catch (std::exception &) {
++    }
++    return options.storeDir;
++}
++
++} // namespace
++
+ Coordinator::Coordinator(const Options & options, Auth & auth, Metrics & metrics, IdleTracker & idle)
+     : cache(options.niks3)
+     , options(options)
+     , metrics(metrics)
++    , spaceDir(spaceDirOf(options))
+ {
+     if (options.builder) {
+         Builder::Config self{.advertise = options.advertise, .systems = {nix::settings.thisSystem.get()}, .features = {}, .maxJobs = options.maxJobs};
+@@ -389,7 +413,7 @@ void Coordinator::tick()
+     }
+     builder->tick();
+     struct statvfs vfs{};
+-    if (options.minFree == 0 || statvfs(options.storeDir.c_str(), &vfs) != 0) {
++    if (options.minFree == 0 || statvfs(spaceDir.c_str(), &vfs) != 0) {
+         return;
+     }
+     const bool healthy = static_cast<uint64_t>(vfs.f_bavail) * vfs.f_frsize >= options.minFree;
+diff --git a/src/daemon/coordinator.hh b/src/daemon/coordinator.hh
+index f3062d1..5527a42 100644
+--- a/src/daemon/coordinator.hh
++++ b/src/daemon/coordinator.hh
+@@ -94,6 +94,8 @@ private:
+     std::optional<Elector> elector;
+     grpc::HealthCheckServiceInterface * health = nullptr;
+     std::atomic<bool> lastHealthy{true};
++    // Whose free space gates builds: see spaceDirOf.
++    std::string spaceDir;
+     void setSchedulerActive(bool active);
+     void runRemoteSession(Builder & bld, const std::stop_token & stop);
+     void askLocalDaemon(Builder & bld);

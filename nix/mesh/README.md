@@ -104,6 +104,12 @@ name can belong to only one peer. Exact names return IPv6 addresses directly.
 For a wildcard, an AAAA answer includes a CNAME to the peer's mesh name and
 its IPv6 addresses. Changing the names does not restart the workload.
 
+A workload without `internet` access gets an `/etc/hosts` of `localhost` and
+the machine's `networking.hosts` in `127.0.0.0/24` and `::1`, such as its
+host name. These names mean the workload itself. A workload with `internet`
+access gets the machine's `/etc/hosts` without its entries in `127.0.0.0/8`
+outside `127.0.0.0/24`, such as a [bridge](../bridge/README.md)'s hosts.
+
 ### Shared values
 
 A service can keep JSON values in etcd for its instances, and for the peers that
@@ -200,6 +206,16 @@ workload reads the certificate and chain from `/run/idr-mesh/tls/<name>.pem`
 and the private key from `/run/idr-mesh/tls/<name>.key`. In the workload
 configuration, `config.idr.mesh.tls.certificates.<name>.cert` and `.key` give
 these paths.
+
+A certificate with `certificates.<name>.spiffe = "<path>"` also carries the
+SPIFFE ID `spiffe://<service id>.mesh/<path>`, which identifies its holder.
+A peer that trusts the authority verifies such IDs with
+`/run/idr-mesh/trust/spiffe.json`. The bundle maps each service's trusted
+`ca` value to its trust domain, `<service id>.mesh`, and leaves out other
+trusted values. A verifier that
+admits several services, such as an Envoy listener, distinguishes them by
+their source too, as Envoy's
+[mesh certificates](../envoy/README.md#mesh-certificates) describe.
 
 When a certificate changes, `onRenew` applies to every unit of the running
 workload. Set it to `reload` (the default), `restart`, or `none`.
@@ -537,6 +553,11 @@ Further units of the service run in its workload when listed:
 idr.mesh.units = ["worker"];
 systemd.services.worker.serviceConfig.ExecStart = "...";
 ```
+
+A workload's units cannot change or leave its network namespace. A program
+that needs namespaces of its own, such as a build sandbox, runs with
+`idr.mesh.confine = false`. The workload's units that run as root can then
+leave the namespace.
 
 A lease is held by one instance of a service at a time:
 

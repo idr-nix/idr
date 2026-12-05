@@ -145,8 +145,8 @@ top: {lib, ...}: {
                 }
               ];
             })
-            # Root on beta shares a certificate that alpha's app trusts.
-            {app.idr.mesh.shared = lib.mkIf (name == "beta") ["ca" "greeting"];}
+            # Root on beta shares certificates that alpha's app trusts.
+            {app.idr.mesh.shared = lib.mkIf (name == "beta") ["ca" "extra-ca" "greeting"];}
             # beta's app opens a port to every peer by a rule of its own, and
             # has a table of its own.
             (lib.mkIf (name == "beta") {
@@ -166,7 +166,7 @@ top: {lib, ...}: {
               app.idr.mesh.peers.${meshFixture.instances.beta.id} = {
                 names = ["named.example.test" "*.wild.example.test"];
                 maxInstances = 1;
-                trust = ["ca"];
+                trust = ["ca" "extra-ca"];
                 shared = ["greeting"];
               };
               app.systemd.service.serviceConfig = {
@@ -212,6 +212,7 @@ top: {lib, ...}: {
 
           proposals = f"{files('beta')}/proposals"
           shared = f"{files('beta')}/values/{instances['beta']['id']}/ca"
+          extra_ca = f"{files('beta')}/values/{instances['beta']['id']}/extra-ca"
 
           # Root on beta proposes a value, which etcd keeps without a lease.
           def propose(replaces, value, name="ca"):
@@ -232,6 +233,7 @@ top: {lib, ...}: {
           alpha.succeed("sleep 5")
           assert alpha.succeed(active).strip() == "activating"
           propose(None, {"certificates": []})
+          propose(None, {"certificates": []}, name="extra-ca")
           alpha.wait_for_unit("app.service", timeout=60)
           wait_registered(alpha)
           # The caller trusts the CA of beta's TLS server, and starts with it.
@@ -460,11 +462,12 @@ top: {lib, ...}: {
               system = alpha.succeed("cat /etc/ssl/certs/ca-certificates.crt")
               same_as_system = f"cmp <(nsenter --target {app} --mount cat /etc/ssl/certs/ca-certificates.crt) /etc/ssl/certs/ca-certificates.crt"
               alpha.succeed(same_as_system)
-              # ca has no certificate yet.
+              # Neither value has a certificate yet.
               missing = "idr-mesh status | jq -e '.workloads.app.missingTrust == "
-              alpha.succeed(missing + f"[\"{instances['beta']['id']}/ca\"]'")
+              beta_id = instances["beta"]["id"]
+              alpha.succeed(missing + f"[\"{beta_id}/ca\",\"{beta_id}/extra-ca\"]'")
               metrics = alpha.succeed("idr-mesh metrics /run/mesh-test.prom && cat /run/mesh-test.prom")
-              assert f'idr_mesh_missing_trust{{workload="app",service="{instances["alpha"]["id"]}"}} 1' in metrics, metrics
+              assert f'idr_mesh_missing_trust{{workload="app",service="{instances["alpha"]["id"]}"}} 2' in metrics, metrics
               certificate = beta.succeed("cat ${../../devshell/checks/fixtures/etcd/ca.pem}").strip()
               initial = json.loads(beta.succeed(f"cat {shared}.json"))
               propose(initial["revision"], {"certificates": [certificate]})
@@ -483,7 +486,7 @@ top: {lib, ...}: {
               retry(lambda _: delivered("/etc/ssl/certs/ca-certificates.crt"), timeout_seconds=60)
               for path in ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"]:
                   assert delivered(path), path
-              alpha.wait_until_succeeds(missing + "[]'", timeout=30)
+              alpha.wait_until_succeeds(missing + f"[\"{beta_id}/extra-ca\"]'", timeout=30)
 
               # A proposal for a value that has since changed is not stored.
               propose(None, {"certificates": []})
@@ -495,10 +498,21 @@ top: {lib, ...}: {
               alpha.wait_until_succeeds(same_as_system, timeout=60)
               assert alpha.succeed("systemctl show app.service --property=MainPID --value").strip() == app
 
+              # A separate trusted value reaches the HTTPS bundle. The
+              # service's SPIFFE authority comes only from its ca value.
+              record = "/run/idr-mesh-apply/app/shared.json"
+              extra = json.loads(beta.succeed(f"cat {extra_ca}.json"))
+              propose(extra["revision"], {"certificates": [certificate]}, name="extra-ca")
+              alpha.wait_until_succeeds(f"jq -e '.state.recordTrusted | any(.trustedName == \"extra-ca\" and (.trustedCertificates | length) == 1)' {record}", timeout=60)
+              assert delivered("/etc/ssl/certs/ca-certificates.crt")
+              alpha.succeed(f"nsenter --target {app} --mount jq -e '.trust_domains == {{}}' /run/idr-mesh/trust/spiffe.json")
+              extra = json.loads(beta.succeed(f"cat {extra_ca}.json"))
+              propose(extra["revision"], {"certificates": []}, name="extra-ca")
+              alpha.wait_until_succeeds(same_as_system, timeout=60)
+
               # Certificates of a value that the workload no longer trusts, as
               # after it was removed from its configuration while the workload
               # was stopped, are gone when it starts.
-              record = "/run/idr-mesh-apply/app/shared.json"
               fixture = "${../../devshell/checks/fixtures/etcd/ca.pem}"
               alpha.succeed(
                   "systemctl stop app.service",
@@ -524,7 +538,7 @@ top: {lib, ...}: {
               for machine in [alpha, beta]:
                   machine.wait_until_succeeds(inside(f"test -e {greeting}").replace("--net -- ", "-- "), timeout=60)
                   assert json.loads(read(machine, greeting))["value"] == "hello"
-              # alpha's app only trusts the certificates of ca, and has no file of it.
+              # The caller reads ca through its PEM trust bundle.
               alpha.fail(inside(f"test -e /run/idr-mesh/shared/{beta_id}/ca.json").replace("--net -- ", "-- "))
               beta.succeed(inside(f"test -e /run/idr-mesh/shared/{beta_id}/ca.json").replace("--net -- ", "-- "))
               # alpha's app, which can reload, reloads for the new value.

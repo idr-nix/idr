@@ -33,6 +33,8 @@
 - [Service mesh](./nix/mesh/README.md)
   - [Mesh operations](./docs/mesh-operations.md)
 - [Envoy](./nix/envoy/README.md)
+- [Bridges](./nix/bridge/README.md)
+- [Nix daemons of services](./nix/nix-daemon/README.md)
 - [agentgateway](./nix/agentgateway/README.md)
 - [Authelia](./nix/authelia/README.md)
 - [niks3 binary caches](./nix/niks3/README.md)
@@ -41,6 +43,7 @@
 - [SIP gateways](./nix/sip/README.md)
 - [TURN and STUN gateways](./nix/coturn/README.md)
 - [Ceph](./nix/ceph/README.md)
+- [nix-grpc-store](./nix/nix-grpc-store/README.md)
 
 # Module options
 - [nixos](docs/generated/nixos-options.md)

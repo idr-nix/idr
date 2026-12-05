@@ -1,9 +1,10 @@
 ## OIDC tokens
 
-Services that tell their callers by OpenID Connect tokens, such as a
-[binary cache](../niks3/README.md), take a token from a machine, which gets
-it as a client of its own or for a user who confirms it once, and from a
-developer, who logs in with a browser.
+Some services, such as a [binary cache](../niks3/README.md), identify their
+callers by OpenID Connect tokens. Such a service takes a token from a
+machine or a workload, and from a developer. A machine or a workload gets
+the token as a client of its own, or for a user who confirms it once. A
+developer logs in with a browser.
 
 ### A machine's token
 
@@ -44,7 +45,12 @@ A file is its `template`, in which `$ACCESS_TOKEN` is the token, or the
 output of its `exec`. That program finds the token in the variable
 `ACCESS_TOKEN` of its environment, and with it `EXPIRES_AT`, in seconds since
 1970, `CLIENT_ID` and `ISSUER`. `parameters` adds fields to the request for
-the tokens, such as `audience`, where the issuer takes them.
+the tokens, such as `audience`, where the issuer takes them. On a machine
+whose own programs reach no network, as with IDR's preset, the service
+reaches the issuer through a [bridge](../bridge/README.md). It reaches the
+issuer by the issuer's name among the bridge's hosts, or through the
+bridge's forward proxy. `proxy` takes the environment of that forward
+proxy.
 
 `config.idr.oidc-tokens.<name>.files.<file>` is a
 [secret](../secrets/README.md#use-a-secret): give it to an option that takes
@@ -57,8 +63,9 @@ files. The content changes with every token:
   `reloadTarget`, and one that reads it only when it starts lists its
   `restartTarget` in `idr.secrets-restarts`, as for any
   [secret](../secrets/README.md#connect-a-service). With each token, the
-  service reloads the target and restarts the services listed. A unit that
-  loads the file as a systemd credential has its copy from its start.
+  service reloads the target. It also restarts the listed services that
+  began to start before the token. A unit that loads the file as a systemd
+  credential has its copy from its start.
 
 At the issuer, register a confidential client for the machine, with the
 client credentials grant and its secret presented by HTTP Basic
@@ -88,6 +95,59 @@ of a user's ID token's if that ends earlier.
 While the issuer does not answer, it tries again every ten seconds and the
 files keep the last token. A deployment that changes the client's secret
 restarts the service; the files stay meanwhile.
+
+### A workload's token
+
+A [mesh workload](../mesh/README.md) gets a token of its own with
+`modules.service.oidc-tokens`. This module takes the same options as
+`modules.nixos.oidc-tokens`, with `egress` in place of `proxy`. The
+workload's machine imports `modules.nixos.oidc-tokens`:
+
+```nix
+# nix/role/farm/nixos-module.nix, with top.inputs.idr.modules.nixos.oidc-tokens among its imports
+config = lib.mkIf cfg.enable {
+  system.services.farm-node = {config, ...}: {
+    imports = with top.inputs.idr.modules.service; [nix-grpc-store oidc-tokens];
+    idr.envoy.gateways.outbound = {
+      id = "e2e2e2e2e2e2";
+      psk = {sopsFile = ./outbound-psk.enc.json; key = "psk";};
+    };
+    idr.oidc-tokens.niks3 = {
+      issuer = "https://auth.example.com";
+      clientId = "farm-ci";
+      clientSecret = {sopsFile = ./secrets.enc.json; key = "oidc-client-secret";};
+      egress = "outbound";
+      files.token.template = "$ACCESS_TOKEN";
+    };
+    idr.nix-grpc-store.niks3.tokenFile = config.idr.oidc-tokens.niks3.files.token;
+    # The store's other settings.
+  };
+};
+```
+
+The unit `<service>-oidc-token-<name>`, here `farm-node-oidc-token-niks3`,
+runs in the workload's network, with the workload's names. Only this unit
+reads the client's secret. It reaches the issuer as the workload's other
+programs do:
+
+- by a mesh peer's `names`, as for an issuer behind the mesh's ingress.
+- through the egress of the [gateway](../envoy/README.md#gateways) that
+  `egress` names. The egress role imports that gateway's `module`, and the
+  egress forwards connections to the issuer's host.
+
+The workload's main unit starts when the token's unit is ready. That unit is
+ready when the files hold a token, or when it asks a user to log in. It has
+one minute from its start to become ready. If it is not ready in time,
+the main unit starts without a valid token. The main unit then restarts when the
+token comes, if it lists the `restartTarget`.
+
+A restart of the workload, also in a deployment, keeps the token in its files
+until its renewal is due, unless the token's settings changed.
+
+The files are secrets of the workload. The workload's programs that read
+them join the token's `group`. nix-grpc-store does this by itself. The
+programs follow the files as on a machine, with the workload's
+`idr.secrets-restarts`.
 
 ### A user's token on a machine
 

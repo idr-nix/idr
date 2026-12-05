@@ -115,9 +115,11 @@ The following options are relative to `idr.envoy.gateways.<name>`.
 | `ingress.certificates` | Certificates the ingress presents for the application's domains. Pass declarations from `idr.certs` or map certificate names to the JSON SOPS files written by [`idr-update-certs`](../certs/README.md). |
 | `ingress.tlsListeners` | Listeners that present those certificates. Defaults to `["https" "http3"]`. |
 | `ingress.routes` | Route table for the application. Defaults to `"https"`. Use this name when adding virtual hosts in `ingress.envoy`. |
+| `ingress.chain` | A filter chain of the application's own on the TCP listeners of `ingress.tlsListeners`, for connection settings such as HTTP/2 windows. It copies the chain that its `serverNames` select, with `connectionManager` merged in. |
 | `egress.domains` | Domains that the application resolves to this gateway. |
+| `egress.hosts` | Hosts outside the mesh, as `host:port`, that the application reaches by name through the egress. The egress forwards each connection as it is, TLS included, so the application verifies the host. |
 | `egress.tls` | Domains from `egress.domains` reached over HTTPS. The gateway issues `tls:<domain>` for each, and the application trusts its CA. |
-| `egress.listeners` | Listeners the application uses. Defaults to `["http"]`, or `["http" "https"]` when `egress.tls` is nonempty. Set to `[]` for forward proxy access alone. |
+| `egress.listeners` | Listeners the application uses. Defaults to `["http"]`, or `["http" "https"]` when `egress.tls` is nonempty, and to `[]` for `egress.hosts` alone. Set to `[]` for forward proxy access alone. |
 | `egress.forwardProxy`, `egress.forwardProxies.<grant>` | Destination policy and listener port for a forward proxy grant. The application's HTTP client uses the grant's `url`. |
 | `ingress.secrets`, `egress.secrets` | Secret sources the gateway reads and exposes as named generic Envoy secrets. |
 | `ingress.envoy`, `egress.envoy` | Native Envoy configuration contributed to the corresponding direction, including listeners, virtual hosts, and clusters. |
@@ -129,7 +131,8 @@ uses HTTPS to reach the upstream host. The egress role gives Envoy
 without publishing them. The egress opens the listener ports listed in the
 workload's `egress.listeners` for that gateway. A listener also carries
 other TCP protocols, with a chain of Envoy's `tcp_proxy`, as for
-[Authelia's LDAP](../authelia/README.md#ldap).
+[Authelia's LDAP](../authelia/README.md#ldap). `egress.hosts` makes such
+chains, and their listeners, for hosts that the application names.
 
 Applications sharing a listener can each declare several chains, matched by
 `filter_chain_match`. A chain the workload defines in its gateway entry's
@@ -162,7 +165,9 @@ on the worker. In this example, both grants use the same gateway ID and PSK.
 
 For each grant, choose `allowPublic` for any public destination or `hostnames`
 for exact, case-insensitive DNS names. Each grant for the same workload on the same gateway needs a
-different listener port. The default is 3128.
+different listener port. The default is 3128. A grant with `passwords` also
+asks for one of them in `Proxy-Authorization`, under the user name that the
+option names. A [bridge](../bridge/README.md) adds them for its programs.
 
 ```nix
 # nix/role/webhook-worker/nixos-module.nix
@@ -245,7 +250,9 @@ Envoy filters IPv4 and IPv6 addresses before admitting them to the
 forward-proxy DNS cache. The filter covers IP literals and refreshed DNS
 answers. It blocks mesh, private, loopback, link-local, and reserved
 addresses, including known metadata endpoints. The filter applies to the
-forward proxy's upstream clusters.
+forward proxy's upstream clusters. The proxy also does not reach its own
+machine or the ports that the machine publishes. No workload connects to its
+host.
 
 Set `idr.forwardProxy.blockedDestinations` for protected IPs or networks
 that use public addresses. Include public addresses that destination NAT
@@ -1042,6 +1049,73 @@ fields of the cluster, such as upstream TLS, in `idr.envoy.resources.clusters`
 under the same name. An application behind an ingress declares the cluster
 that leads to it in the gateway entry's `ingress.envoy.meshClusters`, with
 `config.idr.mesh.id` as the peer.
+
+### Mesh certificates
+
+Some peers identify their callers by their certificates, inside the mesh's
+encryption. With `idr.envoy.meshTls.enable`, the service's
+`idr.mesh.tls.caSecret` issues Envoy a
+[mesh certificate](../mesh/README.md#certificates) with the SPIFFE ID
+`meshTls.identity`. A peer admits Envoy by this ID. A listener or cluster
+that names `meshTls.certificate` and `meshTls.validation` in its TLS context
+presents the certificate and verifies the peer's, as this cluster does:
+
+```nix
+# nix/role/proxy/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
+system.services.proxy = {config, ...}: let
+  inherit (config.idr.envoy) meshTls;
+  orders = key: {
+    name = "orders";
+    transport_socket = {
+      name = "envoy.transport_sockets.tls";
+      typed_config = {
+        "@type" = "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext";
+        common_tls_context = {
+          tls_certificate_sds_secret_configs = [meshTls.certificate];
+          combined_validation_context = {
+            default_validation_context.match_typed_subject_alt_names = [{
+              san_type = "URI";
+              matcher.exact = "spiffe://d4d4d4d4d4d4.mesh/orders";
+            }];
+            validation_context_sds_secret_config = meshTls.validation meshTls.bundles key;
+          };
+        };
+      };
+    };
+  };
+in {
+  # ... mesh ID, listeners and the cluster orders, as above
+  idr.secrets.proxy-ca = {sopsFile = ./proxy-ca.enc.json; key = "passphrase";};
+  idr.mesh.tls.caSecret = config.idr.secrets.proxy-ca;
+  # The peer's authority, read again when it changes.
+  idr.mesh.peers."d4d4d4d4d4d4" = {trust = ["ca"]; shared = ["ca"];};
+  idr.envoy.meshTls.enable = true;
+  # The key follows the cluster's whole configuration, its mesh cluster
+  # included, so that a changed cluster reads the map anew.
+  idr.envoy.resources.clusters = let
+    fields = [config.idr.envoy.meshClusters.orders (orders "")];
+    key = builtins.substring 0 16 (builtins.hashString "sha256" (builtins.toJSON fields));
+  in [(orders key)];
+};
+```
+
+Give `meshTls.validation` a SPIFFE bundle map: the mesh's map,
+`meshTls.bundles`, or a file of another origin. Beside the map, name the
+identities that may connect, as above. The map alone admits every
+certificate of its trust domains. Envoy restarts when the mesh's map gains
+its first trust domain or loses its last.
+
+A listener names the same two values in its `DownstreamTlsContext`. Give each
+listener and cluster a key of its own that follows its configuration, as the
+cluster's key above does. Envoy can refuse a whole resource that shares a
+key with another. Envoy finds the authority by the first URI of a
+certificate, but matches the named identities against all its URIs. A
+service's authority can sign any URI. So a listener that several services
+reach distinguishes them by their source too. Give each service a filter
+chain of its own, with
+`filter_chain_match.direct_source_prefix_ranges = [(top.idr-lib.envoySourceRange {inherit (config.idr.mesh) ipv6Prefix; id = "d4d4d4d4d4d4";})]`.
+On a listener with `filter_chain_matcher`, the matcher selects the service's
+chain by its direct source address instead.
 
 ### Metrics
 

@@ -16,7 +16,7 @@
 # the bind themselves; naming dataDir there too restarts them, after the bind,
 # when it changes. Removing dataDir stops the bind before activation, and with
 # it those units, which start again afterwards.
-{
+top: {
   config,
   lib,
   pkgs,
@@ -25,13 +25,7 @@
 }: let
   inherit (lib) mkOption types;
   machine = config;
-  # As nixpkgs names a service's units.
-  dash = before: after:
-    if after == ""
-    then before
-    else if before == ""
-    then after
-    else "${before}-${after}";
+  dash = top.idr-lib.serviceUnitName;
 
   # In normal form, so that paths compare as text, and nowhere in the store,
   # which externalPath allows when a path names no store object. The NixOS
@@ -94,9 +88,7 @@
   };
 
   # Services with a data directory, nested ones included, with their units.
-  collect = prefix: name: service: let
-    unit = dash prefix name;
-  in
+  placed = top.idr-lib.concatMapServices (unit: service:
     lib.optional (service.idr.dataDir != null || service.idr.dataDirMount != null) {
       inherit unit;
       inherit (service.idr) dataDir stateDirectory;
@@ -105,9 +97,8 @@
         then service.idr.dataDir
         else service.idr.dataDirMount;
       units = map (dash unit) (lib.attrNames service.systemd.services);
-    }
-    ++ lib.concatLists (lib.mapAttrsToList (collect unit) service.services);
-  placed = lib.concatLists (lib.mapAttrsToList (collect "") machine.system.services);
+    })
+  machine.system.services;
   mounted = lib.filter (entry: entry.dataDir != null && entry.stateDirectory != null) placed;
   guard = entry: "idr-data-directory@${utils.escapeSystemdPath entry.dataDir}";
   checkMount = entry: lib.mkIf (entry.expectedMount != null) (escapeSpecifiers entry.expectedMount);

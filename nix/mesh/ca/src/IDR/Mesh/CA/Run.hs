@@ -372,7 +372,7 @@ issue run permitted ca chain' = do
       kept <- readLeaf (leafPath entry)
       usable <- case kept of
         Just l
-          | leafNames l == namesOf entry && leafDays l == days entry ->
+          | leafNames l == namesOf entry && leafIdentity l == identity entry && leafDays l == days entry ->
               and <$> sequence [validFor (days entry * 86400 - 43200) (leafCertificate l), issuedBy signing (leafCertificate l), belongs (leafCertificate l) (leafKey l)]
         _ -> pure False
       current' <- case kept of
@@ -381,8 +381,8 @@ issue run permitted ca chain' = do
           (c, key') <-
             if intermediate entry
               then newIntermediate signing (unit configured) (days entry)
-              else newLeaf signing (namesOf entry) (days entry)
-          let l = Leaf c key' (namesOf entry) (days entry)
+              else newLeaf signing (namesOf entry) (spiffeIdText <$> identity entry) (days entry)
+          let l = Leaf c key' (namesOf entry) (identity entry) (days entry)
           keepLeaf (leafPath entry) l
           pure l
       let joined parts = T.encodeUtf8 (T.concat [T.strip part <> "\n" | part <- parts])

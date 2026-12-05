@@ -82,6 +82,12 @@ in {
         };
         # An ingress redirects plain HTTP to HTTPS unless it chooses otherwise.
         httpRedirect.enable = lib.mkDefault true;
+        ownChains = lib.mkIf (ingress.chain != null) {
+          ${meshId} = {
+            inherit (ingress.chain) serverNames connectionManager;
+            listeners = ingress.tlsListeners;
+          };
+        };
         resources = {
           secrets =
             lib.mapAttrsToList (name: _: {

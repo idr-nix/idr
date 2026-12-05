@@ -5,13 +5,17 @@
 module IDR.Mesh.CA.Settings
   ( Settings (..),
     Issued (..),
+    SpiffeId,
+    spiffeIdText,
     files,
   )
 where
 
 import Data.Aeson
+import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Maybe (catMaybes)
 import Data.Text (Text)
+import Data.Text qualified as T
 
 data Settings = Settings
   { unit :: Text,
@@ -40,13 +44,39 @@ data Settings = Settings
     issued :: [Issued]
   }
 
+-- A SPIFFE ID as the specification writes it: spiffe://, a trust domain of
+-- lowercase letters, digits, dots, dashes and underscores, and a path of
+-- segments of letters, digits, dots, dashes and underscores, none of them
+-- `.` or `..`. Such an ID needs no quoting among a certificate's names.
+newtype SpiffeId = SpiffeId Text
+  deriving (Eq)
+
+spiffeIdText :: SpiffeId -> Text
+spiffeIdText (SpiffeId text) = text
+
+instance ToJSON SpiffeId where
+  toJSON = toJSON . spiffeIdText
+
+instance FromJSON SpiffeId where
+  parseJSON = withText "SPIFFE ID" $ \raw ->
+    case T.splitOn "/" <$> T.stripPrefix "spiffe://" raw of
+      Just (domain : path@(_ : _))
+        | T.length raw <= 2048 && named domainCharacter domain && all segment path -> pure (SpiffeId raw)
+      _ -> fail "a SPIFFE ID is spiffe://<trust domain>/<path>, as the SPIFFE specification writes them"
+    where
+      named allowed text = not (T.null text) && T.all allowed text
+      domainCharacter c = isAsciiLower c || isDigit c || c `elem` ("._-" :: String)
+      segment text = named (\c -> domainCharacter c || isAsciiUpper c) text && text `notElem` [".", ".."]
+
 -- A certificate to issue: for these names and so many days, written as one
 -- file with its chain and key, as two with the chain and with the key, or
 -- both. An intermediate CA has no names: it signs servers' certificates for
--- whatever names the service's CA may sign for.
+-- whatever names the service's CA may sign for. With an identity, the
+-- certificate also tells who presents it, as its only URI name.
 data Issued = Issued
   { label :: Text,
     names :: [Text],
+    identity :: Maybe SpiffeId,
     intermediate :: Bool,
     days :: Integer,
     combined :: Maybe FilePath,
@@ -79,6 +109,7 @@ instance FromJSON Issued where
     Issued
       <$> o .: "label"
       <*> o .: "names"
+      <*> o .:? "spiffe"
       <*> o .:? "ca" .!= False
       <*> o .:? "days" .!= 7
       <*> o .:? "combined"

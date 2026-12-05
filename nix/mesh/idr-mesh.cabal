@@ -97,6 +97,7 @@ executable idr-mesh
     , clock
     , containers
     , crypton               >=1.1
+    , crypton-x509
     , directory
     , effectful
     , effectful-core

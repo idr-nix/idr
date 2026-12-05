@@ -6,6 +6,17 @@ def main [settings: path] {
   let issuer = $token.issuer | str trim --right --char "/"
   let file = $env.CREDENTIALS_DIRECTORY? | default "" | path join client-secret
   let secret = if ($file | path exists) { open --raw $file | str trim }
+  let renewed = $token.directory | path join .renewed
+  # A restart, as for a changed client secret, is ready at once while the
+  # files keep an unexpired token of these settings. With resume, that token
+  # stays until its renewal is due. Without, the unit gets a new one at once.
+  let kept = kept $token $renewed
+  if $kept != null {
+    tell --ready $"the files keep a token, to be renewed at ($kept.renew_at * 1_000_000_000 | into datetime | format date "%+")"
+    # A workload's unit stops and starts with the workload, whose followers
+    # have just read the token: it lasts them until its renewal.
+    if $token.resume { pause ($kept.renew_at - (date now | into int) // 1_000_000_000) }
+  }
   loop {
     let seconds = try {
       let provider = http get --max-time 20sec $"($issuer)/.well-known/openid-configuration"
@@ -36,19 +47,36 @@ def main [settings: path] {
         if $made.exit_code != 0 { error make {msg: $"($file.name) is not made: ($made.stderr | str trim)"} }
         keep ($token.directory | path join $file.name) $made.stdout
       }
-      # Root watches this file to tell the followers of the others.
-      if $token.files != [] { keep ($token.directory | path join .renewed) "" }
-      tell $"a token for ($life) s"
+      tell --ready $"a token for ($life) s"
+      # Root watches this file to tell the followers of the others. Written
+      # once the unit is ready, it starts root's unit after the start of a
+      # follower that waited for the first token, which root leaves running.
+      if $token.files != [] {
+        keep $renewed ({version: 1, settings: $token, expires_at: ($now + $life), renew_at: ($now + $life * 2 // 3)} | to json --raw)
+      }
       $life * 2 // 3
     } catch {|error|
       print --stderr $"no token from ($issuer): ($error.msg)"
       10
     }
-    # sleep does not count the time that the machine is suspended, which its
-    # uptime does: a workstation that wakes renews within ten seconds.
-    let due = (sys host).uptime + ([$seconds 5] | math max) * 1sec
-    while (sys host).uptime < $due { sleep 10sec }
+    pause ([$seconds 5] | math max)
   }
+}
+
+# sleep does not count the time that the machine is suspended, which its
+# uptime does: a workstation that wakes renews within ten seconds.
+def pause [seconds: int] {
+  let due = (sys host).uptime + $seconds * 1sec
+  while (sys host).uptime < $due { sleep ([10sec ($due - (sys host).uptime)] | math min) }
+}
+
+# The record of the token that the files hold, if it has these settings and
+# has not expired.
+def kept [token: record, renewed: path] {
+  try {
+    let record = open --raw $renewed | from json
+    if $record.version == 1 and $record.settings == $token and $record.expires_at > (date now | into int) // 1_000_000_000 { $record }
+  } catch { null }
 }
 
 # A request of the client's, which names itself in it without a secret.
@@ -106,7 +134,8 @@ def by-device [token: record, secret: any, provider: record] {
     }
   }
   let device = granted (ask $token $secret $provider.device_authorization_endpoint $token.parameters)
-  tell $"Confirm the code ($device.user_code) at ($device.verification_uri_complete? | default $device.verification_uri)"
+  # A start does not wait for the user.
+  tell --ready $"Confirm the code ($device.user_code) at ($device.verification_uri_complete? | default $device.verification_uri)"
   mut wait = $device.interval? | default 5
   loop {
     sleep ($wait * 1sec)
@@ -152,9 +181,10 @@ def remember [state: path, request: record, kept: any, answer: record] {
 }
 
 # In the journal, and in the unit's status for a user who does not read that.
-def tell [message: string] {
+# A unit of the notify type has started once it is told that it is ready.
+def tell [message: string, --ready] {
   print $message
-  try { ^systemd-notify $"--status=($message)" }
+  try { ^systemd-notify ...(if $ready { [--ready] } else { [] }) $"--status=($message)" }
 }
 
 # A reader finds the earlier content or this, never a part of it. The file
