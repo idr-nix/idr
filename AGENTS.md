@@ -1,0 +1,204 @@
+# Agent guide
+
+Everything in the repository has a cost, whether code, a comment or a
+guide: it has to be maintained, and it can introduce new issues. Before
+adding or changing anything, weigh whether it is worth that cost.
+Maintenance costs most where a change in one place has to be followed by
+hand in another. Point out a maintenance cost that is not necessary where
+you see one.
+
+## Module design
+
+These rules apply to every kind of module. The kinds below add their own.
+
+- An option that takes a secret has the type `top.idr-lib.types.secret`, and
+  its module lists the value in `idr.secrets-used`, so that the machine
+  provides a secret that was written in place.
+- Prefer declarative configuration. Leave a step to the operator only with a
+  good reason.
+- A secret never enters the Nix store. It reaches a service at runtime, as a
+  file.
+- A secret holds only what is secret. A host, a user name or a key's name
+  stays in Nix, where a search finds it and a change needs no SOPS edit.
+  Where an application reads such settings from the secret's file, as in a
+  connection string, the module also takes the secret alone. Guides show
+  that form.
+- Machines that a change affects are deployed together. A design tolerates
+  short races between them and requires no deploy order.
+- A secret rotation ships as an ordinary deployment of running machines.
+  Design it for no downtime, whatever the order and the gap between the
+  machines' deploys.
+- A machine starts from what it already has. Do not make startup depend on
+  outside provisioning, such as issuing a certificate at boot.
+- Apply a configuration change without interrupting the service where it
+  can be done, by a reload in preference to a restart.
+- A unit that restarts for a changed secret is listed with the secret's
+  restart target in `idr.secrets-restarts`, of its modular service or of the
+  machine. As a part of the target, a deployment would not wait for it, and
+  its instances on one machine could not restart by turns. A program that
+  writes a file that is a secret restarts the units listed for the file
+  itself, and reloads the file's reload target.
+- The default machine resets its root filesystem at every boot and keeps
+  only what Impermanence preserves. Declare the state a service must keep,
+  as `nix/preset/README.md` describes.
+- A service runs as a `DynamicUser` unless it cannot.
+- Nothing is reachable until it is declared: a module opens no port and
+  grants no access by default.
+- A workload exchanges traffic with the outside world, in either direction,
+  through a gateway: a module made for that traffic, such as Envoy's
+  gateways for HTTP and other TCP, or the SIP gateway for calls.
+  `idr.mesh.internet` and `idr.mesh.publish` are for gateways. A default or
+  a guide's example gives them to another workload only for traffic that no
+  gateway can carry, and says why: that the workload must reach an address
+  is not a reason.
+- Refuse a configuration that cannot work before it is deployed: with a
+  cheap assertion at evaluation, or at build time when the check is heavy.
+  Evaluation time is critical, so keep heavy work off the evaluation path.
+  Check at runtime only what needs secrets or the machine's state at runtime.
+
+### Framework features
+
+Features that are not tied to one application, such as team input, secrets,
+key rotation, backups and the mesh, are the heart of this project. They shape
+the developer experience, locally and in managing production, and they reach
+every project: what the framework provides becomes the standard among
+projects.
+
+- Quality comes first. It is fine to spend far more effort on the design
+  than on the implementation.
+- A feature does not know its users. It stays generic, and the module that
+  uses it adapts.
+- Their options are our own design. Many options with defaults are fine as
+  long as each is meaningful.
+
+### Modules for upstream applications
+
+A module that runs an upstream application should allow almost every use case
+the application itself allows.
+
+- Prefer the application's own configuration format, written as Nix attributes
+  (`idr.envoy.resources`, `idr.authelia.settings`), over an option structure
+  of our own. Reflecting the upstream format needs far less maintenance than
+  a comprehensive set of Nix options.
+- Where the application takes a secret, accept a secret in its place, also
+  inside the application's settings (`top.idr-lib.types.settingsSecret`),
+  and pass it in a form the application already supports, such as a file
+  path.
+- Verbose configuration is fine when the upstream format is verbose.
+- Do not add restrictions that upstream does not have unless they are
+  necessary.
+
+### Cross-machine modules
+
+A service can declare what its counterpart on another machine needs and
+offer it as a module in its own configuration, as
+`idr.mesh.peers.<id>.module` and `idr.envoy.gateways.<name>.module` do. The
+counterpart imports that module.
+
+- A secret that goes to another machine goes as its source
+  (`top.idr-lib.secretSourceOf`, taken as `top.idr-lib.types.secretSource`):
+  each machine provides it under a name of its own.
+- One role takes what another declares through Nix attributes, such as
+  `top.self.nixosConfigurations.<machine>.config`, never by a path into the
+  other role's folder.
+
+### Project modules and roles
+
+`docs/concepts.md` and `docs/mk-module.md` describe these for users. The key
+rules:
+
+- A setting lives where it varies. The machine holds its network, disks and
+  enabled roles; a role holds an environment's services, domains and secrets;
+  a reusable module holds neither and exposes options for them.
+- A role defines its services and exposes options for what differs between
+  machines. A machine only enables the role and sets those options.
+- Everything must be able to share a machine: roles of several projects, and
+  several instances of a module. Use distinct service names and keep ports
+  and data directories configurable.
+
+## Documentation
+
+A module's guide is the `README.md` in its folder; guides that span modules
+are in `docs/`. Link a new guide from `SUMMARY.md` and from the list in the
+root `README.md`. A guide links to a file other than Markdown, such as a
+check, only if `idr.documentation.assets` in `flake.nix` lists it.
+
+- Guides cover usage, and all of it: what to configure, examples and the
+  rules of normal operation. Keep them concise.
+- Everything else stays in the source: internals, rationale, edge cases and
+  recovery from abnormal situations. A guide seldom says what evaluation
+  refuses or requires: a reader who configures it wrongly reads that in the
+  error, and the example shows the right way. It says so where knowing it
+  early keeps the reader from a design that cannot work. Nor does it repeat
+  an option description.
+- Examples contain their surrounding code, so that the reader sees where the
+  configuration goes.
+- Every option has a description. The generated option reference is part of
+  the documentation.
+- Document a new option where the guide already shows its neighbours: a line
+  in the existing example and a sentence. Add a section only for a new use.
+
+## Comments
+
+- Comment only what the code cannot say itself, such as the reason for a
+  decision or a constraint that is not visible in it. Self-describing names
+  are usually enough, and a few lines that are easy to understand need no
+  comment.
+- Write a comment for a reader who has only the repository. It describes the
+  code as it is, not how it came about: no account of what was tried, changed
+  or asked for while writing it.
+
+## Implementation
+
+- Do not change behaviour that the task does not ask about.
+- Write programs in Haskell and small glue in Nushell, using Nushell's
+  builtins in preference to external tools. Do not add Bash scripts. Another
+  language is fine where a dependency requires it, as Go for the Coraza
+  processor. The test script of a NixOS check is in Python, the native
+  language of the NixOS test framework.
+- Let types carry correctness: make illegal states unrepresentable, and
+  prove the properties that safety depends on in Agda. Do not write unit
+  tests for programs.
+- Test end to end with NixOS checks, and keep them few: extend an existing
+  scenario before adding a check. Checks stay in the Nix sandbox and simulate
+  external parties inside their VMs.
+- A check's test script passes within five minutes on an otherwise idle
+  machine. The fixtures it builds on are not counted.
+- Do not change what real machines get in order to make a check pass or run
+  faster. Settings for tests stay in the check.
+- A check runs with the defaults that real machines get. Do not turn a
+  default off in a check to make it pass.
+- Prefer what upstream provides, such as an option, a flag or a newer
+  version, over a patch or a compatibility layer of our own.
+- A workaround that should go away, such as a patch, a pin or an override,
+  gets an `idr.reminders` entry that says what to check and how to remove
+  it.
+- A package we build is declared under `idr.packages`, and its update script
+  works: `idr-update-packages <name>` updates it.
+- A file of our own format that a program keeps for a later run names its
+  format version. Files that an upstream application writes need none.
+
+## Building and checking
+
+- Tools come from the development shell. Use `nix develop -c <command>` when
+  direnv has not loaded it.
+- Nix evaluates only files that Git tracks. Run `git add` on a new file
+  before building.
+- Format the files you changed: `nix fmt -- <paths>`.
+- Build a check with `nix build -L .#checks.<system>.<name>`. Run the checks
+  that exercise what changed, not the whole set: there are over a hundred,
+  most of them VM tests.
+- Do not rerun checks for a change that cannot alter their result: an edit
+  to comments, or a commit of content that already passed.
+- Do not rerun a VM check to test a guess. Build its interactive driver
+  (`.#checks.<system>.<name>.driverInteractive`) and try the guess on the
+  running machines.
+
+## Reviews
+
+- Report only issues with real consequences for a user or an operator, each
+  with the concrete case in which it shows.
+- Do not apply findings blindly. Weigh the size of each fix against the
+  impact of the issue: a large change for a rare or minor case tends to
+  introduce new issues. Look for a smaller fix, or leave the case as it is
+  and say so.
