@@ -138,7 +138,7 @@ top: {lib, ...}: {
                       timeout=60,
                   )
                   machine.succeed(
-                      "cd /root/project && mv .data/$(cat /etc/machine-id)/test-machine/qemu .data/images && "
+                      "cd /root/project && mv .data/$(head -c 8 /etc/machine-id)/test-machine/qemu .data/images && "
                       "find .data -mindepth 1 -maxdepth 1 ! -name images ! -name rotation-fixture -exec rm -rf {} +"
                   )
                   machine.succeed(

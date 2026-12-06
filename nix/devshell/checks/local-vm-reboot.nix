@@ -91,7 +91,7 @@ top: {lib, ...}: {
                   for image in images:
                       machine.succeed(
                           "test " + shlex.quote(image)
-                          + ' -ef /root/project/.data/$(cat /etc/machine-id)/test-machine/qemu/'
+                          + ' -ef /root/project/.data/$(head -c 8 /etc/machine-id)/test-machine/qemu/'
                           + shlex.quote(image.rsplit("/", 1)[-1])
                       )
                   check_guest_swap()
@@ -144,7 +144,7 @@ top: {lib, ...}: {
               machine.succeed(
                   "mkdir -p ${archiveDirectory}/images && "
                   'cp --reflink=auto --sparse=always /root/project/.data/'
-                  '$(cat /etc/machine-id)/test-machine/qemu/*.qcow2 ${archiveDirectory}/images/',
+                  '$(head -c 8 /etc/machine-id)/test-machine/qemu/*.qcow2 ${archiveDirectory}/images/',
                   timeout=600,
               )
               machine.succeed(

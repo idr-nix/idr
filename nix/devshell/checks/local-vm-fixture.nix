@@ -86,7 +86,7 @@ in
             tar --no-same-owner -xf ${projectDirectory}/project.tar
           ''}
           ${lib.optionalString cachedImages ''
-            image_cache="project/.data/$(cat /etc/machine-id)/test-machine"
+            image_cache="project/.data/$(head -c 8 /etc/machine-id)/test-machine"
             mkdir -p "$image_cache" project/.data/image-references
             ${
               if useBackingImages

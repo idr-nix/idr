@@ -73,7 +73,7 @@ top: {lib, ...}: {
 
           start_all()
           machine.wait_for_unit("idr-project-fixture.service")
-          host_id = operator("cat /etc/machine-id").strip()
+          host_id = operator("cat /etc/machine-id").strip()[:8]
           roots_directory = "/home/operator/project/.data/" + host_id + "/gcroot"
           temporary_directory = "/home/operator/project/.data/" + host_id + "/tmp"
           expected_roots = json.loads(operator(

@@ -52,7 +52,7 @@ top: {lib, ...}: {
             };
             script = ''
               tar -xf ${projectDirectory}/project.tar
-              image_cache="project/.data/$(cat /etc/machine-id)/test-machine"
+              image_cache="project/.data/$(head -c 8 /etc/machine-id)/test-machine"
               mkdir -p "$image_cache"
               mv project/.data/images "$image_cache/qemu"
               git -C project init -q
@@ -89,7 +89,7 @@ top: {lib, ...}: {
           assert disks, "the example must have disks"
 
           image_cache = (
-              "/home/operator/project/.data/" + project("cat /etc/machine-id").strip()
+              "/home/operator/project/.data/" + project("cat /etc/machine-id").strip()[:8]
               + "/test-machine/qemu"
           )
 

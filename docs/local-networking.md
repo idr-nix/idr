@@ -60,8 +60,9 @@ entering the development shell or loading direnv; use a separate data directory
 for each worktree.
 
 VM disks, VM SSH keys, sockets, and caches are separated by host under
-`PRJ_DATA_DIR`. The host ID comes from `/etc/machine-id`, falling back to the
-hostname when the file is absent or empty. This lets multiple hosts with
+`PRJ_DATA_DIR`. The host ID is the first eight characters of
+`/etc/machine-id`, falling back to the hostname when the file is absent or
+empty. This lets multiple hosts with
 distinct IDs use the same mounted project directory.
 
 ### Network prefix
