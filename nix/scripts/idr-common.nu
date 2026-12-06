@@ -1,15 +1,33 @@
-export def host-data-dir [] {
-  let host_id = if ("/etc/machine-id" | path exists) {
-    open --raw /etc/machine-id | str trim | default --empty (sys host | get hostname)
-  } else {
-    sys host | get hostname
-  }
+def machine-id [] {
+  if ("/etc/machine-id" | path exists) { open --raw /etc/machine-id | str trim } else { "" }
+}
 
-  $env.PRJ_DATA_DIR | path join $host_id
+def host-id [] {
+  machine-id | default --empty (sys host | get hostname)
+}
+
+export def host-data-dir [] {
+  let machine_id = machine-id
+  if $machine_id == "" {
+    return ($env.PRJ_DATA_DIR | path join (sys host | get hostname))
+  }
+  # A short name leaves room for socket paths below it, such as in TMPDIR.
+  let directory = $env.PRJ_DATA_DIR | path join ($machine_id | str substring 0..<8)
+  let previous = $env.PRJ_DATA_DIR | path join $machine_id
+  if ($previous | path type) == "dir" and not ($directory | path exists) {
+    # The previous name stays as a link, so GC roots registered through it and
+    # running processes still resolve. Another shell may migrate concurrently.
+    try {
+      ^mv -T $previous $directory
+      ^ln -s ($directory | path basename) $previous
+    } catch { }
+  }
+  $directory
 }
 
 export def host-socket-prefix [name: string] {
-  let host_hash = host-data-dir | path basename | hash sha256 | str substring 0..<16
+  # Keep the full ID so running daemons and known hosts keep their names.
+  let host_hash = host-id | hash sha256 | str substring 0..<16
   $"($name)-($host_hash)"
 }
 

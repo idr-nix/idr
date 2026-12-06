@@ -210,7 +210,7 @@ top: {lib, ...}: {
               machine.succeed(
                   "mkdir -p ${archiveDirectory}/images && "
                   'cp --reflink=auto --sparse=always /root/project/.data/'
-                  '$(cat /etc/machine-id)/test-machine/qemu/*.qcow2 ${archiveDirectory}/images/',
+                  '$(head -c 8 /etc/machine-id)/test-machine/qemu/*.qcow2 ${archiveDirectory}/images/',
                   timeout=600,
               )
               machine.succeed(

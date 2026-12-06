@@ -80,8 +80,8 @@ top: {lib, ...}: {
         shell = "cd /root/project && direnv exec . "
         log_file = "/tmp/first-start-vm.log"
         machine.succeed("touch " + log_file)
-        machine_id = machine.succeed("cat /etc/machine-id").strip()
-        image_dir = f"/root/project/.data/{machine_id}/test-machine/qemu"
+        host_id = machine.succeed("cat /etc/machine-id").strip()[:8]
+        image_dir = f"/root/project/.data/{host_id}/test-machine/qemu"
 
         def assert_cold_cache():
             assert not machine.succeed(

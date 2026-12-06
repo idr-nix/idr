@@ -65,7 +65,7 @@ top: {lib, ...}: {
               with subtest("preserve the prepared disk overlays before forcing a rebuild"):
                   machine.succeed(
                       "cd /root/project && bash -ec '"
-                      'image_cache=".data/$(cat /etc/machine-id)/test-machine/qemu"; '
+                      'image_cache=".data/$(head -c 8 /etc/machine-id)/test-machine/qemu"; '
                       'for image in .data/image-references/*.qcow2; do '
                       'test "$image" -ef "$image_cache/$(basename "$image")"; '
                       "done'"
@@ -106,7 +106,7 @@ top: {lib, ...}: {
           with subtest("all image files were replaced"):
               machine.succeed(
                   "cd /root/project && bash -ec '"
-                  'image_cache=".data/$(cat /etc/machine-id)/test-machine/qemu"; '
+                  'image_cache=".data/$(head -c 8 /etc/machine-id)/test-machine/qemu"; '
                   'for image in .data/image-references/*.qcow2; do '
                   'test -f "$image_cache/$(basename "$image")"; '
                   '! test "$image" -ef "$image_cache/$(basename "$image")"; '
@@ -114,7 +114,7 @@ top: {lib, ...}: {
               )
           with subtest("forced images have no backing files"):
               images = machine.succeed(
-                  "find /root/project/.data/$(cat /etc/machine-id)/test-machine/qemu "
+                  "find /root/project/.data/$(head -c 8 /etc/machine-id)/test-machine/qemu "
                   "-maxdepth 1 -type f -name '*.qcow2' -print"
               ).splitlines()
               assert images, "the forced runner must create images"

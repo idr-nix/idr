@@ -199,7 +199,7 @@ top: {lib, ...}: {
           started = []
           try:
               with subtest("host identities separate state and Process Compose daemons"):
-                  identifiers = [host.succeed("cat /etc/machine-id").strip() for host in (alpha, beta)]
+                  identifiers = [host.succeed("cat /etc/machine-id").strip()[:8] for host in (alpha, beta)]
                   assert identifiers[0] and identifiers[1] and identifiers[0] != identifiers[1], identifiers
                   assert emptyid.succeed("cat /etc/machine-id") == ""
                   missingid.fail("test -e /etc/machine-id")

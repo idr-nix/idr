@@ -127,7 +127,7 @@ top: {lib, ...}: {
               WorkingDirectory = "/home/operator";
             };
             script = ''
-              image_cache="project/.data/$(cat /etc/machine-id)/test-machine"
+              image_cache="project/.data/$(head -c 8 /etc/machine-id)/test-machine"
               mkdir -p "$image_cache"
               mv project/.data/images "$image_cache/qemu"
               git -C project init -q
