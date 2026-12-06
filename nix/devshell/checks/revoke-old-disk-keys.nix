@@ -88,7 +88,8 @@ top: {lib, ...}: {
                         "idr process get vm-test-machine -o json | jq -e '.[0].is_ready == \"Ready\"'"
                     )), timeout=900)
                     devices = json.loads(machine.succeed(project + "nix --offline eval --json "
-                        ".#nixosConfigurations.test-machine.config.boot.initrd.luks.devices"))
+                        ".#nixosConfigurations.test-machine.config.boot.initrd.luks.devices "
+                        "--apply 'builtins.mapAttrs (_: disk: {inherit (disk) device header;})'"))
                     assert len(devices) >= 2, "revocation must cover more than one encrypted disk"
                     for disk in devices.values():
                         assert disk["header"] is None, disk

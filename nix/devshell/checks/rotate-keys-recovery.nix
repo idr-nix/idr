@@ -97,7 +97,8 @@ top: {lib, ...}: {
                   machine.succeed(shell + "idr-revoke-old-disk-keys vm-test-machine", timeout=600)
                   machine.succeed(shell + "ssh -n vm-test-machine test -L /persist/var/lib/idr/disk-key-recovery/current")
                   devices = json.loads(machine.succeed(project + "nix --offline eval --json "
-                      ".#nixosConfigurations.test-machine.config.boot.initrd.luks.devices"))
+                      ".#nixosConfigurations.test-machine.config.boot.initrd.luks.devices "
+                      "--apply 'builtins.mapAttrs (_: disk: {inherit (disk) device header;})'"))
                   assert devices
                   for disk in devices.values():
                       assert disk["header"] is None
