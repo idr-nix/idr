@@ -67,6 +67,9 @@ top: {lib, ...}: {
             server.succeed("zfs list " + dataset + "@test-initial")
 
         with subtest("source key rotation requires deploying its updated metadata to the backup server"):
+            # A deployment fails when a user's service manager stops under it,
+            # as the backup user's does shortly after its last session.
+            source.wait_until_fails("loginctl show-user idr-backup", timeout=60)
             source.succeed(source_system + "/specialisation/source-key/bin/switch-to-configuration test", timeout=180)
             source.wait_for_unit("sshd.socket")
             source.wait_for_unit("test-payload.service")
