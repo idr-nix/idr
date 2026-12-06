@@ -140,9 +140,9 @@ top: {lib, ...}: {
         testScript = ''
           start_all()
           source.wait_for_unit("idr-backup-access.service")
-          source.wait_for_unit("sshd.service")
+          source.wait_for_unit("sshd.socket")
           server.wait_for_unit("idr-backup-prepare.service")
-          source.wait_for_open_port(2222)
+          server.wait_until_succeeds("ip netns exec physical nc -z -w 2 source 2222")
           server.fail("getent passwd idr-backup")
           destination = "p1/backups/source-${sourceId}/p1"
           unit = "idr-backup-source-${sourceId}.service"
@@ -175,7 +175,8 @@ top: {lib, ...}: {
 
           with subtest("the delegated account can send and hold but cannot modify the source"):
               snapshot = source_snapshots[0]
-              server.succeed("ssh -n source zfs hold test-backup " + snapshot)
+              ssh = "ip netns exec physical ssh -n "
+              server.succeed(ssh + "source zfs hold test-backup " + snapshot)
               assert "test-backup" in source.succeed("zfs holds " + snapshot)
               # Use the newest, unheld snapshot: a hold or a newer snapshot
               # must not be the reason these destructive operations fail.
@@ -189,11 +190,11 @@ top: {lib, ...}: {
                   "zfs rollback " + latest,
                   "zfs create p1/not-authorized",
               ]:
-                  status, output = server.execute("ssh -n source " + command + " 2>&1")
+                  status, output = server.execute(ssh + "source " + command + " 2>&1")
                   assert status != 0 and "permission denied" in output.lower(), output
-              server.fail("ssh -n source sudo -n true")
+              server.fail(ssh + "source sudo -n true")
               status, output = server.execute(
-                  "ssh -n -F /dev/null -p 2222 -o BatchMode=yes -o IdentitiesOnly=yes "
+                  ssh + "-F /dev/null -p 2222 -o BatchMode=yes -o IdentitiesOnly=yes "
                   "-i /root/unauthorized-key idr-backup@source true 2>&1"
               )
               assert status != 0 and "Permission denied (publickey)" in output, output

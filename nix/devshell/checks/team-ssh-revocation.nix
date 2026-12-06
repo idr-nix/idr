@@ -8,7 +8,7 @@ top: {lib, ...}: {
 
       testScript = ''
         start_all()
-        machine.wait_for_unit("sshd.service")
+        machine.wait_for_unit("sshd.socket")
         machine.succeed("date -s '2027-09-07 17:00:00 UTC'")
 
         with subtest("authenticate both members before updating the team"):
@@ -23,7 +23,7 @@ top: {lib, ...}: {
                 "/run/current-system/specialisation/revoked/bin/switch-to-configuration test",
                 timeout=180,
             )
-            machine.wait_for_unit("sshd.service")
+            machine.wait_for_unit("sshd.socket")
 
         with subtest("deny the removed member while retaining the other grant"):
             status, output = machine.execute("ssh temporary whoami 2>&1")

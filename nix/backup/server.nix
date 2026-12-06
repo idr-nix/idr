@@ -4,6 +4,10 @@ _: {
   pkgs,
   ...
 }: let
+  # An isolated uplink is in the physical namespace, and names resolve there
+  # through that namespace's resolver.
+  physical = config.idr.network.physical.enable or false;
+  resolved = physical && config.services.resolved.enable;
   cfg = config.idr.backup.server;
   identity = (builtins.head (builtins.filter (key: key.type == "ed25519") config.services.openssh.hostKeys)).path;
   machineId = config.idr.preset.base.id or null;
@@ -79,19 +83,29 @@ in {
         lib.nameValuePair "idr-backup-${name}" {
           description = "Back up ${name}";
           startAt = cfg.interval;
-          after = ["idr-backup-prepare.service" "network.target" "sshd.service"];
-          requires = ["idr-backup-prepare.service"];
+          after =
+            ["idr-backup-prepare.service" "network.target" "sshd.service"]
+            ++ lib.optional physical "idr-physical-netns.service"
+            ++ lib.optional resolved "idr-physical-resolved.service";
+          requires = ["idr-backup-prepare.service"] ++ lib.optional physical "idr-physical-netns.service";
+          wants = lib.optional resolved "idr-physical-resolved.service";
           path = [pkgs.openssh pkgs.sanoid pkgs.coreutils];
-          serviceConfig = {
-            Type = "oneshot";
-            User = "root";
-            RuntimeDirectory = "idr-backup-${name}";
-            RuntimeDirectoryMode = "0700";
-            UMask = "0077";
-            PrivateTmp = true;
-            ImportCredential = ["idr.workspace-id"];
-            ExecStart = "${worker} ${pkgs.writers.writeJSON "idr-backup-${name}.json" (target // {inherit identity;})}";
-          };
+          serviceConfig =
+            {
+              Type = "oneshot";
+              User = "root";
+              RuntimeDirectory = "idr-backup-${name}";
+              RuntimeDirectoryMode = "0700";
+              UMask = "0077";
+              PrivateTmp = true;
+              ImportCredential = ["idr.workspace-id"];
+              ExecStart = "${worker} ${pkgs.writers.writeJSON "idr-backup-${name}.json" (target // {inherit identity;})}";
+            }
+            // lib.optionalAttrs physical {NetworkNamespacePath = "/run/netns/physical";}
+            // lib.optionalAttrs resolved {
+              BindReadOnlyPaths = ["/run/idr-physical/resolve:/run/systemd/resolve"];
+              InaccessiblePaths = ["-/run/nscd"];
+            };
         })
       targets;
 

@@ -55,7 +55,7 @@ top: {lib, ...}: {
       testScript = ''
         start_all()
         source.wait_for_unit("idr-backup-access.service")
-        source.wait_for_unit("sshd.service")
+        source.wait_for_unit("sshd.socket")
         server.wait_for_unit("idr-backup-prepare.service")
         source_system = source.succeed("readlink -f /run/current-system").strip()
         server_system = server.succeed("readlink -f /run/current-system").strip()
@@ -68,7 +68,7 @@ top: {lib, ...}: {
 
         with subtest("source key rotation requires deploying its updated metadata to the backup server"):
             source.succeed(source_system + "/specialisation/source-key/bin/switch-to-configuration test", timeout=180)
-            source.wait_for_unit("sshd.service")
+            source.wait_for_unit("sshd.socket")
             source.wait_for_unit("test-payload.service")
             server.fail("systemctl start " + unit, timeout=120)
             assert "Host key verification failed" in server.succeed("journalctl -u " + unit + " -I --no-pager")
@@ -81,7 +81,7 @@ top: {lib, ...}: {
             server.fail("systemctl start " + unit, timeout=120)
             assert "Permission denied (publickey)" in server.succeed("journalctl -u " + unit + " -I --no-pager")
             source.succeed(source_system + "/specialisation/team-key/bin/switch-to-configuration test", timeout=180)
-            source.wait_for_unit("sshd.service")
+            source.wait_for_unit("sshd.socket")
             source.wait_for_unit("test-payload.service")
             server.succeed("systemctl start " + unit, timeout=300)
             server.succeed("zfs list " + dataset + "@team-key-updated")

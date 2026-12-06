@@ -49,9 +49,9 @@ top: {lib, ...}: {
       testScript = ''
         start_all()
         source.wait_for_unit("idr-backup-access.service")
-        source.wait_for_unit("sshd.service")
+        source.wait_for_unit("sshd.socket")
         server.wait_for_unit("idr-backup-prepare.service")
-        server.wait_until_succeeds("ping -6 -c 1 -W 1 ${sourceAddress}")
+        server.wait_until_succeeds("ip netns exec physical ping -6 -c 1 -W 1 ${sourceAddress}")
 
         with subtest("pull from this QEMU workspace using its configured SSH port"):
             server.succeed("systemctl start idr-backup-source-bac000000001.service", timeout=300)

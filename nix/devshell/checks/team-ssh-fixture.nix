@@ -77,6 +77,8 @@ top: {lib, ...}: {
         extraConfig = ''
           Host permanent temporary
             HostName localhost
+            # The machine's SSH socket listens in the physical namespace.
+            ProxyCommand ${lib.getExe' pkgs.iproute2 "ip"} netns exec physical ${lib.getExe pkgs.netcat} %h %p
             User root
             IdentityFile /root/.ssh/%n
             IdentitiesOnly yes

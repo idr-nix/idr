@@ -6,7 +6,7 @@ top: {lib, ...}: {
 
       testScript = ''
         start_all()
-        machine.wait_for_unit("sshd.service")
+        machine.wait_for_unit("sshd.socket")
         machine.succeed("date -s '2027-09-07 17:00:00 UTC'")
 
         with subtest("authenticate permanent and expiring team grants before expiry"):
