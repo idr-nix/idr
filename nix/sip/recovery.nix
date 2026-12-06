@@ -20,7 +20,7 @@ top: {
       gatewayAddress = config.idr.mesh.singleton.address;
       inherit (store) port;
     };
-    idr.mesh.peers.${gatewayId}.psk = lib.mkIf (!(top.idr-lib.isSecret store.psk)) (lib.mkDefault store.psk);
+    idr.mesh.peers.${gatewayId}.psk = lib.mkIf (store.psk ? source) (lib.mkDefault (top.idr-lib.secretSourceOf store.psk));
   };
   # The supervisor, Kamailio and rtpengine's Pub/Sub clients use the same
   # loopback Valkey endpoint.
@@ -104,7 +104,7 @@ in {
     type = types.nullOr (types.submodule {
       options = {
         key = mkOption {
-          type = top.idr-lib.types.secretOrSource;
+          type = top.idr-lib.types.secret;
           description = "Shared random secret of at least 32 bytes. Every candidate derives the same topology, Digest nonce and registration keys from it.";
         };
         store = {
@@ -113,7 +113,7 @@ in {
             description = "Mesh ID of the persistent Valkey instance dedicated to this SIP gateway.";
           };
           psk = mkOption {
-            type = top.idr-lib.types.secretOrSource;
+            type = top.idr-lib.types.secret;
             description = "Mesh peer key for the call store. A secret source can be shared with its machine.";
           };
           port = mkOption {
@@ -149,7 +149,7 @@ in {
         units = ["${unit}-switch"] ++ lib.optional (gateway.captures.enable && gateway.captures.media) "${unit}-capture";
       };
     };
-    idr.secrets-source.sip-recovery-key = recovery.key;
+    idr.secrets.sip-recovery-key = recovery.key;
     systemd.services.valkey = {
       description = "Connection to the shared SIP call store";
       serviceConfig = {

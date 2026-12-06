@@ -17,23 +17,17 @@ top: {
   trusting = lib.filterAttrs (_: cluster: cluster.rbac.caCert != null) managed;
   userCredential = name: "user-${top.idr-lib.shortHash 16 name}";
   managed = lib.filterAttrs (_: cluster: cluster.rbac != null) cfg.clusters;
-  # Each password is a local secret: a source, or an alias of a reference.
-  sourceName = clusterName: name: "idr-etcd-rbac-${clusterName}-${userCredential name}";
-  password = clusterName: name: _: config.idr.secrets.${sourceName clusterName name};
+  passwords = rbac: [rbac.rootPassword] ++ lib.mapAttrsToList (_: user: user.password) rbac.users;
 in {
   config = lib.mkIf cfg.enable {
-    idr.secrets-source = lib.concatMapAttrs (clusterName: cluster:
-      lib.mapAttrs' (name: user: lib.nameValuePair (sourceName clusterName name) user.password)
-      cluster.rbac.users)
-    managed;
+    idr.secrets-used = lib.concatMap (cluster: passwords cluster.rbac) (lib.attrValues managed);
 
     systemd.services =
       lib.mapAttrs' (clusterName: cluster: let
         rbac = cluster.rbac;
         endpoints = lib.concatStringsSep "," (map (endpoint: "https://${top.idr-lib.normalizeHost endpoint.domain}:${toString endpoint.port}") rbac.endpoints);
         name = "idr-etcd-rbac-${clusterName}";
-        passwords = [rbac.rootPassword] ++ lib.mapAttrsToList (password clusterName) rbac.users;
-        restartTargets = lib.unique (map (password: password.restartTarget) passwords);
+        restartTargets = lib.unique (map (password: password.restartTarget) (passwords rbac));
         settings = pkgs.writers.writeJSON "${name}.json" {
           inherit (rbac) roles;
           users =
@@ -82,7 +76,7 @@ in {
             RuntimeDirectoryPreserve = true;
             LoadCredential =
               ["root-password:${rbac.rootPassword.path}"]
-              ++ lib.mapAttrsToList (name: user: "${userCredential name}:${(password clusterName name user).path}") rbac.users;
+              ++ lib.mapAttrsToList (name: user: "${userCredential name}:${user.password.path}") rbac.users;
             PrivateTmp = true;
             ProtectHome = true;
             UMask = "0077";

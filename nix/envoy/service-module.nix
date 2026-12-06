@@ -1224,7 +1224,7 @@ in {
           default = null;
           example = lib.literalExpression "config.idr.secrets.egress-ca";
           description = ''
-            Runtime secret reference to a long random passphrase, which
+            Secret with a long random passphrase, which
             protects the CA's key from the service's peers. With it, this
             service's instances create a CA of their own, share it through the
             mesh, and issue the certificates that the service needs, such as
@@ -1480,6 +1480,7 @@ in {
         domains
       );
       idr.mesh.shared = lib.mkIf (cfg.caSecret != null) ["ca"];
+      idr.secrets-used = lib.optional (cfg.caSecret != null) cfg.caSecret;
 
       # Envoy subscribes to the signer only through a static cluster. The
       # supervisor serves it while Envoy runs, also before it issues anything.

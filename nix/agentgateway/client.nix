@@ -24,7 +24,7 @@ top: {
   native = builtins.removeAttrs cfg ["id" "psk" "names" "tls" "recipientMachines" "module" "coraza" "corazaRoutes" "corazaEndpoints"];
 
   isObject = value: lib.isAttrs value && !(value ? outPath);
-  # A secret source in the configuration, as in idr.secrets-source: read
+  # A secret source in the configuration, as in idr.secrets: read
   # from a SOPS file, or generated from inputs, of which it may have none.
   # Only a source has these fields with such values: agentgateway's own
   # fields have other names, and the maps that it takes hold text.
@@ -271,7 +271,7 @@ in {
             (listeners gateway.config.idr.agentgateway-server).ports;
         };
       };
-      idr.secrets-source = lib.mkIf (chosen gateway.config) (lib.listToAttrs (map (entry: lib.nameValuePair (named entry.path) (builtins.removeAttrs entry.source ["asPath"])) sources));
+      idr.secrets = lib.mkIf (chosen gateway.config) (lib.listToAttrs (map (entry: lib.nameValuePair (named entry.path) (builtins.removeAttrs entry.source ["asPath"])) sources));
       idr.agentgateway-server = lib.mkIf (chosen gateway.config) (lib.mkMerge [
         (replace gateway.config.idr.secrets [] native)
         {issued = cfg.tls;}

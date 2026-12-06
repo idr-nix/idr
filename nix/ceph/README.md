@@ -67,7 +67,7 @@ machines read the cephx keys for their own daemons and the `client.crash`
 key if declared. Every cluster instance reads the PSKs for its mesh peers.
 Keep each key in a separate SOPS file.
 List machines from other projects in the source's `recipientMachines`.
-See [runtime secrets](../secrets/README.md#secret-references-or-sources).
+See [runtime secrets](../secrets/README.md#secrets-in-module-options).
 
 Enable the storage role on each storage machine. Use the ID from the role's
 `meta.json`. List only the local daemons in the role's `daemons` option.

@@ -718,7 +718,7 @@ top: {
           }
         ];
         # The uploaders' secret access keys.
-        idr.secrets-source =
+        idr.secrets =
           lib.mapAttrs' (kind: upload: lib.nameValuePair (s3Secret kind) upload.s3.secretAccessKey)
           uploads;
         systemd.services =
@@ -861,7 +861,7 @@ top: {
             description = "S3 access key ID for uploads.";
           };
           secretAccessKey = mkOption {
-            type = top.idr-lib.types.secretOrSource;
+            type = top.idr-lib.types.secret;
             description = "Secret access key, as a runtime secret reference or a secret source.";
           };
         };
@@ -886,7 +886,7 @@ top: {
   # rtpengine's own, which changes only with its addresses and ports.
   rtpengineLauncher = lib.getExe (program "idr-sip-rtpengine" (pkgs.callPackage ./launcher {}) [pkgs.iproute2] []);
 
-  secretNames = lib.attrNames (lib.filterAttrs (name: _: lib.hasPrefix "sip-" name) config.idr.secrets-source);
+  secretNames = lib.attrNames (lib.filterAttrs (name: _: lib.hasPrefix "sip-" name) config.idr.secrets);
   references = map (name: config.idr.secrets.${name}) secretNames;
 in {
   _class = "service";
@@ -931,8 +931,7 @@ in {
         example = lib.literalExpression ''{"tls-sip" = ./certs.enc.json;}'';
         description = ''
           Certificates of the gateway's names: names of certificates issued by
-          `idr-update-certs`, and their JSON SOPS files, as in
-          `idr.certs-source`. The name that a client asks for chooses the
+          `idr-update-certs`, and their JSON SOPS files. The name that a client asks for chooses the
           certificate, the first by name otherwise. Without certificates, the
           gateway offers no TLS to the internet. The gateway's machine reads them.
         '';
@@ -1007,7 +1006,7 @@ in {
       '';
     };
     replicas.psk = mkOption {
-      type = types.nullOr top.idr-lib.types.secretOrSource;
+      type = types.nullOr top.idr-lib.types.secret;
       default = null;
       description = ''
         WireGuard preshared key between the gateway's instances on different
@@ -1350,7 +1349,7 @@ in {
     };
 
     # Each certificate and its key in one file, as on an Envoy ingress.
-    idr.secrets-source = lib.mapAttrs' (name: sopsFile:
+    idr.secrets = lib.mapAttrs' (name: sopsFile:
       lib.nameValuePair "sip-tls-${name}" {
         inherit sopsFile;
         key = "${name}_cert_pem";

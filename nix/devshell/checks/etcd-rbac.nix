@@ -54,7 +54,7 @@ top: {lib, ...}: {
           permissions.configuration.idr.etcd.clusters.main.rbac = lib.mkForce updatedRBAC;
           password.configuration = {
             idr.etcd.clusters.main.rbac = lib.mkForce updatedRBAC;
-            idr.secrets-source.application-password.sopsFile = lib.mkForce ./fixtures/etcd/updated.enc.json;
+            idr.secrets.application-password.sopsFile = lib.mkForce ./fixtures/etcd/updated.enc.json;
           };
           root.configuration = {
             idr.etcd.clusters.main.rbac = lib.mkForce (updatedRBAC
@@ -66,7 +66,7 @@ top: {lib, ...}: {
                   restartTarget = "etcd-rbac-test-secrets.target";
                 };
               });
-            idr.secrets-source.application-password.sopsFile = lib.mkForce ./fixtures/etcd/updated.enc.json;
+            idr.secrets.application-password.sopsFile = lib.mkForce ./fixtures/etcd/updated.enc.json;
           };
         };
       };

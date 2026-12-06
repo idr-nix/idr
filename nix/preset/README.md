@@ -169,7 +169,7 @@ containers.example.bindMounts."/var/lib/my-app" = {
 
 Set the data directory's ownership for the application's user and group.
 
-Containers inherit the host's SOPS secrets and `idr.secrets-source` definitions.
+Containers inherit the host's SOPS secrets and `idr.secrets` definitions.
 The host's private SSH keys from `sops.age.sshKeyPaths` are mounted read-only into
 each container to decrypt those secrets. See [runtime secrets](../secrets/README.md)
 for configuration.

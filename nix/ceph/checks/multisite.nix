@@ -142,13 +142,13 @@ top: {lib, ...}: {
           common.daemons)
         {
           alpha = {config, ...}: {
-            idr.secrets-source.s3-secret = common.key "s3-secret";
+            idr.secrets.s3-secret = common.key "s3-secret";
             system.services.s3a = gateway master [other second] "rgw-a" config.system.services.ceph.idr.ceph.clients.rgw-a.module;
           };
           gamma = {config, ...}: {
             # Two clusters' daemons, and a gateway.
             virtualisation.memorySize = lib.mkOverride 40 4096;
-            idr.secrets-source.s3-secret = common.key "s3-secret";
+            idr.secrets.s3-secret = common.key "s3-secret";
             system.services.ceph-b = {
               imports = [top.self.modules.service.ceph secondCluster common.manual];
               idr.ceph.daemons = {

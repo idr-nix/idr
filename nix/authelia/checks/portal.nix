@@ -261,13 +261,14 @@ top: {lib, ...}: {
               # As the README says: stop, change the key as the instance's user, deploy.
               beta.succeed("systemctl stop auth.service")
               authelia = beta.succeed("systemctl cat auth.service | grep --only-matching '/nix/store/[^ ]*/bin/authelia' | head -1").strip()
+              key = beta.succeed("systemctl cat auth.service | sed --quiet 's/^LoadCredential=authelia-storage-encryption-key://p' | head -1").strip()
               # The current key as a credential. The README has the new one typed
               # at the prompt, which flushes what a pipe sends it; here it is
               # given on the command line.
               output = beta.succeed(
                   "systemd-run --pipe --wait --collect --unit=auth-rekey --description='Authelia storage key change'"
                   + " --property=DynamicUser=yes --property=User=authelia-auth --property=StateDirectory=authelia-auth"
-                  + " --property=LoadCredential=current:/run/idr-secrets/svc-auth--authelia-storage-encryption-key"
+                  + f" --property=LoadCredential=current:{key}"
                   + " --setenv=AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE=/run/credentials/auth-rekey.service/current"
                   + f" {authelia} storage encryption change-key --sqlite.path /var/lib/authelia-auth/db.sqlite3"
                   + " --new-encryption-key $(cat ${fixtures}/storage-key-rotated)"

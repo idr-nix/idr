@@ -80,7 +80,7 @@ in {
             })
             moduleArgs.config.sops.secrets);
 
-          idr.secrets-source = moduleArgs.config.idr.secrets-source;
+          idr.secrets = moduleArgs.config.idr.secrets;
 
           idr.preset.base.enable = lib.mkDefault true;
 

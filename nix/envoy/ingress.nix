@@ -9,7 +9,7 @@
   inherit (lib) mkOption types;
 in {
   # The certificate and its key in one file, so that a renewal is one update.
-  idr.secrets-source =
+  idr.secrets =
     lib.mapAttrs (name: certificate: {
       sopsFile = sopsFileOf certificate;
       key = "${name}_cert_pem";

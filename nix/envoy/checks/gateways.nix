@@ -76,8 +76,8 @@
   in
     failed gateway
     == []
-    && clientPeer.psk.exec == link.psk.exec
-    && serverPeer.psk.exec == link.psk.exec
+    && clientPeer.psk.source.exec == link.psk.exec
+    && serverPeer.psk.source.exec == link.psk.exec
     && clientPeer.names == [domain]
     && clientPeer.trust == lib.optional (name == "partner") "ca"
     && serverPeer.inbound
@@ -91,7 +91,7 @@
     && grant.hostnames == [domain]
     && grant.tls == (name == "partner")
     && gateway.idr.envoy.issued == lib.optional (name == "partner") domain
-    && gateway.idr.secrets-source.token.exec == link.egress.secrets.token.exec
+    && gateway.idr.secrets.token.source.exec == link.egress.secrets.token.exec
     && map (host: host.name) table.virtual_hosts == [name];
   wrongImport = gatewayFor ids.public gateways.partner.module;
   otherMesh =
@@ -119,7 +119,7 @@ in
     lib.any (lib.hasInfix "imports the idr.envoy.gateways.partner.module") (failed gateway)
     && gateway.idr.mesh.peers == {}
     && gateway.idr.forwardProxy.clients == {}
-    && !(gateway.idr.secrets-source ? token)
+    && !(gateway.idr.secrets ? token)
     && gateway.idr.envoy.resources.routes == []
     && gateway.idr.envoy.sources == {}) [wrongImport otherMesh]) "An import on the wrong gateway must fail without contributing peer access, secrets or routes."
   && lib.assertMsg (lib.any (lib.hasInfix "distinct mesh ID") (failed duplicate)) "A workload must use one named entry per Envoy mesh ID."

@@ -14,7 +14,7 @@ local selector and `100.64.10.0/24` as the remote selector. Give each
 attached workload its own address and mesh peer entry. Both machines must
 be able to read the WireGuard PSK source. Keep it separate from the IKE
 credential shared with the customer.
-[Runtime secrets](../secrets/README.md#secret-references-or-sources)
+[Runtime secrets](../secrets/README.md#secrets-in-module-options)
 
 ```nix
 # On vpn-1

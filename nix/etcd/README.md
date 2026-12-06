@@ -64,9 +64,9 @@ keys. `allowedIPs` controls access to the HTTPS client port.
 
 Declare a [certificate authority](../certs/README.md#certificate-authorities)
 in `idr.certs`. Set `ca = true` and list the members' endpoint names in
-`domains`. On each member, register the authority in `idr.certs-source`. Set
+`domains`. Set
 `idr.etcd.clusters.<cluster>.instances.<member>.ca` to
-`config.idr.certs.<name>`. Omit `cert` and `certKey`.
+`top.config.idr.certs.<name>`. Omit `cert` and `certKey`.
 
 ```nix
 # flake-module.nix
@@ -77,8 +77,7 @@ idr.certs."etcd-${(lib.importJSON ./meta.json).id}" = {
 };
 
 # nixos-module.nix
-idr.certs-source = [top.config.idr.certs."etcd-${(lib.importJSON ./meta.json).id}"];
-idr.etcd.clusters.main.instances.alpha.ca = config.idr.certs."etcd-${(lib.importJSON ./meta.json).id}";
+idr.etcd.clusters.main.instances.alpha.ca = top.config.idr.certs."etcd-${(lib.importJSON ./meta.json).id}";
 ```
 
 Each member issues its own certificate for `publicHostname` and renews it
@@ -159,7 +158,7 @@ It removes undeclared users and roles, except the built-in `root` account and
 role.
 
 A user's `password` can also be a
-[secret source](../secrets/README.md#secret-references-or-sources), such as a
+[secret source](../secrets/README.md#secrets-in-module-options), such as a
 SOPS key in another machine's password file.
 
 A new `rootPassword` changes the root password: the controller logs in with the

@@ -15,10 +15,13 @@ top: {lib, ...}: {
         pkgs,
         ...
       }: let
-        cert = config.idr.certs.tls-first;
+        cert = top.idr-lib.certificate {
+          name = "tls-first";
+          sopsFile = "${issued}/certs.enc.yaml";
+        };
         references = [cert.cert cert.certKey cert.certPem];
       in {
-        imports = with top.self.modules.nixos; [sops secrets certs];
+        imports = with top.self.modules.nixos; [sops secrets];
         _module.args.inputs = top.inputs;
         # These artifacts contain only disposable keys and certificates issued by the local test CA.
         sops.age = {
@@ -35,7 +38,7 @@ top: {lib, ...}: {
           "C /var/lib/sops-nix/key.txt 0400 root root - ${issued}/operator.age"
         ];
         systemd.services.sops-install-secrets.after = ["systemd-tmpfiles-setup.service"];
-        idr.certs-source.tls-first = "${issued}/certs.enc.yaml";
+        idr.secrets-used = references;
         environment.systemPackages = [pkgs.curl pkgs.openssl];
         networking.hosts."127.0.0.1" = ["first.example.test"];
         users.users.tls-app = {

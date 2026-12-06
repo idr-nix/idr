@@ -15,7 +15,7 @@ top: {
   ...
 }: let
   inherit (lib) mkOption types;
-  inherit (top.idr-lib.types) secretOrSource;
+  secretType = top.idr-lib.types.secret;
   common = import ./options.nix {inherit lib;};
   cfg = config.idr.ceph;
   inherit (systemdPackage.stdenv.hostPlatform) system;
@@ -702,18 +702,18 @@ in {
     };
 
     psk = mkOption {
-      type = secretOrSource;
+      type = secretType;
       description = "WireGuard preshared key between the cluster's machines, as a runtime secret reference or a secret source.";
     };
 
     keys = {
       mon = mkOption {
-        type = types.nullOr secretOrSource;
+        type = types.nullOr secretType;
         default = null;
         description = "The monitors' key (`mon.`). The machines with monitors read it.";
       };
       admin = mkOption {
-        type = types.nullOr secretOrSource;
+        type = types.nullOr secretType;
         default = null;
         description = "The administrator's key (`client.admin`). The machines with monitors read it.";
       };
@@ -735,7 +735,7 @@ in {
             description = "The other cluster's `mons`.";
           };
           psk = mkOption {
-            type = secretOrSource;
+            type = secretType;
             description = "The preshared key with the other cluster's service on the mesh: the `psk` of the client that it declares for this cluster.";
           };
           entity = mkOption {
@@ -744,7 +744,7 @@ in {
             description = "The entity of the other cluster as which this cluster reaches it: one of its `clients`, with this cluster's mesh ID as its `meshId`.";
           };
           key = mkOption {
-            type = secretOrSource;
+            type = secretType;
             description = "The entity's key.";
           };
         };
@@ -808,12 +808,12 @@ in {
               description = "A device for the OSD's write-ahead log, when not with its RocksDB. A blank one that is declared for an OSD that exists is attached to it at the OSD's next start.";
             };
             encryption.key = mkOption {
-              type = types.nullOr secretOrSource;
+              type = types.nullOr secretType;
               default = null;
               description = "The key of a LUKS volume on `device` that holds the OSD: its data is then encrypted at rest. The volume is made on a blank device.";
             };
             encryption.previousKey = mkOption {
-              type = types.nullOr secretOrSource;
+              type = types.nullOr secretType;
               default = null;
               description = "The key that the volume had before `encryption.key`. While it is set, a volume that `encryption.key` does not open gets that key in place of this one, when the OSD restarts.";
             };
@@ -830,7 +830,7 @@ in {
         type = types.attrsOf (types.submodule {
           options = {
             key = mkOption {
-              type = secretOrSource;
+              type = secretType;
               description = "The entity's cephx key. The machines with monitors read it, and the machine of the daemon.";
             };
             caps = mkOption {
@@ -966,7 +966,7 @@ in {
           type = types.attrsOf (types.submodule {
             options = {
               password_hash = mkOption {
-                type = secretOrSource;
+                type = secretType;
                 description = "The bcrypt hash of the user's password, as `mkpasswd --method=bcrypt` prints it.";
               };
               roles = mkOption {
@@ -996,13 +996,13 @@ in {
           description = "The dashboard's users, by their names. The dashboard has exactly these: others are removed. Declaring one enables the manager module `dashboard`.";
         };
         ssl.cert = mkOption {
-          type = types.nullOr secretOrSource;
+          type = types.nullOr secretType;
           default = null;
-          example = lib.literalExpression ''config.idr.certs."tls-storage".cert'';
+          example = lib.literalExpression ''top.config.idr.certs."tls-storage".cert'';
           description = "The certificate chain that the dashboard serves with. Without one, set `cluster.config.mgr.\"mgr/dashboard/ssl\" = false`.";
         };
         ssl.certKey = mkOption {
-          type = types.nullOr secretOrSource;
+          type = types.nullOr secretType;
           default = null;
           description = "The certificate's private key, an RSA key: the dashboard takes no other.";
         };
@@ -1392,7 +1392,7 @@ in {
                 description = "The access key of a system user of the master zone, of `users` there, with `system = true`.";
               };
               secret_key = mkOption {
-                type = secretOrSource;
+                type = secretType;
                 description = "Its secret key.";
               };
             };
@@ -1457,7 +1457,7 @@ in {
             description = "The managed policies of a user that is of an account, by their ARNs. The user has exactly these.";
           };
           keys = mkOption {
-            type = types.attrsOf secretOrSource;
+            type = types.attrsOf secretType;
             default = {};
             example = lib.literalExpression ''{AKIAEXAMPLE = {sopsFile = ./s3.enc.json; key = "secret";};}'';
             description = "The user's S3 keys: the secret key of each access key, of letters, digits and `+/=_-`. The user has exactly these keys.";
@@ -1603,11 +1603,11 @@ in {
             description = "The mesh ID of the service that uses the cluster as this client.";
           };
           psk = mkOption {
-            type = secretOrSource;
+            type = secretType;
             description = "WireGuard preshared key between the cluster and the client's service.";
           };
           key = mkOption {
-            type = secretOrSource;
+            type = secretType;
             description = "The client's cephx key.";
           };
           caps = mkOption {
@@ -1877,7 +1877,7 @@ in {
       units = map (daemon: daemon.unit) local ++ lib.optional hasMons "apply" ++ lib.optional crash "crash" ++ map (site: "peer-${site}") (lib.attrNames cfg.peers);
     };
 
-    idr.secrets-source =
+    idr.secrets =
       lib.listToAttrs (map (daemon: lib.nameValuePair (secretName daemon.entity) (common.keyring daemon.entity entities.${daemon.entity}.key)) (lib.filter (daemon: daemon.kind != "mon") local))
       // lib.optionalAttrs crash {${secretName "client.crash"} = common.keyring "client.crash" entities."client.crash".key;}
       // lib.mapAttrs' (site: peer: lib.nameValuePair "peer-${site}" (common.keyring peer.entity peer.key)) cfg.peers

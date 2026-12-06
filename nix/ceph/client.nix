@@ -103,8 +103,8 @@ in {
   config = {
     assertions = [
       {
-        assertion = !(top.idr-lib.isSecret client.psk) && !(top.idr-lib.isSecret client.key);
-        message = "idr.ceph.clients.${name}.module needs the client's psk and key as secret sources, not references: the client's machine reads them too.";
+        assertion = client.psk ? source && client.key ? source;
+        message = "idr.ceph.clients.${name}.module needs a psk and a key that carry their sources, as the secrets of idr.secrets do: the client's machine provides them too.";
       }
       {
         assertion = lib.all (spec: builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*){1,2}" spec != null) (lib.attrNames own.rbd.maps);
@@ -132,7 +132,7 @@ in {
       units = ["ceph-${name}"];
     };
 
-    idr.secrets-source."ceph-${name}" = common.keyring client.entity client.key;
+    idr.secrets."ceph-${name}" = common.keyring client.entity (top.idr-lib.secretSourceOf client.key);
 
     configData = {
       ${file}.text = builtins.toJSON {

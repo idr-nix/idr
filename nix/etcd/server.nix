@@ -99,6 +99,9 @@ top: {
   rules;
 in {
   config = lib.mkIf (cfg.enable && instances != {}) {
+    idr.secrets-used =
+      lib.attrValues networkSecrets
+      ++ lib.concatMap (instance: lib.filter (secret: secret != null) [instance.cert instance.certKey (instance.ca.caKey or null)]) (lib.attrValues instances);
     idr.network.physical = lib.mkIf physical.enabled {
       netdevs.${interface} = "private";
       extraInputRules = inputRules;

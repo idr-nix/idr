@@ -8,7 +8,7 @@
 }: {
   imports = [(lib.modules.importApply ./etcd-fixture.nix {inherit top authority;})];
   nodes.alpha = {config, ...}: {
-    idr.secrets-source = lib.genAttrs ["root-password" "application-password"] (_: {
+    idr.secrets = lib.genAttrs ["root-password" "application-password"] (_: {
       sopsFile = ./fixtures/etcd/initial.enc.json;
       format = "json";
     });

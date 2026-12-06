@@ -1,5 +1,5 @@
 # Modular services declare secrets like the machine does: a service's
-# idr.secrets-source.<name> becomes the machine's svc-<service>--<name>, and
+# idr.secrets.<name> becomes the machine's svc-<service>--<name>, and
 # the service reads the result from its own idr.secrets.<name>.
 top: {
   config,
@@ -25,24 +25,23 @@ top: {
   in {
     _class = "service";
     options = {
-      idr.secrets-source = lib.mkOption {
+      idr.secrets = lib.mkOption {
         description = ''
-          Secrets this service uses, each a secret reference or a secret source
-          as in the machine's idr.secrets-source. The machine provides each as
-          `svc-<service>--<name>`, where `<service>` is this service's name, joined
-          with its parents' by `-` for nested services.
+          Secrets of this service by name, declared and read as the machine's
+          idr.secrets. The machine provides each as `svc-<service>--<name>`,
+          where `<service>` is this service's name, joined with its parents' by
+          `-` for nested services.
         '';
-        type = lib.types.lazyAttrsOf top.idr-lib.types.localSecretOrSource;
+        type = lib.types.lazyAttrsOf (top.idr-lib.types.secretNamed (machineName full));
         default = {};
       };
-      idr.secrets = lib.mkOption {
-        description = "Resolved secrets of this service's idr.secrets-source, providing paths and access control metadata.";
-        type = lib.types.lazyAttrsOf top.idr-lib.types.secret;
-        readOnly = true;
+      idr.secrets-used = lib.mkOption {
+        description = "Secrets that this service's modules use, as the machine's idr.secrets-used.";
+        type = lib.types.listOf lib.types.raw;
+        default = [];
       };
       idr.secrets-recipients = lib.mkOption {
         description = "As the machine's idr.secrets-recipients.";
-        internal = true;
         type = lib.types.listOf lib.types.raw;
         default = [];
       };
@@ -53,7 +52,6 @@ top: {
           the machine's idr.secrets-reloads. An empty list keeps the target in
           place when a service adds or removes its last secret.
         '';
-        internal = true;
         type = lib.types.nullOr (lib.types.listOf lib.types.str);
         default = null;
       };
@@ -64,16 +62,16 @@ top: {
         });
       };
     };
-    config.idr.secrets = lib.mapAttrs (secret: _: machine.idr.secrets.${machineName full secret}) config.idr.secrets-source;
   };
 
   # Every service's secrets under their machine names, nested services included.
   collect = parent: name: service: let
     full = serviceName parent name;
   in
-    lib.mapAttrsToList (secret: lib.nameValuePair (machineName full secret)) service.idr.secrets-source
+    lib.mapAttrsToList (secret: lib.nameValuePair (machineName full secret)) service.idr.secrets
     ++ lib.concatLists (lib.mapAttrsToList (collect full) service.services);
   declared = lib.concatLists (lib.mapAttrsToList (collect "") machine.system.services);
+  used = service: service.idr.secrets-used ++ lib.concatMap used (lib.attrValues service.services);
   recipients = service: service.idr.secrets-recipients ++ lib.concatMap recipients (lib.attrValues service.services);
   # Each service's unit is named as its secrets are.
   subscribers = parent: name: service: let
@@ -97,7 +95,8 @@ in {
   };
 
   config = {
-    idr.secrets-source = lib.listToAttrs declared;
+    idr.secrets = lib.listToAttrs declared;
+    idr.secrets-used = lib.concatMap used (lib.attrValues machine.system.services);
     idr.secrets-recipients = lib.concatMap recipients (lib.attrValues machine.system.services);
     idr.secrets-reloads = lib.concatMap (sub:
       map (target: {

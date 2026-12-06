@@ -68,8 +68,8 @@ top: {
         default = {};
         example = lib.literalExpression ''[top.config.idr.certs."tls-<role id>"]'';
         description = ''
-          Certificates for this service's domains, chosen by the role, as in
-          `idr.certs-source`: their declarations in `idr.certs`, or their JSON
+          Certificates for this service's domains, chosen by the role: their
+          declarations in `idr.certs`, or their JSON
           SOPS files by name. The ingress's machine reads them, and so do the
           `recipientMachines` of their declarations.
         '';
@@ -147,7 +147,7 @@ top: {
       target = config.idr.mesh;
       selected = target.id == id && mesh.ipv6Prefix != null && target.ipv6Prefix == mesh.ipv6Prefix;
       genericSecrets = secrets: {
-        idr.secrets-source = secrets;
+        idr.secrets = secrets;
         idr.envoy = _: {
           resources.secrets =
             lib.mapAttrsToList (name: _: {

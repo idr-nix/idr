@@ -21,7 +21,7 @@ top: {
   runtimeDirectory = "idr-coturn-${unit}";
   stateDirectory = "idr-coturn-${unit}";
 
-  secretType = types.addCheck types.raw isSecret // {description = "secret reference";};
+  secretType = top.idr-lib.types.settingsSecret;
   item = types.oneOf [types.int types.str secretType];
   value = types.either (types.oneOf [types.bool item]) (types.listOf item);
 
@@ -385,7 +385,7 @@ in {
         coturn's turnserver.conf, by its option names: `true` for a flag, a
         list for an option given several times. Any value may be a runtime
         secret reference from `idr.secrets`, whose source is in
-        `idr.secrets-source`: `cert`, `pkey`, `dh-file` and `CA-file` take
+        `idr.secrets`: `cert`, `pkey`, `dh-file` and `CA-file` take
         the secret's path, every other option its content. The gateway sets the
         addresses, the logs and Prometheus itself, and derives what it
         publishes and opens from the ports and listeners set here.
@@ -680,6 +680,7 @@ in {
     # A deployment reloads the gateway itself when a SOPS secret that it uses
     # changes, and so fails when it cannot apply it.
     idr.secrets-reloads = lib.unique (map (secret: secret.reloadTarget) references);
+    idr.secrets-used = references;
 
     process.argv = [supervisor "run" directory];
 

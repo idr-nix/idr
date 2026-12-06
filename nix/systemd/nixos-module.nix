@@ -52,7 +52,7 @@ in {
   };
 
   config = lib.mkIf (services != {}) {
-    idr.secrets-source =
+    idr.secrets =
       lib.concatMapAttrs (name: service: {
         "${name}-env" = rec {
           secrets = lib.filterAttrs (_: top.idr-lib.isSecret) service.environment;

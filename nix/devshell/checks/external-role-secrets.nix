@@ -132,7 +132,7 @@ top: {lib, ...}: {
                   role_config = (
                       r'/config = lib.mkIf cfg.enable {/a\    '
                       'environment.etc.role-message.text = "external role enabled"; '
-                      'idr.secrets-source.api-token = { sopsFile = ./secrets.enc.json; key = "api_token"; format = "json"; };'
+                      'idr.secrets.api-token = { sopsFile = ./secrets.enc.json; key = "api_token"; format = "json"; };'
                   )
                   operator(
                       "sed -i " + shlex.quote(role_config) + " nix/role/some-role/nixos-module.nix",

@@ -36,7 +36,7 @@ top: {config, lib, ...}: let
   roleName = "turn-${id}";
   cfg = config.idr.roles.${roleName};
   mediaId = (lib.importJSON ../media/meta.json).id;
-  certificate = config.idr.certs."tls-${id}";
+  certificate = top.config.idr.certs."tls-${id}";
 in {
   key = toString ./nixos-module.nix;
   options.idr.roles.${roleName} = {
@@ -46,12 +46,11 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
-    idr.certs-source = [top.config.idr.certs."tls-${id}"];
     system.services.turn = {config, ...}: {
       imports = [top.inputs.idr.modules.service.coturn];
       idr.mesh.id = id;
       idr.mesh.peers.${mediaId}.psk = {sopsFile = ./media-psk.enc.json; key = "psk";};
-      idr.secrets-source.rest = {sopsFile = ./rest.enc.json; key = "rest";};
+      idr.secrets.rest = {sopsFile = ./rest.enc.json; key = "rest";};
 
       idr.coturn = {
         relay = "mesh";
@@ -135,7 +134,7 @@ system.services.turn = {config, ...}: {
     top.inputs.idr.modules.service.coturn
     ipsec.idr.ipsec.attachments."777777777777".module
   ];
-  idr.secrets-source.rest = {sopsFile = ./turn-rest.enc.json; key = "rest";};
+  idr.secrets.rest = {sopsFile = ./turn-rest.enc.json; key = "rest";};
   idr.coturn = {
     privateAddresses = config.idr.ipsecAttachment.addresses;
     privatePeers = ["10.81.2.0/24"];
@@ -171,8 +170,8 @@ file and gives the service the same key.
 
 ```nix
 # In nix/role/app/nixos-module.nix
-system.services.app.idr.secrets-source.rest =
-  top.self.nixosConfigurations.turn-1.config.system.services.turn.idr.secrets-source.rest;
+system.services.app.idr.secrets.rest =
+  top.self.nixosConfigurations.turn-1.config.system.services.turn.idr.secrets.rest;
 ```
 
 Read the secret at `config.idr.secrets.rest.path`. With the default
@@ -250,7 +249,7 @@ its `database.secrets` entry with a setting that takes the secret reference.
 
 ```nix
 # In system.services.turn in nix/role/turn/nixos-module.nix
-idr.secrets-source.rest = {sopsFile = ./rest.enc.json; key = "rest";};
+idr.secrets.rest = {sopsFile = ./rest.enc.json; key = "rest";};
 idr.coturn.settings.static-auth-secret = config.idr.secrets.rest;
 ```
 

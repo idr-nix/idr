@@ -16,7 +16,7 @@ top: {lib, ...}: {
         pkgs,
         ...
       }: {
-        idr.secrets-source.auth-header = {
+        idr.secrets.auth-header = {
           secrets.TOKEN = config.idr.secrets.api-token;
           template = "Authorization: Bearer $TOKEN";
         };
@@ -56,7 +56,7 @@ top: {lib, ...}: {
             ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
           };
         };
-        specialisation.updated.configuration.idr.secrets-source.api-token.sopsFile =
+        specialisation.updated.configuration.idr.secrets.api-token.sopsFile =
           lib.mkForce ./fixtures/runtime-secrets/updated.enc.json;
       };
 

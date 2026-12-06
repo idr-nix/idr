@@ -36,7 +36,9 @@ top: {lib, ...}: {
         })
         daemons;
 
-      testScript =
+      testScript = {nodes, ...}: let
+        keys = nodes.gamma.specialisation.drained.configuration.system.services.ceph.idr.secrets;
+      in
         common.script
         + ''
           form_cluster()
@@ -75,8 +77,8 @@ top: {lib, ...}: {
 
           with subtest("a volume's new key replaces the old one"):
               gamma.wait_until_succeeds("journalctl --no-pager | grep -F 'Replaced the key of the volume of osd.2'", timeout=240)
-              gamma.succeed("cryptsetup open --test-passphrase --key-file /run/secrets/svc-ceph--luks-osd-2 /dev/vdb")
-              gamma.fail("cryptsetup open --test-passphrase --key-file /run/secrets/svc-ceph--luks-osd-2-previous /dev/vdb")
+              gamma.succeed("cryptsetup open --test-passphrase --key-file ${keys."luks-osd-2".path} /dev/vdb")
+              gamma.fail("cryptsetup open --test-passphrase --key-file ${keys."luks-osd-2-previous".path} /dev/vdb")
               alpha.wait_until_succeeds(admin + "osd dump --format json | jq -e '[.osds[] | select(.up == 1)] | length == 3'", timeout=120)
 
           with subtest("an OSD that exists takes a device for its RocksDB"):

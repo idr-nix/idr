@@ -31,7 +31,7 @@ in {
   config = lib.mkIf cfg.enable {
     system.services.gateway = {config, ...}: {
       imports = [top.inputs.idr.modules.service.agentgateway-server];
-      idr.secrets-source = {
+      idr.secrets = {
         app-psk = {sopsFile = ./app-psk.enc.json; key = "psk";};
         provider-key = {sopsFile = ./provider.enc.json; key = "key";};
       };
@@ -96,7 +96,7 @@ Add these settings inside `system.services.gateway` in the same role. They
 also open the new gateway's port to the application.
 
 ```nix
-idr.secrets-source.tools-psk = {sopsFile = ./tools-psk.enc.json; key = "psk";};
+idr.secrets.tools-psk = {sopsFile = ./tools-psk.enc.json; key = "psk";};
 idr.mesh.peers."bbbbbbbbbbbb".psk = config.idr.secrets.tools-psk;
 idr.mesh.peers."aaaaaaaaaaaa".inbound = [{proto = "tcp"; port = 8080;}];
 idr.agentgateway-server = {
@@ -168,7 +168,7 @@ top: {
 
 In the deployment project, the application's role sets the mesh IDs and
 supplies the keys. Use a secret source wherever the gateway's own
-configuration takes a secret reference. Use the fields of `idr.secrets-source`
+configuration takes a secret reference. Use the fields of `idr.secrets`
 here, omitting `recipientMachines`. For a SOPS source, give `sopsFile`
 (the file path) with `key`. A source takes `asPath = true` as well, with the
 same effect as on a [reference](#secrets). For a generated secret, give `exec` or
@@ -248,7 +248,7 @@ lists a name in `tls`, so the role adds that gateway only then.
 
 ```nix
 # nix/role/llm-gateway/nixos-module.nix, in system.services.gateway
-idr.secrets-source.gateway-ca = {sopsFile = ./gateway-ca.enc.json; key = "passphrase";};
+idr.secrets.gateway-ca = {sopsFile = ./gateway-ca.enc.json; key = "passphrase";};
 idr.mesh.tls.caSecret = config.idr.secrets.gateway-ca;
 idr.agentgateway-server = let
   issued = config.idr.mesh.tls.certificates ? agentgateway;
@@ -306,7 +306,7 @@ those peers or an ingress sees the UI.
 
 ```nix
 # nix/role/llm-gateway/nixos-module.nix, in system.services.gateway
-idr.secrets-source.ui-users = {sopsFile = ./ui.enc.json; key = "htpasswd";};
+idr.secrets.ui-users = {sopsFile = ./ui.enc.json; key = "htpasswd";};
 # A peer whose users open the UI.
 idr.mesh.peers."dddddddddddd".inbound = [{proto = "tcp"; port = 8081;}];
 idr.agentgateway-server = {
@@ -332,7 +332,7 @@ The client secret is a text secret.
 
 ```nix
 # nix/role/llm-gateway/nixos-module.nix, in system.services.gateway
-idr.secrets-source = {
+idr.secrets = {
   oidc-cookie = {sopsFile = ./ui.enc.json; key = "cookie";};
   oidc-client = {sopsFile = ./ui.enc.json; key = "client";};
 };
@@ -379,7 +379,7 @@ imports = [
   top.inputs.idr.modules.service.agentgateway-server
   top.inputs.idr.modules.service.envoy-gateways
 ];
-idr.secrets-source.partner-key = {sopsFile = ./partner.enc.json; key = "key";};
+idr.secrets.partner-key = {sopsFile = ./partner.enc.json; key = "key";};
 # Allow the ingress to connect to the public gateway's port.
 idr.mesh.peers.${config.idr.envoy.gateways.public.id}.inbound = [{proto = "tcp"; port = 8082;}];
 idr.agentgateway-server = {
@@ -468,7 +468,7 @@ deploy at the same time.
 
 ### Secrets
 
-Declare sources in the service's `idr.secrets-source`. To use a secret in
+Declare sources in the service's `idr.secrets`. To use a secret in
 the agentgateway configuration, pass its reference, `config.idr.secrets.<name>`.
 
 - Where agentgateway reads a file, the reference supplies the file's path.

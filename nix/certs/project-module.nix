@@ -5,6 +5,29 @@ top: {
   ...
 }: let
   certs = config.idr.certs;
+  # A secret that a machine reads from the certificate's SOPS file. A module
+  # that takes it provides it, which makes the machine a recipient.
+  secret = name: config: field: description:
+    lib.mkOption {
+      type = lib.types.raw;
+      readOnly = true;
+      default = let
+        saved = top.idr-lib.certificate {
+          inherit name;
+          inherit (config) sopsFile ca recipientMachines;
+        };
+      in
+        saved.${
+          field
+        }
+        or (throw "Certificate ${name} has no ${field}: ${
+          if config.ca
+          then "it is a certificate authority, with caKey and caCert"
+          else "it is not a certificate authority"
+        }.");
+      defaultText = lib.literalMD "the secret that `idr-update-certs` saved";
+      description = "${description} A secret for a machine to use, such as in a module option that takes one.";
+    };
 in {
   # Certificates are the same on every system, and machines refer to them.
   options.idr.certs = lib.mkOption {
@@ -79,6 +102,10 @@ in {
           default = {};
           description = "Environment variables to populate from differently named variables for this certificate.";
         };
+        cert = secret name config "cert" "The certificate chain in PEM format.";
+        certKey = secret name config "certKey" "The private key in PEM format.";
+        certPem = secret name config "certPem" "The certificate chain and the private key in one PEM file.";
+        caKey = secret name config "caKey" "The signing key of a certificate authority.";
         recipientMachines = lib.mkOption {
           type = lib.types.listOf lib.types.raw;
           default = [];
@@ -106,7 +133,7 @@ in {
         assert lib.assertMsg (cert.ca || cert.email != null) "Certificate ${name}: set its email, the ACME account's contact.";
         assert lib.assertMsg (cert.ca || cert.domains != []) "Certificate ${name}: set its domains.";
         # The authority's certificate is left out: reading it needs it to exist.
-          builtins.removeAttrs cert ["name" "recipientMachines" "caCert"]
+          builtins.removeAttrs cert ["name" "recipientMachines" "caCert" "cert" "certKey" "certPem" "caKey"]
           // {
             sopsFile =
               if lib.hasPrefix "${self}/" path

@@ -91,8 +91,8 @@ top: {
           type = types.attrsOf (types.submodule {
             options = {
               password = mkOption {
-                type = top.idr-lib.types.secretOrSource;
-                description = "etcd user password, as a runtime secret reference or a secret source, such as a SOPS key in another machine's password file.";
+                type = secret;
+                description = "etcd user password, such as a SOPS key in another machine's password file.";
               };
               roles = mkOption {
                 type = types.listOf types.str;
@@ -212,7 +212,7 @@ in {
                 ca = mkOption {
                   type = types.nullOr types.raw;
                   default = null;
-                  example = lib.literalExpression ''config.idr.certs."etcd-<id>"'';
+                  example = lib.literalExpression ''top.config.idr.certs."etcd-<id>"'';
                   description = ''
                     The cluster's certificate authority from `idr.certs`,
                     declared with `ca = true`. The member issues its own

@@ -58,7 +58,11 @@ top: {lib, ...}: {
               port = 2636;
               cert = config.idr.secrets.ldap-cert;
               certKey = config.idr.secrets.ldap-cert-key;
-              rootPassword = config.idr.secrets.ldap-admin-password;
+              rootPassword = {
+                sopsFile = "${ldapCredentials}/initial.enc.json";
+                key = "ldap-admin-password";
+                format = "json";
+              };
               allowedIPs = ["192.168.1.3" "2001:db8:1:2::/64"];
             };
             containers.ldap-restricted.config.system.stateVersion = "26.11";

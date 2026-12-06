@@ -41,7 +41,7 @@
   conf = service: builtins.unsafeDiscardStringContext service.configData."ceph.conf".text;
   cluster = json monitors.system.services.ceph "cluster.json";
   node = json monitors.system.services.ceph "node.json";
-  secrets = config: lib.attrNames config.system.services.ceph.idr.secrets-source;
+  secrets = config: lib.attrNames config.system.services.ceph.idr.secrets;
   failed = config: map (assertion: assertion.message) (lib.filter (assertion: !assertion.assertion) config.assertions);
   refuses = changes: text: lib.any (lib.hasInfix text) (failed (machine {ceph = common.service (common.cluster changes) common.daemons.alpha;}).system.services.ceph);
   consumer =
@@ -106,9 +106,9 @@ in
     size = "2";
   };
   assert cluster.config.global.osd_pool_default_size == "2";
-  assert lib.hasInfix ''"osd.0":{"caps":{"mgr":"allow profile osd, allow command 'osd ok-to-stop'","mon":"allow profile osd","osd":"allow *"}'' monitors.system.services.ceph.idr.secrets-source.auth.template;
-  assert lib.hasInfix ''"client.admin":{"caps":{"mds":"allow *","mgr":"allow *","mon":"allow *","osd":"allow *"}'' monitors.system.services.ceph.idr.secrets-source.auth.template;
-  assert lib.hasInfix ''"rgw":{"reports":{"AKIAEXAMPLE":"$R0"}}'' monitors.system.services.ceph.idr.secrets-source.auth.template;
+  assert lib.hasInfix ''"osd.0":{"caps":{"mgr":"allow profile osd, allow command 'osd ok-to-stop'","mon":"allow profile osd","osd":"allow *"}'' monitors.system.services.ceph.idr.secrets.auth.source.template;
+  assert lib.hasInfix ''"client.admin":{"caps":{"mds":"allow *","mgr":"allow *","mon":"allow *","osd":"allow *"}'' monitors.system.services.ceph.idr.secrets.auth.source.template;
+  assert lib.hasInfix ''"rgw":{"reports":{"AKIAEXAMPLE":"$R0"}}'' monitors.system.services.ceph.idr.secrets.auth.source.template;
   # A daemon restarts when its part of the configuration changes, and only
   # then.
   assert let

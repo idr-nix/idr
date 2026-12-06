@@ -16,7 +16,7 @@ top: {lib, ...}: {
 
       defaults = {pkgs, ...}: {
         system.services.reader = {config, ...}: {
-          idr.secrets-source.token = {
+          idr.secrets.token = {
             sopsFile = ./fixtures/runtime-secrets/initial.enc.json;
             format = "json";
             key = "api_token";
@@ -26,7 +26,7 @@ top: {lib, ...}: {
           # It refuses every change.
           systemd.service.serviceConfig.ExecReload = "${pkgs.coreutils}/bin/false";
         };
-        specialisation.updated.configuration.system.services.reader.idr.secrets-source.token.sopsFile =
+        specialisation.updated.configuration.system.services.reader.idr.secrets.token.sopsFile =
           lib.mkForce ./fixtures/runtime-secrets/updated.enc.json;
       };
 

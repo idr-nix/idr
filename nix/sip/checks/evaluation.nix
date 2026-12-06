@@ -85,7 +85,7 @@ in
   (gateway.idr.mesh.singleton.enable
     && calls.idr.mesh.id == "555555555555"
     && calls.idr.sip.callStore.gatewayAddress == gateway.idr.mesh.singleton.address
-    && gateway.idr.mesh.peers."555555555555".psk == calls.idr.mesh.peers."444444444444".psk
+    && top.idr-lib.secretSourceOf gateway.idr.mesh.peers."555555555555".psk == top.idr-lib.secretSourceOf calls.idr.mesh.peers."444444444444".psk
     && calls.idr.mesh.peers."444444444444".inbound
     == [
       {
@@ -93,5 +93,5 @@ in
         port = 6381;
       }
     ]
-    && !(calls.idr.secrets-source ? sip-recovery-key))
+    && !(calls.idr.secrets ? sip-recovery-key))
   "The SIP call store must accept the active gateway on its selected port and receive only the mesh peer key."

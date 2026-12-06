@@ -15,7 +15,7 @@ top: {lib, ...}: {
         pkgs,
         ...
       }: {
-        idr.secrets-source.app-env.secrets.API_TOKEN = config.idr.secrets.api-token;
+        idr.secrets.app-env.secrets.API_TOKEN = config.idr.secrets.api-token;
         systemd.services.my-app = let
           secret = config.idr.secrets.app-env;
         in {
@@ -35,7 +35,7 @@ top: {lib, ...}: {
             exec sleep infinity
           '';
         };
-        specialisation.updated.configuration.idr.secrets-source.api-token.sopsFile =
+        specialisation.updated.configuration.idr.secrets.api-token.sopsFile =
           lib.mkForce ./fixtures/runtime-secrets/updated.enc.json;
       };
 

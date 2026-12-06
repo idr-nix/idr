@@ -44,13 +44,13 @@ top: {lib, ...}: {
           description = "Port Vaultwarden listens on in its mesh namespace.";
         };
         adminToken = lib.mkOption {
-          type = top.idr-lib.types.secretOrSource;
+          type = top.idr-lib.types.secret;
           description = "Token for the admin page.";
         };
       };
 
       config = {
-        idr.secrets-source.vaultwarden-env.secrets.ADMIN_TOKEN = cfg.adminToken;
+        idr.secrets.vaultwarden-env.secrets.ADMIN_TOKEN = cfg.adminToken;
 
         process.argv = [(lib.getExe cfg.package)];
         systemd.service = {
@@ -303,7 +303,7 @@ top: {lib, ...}: {
             # and renews the certificate too.
             specialisation = let
               # The role's file once idr-update-certs renews the certificate.
-              renewal.system.services.ingress.idr.secrets-source.tls-vault.sopsFile =
+              renewal.system.services.ingress.idr.secrets.tls-vault.sopsFile =
                 lib.mkForce (fixtures + "/vault-rotated.enc.json");
               arguments.system.services.ingress.idr.envoy.args = ["--drain-time-s" "60"];
               unbindable = {
@@ -350,7 +350,7 @@ top: {lib, ...}: {
                 system.services.ingress = {config, ...}: let
                   sopsFile = fixtures + "/status.enc.json";
                 in {
-                  idr.secrets-source.tls-status = {
+                  idr.secrets.tls-status = {
                     inherit sopsFile;
                     key = "tls-status_cert_pem";
                   };

@@ -18,7 +18,7 @@ top: {lib, ...}: {
           gnupg.sshKeyPaths = [];
           useSystemdActivation = true;
         };
-        idr.secrets-source = {
+        idr.secrets = {
           api-token = {
             sopsFile = ./fixtures/preset-container/initial.enc.json;
             key = "api_token";
@@ -66,7 +66,7 @@ top: {lib, ...}: {
           };
         };
 
-        specialisation.updated.configuration.idr.secrets-source.api-token.sopsFile =
+        specialisation.updated.configuration.idr.secrets.api-token.sopsFile =
           lib.mkForce ./fixtures/preset-container/updated.enc.json;
       };
 

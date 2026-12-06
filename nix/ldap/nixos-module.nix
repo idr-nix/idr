@@ -108,6 +108,8 @@ in {
   };
 
   config = lib.mkIf (instances != {}) {
+    idr.secrets-used = lib.concatMap (instance: lib.attrValues (secrets instance)) (lib.attrValues instances);
+
     networking.hosts."127.0.0.1" = map (instance: instance.domain) (lib.attrValues instances);
 
     networking.firewall = {

@@ -5,8 +5,8 @@ top: {lib, ...}: {
       name = "ldap-secret-updates";
 
       nodes.machine = {
-        specialisation.password.configuration.idr.secrets-source.ldap-admin-password.sopsFile = lib.mkForce "${ldapCredentials}/updated.enc.json";
-        specialisation.updated.configuration.idr.secrets-source = lib.genAttrs ["ldap-cert" "ldap-cert-key" "ldap-admin-password"] (_: {
+        specialisation.password.configuration.idr.secrets.ldap-admin-password.sopsFile = lib.mkForce "${ldapCredentials}/updated.enc.json";
+        specialisation.updated.configuration.idr.secrets = lib.genAttrs ["ldap-cert" "ldap-cert-key" "ldap-admin-password"] (_: {
           sopsFile = lib.mkForce "${ldapCredentials}/updated.enc.json";
         });
       };

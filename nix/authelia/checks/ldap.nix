@@ -39,7 +39,7 @@ top: {lib, ...}: {
             nodes.beta.system.services.auth.idr.envoy.gateways.public.module
             nodes.beta.system.services.whoami.idr.envoy.gateways.public.module
           ];
-          idr.secrets-source = {
+          idr.secrets = {
             ldap-cert = file "ldap.crt";
             ldap-cert-key = file "ldap.key";
             ldap-root = {

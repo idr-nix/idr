@@ -75,7 +75,7 @@ in {
       "C /var/lib/sops-nix/key.txt 0400 root root - ${./fixtures/runtime-secrets/key.txt}"
     ];
     systemd.services.sops-install-secrets.after = ["systemd-tmpfiles-setup.service"];
-    idr.secrets-source = lib.genAttrs ["ldap-cert" "ldap-cert-key" "ldap-admin-password"] (_: {
+    idr.secrets = lib.genAttrs ["ldap-cert" "ldap-cert-key" "ldap-admin-password"] (_: {
       sopsFile = "${credentials}/initial.enc.json";
       format = "json";
     });

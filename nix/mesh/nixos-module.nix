@@ -28,10 +28,9 @@ top: {
       }
     }
   '';
-  # Each cluster's password becomes a local secret. The agent reads it at each
-  # login, so a new password needs no restart.
-  passwordName = cluster: "idr-mesh-etcd-password-${cluster}";
-  passwords = lib.mapAttrs (cluster: _: config.idr.secrets.${passwordName cluster}) cfg.etcd;
+  # The agent reads a cluster's password at each login, so a new password
+  # needs no restart.
+  passwords = lib.mapAttrs (_: settings: settings.password) cfg.etcd;
   meshEtcd = {
     groups = lib.unique (lib.mapAttrsToList (_: password: password.group) passwords);
     # Only to start after the passwords exist.
@@ -52,8 +51,6 @@ top: {
       };
     }
     // lib.concatMapAttrs (child: collect (lib.concatStringsSep "-" (lib.filter (part: part != "") [name child]))) service.services;
-  # Each PSK becomes a local secret: a source, or an alias of a reference.
-  pskName = name: peer: "idr-mesh-psk-${top.idr-lib.shortHash 16 name}-${peer}";
   prefixOf = cluster:
     if cluster != null && cfg.etcd ? ${cluster}
     then cfg.etcd.${cluster}.ipv6Prefix
@@ -104,7 +101,7 @@ top: {
       forwards = lib.filter (route: peers ? ${route}) peer.routes;
       reaches = lib.filter (route: !(peers ? ${route})) peer.routes;
     }) (lib.filterAttrs (_: peer: peerCluster peer != cluster) declared.peers);
-    psks = lib.mapAttrs (peer: _: config.idr.secrets.${pskName name peer}) (lib.filterAttrs (_: peer: peer.psk != null) peers);
+    psks = lib.mapAttrs (_: peer: peer.psk) (lib.filterAttrs (_: peer: peer.psk != null) peers);
   in
     declared
     // {
@@ -250,9 +247,9 @@ in {
             description = "etcd user for this machine's mesh agent. Each cluster in the same etcd needs a user of its own.";
           };
           password = mkOption {
-            type = top.idr-lib.types.secretOrSource;
+            type = top.idr-lib.types.secret;
             example = lib.literalExpression ''{ sopsFile = ./mesh-etcd.enc.json; key = "password"; }'';
-            description = "The etcd user's password, as a runtime secret reference or a secret source. The RBAC machines also read a source and become recipients of its SOPS file, so keep it in a file of its own; list RBAC machines of other projects in its recipientMachines. A reference stays local: also set the user's password on the RBAC machines.";
+            description = "The etcd user's password. The RBAC machines also provide it from its source and become recipients of its SOPS file, so keep it in a file of its own; list RBAC machines of other projects in its recipientMachines. A reference stays local: also set the user's password on the RBAC machines.";
           };
           access = mkOption {
             type = types.raw;
@@ -266,11 +263,12 @@ in {
             in {
               inherit (config) ipv6Prefix;
               user = config.username;
-              # Other machines can read a source, but not a local reference.
+              # Other machines can provide a secret from its source, but not one
+              # that only names a file of this machine.
               password =
-                if top.idr-lib.isSecret config.password
-                then null
-                else config.password;
+                if config.password ? source
+                then top.idr-lib.secretSourceOf config.password
+                else null;
               inherit write;
               read = lib.subtractLists write (lib.unique peers);
             };
@@ -286,12 +284,11 @@ in {
     environment.etc.${setupTarget}.source = meshExe;
     # `idr-mesh status` for operators.
     environment.systemPackages = [meshPackage];
-    idr.secrets-source =
-      lib.mapAttrs' (cluster: settings: lib.nameValuePair (passwordName cluster) settings.password) cfg.etcd
-      // lib.concatMapAttrs (name: service:
-        lib.mapAttrs' (peer: declaration: lib.nameValuePair (pskName name peer) declaration.psk)
-        (lib.filterAttrs (_: peer: peer.psk != null) service.peers))
-      meshServices;
+    idr.secrets-used =
+      lib.attrValues passwords
+      ++ lib.concatMap (service:
+        lib.filter (secret: secret != null) ([service.tls.caSecret] ++ lib.mapAttrsToList (_: peer: peer.psk) service.peers))
+      (lib.attrValues meshServices);
     # The agent and netd read the enabled services from one generation.
     environment.etc."idr-mesh/services.json".text = builtins.toJSON {
       services = lib.mapAttrs (name: service: {

@@ -43,7 +43,7 @@ top: {lib, ...}: {
               ingress = {};
             };
             # A client for the test's own requests, beside agentgateway's.
-            idr.secrets-source.tester-client-digest = file "tester-client-digest";
+            idr.secrets.tester-client-digest = file "tester-client-digest";
             idr.authelia.settings.identity_providers.oidc.clients = [
               {
                 client_id = "tester";
@@ -76,7 +76,7 @@ top: {lib, ...}: {
                 ];
               };
             };
-            idr.secrets-source = {
+            idr.secrets = {
               oidc-cookie = file "agentgateway-cookie";
               oidc-client = file "agentgateway-client-secret";
             };

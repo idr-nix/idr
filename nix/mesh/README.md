@@ -20,7 +20,7 @@ idr.mesh = {
 
 Configure the [local proxy](../etcd/README.md#local-proxy) through the etcd
 module. The password and peer PSKs accept a
-[secret reference or source](../secrets/README.md#secret-references-or-sources).
+[secret reference or source](../secrets/README.md#secrets-in-module-options).
 
 Keep each machine's password in a SOPS file of its own: the RBAC machines read
 it and become recipients of the file. List RBAC machines of other projects in

@@ -355,7 +355,7 @@ in {
           default = null;
           example = lib.literalExpression "config.idr.secrets.oidc-cookie";
           description = ''
-            Secret reference to the key that protects the session cookies of
+            Secret with the key that protects the session cookies of
             `oidc` policies, 64 hexadecimal characters as
             `openssl rand -hex 32` prints. agentgateway takes it from its
             environment as `OIDC_COOKIE_SECRET`, and needs it for any `oidc`
@@ -438,6 +438,7 @@ in {
     # A deployment reloads agentgateway itself when a SOPS secret it uses
     # changes, and so fails when agentgateway refuses the secret.
     idr.secrets-reloads = targets;
+    idr.secrets-used = lib.optional (cfg.oidcCookieSecret != null) cfg.oidcCookieSecret;
 
     process.argv = [supervisor "run"];
 

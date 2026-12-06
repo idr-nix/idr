@@ -125,7 +125,7 @@ top: {lib, ...}: {
                     --aws-sigv4 aws:amz:default:s3 --user "''${S3_ACCESS:-${accessKey}}:$secret" "''${@:2}" "http://${gateway}.mesh:''${S3_PORT:-80}$1"
               '')
             ];
-            idr.secrets-source.s3-secret = common.key "s3-secret";
+            idr.secrets.s3-secret = common.key "s3-secret";
             system.services.shopper = {
               imports = [top.self.modules.service.mesh common.manual];
               idr.mesh.id = consumer;

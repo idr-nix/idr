@@ -548,7 +548,7 @@ in {
       config.module = {
         imports = [top.self.modules.service.sip-gateway];
         idr.mesh.peers.${meshId}.psk = gateway.psk;
-        idr.secrets-source = gateway.secrets;
+        idr.secrets = gateway.secrets;
         idr.sip.gateway.apps.${meshId} = {
           ipv6Prefix = meshPrefix;
           inherit (gateway) port transport addresses mediaEncryption codecs t38 health pings maxCalls recording;

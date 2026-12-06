@@ -41,7 +41,7 @@ top: {lib, ...}: {
           idr.authelia.secrets = lib.mkForce {
             "identity_providers.oidc.hmac_secret" = autheliaFixture.file "oidc-hmac";
           };
-          idr.secrets-source.storage = autheliaFixture.file "storage-key";
+          idr.secrets.storage = autheliaFixture.file "storage-key";
           idr.authelia.settings = {
             storage.encryption_key = config.idr.secrets.storage;
             session.cookies = [

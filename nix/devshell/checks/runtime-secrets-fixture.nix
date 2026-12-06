@@ -22,7 +22,7 @@
     systemd.services.sops-install-secrets.after = ["systemd-tmpfiles-setup.service"];
     sops.gnupg.sshKeyPaths = [];
     sops.useSystemdActivation = true;
-    idr.secrets-source.api-token = {
+    idr.secrets.api-token = {
       sopsFile = ./fixtures/runtime-secrets/initial.enc.json;
       format = "json";
       key = "api_token";

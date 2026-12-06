@@ -6,23 +6,19 @@ top: moduleArgs @ {
   options,
   ...
 }: let
-  inherit (top.idr-lib) isSecret;
-  secrets-source = config.idr.secrets-source;
+  inherit (top.idr-lib) isSecret isFileSource;
   isSopsSecret = source: source.sopsFile != null;
-  # A secret's group, as systemd-sysusers allows: of letters, digits, `_` and
-  # `-`, within 31 characters. Another name is shortened, with the rest
-  # written as `_`, and keeps a hash of the whole.
-  groupOf = name: let
-    group = "keys_${name}";
-    allowed = character: builtins.match "[A-Za-z0-9_-]" character != null;
-    shortened = lib.concatMapStrings (character:
-      if allowed character
-      then character
-      else "_") (lib.stringToCharacters (builtins.substring 0 17 name));
-  in
-    if lib.stringLength group <= 31 && lib.all allowed (lib.stringToCharacters name)
-    then group
-    else "keys_${shortened}-${top.idr-lib.shortHash 8 name}";
+  # Those that idr-secrets.service generates.
+  isGenerated = source: !(isSopsSecret source) && !(isFileSource source);
+  groupOf = name: (reference name sources.${name}).group;
+  # Files of their own outside the store, which an application keeps. The
+  # machine gives them their group.
+  keptFiles = lib.filterAttrs (_: source: isFileSource source && !(lib.hasPrefix "${builtins.storeDir}/" source.path)) sources;
+  # Paths that tmpfiles.d would read as patterns or specifiers, or that its
+  # quoting cannot hold.
+  unsafePaths = lib.filter (path: builtins.match "/[^*?[\\%'\n]*" path == null) (lib.mapAttrsToList (_: source: source.path) keptFiles);
+  misplacedPaths = lib.mapAttrsToList (_: source: source.path) (lib.filterAttrs (_: source: isFileSource source && (source.exec != null || source.template != null || source.secrets != {})) sources);
+  missingGroups = lib.subtractLists (lib.mapAttrsToList (_: group: group.name) config.users.groups) (lib.unique (lib.filter (group: group != null) (lib.mapAttrsToList (_: source: source.group) sources)));
   # Inputs of generated sources that are no shell variable names, which the
   # generator's environment would refuse, printing their values, or that
   # would replace its $out or set Bash itself.
@@ -49,6 +45,8 @@ top: moduleArgs @ {
         # As sops-nix reads it, also when it comes from the default.
         format = config.sops.secrets.${name}.format or source.format;
       }
+      else if isFileSource source
+      then {inherit (source) path;}
       else {
         generator = toString (generator source);
         # Each input by its file, and what that is made from.
@@ -63,40 +61,43 @@ top: moduleArgs @ {
           source.secrets;
       }
     );
-  # Groups that several sources would share.
-  sharedGroups = lib.filterAttrs (_: names: lib.length names > 1) (lib.groupBy groupOf (lib.attrNames sources));
-  # A source's reference follows from its name alone.
-  reference = name: source: {
-    path =
-      if isSopsSecret source
-      then config.sops.secrets.${name}.path
-      else "/run/idr-secrets/${name}";
-    group = groupOf name;
-    reloadTarget = "op-key-${name}-reload.target";
-    restartTarget = "op-key-${name}-restart.target";
-  };
-  resolve = name: value:
-    if isSecret value
-    then value
-    else reference name value;
-  # The sources to provide, including those nested in a generated secret's
-  # inputs, which are named after their parent and variable. A reference is an
-  # alias and provides nothing. A reference may itself be read from
-  # idr.secrets, so the keys of idr.secrets-source and idr.secrets must not
-  # depend on telling references from sources: both are lazy attribute sets,
-  # and idr.secrets lists only the top-level names.
-  flatten = prefix: values:
-    lib.concatLists (lib.mapAttrsToList (name: value: let
-      full = prefix + name;
-    in
-      lib.optionals (!isSecret value) (
-        [(lib.nameValuePair full (value // {secrets = lib.mapAttrs (variable: resolve "${full}-${variable}") value.secrets;}))]
-        # A source read from SOPS uses no inputs.
-        ++ lib.optionals (value.sopsFile == null) (flatten "${full}-" value.secrets)
-      ))
-    values);
-  flattened = flatten "" secrets-source;
+  # Groups of their own that several sources would share.
+  sharedGroups = lib.filterAttrs (_: names: lib.length names > 1) (lib.groupBy groupOf (lib.attrNames (lib.filterAttrs (_: source: source.group == null) sources)));
+  reference = top.idr-lib.secretAt;
+  # The sources to provide: of the secrets declared, of those that modules
+  # use, and of the inputs of generated ones. A secret that only names a
+  # file provides nothing. Nothing is read back from these by name, so
+  # which there are may depend on the values of options.
+  provided = secret:
+    lib.optionals (secret ? source) (
+      [secret.source]
+      # A source read from SOPS uses no inputs.
+      ++ lib.optionals (secret.source.sopsFile == null) (lib.concatMap provided (lib.attrValues secret.source.secrets))
+    );
+  # A secret declared under its own name is the machine's own, and its
+  # declaration decides what it is made from. An entry that is another
+  # secret is an alias of it. Like a secret that a module uses, an alias is
+  # provided only when the machine does not declare its name itself.
+  own = lib.filterAttrs (name: secret: (secret.source.identity or null) == name) config.idr.secrets;
+  declared = lib.concatMap provided (lib.attrValues own);
+  names = lib.genAttrs (map (source: source.identity) declared) (_: null);
+  used = lib.filter (source: !(names ? ${source.identity})) (lib.concatMap provided (lib.attrValues (removeAttrs config.idr.secrets (lib.attrNames own)) ++ config.idr.secrets-used));
+  flattened = map (source: lib.nameValuePair source.identity source) (declared ++ used);
   sources = lib.listToAttrs flattened;
+  # What tells two sources of one name apart, without comparing the machines
+  # that they list as recipients. Of a file, the options that it ignores do
+  # not count, such as its key, which defaults to the option's name.
+  fingerprint = source:
+    builtins.toJSON (
+      if isFileSource source
+      then {inherit (source) path group;}
+      else {
+        inherit (source) key format path exec template group;
+        sopsFile = toString source.sopsFile;
+        inputs = lib.mapAttrs (_: input: toString input.path) source.secrets;
+      }
+    );
+  conflicting = lib.attrNames (lib.filterAttrs (_: same: lib.length (lib.unique (map fingerprint same)) > 1) (lib.groupBy (source: source.identity) (map (entry: entry.value) flattened)));
   sopsSources = lib.filterAttrs (_: isSopsSecret) sources;
   # The script that generates a secret from its inputs.
   generator = template: let
@@ -129,12 +130,13 @@ in {
   imports = [(lib.modules.importApply ./services.nix top)];
 
   options.idr = {
-    secrets-source = lib.mkOption {
+    secrets = lib.mkOption {
       description = ''
-        Declarative secret sources specifying how each secret is derived from SOPS or exec scripts.
+        Secrets by name, each declared by how it is derived from SOPS or exec scripts, and read
+        from here with its runtime path and access control metadata.
         A secret reference makes the name an alias of that secret.
       '';
-      type = lib.types.lazyAttrsOf top.idr-lib.types.localSecretOrSource;
+      type = lib.types.lazyAttrsOf (top.idr-lib.types.secretNamed (name: name));
       default = {};
       example = lib.literalExpression ''
         {
@@ -157,12 +159,14 @@ in {
         }
       '';
     };
-    secrets = lib.mkOption {
+    secrets-used = lib.mkOption {
       description = ''
-        Resolved secrets generated from idr.secrets-source, providing paths and access control metadata.
+        Secrets that modules use, such as those that their options take. The machine provides
+        these and the secrets of idr.secrets, so a module lists here every secret that may have
+        been written in place as a source.
       '';
-      type = lib.types.lazyAttrsOf top.idr-lib.types.secret;
-      default = {};
+      type = lib.types.listOf lib.types.raw;
+      default = [];
     };
     secrets-sops-files = lib.mkOption {
       description = "SOPS files this machine reads secrets from, each with the machines of other projects its source names as recipients.";
@@ -178,15 +182,15 @@ in {
         })
         sopsSources
         ++ map (entry: entry // {reader = false;}) config.idr.secrets-recipients;
-      defaultText = "The SOPS files of idr.secrets-source, including nested sources, and of idr.secrets-recipients.";
+      defaultText = "The SOPS files of idr.secrets, including nested sources, and of idr.secrets-recipients.";
     };
     secrets-recipients = lib.mkOption {
       description = ''
-        SOPS files that other machines read, such as a gateway's, each with the
-        machines of other projects its source names as recipients. This
-        machine does not read them.
+        SOPS files that other machines read, such as a gateway's, each as
+        {file, recipientMachines}: the file, and the machines of other
+        projects that its source names as recipients. This machine does not
+        read them.
       '';
-      internal = true;
       type = lib.types.listOf lib.types.raw;
       default = [];
     };
@@ -197,15 +201,12 @@ in {
         secret's reload target and the service's name. Reloads that a target
         propagates cannot fail the deployment.
       '';
-      internal = true;
       type = lib.types.listOf lib.types.raw;
       default = [];
     };
   };
   config = lib.mkMerge [
     {
-      idr.secrets = lib.mapAttrs resolve secrets-source;
-
       systemd.tmpfiles.rules = lib.optional (sources == {}) "R /run/idr-secrets - - - -";
 
       assertions = lib.optionals (sources != {}) [
@@ -218,19 +219,31 @@ in {
             lib.all
             (name: isSopsSecret sources.${name} || !(builtins.elem name [".out" ".secret" ".ignore" ".input-hashes"]))
             (builtins.attrNames sources);
-          message = "Generated idr.secrets-source names must not be .out, .secret, .ignore, or .input-hashes.";
+          message = "Generated idr.secrets names must not be .out, .secret, .ignore, or .input-hashes.";
         }
         {
-          assertion = lib.allUnique (map (entry: entry.name) flattened);
-          message = "idr.secrets-source: a nested source is named <parent>-<variable>, which must not be the name of another source.";
+          assertion = conflicting == [];
+          message = "idr.secrets: these names are given to different secrets; a nested source is named <parent>-<variable>: ${lib.concatStringsSep ", " conflicting}";
         }
         {
           assertion = invalidInputs == [];
-          message = "idr.secrets-source: inputs are environment variables, so their names must be letters, digits and _, not starting with a digit, and neither out nor BASH...: ${lib.concatStringsSep ", " invalidInputs}";
+          message = "idr.secrets: inputs are environment variables, so their names must be letters, digits and _, not starting with a digit, and neither out nor BASH...: ${lib.concatStringsSep ", " invalidInputs}";
         }
         {
           assertion = sharedGroups == {};
-          message = "idr.secrets-source: these sources would share a group, so rename one of each: ${lib.concatStringsSep "; " (lib.mapAttrsToList (group: names: "${lib.concatStringsSep ", " names} (${group})") sharedGroups)}";
+          message = "idr.secrets: these sources would share a group, so rename one of each: ${lib.concatStringsSep "; " (lib.mapAttrsToList (group: names: "${lib.concatStringsSep ", " names} (${group})") sharedGroups)}";
+        }
+        {
+          assertion = misplacedPaths == [];
+          message = "idr.secrets: without sopsFile, path names a file of its own, which takes no exec, template or secrets: ${lib.concatStringsSep ", " misplacedPaths}";
+        }
+        {
+          assertion = unsafePaths == [];
+          message = "idr.secrets: a file of its own needs an absolute path without *, ?, [, \\, %, ' or a line break: ${lib.concatStringsSep ", " unsafePaths}";
+        }
+        {
+          assertion = missingGroups == [];
+          message = "idr.secrets: these groups do not exist in users.groups: ${lib.concatStringsSep ", " missingGroups}";
         }
       ];
     }
@@ -238,13 +251,29 @@ in {
     (lib.mkIf (sources != {}) (lib.optionalAttrs (options ? sops) {
       users.groups =
         (lib.concatMapAttrs
-          (name: secret: {
-            ${groupOf name} = {};
-          })
+          (name: secret:
+            lib.optionalAttrs (secret.group == null) {
+              ${groupOf name} = {};
+            })
           sources)
         // {
           keys = {};
         };
+
+      # A kept file gets its group at boot and at each deployment, and the
+      # application can create it in a directory of the group. A directory
+      # that exists keeps its owner and mode. Below one that an unprivileged
+      # user owns, tmpfiles refuses the file and only logs that.
+      systemd.tmpfiles.settings.idr-secrets = lib.mkIf (keptFiles != {}) (
+        lib.mapAttrs (_: names: {
+          "d-" = {
+            mode = ":2770";
+            # One of their groups when several files share the directory.
+            group = ":${groupOf (lib.head names)}";
+          };
+        }) (lib.groupBy (name: dirOf keptFiles.${name}.path) (lib.attrNames keptFiles))
+        // lib.mapAttrs' (name: source: lib.nameValuePair source.path {"z-".group = groupOf name;}) keptFiles
+      );
 
       # The system starts every secret's targets, so that a change reaches
       # consumers through them also when nothing else starts the targets of
@@ -267,7 +296,7 @@ in {
         sources;
 
       systemd.services.idr-secrets = let
-        templateSecrets = lib.filterAttrs (name: secret: !(isSopsSecret secret)) sources;
+        templateSecrets = lib.filterAttrs (_: isGenerated) sources;
         templateNames = builtins.attrNames templateSecrets;
         isDependency = producer: consumer:
           lib.any
@@ -276,7 +305,7 @@ in {
         templateOrder = lib.toposort isDependency templateNames;
         orderedTemplateNames =
           if lib.any (name: isDependency name name) templateNames || templateOrder ? cycle
-          then throw "idr.secrets-source contains a dependency cycle"
+          then throw "idr.secrets contains a dependency cycle"
           else templateOrder.result;
       in rec {
         wantedBy =
@@ -315,7 +344,7 @@ in {
 
           ${lib.concatStringsSep "\n" (map (templateName: let
               template = templateSecrets.${templateName};
-              group = config.users.groups.${groupOf templateName}.name;
+              group = groupOf templateName;
               mkSecret = generator template;
             in ''
               echo "/${templateName}" >> "$RUNTIME_DIRECTORY/.ignore"
@@ -383,7 +412,8 @@ in {
       # changed. Notify after generation finishes: notifications can restart
       # the generator.
       systemd.services.idr-secrets-notify = let
-        notified = lib.filterAttrs (_: source: !(isSopsSecret source) || config.sops.useSystemdActivation) sources;
+        # A kept file's changes are its application's.
+        notified = lib.filterAttrs (_: source: isGenerated source || isSopsSecret source && config.sops.useSystemdActivation) sources;
       in {
         after = ["idr-secrets.service"];
         path = [pkgs.coreutils];
@@ -454,7 +484,7 @@ in {
         (name: secret:
           {
             inherit (secret) sopsFile key;
-            group = config.users.groups.${groupOf name}.name;
+            group = groupOf name;
             mode = "0440";
             reloadUnits = secret.reloadUnits ++ lib.optional (!config.sops.useSystemdActivation) "op-key-${name}-reload.target";
             restartUnits = secret.restartUnits ++ lib.optional (!config.sops.useSystemdActivation) "op-key-${name}-restart.target";

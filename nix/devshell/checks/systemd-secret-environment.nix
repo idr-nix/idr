@@ -39,7 +39,7 @@ top: {lib, ...}: {
             exec sleep infinity
           '';
         };
-        specialisation.updated.configuration.idr.secrets-source.api-token.sopsFile =
+        specialisation.updated.configuration.idr.secrets.api-token.sopsFile =
           lib.mkForce ./fixtures/runtime-secrets/updated.enc.json;
       };
 

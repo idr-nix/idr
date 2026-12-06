@@ -16,7 +16,7 @@ top: {lib, ...}: {
         ...
       }: {
         environment.systemPackages = [pkgs.jq];
-        idr.secrets-source = {
+        idr.secrets = {
           api-document = {
             sopsFile = ./fixtures/runtime-secrets/initial.enc.json;
             format = "json";
@@ -41,6 +41,15 @@ top: {lib, ...}: {
             '';
           };
           api-token-alias = config.idr.secrets.api-token;
+          # Files that an application keeps, one in a directory owned by an
+          # unprivileged user, and a public file in the store.
+          carrier-key.path = "/var/lib/carrier/tls/key.pem";
+          carrier-ca = {
+            path = "/var/lib/carrier/ca.pem";
+            group = "my-app";
+          };
+          owned-key.path = "/var/lib/carrier-owned/tls/key.pem";
+          public-file.path = ./fixtures/runtime-secrets/initial.enc.json;
           nested = {
             secrets = {
               TOKEN = config.idr.secrets.api-token-alias;
@@ -68,9 +77,10 @@ top: {lib, ...}: {
           };
         in
           {config, ...}: {
-            idr.secrets-source = {
+            idr.secrets = {
               token = apiToken;
               inherit document;
+              key-file.path = "/var/lib/carrier/tls/key.pem";
             };
             process.argv = [
               (pkgs.writeShellScript "report" ''
@@ -88,7 +98,7 @@ top: {lib, ...}: {
                 ];
               };
             services.child = {
-              idr.secrets-source.token = document;
+              idr.secrets.token = document;
               process.argv = ["${pkgs.coreutils}/bin/true"];
               systemd.service.serviceConfig = oneshot;
             };
@@ -116,7 +126,15 @@ top: {lib, ...}: {
         };
       };
 
-      testScript = ''
+      testScript = {
+        nodes,
+        containers,
+        ...
+      }: let
+        inherit ((nodes // containers).machine) idr system;
+        inherit (idr) secrets;
+        report = system.services.report.idr.secrets;
+      in ''
         start_all()
         machine.wait_for_unit("my-app.service")
 
@@ -173,6 +191,36 @@ top: {lib, ...}: {
                 secret_groups.add(group)
                 machine.fail(f"su -s /bin/sh untrusted -c 'cat {path} >/dev/null'")
             machine.fail("su -s /bin/sh my-app -c 'cat /run/secrets/api-token >/dev/null'")
+
+        with subtest("let an application keep a file in a directory of the secret's group"):
+            # Every use of one file is one secret.
+            assert "${report.key-file.group}" == "${secrets.carrier-key.group}"
+            assert "${secrets.carrier-ca.group}" == "my-app"
+            # The build sandbox refuses the directory's setgid bit.
+            machine.succeed(
+                "stat -c '%U %G %a' /var/lib/carrier/tls | grep -Ex 'root ${secrets.carrier-key.group} 2?770'",
+                "systemd-run --wait -p User=my-app -p SupplementaryGroups=${secrets.carrier-key.group} -p UMask=0027 "
+                "/bin/sh -c 'echo key > /var/lib/carrier/tls/key.pem'",
+                "test -f ${secrets.public-file.path}",
+                "getent group ${secrets.public-file.group}",
+            )
+            machine.fail("grep -F /nix/store /etc/tmpfiles.d/idr-secrets.conf")
+
+        with subtest("give kept files their group at a deployment, but leave existing directories"):
+            machine.succeed(
+                "echo ca > /var/lib/carrier/ca.pem",
+                "chgrp root /var/lib/carrier/ca.pem",
+                "chmod g-w /var/lib/carrier/tls",
+                "chown my-app /var/lib/carrier-owned",
+                "echo key > /var/lib/carrier-owned/tls/key.pem",
+                "systemctl restart systemd-tmpfiles-resetup.service",
+                "stat -c '%U %G %a' /var/lib/carrier/tls/key.pem | grep -Fx 'my-app ${secrets.carrier-key.group} 640'",
+                "stat -c %G /var/lib/carrier/ca.pem | grep -Fx my-app",
+                "stat -c '%U %G %a' /var/lib/carrier/tls | grep -Ex 'root ${secrets.carrier-key.group} 2?750'",
+                # A file below a directory of an unprivileged user is refused
+                # without failing the deployment.
+                "journalctl -u systemd-tmpfiles-resetup.service | grep -F 'unsafe path transition'",
+            )
       '';
     };
   };

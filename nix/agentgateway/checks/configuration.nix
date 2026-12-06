@@ -858,7 +858,7 @@ in
   assert file replica "config.json" == file hub "config.json";
   assert file replica "settings.json" == file hub "settings.json";
   assert replica.idr.mesh.peers."333333333333".inbound == hub.idr.mesh.peers."333333333333".inbound;
-  assert lib.attrNames replica.idr.secrets-source == lib.attrNames hub.idr.secrets-source;
+  assert lib.attrNames replica.idr.secrets == lib.attrNames hub.idr.secrets;
   assert failed replica == [];
   # On a public domain: the ingress reaches the gateway's port, and forwards
   # there without a limit for a response; the key is a text of the

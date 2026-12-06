@@ -98,7 +98,7 @@
   # The OpenID Connect provider, with a client for agentgateway.
   oidc = {config, ...}: {
     # Secrets in the settings are references, to secrets of the service.
-    idr.secrets-source = {
+    idr.secrets = {
       oidc-jwk = secret "oidc-jwk";
       agentgateway-client-digest = secret "agentgateway-client-digest";
     };

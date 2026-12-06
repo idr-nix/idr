@@ -229,7 +229,7 @@ in {
       ];
       idr.mesh.id = "cccccccccccc";
       idr.forwardProxy.enable = true;
-      idr.secrets-source.egress-ca = {sopsFile = ./egress-ca.enc.json; key = "passphrase";};
+      idr.secrets.egress-ca = {sopsFile = ./egress-ca.enc.json; key = "passphrase";};
       idr.envoy.caSecret = config.idr.secrets.egress-ca;
     };
   };
@@ -503,7 +503,7 @@ uses `exec`, the gateway runs the command on its own machine.
 Within the same project, IDR automatically adds each gateway machine as a
 recipient of the role's SOPS files it reads. For an ingress or egress
 in another project, explicitly list its machines in `recipientMachines` on
-each [SOPS source](../secrets/README.md#secret-references-or-sources) it reads
+each [SOPS source](../secrets/README.md#secrets-in-module-options) it reads
 and on each [certificate declaration](../certs/README.md) it uses. For a
 generated secret, set `recipientMachines` on each input that specifies
 `sopsFile`. When a recipient changes,
@@ -601,7 +601,7 @@ in {
         id = "b2b2b2b2b2b2";
         publish = [{proto = "tcp"; port = 443;} {proto = "udp"; port = 443;}];
       };
-      idr.secrets-source.wildcard-tls = {sopsFile = ./tls.enc.json; key = "wildcard_pem";};
+      idr.secrets.wildcard-tls = {sopsFile = ./tls.enc.json; key = "wildcard_pem";};
 
       idr.envoy.resources = {
         # Each with a filter chain for each certificate, named after it.
@@ -951,7 +951,7 @@ in {
           allow = [{proto = "tcp"; port = 443;}];
         };
       };
-      idr.secrets-source.egress-ca = {sopsFile = ./egress-ca.enc.json; key = "passphrase";};
+      idr.secrets.egress-ca = {sopsFile = ./egress-ca.enc.json; key = "passphrase";};
       idr.envoy = {
         # Use the same long, randomly generated, single-line passphrase on every egress instance.
         caSecret = config.idr.secrets.egress-ca;

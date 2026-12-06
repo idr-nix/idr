@@ -70,13 +70,11 @@ idr.certs."internal-${(lib.importJSON ./meta.json).id}" = {
 Use `domains` to limit the DNS names and IP addresses the authority may sign
 for. Omit it or set it to `[]` to allow any name or IP address.
 
-Programs that hold the authority's key issue their own certificates. On their
-machines, register the declaration in `idr.certs-source` as described under
-[Use a certificate](#use-a-certificate).
+Programs that hold the authority's key issue their own certificates.
 
 | Value in the same project | Content |
 |---|---|
-| `config.idr.certs.<name>.caKey` | Secret reference for the signing key |
+| `top.config.idr.certs.<name>.caKey` | Secret with the signing key |
 | `top.config.idr.certs.<name>.caCert` | Public PEM file in the Nix store |
 
 Configure connecting programs to trust the public certificate at `caCert`. From
@@ -103,30 +101,48 @@ configuration to load the certificates into services.
 
 ### Use a certificate
 
-In the role's `nixos-module.nix`, which receives the flake's `top`, register its
-declaration:
-
-```nix
-idr.certs-source = [top.config.idr.certs."tls-${(lib.importJSON ./meta.json).id}"];
-```
-
-For an ACME certificate, `config.idr.certs.<name>` provides three
-[secret references](../secrets/README.md) and the domains.
+A role's `nixos-module.nix` receives the flake's `top`, and with it the
+declaration. For an ACME certificate, `top.config.idr.certs.<name>` has three
+[secrets](../secrets/README.md) and the domains:
 
 | Field | Content |
 |---|---|
 | `cert` | Certificate chain |
 | `certKey` | Private key |
 | `certPem` | Combined private key and certificate chain |
-| `domains` | The certificate's domains; JSON files only |
+| `domains` | The certificate's domains |
 
-For example, configure an existing LDAP instance with:
+Give them to the options that take secrets. For example, configure an existing
+LDAP instance with:
 
 ```nix
-idr.ldap.main.cert = config.idr.certs."tls-${(lib.importJSON ./meta.json).id}".cert;
-idr.ldap.main.certKey = config.idr.certs."tls-${(lib.importJSON ./meta.json).id}".certKey;
+idr.ldap.main.cert = top.config.idr.certs."tls-${(lib.importJSON ./meta.json).id}".cert;
+idr.ldap.main.certKey = top.config.idr.certs."tls-${(lib.importJSON ./meta.json).id}".certKey;
 ```
 
+The machine that uses a certificate becomes a recipient of its SOPS file.
 Services receive paths, access groups, and reload/restart targets through these
-references. Issuance runs on the operator machine or in CI; servers and local VMs
+secrets. Issuance runs on the operator machine or in CI; servers and local VMs
 use the deployed certificates.
+
+To read a certificate's file in a service of your own, list the secret in
+[`idr.secrets-used`](../secrets/README.md#take-a-secret-in-your-own-module),
+so that the machine provides it:
+
+```nix
+# nix/role/web/nixos-module.nix
+top: {config, lib, ...}: let
+  roleName = "web-${(lib.importJSON ./meta.json).id}";
+  cfg = config.idr.roles.${roleName};
+  cert = top.config.idr.certs."tls-${(lib.importJSON ./meta.json).id}".certPem;
+in {
+  # ...
+  config = lib.mkIf cfg.enable {
+    idr.secrets-used = [cert];
+    systemd.services.web.serviceConfig.LoadCredential = "cert:${cert.path}";
+  };
+}
+```
+
+From another project, `idr-lib.certificate {name = "<name>"; sopsFile = <SOPS file>;}`
+gives the same fields.

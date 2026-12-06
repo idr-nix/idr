@@ -25,11 +25,11 @@ top: {
       else a.remoteSubnets;
   };
   sources = lib.filterAttrs (_: value: value != null) cfg.authentication;
-  references = lib.mapAttrs (kind: _: config.idr.secrets."ipsec-${kind}") sources;
+  references = sources;
   secret = description:
     mkOption {
       inherit description;
-      type = types.nullOr top.idr-lib.types.secretOrSource;
+      type = types.nullOr top.idr-lib.types.secret;
       default = null;
     };
   time = description: default:
@@ -188,7 +188,7 @@ in {
     # dedicated network helpers need privileges in either namespace.
     process.argv = ["${pkgs.coreutils}/bin/sleep" "infinity"];
     systemd.service.serviceConfig.DynamicUser = true;
-    idr.secrets-source = lib.mapAttrs' (kind: s: lib.nameValuePair "ipsec-${kind}" s) sources;
+    idr.secrets-used = lib.attrValues sources;
     idr.ipsec = {
       credentials = lib.mapAttrs (_: ref: toString ref.path) references;
       credentialTargets = lib.unique (map (ref: ref.reloadTarget) (lib.attrValues references));

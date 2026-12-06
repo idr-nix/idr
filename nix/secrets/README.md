@@ -19,7 +19,7 @@ First, create an encrypted file and grant access as described in
 For example, to read `api_token` from an adjacent `secrets.enc.json`:
 
 ```nix
-idr.secrets-source.api-token = {
+idr.secrets.api-token = {
   sopsFile = ./secrets.enc.json;
   key = "api_token";
 };
@@ -36,13 +36,13 @@ and `reloadUnits` add systemd units to notify when the secret changes.
 
 ### Generate files from secrets
 
-To generate a file, list its input secrets under `secrets`. These references can
-point to SOPS sources or other generated files.
+To generate a file, list its input secrets under `secrets`. They can
+be read from SOPS or generated themselves.
 
 For example, expose `api-token` as `TOKEN` and use it in a template:
 
 ```nix
-idr.secrets-source.auth-header = {
+idr.secrets.auth-header = {
   secrets.TOKEN = config.idr.secrets.api-token;
   template = "Authorization: Bearer $TOKEN";
 };
@@ -54,7 +54,7 @@ Inputs are text: a NUL byte in one is lost.
 For example, this Nushell script creates a JSON file:
 
 ```nix
-idr.secrets-source.app-config = {
+idr.secrets.app-config = {
   secrets.TOKEN = config.idr.secrets.api-token;
   exec = pkgs.writers.writeNu "app-config" ''
     {token: $env.TOKEN} | to json
@@ -70,14 +70,40 @@ If the application reads secrets from environment variables, omit both
 `template` and `exec` to generate a systemd `EnvironmentFile`:
 
 ```nix
-idr.secrets-source.app-env.secrets.API_TOKEN = config.idr.secrets.api-token;
+idr.secrets.app-env.secrets.API_TOKEN = config.idr.secrets.api-token;
 ```
 
-### References and permissions
+### Use a file of the machine
 
-Use `top.idr-lib.types.secret` for module options that accept secret references.
+A source with only `path` is the file at that path. The machine does not
+write it: an application keeps it, and it need not exist yet. A Nix path is
+copied to the store, for a public file such as a CA certificate:
 
-Use `config.idr.secrets.<name>` to access a declared secret:
+```nix
+idr.secrets = {
+  carrier-key.path = "/var/lib/carrier/tls/key.pem";
+  carrier-ca.path = ./carrier-ca.pem;
+};
+```
+
+Such a secret is named after its path, so every use of one file is one
+secret. Outside the store, the machine gives the file the secret's group at
+boot and at each deployment, and creates its missing directory, which the
+group may write to.
+
+`group` gives any secret an existing group instead of one of its own, such as
+a group that another application reads the file with:
+
+```nix
+idr.secrets.site-cert = {
+  path = "/var/lib/acme/example.com/cert.pem";
+  group = "acme";
+};
+```
+
+### Use a secret
+
+`config.idr.secrets.<name>` is the declared secret:
 
 | Field | Purpose |
 |---|---|
@@ -86,20 +112,18 @@ Use `config.idr.secrets.<name>` to access a declared secret:
 | `reloadTarget` | Systemd target for propagating reloads. |
 | `restartTarget` | Systemd target for propagating restarts. |
 
-Files are owned by root with mode `0440` and a group for each secret.
+Files that the machine writes are owned by root with mode `0440` and the
+secret's group.
 
-When a module option accepts an IDR secret reference, such as the certificate
-options in [LDAP](../ldap/README.md), pass the whole reference.
+### Secrets in module options
 
-### Secret references or sources
-
-Options of type `top.idr-lib.types.secretOrSource` accept either a reference:
+A module option that takes a secret accepts a declared one:
 
 ```nix
 my-module.password = config.idr.secrets.my-password;
 ```
 
-or a source, written like an `idr.secrets-source` entry:
+or a source written in its place, like an `idr.secrets` entry:
 
 ```nix
 my-module.password = {
@@ -108,49 +132,57 @@ my-module.password = {
 };
 ```
 
-For a generated `secretSource`, declare each input in `secrets` as another
-source. This lets every machine that uses the generator find its SOPS files,
-including inputs of nested generators. Options of type `secretOrSource` also
-accept a runtime reference at the top level. Local generators declared in
-`idr.secrets-source` can use `config.idr.secrets.<name>` as an input, as in the
+The inputs of a generated secret take both forms too, as in the
 [template example](#generate-files-from-secrets).
 
-Recipients change only when you pass a source, never a reference. The machine
-that uses the source becomes a recipient of its SOPS file in the generated
-`.sops.yaml`, even when the file is in another machine's or role's directory of
-the same project; a file elsewhere needs a rule of its own in
+A machine that provides a secret becomes a recipient of its SOPS file in the
+generated `.sops.yaml`, even when the file is in another machine's or role's
+directory of the same project; a file elsewhere needs a rule of its own in
 `idr.sops.creation_rules`. List machines of other projects in the source's
 `recipientMachines`. Recipients can decrypt the whole file, so keep a shared
 secret in a file of its own; a machine's default SOPS file is refused.
 
-Nothing resolves such an option for you. In your own module, register its value
-in `idr.secrets-source` under a name you choose and read
-`config.idr.secrets.<that name>`:
+### Take a secret in your own module
+
+Give the option the type `top.idr-lib.types.secret`, read the secret's fields
+from its value, and list the value in `idr.secrets-used`, so that the machine
+provides a secret that was written in place:
 
 ```nix
-options.my-module.password = lib.mkOption {
-  type = top.idr-lib.types.secretOrSource;
-};
+# nix/my-module/nixos-module.nix
+top: {config, lib, ...}: let
+  cfg = config.my-module;
+in {
+  options.my-module.password = lib.mkOption {
+    type = top.idr-lib.types.secret;
+    description = "Password of the service.";
+  };
 
-config = {
-  idr.secrets-source.my-module-password = config.my-module.password;
-  systemd.services.my-module.serviceConfig.LoadCredential =
-    "password:${config.idr.secrets.my-module-password.path}";
-};
+  config = {
+    idr.secrets-used = [cfg.password];
+    systemd.services.my-module.serviceConfig.LoadCredential = "password:${cfg.password.path}";
+  };
+}
 ```
 
-This works for both forms. A reference creates no new secret: the name just
-points to the existing one. Then [connect the service](#connect-a-service).
+Then [connect the service](#connect-a-service). For a secret that a module
+hands to another machine, pass `top.idr-lib.secretSourceOf secret` to an option
+of type `top.idr-lib.types.secretSource` there: that machine provides it under
+a name of its own. When your module only names a source for another machine
+and its own machine does not read it, list the source's SOPS file in
+`idr.secrets-recipients`, as `{file = source.sopsFile; inherit (source) recipientMachines;}`:
+the machines of other projects that the source names become recipients of the
+file then too.
 
 ### Modular services
 
 A [modular service](https://nixos.org/manual/nixos/unstable/#modular-services)
-declares its secrets in its own `idr.secrets-source` and reads them from its own
-`idr.secrets`, with the same references and sources as above:
+declares its secrets in its own `idr.secrets` and reads them from its own
+`idr.secrets`, as a machine does:
 
 ```nix
 system.services.my-app = {config, ...}: {
-  idr.secrets-source.api-token = {
+  idr.secrets.api-token = {
     sopsFile = ./my-app.enc.json;
     key = "api_token";
   };
@@ -163,8 +195,8 @@ The machine provides each one as `svc-<service>--<name>`, here
 `svc-my-app--api-token`. A nested service's name is joined with its parents' by
 `-`, so `services.worker` of `my-app` provides `svc-my-app-worker--<name>`. All
 units of a service share its secrets. A module the service imports can declare
-an option of type `top.idr-lib.types.secretOrSource` and set
-`idr.secrets-source.<name>` from it.
+an option of type `top.idr-lib.types.secret` and list its value in the service's
+`idr.secrets-used`.
 
 ### Connect a service
 
@@ -195,3 +227,8 @@ unitConfig.ReloadPropagatedFrom = [secret.reloadTarget];
 
 A changed template or generator reloads or restarts the service too, when it
 changes the generated file.
+
+A reload that a target propagates cannot fail a deployment. For a modular
+service whose refused reload must fail it, list the reload targets in the
+service's `idr.secrets-reloads`: the deployment then reloads the service
+itself and waits for it.

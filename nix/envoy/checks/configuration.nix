@@ -400,7 +400,7 @@
     (machine {
       proxy = {config, ...}: {
         imports = [(envoy {})];
-        idr.secrets-source.token = {
+        idr.secrets.token = {
           sopsFile = ../../devshell/checks/fixtures/runtime-secrets/initial.enc.json;
           format = "json";
           key = "api_token";
@@ -511,7 +511,7 @@
         imports = [top.self.modules.service.envoy-gateways];
         idr.mesh.id = "333333333333";
         process.argv = ["true"];
-        idr.secrets-source.token.exec = "printf %s public-test-token";
+        idr.secrets.token.exec = "printf %s public-test-token";
         idr.envoy.gateways.outbound = {
           id = "555555555555";
           psk.exec = "printf %s public-test-psk";
@@ -1362,8 +1362,8 @@ in
   && lib.assertMsg (multiWorker.idr.envoy.gateways.outbound.egress.forwardProxy.url == null && multiWorker.idr.mesh.peers.${proxyPeer.id}.trust == []) "An unused single grant and grants with TLS disabled must leave CA trust unset."
   && lib.assertMsg (lib.attrNames multiWorker.idr.mesh.peers
     == [proxyPeer.id]
-    && multiWorker.idr.mesh.peers.${proxyPeer.id}.psk.exec == proxyPeer.psk.exec
-    && multiGateway.idr.mesh.peers.${workerId}.psk.exec == proxyPeer.psk.exec
+    && multiWorker.idr.mesh.peers.${proxyPeer.id}.psk.source.exec == proxyPeer.psk.exec
+    && multiGateway.idr.mesh.peers.${workerId}.psk.source.exec == proxyPeer.psk.exec
     && lib.sort lib.lessThan (lib.unique (map (entry: entry.port) multiGateway.idr.mesh.peers.${workerId}.inbound)) == [3128 partnerGrant.port]) "One mesh peer PSK must grant both named listener ports."
   && lib.assertMsg (lib.attrNames proxyPolicies
     == ["3128" (toString partnerGrant.port)]

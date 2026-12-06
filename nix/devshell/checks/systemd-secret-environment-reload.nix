@@ -10,7 +10,7 @@ top: {lib, ...}: {
 
       name = "systemd-secret-environment-reload";
 
-      defaults.specialisation.updated.configuration.idr.secrets-source.api-token.sopsFile =
+      defaults.specialisation.updated.configuration.idr.secrets.api-token.sopsFile =
         lib.mkForce ./fixtures/runtime-secrets/updated.enc.json;
 
       testScript = ''
@@ -67,7 +67,7 @@ top: {lib, ...}: {
       ];
 
       name = "systemd-secret-environment-failure";
-      defaults.idr.secrets-source.my-app-env.exec = lib.mkForce "exit 1";
+      defaults.idr.secrets.my-app-env.exec = lib.mkForce "exit 1";
 
       testScript = ''
         start_all()

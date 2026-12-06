@@ -4,7 +4,12 @@ top: {lib, ...}: {
     # idr-update-certs made; the second file holds the one that replaced it.
     trust = top.idr-lib.certificateAuthority "etcd-ca" ./fixtures/etcd/authority.enc.json;
     replacedTrust = top.idr-lib.certificateAuthority "etcd-ca" ./fixtures/etcd/authority-replaced.enc.json;
-    replaced.configuration.idr.certs-source.etcd-ca = lib.mkForce ./fixtures/etcd/authority-replaced.enc.json;
+    replaced.configuration = {config, ...}: {
+      idr.etcd.clusters.main.instances.${config.networking.hostName}.ca = top.idr-lib.certificate {
+        name = "etcd-ca";
+        sopsFile = ./fixtures/etcd/authority-replaced.enc.json;
+      };
+    };
   in {
     checks.etcd-proxy = pkgs.testers.runNixOSTest {
       imports = [

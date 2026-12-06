@@ -46,8 +46,19 @@ top @ {lib, ...}: let
         };
         path = lib.mkOption {
           description = ''
-            Custom runtime path for a SOPS secret. When null, use sops-nix's
-            default path. Read the resolved path from config.idr.secrets.<name>.path.
+            Runtime path of a SOPS secret, sops-nix's default when null. Without
+            sopsFile, the secret is the file at this path, which the machine does
+            not write: a file that an application keeps, or a public file in the
+            Nix store, which a Nix path is copied to.
+            Read the resolved path from config.idr.secrets.<name>.path.
+          '';
+          type = lib.types.nullOr (lib.types.coercedTo (lib.types.addCheck lib.types.path builtins.isPath) (path: "${path}") lib.types.str);
+          default = null;
+        };
+        group = lib.mkOption {
+          description = ''
+            Existing group that reads the secret, which other secrets can share.
+            When null, the machine creates a group for the secret.
           '';
           type = lib.types.nullOr lib.types.str;
           default = null;
@@ -101,16 +112,61 @@ top @ {lib, ...}: let
         };
       };
     });
-  withSecretReference = idr-lib: source: let
-    reference = lib.types.addCheck idr-lib.types.secret idr-lib.isSecret;
+  # A secret as an option takes it: one that is resolved already stays as it
+  # is, and a source becomes the secret of the name that `identityOf` gives
+  # the option's location. So do several definitions that are not one and the
+  # same secret: their sources are merged, as those of a source written in
+  # parts are.
+  secretWith = idr-lib: identityOf: let
+    source = secretSourceWith (secretInput idr-lib);
   in
-    lib.types.either reference source
-    // {
-      name = "secretOrSource";
-      description = "secret reference or secret source";
+    lib.mkOptionType {
+      name = "secret";
+      description = "secret";
       descriptionClass = "noun";
+      check = lib.isAttrs;
+      merge = loc: defs: let
+        values = map (def: def.value) defs;
+        carried = lib.all (value: !(idr-lib.isSecret value) || value ? source) values;
+      in
+        if lib.all idr-lib.isSecret values && (lib.all (value: value == lib.head values) values || !carried)
+        then lib.mergeEqualOption loc defs
+        else
+          idr-lib.secretAt (identityOf loc) (source.merge loc (map (def:
+            def
+            // lib.optionalAttrs (idr-lib.isSecret def.value) {value = idr-lib.secretSourceOf def.value;})
+          defs));
       inherit (source) getSubOptions;
     };
+  # An input of a generated secret: a secret, or a source that its parent
+  # names after itself and the input.
+  secretInput = idr-lib: let
+    source = secretSourceWith input;
+    input =
+      lib.types.either (lib.types.addCheck idr-lib.types.secret idr-lib.isSecret) source
+      // {
+        name = "secretInput";
+        description = "secret or secret source";
+        descriptionClass = "noun";
+        inherit (source) getSubOptions;
+      };
+  in
+    input;
+  # The name of a secret that is a file of its own: its file's name, without
+  # the hash of a store path, and a hash of its whole path.
+  fileIdentity = withContext: let
+    path = builtins.unsafeDiscardStringContext withContext;
+    base = baseNameOf path;
+    stored = builtins.match "[0-9a-z]{32}-(.+)" base;
+    name =
+      if stored == null
+      then base
+      else lib.head stored;
+    word = lib.concatMapStrings (character:
+      if builtins.match "[A-Za-z0-9_-]" character != null
+      then character
+      else "-") (lib.stringToCharacters (builtins.substring 0 32 name));
+  in "file-${word}-${builtins.substring 0 8 (builtins.hashString "sha512" path)}";
 
   # A declaration in idr.certs, rather than a SOPS file or its derivation.
   isDeclaration = value: lib.isAttrs value && !(value ? outPath);
@@ -228,36 +284,107 @@ in
         types.secret :: OptionType
 
 
-    Used for handling secrets in NixOS configuration.
+    The type of an option that takes a secret: a declared one, such as
+    `config.idr.secrets.<name>`, or a source written in its place, as in
+    `idr.secrets.<name>`, which gets a name from the option's location, or
+    from its path if it is a file of its own. The value has the secret's
+    `path`, `group`, `reloadTarget` and `restartTarget`. The module lists it
+    in `idr.secrets-used`, so that the machine provides it.
     */
-    types.secret = lib.types.submodule {
-      options = {
-        path = lib.mkOption {
-          description = ''
-            Path to the secret file.
-          '';
-          type = lib.types.path;
+    types.secret = secretWith idr-lib (loc: let
+      # A specialisation is the same machine: a secret keeps its name when
+      # the machine switches to one.
+      machine = rest:
+        if rest == []
+        then []
+        else if lib.length rest >= 3 && lib.head rest == "specialisation" && lib.elemAt rest 2 == "configuration"
+        then machine (lib.drop 3 rest)
+        else [(lib.head rest)] ++ machine (lib.tail rest);
+      place = machine loc;
+      # The modular service that the option belongs to, as its unit is named.
+      nested = names: rest:
+        if lib.length rest >= 2 && lib.head rest == "services"
+        then nested (names ++ [(lib.elemAt rest 1)]) (lib.drop 2 rest)
+        else lib.concatStringsSep "-" (lib.filter (name: name != "") names);
+      service = rest:
+        if lib.length rest < 3
+        then ""
+        else if lib.take 2 rest == ["system" "services"]
+        then nested [(lib.elemAt rest 2)] (lib.drop 3 rest)
+        else service (lib.tail rest);
+      owner = service place;
+      words = lib.filter (word: builtins.match "[A-Za-z0-9_-]+" word != null) (lib.takeEnd 2 place);
+    in "${lib.optionalString (owner != "") "svc-${owner}--"}${lib.concatStringsSep "-" words}-${idr-lib.shortHash 8 (lib.concatStringsSep "." place)}");
+
+    /**
+    The type of `idr.secrets.<name>`: a secret named by its attribute, which
+    `identityOf` turns into the name the machine provides it under.
+    */
+    types.secretNamed = identityOf: secretWith idr-lib (loc: identityOf (lib.last loc));
+
+    /**
+    The secret that a source provides under a name: where its file is at
+    runtime, the group that reads it, and the targets that follow its
+    changes. The source stays with it, as `source`, so that a machine that
+    uses the secret can provide it. A file of its own is named after its
+    path instead, so that all uses of one file share a secret and a group.
+    */
+    secretAt = given: source: let
+      file = idr-lib.isFileSource source;
+      identity =
+        if file
+        then fileIdentity source.path
+        else given;
+    in {
+      path =
+        if file
+        then source.path
+        else if source.sopsFile == null
+        then "/run/idr-secrets/${identity}"
+        else if source.path != null
+        then source.path
+        else "/run/secrets/${identity}";
+      group =
+        if source.group != null
+        then source.group
+        else idr-lib.secretGroup identity;
+      reloadTarget = "op-key-${identity}-reload.target";
+      restartTarget = "op-key-${identity}-restart.target";
+      source =
+        source
+        // {
+          inherit identity;
+          secrets = lib.mapAttrs (variable: input:
+            if idr-lib.isSecret input
+            then input
+            else idr-lib.secretAt "${identity}-${variable}" input)
+          source.secrets;
         };
-        group = lib.mkOption {
-          description = ''
-            Group which has access to the secret file.
-          '';
-          type = lib.types.str;
-        };
-        reloadTarget = lib.mkOption {
-          description = ''
-            A systemd target, which will be reloaded when secret is changed.
-          '';
-          type = lib.types.str;
-        };
-        restartTarget = lib.mkOption {
-          description = ''
-            A systemd target, which will be restarted when secret is changed.
-          '';
-          type = lib.types.str;
-        };
-      };
     };
+
+    /**
+    Whether a source is a file of its own, which the machine does not write:
+    one with a path but no SOPS file. Deciding it does not evaluate a
+    generator, which may read other options.
+    */
+    isFileSource = source: source.path != null && source.sopsFile == null;
+
+    /**
+    A secret's group, as systemd-sysusers allows: of letters, digits, `_` and
+    `-`, within 31 characters. Another name is shortened, with the rest
+    written as `_`, and keeps a hash of the whole.
+    */
+    secretGroup = name: let
+      group = "keys_${name}";
+      allowed = character: builtins.match "[A-Za-z0-9_-]" character != null;
+      shortened = lib.concatMapStrings (character:
+        if allowed character
+        then character
+        else "_") (lib.stringToCharacters (builtins.substring 0 17 name));
+    in
+      if lib.stringLength group <= 31 && lib.all allowed (lib.stringToCharacters name)
+      then group
+      else "keys_${shortened}-${idr-lib.shortHash 8 name}";
 
     /**
     # Type
@@ -266,24 +393,19 @@ in
         types.secretSource :: OptionType
 
 
-    How a secret is derived, as in `idr.secrets-source.<name>`: a key in a SOPS
+    How a secret is derived, as in `idr.secrets.<name>`: a key in a SOPS
     file, or a file generated from other sources. Every declared input of a
     generator is itself a source, so another machine can resolve the same tree.
     */
     types.secretSource = secretSourceWith idr-lib.types.secretSource;
 
     /**
-    # Type
-
-
-        types.secretOrSource :: OptionType
-
-
-    A runtime secret reference, such as `config.idr.secrets.<name>`, or a
-    secret source (`types.secretSource`), such as
-    `{ sopsFile = ./x.enc.json; key = "password"; }`.
+    The source that a secret was made from, for another machine to provide
+    it under a name of its own. A secret that only names a file has none.
     */
-    types.secretOrSource = withSecretReference idr-lib idr-lib.types.secretSource;
+    secretSourceOf = secret:
+      removeAttrs secret.source ["identity"]
+      // {secrets = lib.mapAttrs (_: idr-lib.secretSourceOf) secret.source.secrets;};
 
     /**
     # Type
@@ -441,13 +563,6 @@ in
     in {
       inherit json jsonList;
     };
-
-    /**
-    A machine-local secret declaration. A reference aliases an existing
-    runtime secret. A generated source can use such references as inputs at
-    any depth, as in `idr.secrets-source` on machines and modular services.
-    */
-    types.localSecretOrSource = withSecretReference idr-lib (secretSourceWith idr-lib.types.localSecretOrSource);
 
     /**
     Import all `flake-module.nix` files from subdirectories in a given folder.
@@ -714,7 +829,16 @@ in
       else host;
 
     /**
-    Check whether a value has exactly the fields used by `types.secret`.
+    A secret in place of a value in settings that are otherwise free-form:
+    one that is resolved already, or a source that reads a SOPS file, which
+    `sopsFile` tells from the settings around it. A module lists those it
+    finds in `idr.secrets-used`.
+    */
+    types.settingsSecret = lib.types.addCheck idr-lib.types.secret (value: idr-lib.isSecret value || (builtins.isAttrs value && value ? sopsFile));
+
+    /**
+    Check whether a value is a resolved secret: one with the fields that tell
+    where its file is and what follows its changes.
 
     # Type
 
@@ -727,7 +851,7 @@ in
     */
     isSecret = value:
       builtins.isAttrs value
-      && builtins.attrNames value == ["group" "path" "reloadTarget" "restartTarget"];
+      && lib.all (field: value ? ${field}) ["group" "path" "reloadTarget" "restartTarget"];
 
     /**
     Generate a sha512 hash & returns first n letters.
@@ -797,6 +921,93 @@ in
       if lib.hasSuffix ".json" (toString sopsFile)
       then builtins.toFile (lib.strings.sanitizeDerivationName "${name}-ca.pem") ((lib.importJSON sopsFile).${key} or (throw "Certificate ${name}: ${toString sopsFile} has no ${key}; it is no certificate authority, or idr-update-certs has not run."))
       else throw "Certificate ${name}: its authority can only be read from a JSON file, not ${toString sopsFile}.";
+
+    /**
+    The secret that a source provides under a name, with the source's defaults
+    filled in, as `idr.secrets.<name>` gives it.
+
+    # Type
+
+    ```
+    secretFrom :: String -> AttrSet -> AttrSet
+    ```
+
+    # Arguments
+
+    identity
+    : The name that a machine provides the secret under
+
+    source
+    : The source, as in `idr.secrets.<name>`
+    */
+    secretFrom = identity: source:
+      (secretWith idr-lib (_: identity)).merge [identity] [
+        {
+          file = "idr-lib.secretFrom";
+          value = source;
+        }
+      ];
+
+    /**
+    What `idr-update-certs` saved for a certificate in a SOPS file, for a
+    machine to use: the secrets `cert`, `certKey` and `certPem` and the
+    `domains` of a certificate, or the secret `caKey` and the public `caCert`
+    of a certificate authority. A project's `idr.certs.<name>` has the same
+    fields; this is for a file without a declaration, such as another
+    project's.
+
+    # Example
+
+    ```nix
+    idr.ldap.main.cert = (idr-lib.certificate {name = "tls-directory"; sopsFile = ./certs.enc.json;}).cert;
+    ```
+
+    # Type
+
+    ```
+    certificate :: { name :: String, sopsFile :: Path, ca :: Bool, recipientMachines :: [AttrSet] } -> AttrSet
+    ```
+
+    # Arguments
+
+    name
+    : The certificate's name
+
+    sopsFile
+    : The SOPS file holding it
+
+    ca
+    : Whether it is a certificate authority; read from a JSON file by default
+
+    recipientMachines
+    : Machines of other projects that read it
+    */
+    certificate = {
+      name,
+      sopsFile,
+      ca ? lib.hasSuffix ".json" (toString sopsFile) && (lib.importJSON sopsFile) ? "${name}_ca_cert_unencrypted",
+      recipientMachines ? [],
+    }: let
+      secret = field:
+        idr-lib.secretFrom "${name}_${field}" {
+          inherit sopsFile recipientMachines;
+          format =
+            if lib.hasSuffix ".json" (toString sopsFile)
+            then "json"
+            else "yaml";
+        };
+    in
+      if ca
+      then {
+        caKey = secret "ca_key";
+        caCert = idr-lib.certificateAuthority name sopsFile;
+      }
+      else {
+        cert = secret "cert";
+        certKey = secret "cert_key";
+        certPem = secret "cert_pem";
+        domains = idr-lib.certificateDomains name sopsFile;
+      };
 
     /**
     # Type

@@ -71,7 +71,7 @@ top: {
   inherit
     (top.idr-lib.types.jsonMergedBy {
       description = "list of Authelia configuration values, merged by ID";
-      atomTypes = [(types.addCheck top.idr-lib.types.secret isSecret // {merge = lib.mergeEqualOption;})];
+      atomTypes = [top.idr-lib.types.settingsSecret];
       key = loc: let
         path = belowSettings loc;
       in
@@ -197,10 +197,10 @@ top: {
   '';
 
   # The secrets that Authelia reads, as systemd credentials.
-  scalarSecrets = lib.mapAttrs (key: _: config.idr.secrets.${credentialOf key}) cfg.secrets // scalarReferences;
+  scalarSecrets = cfg.secrets // scalarReferences;
   loaded =
     lib.mapAttrs' (key: secret: lib.nameValuePair (credentialOf key) secret) scalarSecrets
-    // lib.optionalAttrs (cfg.usersFile != null) {authelia-users = config.idr.secrets.authelia-users;}
+    // lib.optionalAttrs (cfg.usersFile != null) {authelia-users = cfg.usersFile;}
     // lib.listToAttrs (map (secret: lib.nameValuePair (referenceCredential secret) secret) references);
   restarts = lib.unique (map (secret: secret.restartTarget) (lib.attrValues loaded));
 
@@ -414,7 +414,7 @@ in {
       '';
     };
     secrets = mkOption {
-      type = types.attrsOf top.idr-lib.types.secretOrSource;
+      type = types.attrsOf top.idr-lib.types.secret;
       default = {};
       example = lib.literalExpression ''
         {
@@ -442,7 +442,7 @@ in {
       '';
     };
     usersFile = mkOption {
-      type = types.nullOr top.idr-lib.types.secretOrSource;
+      type = types.nullOr top.idr-lib.types.secret;
       default = null;
       description = ''
         Authelia's file of users and password hashes, in its YAML format, as a
@@ -529,9 +529,7 @@ in {
         }
       ];
 
-    idr.secrets-source =
-      lib.mapAttrs' (key: value: lib.nameValuePair (credentialOf key) value) cfg.secrets
-      // lib.optionalAttrs (cfg.usersFile != null) {authelia-users = cfg.usersFile;};
+    idr.secrets-used = lib.attrValues loaded;
 
     configData."authelia.yml".source = file;
 

@@ -74,9 +74,9 @@ in {
           description = "For a peer in another cluster: services that this service or the peer reaches through the other. Each must be a peer of the one that forwards, in its own cluster, and sees the connections as coming from it. List the same services on both.";
         };
         options.psk = mkOption {
-          type = types.nullOr top.idr-lib.types.secretOrSource;
+          type = types.nullOr top.idr-lib.types.secret;
           default = null;
-          description = "WireGuard preshared key shared by this pair of services, as a runtime secret reference or a secret source. Required for a peer in this service's cluster.";
+          description = "WireGuard preshared key shared by this pair of services, a secret of `idr.secrets` or one written here as a source. Required for a peer in this service's cluster.";
         };
         options.names = mkOption {
           type = types.listOf (types.strMatching "(\\*\\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?");
@@ -131,12 +131,12 @@ in {
         config.module = {
           assertions = [
             {
-              assertion = peer.config.psk != null && !(top.idr-lib.isSecret peer.config.psk);
-              message = "idr.mesh.peers.${peer.name}.module of service ${cfg.id} needs its psk as a secret source, not a reference: the peer's machine reads it too.";
+              assertion = peer.config.psk != null && peer.config.psk ? source;
+              message = "idr.mesh.peers.${peer.name}.module of service ${cfg.id} needs a psk that carries its source, as the secrets of idr.secrets do: the peer's machine provides it too.";
             }
           ];
           idr.mesh.peers.${cfg.id} = {
-            psk = peer.config.psk;
+            psk = top.idr-lib.secretSourceOf peer.config.psk;
             # The peer accepts the certificates that this service issues.
             trust = lib.mkIf (cfg.tls.caSecret != null) ["ca"];
           };
@@ -152,7 +152,7 @@ in {
         default = null;
         example = lib.literalExpression "config.idr.secrets.valkey-ca";
         description = ''
-          Runtime secret reference to a long random passphrase, which protects
+          Secret with a long random passphrase, which protects
           the key of the service's certificate authority from its peers. With
           it, the service's instances create an authority of their own, share
           it as the value `ca`, and issue the service's `certificates`. Use

@@ -15,7 +15,7 @@ top: {lib, ...}: {
         pkgs,
         ...
       }: {
-        idr.secrets-source = {
+        idr.secrets = {
           auth-header = {
             secrets.TOKEN = config.idr.secrets.api-token;
             template = "Authorization: Bearer $TOKEN";
@@ -75,10 +75,10 @@ top: {lib, ...}: {
             '';
           };
         in {
-          template-updated.configuration.idr.secrets-source.auth-header.template =
+          template-updated.configuration.idr.secrets.auth-header.template =
             lib.mkForce "X-API-Token: $TOKEN";
-          generator-updated.configuration.idr.secrets-source = generator;
-          root-updated.configuration.idr.secrets-source = generator // {salt.exec = lib.mkForce "echo two";};
+          generator-updated.configuration.idr.secrets = generator;
+          root-updated.configuration.idr.secrets = generator // {salt.exec = lib.mkForce "echo two";};
         };
       };
 

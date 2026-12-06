@@ -33,7 +33,7 @@ in {
   }: let
     useVirtiofs = config.virtualisation.host.pkgs.stdenv.hostPlatform.isLinux;
   in {
-    imports = with top.self.modules.nixos; [sops secrets certs etcd];
+    imports = with top.self.modules.nixos; [sops secrets etcd];
     _module.args.inputs = top.inputs;
     virtualisation = {
       cores = 1;
@@ -145,8 +145,7 @@ in {
       fsType = "ext4";
       autoFormat = true;
     };
-    idr.certs-source = lib.mkIf authority {etcd-ca = ./fixtures/etcd/authority.enc.json;};
-    idr.secrets-source = lib.genAttrs secrets (_: {
+    idr.secrets = lib.genAttrs secrets (_: {
       sopsFile = ./fixtures/etcd/initial.enc.json;
       format = "json";
     });
@@ -171,7 +170,10 @@ in {
       };
       clusters.main.instances.${name} = {
         dataDir = "/p1/etcd-${name}";
-        ca = lib.mkIf authority config.idr.certs.etcd-ca;
+        ca = lib.mkIf authority (lib.mkDefault (top.idr-lib.certificate {
+          name = "etcd-ca";
+          sopsFile = ./fixtures/etcd/authority.enc.json;
+        }));
         cert = lib.mkIf (!authority) config.idr.secrets."${name}-cert";
         certKey = lib.mkIf (!authority) config.idr.secrets."${name}-cert-key";
         clusterToken = "public-documentation-test";

@@ -224,7 +224,7 @@ in {
       instances)
     {
       alpha = {config, ...}: {
-        idr.secrets-source = lib.genAttrs ["alpha-wireguard-key" "alpha-cert" "alpha-cert-key" "root-password"] (_: {
+        idr.secrets = lib.genAttrs ["alpha-wireguard-key" "alpha-cert" "alpha-cert-key" "root-password"] (_: {
           sopsFile = etcdFixtures + "/initial.enc.json";
           format = "json";
         });

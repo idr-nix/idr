@@ -107,7 +107,7 @@
       ];
     };
     idr.envoy.httpRedirect.enable = false;
-    idr.secrets-source.wildcard = file "wildcard.pem";
+    idr.secrets.wildcard = file "wildcard.pem";
     idr.envoy.resources = {
       secrets = [
         {

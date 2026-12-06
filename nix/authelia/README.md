@@ -100,7 +100,7 @@ plaintext secret settings.
 Use runtime secret references in Authelia's native settings. For settings
 that Authelia reads from a file, listed under
 [environment variables](https://www.authelia.com/configuration/methods/secrets/#environment-variables),
-you can also give a [secret reference or source](../secrets/README.md#secret-references-or-sources)
+you can also give a [secret reference or source](../secrets/README.md#secrets-in-module-options)
 in `idr.authelia.secrets`. Define each secret in one place.
 `storage.encryption_key` is required.
 
@@ -118,7 +118,7 @@ reference to a secret of the service:
 ```nix
 system.services.auth = {config, ...}: {
   # ...
-  idr.secrets-source.oidc-jwk = {sopsFile = ./authelia.enc.json; key = "oidc_jwk";};
+  idr.secrets.oidc-jwk = {sopsFile = ./authelia.enc.json; key = "oidc_jwk";};
   idr.authelia.settings.identity_providers.oidc.jwks = [{
     key_id = "main";
     key = config.idr.secrets.oidc-jwk;
@@ -421,7 +421,7 @@ admits only the group `admins` for that client.
 # nix/role/auth/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
 system.services.auth = {config, ...}: {
   # ...
-  idr.secrets-source = {
+  idr.secrets = {
     oidc-jwk = {sopsFile = ./authelia.enc.json; key = "oidc_jwk";};
     agentgateway-client-digest = {sopsFile = ./authelia.enc.json; key = "agentgateway_digest";};
   };
@@ -468,7 +468,7 @@ system.services.gateway = {config, ...}: {
   ];
   # ... mesh ID, and idr.envoy.gateways.public.ingress serving the UI at gateway.example.com
   idr.mesh.peers.${config.idr.envoy.gateways.public.id}.names = ["auth.example.com"];
-  idr.secrets-source = {
+  idr.secrets = {
     oidc-cookie = {sopsFile = ./gateway.enc.json; key = "cookie";};
     oidc-client = {sopsFile = ./gateway.enc.json; key = "agentgateway_client";};
   };
@@ -573,9 +573,10 @@ current key from its file, which `systemctl cat auth.service` names in
 ```console
 # systemctl stop auth.service
 # authelia=$(systemctl cat auth.service | grep --only-matching '/nix/store/[^ ]*/bin/authelia' | head -1)
+# key=$(systemctl cat auth.service | sed --quiet 's/^LoadCredential=authelia-storage-encryption-key://p' | head -1)
 # systemd-run --pty --wait --collect --unit=auth-rekey \
     --property=DynamicUser=yes --property=User=authelia-auth --property=StateDirectory=authelia-auth \
-    --property=LoadCredential=current:/run/secrets/svc-auth--authelia-storage-encryption-key \
+    --property=LoadCredential=current:$key \
     --setenv=AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE=/run/credentials/auth-rekey.service/current \
     $authelia storage encryption change-key --sqlite.path /var/lib/authelia-auth/db.sqlite3
 Enter New Storage Encryption Key:
