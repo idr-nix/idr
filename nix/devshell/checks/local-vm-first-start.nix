@@ -141,11 +141,11 @@ top: {lib, ...}: {
                 address = ipaddress.IPv6Address(settings["hostname"])
                 assert address in ipaddress.IPv6Network("${networkPrefix}::/48"), address
                 interfaces = json.loads(machine.succeed(
-                    shell + "ssh vm-test-machine " + shlex.quote("ip -j -6 address show"), timeout=120,
+                    shell + "ssh vm-test-machine " + shlex.quote("ip -n physical -j -6 address show"), timeout=120,
                 ))
                 assert any(ipaddress.IPv6Address(info["local"]) == address
                            for interface in interfaces for info in interface["addr_info"]), interfaces
-                machine.succeed(shell + "ssh vm-test-machine ping -6 -c 1 -W 5 ${networkPrefix}::1", timeout=120)
+                machine.succeed(shell + "ssh vm-test-machine ip netns exec physical ping -6 -c 1 -W 5 ${networkPrefix}::1", timeout=120)
                 machine.wait_until_succeeds(
                     "grep -Fq 'idr-mk-images: using generated raw images' " + log_file,
                     timeout=30,
