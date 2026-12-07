@@ -60,9 +60,11 @@ top: {lib, ...}: {
                   )
 
               with subtest("read guest serial output through the documented process logs command"):
+                  # process-compose 1.122 answers a request for more than 256
+                  # lines with the oldest 256 of them: the newest are lost.
                   machine.succeed(
                       shell + "bash -ec " + shlex.quote(
-                          "idr process logs --tail 1000 vm-test-machine > /tmp/idr-serial.log && "
+                          "idr process logs --tail 200 vm-test-machine > /tmp/idr-serial.log && "
                           "grep -Fq '__IDR_SERIAL_GUEST__:test-machine' /tmp/idr-serial.log"
                       ), timeout=120,
                   )

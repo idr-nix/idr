@@ -256,7 +256,7 @@ def --wrapped main [
             {disk: $disk, temporary: $temporary, failure: null}
           } catch {|err|
             rm -f $temporary
-            {disk: $disk, temporary: $temporary, failure: ($err.json | from json)}
+            {disk: $disk, temporary: $temporary, failure: $err.details}
           }
         }
         try {

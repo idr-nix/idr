@@ -61,6 +61,9 @@ in {
   in {
     pre-commit = {
       check.enable = lib.mkDefault false;
+      # prek, the default upstream, fails every commit of a project that
+      # enables no hook.
+      settings.package = lib.mkDefault pkgs.pre-commit;
     };
 
     devshells.default = {
