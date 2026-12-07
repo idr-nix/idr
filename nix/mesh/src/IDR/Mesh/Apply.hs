@@ -65,7 +65,8 @@ data Install = Install
   { peer :: D.Peer,
     address :: Text,
     keys :: PSK.Keys,
-    target :: Maybe Text
+    target :: Maybe Text,
+    contact :: Maybe Text
   }
 
 -- Addresses for new work. Draining peers retain their tunnel and stay in the
@@ -161,6 +162,7 @@ installable prefix declared ownKey stores d = do
   forM candidates $ \(p, store) ->
     Install p (meshAddress prefix (D.service p) (D.instanceId p)) store
       <$> traverse renderEndpoint (D.endpoint p)
+      <*> traverse renderEndpoint (D.contact p)
 
 -- An initiator whose endpoint moved starts over with a fresh peer, which
 -- handshakes with the new endpoint at once. Otherwise the other end can keep
@@ -210,11 +212,13 @@ data Decision = Decision {entry :: Text, report :: Value, waits :: Maybe Integer
 -- window.
 decide :: Integer -> Map PublicKey WG.Peer -> Install -> Decision
 decide now installed candidate =
-  Decision (peerConfig key secret (address candidate) (target candidate)) report' waiting
+  Decision (peerConfig key secret (address candidate) (target candidate) first) report' waiting
   where
     p = peer candidate
     store = keys candidate
     key = D.publicKey p
+    -- An installed peer keeps the endpoint that its handshakes taught.
+    first = if Map.member key installed then Nothing else contact candidate
     current = Map.lookup key installed >>= WG.presharedKey
     chosen = PSK.target (secretHash <$> current) (D.present p) (PSK.advert store) (D.agreed p)
     switching = any ((/= chosen) . secretHash) current
@@ -243,10 +247,11 @@ closedUntil :: Integer -> Maybe Integer -> Maybe Integer
 closedUntil now (Just at) | now - at >= 60 && now - at < 120 = Just (at + 120)
 closedUntil _ _ = Nothing
 
--- The initiator sets the endpoint and keeps the session alive; the other end
--- learns its endpoint from the handshake.
-peerConfig :: PublicKey -> Secret -> Text -> Maybe Text -> Text
-peerConfig key secret address' endpoint =
+-- The initiator sets the endpoint and keeps the session alive. The other end
+-- learns its endpoint from the handshake; a new peer starts from the address
+-- given as `first`, which the handshake replaces.
+peerConfig :: PublicKey -> Secret -> Text -> Maybe Text -> Maybe Text -> Text
+peerConfig key secret address' endpoint first =
   T.unlines $
     [ "[Peer]",
       "PublicKey = " <> publicKeyText key,
@@ -255,7 +260,7 @@ peerConfig key secret address' endpoint =
     ]
       ++ case endpoint of
         Just to -> ["Endpoint = " <> to, "PersistentKeepalive = 25"]
-        Nothing -> ["PersistentKeepalive = 0"]
+        Nothing -> ["Endpoint = " <> to | Just to <- [first]] ++ ["PersistentKeepalive = 0"]
 
 -- An endpoint as WireGuard writes it, with brackets around IPv6 addresses.
 renderEndpoint :: D.Endpoint -> IO Text
