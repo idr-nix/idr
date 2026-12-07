@@ -469,7 +469,7 @@ in {
       host.succeed(ssh("test -d /sys/firmware/efi && systemctl is-active earlyoom systemd-modules-load.service"))
     ''
     + lib.optionalString (!offlineDeployment) ''
-      host.succeed(ssh("ip -4 -o addr show | grep -q 10.1.0.2/32"))
+      host.succeed(ssh("ip -n physical -4 -o addr show | grep -q 10.1.0.2/32"))
     ''
     + lib.optionalString pathStorage ''
       import json
@@ -847,7 +847,7 @@ in {
           host.succeed(f"nixos-rebuild test --store-path {host_generation}/specialisation/managed --no-reexec")
           host.wait_until_succeeds(ssh("test $(cat /etc/generation) = initial && test $(nproc) = 2"))
           assert host.succeed(ssh("cat /proc/sys/kernel/random/boot_id")).strip() != boot_id
-          host.succeed(ssh("ip -4 -o addr show | grep -q 10.1.0.2/32"))
+          host.succeed(ssh("ip -n physical -4 -o addr show | grep -q 10.1.0.2/32"))
           assert host.succeed(ssh("cat /var/lib/app/value")).strip() == boot_id
           host.succeed(ssh("systemctl is-active earlyoom && test -w /mnt/shared"))
           host.wait_until_succeeds(balloon + " | jq -e '.balloon_actual == 0'")

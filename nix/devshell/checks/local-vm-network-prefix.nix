@@ -164,7 +164,7 @@ top: {lib, ...}: {
                   machine.succeed("ping -6 -c 1 -W 5 " + str(address))
 
               with subtest("the VM can reach its host bridge address"):
-                  machine.succeed(shell + "ssh vm-test-machine ping -6 -c 1 -W 5 ${networkPrefix}::1", timeout=120)
+                  machine.succeed(shell + "ssh vm-test-machine ip netns exec physical ping -6 -c 1 -W 5 ${networkPrefix}::1", timeout=120)
                   assert not machine.succeed("ip -6 address show dev idr0 to ${originalPrefix}::1/128").strip()
           finally:
               try:

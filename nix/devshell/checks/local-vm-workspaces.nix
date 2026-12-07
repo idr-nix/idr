@@ -86,7 +86,7 @@ top: {lib, ...}: {
               with subtest("VMs in different workspaces can communicate through the shared bridge"):
                   for index, directory in enumerate(started):
                       machine.succeed(shell(directory,
-                          "ssh vm-test-machine ping -6 -c 1 -W 5 " + str(addresses[1 - index])
+                          "ssh vm-test-machine ip netns exec physical ping -6 -c 1 -W 5 " + str(addresses[1 - index])
                       ), timeout=120)
 
               with subtest("stopping one workspace leaves the other VM running"):
