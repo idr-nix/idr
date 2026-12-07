@@ -26,7 +26,7 @@ import IDR.Common.File (Durability (Atomic), privateFile, readOptionalFile, remo
 import IDR.Common.Handover (carry, owner, pin)
 import IDR.Common.Handover qualified as Handover
 import IDR.Common.Log (logLine, trySync)
-import IDR.Common.Process (callChild)
+import IDR.Common.Process (filterBytes)
 import IDR.Envoy.Supervisor.Admin (Method (..), admin)
 import IDR.Envoy.Supervisor.Applied (applied, baseline, everything)
 import IDR.Envoy.Supervisor.Endpoints (resetEndpoints)
@@ -36,12 +36,20 @@ import IDR.Envoy.Supervisor.Runtime
 import System.Environment (getExecutablePath)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
+import System.IO (stderr)
 import System.Process (readProcess, readProcessWithExitCode)
 
+-- Envoy warns at every use of an API that it marks as work in progress,
+-- thousands of lines for one configuration, so its output is shown only when
+-- it refuses.
 validate :: FilePath -> IO ()
 validate directory = do
   (program, arguments) <- command directory
-  callChild program (arguments ++ ["--config-path", directory </> "validate.json", "--mode", "validate"])
+  let whole = arguments ++ ["--config-path", directory </> "validate.json", "--mode", "validate"]
+  (status, output, errors) <- filterBytes program whole BS.empty
+  unless (status == ExitSuccess) $ do
+    BS.hPut stderr (output <> errors)
+    fail (unwords (program : whole) ++ " failed (" ++ show status ++ ")")
 
 -- Validates the configuration with the staged secrets and installs it, for
 -- the first Envoy.
