@@ -29,6 +29,7 @@
   own = config.idr.ceph-client.${name};
   attaches = own.rbd.maps != {} || own.mounts != {};
   hostRuntime = "${runtime}-host";
+  attached = "/run/${hostRuntime}/attach.json";
   paths = lib.mapAttrsToList (_: map': map'.mount.path) (lib.filterAttrs (_: map': map'.mount != null) own.rbd.maps) ++ lib.attrNames own.mounts;
   attachData = {
     conf = "/run/${runtime}/ceph.conf";
@@ -162,12 +163,17 @@ in {
     };
 
     # The service's programs find the cluster, as this client.
+    # The service restarts with a new key, and its images and mounts are made
+    # again: the kernel keeps the key that it attached them with, which the
+    # cluster no longer takes when the kernel next needs it.
+    idr.secrets-restarts = [keyring.restartTarget];
+    idr.secrets-restarts-units = lib.optionalAttrs attaches {"ceph-${name}-attach" = [keyring.restartTarget];};
     systemd.service = {
-      wants = [keyring.restartTarget] ++ lib.optional attaches "${unit}-ceph-${name}-attach.service";
-      # The service restarts with a new key. It stops before its images and
-      # mounts are detached, as when a deployment changes them.
-      partOf = [keyring.restartTarget] ++ lib.optional attaches "${unit}-ceph-${name}-attach.service";
-      after = [keyring.restartTarget "${unit}-ceph-${name}.service"] ++ lib.optional attaches "${unit}-ceph-${name}-attach.service";
+      wants = lib.optional attaches "${unit}-ceph-${name}-attach.service";
+      # The service stops before its images and mounts are detached, as when
+      # a deployment changes them.
+      partOf = lib.optional attaches "${unit}-ceph-${name}-attach.service";
+      after = ["${unit}-ceph-${name}.service"] ++ lib.optional attaches "${unit}-ceph-${name}-attach.service";
       environment = {
         CEPH_CONF = lib.mkDefault "/run/${runtime}/ceph.conf";
         CEPH_ARGS = lib.mkDefault "--name ${client.entity}";
@@ -206,25 +212,29 @@ in {
           # for the service on another machine.
           unitConfig.StopWhenUnneeded = true;
           requires = ["idr-mesh-netns@${unit}.service"];
-          # After the unit that writes ceph.conf, so that it stops before it.
-          after = ["idr-mesh-netns@${unit}.service" "${unit}-ceph-${name}.service" keyring.restartTarget];
-          wants = [keyring.restartTarget];
+          # After the unit that writes ceph.conf, so that it stops before it,
+          # and after the keyring only through the service's own target,
+          # which never restarts.
+          after = ["idr-mesh-netns@${unit}.service" "${unit}-ceph-${name}.service" "idr-secrets-for-${unit}.target"];
+          wants = ["idr-secrets-for-${unit}.target"];
+          # A deployment restarts it in one job, which reaches the service as
+          # a restart: the service's instances take turns and keep their
+          # namespace.
+          stopIfChanged = false;
           # They live in the namespace: without it, they are taken away. The
-          # service's own restarts leave them. With a new key they are made
-          # again: the kernel keeps the key that it attached them with, which
-          # the cluster no longer takes when the kernel next needs it.
-          partOf = ["idr-mesh-netns@${unit}.service" keyring.restartTarget];
+          # service's own restarts leave them.
+          partOf = ["idr-mesh-netns@${unit}.service"];
           # The kernel's modules of the running system.
           environment.MODULE_DIR = "/run/booted-system/kernel-modules/lib/modules";
           serviceConfig = {
             Type = "oneshot";
             RemainAfterExit = true;
-            # Each names its own file: what a deployment no longer declares
-            # is detached as it was attached.
-            ExecStart = "${host} attach ${attachFile}";
-            ExecStop = "${host} detach ${attachFile}";
+            # It detaches what it attached, from the copy that it keeps, also
+            # after a deployment that changed what the service declares.
+            ExecStart = ["${lib.getExe' pkgs.coreutils "install"} -m 0644 ${attachFile} ${attached}" "${host} attach ${attached}"];
+            ExecStop = "${host} detach ${attached}";
             # Also what an attachment that failed halfway left.
-            ExecStopPost = "${host} detach ${attachFile}";
+            ExecStopPost = "${host} detach ${attached}";
             RuntimeDirectory = hostRuntime;
             TimeoutStartSec = 180;
             TimeoutStopSec = 300;

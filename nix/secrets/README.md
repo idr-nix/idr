@@ -209,20 +209,49 @@ systemd.services.my-app = let
 in {
   wants = [secret.restartTarget];
   after = [secret.restartTarget];
-  partOf = [secret.restartTarget];
   serviceConfig.EnvironmentFile = secret.path;
+};
+idr.secrets-restarts = [{service = "my-app"; target = config.idr.secrets.app-env.restartTarget;}];
+```
+
+An `EnvironmentFile` change requires a restart. A deployment that changes the
+secret restarts the service itself, as for a change of its unit: it waits for
+the restart and fails when it fails. A deployment does not know of a change
+to a file that the machine does not make, as one that an application keeps:
+whoever writes the file restarts the services listed with its restart target
+in `idr.secrets-restarts` and reloads its reload target, as the renewal of a
+certificate by ACME does here:
+
+```nix
+idr.secrets.site-key = {
+  path = "/var/lib/acme/example.com/key.pem";
+  group = "acme";
+};
+idr.secrets-restarts = [{service = "my-app"; target = config.idr.secrets.site-key.restartTarget;}];
+security.acme.certs."example.com" = {
+  postRun = "systemctl --no-block try-restart my-app.service";
+  reloadServices = [config.idr.secrets.site-key.reloadTarget];
 };
 ```
 
-An `EnvironmentFile` change requires a restart.
+The reload also generates anew the secrets made from the file, as an
+`app-env` with the key among its `secrets`, and the machine then restarts the
+services listed for them.
 
 If the application reads the file itself, give it read access by adding
 `secret.group` to its `serviceConfig.SupplementaryGroups`. If it can reread the
-file on reload, replace `restartTarget` with `reloadTarget` in the example and
-add this to the service definition:
+file on reload, leave it out of `idr.secrets-restarts` and follow the
+secret's reload target:
 
 ```nix
-unitConfig.ReloadPropagatedFrom = [secret.reloadTarget];
+systemd.services.my-app = let
+  secret = config.idr.secrets.app-env;
+in {
+  wants = [secret.reloadTarget];
+  after = [secret.reloadTarget];
+  partOf = [secret.reloadTarget];
+  unitConfig.ReloadPropagatedFrom = [secret.reloadTarget];
+};
 ```
 
 A changed template or generator reloads or restarts the service too, when it
@@ -232,3 +261,23 @@ A reload that a target propagates cannot fail a deployment. For a modular
 service whose refused reload must fail it, list the reload targets in the
 service's `idr.secrets-reloads`: the deployment then reloads the service
 itself and waits for it.
+
+A modular service lists the restart targets in its own `idr.secrets-restarts`,
+and those that its other units restart for in `idr.secrets-restarts-units`,
+by the units' names. Its instances can
+[restart by turns](../mesh/README.md#health-checks-and-rolling-restarts):
+
+```nix
+system.services.my-app = {config, ...}: {
+  idr.secrets.token = {sopsFile = ./my-app.enc.json; key = "token";};
+  idr.secrets-restarts = [config.idr.secrets.token.restartTarget];
+  systemd.service.serviceConfig.LoadCredential = "token:${config.idr.secrets.token.path}";
+};
+```
+
+For both lists, a secret of a JSON SOPS file has changed when its encrypted
+value in the file has. SOPS keeps that value while other values or the
+recipients of the file change, and renews it with the file's data key: the
+deployment after a [key rotation](../../docs/key-rotation.md) reloads and
+restarts these services too. With another format, any change of the file
+counts.

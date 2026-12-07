@@ -111,8 +111,9 @@ in {
           "container@${name}" = {
             serviceConfig.TimeoutStartSec = lib.mkForce "5min";
             after = ["systemd-networkd.service" "nftables.service"];
-            # Hashing also discards the system path's Nix string context.
-            restartTriggers = lib.mkForce [(builtins.hashString "sha256" runtimeConfig)];
+            # Hashing also discards the system path's Nix string context. The
+            # container still restarts for its secrets.
+            restartTriggers = lib.mkForce ([(builtins.hashString "sha256" runtimeConfig)] ++ (config.idr.secrets-restart-triggers or {})."container@${name}" or []);
             reloadTriggers = [containerFile.source];
           };
         })

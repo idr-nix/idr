@@ -218,7 +218,8 @@
   };
   guarding = ingress [authorizing];
   vhost = lib.findFirst (host: host.name == "aaaaaaaaaaaa-authelia") null (lib.findFirst (table: table.name == "https") {} guarding.idr.envoy.resources.routes).virtual_hosts;
-  oidcUnit = (machine {auth = portal "aaaaaaaaaaaa" {idr.authelia.settings.identity_providers.oidc.jwks = [{key = secret "jwk";}];};}).systemd.services.auth;
+  oidcMachine = machine {auth = portal "aaaaaaaaaaaa" {idr.authelia.settings.identity_providers.oidc.jwks = [{key = secret "jwk";}];};};
+  oidcUnit = oidcMachine.systemd.services.auth;
   scalarMachine = machine {
     auth = portal "aaaaaaaaaaaa" {
       idr.authelia.secrets = lib.mkForce {};
@@ -265,11 +266,25 @@ in
   && lib.assertMsg (!(lib.any (name: lib.hasInfix (marker name) (configText secondService + builtins.toJSON first.serviceConfig + builtins.toJSON first.environment)) ["storage" "users"])) "No secret bytes may reach the configuration or the unit."
   && lib.assertMsg (lib.hasInfix ''"key":{{ secret "/run/credentials/auth.service/authelia-ref-'' oidcText && lib.hasInfix ''"client_secret":{{ secret "/run/credentials/auth.service/authelia-ref-'' oidcText && !(lib.hasInfix "/run/test-secrets" oidcText)) "Secrets in lists must reach Authelia through its credentials and the template filter."
   && lib.assertMsg (builtins.length oidc.idr.authelia.settings.identity_providers.oidc.clients == 1 && lib.hasInfix ''"redirect_uris":["https://app.example.test/callback"]'' oidcText) "Modules must be able to configure different fields of the same OIDC client."
-  && lib.assertMsg (scalarUnit.environment.AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE == "/run/credentials/auth.service/authelia-storage-encryption-key" && lib.elem "authelia-storage-encryption-key:/run/test-secrets/storage" scalarUnit.serviceConfig.LoadCredential && lib.elem "test-storage-restart.target" scalarUnit.partOf && !(lib.hasInfix "encryption_key" scalarText) && !(scalarUnit.environment ? X_AUTHELIA_CONFIG_FILTERS)) "A scalar secret reference must use _FILE credentials, with no secret or template in YAML."
+  && lib.assertMsg (scalarUnit.environment.AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE
+    == "/run/credentials/auth.service/authelia-storage-encryption-key"
+    && lib.elem "authelia-storage-encryption-key:/run/test-secrets/storage" scalarUnit.serviceConfig.LoadCredential
+    && lib.elem {
+      service = "auth";
+      target = "test-storage-restart.target";
+    }
+    scalarMachine.idr.secrets-restarts
+    && !(lib.hasInfix "encryption_key" scalarText)
+    && !(scalarUnit.environment ? X_AUTHELIA_CONFIG_FILTERS)) "A scalar secret reference must use _FILE credentials, with no secret or template in YAML."
   && lib.assertMsg (lib.hasInfix ''"issuer":"{{"{{"}} not a template }}"'' oidcText) "Template syntax in the settings must stay text."
   && lib.assertMsg (oidcUnit.environment.X_AUTHELIA_CONFIG_FILTERS == "template" && !(first.environment ? X_AUTHELIA_CONFIG_FILTERS)) "Only a configuration with secrets in lists may use the template filter."
   && lib.assertMsg (lib.any (lib.hasInfix "authelia-start") oidcUnit.serviceConfig.ExecStart && !(lib.any (lib.hasInfix "/bin/authelia") oidcUnit.serviceConfig.ExecStartPre)) "Validation and launch must use the same systemd credential snapshot."
-  && lib.assertMsg (lib.any (lib.hasPrefix "authelia-ref-") (map (entry: lib.head (lib.splitString ":" entry)) oidcUnit.serviceConfig.LoadCredential) && lib.elem "test-jwk-restart.target" oidcUnit.partOf) "A secret in the settings must be a credential whose change restarts Authelia."
+  && lib.assertMsg (lib.any (lib.hasPrefix "authelia-ref-") (map (entry: lib.head (lib.splitString ":" entry)) oidcUnit.serviceConfig.LoadCredential)
+    && lib.elem {
+      service = "auth";
+      target = "test-jwk-restart.target";
+    }
+    oidcMachine.idr.secrets-restarts) "A secret in the settings must be a credential whose change restarts Authelia."
   # Defaults that the settings leave, and those that they take.
   && lib.assertMsg (lib.hasInfix ''"password_reset":{"disable":true}'' (configText secondService) && lib.hasInfix ''"notifier":{"filesystem"'' (configText secondService)) "A users file must turn off password changes, and a notifier must be there by default."
   && lib.assertMsg (!(lib.hasInfix "db.sqlite3" (configText (evaluated {auth = portal "aaaaaaaaaaaa" {idr.authelia.settings.storage.postgres.address = "tcp://dddddddddddd.mesh:5432";};} "auth")))) "Another database must replace the SQLite default."

@@ -21,6 +21,13 @@ top: {
 in {
   config = lib.mkIf cfg.enable {
     idr.secrets-used = lib.concatMap (cluster: passwords cluster.rbac) (lib.attrValues managed);
+    # A changed password is set in the cluster.
+    idr.secrets-restarts = lib.concatLists (lib.mapAttrsToList (clusterName: cluster:
+      map (password: {
+        service = "idr-etcd-rbac-${clusterName}";
+        target = password.restartTarget;
+      }) (passwords cluster.rbac))
+    managed);
 
     systemd.services =
       lib.mapAttrs' (clusterName: cluster: let
@@ -43,7 +50,6 @@ in {
           wantedBy = ["multi-user.target"];
           wants = ["network-online.target"] ++ restartTargets;
           after = ["network-online.target"] ++ restartTargets;
-          partOf = restartTargets;
           path = [rbac.package pkgs.coreutils pkgs.openssl];
           environment =
             {

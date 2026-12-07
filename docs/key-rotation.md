@@ -15,7 +15,9 @@ deploy -s .#some-machine -- -L
 
 Rotating the normal SSH host key also updates its SOPS recipient and rotates the
 data keys in affected repository secret files. Application credentials such as API
-tokens keep their values and must be rotated separately.
+tokens keep their values and must be rotated separately. The deployment still
+reloads or restarts the services that follow a secret of those files through
+[`idr.secrets-reloads` or `idr.secrets-restarts`](../nix/secrets/README.md#connect-a-service).
 
 Add `--force` to `idr-rotate-keys` to rotate all managed keys immediately.
 

@@ -27,23 +27,38 @@ top: moduleArgs @ {
     (map (variable: "${name}.secrets.${variable}")
       (lib.filter (variable: builtins.match "[A-Za-z_][A-Za-z0-9_]*" variable == null || variable == "out" || lib.hasPrefix "BASH" variable) (lib.attrNames source.secrets))))
   sources);
-  # Sources by their reload target.
-  byTarget = lib.listToAttrs (lib.mapAttrsToList (name: source: lib.nameValuePair (reference name source).reloadTarget name) sources);
-  # What a secret is made from: its SOPS file's content with the key and
-  # format read from it, or its generator and what each input is made from.
+  # Sources by their reload and restart targets.
+  byTarget = lib.listToAttrs (lib.concatLists (lib.mapAttrsToList (name: source:
+    map (target: lib.nameValuePair target name) (with reference name source; [reloadTarget restartTarget]))
+  sources));
+  # The entries for secrets that a deployment changes, and the triggers
+  # that it compares for them.
+  deployed = entries: lib.filter (entry: byTarget ? ${entry.target} && !(keptFiles ? ${byTarget.${entry.target}})) entries;
+  made = entry: [(madeFrom byTarget.${entry.target})];
+  # What a secret is made from: its value as the SOPS file holds it, with the
+  # key and format read from it, or its generator and what each input is made
+  # from.
   madeFrom = name: let
     source = sources.${name};
+    # As sops-nix reads it, also when it comes from the default.
+    format = config.sops.secrets.${name}.format or source.format;
+    # SOPS keeps a value's encrypted form while it changes other values or
+    # the recipients, and renews it with the file's data key. Only a JSON
+    # file is read here, which sops-nix reads as YAML too: for another, any
+    # change of the file counts.
+    held = lib.attrByPath (lib.splitString "/" source.key) null (lib.importJSON source.sopsFile);
   in
     builtins.toJSON (
       if isSopsSecret source
       then {
         file =
-          if lib.isPath source.sopsFile
-          then builtins.hashFile "sha256" source.sopsFile
-          else toString source.sopsFile;
+          if !(lib.isPath source.sopsFile)
+          then toString source.sopsFile
+          else if lib.hasSuffix ".json" (toString source.sopsFile) && lib.elem format ["json" "yaml"] && lib.isString held
+          then held
+          else builtins.hashFile "sha256" source.sopsFile;
         inherit (source) key;
-        # As sops-nix reads it, also when it comes from the default.
-        format = config.sops.secrets.${name}.format or source.format;
+        inherit format;
       }
       else if isFileSource source
       then {inherit (source) path;}
@@ -204,6 +219,45 @@ in {
       type = lib.types.listOf lib.types.raw;
       default = [];
     };
+    secrets-restarts = lib.mkOption {
+      description = ''
+        Services that restart for a changed secret, each as {target,
+        service}: the secret's restart target and the service's name, and
+        `enable = false` for an entry that a value of the service leaves out. A
+        deployment that changes what the secret is made from restarts the
+        service itself, and waits for it. A program that writes a file that
+        the machine does not make restarts the services listed for the file
+        itself, and the machine those of a secret that it generates from the
+        file anew.
+      '';
+      type = lib.types.listOf lib.types.raw;
+      default = [];
+    };
+    secrets-restarted = lib.mkOption {
+      description = ''
+        The units of the services in idr.secrets-restarts, by restart
+        target: those that a program which writes the secret restarts.
+      '';
+      internal = true;
+      readOnly = true;
+      # Lazy: an entry's `enable` may depend on the service's own unit.
+      type = lib.types.lazyAttrsOf (lib.types.listOf lib.types.str);
+      default = lib.mapAttrs (_: entries: lib.unique (lib.concatMap (entry: lib.optional (entry.enable or true) "${entry.service}.service") entries)) (lib.groupBy (entry: entry.target) config.idr.secrets-restarts);
+      defaultText = "The units of the enabled entries of idr.secrets-restarts, by target.";
+    };
+    secrets-restart-triggers = lib.mkOption {
+      description = ''
+        The restartTriggers that idr.secrets-restarts gives each service:
+        what the secrets that a deployment changes are made from. A module
+        that forces a service's restartTriggers includes these.
+      '';
+      internal = true;
+      readOnly = true;
+      # Lazy: an entry's `enable` may depend on the service's own unit.
+      type = lib.types.lazyAttrsOf (lib.types.listOf lib.types.str);
+      default = lib.mapAttrs (_: lib.concatMap (entry: lib.optionals (entry.enable or true) (made entry))) (lib.groupBy (entry: entry.service) (deployed config.idr.secrets-restarts));
+      defaultText = "What the secrets of the enabled entries of idr.secrets-restarts that a deployment changes are made from, by service.";
+    };
   };
   config = lib.mkMerge [
     {
@@ -336,6 +390,12 @@ in {
         restartIfChanged = true;
         script = ''
           set -euo pipefail
+          # A notification that runs has read some secrets already, and systemd
+          # takes no second request for it: what this run changes would wait
+          # for the next run.
+          while [[ "$(${config.systemd.package}/bin/systemctl show --property=ActiveState --value idr-secrets-notify.service)" == activating ]]; do
+            sleep 0.1
+          done
           trap 'rm -rf "$RUNTIME_DIRECTORY/.out" "$RUNTIME_DIRECTORY/.secret"' EXIT
           rm -rf "$RUNTIME_DIRECTORY/.out" "$RUNTIME_DIRECTORY/.secret"
           mkdir -p "$RUNTIME_DIRECTORY/.input-hashes"
@@ -424,12 +484,14 @@ in {
           RuntimeDirectoryPreserve = true;
           UMask = "0077";
         };
-        # Each secret's record, of its hash and its generator, changes as one
-        # and only once systemd has the jobs, so that a failed run is repeated.
+        # Each secret's record, of its hash, its generator and what it is made
+        # from, changes as one and only once systemd has the jobs, so that a
+        # failed run is repeated.
         script = ''
           set -euo pipefail
           restart_targets=()
           reload_targets=()
+          restarted=()
           records=()
           ${lib.concatStringsSep "\n" (lib.mapAttrsToList (name: source: let
               file = (reference name source).path;
@@ -441,17 +503,25 @@ in {
                 generator = toString (generator source);
                 inputs = lib.mapAttrs (_: input: toString input.path) source.secrets;
               };
+              # A generated secret that changes while what it is made from
+              # does not has an input that the machine does not make: no
+              # deployment restarts the secret's services then, so its writer
+              # does.
+              services = lib.optionals generated (config.idr.secrets-restarted.${(reference name source).restartTarget} or []);
+              made = lib.optionalString (services != []) (builtins.hashString "sha256" (madeFrom name));
             in ''
               if [[ -f ${lib.escapeShellArg file} ]]; then
                 inputs_hash=$(sha256sum < ${lib.escapeShellArg file})
                 previous_inputs_hash=""
                 previous_identity=""
+                previous_made=""
                 record="$RUNTIME_DIRECTORY/"${lib.escapeShellArg "${name}.record"}
                 if [[ -f "$record" ]]; then
-                  { IFS= read -r previous_inputs_hash || true; IFS= read -r previous_identity || true; } < "$record"
+                  { IFS= read -r previous_inputs_hash || true; IFS= read -r previous_identity || true; IFS= read -r previous_made || true; } < "$record"
                 fi
                 identity=${lib.escapeShellArg (lib.optionalString generated identity)}
-                records+=("$record" "$inputs_hash" "$identity")
+                made=${lib.escapeShellArg made}
+                records+=("$record" "$inputs_hash" "$identity" "$made")
                 changed=${
                 if generated
                 then ""
@@ -460,9 +530,13 @@ in {
                 if [[ "$previous_identity" != "$identity" ]]; then
                   changed=1
                 fi
-                if [[ -n "$changed" && -n "$previous_inputs_hash" && "$previous_inputs_hash" != "$inputs_hash" ]]; then
-                  restart_targets+=(${lib.escapeShellArg "op-key-${name}-restart.target"})
-                  reload_targets+=(${lib.escapeShellArg "op-key-${name}-reload.target"})
+                if [[ -n "$previous_inputs_hash" && "$previous_inputs_hash" != "$inputs_hash" ]]; then
+                  if [[ -n "$changed" ]]; then
+                    restart_targets+=(${lib.escapeShellArg "op-key-${name}-restart.target"})
+                    reload_targets+=(${lib.escapeShellArg "op-key-${name}-reload.target"})
+                  elif [[ -n "$made" && "$previous_made" == "$made" ]]; then
+                    restarted+=(${lib.escapeShellArgs services})
+                  fi
                 fi
               fi
             '')
@@ -472,8 +546,11 @@ in {
             ${config.systemd.package}/bin/systemctl --no-block try-restart "''${restart_targets[@]}"
             ${config.systemd.package}/bin/systemctl --no-block try-reload-or-restart "''${reload_targets[@]}"
           fi
-          for ((i = 0; i < ''${#records[@]}; i += 3)); do
-            printf '%s\n%s\n' "''${records[i + 1]}" "''${records[i + 2]}" > "''${records[i]}.new"
+          if [[ ''${#restarted[@]} -gt 0 ]]; then
+            ${config.systemd.package}/bin/systemctl --no-block try-restart "''${restarted[@]}"
+          fi
+          for ((i = 0; i < ''${#records[@]}; i += 4)); do
+            printf '%s\n%s\n%s\n' "''${records[i + 1]}" "''${records[i + 2]}" "''${records[i + 3]}" > "''${records[i]}.new"
             mv -f "''${records[i]}.new" "''${records[i]}"
           done
         '';
@@ -494,15 +571,16 @@ in {
         sopsSources;
     }))
 
-    # A deployment reloads these services itself, and waits for them, when
-    # what a secret they use is made from changes. It does so once the system
-    # has installed and generated the secrets.
-    (lib.mkIf (sources != {}) {
-      systemd.services = lib.mkMerge (map (entry:
-        lib.optionalAttrs (byTarget ? ${entry.target}) {
-          ${entry.service}.reloadTriggers = [(madeFrom byTarget.${entry.target})];
-        })
-      config.idr.secrets-reloads);
-    })
+    # A deployment reloads or restarts these services itself, and waits for
+    # them, when what a secret they use is made from changes. It does so once
+    # the system has installed and generated the secrets. A deployment does
+    # not know of a change to a file that an application keeps, or to one
+    # that the machine has only a reference to.
+    {
+      systemd.services = lib.mkMerge (
+        map (entry: {${entry.service}.reloadTriggers = made entry;}) (deployed config.idr.secrets-reloads)
+        ++ lib.mapAttrsToList (service: triggers: {${service}.restartTriggers = triggers;}) config.idr.secrets-restart-triggers
+      );
+    }
   ];
 }

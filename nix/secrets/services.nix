@@ -55,6 +55,26 @@ top: {
         type = lib.types.nullOr (lib.types.listOf lib.types.str);
         default = null;
       };
+      idr.secrets-restarts = lib.mkOption {
+        description = ''
+          Restart targets of the secrets that this service restarts for, as
+          in the machine's idr.secrets-restarts: a deployment that changes
+          what one of them is made from restarts the service itself, as it
+          does for a change of the unit, and waits for it. The service is
+          ordered after the targets through a target of its own.
+        '';
+        type = lib.types.listOf lib.types.str;
+        default = [];
+      };
+      idr.secrets-restarts-units = lib.mkOption {
+        description = ''
+          Restart targets of the secrets that the service's other units
+          restart for, by the units' names under `systemd.services`. The
+          units order themselves.
+        '';
+        type = lib.types.attrsOf (lib.types.listOf lib.types.str);
+        default = {};
+      };
       services = lib.mkOption {
         type = lib.types.attrsOf (lib.types.submoduleWith {
           class = "service";
@@ -76,14 +96,38 @@ top: {
   # Each service's unit is named as its secrets are.
   subscribers = parent: name: service: let
     full = serviceName parent name;
+    reloads = service.idr.secrets-reloads;
+    restarts = service.idr.secrets-restarts;
   in
-    lib.optional (service.idr.secrets-reloads != null) {
+    lib.optional (reloads != null || restarts != []) {
       service = full;
       target = "idr-secrets-for-${full}";
-      sources = service.idr.secrets-reloads;
+      reloads = lib.optionals (reloads != null) reloads;
+      inherit restarts;
     }
     ++ lib.concatLists (lib.mapAttrsToList (subscribers full) service.services);
+  # The restart targets of a service's other units, under the units' names.
+  units = parent: name: service: let
+    full = serviceName parent name;
+  in
+    lib.concatLists (lib.mapAttrsToList (unit: targets:
+      map (target: {
+        service = serviceName full unit;
+        inherit target;
+      })
+      targets)
+    service.idr.secrets-restarts-units)
+    ++ lib.concatLists (lib.mapAttrsToList (units full) service.services);
   subscribed = lib.concatLists (lib.mapAttrsToList (subscribers "") machine.system.services);
+  # Those that restart for secrets and that a deployment would only reload.
+  reloaded = map (sub: sub.service) (lib.filter (sub: sub.restarts != [] && machine.systemd.services.${sub.service}.reloadIfChanged) subscribed);
+  entries = targets:
+    lib.concatMap (sub:
+      map (target: {
+        inherit (sub) service;
+        inherit target;
+      }) (targets sub))
+    subscribed;
 in {
   key = toString ./services.nix;
 
@@ -98,23 +142,24 @@ in {
     idr.secrets = lib.listToAttrs declared;
     idr.secrets-used = lib.concatMap used (lib.attrValues machine.system.services);
     idr.secrets-recipients = lib.concatMap recipients (lib.attrValues machine.system.services);
-    idr.secrets-reloads = lib.concatMap (sub:
-      map (target: {
-        inherit (sub) service;
-        inherit target;
-      })
-      sub.sources)
-    subscribed;
+    idr.secrets-reloads = entries (sub: sub.reloads);
+    idr.secrets-restarts = entries (sub: sub.restarts) ++ lib.concatLists (lib.mapAttrsToList (units "") machine.system.services);
     # Changing which secrets Envoy reads changes this target's dependencies,
     # not the running consumer's unit. Wants keeps removal from stopping it.
-    systemd.targets = lib.listToAttrs (map (sub:
+    systemd.targets = lib.listToAttrs (map (sub: let
+      follows = sub.reloads ++ sub.restarts;
+    in
       lib.nameValuePair sub.target {
         description = "Secrets for ${sub.service}.service";
-        wants = sub.sources;
-        after = sub.sources;
-        unitConfig.ReloadPropagatedFrom = sub.sources;
+        wants = follows;
+        after = follows;
+        unitConfig.ReloadPropagatedFrom = sub.reloads;
       })
     subscribed);
+    # The service is ordered after its secrets only through its own target,
+    # which never restarts. While a unit that it is ordered after restarts,
+    # systemd starts no such unit before all of them have stopped, and
+    # instances that restart by turns never all stop.
     systemd.services = lib.listToAttrs (map (sub:
       lib.nameValuePair sub.service {
         wants = ["${sub.target}.target"];
@@ -126,6 +171,10 @@ in {
       {
         assertion = lib.allUnique (map (entry: entry.name) declared);
         message = "Modular service secrets are provided as svc-<service>--<name>, which must be unique.";
+      }
+      {
+        assertion = reloaded == [];
+        message = "idr.secrets-restarts: a deployment reloads a unit with reloadIfChanged where it would restart it, so a changed secret would not reach ${lib.concatStringsSep ", " reloaded}.";
       }
     ];
   };

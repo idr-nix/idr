@@ -8,13 +8,11 @@
   ...
 }: let
   cfg = config.idr.mesh;
-  # Restarting a PSK secret restarts this unit, so netd reads the new secret.
   applyServices = name: service: {
     "idr-mesh-apply@${name}" = {
       overrideStrategy = "asDropin";
       wants = service.pskTargets;
       after = service.pskTargets;
-      partOf = service.pskTargets;
       restartTriggers = [service.settingsFile];
     };
   };
@@ -37,6 +35,15 @@ in {
       environment.etc = lib.mapAttrs' (name: service:
         lib.nameValuePair "idr-mesh/settings/${name}.json" {source = service.settingsFile;})
       meshServices;
+
+      # A changed PSK restarts the unit, so that netd reads the new secret.
+      idr.secrets-restarts = lib.concatLists (lib.mapAttrsToList (name: service:
+        map (target: {
+          service = "idr-mesh-apply@${name}";
+          inherit target;
+        })
+        service.pskTargets)
+      meshServices);
 
       systemd.services =
         lib.concatMapAttrs applyServices meshServices

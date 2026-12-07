@@ -418,11 +418,8 @@ top: {lib, ...}: {
               agent = beta.succeed("systemctl show idr-mesh-agent.service --property=InvocationID --value")
               # The RBAC host sets the new password; beta's agent reads it at its next login.
               for machine in [alpha, beta]:
-                  machine.succeed(
-                      "printf %s public-test-mesh-beta-rotated > /run/mesh-test-secrets/etcd-password-mesh-beta",
-                      "systemctl restart mesh-test-secrets.target",
-                  )
-              alpha.wait_until_succeeds("systemctl is-active idr-etcd-rbac-main.service")
+                  machine.succeed("printf %s public-test-mesh-beta-rotated > /run/mesh-test-secrets/etcd-password-mesh-beta")
+              alpha.succeed("systemctl restart idr-etcd-rbac-main.service")
               # Retiring the stopped workload and registering it again need logins
               # with the new password.
               beta.succeed("systemctl stop app.service")

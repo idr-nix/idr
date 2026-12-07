@@ -39,10 +39,11 @@ top: {lib, ...}: {
       def wait_handshake(machine, previous):
           machine.wait_until_succeeds(f"test $({handshake_command}) -gt {previous}", timeout=180)
 
+      # The writer of a key restarts the unit that applies it.
       def deploy(machine, key, secret="psk"):
           machine.succeed(
               f"install -m 0400 {key_files[key]} /run/mesh-test-secrets/{secret}",
-              "systemctl restart mesh-test-secrets.target",
+              "systemctl restart idr-mesh-apply@app.service",
           )
           machine.wait_until_succeeds(state_command + f" | jq -e '.wanted == \"{hashes[key]}\"'", timeout=60)
 
@@ -246,10 +247,11 @@ top: {lib, ...}: {
             wait_state(alpha, "next")
             assert kernel_hash(beta) == hashes["new"]
             wait_advert("alpha", "next")
-            # Roll back while netd is stopped; once it continues it applies the latest state.
+            # Roll back while netd is stopped; once it continues it applies the
+            # latest state. The restart that applies the key waits for netd.
             beta.succeed(
                 f"install -m 0400 {key_files['new']} /run/mesh-test-secrets/psk",
-                "systemctl restart mesh-test-secrets.target",
+                "systemctl restart --no-block idr-mesh-apply@app.service",
             )
             assert kernel_hash(beta) == hashes["new"]
             beta.succeed(f"kill -CONT {netd_pid}")

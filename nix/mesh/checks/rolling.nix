@@ -13,7 +13,7 @@ top: {lib, ...}: {
       name = "mesh-rolling";
       nodes =
         lib.mapAttrs (name: node: let
-          instance = body: {
+          instance = body: {config, ...}: {
             imports = [
               (meshFixture.mkService {
                 id = serviceId;
@@ -21,6 +21,10 @@ top: {lib, ...}: {
                 inherit body;
               })
             ];
+            # A secret that the instance reads when it starts.
+            idr.secrets.marker.template = "one";
+            idr.secrets-restarts = [config.idr.secrets.marker.restartTarget];
+            systemd.service.serviceConfig.LoadCredential = ["marker:${config.idr.secrets.marker.path}"];
             idr.mesh = {
               rolling = {
                 enable = true;
@@ -47,11 +51,22 @@ top: {lib, ...}: {
             {rolling = instance name;}
             // lib.optionalAttrs (name == "alpha") {rolling-2 = instance "alpha-2";};
         }) {
-          alpha.specialisation.rollback.configuration = {
-            system.services.rolling.idr.mesh.rolling.wait = false;
-            systemd.services.rolling.environment.ROLLING_TEST_VERSION = "A";
-            # The test starts the worker after the rollback has been staged.
-            systemd.services.idr-mesh-roll-worker-rolling.wantedBy = lib.mkForce [];
+          alpha.specialisation = let
+            rollback = {
+              system.services.rolling.idr.mesh.rolling.wait = false;
+              systemd.services.rolling.environment.ROLLING_TEST_VERSION = "A";
+              # The test starts the worker after the rollback has been staged.
+              systemd.services.idr-mesh-roll-worker-rolling.wantedBy = lib.mkForce [];
+            };
+          in {
+            rollback.configuration = rollback;
+            # After it, only the secret changes: of the instance whose
+            # rollouts a deployment does not wait for, and of the one whose
+            # it does.
+            rotated.configuration = {
+              imports = [rollback];
+              system.services = lib.genAttrs ["rolling" "rolling-2"] (_: {idr.secrets.marker.template = lib.mkForce "two";});
+            };
           };
           beta = {
             idr.network.physical.enable = true;
@@ -168,6 +183,23 @@ top: {lib, ...}: {
               alpha.wait_until_succeeds("idr-mesh status | jq -e '.workloads.rolling.rollout.current'", timeout=30)
               assert inv(alpha) != before
               alpha.succeed("grep -zFxq ROLLING_TEST_VERSION=A /proc/$(systemctl show -p MainPID --value rolling.service)/environ")
+
+          with subtest("a deployment that changes a secret restarts the instance that waits and stages the other's restart"):
+              marker = "cat /run/credentials/{}.service/marker"
+              alpha.succeed("systemctl stop idr-mesh-roll-worker-rolling.service", "systemctl start rolling-2.service")
+              alpha.wait_until_succeeds(f"{admin} get {prefix}health/ --prefix --print-value-only | jq -es 'length == 2 and all(.state == \"ready\")'", timeout=60)
+              before = {unit: inv(alpha, unit) for unit in ("rolling", "rolling-2")}
+              alpha.succeed("/run/booted-system/specialisation/rotated/bin/switch-to-configuration test")
+              # The deployment waited for the turn and the restart of the one.
+              assert inv(alpha, "rolling-2") != before["rolling-2"]
+              assert alpha.succeed(marker.format("rolling-2")).strip() == "two"
+              # The other's follows it, as for a change of the unit.
+              assert inv(alpha) == before["rolling"]
+              alpha.succeed("idr-mesh status | jq -e '.workloads.rolling.rollout.current == false'")
+              alpha.succeed("systemctl start idr-mesh-roll-worker-rolling.service")
+              alpha.wait_until_succeeds("idr-mesh status | jq -e '.workloads.rolling.rollout.current'", timeout=60)
+              assert inv(alpha) != before["rolling"]
+              assert alpha.succeed(marker.format("rolling")).strip() == "two"
         '';
     });
   };
