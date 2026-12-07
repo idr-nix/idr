@@ -12,8 +12,16 @@ in {
     top.inputs.flake-parts.flakeModules.modules
   ];
 
-  flake.nixosModules = config.flake.modules.nixos;
-  flake.modules = {
+  options.flake = flake-parts-lib.mkSubmoduleOptions {
+    idr = mkOption {
+      type = types.lazyAttrsOf types.raw;
+      default = {};
+      description = "Project data read by IDR's modules and scripts, and by projects that use this one as an input.";
+    };
+  };
+
+  config.flake.nixosModules = config.flake.modules.nixos;
+  config.flake.modules = {
     nixos = {};
     flake = {};
     devshell.idr = lib.modules.importApply ./devshell.nix top;

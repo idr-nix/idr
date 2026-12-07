@@ -14,6 +14,7 @@ top: {lib, ...}: {
         ++ [
           (lib.modules.importApply ./fixtures/documentation-project.nix {
             inherit project;
+            inherit (top.self.packages.${system}) mdbook;
             inherit (pkgs.stdenv.hostPlatform) isLinux;
             extraSetup = ''
               mkdir -p nix/documentation
@@ -41,7 +42,7 @@ top: {lib, ...}: {
             operator("printf '\\n- [API](docs/api.md)\\n' >> SUMMARY.md")
             operator("git add SUMMARY.md")
             operator("test ! -e docs/api.md")
-            operator("nix build .#idr-mk-docs")
+            operator("nix build .#idr-docs")
             guide = operator("cat result/html/docs/api.html")
             assert "Send a GET request to /health" in guide, "generated API documentation is missing"
             contents = operator("cat result/html/toc.html")
@@ -50,7 +51,7 @@ top: {lib, ...}: {
 
         with subtest("rebuilding uses the updated generator output"):
             operator("sed -i 's|/health|/ready|' nix/documentation/flake-module.nix")
-            operator("nix build .#idr-mk-docs")
+            operator("nix build .#idr-docs")
             guide = operator("cat result/html/docs/api.html")
             assert "Send a GET request to /ready" in guide, "updated API documentation is missing"
             assert "Send a GET request to /health" not in guide, "the old generator output remains"

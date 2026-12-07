@@ -15,7 +15,7 @@ top: {lib, ...}: {
       name = "documentation-open";
       globalTimeout = 20 * 60;
 
-      idr.test.storePaths = [top.self.packages.${system}.default];
+      idr.test.storePaths = [top.self.packages.${system}.default top.self.packages.${system}.mdbook];
 
       defaults = {pkgs, ...}: {
         environment.systemPackages = [
@@ -74,7 +74,7 @@ top: {lib, ...}: {
 
         with subtest("open project documentation with the selected browser and its arguments"):
             operator("printf '\\nRead the operator handbook before deploying.\\n' >> README.md")
-            operator("BROWSER=record-browser BROWSER_ARGS='--new-window --private-window' nix run .#idr-open-docs")
+            operator("BROWSER=record-browser BROWSER_ARGS='--new-window --private-window' nix run .#idr-docs")
 
             arguments = operator("cat ~/browser-arguments").splitlines()
             assert len(arguments) == 3, arguments

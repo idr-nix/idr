@@ -16,7 +16,7 @@ top: {
     };
   };
 
-  config.flake.idrMicrovm = {
+  config.flake.idr.microvm = {
     network = config.idr.microvm.network;
     machines = lib.mapAttrs (_: machine: {
       inherit (machine.config.idr.microvmGuest.network) ipv4Address;

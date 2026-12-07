@@ -1,10 +1,10 @@
 const script = path self
 const packages = {
   documentation: "idr-generate-docs"
-  search-options: "idr-nix-search-tv-config"
+  search-option-catalog: "idr-search-option-catalog"
   example-machine: "default.passthru.deps.example-machine"
 }
-const kinds = [documentation search-options]
+const kinds = [documentation search-option-catalog]
 
 def ensure [condition: bool message: string] {
   if not $condition { error make {msg: $message} }
@@ -62,6 +62,8 @@ def --wrapped "main fake" [tool: string ...arguments: string] {
   let generation = $installable.0 | str replace --regex '^path:' '' | split row '?' | first | url decode | path basename
   let kind = $packages | transpose name attribute | where {|entry| $installable.1 | str ends-with $".($entry.attribute)" } | first | get name
   let barrier = $env.TEST_BARRIERS | path join $"($generation)-($kind)"
+  "started\n" | save --append $"($barrier).invocations"
+  $arguments | to json | save -f $"($barrier).arguments"
   $nu.pid | into string | save -f $"($barrier).pid"
   process-group | into string | save -f $"($barrier).group"
   $env.NIX_CACHE_HOME | save -f $"($barrier).cache-home"
@@ -107,7 +109,7 @@ def project [directory: string manager: string] {
   $result
 }
 
-def command [project: record generation: string arguments: list<string> --sources: record --fd3] {
+def command [project: record generation: string arguments: list<string> --sources: record --environment: record --fd3] {
   let names = if $arguments.0 == "start" {
     $arguments | skip 1
   } else if $sources != null {
@@ -121,6 +123,7 @@ def command [project: record generation: string arguments: list<string> --source
       source: $source
       attribute: $"packages.test-system.($packages | get $name)"
       generateDocs: ($name == "documentation")
+      environment: [TEST_BATCH_SIZE]
     }
   }
   let config = mktemp -p $project.directory "request.XXXXXX.json"
@@ -131,7 +134,7 @@ def command [project: record generation: string arguments: list<string> --source
     TEST_BARRIERS: $project.barriers
     TEST_OUTPUTS: $project.outputs
     IDR_BACKGROUND_BUILDS: $config
-  }
+  } | merge ($environment | default {})
   let arguments = if $arguments.0 == "start" { [start] } else { $arguments }
   let invocation = [$nu.current-exe -n --no-std-lib --no-history $project.manager ...$arguments]
   let invocation = if $fd3 { [fdmove -c "3" "1" ...$invocation] } else { $invocation }
@@ -152,8 +155,8 @@ def finish [process: record --failure] {
   ensure (($result.exit_code == 0) != $failure) $"Unexpected result: ($result | to nuon)"
 }
 
-def run-build-command [project: record generation: string arguments: list<string> --sources: record] {
-  let process = command $project $generation $arguments --sources $sources
+def run-build-command [project: record generation: string arguments: list<string> --sources: record --environment: record] {
+  let process = command $project $generation $arguments --sources $sources --environment $environment
   finish $process
 }
 
@@ -204,7 +207,7 @@ def scenarios [directory: string manager: string] {
   let caches = $kinds | each {|kind| open --raw (marker $project first $kind cache-home) }
   ensure (($caches | uniq | length) == ($kinds | length)) "parallel jobs share their evaluation cache"
   let generation = command $project first [generate]
-  let search = command $project first [ready search-options]
+  let search = command $project first [ready search-option-catalog]
   pending $generation
   pending $search
   release $project first $kinds
@@ -214,21 +217,65 @@ def scenarios [directory: string manager: string] {
   check-generation $project first
   print "nonblocking entry, parallel builds, and first-use waits passed"
 
+  let catalog_arguments = {|project| open --raw (marker $project first search-option-catalog arguments) | from json }
+  ensure ("--impure" not-in (do $catalog_arguments $project)) "an unset job variable made evaluation impure"
+  let impure = project ($directory | path join "impure evaluation") $manager
+  run-build-command $impure first [start search-option-catalog] --environment {TEST_BATCH_SIZE: "1"}
+  started $impure first [search-option-catalog]
+  ensure ("--impure" in (do $catalog_arguments $impure)) "a set job variable did not reach evaluation"
+  release $impure first [search-option-catalog]
+  published $impure first [search-option-catalog]
+  print "set job variables make evaluation impure"
+
+  let shells = project ($directory | path join "overlapping shells") $manager
+  let catalog = "search-option-catalog"
+  let startup = command $shells first [start ...$kinds]
+  finish $startup
+  started $shells first $kinds
+  let second = command $shells second [start ...$kinds]
+  finish $second
+  started $shells second $kinds
+  let readers = $shells.roots | path dirname | path join search-readers
+  let live_reader = $readers | path join $"($nu.pid).active"
+  let pin = $live_reader | path join catalog
+  let old_search = command $shells first [catalog $catalog current $pin]
+  let new_search = command $shells second [wait $catalog]
+  pending $old_search
+  pending $new_search
+  ensure ((open --raw (marker $shells first $catalog invocations) | lines | length) == 1) "an older shell replaced the desired request"
+  ensure ((open --raw (marker $shells second $catalog invocations) | lines | length) == 1) "concurrent queries started multiple workers"
+  release $shells second $kinds
+  finish $old_search
+  finish $new_search
+  published $shells second $kinds
+
+  let exited_pid = ^sh -c 'printf "%s" "$$"'
+  let abandoned_reader = $readers | path join $"($exited_pid).abandoned"
+  replace-link ($abandoned_reader | path join catalog) ($pin | path expand)
+  let reload = command $shells third [start ...$kinds]
+  finish $reload
+  ensure (not ($abandoned_reader | path exists)) "shell entry kept an abandoned reader root"
+  started $shells third $kinds
+  release $shells third $kinds
+  published $shells third $kinds
+  ensure (($pin | path expand) == ($shells.outputs | path join second $catalog)) "publication changed an in-flight reader's root"
+  print "overlapping shells share catalog builds and preserve reader roots"
+
   let targets = $kinds | each {|kind| $project.roots | path join $kind | path expand }
-  rm ($project.roots | path join search-options) ($project.roots | path join documentation)
+  rm ($project.roots | path join search-option-catalog) ($project.roots | path join documentation)
   ^ln -s $targets.1 ($project.roots | path join documentation)
   run-build-command $project first [start ...$kinds]
   ensure (($kinds | each {|kind| $project.roots | path join $kind | path expand }) == $targets) "start did not repair roots"
-  rm ($project.roots | path join search-options)
-  run-build-command $project first [wait search-options]
-  ensure (($project.roots | path join search-options | path expand) == $targets.1) "wait did not repair its root"
+  rm ($project.roots | path join search-option-catalog)
+  run-build-command $project first [wait search-option-catalog]
+  ensure (($project.roots | path join search-option-catalog | path expand) == $targets.1) "wait did not repair its root"
   print "same-source reloads restore missing and incorrect roots"
 
   run-build-command $project second [start ...$kinds]
   started $project second $kinds
   ensure (($kinds | each {|kind| open --raw (marker $project second $kind cache-home) }) == $caches) "project changes replaced cache directories"
   ensure ($kinds | all {|kind| root-is $project first $kind }) "old roots disappeared during rebuild"
-  run-build-command $project second [ready search-options]
+  run-build-command $project second [ready search-option-catalog]
   let generation = command $project second [generate]
   pending $generation
   release $project second $kinds
@@ -247,17 +294,17 @@ def scenarios [directory: string manager: string] {
   check-generation $project second
 
   let empty = project ($directory | path join "failed first use") $manager
-  run-build-command $empty failed [start search-options]
-  started $empty failed [search-options]
-  let search = command $empty failed [ready search-options]
+  run-build-command $empty failed [start search-option-catalog]
+  started $empty failed [search-option-catalog]
+  let search = command $empty failed [ready search-option-catalog]
   pending $search
-  release $empty failed [search-options] --failure
+  release $empty failed [search-option-catalog] --failure
   finish $search --failure
-  ensure (not ($empty.roots | path join search-options | path exists)) "failed build published a root"
-  rm (marker $empty failed search-options fail)
-  run-build-command $empty failed [start search-options]
-  run-build-command $empty failed [ready search-options]
-  published $empty failed [search-options]
+  ensure (not ($empty.roots | path join search-option-catalog | path exists)) "failed build published a root"
+  rm (marker $empty failed search-option-catalog fail)
+  run-build-command $empty failed [start search-option-catalog]
+  run-build-command $empty failed [ready search-option-catalog]
+  published $empty failed [search-option-catalog]
   print "build failures preserve old results and unblock first use with an error"
 
   for kind in $kinds { touch (marker $project stale $kind spawn-child) }
@@ -322,6 +369,35 @@ def scenarios [directory: string manager: string] {
   published $interrupted restart [documentation]
   check-generation $interrupted restart
   print "an abruptly killed worker does not leave a stale lock"
+
+  let regenerate = project ($directory | path join "manual regeneration") $manager
+  let kind = "documentation"
+  run-build-command $regenerate first [start $kind]
+  started $regenerate first [$kind]
+  release $regenerate first [$kind]
+  run-build-command $regenerate first [wait $kind] --sources {documentation: first}
+  rm (marker $regenerate first $kind started) (marker $regenerate first $kind release)
+  let generation = command $regenerate first [generate] --sources {documentation: first}
+  started $regenerate first [$kind]
+  pending $generation
+  finish (command $regenerate first [start $kind])
+  release $regenerate first [$kind]
+  finish $generation
+  check-generation $regenerate first
+  print "manual documentation generation does not block shell entry"
+
+  let unregistered = project ($directory | path join "removed state") $manager
+  let generation = command $unregistered first [generate]
+  let search = command $unregistered first [ready search-option-catalog]
+  started $unregistered first $kinds
+  pending $generation
+  pending $search
+  release $unregistered first $kinds
+  finish $generation
+  finish $search
+  published $unregistered first $kinds
+  check-generation $unregistered first
+  print "commands register jobs whose state is missing"
 
   let dependencies = project ($directory | path join "stable dependency") $manager
   let dependency_kinds = [documentation example-machine]

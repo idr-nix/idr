@@ -1,18 +1,34 @@
 top: args @ {
   lib,
   config,
+  flake-parts-lib,
   self,
   inputs,
   ...
 }: {
-  flake.modules.devshell.idr = lib.modules.importApply ./base.nix top;
+  config.flake.modules.devshell.idr = lib.modules.importApply ./base.nix top;
 
-  imports = [
-    top.inputs.devshell.flakeModule
-    top.inputs.process-compose-flake.flakeModule
-  ];
+  imports = [top.inputs.devshell.flakeModule];
 
-  perSystem = {
+  # process-compose-flake's option without its flake module, which would also
+  # export each configuration as a package and a check. The idr command runs it.
+  options.perSystem = flake-parts-lib.mkPerSystemOption ({pkgs, ...}: {
+    options.process-compose = lib.mkOption {
+      description = "Process Compose configurations, as in process-compose-flake.";
+      type = lib.types.attrsOf (lib.types.submoduleWith {
+        specialArgs = {inherit pkgs;};
+        modules = ["${top.inputs.process-compose-flake}/nix/process-compose"];
+      });
+    };
+    options.idr.devshell.passthru = lib.mkOption {
+      type = lib.types.lazyAttrsOf (lib.types.lazyAttrsOf lib.types.raw);
+      default = {};
+      internal = true;
+      description = "Derivations that background jobs and launchers build from the devshell package's passthru.";
+    };
+  });
+
+  config.perSystem = {
     config,
     system,
     pkgs,
@@ -59,7 +75,7 @@ top: args @ {
           project = self;
           inherit system;
           documentation = config.idr.documentation.enable;
-          searchOptions = config.idr.nix-search-tv.enable;
+          searchCatalogs = config.idr.search.enable;
         })
       ];
       devshell.prj_root_fallback.value = toString self;
@@ -123,8 +139,18 @@ top: args @ {
       // {
         passthru =
           (self'.devShells.default.passthru or {})
+          // config.idr.devshell.passthru
           // {
-            deps = top.self.legacyPackages.${system}.idrOfflineDependencies;
+            deps =
+              top.self.legacyPackages.${system}.idrOfflineDependencies
+              // {
+                documentation-tools =
+                  (import ../../devshell/offline-deps.nix {
+                    inherit lib pkgs;
+                    idr = top.self;
+                    project = self;
+                  }).documentation-tools;
+              };
           };
       };
   };

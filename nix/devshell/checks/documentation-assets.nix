@@ -14,6 +14,7 @@ top: {lib, ...}: {
         ++ [
           (lib.modules.importApply ./fixtures/documentation-project.nix {
             inherit project;
+            inherit (top.self.packages.${system}) mdbook;
             inherit (pkgs.stdenv.hostPlatform) isLinux;
             extraSetup = ''
               mkdir -p nix/documentation
@@ -24,6 +25,10 @@ top: {lib, ...}: {
 
       name = "documentation-assets";
       idr.test.storePaths = [top.self.packages.${system}.default];
+      defaults = {pkgs, ...}: {
+        environment.systemPackages = [pkgs.python3];
+        environment.etc."documentation-links.py".source = ./fixtures/documentation-links.py;
+      };
 
       testScript = ''
         import shlex
@@ -45,7 +50,7 @@ top: {lib, ...}: {
                 printf '# Project assets\n\nRestore the application database before starting services.\n\n![Project logo](assets/icons/logo.svg)\n\n[License](../LICENSE)\n' > docs/assets.md
                 printf '\n- [Project assets](docs/assets.md)\n' >> SUMMARY.md
                 git add docs LICENSE SUMMARY.md
-                nix build .#idr-mk-docs
+                nix build .#idr-docs
             """)
 
         with subtest("the build contains a readable introduction and the linked guide"):
@@ -64,6 +69,29 @@ top: {lib, ...}: {
             """)
             assert 'src="assets/icons/logo.svg"' in guide, "the logo link is missing"
             assert 'href="../LICENSE"' in guide, "the license link is missing"
+
+        with subtest("the build includes option sources and input manuals without store references"):
+            operator("""
+                test -z "$(nix-store -q --references result)"
+                python3 /etc/documentation-links.py result/html
+                grep -q 'href="../../manuals/nixpkgs/nixos/options.html"' result/html/docs/generated/inputs.html
+                grep -q 'href="../../manuals/nixpkgs/nixpkgs/index.html#sec-config-options-reference"' result/html/docs/generated/inputs.html
+                grep -q 'href="../../sources/inputs/idr:sops-nix/' result/html/docs/generated/nixos-options.html
+                test -n "$(find result/html/sources/inputs/idr:sops-nix -name '*.nix')"
+                grep -q 'href="../../manuals/idr/book/index.html"' result/html/docs/generated/inputs.html
+                test -f result/html/manuals/idr/book/index.html
+                if grep -q cdnjs result/html/index.html; then exit 1; fi
+            """)
+
+        with subtest("a build without the copies has their names as text"):
+            operator("""
+                nix build --out-link minimal .#docs-without-copies
+                test -z "$(nix-store -q --references minimal)"
+                python3 /etc/documentation-links.py minimal/html
+                test ! -e minimal/html/sources && test ! -e minimal/html/manuals
+                if grep -rqE 'href="[^"]*(sources|manuals)/' minimal/html/docs; then exit 1; fi
+                grep -q 'idr:sops-nix&gt;/modules/sops' minimal/html/docs/generated/nixos-options.html
+            """)
       '';
     });
   };

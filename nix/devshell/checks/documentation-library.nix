@@ -14,6 +14,7 @@ top: {lib, ...}: {
         ++ [
           (lib.modules.importApply ./fixtures/documentation-project.nix {
             inherit project;
+            inherit (top.self.packages.${system}) mdbook;
             inherit (pkgs.stdenv.hostPlatform) isLinux;
             extraSetup = ''
               mkdir -p nix/documentation
@@ -49,7 +50,7 @@ top: {lib, ...}: {
             assert 'lib.greet "Robin"' in reference, reference
 
         with subtest("the generated library reference is available in the built book"):
-            operator("nix build .#idr-mk-docs")
+            operator("nix build .#idr-docs")
             reference = operator("cat result/html/docs/generated/lib.html")
             assert "lib.greet" in reference, "the prefixed function is missing from the book"
             assert "Return a greeting for the named project operator." in reference, "function documentation is missing from the book"

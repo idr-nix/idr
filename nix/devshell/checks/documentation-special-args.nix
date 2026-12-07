@@ -14,6 +14,7 @@ top: {lib, ...}: {
         ++ [
           (lib.modules.importApply ./fixtures/documentation-project.nix {
             inherit project;
+            inherit (top.self.packages.${system}) mdbook;
             inherit (pkgs.stdenv.hostPlatform) isLinux;
             extraSetup = ''
               mkdir -p nix/documentation
@@ -38,11 +39,14 @@ top: {lib, ...}: {
         machine.wait_for_unit("idr-project-fixture.service")
 
         with subtest("build an option reference whose module needs an extra argument"):
-            operator("nix build .#idr-mk-docs")
+            operator("nix build .#idr-docs")
             reference = operator("cat result/html/docs/generated/nixos-options.html")
             assert "services.documentationExample.endpoint" in reference, "the custom module option is missing"
             assert "https://api.example.invalid" in reference, "the default from the module argument is missing"
             assert "Endpoint used by the documentation example service." in reference, "the option description is missing"
+
+        with subtest("document a modular service whose option type needs systemdPackage"):
+            operator("grep -rlF 'Settings of the documentation example modular service.' result/html/docs/generated")
       '';
     });
   };

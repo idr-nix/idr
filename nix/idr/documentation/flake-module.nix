@@ -4,6 +4,7 @@ top: moduleArgs @ {
   inputs,
   self,
   flake-parts-lib,
+  withSystem,
   ...
 }: let
   inherit (lib) mkOption types;
@@ -48,12 +49,33 @@ in {
         short = "nixos-test";
       }
     ];
+    # Inputs reachable from a flake, named by their path from it, such as
+    # `idr:sops-nix` in a downstream project. Three levels reach the inputs of
+    # IDR's inputs; the nearest name comes first.
+    inputSources = flake: let
+      children = entry:
+        lib.mapAttrsToList (name: input: {
+          path = entry.path ++ [name];
+          inherit input;
+        }) (entry.input.inputs or {});
+      first = children {
+        path = [];
+        input = flake;
+      };
+      second = lib.concatMap children first;
+    in
+      map (entry: {
+        name = lib.concatStringsSep ":" entry.path;
+        inherit (entry) input;
+      }) (first ++ second ++ lib.concatMap children second);
     # Replace store paths in declarations with paths relative to the documented flake,
     # or to one of its inputs as `<input>/path`, so the options JSON has no store paths.
     relativeDeclarations = flake: let
-      inputNames =
-        lib.mapAttrs' (name: input:
-          lib.nameValuePair (builtins.unsafeDiscardStringContext input.outPath) name) (flake.inputs or {});
+      # listToAttrs keeps the first, nearest name for each source.
+      inputNames = builtins.listToAttrs (map (input: {
+        name = builtins.unsafeDiscardStringContext input.input.outPath;
+        value = input.name;
+      }) (inputSources flake));
     in
       option:
         option
@@ -186,6 +208,10 @@ in {
                         else flake-parts-lib.mkPerSystemOption prev;
                     };
                 })
+                # NixOS gives modular services this argument, from which they take pkgs.
+                // (lib.optionalAttrs (type.full == "service") {
+                  systemdPackage = pkgs.systemd;
+                })
                 // (cfg.specialArgs.${type.full} or {});
               class = type.full;
             }).options;
@@ -205,6 +231,24 @@ in {
 
     cfg = config.idr.documentation;
     parallel = builtins.parallel or (_: result: result);
+    # Where declarations of documented options are found.
+    sourceRoots = {
+      project = "${self}";
+      inputs = builtins.listToAttrs (map (input: lib.nameValuePair input.name "${input.input}") (inputSources self));
+    };
+    # Links declarations to the source copies in the documentation package.
+    withSourceLinks = doc: let
+      options = "${doc.optionsJSON}/share/doc/nixos/options.json";
+    in
+      doc.optionsCommonMark.overrideAttrs (previous: {
+        nativeBuildInputs = previous.nativeBuildInputs ++ [pkgs.nushell];
+        buildCommand =
+          ''
+            nu -n --no-std-lib --no-history ${../../scripts/idr-docs-publish.nu} link \
+              ${options} "$TMPDIR/options.json"
+          ''
+          + builtins.replaceStrings [options] [''"$TMPDIR/options.json"''] previous.buildCommand;
+      });
     perTypeDocs = lib.genAttrs' moduleTypes (type: let
       doc = mkModuleDoc {
         inherit type;
@@ -216,7 +260,7 @@ in {
           if type.full == "flake"
           then
             # Flake option descriptions can cross-reference standard Nix option IDs.
-            doc.optionsCommonMark.overrideAttrs (previous: {
+            (withSourceLinks doc).overrideAttrs (previous: {
               extraArgs = previous.extraArgs ++ ["--anchor-style" "legacy" "--anchor-prefix" "opt-"];
               # Keep the original headings so mdBook still generates their existing IDs.
               buildCommand =
@@ -225,7 +269,7 @@ in {
                   ${pkgs.gnused}/bin/sed -i -E 's|^(## .*) \{#(opt-[^}]+)\}$|<a id="\2"></a>\n\n\1|' "$out"
                 '';
             })
-          else doc.optionsCommonMark;
+          else withSourceLinks doc;
         json = doc.optionsJSON;
         adoc = doc.optionsAsciiDoc;
       });
@@ -237,54 +281,52 @@ in {
         lib.nameValuePair "(${type.short})"
         "${perTypeDocs.${type.full}.json}/share/doc/nixos/options.json"
     );
-    non-referential-inputs =
-      lib.filterAttrs
-      (
+    resolvedInputs = self.inputs;
+    hasBook = input: input ? idr.optionDocs.${system} && input ? packages.${system}.idr-docs;
+    # Input manuals by their path under manuals/ in the documentation package.
+    inputManuals =
+      lib.concatMapAttrs (
         name: input:
-          !(builtins.elem name ["self"])
-          && self.narHash != input.narHash
+          lib.optionalAttrs (hasBook input) {
+            "${name}/book" = "${input.packages.${system}.idr-docs}/html";
+          }
+          // lib.optionalAttrs (input ? lib.nixosSystem) {
+            "${name}/nixpkgs" = "${input.htmlDocs.nixpkgsManual.${system}}/share/doc/nixpkgs";
+            "${name}/nixos" = "${
+              input.htmlDocs.nixosManual.${
+                system
+              }
+                or (input.lib.nixosSystem {
+                inherit system;
+                modules = [];
+              }).config.system.build.manual.manualHTML
+            }/share/doc/nixos";
+          }
       )
-      inputs;
+      resolvedInputs;
     inputs-doc = let
-      # Keep link strings lazy until they can be scheduled together. flatten
-      # would force each string while checking whether it is another list.
+      manual = path: page: "../../manuals/${path}/${page}";
       links = lib.concatLists (lib.mapAttrsToList (
           name: input:
-            (lib.optional
-              (input ? packages.${system}.idr-mk-docs)
-              "- [${name}](${input.packages.${system}.idr-mk-docs}/html/index.html)")
-            ++ (
-              lib.optional
-              (input ? lib.nixosSystem)
-              (let
-                nixpkgsManual = "[nixpkgs manual](${input.htmlDocs.nixpkgsManual.${system}}/share/doc/nixpkgs/index.html)";
-                nixosManualPackage =
-                  input.htmlDocs.nixosManual.${
-                    system
-                  }
-                      or (input.lib.nixosSystem {
-                    inherit system;
-                    modules = [];
-                  }).config.system.build.manual.manualHTML;
-                nixosManual = "[nixos manual](${nixosManualPackage}/share/doc/nixos/index.html)";
-              in "- ${name}: ${nixpkgsManual}, ${nixosManual}.")
-            )
+            lib.optional (hasBook input) "- [${name}](${manual "${name}/book" "index.html"})"
+            ++ lib.optional (input ? lib.nixosSystem) (lib.concatStringsSep ", " [
+              "- ${name}: [nixpkgs manual](${manual "${name}/nixpkgs" "index.html"})"
+              "[nixpkgs options](${manual "${name}/nixpkgs" "index.html#sec-config-options-reference"})"
+              "[nixos manual](${manual "${name}/nixos" "index.html"})"
+              "[nixos options](${manual "${name}/nixos" "options.html"})."
+            ])
         )
-        non-referential-inputs);
+        resolvedInputs);
     in
-      parallel links (pkgs.writeText "inputs.md" ''
+      pkgs.writeText "inputs.md" ''
         # Inputs
         ${lib.concatStringsSep "\n" links}
-      '');
+      '';
     input-json-docs =
       lib.concatMapAttrs
       (name: input: let
-        search-input = input ? packages.${system}.idr-nix-search-tv-config;
-        idr-input = search-input || input ? packages.${system}.idr-mk-docs;
-        optionData =
-          if search-input
-          then input.packages.${system}.idr-nix-search-tv-config
-          else input.packages.${system}.idr-mk-docs;
+        optionData = input.idr.optionDocs.${system} or null;
+        idr-input = optionData != null;
         nixpkgs-input = input ? lib.nixosSystem;
         other-input = !(idr-input || nixpkgs-input);
       in
@@ -295,31 +337,7 @@ in {
         })
         // (lib.optionalAttrs nixpkgs-input {
           ${name} = {
-            json-docs = {
-              "(nixos)" =
-                (pkgs.nixosOptionsDoc {
-                  warningsAreErrors = false;
-                  transformOptions = relativeDeclarations input;
-                  options =
-                    (input.lib.nixosSystem {
-                      inherit system;
-                      modules = [
-                        ({
-                          config,
-                          lib,
-                          ...
-                        }: {
-                          config._module.check = false;
-                          config.system.stateVersion = config.system.nixos.release;
-                          options._module.args = lib.mkOption {
-                            internal = true;
-                          };
-                        })
-                      ];
-                    }).options;
-                }).optionsJSON
-                + "/share/doc/nixos/options.json";
-            };
+            json-docs."(nixos)" = pkgs.callPackage ./nixos-options.nix {} input + "/share/doc/nixos/options.json";
             input-json-docs = {};
           };
         })
@@ -364,12 +382,12 @@ in {
             input-json-docs = {};
           };
         }))
-      non-referential-inputs;
+      resolvedInputs;
 
-    # Dependency manuals can evaluate alongside the project's option Markdown.
+    # Option Markdown for each module class can evaluate together.
     idr-generate-docs =
       parallel
-      ((map toString (builtins.attrValues docs)) ++ [(toString inputs-doc)])
+      (map toString (builtins.attrValues docs))
       (pkgs.writeShellScriptBin "idr-generate-docs" ''
         set -e
         mkdir -p docs/generated
@@ -405,8 +423,15 @@ in {
         internal = true;
         readOnly = true;
         type = types.raw;
-        description = "Shared option JSON for documentation and option search.";
-        default = {inherit json-docs input-json-docs;};
+        description = "Shared option JSON for documentation, option search, and projects that use this one as an input.";
+        default = {
+          inherit json-docs input-json-docs;
+          # Option search and other projects use this data without building the book.
+          package = pkgs.callPackage ./option-docs.nix {
+            inherit system json-docs input-json-docs;
+            project = self;
+          };
+        };
       };
       enable = mkOption {
         description = ''
@@ -426,18 +451,9 @@ in {
       };
       mdbook.package = mkOption {
         type = types.package;
-        default = pkgs.mdbook.overrideAttrs {
-          # Includes the fix for links to README chapters (mdBook #3244).
-          src = pkgs.fetchFromGitHub {
-            owner = "rust-lang";
-            repo = "mdBook";
-            rev = "b60b3ee736a327305ecdefd5768b42d95eb05b56";
-            hash = "sha256-1kocaY+cdWRaaj3sfpjwjEM7LZpRPtpBFvT/UrLj4r4=";
-          };
-          cargoHash = "sha256-TQuLHe3q1iUy1calH8FoFzk/4VnR9vVVs/Xf5iQ92vI=";
-        };
-        defaultText = literalMD "`pkgs.mdbook` with the fix for links to README chapters";
-        description = "mdBook package used to build the documentation and in the development shell.";
+        default = top.self.packages.${system}.mdbook;
+        defaultText = literalExpression "inputs.idr.packages.\${system}.mdbook";
+        description = "mdBook package used to build the documentation and in the development shell. IDR's default includes fixes ahead of a Nixpkgs release.";
       };
       nixdoc = {
         package = mkOption {
@@ -571,7 +587,9 @@ in {
           mdbook = cfg.mdbook.package;
           src = self;
           inherit (cfg) assets;
-          inherit idr-generate-docs json-docs input-json-docs;
+          inherit idr-generate-docs json-docs input-json-docs sourceRoots;
+          # Manual derivations can evaluate together.
+          inputManuals = parallel (builtins.attrValues inputManuals) inputManuals;
         };
       };
     };
@@ -581,35 +599,38 @@ in {
         mdbookPackage = cfg.mdbook.package;
         nixdocPackage = cfg.nixdoc.package;
       };
-
-      packages = {
-        inherit idr-generate-docs;
-        idr-mk-docs =
-          cfg.mk-docs.overrideAttrs
-          (prevAttrs: {
-            passthru = prevAttrs.passthru // perTypeDocs;
-          });
-        idr-open-docs = pkgs.writeShellScriptBin "idr-open-docs" ''
-          # Finds first executable browser in a colon-separated list.
-          # (see how xdg-open defines BROWSER)
-          browser="$(
-            IFS=: ; for b in $BROWSER; do
-              [ -x "$(type -P "$b" || true)" ] && echo "$b" && break
-            done
-          )"
-          if [ -z "$browser" ]; then
-            browser="$(type -P ${
+      # Launchers in the development shell build these on first use.
+      idr.devshell.passthru.tools = {
+        mdbook = lib.getBin cfg.mdbook.package;
+        nixdoc = lib.getBin cfg.nixdoc.package;
+      };
+      packages.idr-docs = cfg.mk-docs.overrideAttrs (prevAttrs: {
+        passthru = prevAttrs.passthru // perTypeDocs;
+      });
+      apps.idr-docs = {
+        type = "app";
+        meta.description = "Open the project documentation in a browser";
+        program = toString (pkgs.writers.writeNu "idr-open-docs" ''
+          # BROWSER lists browsers separated by colons, as for xdg-open.
+          let browser = $env.BROWSER? | default "" | split row ":"
+            | append ${
             if pkgs.stdenv.hostPlatform.isDarwin
             then "open"
             else "xdg-open"
-          } || true)"
-            if [ ! -x "$browser" ]; then
-              browser="${pkgs.w3m-nographics}/bin/w3m"
-            fi
-          fi
-          exec "$browser" ''${BROWSER_ARGS:-} ${config.packages.idr-mk-docs}/html/index.html
-        '';
+          }
+            | where {|browser| which $browser | is-not-empty }
+            | get -o 0
+            | default "${pkgs.w3m-nographics}/bin/w3m"
+          let arguments = $env.BROWSER_ARGS? | default "" | split row " " | where {|argument| $argument != "" }
+          exec $browser ...$arguments ${config.packages.idr-docs}/html/index.html
+        '');
       };
     };
   });
+
+  # Marks inputs built with IDR. Probing an input's packages for this instead
+  # can evaluate unrelated outputs, such as microvm's NixOS systems.
+  config.flake.idr.optionDocs =
+    lib.genAttrs config.systems (system:
+      withSystem system ({config, ...}: config.idr.documentation.optionDocs.package));
 }

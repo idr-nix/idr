@@ -49,9 +49,9 @@ def usable [state: string output: string] {
   $target != "" and ($output | path exists) and ($output | path expand) == $target
 }
 
-def restore [state: string output: string request: string] {
+def restore [state: string output: string request: string previous: bool] {
   let target = read-state ($state | path join "target")
-  if (read-state ($state | path join "completed")) == $request and $target != "" and ($target | path exists) {
+  if ($previous or (read-state ($state | path join "completed")) == $request) and $target != "" and ($target | path exists) {
     root $output $target
     true
   } else {
@@ -86,19 +86,22 @@ def cancel [state: string] {
   error make {msg: $"Could not stop the previous build; see ($state | path join 'build.log')"}
 }
 
-def start [kind: string] {
+def register [kind: string] {
   let paths = paths $kind
   let state = $paths.state
   let job = open $env.IDR_BACKGROUND_BUILDS | get $kind
   let request = $job | transpose key value | sort-by key | reduce --fold {} {|item, result| $result | insert $item.key $item.value } | to json --raw
   let previous = read-state ($state | path join "request")
-  root ($state | path join "source") $job.source
+  let source = $state | path join "source"
+  if not ($source | path exists) or ($source | path expand) != $job.source {
+    root $source $job.source
+  }
   write-state ($state | path join "request") $request
   rm --force ($state | path join "error")
   if not (available $state) {
     if $previous == $request or not (cancel $state) { return }
   }
-  if (restore $state $paths.output $request) {
+  if (restore $state $paths.output $request false) {
     if not ($job.generateDocs? | default false) or ($env.PRJ_ROOT | path join "docs/generated" | path type) == "dir" { return }
   }
   spawn $state $kind
@@ -151,7 +154,9 @@ def --env worker [kind: string] {
     let digest = checked env --default-signal=TERM nix hash path $job.source
     let reference = $"path:($job.source)?narHash=($digest | url encode)"
     let result = $state | path join "result"
-    ^env --default-signal=TERM nix build --no-write-lock-file --out-link $result $"($reference)#($job.attribute)"
+    # Evaluation reads the job's environment variables only when one is set.
+    let impure = $job.environment? | default [] | any {|name| ($env | get -o $name | default "") != "" }
+    ^env --default-signal=TERM nix build ...(if $impure { [--impure] } else { [] }) --no-write-lock-file --out-link $result $"($reference)#($job.attribute)"
     if $env.LAST_EXIT_CODE != 0 { error make {msg: $"($kind) build failed"} }
     let generated = $state | path join "generated"
     rm --recursive --force $generated
@@ -171,13 +176,16 @@ def --env worker [kind: string] {
   }
 }
 
-def status [kind: string previous: bool] {
+def status [kind: string previous: bool pin: string] {
   let paths = paths $kind
   let state = $paths.state
   let request = read-state ($state | path join "request")
   if $request == "" { error make {msg: $"($kind) is disabled in the current shell"} }
-  if (usable $state $paths.output) and ($previous or (read-state ($state | path join "completed")) == $request) { return "ready" }
-  if (restore $state $paths.output $request) { return "ready" }
+  let ready = (usable $state $paths.output) and ($previous or (read-state ($state | path join "completed")) == $request)
+  if $ready or (restore $state $paths.output $request $previous) {
+    if $pin != "" { root $pin (read-state ($state | path join "target")) }
+    return "ready"
+  }
   if (read-state ($state | path join "error")) == $request {
     error make {msg: $"($kind) build failed; see ($state | path join 'build.log')"}
   }
@@ -185,12 +193,29 @@ def status [kind: string previous: bool] {
   "pending"
 }
 
-def wait-for [kind: string --previous] {
+# Registers a job whose state was removed after shell entry.
+def ensure-registered [state: string kind: string] {
+  if not ($state | path join "request" | path exists) and $kind in (open $env.IDR_BACKGROUND_BUILDS | columns) {
+    locked $state _register-request $kind | ignore
+  }
+}
+
+def wait-for [kind: string --previous --pin: string] {
   let state = (paths $kind).state
-  if not ($state | path join "request" | path exists) { locked $state _start $kind | ignore }
+  ensure-registered $state $kind
   loop {
-    if (locked $state _status $kind (if $previous { "previous" } else { "current" })) == "ready" { return }
+    if (locked $state _status $kind (if $previous { "previous" } else { "current" }) ($pin | default "")) == "ready" { return }
     sleep 100ms
+  }
+}
+
+def reap-search-roots [readers: string] {
+  if not ($readers | path exists) { return }
+  for reader in (ls --all $readers | where type == "dir" | get name) {
+    let pid = $reader | path basename | parse --regex '^(?<pid>[1-9][0-9]*)\.[A-Za-z0-9]+$' | get -o 0.pid
+    if $pid != null and (^kill -0 $pid | complete).exit_code != 0 {
+      rm --recursive --force $reader
+    }
   }
 }
 
@@ -200,16 +225,20 @@ def main [action: string ...arguments: string] {
   match $action {
     start => { exec flock --close ($state | path join "control.lock") $nu.current-exe -n --no-std-lib --no-history $script_path _start-all }
     _start-all => {
-      let jobs = open $env.IDR_BACKGROUND_BUILDS | columns
+      reap-search-roots ($state | path dirname | path join "search-readers")
+      let jobs = open $env.IDR_BACKGROUND_BUILDS
+      let names = $jobs | columns
       for path in (ls --all $state | get name) {
         let kind = $path | path basename
-        if ($path | path type) == "dir" and ($path | path join "request" | path exists) and $kind not-in $jobs {
+        if ($path | path type) == "dir" and ($path | path join "request" | path exists) and $kind not-in $names {
           locked $path _disable $kind | ignore
         }
       }
-      $jobs | par-each {|kind| locked (paths $kind).state _start $kind } | collect | ignore
+      $names | par-each {|kind|
+        locked (paths $kind).state _register-request $kind
+      } | collect | ignore
     }
-    _start => { start $arguments.0 }
+    _register-request => { register $arguments.0 }
     _disable => { disable $arguments.0 }
     _worker => { worker $arguments.0 }
     _register => {
@@ -224,24 +253,34 @@ def main [action: string ...arguments: string] {
         write-state ($directory | path join "error") $arguments.1
       }
     }
-    _status => { status $arguments.0 ($arguments.1 == "previous") }
+    _status => { status $arguments.0 ($arguments.1 == "previous") $arguments.2 }
+    catalog => {
+      wait-for $arguments.0 --previous=($arguments.1 == "previous") --pin $arguments.2
+    }
     ready => { wait-for $arguments.0 --previous }
     wait => {
       let jobs = if ($arguments | is-empty) { open $env.IDR_BACKGROUND_BUILDS | columns } else { $arguments }
       for kind in $jobs { wait-for $kind }
     }
     generate => {
-      loop {
-        wait-for documentation
-        if (locked (paths documentation).state _generate) == "done" { return }
-      }
+      checked test -w $env.PRJ_ROOT | ignore
+      let state = (paths documentation).state
+      ensure-registered $state documentation
+      while (locked $state _regenerate) == "publishing" { sleep 100ms }
+      wait-for documentation
     }
-    _generate => {
-      let paths = paths documentation
-      if (usable $paths.state $paths.output) and (read-state ($paths.state | path join "completed")) == (read-state ($paths.state | path join "request")) {
-        cd $env.PRJ_ROOT
-        checked env --default-signal=TERM ($paths.output | path join "bin/idr-generate-docs") | ignore
-        "done"
+    _regenerate => {
+      let state = (paths documentation).state
+      let request = read-state ($state | path join "request")
+      if $request == "" {
+        error make {msg: "Documentation generation is disabled in the current shell."}
+      }
+      if (available $state) {
+        rm --force ($state | path join "error")
+        spawn $state documentation
+      } else if (read-state ($state | path join "completed")) == $request {
+        # The worker just published and is about to release its lock.
+        "publishing"
       }
     }
     _ => { error make {msg: $"Unknown background build action: ($action)"} }

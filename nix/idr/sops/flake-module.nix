@@ -87,10 +87,6 @@ in {
     pkgs,
     ...
   }: {
-    packages = lib.optionalAttrs (args.config.idr.sops.creation_rules != []) {
-      idr-sops-config = config.idr.files.".sops.yaml".content;
-    };
-
     devshells.default = {
       devshell.startup.idr-sops-write-rotation-metadata = {
         deps = ["idr-write-files"];
@@ -127,13 +123,7 @@ in {
 
     idr.files.".sops.yaml" = lib.mkIf (builtins.length args.config.idr.sops.creation_rules > 0) {
       copy = true;
-      content = pkgs.writers.writeYAML ".sops.yaml" (args.config.idr.sops
-        // {
-          creation_rules =
-            builtins.map
-            (item: item.rule)
-            (lib.sort (a: b: a.priority > b.priority) args.config.idr.sops.creation_rules);
-        });
+      content = pkgs.writers.writeYAML ".sops.yaml" args.config.flake.idr.sops;
       postWrite = ''
         nu -n --no-std-lib --no-history ${scripts}/idr-sops-updatekeys.nu
       '';
@@ -142,6 +132,20 @@ in {
 
   config = {
     flake.modules.devshell.idr = lib.modules.importApply ./devshell.nix top;
+
+    # The project's SOPS policy as written to .sops.yaml, or null without
+    # creation rules. Machines and idr-rotate-keys read it without building a file.
+    flake.idr.sops =
+      if config.idr.sops.creation_rules == []
+      then null
+      else
+        config.idr.sops
+        // {
+          creation_rules =
+            builtins.map
+            (item: item.rule)
+            (lib.sort (a: b: a.priority > b.priority) config.idr.sops.creation_rules);
+        };
 
     idr.roleDirs = ["nix/role"];
     idr.machineDirs = ["nix/machine"];

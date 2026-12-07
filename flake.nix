@@ -38,8 +38,9 @@
 
           Build the book with nixpkgs' mdBook and verify that links to README
           chapters and their headings reach the rendered pages. Once verified,
-          remove the mdBook source override in
-          nix/idr/documentation/flake-module.nix and this reminder.
+          remove nix/idr/documentation/mdbook.nix, its idr.packages entry in flake.nix,
+          the mdbook.package default in nix/idr/documentation/flake-module.nix,
+          and this reminder.
         '';
         lastReviewedAt = 1796410760; # 2026-12-04 UTC
         reviewIntervalSec = 90 * 24 * 60 * 60;
@@ -87,6 +88,13 @@
         ...
       }: {
         idr.documentation.assets = ["LICENSE" "nix/ipsec/checks/failover.nix"];
+        # Projects build their documentation with this mdBook by default.
+        idr.packages.mdbook = {
+          package = pkgs.callPackage ./nix/idr/documentation/mdbook.nix {};
+          update = pkgs.writers.writeNu "update-mdbook" ''
+            exec ${lib.getExe pkgs.nix-update} --flake mdbook --version=branch
+          '';
+        };
         idr.documentation.nixdoc.libs = [
           {
             path = "${self}/nix/lib/lib.nix";
