@@ -1,0 +1,314 @@
+## niks3 binary caches
+
+Run [niks3](https://github.com/Mic92/niks3) as a workload on the
+[IDR service mesh](../mesh/README.md): a Nix binary cache that keeps its files
+in an S3 bucket and its index in PostgreSQL.
+
+Import `modules.service.niks3` into a modular service. Write the flags of
+`niks3-server`, as its `--help` and niks3's documentation describe them, under
+`idr.niks3.settings`. The server listens on port 5751 of its mesh namespace.
+
+### A cache
+
+The `cache` role serves `cache.example.com` through an
+[Envoy ingress](../envoy/README.md#gateways), and reaches its database and its
+bucket as mesh peers. Give it an empty PostgreSQL database that its user owns,
+and a bucket.
+
+```nix
+# nix/role/cache/nixos-module.nix
+top: {config, lib, ...}: let
+  inherit (lib.importJSON ./meta.json) id;
+  roleName = "cache-${id}";
+  cfg = config.idr.roles.${roleName};
+  ingressId = (lib.importJSON ../ingress/meta.json).id;
+  postgresId = (lib.importJSON ../postgres/meta.json).id;
+  objectsId = (lib.importJSON ../objects/meta.json).id;
+in {
+  key = toString ./nixos-module.nix;
+  options.idr.roles.${roleName} = {
+    enable = lib.mkEnableOption "the binary cache";
+    collectGarbage = lib.mkEnableOption "the cache's garbage collection on this machine";
+  };
+
+  config = lib.mkIf cfg.enable {
+    system.services.cache = {
+      imports = [top.inputs.idr.modules.service.niks3];
+      idr.mesh.id = id;
+      idr.mesh.peers.${postgresId} = {
+        psk = {sopsFile = ./cache.enc.json; key = "postgres-psk";};
+        names = ["postgres.internal.example.com"];
+      };
+      idr.mesh.peers.${objectsId} = {
+        psk = {sopsFile = ./cache.enc.json; key = "objects-psk";};
+        names = ["objects.internal.example.com"];
+      };
+      idr.envoy.gateways.public = {
+        id = ingressId;
+        psk = {sopsFile = ./cache.enc.json; key = "ingress-psk";};
+      };
+
+      idr.niks3 = {
+        ingress.gateways = ["public"];
+        # Everyone who reaches the cache reads it.
+        public = true;
+        gc.enable = cfg.collectGarbage;
+        databasePassword = {sopsFile = ./cache.enc.json; key = "database-password";};
+        signingKeys."cache.example.com-1" = {sopsFile = ./cache.enc.json; key = "signing-key";};
+        settings = {
+          server-url = "https://cache.example.com";
+          cache-url = "https://cache.example.com";
+          enable-read-proxy = true;
+          db = "postgresql://cache@postgres.internal.example.com/cache?sslmode=verify-full";
+          s3-endpoint = "objects.internal.example.com:443";
+          s3-public-url = "https://objects.example.com";
+          s3-bucket = "cache";
+          s3-access-key = "cache";
+          s3-secret-key-path = {sopsFile = ./cache.enc.json; key = "s3-secret";};
+          api-token-path = {sopsFile = ./cache.enc.json; key = "api-token";};
+        };
+      };
+    };
+  };
+}
+```
+
+Each machine, such as `cache-1`, sets `idr.roles."cache-<id>".enable = true`.
+The ingress role imports
+`top.self.nixosConfigurations.cache-1.config.system.services.cache.idr.envoy.gateways.public.module`.
+
+`cache.enc.json` holds, besides the PSKs:
+
+| Key | Value |
+|---|---|
+| `database-password` | The password of the database user `cache` |
+| `s3-secret` | The secret key of the S3 access key |
+| `api-token` | A random token with every permission, of at least 36 characters: for example the 64 of `openssl rand -hex 32` |
+| `signing-key` | The part after the colon of `nix key generate-secret --key-name cache.example.com-1` |
+
+### Settings
+
+A setting is a flag, named without its leading dashes. A list repeats the
+flag, and `null` leaves it out. A flag that names a file also takes a
+[secret](../secrets/README.md#secrets-in-module-options), as above, or a Nix
+path for a public file such as a CA. A changed secret restarts the server.
+
+IDR sets `http-addr` from `idr.niks3.port`, and `oidc-config` when
+`idr.niks3.oidc` names a provider.
+
+Clients upload to S3 themselves, with URLs that the server signs for
+`s3-public-url`: publishers must reach that address. With `enable-read-proxy`
+the server also serves the files, so the bucket stays private. Without it,
+set `cache-url` to the address that serves the bucket to Nix.
+
+### The ingress
+
+`idr.niks3.ingress.gateways` names the [gateways](../envoy/README.md#gateways)
+that serve the cache under the host of `server-url`. Only they reach the
+server's port. Through them, the server's health, readiness and metrics
+endpoints answer 404, and so does `/api/cache-stats`, where niks3 shows the
+cache's statistics without a token, unless `idr.niks3.ingress.publishStats`
+is set.
+
+### Who may read and write
+
+The API token has every permission. `idr.niks3.oidc` is niks3's OIDC
+configuration file, with upstream's field names: each provider's rules grant
+`read`, `write` or `admin` to the tokens whose claims match. A rule's
+`bound_claims` names claims of the token, each with the values, or glob
+patterns, of which one must match; a claim with a list, as `groups`, matches
+when one of its values does.
+
+The server fetches each issuer's keys. With `jwks_url`, the address of those
+keys, it asks when a token arrives and starts without the issuer. It reaches
+an issuer outside the mesh through an [egress](../envoy/README.md#gateways),
+and one that its ingress serves, as `auth.example.com` below, through the
+ingress:
+
+```nix
+# nix/role/cache/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
+system.services.cache.idr.mesh.peers.${ingressId}.names = ["auth.example.com"];
+```
+
+In the ingress role, add
+`idr.mesh.peers."<cache mesh id>".inbound = [{proto = "tcp"; port = 443;}];`
+to `system.services.ingress`.
+
+The read proxy serves everyone who reaches the cache until a rule grants
+`read`. From then on it asks every reader for a token, which Nix sends as the
+password of the cache's host in its
+[netrc file](https://nix.dev/manual/nix/latest/command-ref/conf-file.html#conf-netrc-file),
+and a token with any of the three permissions reads. `idr.niks3.public` says
+which of the two is meant.
+
+### Read the cache
+
+A machine reads the cache as any Nix substituter, with the public key of the
+cache's signing key, which `nix key convert-secret-to-public` prints:
+
+```nix
+# nix/role/workstation/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
+nix.settings = {
+  extra-substituters = ["https://cache.example.com"];
+  extra-trusted-public-keys = ["cache.example.com-1:<base64-public-key>"];
+  # For a cache that asks its readers for a token.
+  netrc-file = "/home/alice/.config/nix/netrc";
+};
+```
+
+On a machine without NixOS, the same settings go into the `nix.conf` of the
+Nix that downloads: the daemon's, on a multi-user installation.
+
+### Log in to read
+
+A developer gets the token by logging in at the OpenID Connect issuer with
+[`idr-oidc-login`](../oidc-tokens/README.md#log-in-as-a-developer), in a
+browser:
+
+```sh
+idr-oidc-login --issuer https://auth.example.com --client-id cache --scope groups --host cache.example.com
+```
+
+The command writes the issuer's ID token, as the password of the cache's
+host, to `~/.config/nix/netrc`, or to the file that `--netrc-file` names.
+
+The login lasts as long as the issuer makes the client's ID tokens; log in
+again after that. The issuer has a public client with the command's redirect
+URI, here in [Authelia](../authelia/README.md#openid-connect-and-agentgateway).
+It puts the user's groups into the ID token, which the command asks for with
+`--scope groups`, and makes the client's ID tokens last eight hours instead
+of one:
+
+```nix
+# nix/role/auth/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
+system.services.auth.idr.authelia.settings.identity_providers.oidc = {
+  claims_policies.cache.id_token = ["groups"];
+  lifespans.custom.cache.id_token = "8 hours";
+  clients = [{
+    client_id = "cache";
+    public = true;
+    claims_policy = "cache";
+    lifespan = "cache";
+    redirect_uris = ["http://127.0.0.1:18581/callback"];
+    scopes = ["openid" "groups"];
+    require_pkce = true;
+    pkce_challenge_method = "S256";
+    token_endpoint_auth_method = "none";
+  }];
+};
+```
+
+A NixOS machine keeps such a login itself, with
+[a user's token](../oidc-tokens/README.md#a-users-token-on-a-machine) of the
+client `cache`: the user confirms the machine once, and its netrc file has
+the `$ID_TOKEN` of each renewal. The client then also has the scopes that
+that guide shows, its refresh tokens a lifespan in
+`lifespans.custom.cache.refresh_token` for as long as the machine may be off,
+and, to keep the browser login, the `grant_types`
+`["authorization_code" "urn:ietf:params:oauth:grant-type:device_code" "refresh_token"]`.
+
+The cache, which is not `public`, takes the client's ID as the audience of its
+tokens, and grants by group. With [LDAP](../ldap/README.md) behind Authelia,
+these are the `groups` of the [team input](../../docs/team-input.md):
+
+```nix
+# nix/role/cache/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
+system.services.cache.idr.niks3.oidc.providers.team = {
+  issuer = "https://auth.example.com";
+  jwks_url = "https://auth.example.com/jwks.json";
+  audience = "cache";
+  rules = [
+    {bound_claims.groups = ["cache-readers"]; scopes = ["read"];}
+    {bound_claims.groups = ["cache-writers"]; scopes = ["read" "write"];}
+  ];
+};
+```
+
+### Garbage collection
+
+With `gc.enable`, a daily timer runs `niks3 gc` against the machine's own
+server. `gc.schedule` sets another time, and `gc.settings` the flags of
+`niks3 gc`, such as `older-than = "168h"` in place of 30 days.
+`systemctl start cache-gc.service` collects at once.
+
+### Several machines
+
+Enable the role on several machines to run the cache on each: they share the
+mesh ID, the database, the bucket and the secrets. Collect garbage on one of
+them. With [rolling restarts](../mesh/README.md#health-checks-and-rolling-restarts),
+which use the server's readiness, a deployment or a changed secret restarts
+the machines' servers one at a time:
+
+```nix
+system.services.cache.idr.mesh.rolling.enable = true;
+```
+
+niks3 knows one API token. A deployment that changes it reaches the machines
+one after another, and until it has reached them all, each server refuses the
+token that the others have. Uploads that carry the token stay in their queue
+until then.
+
+### Upload what a machine builds
+
+Import `modules.nixos.niks3-upload` on a machine that builds. Its Nix daemon
+then queues the outputs of every build, and a worker uploads them. Builds do
+not wait for the uploads.
+
+```nix
+# nix/role/builder/nixos-module.nix
+top: {config, lib, ...}: let
+  roleName = "builder-${(lib.importJSON ./meta.json).id}";
+  cfg = config.idr.roles.${roleName};
+in {
+  key = toString ./nixos-module.nix;
+  imports = with top.inputs.idr.modules.nixos; [niks3-upload oidc-tokens];
+  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the builder role";
+
+  config = lib.mkIf cfg.enable {
+    # The machine is a client of its own at the issuer.
+    idr.oidc-tokens.builder = {
+      issuer = "https://auth.example.com";
+      clientId = "builder";
+      clientSecret = {sopsFile = ./builder.enc.json; key = "client-secret";};
+      files.token.template = "$ACCESS_TOKEN";
+    };
+    idr.niks3-upload.targets.cache = {
+      derivationPattern = "-project-[^/]+[.]drv$";
+      settings = {
+        server-url = "https://cache.example.com";
+        auth-token-path = config.idr.oidc-tokens.builder.files.token;
+      };
+    };
+  };
+}
+```
+
+A target uploads to one cache. Its `settings` are the flags of
+`niks3-hook serve`, given as the server's are. `derivationPattern` selects builds by the path of their
+derivation; without it, the target uploads every build. The module sets the
+daemon's `post-build-hook`: list other hooks in `beforeHooks` and
+`afterHooks`.
+
+The builder uploads with a [token of its own](../oidc-tokens/README.md#a-machines-token),
+which it gets from the issuer as the client `builder`, registered there as
+that guide shows, with the audience `cache`. The worker reads the token's
+file again while it runs. The cache grants the client uploads and nothing
+more, beside the rules for its [readers](#log-in-to-read) if it has them:
+
+```nix
+# nix/role/cache/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
+system.services.cache.idr.niks3.oidc.providers.team = {
+  issuer = "https://auth.example.com";
+  jwks_url = "https://auth.example.com/jwks.json";
+  audience = "cache";
+  rules = [{bound_claims.client_id = ["builder"]; scopes = ["write"];}];
+};
+```
+
+`auth-token-path` also takes another secret: the cache's API token, with
+which the builder could also delete from the cache.
+
+The queue is in `/var/lib/private/idr-niks3-upload-<target>`, which the
+module keeps over the [root reset](../preset/README.md#persistent-data) of
+the default machine. It keeps the outputs that wait in it from the garbage
+collector until they are uploaded.

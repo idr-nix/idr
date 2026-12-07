@@ -1,0 +1,445 @@
+top: {lib, ...}: {
+  perSystem = {pkgs, ...}: {
+    checks.niks3-mesh = pkgs.testers.runNixOSTest ({
+      config,
+      autheliaFixture,
+      meshFixture,
+      ...
+    }: let
+      inherit (config.node) pkgs;
+      inherit (autheliaFixture) autheliaId fixtures hosts ingressId psk;
+      cacheId = "777777777777";
+      storeId = "888888888888";
+      storePort = 9000;
+      cacheURL = "https://cache.example.test";
+      storeURL = "http://objects.example.test:${toString storePort}";
+      accessKey = "public-fixture-access-key";
+      storageKey = "public-fixture-storage-secret";
+      adminToken = "public-fixture-cache-admin-token-for-the-mesh-test";
+      # libpq's password file escapes `:` and `\`.
+      dbPassword = "public-fixture:database\\password";
+      signingKey = pkgs.runCommand "niks3-test-key" {nativeBuildInputs = [pkgs.nix];} ''
+        mkdir -p "$out"
+        nix --extra-experimental-features nix-command key generate-secret --key-name niks3-mesh-test-1 > "$out/secret"
+        nix --extra-experimental-features nix-command key convert-secret-to-public < "$out/secret" > "$out/public"
+        cut -d: -f2- "$out/secret" | tr -d '\n' > "$out/key"
+      '';
+      member = collects: {
+        imports = [top.self.modules.service.niks3];
+        idr.mesh = {
+          id = cacheId;
+          rolling = {
+            enable = true;
+            drainSeconds = 4;
+            admissionTimeoutSeconds = 60;
+          };
+          healthChecks.ready = {
+            intervalSeconds = 1;
+            successThreshold = 1;
+          };
+          peers.${storeId}.psk = meshFixture.secret "psk";
+          # The server reaches the issuer through the ingress.
+          peers.${ingressId}.names = ["auth.example.test"];
+        };
+        idr.envoy.gateways.public = {
+          id = ingressId;
+          inherit psk;
+        };
+        idr.niks3 = {
+          ingress.gateways = ["public"];
+          gc.enable = collects;
+          databasePassword = meshFixture.secret "database-password";
+          signingKeys.niks3-mesh-test-1 = meshFixture.secret "signing-key";
+          settings = {
+            server-url = cacheURL;
+            cache-url = cacheURL;
+            enable-read-proxy = true;
+            db = "host=/run/postgresql dbname=cache user=cache sslmode=disable";
+            s3-endpoint = "${storeId}.mesh:${toString storePort}";
+            s3-public-url = storeURL;
+            s3-bucket = "mesh-cache";
+            s3-access-key = accessKey;
+            s3-secret-key-path = meshFixture.secret "storage-key";
+            s3-use-ssl = false;
+            s3-bucket-lookup = "path";
+            s3-region = "us-east-1";
+            api-token-path = meshFixture.secret "cache-token";
+          };
+          # The issuer puts its users' groups into their tokens, and a group
+          # may read.
+          oidc.providers.team = {
+            issuer = "https://auth.example.test";
+            jwks_url = "https://auth.example.test/jwks.json";
+            audience = "cache";
+            ca_file = meshFixture.secret "issuer-ca";
+            rules = [
+              {
+                bound_claims.groups = ["admins"];
+                scopes = ["read"];
+              }
+              {
+                bound_claims.client_id = ["builder"];
+                scopes = ["write"];
+              }
+            ];
+          };
+        };
+        systemd.service.wantedBy = lib.mkOverride 900 [];
+      };
+    in {
+      imports = [(lib.modules.importApply ../../authelia/checks/fixture.nix {inherit top;})];
+      name = "niks3-mesh";
+      nodeDefaults.virtualisation.memorySize = lib.mkForce 3072;
+      defaults = {
+        security.pki.certificateFiles = ["${fixtures}/ca.pem"];
+        networking.extraHosts = "${hosts.alpha} cache.example.test objects.example.test";
+        environment.systemPackages = [pkgs.awscli2];
+        nix.settings.experimental-features = ["nix-command"];
+        systemd.tmpfiles.rules = [
+          "C /run/mesh-test-secrets/cache-token 0400 root root - ${pkgs.writeText "cache-token" adminToken}"
+        ];
+      };
+
+      nodes.alpha = {
+        config,
+        nodes,
+        ...
+      }: {
+        services.postgresql = {
+          enable = true;
+          ensureDatabases = ["cache"];
+          ensureUsers = [
+            {
+              name = "cache";
+              ensureDBOwnership = true;
+            }
+          ];
+          authentication = lib.mkOverride 10 ''
+            local cache cache scram-sha-256
+            local all postgres peer
+          '';
+        };
+        systemd.tmpfiles.rules = [
+          "C /run/mesh-test-secrets/database-password 0400 root root - ${pkgs.writeText "database-password" dbPassword}"
+          "C /run/mesh-test-secrets/storage-key 0400 root root - ${pkgs.writeText "storage-key" storageKey}"
+          "C /run/mesh-test-secrets/signing-key 0400 root root - ${signingKey}/key"
+          "C /run/mesh-test-secrets/issuer-ca 0400 root root - ${fixtures}/ca.pem"
+        ];
+        system.services.ingress = autheliaFixture.ingress [
+          config.system.services.cache.idr.envoy.gateways.public.module
+          nodes.beta.system.services.auth.idr.envoy.gateways.public.module
+          {
+            idr.mesh.peers.${cacheId}.inbound = [
+              {
+                proto = "tcp";
+                port = 443;
+              }
+            ];
+          }
+        ];
+        system.services.objects = {
+          imports = [top.self.modules.service.mesh];
+          idr.mesh = {
+            id = storeId;
+            publish = [
+              {
+                proto = "tcp";
+                port = storePort;
+              }
+            ];
+            peers.${cacheId} = {
+              psk = meshFixture.secret "psk";
+              inbound = [
+                {
+                  proto = "tcp";
+                  port = storePort;
+                }
+              ];
+            };
+          };
+          process.argv = [(lib.getExe pkgs.rustfs) "--address" "[::]:${toString storePort}" "/var/lib/niks3-test-s3"];
+          systemd.service = {
+            wantedBy = lib.mkOverride 900 [];
+            environment = {
+              RUSTFS_ACCESS_KEY = accessKey;
+              RUSTFS_SECRET_KEY = storageKey;
+              RUSTFS_CONSOLE_ENABLE = "false";
+              RUSTFS_OBS_LOG_DIRECTORY = "/var/lib/niks3-test-s3/logs";
+            };
+            serviceConfig = {
+              DynamicUser = true;
+              StateDirectory = "niks3-test-s3";
+            };
+          };
+        };
+        system.services.cache = member true;
+        system.services.cache-standby = member false;
+      };
+
+      nodes.beta = {config, ...}: {
+        imports = with top.self.modules.nixos; [niks3-upload oidc-tokens];
+        networking.extraHosts = "${hosts.alpha} auth.example.test";
+        environment.systemPackages = [pkgs.niks3 (pkgs.callPackage ../../oidc-tokens/login {})];
+        # The machine uploads as a client of its own at the issuer.
+        idr.oidc-tokens.builder = {
+          issuer = "https://auth.example.test";
+          clientId = "builder";
+          clientSecret = autheliaFixture.file "tester-client-secret";
+          files.token.template = "$ACCESS_TOKEN";
+        };
+        # A user's login that the machine keeps, for Nix to read the cache.
+        idr.oidc-tokens.reader = {
+          issuer = "https://auth.example.test";
+          clientId = "cache";
+          grant = "device_code";
+          parameters.scope = "openid offline_access groups";
+          files.netrc.template = "machine cache.example.test login alice password $ID_TOKEN";
+        };
+        idr.niks3-upload.targets.fixture = {
+          derivationPattern = "-niks3-test-closure[.]drv$";
+          settings = {
+            server-url = cacheURL;
+            auth-token-path = config.idr.oidc-tokens.builder.files.token;
+          };
+        };
+        # The issuer, with the public client that developers log in to.
+        system.services.auth = {config, ...}: {
+          imports = [top.self.modules.service.authelia autheliaFixture.examples.oidc];
+          idr.secrets.builder-client = autheliaFixture.file "tester-client-digest";
+          idr.mesh.id = autheliaId;
+          idr.envoy.gateways.public = {
+            id = ingressId;
+            inherit psk;
+            ingress = {};
+          };
+          idr.authelia.settings.identity_providers.oidc = {
+            # A login lasts as long as the client's ID tokens.
+            lifespans.custom.cache.id_token = "8 hours";
+            claims_policies.cache.id_token = ["groups"];
+            clients = [
+              {
+                client_id = "cache";
+                public = true;
+                authorization_policy = "one_factor";
+                grant_types = ["authorization_code" "urn:ietf:params:oauth:grant-type:device_code" "refresh_token"];
+                redirect_uris = ["http://127.0.0.1:18581/callback"];
+                scopes = ["openid" "offline_access" "groups"];
+                require_pkce = true;
+                pkce_challenge_method = "S256";
+                consent_mode = "implicit";
+                token_endpoint_auth_method = "none";
+                lifespan = "cache";
+                claims_policy = "cache";
+              }
+              {
+                client_id = "builder";
+                client_secret = config.idr.secrets.builder-client;
+                grant_types = ["client_credentials"];
+                audience = ["cache"];
+                requested_audience_mode = "implicit";
+                access_token_signed_response_alg = "RS256";
+                token_endpoint_auth_method = "client_secret_basic";
+              }
+            ];
+          };
+        };
+      };
+
+      testScript =
+        meshFixture.script
+        + autheliaFixture.script
+        + ''
+          from shlex import quote
+          from urllib.parse import urlsplit
+          import base64
+          import re
+
+          setup_mesh()
+          alpha.wait_for_unit("postgresql.service")
+          sql = "ALTER ROLE cache PASSWORD '" + ${builtins.toJSON dbPassword} + "';"
+          alpha.succeed(f"runuser -u postgres -- psql --no-psqlrc -c {quote(sql)}")
+          alpha.succeed("systemctl start objects.service ingress.service")
+          wait_registered(alpha, "objects")
+          beta.wait_until_succeeds("curl --silent --fail ${storeURL}/health")
+          s3 = (
+              "AWS_ACCESS_KEY_ID=${accessKey} AWS_SECRET_ACCESS_KEY=${storageKey} AWS_DEFAULT_REGION=us-east-1 "
+              "aws --endpoint-url ${storeURL} s3api"
+          )
+          beta.succeed(s3 + " create-bucket --bucket mesh-cache")
+
+          # The server starts without the issuer: it asks for the keys when a
+          # token arrives.
+          beta.succeed("systemctl stop auth.service")
+          for name in ("cache", "cache-standby"):
+              alpha.succeed(f"systemctl start --no-block {name}.service")
+              alpha.wait_until_succeeds(f"systemctl is-active --quiet {name}.service", timeout=90)
+              wait_registered(alpha, name)
+          beta.succeed("systemctl start auth.service")
+          portal_ready(protected=False)
+
+          def status(path, *options):
+              args = ["curl", "--silent", "--output", "/dev/null", "--write-out", "%{http_code}", *options, "${cacheURL}" + path]
+              return beta.succeed(" ".join(map(quote, args))).strip()
+
+          token = ["--header", "Authorization: Bearer ${adminToken}"]
+
+          # The gateway serves the cache, which asks readers for a credential,
+          # and keeps the server's internal paths to the mesh.
+          beta.wait_until_succeeds("test $(curl --silent --output /dev/null --write-out '%{http_code}' ${cacheURL}/nix-cache-info) = 401")
+          assert status("/nix-cache-info", *token) == "200"
+          assert status("/metrics", *token) == "404"
+          assert status("/api/cache-stats", *token) == "404"
+          alpha.succeed(inside("curl --silent --fail http://[::1]:5751/metrics | grep go_goroutines > /dev/null", "cache"))
+          alpha.succeed("systemctl is-active cache-gc.timer")
+          alpha.succeed("test $(systemctl show cache-standby-gc.timer -p LoadState --value) = not-found")
+
+          # A build that the uploader's target selects reaches the cache by
+          # itself. The builder sends the files to S3 under its published
+          # name, and the server reaches the bucket through the mesh.
+          beta.succeed("printf 'mesh binary cache fixture\\n' > /tmp/result")
+          dependency = beta.succeed("nix store add-file /tmp/result").strip()
+          expression = (
+              "builtins.derivation { name = \"niks3-test-closure\"; system = builtins.currentSystem; "
+              "builder = builtins.storePath \"${pkgs.bash}\" + \"/bin/bash\"; dependency = builtins.storePath "
+              + json.dumps(dependency)
+              + "; args = [ \"-c\" \"printf '%s\\\\n' \\\"$dependency\\\" > \\\"$out\\\"\" ]; }"
+          )
+          store_path = beta.succeed("nix-build --option substitute false --no-out-link --expr " + quote(expression)).strip()
+          narinfo = "/" + store_path.split("/")[-1].split("-", 1)[0] + ".narinfo"
+          beta.wait_until_succeeds(
+              "curl --silent --fail --header 'Authorization: Bearer ${adminToken}' ${cacheURL}" + narinfo,
+              timeout=60,
+          )
+
+          # A developer logs in: the command prints the issuer's address, the
+          # browser signs in there and is sent back to the command, which puts
+          # the token in the netrc file.
+          assert login("alice", "alice", "alice-password")[0] == 200
+          beta.succeed("install -d -m 0700 /run/cache-login")
+          tool = beta.succeed("command -v idr-oidc-login").strip() + " --issuer https://auth.example.test --client-id cache --scope groups --no-browser "
+          command = tool + "--host cache.example.test --netrc-file "
+
+          def log_in(unit, netrc, run, deliver, user="alice"):
+              prompt = f"/run/cache-login/{unit}.prompt"
+              beta.succeed(f"systemd-run --unit={unit} -p StandardError=truncate:{prompt} " + run)
+              beta.wait_until_succeeds(f"grep -q '^https://' {prompt}", timeout=30)
+              address = beta.succeed(f"grep '^https://' {prompt}").strip()
+              sent, _, _ = https("auth.example.test", urlsplit(address)._replace(scheme="", netloc="").geturl(), user)
+              assert sent in (302, 303), sent
+              answer = re.search(r"^location: (\S+)", raw_headers, re.IGNORECASE | re.MULTILINE)
+              assert answer is not None and answer.group(1).startswith("http://127.0.0.1:18581/callback?"), raw_headers
+              deliver(answer.group(1))
+              try:
+                  beta.wait_until_succeeds(f"test -s {netrc}", timeout=30)
+              except Exception:
+                  print(beta.succeed(f"cat {prompt}"))
+                  raise
+
+          log_in("cache-login", "/run/cache-login/netrc", command + "/run/cache-login/netrc",
+                 lambda answer: beta.succeed("curl --silent --fail " + quote(answer)))
+          beta.succeed("test $(stat -c %a /run/cache-login/netrc) = 600")
+          netrc = ["--netrc-file", "/run/cache-login/netrc"]
+          assert status("/nix-cache-info", *netrc) == "200"
+          # The login reads and may not write.
+          assert status("/api/pins", *netrc) == "403"
+          # It lasts as long as the issuer makes the client's ID tokens.
+          token = beta.succeed("awk '{print $6}' /run/cache-login/netrc").strip()
+          claims = json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "=="))
+          assert claims["exp"] - claims["iat"] == 8 * 3600, claims
+          assert "admins" in claims["groups"], claims
+
+          # The machine keeps a login of hers too: she confirms its code once,
+          # and it reads the cache with the tokens that it then renews itself.
+          kept = "/run/idr-oidc-token-reader/netrc"
+          told = beta.succeed("systemctl show --property=StatusText --value idr-oidc-token-reader.service")
+          asked = re.search(r"Confirm the code (\S+) at ", told)
+          assert asked is not None, told
+          sent, _, answer = https("auth.example.test", "/api/oidc/consent", "alice",
+                                  data={"client_id": "cache", "consent": True, "claims": [], "subflow": "device_authorization", "user_code": asked.group(1)})
+          assert sent == 200, answer
+          flow = json.loads(answer)["data"]["flow_id"]
+          assert https("auth.example.test", "/api/oidc/device-authorization", "alice", options=f"--request PUT --data flow_id={flow} --data user_code={asked.group(1)}")[0] == 200
+          beta.wait_until_succeeds(f"test -s {kept}", timeout=30)
+          assert status("/nix-cache-info", "--netrc-file", kept) == "200"
+          first = beta.succeed(f"cat {kept}")
+          beta.succeed("systemctl restart idr-oidc-token-reader.service")
+          beta.wait_until_succeeds(f"test \"$(cat {kept})\" != {quote(first)}", timeout=30)
+          assert status("/nix-cache-info", "--netrc-file", kept) == "200"
+
+          # Another group's member logs in as well, with the issuer's code in
+          # a browser that need not reach the command, and takes the tokens as
+          # JSON. The cache refuses him.
+          assert login("bob", "bob", "bob-password")[0] == 200
+          beta.succeed("systemd-run --unit=cache-login-bob -p StandardOutput=truncate:/run/cache-login/bob.json "
+                       + "-p StandardError=truncate:/run/cache-login/bob.prompt " + tool + "--device --json")
+          beta.wait_until_succeeds("grep -q 'confirm the code' /run/cache-login/bob.prompt", timeout=30)
+          shown = re.search(r"^(https://auth\.example\.test/\S+)\n\nand confirm the code (\S+)", beta.succeed("cat /run/cache-login/bob.prompt"), re.MULTILINE)
+          assert shown is not None
+          # The issuer's page at that address confirms the code so.
+          code = shown.group(2)
+          sent, _, answer = https("auth.example.test", "/api/oidc/consent", "bob",
+                                  data={"client_id": "cache", "consent": True, "claims": [], "subflow": "device_authorization", "user_code": code})
+          assert sent == 200, answer
+          flow = json.loads(answer)["data"]["flow_id"]
+          assert https("auth.example.test", "/api/oidc/device-authorization", "bob", options=f"--request PUT --data flow_id={flow} --data user_code={code}")[0] == 200
+          beta.wait_until_succeeds("test -s /run/cache-login/bob.json", timeout=30)
+          bob = json.loads(beta.succeed("cat /run/cache-login/bob.json"))
+          assert bob["issuer"] == "https://auth.example.test" and bob["client_id"] == "cache", bob
+          # The client's ID tokens outlast its access tokens.
+          assert bob["id_token_expires_at"] > bob["expires_at"], bob
+          beta.succeed("printf 'machine cache.example.test login bob password %s\\n' " + quote(bob["id_token"]) + " > /run/cache-login/bob")
+          assert status("/nix-cache-info", "--netrc-file", "/run/cache-login/bob") == "401"
+
+          # A browser that cannot reach the command, whose port another
+          # program has here: the developer pastes the address that the
+          # issuer sent the browser to.
+          beta.succeed("systemd-run --unit=port-holder $(command -v systemd-socket-activate) --listen=127.0.0.1:18581 cat")
+          beta.wait_until_succeeds("ss --listening --tcp --numeric | grep -q 127.0.0.1:18581")
+          beta.succeed("touch /run/cache-login/paste")
+          # A transient unit's PATH has no coreutils.
+          tail = beta.succeed("command -v tail").strip()
+          piped = tail + " --lines=+1 --follow /run/cache-login/paste | " + command + "/run/cache-login/pasted"
+          log_in("cache-login-pasted", "/run/cache-login/pasted", "$(command -v bash) -c " + quote(piped),
+                 lambda answer: beta.succeed("printf '%s\\n' " + quote(answer) + " >> /run/cache-login/paste"))
+          beta.succeed("grep -q 'Not listening for the browser' /run/cache-login/cache-login-pasted.prompt")
+          assert status("/nix-cache-info", "--netrc-file", "/run/cache-login/pasted") == "200"
+          beta.succeed("systemctl stop port-holder.service")
+
+          # Nix reads the cache with the login in its netrc file and accepts
+          # what the cache's key signed.
+          copy = (
+              "nix --option netrc-file /run/cache-login/netrc "
+              "--option trusted-public-keys \"$(cat ${signingKey}/public)\" copy "
+              "--to 'local?root=/tmp/cache-test-store' --from ${cacheURL} "
+          )
+          beta.succeed(copy + store_path)
+          beta.succeed("test \"$(cat /tmp/cache-test-store" + store_path + ")\" = " + quote(dependency))
+          beta.succeed("cat /tmp/cache-test-store" + dependency + " | grep 'mesh binary cache fixture'")
+
+          # A push and a read while one of the two members restarts.
+          cache_scope = scope + "${cacheId}/health/"
+          ready = admin + f"get {cache_scope} --prefix --print-value-only | jq -es 'length == 2 and all(.state == \"ready\")'"
+          alpha.wait_until_succeeds(ready, timeout=90)
+          invocation = alpha.succeed("systemctl show cache.service -p InvocationID --value").strip()
+          alpha.succeed("systemctl --no-block restart cache.service")
+          beta.succeed("printf 'artifact during rolling restart\\n' > /tmp/rolling-output")
+          pushed = beta.succeed("nix store add-file /tmp/rolling-output").strip()
+          beta.succeed(
+              "niks3 push --retry-timeout 30s --server-url ${cacheURL} "
+              "--auth-token-path /run/mesh-test-secrets/cache-token " + pushed
+          )
+          beta.succeed(copy + pushed)
+          alpha.wait_until_succeeds(
+              "test $(systemctl show cache.service -p InvocationID --value) != " + invocation,
+              timeout=90,
+          )
+          alpha.succeed("systemctl is-active cache-standby.service")
+          alpha.wait_until_succeeds(ready, timeout=90)
+
+          alpha.succeed("systemctl start cache-gc.service")
+          alpha.fail("systemctl show cache.service -p ExecStart | grep -F " + quote(${builtins.toJSON dbPassword}))
+          alpha.fail("journalctl -b -u cache.service --output=cat | grep -F '${storageKey}'")
+        '';
+    });
+  };
+}
