@@ -19,6 +19,7 @@ top: {
   teamUsers = lib.mapAttrs (_: member:
     lib.mapAttrs (_: value: lib.mkDefault value) (lib.intersectAttrs userFields member))
   (lib.filterAttrs (_: member: !(member.system or false)) top.idr-lib.team);
+  targets = instance: lib.unique (map (secret: secret.restartTarget) (lib.attrValues (secrets instance)));
   secrets = instance: {
     cert = instance.cert;
     cert-key = instance.certKey;
@@ -145,14 +146,18 @@ in {
       })
     instances;
 
-    systemd.services = lib.mapAttrs' (name: instance: let
-      targets = lib.unique (map (secret: secret.restartTarget) (lib.attrValues (secrets instance)));
-    in
+    # Restarting refreshes bind mounts after a secret's symlink is replaced.
+    idr.secrets-restarts = lib.concatLists (lib.mapAttrsToList (name: instance:
+      map (target: {
+        service = "container@ldap-${name}";
+        inherit target;
+      }) (targets instance))
+    instances);
+
+    systemd.services = lib.mapAttrs' (name: instance:
       lib.nameValuePair "container@ldap-${name}" {
-        wants = targets;
-        after = targets;
-        # Restarting refreshes bind mounts after a secret's symlink is replaced.
-        partOf = targets;
+        wants = targets instance;
+        after = targets instance;
       })
     instances;
   };

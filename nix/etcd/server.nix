@@ -187,6 +187,20 @@ in {
       })
     instances;
 
+    # New WireGuard keys are applied, and a member's certificate is issued
+    # again for a changed key of its authority.
+    idr.secrets-restarts =
+      map (target: {
+        service = "idr-etcd-wg-keys";
+        inherit target;
+      })
+      networkTargets
+      ++ lib.mapAttrsToList (name: instance: {
+        service = tlsUnit name;
+        target = instance.ca.caKey.restartTarget;
+      })
+      issuing;
+
     systemd.services =
       {
         ${manager} = {
@@ -205,7 +219,6 @@ in {
           bindsTo = [deviceUnit];
           wants = networkTargets;
           after = [deviceUnit "${manager}.service"] ++ networkTargets;
-          partOf = networkTargets;
           serviceConfig = {
             Type = "oneshot";
             RemainAfterExit = true;
@@ -292,7 +305,6 @@ in {
           wantedBy = ["multi-user.target"];
           wants = [instance.ca.caKey.restartTarget];
           after = [instance.ca.caKey.restartTarget];
-          partOf = [instance.ca.caKey.restartTarget];
           unitConfig.StartLimitIntervalSec = 0;
           serviceConfig = {
             RemainAfterExit = true;

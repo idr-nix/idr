@@ -429,7 +429,10 @@ The instance then takes no new work for `drainSeconds` (35 by default) and
 restarts; the next replica follows once this one is ready again. Use the same
 checks and setting on every replica. The deployment that enables rolling
 restarts restarts running instances once without waiting for a turn; restart
-an instance that it only reloads yourself.
+an instance that it only reloads yourself. A service that restarts for its
+changed secrets follows them with
+[`idr.secrets-restarts`](../secrets/README.md#connect-a-service), not as a
+part of their restart targets.
 
 The program must handle SIGTERM by finishing the work that it accepted and
 exiting, within its unit's `TimeoutStopSec`.

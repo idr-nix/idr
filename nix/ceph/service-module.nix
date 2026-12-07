@@ -304,6 +304,8 @@ top: {
   # The declared manager modules, and those that what is declared needs:
   # the managers keep snapshot schedules in a module of their own.
   board = cfg.cluster.mgr.dashboard;
+  # The keys that the unit `apply` applies.
+  applied = [config.idr.secrets.mon-keyring config.idr.secrets.admin-keyring config.idr.secrets.auth] ++ lib.optionals (board.ssl.cert != null) [config.idr.secrets.dashboard-cert config.idr.secrets.dashboard-key];
   modules = lib.unique (cfg.cluster.mgr.modules
     ++ lib.optional (lib.any (fs: fs.snap_schedules != {}) (lib.attrValues cfg.cluster.fs)) "snap_schedule"
     ++ lib.optional (board.users != {} || board.ssl.cert != null) "dashboard"
@@ -1954,6 +1956,12 @@ in {
       };
     };
 
+    idr.secrets-restarts-units =
+      lib.optionalAttrs crash {crash = [config.idr.secrets.${secretName "client.crash"}.restartTarget];}
+      # It starts anew with a changed key, and so applies it at once: a client
+      # whose key was replaced waits for the cluster to take it.
+      // lib.optionalAttrs hasMons {apply = map (secret: secret.restartTarget) applied;};
+
     systemd.services =
       lib.listToAttrs (map (daemon: lib.nameValuePair daemon.unit (daemonUnit daemon)) local)
       // lib.mapAttrs' (site: _:
@@ -1999,7 +2007,6 @@ in {
           description = "Crash reports of the Ceph daemons of ${unit}";
           after = ["${unit}.service" keyring.restartTarget];
           wants = [keyring.restartTarget];
-          partOf = [keyring.restartTarget];
           path = [cfg.package pkgs.coreutils];
           environment.CEPH_ARGS = "-c /run/${runtime}/ceph.conf --keyring ${keyring.path}";
           serviceConfig = {
@@ -2018,15 +2025,10 @@ in {
       // lib.optionalAttrs hasMons {
         # Applies the declared state of the cluster, on the machine that
         # holds the lease.
-        apply = let
-          keyrings = [config.idr.secrets.mon-keyring config.idr.secrets.admin-keyring config.idr.secrets.auth] ++ lib.optionals (board.ssl.cert != null) [config.idr.secrets.dashboard-cert config.idr.secrets.dashboard-key];
-        in {
+        apply = {
           description = "Declared state of the Ceph cluster of ${unit}";
-          after = ["${unit}.service"] ++ map (secret: secret.restartTarget) keyrings;
-          wants = map (secret: secret.restartTarget) keyrings;
-          # It starts anew with a changed key, and so applies it at once: a
-          # client whose key was replaced waits for the cluster to take it.
-          partOf = map (secret: secret.restartTarget) keyrings;
+          after = ["${unit}.service"] ++ map (secret: secret.restartTarget) applied;
+          wants = map (secret: secret.restartTarget) applied;
           restartTriggers = [config.configData."cluster.json".text];
           serviceConfig = {
             ExecStart = "${apply} ${directory}/cluster.json";
@@ -2035,7 +2037,7 @@ in {
             RuntimeDirectory = "${runtime}-apply";
             StateDirectory = runtime;
             StateDirectoryMode = "0750";
-            SupplementaryGroups = map (secret: secret.group) keyrings;
+            SupplementaryGroups = map (secret: secret.group) applied;
             RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
             Restart = "always";
             RestartSec = 5;

@@ -65,6 +65,15 @@ in {
       })
       services;
 
+    # A service that does not reload restarts for a changed value.
+    idr.secrets-restarts =
+      lib.mapAttrsToList (name: service: {
+        service = name;
+        target = (envSecret name).restartTarget;
+        enable = !service.reloadOnEnvironmentChange;
+      })
+      services;
+
     systemd.services =
       lib.mapAttrs (name: service: let
         secret = envSecret name;
@@ -78,13 +87,7 @@ in {
         wants = lib.optional service.reloadOnEnvironmentChange "idr-secrets.service";
         requires = lib.optional (!service.reloadOnEnvironmentChange) "idr-secrets.service";
         after = ["idr-secrets.service" secret.reloadTarget secret.restartTarget];
-        partOf = [
-          (
-            if service.reloadOnEnvironmentChange
-            then secret.reloadTarget
-            else secret.restartTarget
-          )
-        ];
+        partOf = lib.optional service.reloadOnEnvironmentChange secret.reloadTarget;
         environment = lib.mapAttrs (_: value:
           if builtins.isBool value
           then lib.boolToString value

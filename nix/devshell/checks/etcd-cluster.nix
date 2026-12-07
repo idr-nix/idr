@@ -216,8 +216,8 @@ top: {lib, ...}: {
             key = alpha.succeed("wg genpsk").strip()
             for name, machine in [("alpha", alpha), ("beta", beta)]:
                 path = {"alpha": "${(psk "alpha").path}", "beta": "${(psk "beta").path}"}[name]
-                target = {"alpha": "${(psk "alpha").restartTarget}", "beta": "${(psk "beta").restartTarget}"}[name]
-                machine.succeed(f"printf %s {key} > \"$(readlink -f {path})\"", f"systemctl restart {target}")
+                # A deployment that changes the key restarts the unit that applies it.
+                machine.succeed(f"printf %s {key} > \"$(readlink -f {path})\"", "systemctl restart idr-etcd-wg-keys.service")
             for machine in [alpha, beta]:
                 machine.wait_until_succeeds(f"wg show idr-etcd-wg preshared-keys | grep -q {key}", timeout=30)
             for name, machine in members.items():

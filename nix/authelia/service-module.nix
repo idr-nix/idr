@@ -530,6 +530,9 @@ in {
       ];
 
     idr.secrets-used = lib.attrValues loaded;
+    # Authelia reads its credentials when it starts, so a changed secret
+    # restarts it.
+    idr.secrets-restarts = restarts;
 
     configData."authelia.yml".source = file;
 
@@ -540,11 +543,6 @@ in {
 
     systemd.service = {
       description = "Authelia authentication portal ${unit}";
-      # Authelia reads its credentials when it starts, so a changed secret
-      # restarts it.
-      wants = restarts;
-      after = restarts;
-      partOf = restarts;
       environment =
         lib.mapAttrs' (key: _: lib.nameValuePair (variableOf key) "${credentials}/${credentialOf key}") scalarSecrets
         // lib.optionalAttrs templated {X_AUTHELIA_CONFIG_FILTERS = "template";};

@@ -1488,7 +1488,7 @@ in
   && lib.assertMsg (sopsReload
     == [
       (builtins.toJSON {
-        file = builtins.hashFile "sha256" ../../devshell/checks/fixtures/runtime-secrets/initial.enc.json;
+        file = (lib.importJSON ../../devshell/checks/fixtures/runtime-secrets/initial.enc.json).api_token;
         key = "api_token";
         format = "json";
       })

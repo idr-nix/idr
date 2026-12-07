@@ -71,6 +71,13 @@ in {
     environment.etc = lib.mapAttrs' (name: service:
       lib.nameValuePair "idr-mesh/tls/${name}/certificates.json" {text = settings name service;})
     issuers;
+    # Also when the passphrase itself changes.
+    idr.secrets-restarts =
+      lib.mapAttrsToList (name: service: {
+        service = "idr-mesh-tls-configured@${name}";
+        target = service.tls.caSecret.restartTarget;
+      })
+      issuers;
     systemd.services =
       lib.concatMapAttrs (name: service:
         lib.genAttrs ([name] ++ map (unit: "${name}-${unit}") service.units) (_: {
@@ -88,15 +95,13 @@ in {
             description = "Apply the certificate settings of ${name}";
             wantedBy = ["multi-user.target"];
             restartTriggers = [config.environment.etc."idr-mesh/tls/${name}/certificates.json".source];
-            # Also when the passphrase itself changes.
             wants = [service.tls.caSecret.restartTarget];
             after = [service.tls.caSecret.restartTarget];
-            partOf = [service.tls.caSecret.restartTarget];
             serviceConfig = {
               Type = "oneshot";
               RemainAfterExit = true;
-              # Always, so that it stays active and the passphrase's target
-              # reaches it; whether the workload runs is asked each time.
+              # Always, so that it stays active and a changed passphrase
+              # restarts it; whether the workload runs is asked each time.
               ExecStart = "${systemctl} --no-block start idr-mesh-tls-apply@${name}.service";
             };
           };
