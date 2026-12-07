@@ -109,6 +109,7 @@ and run `nix run "git+https://github.com/idr-nix/idr" -- idr-mk-project .`
 - [Development services](./docs/development-services.md)
 - [Runtime secrets](./nix/secrets/README.md)
 - [Service environments](./nix/systemd/README.md)
+- [OIDC tokens](./nix/oidc-tokens/README.md)
 - [Service ports](./docs/ports.md)
 - [Generated project files](./docs/generated-files.md)
 - [Packages (idr-update-packages)](./docs/packages.md)
