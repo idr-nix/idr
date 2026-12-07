@@ -234,6 +234,7 @@ desiredState scope inbound failing s =
           D.agreed = agreed p,
           D.present = peerPresent p && any peerPresent self,
           D.endpoint = endpoint p,
+          D.contact = contact p,
           D.weight = Just (peerWeight p),
           D.readiness = Just (peerReadiness p)
         }
@@ -249,6 +250,15 @@ desiredState scope inbound failing s =
       guard (initiates inbound (key scope) p)
       let healthy a = Set.notMember (Target a (peerHealthPort p)) failing
       address <- find healthy (probed p) <|> listToMaybe (probed p)
+      pure (D.Endpoint address (peerPort p))
+    -- The two ends install each other independently. WireGuard drops the
+    -- initiator's handshake when it comes before the other end has the peer,
+    -- and repeats it only after five seconds. Until then the other end has no
+    -- endpoint, and its own packets are refused instead of queued. With the
+    -- peer's first address, they open the session themselves.
+    contact p = do
+      guard (not (initiates inbound (key scope) p))
+      address <- listToMaybe (probed p)
       pure (D.Endpoint address (peerPort p))
 
 -- A workload uses at most this many instances of a peer service unless it

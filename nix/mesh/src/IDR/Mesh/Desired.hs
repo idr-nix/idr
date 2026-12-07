@@ -42,6 +42,10 @@ data Peer = Peer
     present :: Bool,
     -- Set when this end initiates: the peer's first healthy address.
     endpoint :: Maybe Endpoint,
+    -- Set when the peer initiates: its first address, where this end's own
+    -- traffic opens the session while the peer's handshake has not come.
+    -- Missing in desired state written before.
+    contact :: Maybe Endpoint,
     -- The peer instance's relative capacity; 1 when absent.
     weight :: Maybe Int,
     -- Missing in desired state written before workload health was supported.
