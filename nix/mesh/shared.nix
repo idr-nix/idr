@@ -21,8 +21,7 @@
   cfg = config.idr.mesh;
   systemctl = lib.getExe' config.systemd.package "systemctl";
   bundle = "/etc/ssl/certs/ca-certificates.crt";
-  # The files of the service's mesh and ID; see IDR.Mesh.Sharing.
-  directory = name: service: "/var/lib/idr-mesh/shared/${name}/${lib.replaceStrings [":"] ["-"] service.ipv6Prefix}-${service.id}";
+  directory = (import ./paths.nix {inherit lib;}).shared;
   # Steps that a workload's start needs leave a file here while they have
   # succeeded: its preparation, its DNS link, its publish link, its firewall
   # and its IPv4 placeholder, if it has one. The workload's start reads them first, so

@@ -1,9 +1,9 @@
 ## OIDC tokens
 
 Services that tell their callers by OpenID Connect tokens, such as a
-binary cache, take a token from a machine, which gets it as a client of its
-own or for a user who confirms it once, and from a developer, who logs in
-with a browser.
+[binary cache](../niks3/README.md), take a token from a machine, which gets
+it as a client of its own or for a user who confirms it once, and from a
+developer, who logs in with a browser.
 
 ### A machine's token
 
@@ -159,7 +159,7 @@ system.services.auth.idr.authelia.settings.identity_providers.oidc = {
 
 A developer logs in at the issuer with `idr-oidc-login`, a package of IDR's
 flake for Linux and macOS. By default it gives Nix the ID token for a host,
-such as a binary cache's:
+such as a [binary cache](../niks3/README.md#log-in-to-read):
 
 ```sh
 idr-oidc-login --issuer https://auth.example.com --client-id cache --scope groups --host cache.example.com
