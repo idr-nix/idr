@@ -97,6 +97,9 @@ in {
           "/var/log"
           "/var/lib/nixos"
           "/var/lib/systemd/coredump"
+          # A persistent timer runs what it missed while the machine was down
+          # by the time of its last run, which it keeps here.
+          "/var/lib/systemd/timers"
           "/var/lib/containers"
         ];
         files = [
