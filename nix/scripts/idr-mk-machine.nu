@@ -15,9 +15,9 @@ def ipv4-number [address: string] {
 
 def microvm-ipv4-address [machine_name: string] {
   let idr_args = if $env.IDR_PATH? != null { ["--override-input" "idr" $env.IDR_PATH] } else { [] }
-  let evaluated = nix eval --offline --json --no-write-lock-file ...$idr_args .#idrMicrovm | complete
+  let evaluated = nix eval --offline --json --no-write-lock-file ...$idr_args .#idr.microvm | complete
   if $evaluated.exit_code != 0 {
-    error make {msg: $"Could not read .#idrMicrovm. Update the project's IDR input to a version with MicroVM networking and make its inputs available locally.\n($evaluated.stderr | str trim)"}
+    error make {msg: $"Could not read .#idr.microvm. Update the project's IDR input to a version with MicroVM networking and make its inputs available locally.\n($evaluated.stderr | str trim)"}
   }
   let project = $evaluated.stdout | from json
   let subnet = $project.network.ipv4Subnet

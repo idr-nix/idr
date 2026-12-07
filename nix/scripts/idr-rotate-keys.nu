@@ -163,8 +163,8 @@ def main [node: string, --force] {
   let old_age = $old_age
   let new_age = $new_age
 
-  let policy_path = nix build --no-link --print-out-paths $"($root)#idr-sops-config" | complete | checked "Could not build the SOPS policy" | str trim
-  let policy = open $policy_path
+  let policy = nix eval --json $"($root)#idr.sops" | complete | checked "Could not read the SOPS policy" | from json
+  if $policy == null { error make {msg: "The project has no SOPS creation rules."} }
   let new_policy = if $old_age != "" {
     $policy | update creation_rules ($policy.creation_rules | each {|rule| replace-rule-age $rule $old_age $new_age })
   } else {

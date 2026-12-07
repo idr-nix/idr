@@ -151,24 +151,38 @@ To include enabled hooks in flake checks, set `pre-commit.check.enable = true`.
 
 ### Offline prerequisites
 
-The default package contains the tools; documentation inputs and Linux installer
-and example-machine build dependencies are separate. To prebuild them locally or in CI:
+Prebuild the devshell and its documentation dependencies locally or in CI.
 
 ```sh
-nix build .#default \
-  .#default.passthru.deps.nixos-image \
-  .#default.passthru.deps.documentation-inputs \
+nix build .#default .#default.passthru.deps.documentation-inputs \
+  .#default.passthru.deps.documentation-tools
+```
+
+On Linux, prebuild the installer and example-machine dependencies when needed.
+
+```sh
+nix build --out-link result-linux-deps .#default.passthru.deps.nixos-image \
   .#default.passthru.deps.example-machine
 ```
 
-Shell entry starts these dependencies, project documentation, and option search
-in parallel in the background. Results are rooted under `$IDR_GCROOT`
-(`$PRJ_DATA_DIR/<host-id>/gcroot`). `TMPDIR`, `TMP`, and `TEMP`
+Shell entry starts these dependencies, project documentation, and the search
+catalogs in the background.
+
+For offline search, let the `documentation-inputs` and `documentation-tools`
+jobs finish before disconnecting. You can wait for them inside the devshell
+with `"$IDR_BACKGROUND_BUILD" wait documentation-inputs documentation-tools`.
+The first prefetches the tools used to build both catalogs. The second
+prefetches the configured mdBook, nixdoc, and nixd packages. Catalogs then
+build from those local inputs. The launchers resolve their tools when invoked,
+using the prefetched packages when available.
+
+Results are rooted under `$IDR_GCROOT`
+(`$PRJ_DATA_DIR/<host-id>/gcroot`). Shell entry also releases roots left by
+interrupted searches. `TMPDIR`, `TMP`, and `TEMP`
 point to `$PRJ_DATA_DIR/<host-id>/tmp`; both directories are created on entry.
-With unchanged IDR inputs, project edits reuse the same dependencies and their
-separate evaluation cache.
+With unchanged IDR inputs and tool settings, project edits reuse the same
+dependency outputs.
 
 Reloading an edited project cancels superseded builds.
-`idr-generate-docs` waits for the current build. Search uses the last successful
-index, waiting only on first use. Build logs are beside `gcroot`, under
-`builds/<name>/build.log`.
+`idr-generate-docs` waits for the current build. Build logs are beside `gcroot`,
+under `builds/<name>/build.log`.

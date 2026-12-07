@@ -73,6 +73,7 @@ top: {flake-parts-lib, ...}: {
     ./checks/ldap-directory-updates.nix
     ./checks/documentation-disabled.nix
     ./checks/documentation-search.nix
+    ./checks/search.nix
     ./checks/documentation-library.nix
     ./checks/documentation-input-modules.nix
     ./checks/initrd-keyboard.nix

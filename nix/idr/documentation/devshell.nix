@@ -1,10 +1,12 @@
 {
   mdbookPackage,
   nixdocPackage,
-}: {pkgs, ...}: {
+}: {pkgs, ...}: let
+  deferredTool = pkgs.callPackage ../devshell/deferred-tool.nix {};
+in {
   packages = [
-    mdbookPackage
-    nixdocPackage
+    (deferredTool "mdbook" mdbookPackage)
+    (deferredTool "nixdoc" nixdocPackage)
     (pkgs.writeShellApplication {
       name = "idr-generate-docs";
       text = ''

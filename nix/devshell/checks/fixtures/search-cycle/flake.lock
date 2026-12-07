@@ -1,0 +1,20 @@
+{
+  "nodes": {
+    "root": {
+      "inputs": { "p": "p", "q": "q", "r": "r" }
+    },
+    "p": {
+      "inputs": { "a": ["q"], "z": "one" }
+    },
+    "q": {
+      "inputs": { "a": ["r"], "z": "one" }
+    },
+    "r": {
+      "inputs": { "a": ["p"], "z": "two" }
+    },
+    "one": {},
+    "two": {}
+  },
+  "root": "root",
+  "version": 7
+}

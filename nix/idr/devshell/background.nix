@@ -3,7 +3,7 @@
   project,
   system,
   documentation,
-  searchOptions,
+  searchCatalogs,
 }: {
   lib,
   pkgs,
@@ -19,20 +19,29 @@
   };
   jobs =
     lib.genAttrs (builtins.attrNames idr.legacyPackages.${system}.idrOfflineDependencies) (name: {
-      source = toString idrSource;
+      source = toString (
+        if name == "documentation-tools"
+        then projectSource
+        else idrSource
+      );
       attribute = "packages.${system}.default.passthru.deps.${name}";
     })
     // lib.optionalAttrs documentation {
       documentation = {
         source = toString projectSource;
-        attribute = "packages.${system}.idr-generate-docs";
+        attribute = "packages.${system}.idr-docs.generator";
         generateDocs = true;
       };
     }
-    // lib.optionalAttrs searchOptions {
-      search-options = {
+    // lib.optionalAttrs searchCatalogs {
+      search-option-catalog = {
         source = toString projectSource;
-        attribute = "packages.${system}.idr-nix-search-tv-config";
+        attribute = "packages.${system}.default.passthru.search.options";
+      };
+      search-package-catalog = {
+        source = toString projectSource;
+        attribute = "packages.${system}.default.passthru.search.packages";
+        environment = ["IDR_SEARCH_BATCH_SIZE"];
       };
     };
   jobFile = pkgs.writeText "idr-background-builds.json" (builtins.toJSON jobs);
@@ -55,6 +64,10 @@ in {
     {
       name = "IDR_BACKGROUND_BUILD";
       value = lib.getExe builder;
+    }
+    {
+      name = "IDR_TOOL_SOURCE";
+      value = toString projectSource;
     }
   ];
   devshell.startup.idr-build-background.text = ''

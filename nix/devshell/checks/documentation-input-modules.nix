@@ -21,23 +21,24 @@ top: {lib, ...}: {
       providers,
       projectModules ? {project = optionModule "project";},
     }: let
+      fixtureInputs =
+        {inherit (top.inputs) nixpkgs;}
+        // lib.mapAttrs (name: provider: source name // provider) providers;
       fixtureSelf =
         source "project"
         // {
+          inputs = fixtureInputs;
           modules = lib.genAttrs moduleClasses (_: {}) // {generic = projectModules;};
         };
       outputs =
         top.inputs.flake-parts.lib.mkFlake {
-          inputs =
-            {
-              self = fixtureSelf;
-              inherit (top.inputs) nixpkgs;
-            }
-            // lib.mapAttrs (name: provider: source name // provider) providers;
+          inputs = fixtureInputs // {self = fixtureSelf;};
         } ({withSystem, ...}: {
           imports = [
             top.inputs.devshell.flakeModule
             (lib.modules.importApply ../../idr/documentation/flake-module.nix top)
+            # Declared by IDR's devshell module, which the fixture leaves out.
+            {perSystem.options.idr.devshell.passthru = lib.mkOption {type = lib.types.raw;};}
           ];
           systems = [system];
           perSystem = {
@@ -98,6 +99,17 @@ top: {lib, ...}: {
         };
         defaultOnly.nixosModule = optionModule "defaultOnly";
         removedOnly.nixosModules.removed = throw "removed only export";
+        # Package names can be costly to list; microvm evaluates NixOS systems.
+        unprobed = {
+          packages.${system} = throw "documentation probed an input's packages";
+          nixosModule = optionModule "unprobed";
+        };
+        marked.idr.optionDocs.${system}.passthru = {
+          json-docs."(generic)" = pkgs.writeText "marked-options.json" (builtins.toJSON {
+            "documentationInput.marked".description = "Documentation from an IDR input.";
+          });
+          input-json-docs = {};
+        };
       };
     };
     brokenInput = fixture {
@@ -128,6 +140,8 @@ top: {lib, ...}: {
         catalogDocs = docs.input-json-docs.catalog.json-docs."(nixos)";
         defaultDocs = docs.input-json-docs.defaultOnly.json-docs."(nixos)";
         removedDocs = docs.input-json-docs.removedOnly.json-docs."(nixos)";
+        unprobedDocs = docs.input-json-docs.unprobed.json-docs."(nixos)";
+        markedDocs = docs.input-json-docs.marked.json-docs."(generic)";
       } ''
         python3 <<'PY'
         import json
@@ -158,6 +172,8 @@ top: {lib, ...}: {
         assert "documentationInput.internal" not in catalog, catalog
         assert "documentationInput.defaultOnly" in read("defaultDocs")
         assert read("removedDocs") == {}
+        assert "documentationInput.unprobed" in read("unprobedDocs")
+        assert "documentationInput.marked" in read("markedDocs")
         PY
         touch "$out"
       '';

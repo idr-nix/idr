@@ -120,12 +120,8 @@ in {
     }));
   };
 
-  config.perSystem = {
-    config,
-    pkgs,
-    ...
-  }: {
-    packages.idr-update-certs = import ./package.nix {
+  config.perSystem = {pkgs, ...}: let
+    update-certs = import ./package.nix {
       inherit pkgs;
       certs = lib.mapAttrs (name: cert: let
         path = toString cert.sopsFile;
@@ -142,10 +138,11 @@ in {
           })
       certs;
     };
+  in {
     devshells.default.commands = [
       {
         name = "idr-update-certs";
-        package = config.packages.idr-update-certs;
+        package = update-certs;
         help = "Issue due certificates and save them in SOPS";
       }
     ];

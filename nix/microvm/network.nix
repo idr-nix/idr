@@ -7,7 +7,7 @@ top: {
 }: let
   inherit (lib) mkIf mkOption types;
   cfg = config.idr.microvm.network;
-  project = config.idr.preset.base.inputs.self.idrMicrovm.network or {};
+  project = config.idr.preset.base.inputs.self.idr.microvm.network or {};
   net = import ./network-lib.nix {inherit lib;};
   vms = lib.filterAttrs (_: vm: vm.enable && vm.network.enable) config.idr.microvm.vms;
   networks = map (vm: vm.network) (builtins.attrValues vms);

@@ -14,6 +14,7 @@ top: {lib, ...}: {
         ++ [
           (lib.modules.importApply ./fixtures/documentation-project.nix {
             inherit project;
+            inherit (top.self.packages.${system}) mdbook;
             inherit (pkgs.stdenv.hostPlatform) isLinux;
             extraSetup = ''
               mkdir -p nix/documentation
@@ -24,6 +25,7 @@ top: {lib, ...}: {
 
       name = "documentation-disabled";
       idr.test.storePaths = [top.self.packages.${system}.default];
+      defaults = {pkgs, ...}: {environment.systemPackages = [pkgs.jq];};
 
       testScript = ''
         import shlex
@@ -47,8 +49,11 @@ top: {lib, ...}: {
             assert "idr-mk-machine" in menu, "the normal project commands are unavailable"
 
         with subtest("the documentation build command is no longer exported"):
-            output = operator("nix build .#idr-mk-docs 2>&1", succeeds=False)
-            assert "does not provide attribute" in output and "idr-mk-docs" in output, output
+            output = operator("nix build .#idr-docs 2>&1", succeeds=False)
+            assert "does not provide attribute" in output and "idr-docs" in output, output
+
+        with subtest("search options with HTML documentation disabled"):
+            operator("direnv exec . idr-search options services.openssh.enable -i nixpkgs -e -C -j | jq -e '.total == 1 and .stale == false'")
       '';
     });
   };

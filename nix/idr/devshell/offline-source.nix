@@ -3,25 +3,8 @@
   pkgs,
   idr,
 }: let
-  serialize = ancestors: path: input: let
-    previous =
-      lib.findFirst (ancestor:
-        ancestor.input.outPath
-        == input.outPath
-        && (ancestor.input.sourceInfo or ancestor.input) == (input.sourceInfo or input)
-        && builtins.elem (input.inputs or {}) [(ancestor.input.inputs or {})])
-      null
-      ancestors;
-  in
-    if previous != null
-    then {ref = previous.path;}
-    else {
-      source = input.outPath;
-      info = builtins.removeAttrs (input.sourceInfo or input) ["outPath"];
-      flake = input ? inputs;
-      inputs = lib.mapAttrs (name: serialize (ancestors ++ [{inherit input path;}]) (path ++ [name])) (input.inputs or {});
-    };
-  inputs = pkgs.writeText "idr-offline-inputs.json" (builtins.toJSON (serialize [] [] idr));
+  inputGraph = import ./input-graph.nix {inherit lib;};
+  inputs = pkgs.writeText "idr-offline-inputs.json" (builtins.toJSON (inputGraph.serialize idr));
   flake = pkgs.writeText "idr-offline-flake.nix" ''
     {
       outputs = { self }: let
@@ -42,12 +25,13 @@
         else let
           source = sources.''${sourceKey node};
           sourceInfo = node.info // { outPath = source.outPath; };
+          outPath = source.outPath + (if node.subdir == "" then "" else "/" + node.subdir);
           inputs = builtins.mapAttrs (_: load) node.inputs;
-          outputs = (import (source.outPath + "/flake.nix")).outputs (inputs // { self = result; });
+          outputs = (import (outPath + "/flake.nix")).outputs (inputs // { self = result; });
           result = if node.flake then outputs // sourceInfo // {
-            inherit inputs outputs sourceInfo;
+            inherit inputs outPath outputs sourceInfo;
             _type = "flake";
-          } else sourceInfo;
+          } else sourceInfo // { inherit outPath sourceInfo; };
         in result;
         root = load graph;
       in { packages = root.packages; };

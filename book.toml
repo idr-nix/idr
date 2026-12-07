@@ -4,7 +4,7 @@ src = "."
 
 [output.html]
 default-theme = "ayu"
-mathjax-support = true
+mathjax-support = false
 
 [output.html.redirect]
 "/nix/systemd/README.html" = "index.html"

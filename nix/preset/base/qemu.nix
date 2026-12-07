@@ -201,7 +201,11 @@ in {
       )
       ++ meta.qemuOptions
       ++ qemuCfg.options;
-    sopsConfig = cfg.base.inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.idr-sops-config;
+    sopsPolicy = cfg.base.inputs.self.idr.sops or null;
+    sopsConfig =
+      if sopsPolicy == null
+      then throw "${config.networking.hostName}: idr.preset.base.defaultSopsFile is set, but the project has no SOPS creation rules."
+      else pkgs.writers.writeYAML ".sops.yaml" sopsPolicy;
     sopsFilename = lib.removePrefix "${cfg.base.inputs.self}/" (toString cfg.base.defaultSopsFile);
     runtimeEnvironment =
       {

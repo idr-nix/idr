@@ -15,7 +15,7 @@ top: {lib, ...}: {
         name = "devshell-reload${lib.optionalString upstream "-upstream"}";
         globalTimeout = 20 * 60;
 
-        idr.test.storePaths = [top.self.packages.${system}.default];
+        idr.test.storePaths = [top.self.packages.${system}.default top.self.packages.${system}.mdbook];
 
         defaults = {pkgs, ...}: {
           nix = lib.mkIf upstream {
@@ -80,7 +80,7 @@ top: {lib, ...}: {
               "nix --offline eval --json .#packages.${system}.default.passthru.deps --apply "
               + shlex.quote("builtins.mapAttrs (_: builtins.toString)")
           ))
-          assert set(expected_roots) == {"documentation-inputs", "example-machine", "nixos-image"}, expected_roots
+          assert set(expected_roots) == {"documentation-inputs", "documentation-tools", "example-machine", "nixos-image"}, expected_roots
 
           def gcroots():
               registered = [shlex.split(line) for line in machine.succeed("nix-store --gc --print-roots").splitlines()]
@@ -101,7 +101,7 @@ top: {lib, ...}: {
                   'test "$TMP" = "$TMPDIR"; test "$TEMP" = "$TMPDIR"; '
                   'test -d "$IDR_GCROOT"; test -d "$TMPDIR"; '
                   'temporary=$(mktemp); test "''${temporary%/*}" = "$TMPDIR"; rm -- "$temporary"; '
-                  '"$IDR_BACKGROUND_BUILD" wait'
+                  '"$IDR_BACKGROUND_BUILD" wait ' + " ".join(map(shlex.quote, expected_roots))
               )
               operator("direnv exec . bash -exc " + shlex.quote(environment_checks))
               original_roots = gcroots()

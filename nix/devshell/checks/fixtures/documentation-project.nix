@@ -1,9 +1,13 @@
 {
   project,
   isLinux,
+  # The mdBook a project builds its documentation with by default.
+  mdbook,
   extraSetup ? "",
 }: {lib, ...}: {
   globalTimeout = 20 * 60;
+
+  idr.test.storePaths = [mdbook];
 
   defaults = {pkgs, ...}: {
     systemd.services.idr-project-fixture = {
