@@ -1,0 +1,32 @@
+cabal-version: 3.0
+name:          idr-oidc-login
+version:       0.1.0.0
+build-type:    Simple
+license:       MIT
+synopsis:
+  Logs a developer in at an OpenID Connect issuer through a browser
+
+executable idr-oidc-login
+  default-language: GHC2021
+  ghc-options:      -Wall -Werror=incomplete-patterns -threaded
+  main-is:          Main.hs
+  hs-source-dirs:   app
+  build-depends:
+    , aeson
+    , async
+    , base                  >=4.18 && <5
+    , base64-bytestring
+    , bytestring
+    , crypton
+    , directory
+    , filepath
+    , http-client
+    , http-client-tls
+    , http-types
+    , network
+    , optparse-applicative
+    , process
+    , ram
+    , text
+    , time
+    , unix

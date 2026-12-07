@@ -16,3 +16,4 @@ packages:
   sip/valkey-loaded
   ceph/programs
   coturn/supervisor
+  oidc-tokens/login
