@@ -76,6 +76,7 @@ to disable dataset management during deployments.
 IDR uses [Impermanence](https://github.com/nix-community/impermanence) to make
 files and directories stored under `/persist` available at their usual paths.
 The preset already preserves `/etc/machine-id`, `/var/log`, `/var/lib/nixos`,
+`/var/lib/systemd/timers`, so that a persistent timer runs what it missed,
 `/var/lib/systemd/coredump`, and `/var/lib/containers`. Managed SSH host keys are
 stored directly under `/persist/etc/ssh`; see [key rotation](../../docs/key-rotation.md).
 
