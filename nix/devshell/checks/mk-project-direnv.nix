@@ -62,14 +62,17 @@ top: {lib, ...}: {
 
         with subtest("activate the project following the README"):
             machine.succeed("test ! -e /home/operator/path/to/project/.data/cache")
+            # Each line exits on its own failure. With errexit the shell ends
+            # earlier: in NixOS's startup files, and in direnv's hook, which
+            # fails until `direnv allow`.
             machine.succeed(
-                "su - operator -c 'bash -ile' <<'COMMANDS'\n"
-                "cd path/to/project\n"
-                "direnv allow\n"
-                'test "$PRJ_ROOT" = "$PWD"\n'
-                "command -v idr-mk-machine\n"
-                'test -d "$PRJ_DATA_DIR/cache"\n'
-                "exit\n"
+                "su - operator -c 'bash -il' <<'COMMANDS'\n"
+                "cd path/to/project || exit 1\n"
+                "direnv allow || exit 1\n"
+                'test "$PRJ_ROOT" = "$PWD" || exit 1\n'
+                "command -v idr-mk-machine || exit 1\n"
+                'test -d "$PRJ_DATA_DIR/cache" || exit 1\n'
+                "exit 0\n"
                 "COMMANDS",
                 timeout=900,
             )

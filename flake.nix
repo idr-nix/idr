@@ -45,6 +45,41 @@
         reviewIntervalSec = 90 * 24 * 60 * 60;
       };
 
+      idr.reminders.git-hooks-runner = {
+        description = ''
+          Check whether prek, the default hook runner of git-hooks.nix, still
+          fails a commit when no hook is enabled ("No hooks found after
+          filtering with the given selectors"), while git-hooks.nix installs
+          its commit hook then too.
+
+          Remove the `pre-commit.settings.package` default in
+          nix/idr/git-hooks/flake-module.nix and build the checks
+          external-role-secrets, development-git-hooks-check and
+          development-git-hooks-commit. With prek, the example in
+          docs/development-services.md adds
+          `config.pre-commit.settings.package` for manual runs, not
+          `pkgs.pre-commit`. Once the checks pass, remove this reminder.
+        '';
+        lastReviewedAt = 1796599510; # 2026-12-06 UTC
+        reviewIntervalSec = 90 * 24 * 60 * 60;
+      };
+
+      idr.reminders.process-compose-log-tail = {
+        description = ''
+          Check whether process-compose still loses the newest lines of a
+          process's log when a client asks for more than 256 of them: start
+          a process that prints 1,000 lines and run
+          `process-compose process logs --tail 300 <name>`. The output must
+          end with the process's last line.
+
+          Once it does, let the local-vm-serial check read 1,000 lines again
+          in nix/devshell/checks/local-vm-serial.nix, build it, and remove
+          this reminder.
+        '';
+        lastReviewedAt = 1796632371; # 2026-12-07 UTC
+        reviewIntervalSec = 90 * 24 * 60 * 60;
+      };
+
       perSystem = {
         pkgs,
         system,
