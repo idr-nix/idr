@@ -54,8 +54,9 @@ data Attached = Attached
     mounts :: [Mount]
   }
 
--- An image, the link to its device, and where its filesystem is mounted.
-data Mapped = Mapped {pool :: Name, namespace :: Maybe Name, image :: Name, link :: FilePath, mapOptions :: [Text], filesystem :: Maybe Formatted}
+-- An image or a snapshot of it, the link to its device, and where its
+-- filesystem is mounted. A snapshot is only read.
+data Mapped = Mapped {pool :: Name, namespace :: Maybe Name, image :: Name, snapshot :: Maybe Name, link :: FilePath, mapOptions :: [Text], filesystem :: Maybe Formatted}
 
 data Formatted = Formatted {at :: FilePath, fsType :: Name, options :: [Text]}
 
@@ -72,7 +73,7 @@ instance FromJSON Attached where
   parseJSON = withObject "attachments" $ \o -> Attached <$> o .: "conf" <*> o .: "entity" <*> o .: "keyring" <*> o .: "fsid" <*> o .: "namespace" <*> o .: "runtime" <*> o .: "group" <*> o .: "maps" <*> o .: "mounts"
 
 instance FromJSON Mapped where
-  parseJSON = withObject "map" $ \o -> Mapped <$> o .: "pool" <*> o .:? "namespace" <*> o .: "image" <*> o .: "link" <*> o .:? "options" .!= [] <*> o .:? "mount"
+  parseJSON = withObject "map" $ \o -> Mapped <$> o .: "pool" <*> o .:? "namespace" <*> o .: "image" <*> o .:? "snapshot" <*> o .: "link" <*> o .:? "options" .!= [] <*> o .:? "mount"
 
 instance FromJSON Formatted where
   parseJSON = withObject "mount" $ \o -> Formatted <$> o .: "path" <*> o .: "fsType" <*> o .:? "options" .!= []
@@ -104,7 +105,7 @@ local :: [String]
 local = ["--conf", "/dev/null"]
 
 spec :: Mapped -> String
-spec mapped = nameString (pool mapped) ++ "/" ++ maybe "" ((++ "/") . nameString) (namespace mapped) ++ nameString (image mapped)
+spec mapped = nameString (pool mapped) ++ "/" ++ maybe "" ((++ "/") . nameString) (namespace mapped) ++ nameString (image mapped) ++ maybe "" (('@' :) . nameString) (snapshot mapped)
 
 -- The device that the kernel has mapped the image to, if any. The kernel
 -- tells without the cluster, and without the service's ceph.conf, which may
@@ -123,7 +124,7 @@ mapped' attached mapped = do
             devicePool d == nameText (pool mapped)
               && deviceNamespace d == maybe "" nameText (namespace mapped)
               && deviceImage d == nameText (image mapped)
-              && deviceSnapshot d == "-"
+              && deviceSnapshot d == maybe "-" nameText (snapshot mapped)
         )
         devices
   where
@@ -160,13 +161,6 @@ attach settings = do
   began <- floor <$> getPOSIXTime :: IO Integer
   limitDescriptors
   attached <- readJson settings
-  -- The kernel's client takes the cluster's keys since Linux 7.0.
-  release <- BC.unpack <$> BS.readFile "/proc/sys/kernel/osrelease"
-  let recent = case reads (takeWhile (/= '.') release) :: [(Int, String)] of
-        [(major, "")] -> major >= 7
-        _ -> False
-  unless (recent || (null (maps attached) && null (mounts attached))) $
-    fail ("RBD images and CephFS mounts need Linux 7.0 or later: this machine runs " ++ takeWhile (/= '\n') release)
   -- The service starts only with what this run attached.
   removeFile (marker attached) `catchIOError` const (pure ())
   unless (null (maps attached)) $ void (readProcessBytes CloseStderr "modprobe" ["rbd"])
@@ -178,7 +172,7 @@ attach settings = do
       Nothing -> do
         -- The device's events do not reach the service's network namespace:
         -- RBD does not wait for them.
-        patiently began $ bounded began "nsenter" (inside attached "rbd" (cluster attached ++ ["device", "map", "--options", T.unpack (T.intercalate "," ("noudev" : mapOptions mapped)), spec mapped]))
+        patiently began $ bounded began "nsenter" (inside attached "rbd" (cluster attached ++ ["device", "map"] ++ ["--read-only" | isJust (snapshot mapped)] ++ ["--options", T.unpack (T.intercalate "," ("noudev" : mapOptions mapped)), spec mapped]))
         mapped' attached mapped >>= maybe (fail ("rbd mapped no device for " ++ spec mapped)) pure
     createDirectoryIfMissing True (takeDirectory (link mapped))
     removeFile (link mapped) `catchIOError` const (pure ())
@@ -186,7 +180,7 @@ attach settings = do
     -- An image without a filesystem is the service's to read and write.
     when (null (filesystem mapped)) $ do
       -- By an access list, which stays when udev sets the device's owner and mode again.
-      callChild "setfacl" ["--modify", "group:" ++ readers attached ++ ":rw", device]
+      callChild "setfacl" ["--modify", "group:" ++ readers attached ++ (if isJust (snapshot mapped) then ":r" else ":rw"), device]
     forM_ (filesystem mapped) $ \formatted -> do
       already <- mounted (at formatted)
       case already of

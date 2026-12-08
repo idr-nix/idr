@@ -93,6 +93,10 @@ OSD its own blank block device. The machines publish their monitors' mesh
 addresses. A new monitor waits until it knows the addresses of **all** IDs in
 `mons` before it initializes its store. The monitors can then form a quorum.
 
+When a monitor moves to another mesh address, the remaining monitors
+must still have quorum to update its address. Move one monitor at a
+time and wait for it to rejoin before moving another.
+
 Monitor stores and OSD directories live under `/var/lib/private/idr-ceph-<service>`.
 Keep this directory across reboots on each storage machine.
 See [persistent data](../preset/README.md#persistent-data).
@@ -129,6 +133,19 @@ system.services.ceph.idr.ceph.settings = {
   osd.osd_memory_target = 4294967296;
   "osd.0".osd_max_backfills = 1;
   "osd.0".crush_location = "root=default host=storage-a";
+};
+```
+
+Put a client's options whose values are secrets under
+`idr.ceph.secretSettings`. Give `secret` to write the value into the
+client's `ceph.conf`, or `secretFile` to write the path of the secret's
+file.
+
+```nix
+# nix/role/storage/nixos-module.nix
+system.services.ceph.idr.ceph.secretSettings."client.rgw.a" = {
+  rgw_keystone_barbican_password.secret = {sopsFile = ./rgw.enc.json; key = "barbican";};
+  rgw_keystone_admin_password_path.secretFile = {sopsFile = ./rgw.enc.json; key = "keystone";};
 };
 ```
 
@@ -269,7 +286,21 @@ Pool properties use the names from `ceph osd pool set`. A pool keeps the
 type (`replicated` by default) and erasure code profile it had at creation.
 Under `cluster.pools.<name>.quota`, set `max_bytes` to a size such as
 `"100G"` or `max_objects` to an object count. A pool can have both limits.
+Set a limit to `"unlimited"` to remove it. A limit that you leave out stays
+as it is.
 Declare each pool named in `cluster.rbd` in `cluster.pools` too.
+
+Ceph makes some pools itself, such as the managers' `.mgr`. Set their
+properties under `cluster.existing_pool_properties.<pool>`. For example, to
+keep `.mgr` on the devices of one class:
+
+```nix
+# nix/role/storage/nixos-module.nix
+system.services.ceph.idr.ceph.cluster = {
+  crush.rules.replicated-ssd = {root = "default"; failure_domain = "host"; device_class = "ssd";};
+  existing_pool_properties.".mgr".crush_rule = "replicated-ssd";
+};
+```
 
 For CephFS, declare a metadata server, a metadata pool and at least one data
 pool. The first data pool is the default. The metadata pool and default
@@ -280,8 +311,9 @@ properties use the names from `ceph fs set`.
 
 Declare subvolumes under `cluster.fs.<fs>.subvolumes.<name>` or
 `cluster.fs.<fs>.subvolume_groups.<group>.subvolumes.<name>`. Set `size`
-for a quota. Set `namespace_isolated = true` to give a new subvolume its
-own RADOS namespace. A subvolume is at `/volumes/<group>/<name>`, or
+for a quota, or `"unlimited"` to remove it. Set
+`namespace_isolated = true` to give a new subvolume its own RADOS
+namespace. A subvolume is at `/volumes/<group>/<name>`, or
 `/volumes/_nogroup/<name>` without a group. See [Clients](#clients) for
 access to a single subvolume.
 
@@ -527,14 +559,15 @@ For additional units, take `conf`, `entity` and `keyring` from
 for the file and `keyring.group` for read access.
 
 Kernel RBD maps (`idr.ceph-client.<name>.rbd.maps`) and CephFS mounts
-(`idr.ceph-client.<name>.mounts`) require Linux 7.0 or later on the machines
-that run the service. On machines with ZFS, choose a kernel that the ZFS
-package supports. `pkgs.linuxPackages_latest` can be too new. Set both
-packages in the application role alongside `system.services.app`.
+(`idr.ceph-client.<name>.mounts`) require Linux 7.0 or later, or 6.18.66 or
+later in the 6.18 series, on the machines that run the service. On machines
+with ZFS, choose a kernel that the ZFS package supports.
+`pkgs.linuxPackages_latest` can be too new. Set both packages in the
+application role alongside `system.services.app`.
 
 ```nix
 # nix/role/app/nixos-module.nix
-boot.kernelPackages = pkgs.linuxPackages_7_2;
+boot.kernelPackages = pkgs.linuxPackages_6_18;
 boot.zfs.package = pkgs.zfs_2_4;
 ```
 
@@ -542,6 +575,8 @@ In the app role's `system.services.app`, use `<pool>/<image>` or
 `<pool>/<namespace>/<image>` as the image name in `rbd.maps`.
 Set the map's `options` for kernel RBD options.
 Add `mount` to mount a filesystem on the image, with its own mount options.
+Use `<pool>/<image>@<snapshot>` to map a snapshot as a read-only device.
+To read its filesystem, mount a [clone](#declared-cluster-state) of it.
 For CephFS, the attribute name under `mounts` is the host mount point.
 Set `fs` to the filesystem name. For an ordinary directory, set
 `directory` to an existing path in that filesystem (default `/`).
@@ -590,10 +625,11 @@ devices and mount points are present.
 
 The client sets a CephFS directory's quota at mount time. Under the mount's
 `quota`, set `max_bytes` in `M`, `G` or `T`, `max_files` for the number of
-files and directories, or both. Give the client the `p` flag in its MDS
-capability, as in `mds = "allow rwp fsname=shared"`. To enforce a limit
-the client cannot change, set the subvolume's `size` in the storage role
-and mount it with a client that lacks `p`.
+files and directories, or both, and `"unlimited"` to remove a limit.
+Give the client the `p` flag in its MDS capability, as in
+`mds = "allow rwp fsname=shared"`. To enforce a limit the client cannot
+change, set the subvolume's `size` in the storage role and mount it with a
+client that lacks `p`.
 
 ```nix
 # nix/role/app/nixos-module.nix
@@ -670,7 +706,8 @@ its secret source. Each user gets exactly its declared S3 keys.
 
 Set `user_quota` for all of a user's buckets together and `bucket_quota`
 for each bucket. Each quota takes `max_size`, `max_objects` or both.
-The gateway enables each declared quota.
+The gateway enables each declared quota. Set a limit to `"unlimited"` to
+remove it.
 
 ```nix
 # nix/role/storage/nixos-module.nix

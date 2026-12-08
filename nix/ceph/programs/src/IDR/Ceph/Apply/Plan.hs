@@ -141,6 +141,8 @@ data Step :: Type where
   Expel :: Text -> Step
   -- A monitor leaves the monitor map.
   Leave :: Name -> Step
+  -- A pool that Ceph made itself gets its declared properties.
+  AdjustExistingPool :: PoolName -> Step
 
 -- The cluster as it is.
 data Observed = Observed
@@ -166,6 +168,8 @@ data Observed = Observed
     alwaysOn :: [Name],
     -- Each pool as Ceph describes it, with the names of the CRUSH rules.
     poolsFound :: Map Name (KeyMap Value),
+    -- Of the pools that Ceph made itself, those with declared properties.
+    existingPoolsFound :: Map PoolName (KeyMap Value),
     rules :: Map Integer Text,
     slots :: Map Name Text,
     -- Whether each OSD is in, and whether it is up.
@@ -263,7 +267,7 @@ data Part = OfCluster | OfServices
 
 plan :: Part -> Declared -> Secrets -> Observed -> [Step]
 plan part declared secrets observed = case part of
-  OfCluster -> authSteps ++ map Expel (strangers observed) ++ slotSteps ++ releaseSteps ++ optionSteps ++ moduleSteps ++ profileSteps ++ ruleSteps ++ poolSteps ++ filesystemSteps ++ take 1 leaving
+  OfCluster -> authSteps ++ map Expel (strangers observed) ++ slotSteps ++ releaseSteps ++ optionSteps ++ moduleSteps ++ profileSteps ++ ruleSteps ++ poolSteps ++ existingPoolSteps ++ filesystemSteps ++ take 1 leaving
   OfServices -> namespaceSteps ++ imageSteps False ++ snapshotSteps ++ imageSteps True ++ mirrorSteps ++ groupSteps ++ subvolumeSteps ++ fsMirrorSteps ++ rosterSteps False ++ boardSteps ++ siteSteps ++ accountSteps ++ userSteps ++ roleSteps ++ rosterSteps True ++ bucketSteps
   where
     grants = M.fromList [(m, g) | (name, g) <- M.toList (granted secrets), Just m <- [managed name]]
@@ -318,6 +322,12 @@ plan part declared secrets observed = case part of
         let found = M.lookup name (poolsFound observed),
         step <- kept (PoolOf name) True (isJust found) (maybe False (not . poolDiffers (rules observed) pool) found)
       ]
+    existingPoolSteps =
+      [ AdjustExistingPool name
+      | (name, wanted') <- M.toList (existingPoolProperties declared),
+        Just found <- [M.lookup name (existingPoolsFound observed)],
+        not (null (changedProperties (rules observed) wanted' found))
+      ]
     filesystemSteps =
       [ step
       | name <- both (filesystems declared) (filesystemsFound observed),
@@ -361,7 +371,7 @@ plan part declared secrets observed = case part of
         subvolume <- subvolumes fs,
         maybe True (`elem` groups) (subvolumeGroup subvolume),
         let found = M.lookup (name, subvolumeGroup subvolume, subvolumeName subvolume) (subvolumesFound observed),
-        step <- kept (SubvolumeOf name (subvolumeGroup subvolume) (subvolumeName subvolume)) True (isJust found) (maybe True (\bytes -> found == Just (Just bytes)) (subvolumeSize subvolume))
+        step <- kept (SubvolumeOf name (subvolumeGroup subvolume) (subvolumeName subvolume)) True (isJust found) (maybe True (\bytes -> found == Just (if bytes == 0 then Nothing else Just bytes)) (subvolumeSize subvolume))
       ]
     -- Of pools that told theirs: a new pool's follow in the next pass.
     present pool = M.member pool (namespacesFound observed)
@@ -627,13 +637,13 @@ changedSettings fs mounted =
 
 -- Whether a pool differs from its declaration, in what can be changed.
 poolDiffers :: Map Integer Text -> Pool -> KeyMap Value -> Bool
-poolDiffers ruleNames pool found = not (null (changedProperties ruleNames pool found)) || not (null (missingApplications pool found)) || not (null (changedQuota pool found))
+poolDiffers ruleNames pool found = not (null (changedProperties ruleNames (properties pool) found)) || not (null (missingApplications pool found)) || not (null (changedQuota pool found))
 
-changedProperties :: Map Integer Text -> Pool -> KeyMap Value -> [(Name, Text)]
-changedProperties ruleNames pool found =
+changedProperties :: Map Integer Text -> Map Name Text -> KeyMap Value -> [(Name, Text)]
+changedProperties ruleNames wanted' found =
   -- An option that the pool does not have is as declared when the declared
   -- value is zero or `unset`: Ceph takes such an option away.
-  [(name, want) | (name, want) <- M.toList (properties pool), not (maybe (sameValue want "0" || want == "unset") (same want) (current (nameText name)))]
+  [(name, want) | (name, want) <- M.toList wanted', not (maybe (sameValue want "0" || want == "unset") (same want) (current (nameText name)))]
   where
     flags = case KM.lookup "flags_names" found of
       Just (String listed) -> T.splitOn "," listed
@@ -692,6 +702,7 @@ describeStep step = case step of
   Retire resource -> "remove " ++ described resource
   Shut resource -> "close " ++ described resource
   Leave name -> "remove monitor " ++ nameString name
+  AdjustExistingPool name -> "set properties of the pool " ++ T.unpack (poolNameText name)
   Expel raw -> "remove entity " ++ T.unpack raw
   where
     described :: Resource c -> String

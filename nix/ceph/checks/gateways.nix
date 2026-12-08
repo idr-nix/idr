@@ -11,6 +11,11 @@ top: {lib, ...}: {
     tenantKey = "AKIAIDRCEPHTEST00002";
     gateways = {
       idr.ceph = {
+        secretSettings."client.rgw.a" = {
+          # A value with each character that ceph.conf escapes.
+          rgw_keystone_barbican_password.secret.exec = "printf %s 'pa#ss;w$r'\"'\"'d\"\\x'";
+          rgw_keystone_admin_password_path.secretFile = common.key "s3-secret";
+        };
         clients = {
           rgw-a = {
             entity = "client.rgw.a";
@@ -46,8 +51,16 @@ top: {lib, ...}: {
         keys.${accessKey} = common.key "s3-secret";
       };
     });
-    # The same without the gateway's users, and with the gateway at another port.
-    withoutUser = common.cluster (lib.recursiveUpdate gateways {idr.ceph.settings."client.rgw.a".rgw_frontends = "beast endpoint=[::]:8081";});
+    # The same without the gateway's user `reports`, with the bounds of the
+    # tenant's quotas taken away, and with the gateway at another port.
+    withoutUser = common.cluster (lib.recursiveUpdate gateways {
+      idr.ceph.settings."client.rgw.a".rgw_frontends = "beast endpoint=[::]:8081";
+      idr.ceph.cluster.rgw.users."acme$bob" = {
+        keys.${tenantKey} = common.key "s3-secret";
+        user_quota.max_objects = "unlimited";
+        bucket_quota.max_size = "unlimited";
+      };
+    });
   in {
     checks.ceph-gateways = pkgs.testers.runNixOSTest {
       imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
@@ -149,6 +162,12 @@ top: {lib, ...}: {
           gateway = "idr-ceph ceph radosgw-admin "
           inside = 'nsenter --target "$(systemctl show shopper.service --property=MainPID --value)" --net -- '
 
+          with subtest("the gateway's secret settings are in its ceph.conf, for its readers alone"):
+              gamma.succeed("test $(stat -c %a /run/idr-ceph-s3-rgw-a/ceph.conf) = 640")
+              gamma.succeed("test -s \"$(sed -n 's/^rgw_keystone_admin_password_path = //p' /run/idr-ceph-s3-rgw-a/ceph.conf)\"")
+              told = gamma.succeed("ceph-conf -c /run/idr-ceph-s3-rgw-a/ceph.conf --name client.rgw.a --show-config-value rgw_keystone_barbican_password")
+              assert told == "pa#ss;w$r'd\"\\x\n", told
+
           with subtest("a declared user reads and writes through the RADOS gateway"):
               alpha.wait_until_succeeds(gateway + "user info --uid reports | jq -e '.keys | length == 1 and .[0].access_key == \"${accessKey}\"'", timeout=240)
               alpha.wait_until_succeeds("s3 /orders -X PUT", timeout=120)
@@ -176,6 +195,9 @@ top: {lib, ...}: {
               alpha.wait_until_succeeds("(S3_PORT=8081 s3 /orders/first >&2 && exit 1) || test $? -eq 22", timeout=120)
               alpha.succeed(gateway + "bucket stats --bucket orders | jq -e '.owner == \"reports\"'")
               alpha.succeed(gateway + "object stat --bucket orders --object first")
+
+          with subtest("a quota's bounds are taken away"):
+              alpha.wait_until_succeeds(gateway + "user info --uid 'acme$bob' | jq -e '.user_quota.enabled and .user_quota.max_objects == -1 and .bucket_quota.enabled and .bucket_quota.max_size == -1'", timeout=180)
         '';
     };
   };

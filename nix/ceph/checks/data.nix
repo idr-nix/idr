@@ -1,17 +1,24 @@
-# Where data goes and what is kept of it, as declared: an OSD's class and a
-# CRUSH rule of its own steps, which a pool follows; an erasure code
-# profile's rule; an image's snapshot and its clone. A change to the
-# declaration takes another snapshot, a protected one.
+# A pool follows a custom CRUSH rule using device classes. The cluster
+# also creates an erasure code profile's rule and clones an image snapshot.
+# A new declaration protects another snapshot and moves Ceph's own pool.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
     common = import ./common.nix {inherit top lib;};
     layout = snapshots: {
       idr.ceph.cluster = {
         osds."0".device_class = "ssd";
+        # Both class trees are there before a rule takes one.
+        osds."1".device_class = "hdd";
+        osds."2".device_class = "hdd";
         crush.rules = {
           # The first replica on the fast device, the others elsewhere.
           mixed.steps = ["take default class ssd" "chooseleaf firstn 1 type host" "emit" "take default class hdd" "chooseleaf firstn -1 type host" "emit"];
           coded.erasure_code_profile = "ec21";
+          replicated-hdd = {
+            root = "default";
+            failure_domain = "host";
+            device_class = "hdd";
+          };
         };
         erasure_code_profiles.ec21 = {
           k = 2;
@@ -38,10 +45,10 @@ top: {lib, ...}: {
       };
     };
     declaration = common.cluster (layout {base = {};});
-    changed = common.cluster (layout {
+    changed = lib.recursiveUpdate (common.cluster (layout {
       base = {};
       kept.protected = true;
-    });
+    })) {idr.ceph.cluster.existing_pool_properties.".mgr".crush_rule = "replicated-hdd";};
   in {
     checks.ceph-data = pkgs.testers.runNixOSTest {
       imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
@@ -89,6 +96,13 @@ top: {lib, ...}: {
           with subtest("a change to the declaration is applied"):
               switch("changed")
               alpha.wait_until_succeeds(rbd + "snap ls rbd/golden --format json | jq -e '[.[] | select(.name == \"kept\")][0].protected == \"true\"'", timeout=120)
+              settled()
+
+          with subtest("the pool that Ceph made itself takes its declared rule, and keeps it"):
+              mgr_rule = admin + "osd pool get .mgr crush_rule --format json | jq -e '.crush_rule == \"replicated-hdd\"'"
+              alpha.succeed(mgr_rule)
+              alpha.succeed(admin + "osd pool set .mgr crush_rule replicated_rule")
+              alpha.wait_until_succeeds(mgr_rule, timeout=120)
               settled()
         '';
     };

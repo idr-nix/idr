@@ -124,7 +124,7 @@
   machine = name: {pkgs, ...}: {
     virtualisation.memorySize = lib.mkForce 3072;
     # The kernel's client takes the cluster's keys since Linux 7.0.
-    boot.kernelPackages = pkgs.linuxPackages_latest;
+    boot.kernelPackages = lib.mkDefault pkgs.linuxPackages_latest;
     virtualisation.emptyDiskImages = [2048 2048];
     environment.systemPackages = [pkgs.ceph pkgs.cryptsetup pkgs.acl pkgs.attr top.self.packages.${pkgs.stdenv.hostPlatform.system}.idr-ceph-admin];
     idr.mesh = lib.mkIf (name == "gamma") {

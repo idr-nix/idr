@@ -133,4 +133,5 @@ in
   assert failed monitors.system.services.ceph == [];
   assert refuses {idr.ceph.settings.global.fsid = "main";} "must be the cluster's UUID";
   assert lib.any (lib.hasInfix "needs its key") (failed (machine {ceph = common.service declaration {mgr.z = {};};}).system.services.ceph);
-  assert refuses {idr.ceph.settings.global.debug_ms = "1\n[osd]";} "single lines"; true
+  assert refuses {idr.ceph.settings.global.debug_ms = "1\n[osd]";} "single lines";
+  assert refuses {idr.ceph.secretSettings.global.rgw_sts_key.secret = common.key "s3-secret";} "only clients read"; true

@@ -59,8 +59,14 @@ top: {lib, ...}: {
       };
     };
     declaration = common.cluster changes;
-    # A tenant's key is replaced.
-    rotated = common.cluster (lib.recursiveUpdate changes {idr.ceph.clients.one.key = common.key "client-app";});
+    # A tenant's key is replaced, and bounds are taken away.
+    rotated = common.cluster (lib.recursiveUpdate changes {
+      idr.ceph.clients.one.key = common.key "client-app";
+      idr.ceph.cluster = {
+        pools.limited.quota.max_objects = "unlimited";
+        fs.shared.subvolume_groups.tenants.subvolumes.one.size = "unlimited";
+      };
+    });
     # A tenant's service, which mounts its subvolume.
     service = name: declared: {
       imports = [top.self.modules.service.mesh declared.idr.ceph.clients.${name}.module common.manual];
@@ -147,9 +153,11 @@ top: {lib, ...}: {
               beta.succeed("as-two rados --pool fs_data --namespace fsvolumens__tenants_two ls | grep -q .")
               beta.fail("as-two rados --pool fs_data --namespace fsvolumens__tenants_one ls")
 
-          with subtest("a tenant's new key is its mount's"):
+          with subtest("a tenant's new key is its mount's, and the bounds that leave are taken away"):
               attached = alpha.succeed("systemctl show one-ceph-one-attach.service --property=ActiveEnterTimestampMonotonic --value")
               switch("rotated")
+              alpha.wait_until_succeeds(admin + """fs subvolume info shared one --group_name tenants --format json | jq -e '.bytes_quota == "infinite"'""", timeout=180)
+              alpha.wait_until_succeeds(admin + """osd pool ls detail --format json | jq -e '[.[] | select(.pool_name == "limited")][0].quota_max_objects == 0'""", timeout=180)
               alpha.wait_until_succeeds("as-one rados --pool fs_data --namespace fsvolumens__tenants_one ls | grep -q .", timeout=180)
               alpha.wait_until_succeeds("grep of-one /mnt/tenant/file", timeout=120)
               started(alpha, "one", 120)

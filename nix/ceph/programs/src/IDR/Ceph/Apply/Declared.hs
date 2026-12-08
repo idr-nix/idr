@@ -75,6 +75,8 @@ data Declared = Declared
     config :: Map Name (Map Name Text),
     modules :: [Name],
     pools :: Map Name Pool,
+    -- The properties that pools which Ceph made itself are to have.
+    existingPoolProperties :: Map PoolName (Map Name Text),
     filesystems :: Map Name Filesystem,
     -- The RBD namespaces and images of pools.
     rbd :: Map Name RbdPool,
@@ -257,6 +259,7 @@ instance FromJSON Declared where
       <*> o .: "config"
       <*> o .: "modules"
       <*> o .: "pools"
+      <*> o .:? "existing_pool_properties" .!= M.empty
       <*> o .: "fs"
       <*> o .: "rbd"
       <*> o .: "rgw_users"
@@ -291,7 +294,7 @@ readSecrets declared = BS.readFile (auth declared) >>= decodeJson (auth declared
 -- A CRUSH rule. A replicated one: where it starts in the CRUSH tree, the
 -- kind of bucket that separates replicas, and the class of devices that it
 -- takes. Or the rule of an erasure code profile. Or one of its own steps,
--- in the language of the CRUSH map, with the type of the pools that it is for.
+-- in the language of the CRUSH map, with its type there.
 data CrushRule
   = CrushRule {root :: Name, failureDomain :: Name, deviceClass :: Maybe Name}
   | ProfileRule Name

@@ -127,13 +127,18 @@ observe declared = do
   running <- ask declared ["versions"] >>= parsed "versions" (withObject "versions" (\o -> M.keys <$> (o .:? "osd" .!= (M.empty :: M.Map Text Integer))))
   own <- T.strip . TE.decodeUtf8Lenient <$> output "ceph" ["--version"]
   (members', voting') <- ask declared ["mon", "dump"] >>= parsed "mon dump" monitors
-  let poolNames = M.fromList [(number, name) | (Just name, found) <- pools', Just (Number n) <- [KM.lookup "pool_id" found], Right number <- [floatingOrInteger n :: Either Double Integer]]
+  let declaredPools = [(name, found) | (raw, found) <- pools', Just name <- [parseName raw]]
+      existing = M.fromList [(name, found) | (raw, found) <- pools', Just name <- [parsePoolName raw], M.member name (existingPoolProperties declared)]
+      poolNames = M.fromList [(number, name) | (name, found) <- declaredPools, Just (Number n) <- [KM.lookup "pool_id" found], Right number <- [floatingOrInteger n :: Either Double Integer]]
   filesystems' <- ask declared ["fs", "dump"] >>= parsed "fs dump" (withObject "filesystems" (\o -> o .: "filesystems" >>= mapM (filesystem poolNames)))
   pure
     Observed
       { entities = M.fromList [(name, e) | (_, Just name, e) <- entities'],
         strangers = [raw | (raw, Nothing, _) <- entities'],
-        unobserved = ["a filesystem has a name that no declaration can have, and is left as it is" | (Nothing, _) <- take 1 [f | f@(Nothing, _) <- filesystems']],
+        unobserved =
+          ["a filesystem has a name that no declaration can have, and is left as it is" | (Nothing, _) <- take 1 [f | f@(Nothing, _) <- filesystems']]
+            -- Ceph makes such a pool when it first needs it.
+            ++ ["the pool " ++ T.unpack (poolNameText name) ++ " is not there yet for its declared properties" | name <- M.keys (existingPoolProperties declared `M.difference` existing)],
         usersKnown = False,
         accountsFound = M.empty,
         rolesFound = M.empty,
@@ -142,7 +147,8 @@ observe declared = do
         options = M.fromList [((section, name), v) | (Just section, Just name, v) <- config'],
         enabled = names enabled',
         alwaysOn = names always,
-        poolsFound = M.fromList [(name, found) | (Just name, found) <- pools'],
+        poolsFound = M.fromList declaredPools,
+        existingPoolsFound = existing,
         rules = M.fromList rules',
         -- A slot that was destroyed for its disk's replacement is free for
         -- the OSD that is declared with its number.
@@ -187,7 +193,7 @@ observe declared = do
     modules' = withObject "modules" $ \o -> (,) <$> o .: "enabled_modules" <*> o .:? "always_on_modules" .!= []
     poolEntry = withObject "pool" $ \o -> do
       name <- o .: "pool_name"
-      pure (parseName name, o)
+      pure (name :: Text, o)
     rule = withObject "rule" $ \o -> (,) <$> o .: "rule_id" <*> o .: "rule_name"
     slot = withObject "osd" $ \o -> do
       number <- o .: "osd" :: Parser Integer
@@ -540,10 +546,14 @@ execute declared secrets observed step = case step of
           unless (got == ExitSuccess) $ fail ("osd getcrushmap: " ++ T.unpack (T.strip (TE.decodeUtf8Lenient told)))
           let version = [T.unpack word' | word' <- take 1 (reverse (T.words (TE.decodeUtf8Lenient told))), not (T.null word'), T.all (`elem` ['0' .. '9']) word']
           perform "crushtool" ["-d", at "bin", "-o", at "txt"]
-          BS.appendFile (at "txt") (TE.encodeUtf8 written)
-          (compiled, _, _) <- command "crushtool" ["-c", at "txt", "-o", at "new"]
+          -- The map has its rules before its weight sets, if it has any.
+          original <- BS.readFile (at "txt")
+          let (before, weightSets) = BS.breakSubstring "\nchoose_args " original
+          BS.writeFile (at "txt") (before <> TE.encodeUtf8 written <> weightSets)
+          -- crushtool tells what it does not take of the rule.
+          (compiled, told', refused) <- command "crushtool" ["-c", at "txt", "-o", at "new"]
           unless (compiled == ExitSuccess) $
-            fail ("The CRUSH map does not take the steps of the rule " ++ text name ++ ": they name a bucket, class or type that it lacks yet, or are not in its language")
+            fail ("The CRUSH map does not take the steps of the rule " ++ text name ++ ": " ++ T.unpack (T.strip (TE.decodeUtf8Lenient (told' <> refused))))
           tell declared (["osd", "setcrushmap"] ++ version ++ ["-i", at "new"])
         )
         `finally` mapM_ (removeIfExists . at) ["bin", "txt", "new"]
@@ -557,10 +567,10 @@ execute declared secrets observed step = case step of
   Create (GroupOf fs group) -> tellAdmin declared ["fs", "subvolumegroup", "create", text fs, text group]
   Update (GroupOf _ _) -> pure ()
   Create (SubvolumeOf fs group name) -> forM_ (declaredSubvolume fs group name) $ \subvolume ->
-    tellAdmin declared (["fs", "subvolume", "create", text fs, text name] ++ grouped group ++ maybe [] (\bytes -> ["--size", show bytes]) (subvolumeSize subvolume) ++ ["--namespace-isolated" | isolated subvolume])
-  -- Never below what it holds.
+    tellAdmin declared (["fs", "subvolume", "create", text fs, text name] ++ grouped group ++ ["--size=" ++ show bytes | Just bytes <- [subvolumeSize subvolume], bytes > 0] ++ ["--namespace-isolated" | isolated subvolume])
+  -- Never below what it holds; 0 is no bound, which Ceph calls inf.
   Update (SubvolumeOf fs group name) -> forM_ (declaredSubvolume fs group name >>= subvolumeSize) $ \bytes ->
-    tellAdmin declared (["fs", "subvolume", "resize", text fs, text name, show bytes] ++ grouped group ++ ["--no_shrink"])
+    tellAdmin declared (["fs", "subvolume", "resize", text fs, text name, if bytes == 0 then "inf" else show bytes] ++ grouped group ++ ["--no_shrink"])
   Create (PoolOf name) -> forM_ (M.lookup name (pools declared)) $ \pool -> do
     -- With its rule, so that it never takes data by another one: a
     -- replicated pool waits for a declared rule that is not there yet, and
@@ -580,6 +590,9 @@ execute declared secrets observed step = case step of
     let this = [o | Object o <- found, KM.lookup "pool_name" o == Just (String (nameText name))]
     forM_ (take 1 this) (adjust name pool)
   Update (PoolOf name) -> forM_ ((,) <$> M.lookup name (pools declared) <*> M.lookup name (poolsFound observed)) (uncurry (adjust name))
+  AdjustExistingPool name ->
+    forM_ ((,) <$> M.lookup name (existingPoolProperties declared) <*> M.lookup name (existingPoolsFound observed)) $ \(wanted', found) ->
+      adjustProperties (T.unpack (poolNameText name)) wanted' found >>= reportProperties
   Create (FilesystemOf name) -> forM_ (M.lookup name (filesystems declared)) $ \fs -> case dataPools fs of
     [] -> fail ("The filesystem " ++ text name ++ " needs a data pool")
     first : _ -> do
@@ -910,8 +923,11 @@ execute declared secrets observed step = case step of
     grouped = maybe [] (\group -> ["--group_name", text group])
     declaredSubvolume fs group name = M.lookup fs (filesystems declared) >>= \found -> listToMaybe [s | s <- subvolumes found, subvolumeGroup s == group, subvolumeName s == name]
     -- A declared quota is set and enforced; one that is not declared is left.
+    -- -1 is no bound. The gateway rounds bytes down to KiB before it takes a
+    -- negative number for -1: -1 byte would become 0.
     limits uid user = forM_ [("user", userQuota user), ("bucket", bucketQuota user)] $ \(scope, declared') -> forM_ declared' $ \quota -> do
-      tellGateway declared (["quota", "set", "--quota-scope=" ++ scope, "--uid", text uid] ++ maybe [] (\n -> ["--max-size", show n]) (maxBytes quota) ++ maybe [] (\n -> ["--max-objects", show n]) (maxObjects quota))
+      let size n = "--max-size=" ++ show (if n == -1 then -2048 else n)
+      tellGateway declared (["quota", "set", "--quota-scope=" ++ scope, "--uid", text uid] ++ maybe [] (pure . size) (maxBytes quota) ++ maybe [] (\n -> ["--max-objects=" ++ show n]) (maxObjects quota))
       tellGateway declared ["quota", "enable", "--quota-scope=" ++ scope, "--uid", text uid]
     imageSpec pool namespace name = text pool ++ "/" ++ maybe "" ((++ "/") . text) namespace ++ text name
     poolPeer pool site = M.lookup pool (rbd declared) >>= poolMirroring >>= M.lookup site . mirrorPeers
@@ -937,24 +953,26 @@ execute declared secrets observed step = case step of
       (Erasure, Just profile') -> ["erasure", text profile']
       (Erasure, Nothing) -> "erasure" : ["default" | ruled]
       (Replicated, _) -> ["replicated"]
-    adjust name pool found = do
+    adjustProperties pool wanted' found = do
       -- What forbids changes is lifted first and set last; the size comes
       -- before what depends on it, and the least size is set again after
       -- it, since Ceph sets its own with a size.
-      let changes = changedProperties (rules observed) pool found
+      let changes = changedProperties (rules observed) wanted' found
           protection = ["nosizechange", "nopgchange", "nodelete"]
           turn (property, v)
             | nameText property `elem` protection = if v `elem` ["true", "1"] then 3 else 0 :: Int
             | nameText property == "size" = 1
             | otherwise = 2
           resized = any ((== "size") . nameText . fst) changes
-          least = [(property, v) | (property, v) <- M.toList (properties pool), nameText property == "min_size", resized, property `notElem` map fst changes]
+          least = [(property, v) | (property, v) <- M.toList wanted', nameText property == "min_size", resized, property `notElem` map fst changes]
       -- A property that the cluster refuses does not keep the others from
       -- being set: one that depends on another, as a number of placement
       -- groups on its limit, is taken in the next pass.
-      refused <- fmap concat . forM (sortOn turn (changes ++ least)) $ \(property, v) ->
+      fmap concat . forM (sortOn turn (changes ++ least)) $ \(property, v) ->
         either (\failure -> [text property ++ ": " ++ describe failure]) (const [])
-          <$> trySync (tell declared (["osd", "pool", "set", text name, text property, T.unpack v] ++ ["--yes-i-really-mean-it" | nameText property == "size", v == "1"]))
+          <$> trySync (tell declared (["osd", "pool", "set", pool, text property, T.unpack v] ++ ["--yes-i-really-mean-it" | nameText property == "size", v == "1"]))
+    adjust name pool found = do
+      refused <- adjustProperties (text name) (properties pool) found
       forM_ (changedQuota pool found) $ \(bound, bytes) ->
         tell declared ["osd", "pool", "set-quota", text name, T.unpack bound, show bytes]
       forM_ (missingApplications pool found) $ \(app, metadata) -> do
@@ -964,7 +982,8 @@ execute declared secrets observed step = case step of
         unless have $ tell declared ["osd", "pool", "application", "enable", text name, text app, "--yes-i-really-mean-it"]
         forM_ metadata $ \(k, v) -> tell declared ["osd", "pool", "application", "set", text name, text app, text k, T.unpack v]
       -- Told at the end: the rest was set meanwhile.
-      unless (null refused) $ fail (unwords (map (++ ";") refused))
+      reportProperties refused
+    reportProperties refused = unless (null refused) $ fail (unwords (map (++ ";") refused))
     -- The key reaches the cluster in a keyring that only this program
     -- reads. A new entity gets its capabilities with it. An entity whose key
     -- changes is imported, with its capabilities, so that it never is

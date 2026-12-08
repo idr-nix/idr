@@ -30,6 +30,8 @@ data Settings = Settings
     state :: FilePath,
     -- ceph.conf's part from the configuration.
     static :: FilePath,
+    -- Whether that part holds secret values, for its readers alone.
+    privateConfig :: Bool,
     -- ceph.conf, which the agent writes.
     conf :: FilePath,
     -- The agent's runtime directory; a daemon's has its name after a dash.
@@ -96,7 +98,7 @@ instance FromJSON Settings where
   parseJSON = withObject "node settings" $ \o -> do
     version <- o .: "version"
     unless (version == (1 :: Int)) $ fail "node settings of another version"
-    Settings <$> o .: "fsid" <*> o .: "state" <*> o .: "static" <*> o .: "conf" <*> o .: "runtime" <*> o .: "mons" <*> o .: "roll" <*> o .:? "keys" <*> o .: "stage" <*> (o .:? "drafts" .!= "/var/lib/idr-mesh/drafts") <*> o .: "addresses" <*> o .: "daemons" <*> o .: "units"
+    Settings <$> o .: "fsid" <*> o .: "state" <*> o .: "static" <*> o .:? "private_config" .!= False <*> o .: "conf" <*> o .: "runtime" <*> o .: "mons" <*> o .: "roll" <*> o .:? "keys" <*> o .: "stage" <*> (o .:? "drafts" .!= "/var/lib/idr-mesh/drafts") <*> o .: "addresses" <*> o .: "daemons" <*> o .: "units"
 
 instance FromJSON MonSettings where
   parseJSON = withObject "monitor settings" $ \o ->

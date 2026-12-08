@@ -42,13 +42,18 @@
     maps =
       lib.mapAttrsToList (spec: map': let
         parts = lib.splitString "/" spec;
+        named = lib.splitString "@" (lib.last parts);
       in {
         pool = lib.head parts;
         namespace =
           if lib.length parts == 3
           then lib.elemAt parts 1
           else null;
-        image = lib.last parts;
+        image = lib.head named;
+        snapshot =
+          if lib.length named == 2
+          then lib.last named
+          else null;
         link = "/run/${hostRuntime}/rbd/${spec}";
         inherit (map') mount;
         # An image with a filesystem is one machine's alone: a second
@@ -61,11 +66,17 @@
         inherit path;
         inherit (mount) fs directory options subvolume;
         quota = lib.filterAttrs (_: v: v != null) {
+          # CephFS takes 0 for no bound.
           max_bytes =
             if mount.quota.max_bytes == null
             then null
+            else if mount.quota.max_bytes == "unlimited"
+            then 0
             else common.bytes mount.quota.max_bytes;
-          inherit (mount.quota) max_files;
+          max_files =
+            if mount.quota.max_files == "unlimited"
+            then 0
+            else mount.quota.max_files;
         };
       })
       own.mounts;
@@ -82,6 +93,26 @@
     } ''
       makeWrapper ${lib.getExe' (pkgs.callPackage ./programs {}) "idr-ceph-node"} $out/bin/idr-ceph-node --prefix PATH : ${lib.makeBinPath [tools pkgs.util-linux pkgs.coreutils pkgs.kmod pkgs.e2fsprogs pkgs.xfsprogs pkgs.acl pkgs.attr]}
     '');
+  # Each setting with a secret value: in ceph.conf, the path of its secret's
+  # file, or a placeholder for the value itself.
+  secretSettings = lib.mapAttrs (section:
+    lib.mapAttrs (option: leaf: let
+      suffix = builtins.substring 0 24 (builtins.hashString "sha256" (builtins.toJSON [section option]));
+      variable = "IDR_${suffix}";
+    in {
+      inherit variable;
+      name = "ceph-${name}-${suffix}";
+      inline = leaf ? secret;
+      source = leaf.secret or leaf.secretFile;
+      value =
+        if leaf ? secret
+        then variable
+        else config.idr.secrets."ceph-${name}-${suffix}".path;
+    }))
+  cluster.secretSettings;
+  secrets = lib.concatMap lib.attrValues (lib.attrValues secretSettings);
+  inline = lib.filter (secret: secret.inline) secrets;
+  files = lib.filter (secret: !secret.inline) secrets;
   settings =
     lib.recursiveUpdate {
       global = {
@@ -94,7 +125,46 @@
       };
       ${client.entity}.keyring = keyring.path;
     }
-    cluster.settings;
+    (lib.recursiveUpdate cluster.settings (lib.mapAttrs (_: lib.mapAttrs (_: secret: secret.value)) secretSettings));
+  text = common.toConf settings;
+  # ceph.conf with secret values is a secret itself, which a generator makes
+  # from the template of its text and placeholders. Each placeholder occurs
+  # once, and they are filled in one pass, so that a value never expands
+  # another.
+  private = inline != [];
+  filled = config.idr.secrets."ceph-${name}-conf";
+  template = pkgs.writeText "ceph-${name}-conf.json" (builtins.toJSON (map (piece:
+    if lib.isString piece
+    then {text = piece;}
+    else {variable = lib.head piece;})
+  (builtins.split "(${lib.concatMapStringsSep "|" (secret: secret.variable) inline})" text)));
+  # Ceph reads `#` and `;` as the start of a comment, `\` as an escape, a
+  # quote as the start of a quoted value and `$` as a metavariable, of which
+  # an empty one is a literal `$`.
+  generator = pkgs.writers.writeNu "ceph-conf-secrets" ''
+    def main [template: path] {
+      let result = open $template | each {|piece|
+        if "text" in $piece { return $piece.text }
+        let value = $env | get $piece.variable | str replace --regex '\n\z' ""
+        if ($value =~ '[\r\n]') {
+          error make {msg: "A secret value of ceph.conf is a single line"}
+        }
+        if ($value =~ '^[\x09-\x0d ]|[\x09-\x0d ]$') {
+          error make {msg: "Ceph trims the white space around a value of ceph.conf: give this one as a file"}
+        }
+        $value | str replace --all '\' '\\' | str replace --all '"' '\"' | str replace --all '$' ('$' + '{}') | str replace --all "'" "\\'" | str replace --all ';' '\;' | str replace --all '#' '\#'
+      } | str join
+      print --no-newline $result
+    }
+  '';
+  static =
+    if private
+    then filled.path
+    else config.configData."ceph-${name}.conf".path;
+  # The secrets that the service reads: ceph.conf with the values, and the
+  # files that it names.
+  read = lib.optional private filled ++ map (secret: config.idr.secrets.${secret.name}) files;
+  targets = map (secret: secret.restartTarget) read;
 in {
   _class = "service";
   key = "${toString ./client.nix}#${cluster.meshId}#${name}";
@@ -108,8 +178,12 @@ in {
         message = "idr.ceph.clients.${name}.module needs a psk and a key that carry their sources, as the secrets of idr.secrets do: the client's machine provides them too.";
       }
       {
-        assertion = lib.all (spec: builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*){1,2}" spec != null) (lib.attrNames own.rbd.maps);
-        message = "idr.ceph-client.${name}.rbd.maps: an image is named `<pool>/<image>` or `<pool>/<namespace>/<image>`.";
+        assertion = lib.all (spec: builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*){1,2}(@[A-Za-z0-9][A-Za-z0-9._-]*)?" spec != null) (lib.attrNames own.rbd.maps);
+        message = "idr.ceph-client.${name}.rbd.maps: an image is named `<pool>/<image>` or `<pool>/<namespace>/<image>`, with `@<snapshot>` after it for a snapshot.";
+      }
+      {
+        assertion = lib.all (spec: !(lib.hasInfix "@" spec) || own.rbd.maps.${spec}.mount == null) (lib.attrNames own.rbd.maps);
+        message = "idr.ceph-client.${name}.rbd.maps: a snapshot is mapped only as a read-only device, without `mount`. To read its filesystem, clone the snapshot with `parent` and map the clone.";
       }
     ];
 
@@ -120,8 +194,8 @@ in {
       inherit (client) entity;
       inherit keyring;
       # Of the sections that a program of this entity reads.
-      static = config.configData."ceph-${name}.conf".path;
-      generation = builtins.hashString "sha256" (builtins.toJSON (lib.filterAttrs (section: _: lib.elem section ["global" "client" client.entity]) settings));
+      inherit static;
+      generation = builtins.hashString "sha256" (builtins.toJSON settings);
       rbd.directory = "/run/${hostRuntime}/rbd";
     };
 
@@ -133,14 +207,24 @@ in {
       units = ["ceph-${name}"];
     };
 
-    idr.secrets."ceph-${name}" = common.keyring client.entity (top.idr-lib.secretSourceOf client.key);
+    idr.secrets =
+      {"ceph-${name}" = common.keyring client.entity (top.idr-lib.secretSourceOf client.key);}
+      // lib.listToAttrs (map (secret: lib.nameValuePair secret.name secret.source) files)
+      // lib.optionalAttrs private {
+        "ceph-${name}-conf" = {
+          secrets = lib.listToAttrs (map (secret: lib.nameValuePair secret.variable secret.source) inline);
+          exec = assert lib.all (secret: lib.length (lib.splitString secret.variable text) == 2) inline;
+            lib.escapeShellArgs [generator template];
+        };
+      };
 
     configData = {
       ${file}.text = builtins.toJSON {
         version = 1;
         inherit (cluster) fsid;
         state = "/var/empty";
-        static = config.configData."ceph-${name}.conf".path;
+        inherit static;
+        private_config = private;
         conf = "/run/${runtime}/ceph.conf";
         runtime = "/run/${runtime}";
         mons = {
@@ -159,14 +243,15 @@ in {
         daemons = [];
         units = [];
       };
-      "ceph-${name}.conf".text = common.toConf settings;
+      "ceph-${name}.conf".text = text;
     };
 
     # The service's programs find the cluster, as this client.
     # The service restarts with a new key, and its images and mounts are made
     # again: the kernel keeps the key that it attached them with, which the
     # cluster no longer takes when the kernel next needs it.
-    idr.secrets-restarts = [keyring.restartTarget];
+    # It reads its secret settings when it starts, too.
+    idr.secrets-restarts = [keyring.restartTarget] ++ targets;
     idr.secrets-restarts-units = lib.optionalAttrs attaches {"ceph-${name}-attach" = [keyring.restartTarget];};
     systemd.service = {
       wants = lib.optional attaches "${unit}-ceph-${name}-attach.service";
@@ -179,11 +264,11 @@ in {
         CEPH_ARGS = lib.mkDefault "--name ${client.entity}";
       };
       serviceConfig = {
-        SupplementaryGroups = [keyring.group];
+        SupplementaryGroups = map (secret: secret.group) read ++ [keyring.group];
         # The service starts with its mounts, or again later.
         ExecStartPre =
           # Once ceph.conf is there, with what the configuration sets in it.
-          ["${node} wait ${config.configData."ceph-${name}.conf".path} /run/${runtime}/ceph.conf"]
+          ["${node} wait ${static} /run/${runtime}/ceph.conf"]
           ++ lib.optional attaches "${lib.getExe' pkgs.coreutils "test"} -e /run/${hostRuntime}/attached"
           ++ map (path: "${lib.getExe' pkgs.util-linux "mountpoint"} --quiet ${path}") paths
           ++ map (spec: "${lib.getExe' pkgs.coreutils "test"} -b /run/${hostRuntime}/rbd/${spec}") (lib.attrNames own.rbd.maps);
@@ -194,15 +279,23 @@ in {
       {
         "ceph-${name}" = {
           description = "ceph.conf of ${unit} for the Ceph client ${name}";
-          serviceConfig = {
-            ExecStart = "${node} run ${directory}/${file}";
-            DynamicUser = true;
-            RuntimeDirectory = runtime;
-            RuntimeDirectoryMode = "0755";
-            RestrictAddressFamilies = ["AF_UNIX" "AF_NETLINK"];
-            Restart = "always";
-            RestartSec = 2;
-          };
+          wants = lib.optional private filled.restartTarget;
+          after = lib.optional private filled.restartTarget;
+          serviceConfig =
+            {
+              ExecStart = "${node} run ${directory}/${file}";
+              DynamicUser = true;
+              RuntimeDirectory = runtime;
+              RuntimeDirectoryMode = "0755";
+              RestrictAddressFamilies = ["AF_UNIX" "AF_NETLINK"];
+              Restart = "always";
+              RestartSec = 2;
+            }
+            # ceph.conf with secret values is for the readers of the key.
+            // lib.optionalAttrs private {
+              Group = keyring.group;
+              SupplementaryGroups = [filled.group];
+            };
         };
       }
       // lib.optionalAttrs attaches {

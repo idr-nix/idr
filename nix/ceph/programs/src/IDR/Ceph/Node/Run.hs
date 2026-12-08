@@ -26,7 +26,7 @@ where
 
 import Control.Monad (forM_, forever, unless, when)
 import Crypto.Hash (SHA256 (..), hashWith)
-import Data.Aeson (Value, eitherDecodeStrict', withObject, (.:), (.:?))
+import Data.Aeson (FromJSON (..), Value, eitherDecodeStrict', withObject, (.:), (.:?))
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Types (Parser, parseMaybe)
 import Data.ByteString qualified as BS
@@ -45,6 +45,7 @@ import IDR.Ceph.Types
 import IDR.Common.File (Durability (..), Private, private, privateFile, readOptionalFile, write)
 import IDR.Common.Log (logLine)
 import IDR.Common.Process (ChildStderr (..), callChild, readProcessBytes)
+import IDR.Common.State qualified as State
 import MAlonzo.Code.IDR.Ceph.Foreign (decideDevice)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, doesPathExist, getSymbolicLinkTarget, pathIsSymbolicLink, removeFile, removePathForcibly, renameDirectory)
 import System.Exit (ExitCode (..))
@@ -117,10 +118,10 @@ run path = do
           _ -> Mons M.empty
     previous <- readIORef written
     case render settings fixed found address of
-      Just contents | previous /= Just contents -> do
+      Just contents | previous /= Just (privateConfig settings, contents) -> do
         target <- privateFile (conf settings)
-        write Atomic (Just 0o644) target contents
-        writeIORef written (Just contents)
+        write Atomic (Just (if privateConfig settings then 0o640 else 0o644)) target contents
+        writeIORef written (Just (privateConfig settings, contents))
         logLine ("Wrote " ++ conf settings)
       _ -> pure ()
     pause 2
@@ -163,9 +164,16 @@ daemon path kindName idName built program = do
   -- With the configuration that its generation is of: the agent may not have
   -- written a deployment's ceph.conf yet.
   fixed <- BS.readFile (static settings)
-  let current' = maybe False (fixed `BS.isPrefixOf`) <$> readOptionalFile (conf settings)
-      await' = current' >>= \is -> unless is (pause 1 >> await')
-  await'
+  let awaitCurrentAddress = do
+        address <- ownAddress
+        written <- readOptionalFile (conf settings)
+        case (address, written) of
+          (Just a, Just contents)
+            | fixed `BS.isPrefixOf` contents,
+              TE.encodeUtf8 ("\npublic_addr = " <> addressText a <> "\n") `BS.isInfixOf` contents ->
+                pure a
+          _ -> pause 1 >> awaitCurrentAddress
+  current <- awaitCurrentAddress
   -- Each child closes every descriptor that could be open: few under a low
   -- limit. The daemon gets the service's limit back.
   limits <- getResourceLimit ResourceOpenFiles
@@ -204,6 +212,7 @@ daemon path kindName idName built program = do
     (Mon, _) -> prepareMon settings this directory >> rekeyMon settings this
     (Osd, Just disk') -> prepareOsd settings this disk' directory
     _ -> createDirectoryIfMissing False directory
+  when (kind this == Mon) $ refreshMonitor settings this directory current
   createDirectoryIfMissing True (state settings </> "crash" </> "posted")
   -- What the daemon runs with, for the unit that restarts outdated ones.
   mark <- privateFile (daemonRuntime settings this </> "generation")
@@ -212,6 +221,29 @@ daemon path kindName idName built program = do
   -- A mirror by its entity: it is a client, whose ID has its kind.
   let named = if kind this `elem` [RbdMirror, CephfsMirror] then ["--name", T.unpack (entityText (entityOf (kind this) (name this)))] else ["-i", nameString (name this)]
   executeFile program False (["-f"] ++ named ++ cephArguments settings) Nothing
+
+-- Only a surviving quorum may change the monitor map. Never synthesize
+-- a new map from the mesh view, which may be stale or partitioned.
+refreshMonitor :: Settings -> Daemon -> FilePath -> Address -> IO ()
+refreshMonitor settings this directory current = do
+  let file = directory </> "idr-address.json"
+  saved <- State.readHeld 1 parseJSON file
+  case saved of
+    State.Unusable reason -> fail (file ++ ": " ++ reason)
+    State.Held previous | previous == current -> pure ()
+    _ -> do
+      case saved of
+        State.Held _ -> do
+          logLine ("Updating the address of " ++ daemonName this ++ " through quorum")
+          let mon args = callChild "ceph" (cephArguments settings ++ ["--name", "mon.", "--keyring", directory </> "keyring", "--connect-timeout", "20", "mon"] ++ args)
+              updated = daemonRuntime settings this </> "monmap"
+          mon ["set-addrs", nameString (name this), T.unpack (monHost [current])]
+          -- ceph-mon binds from its local map before it can contact
+          -- the others. Install the map just committed by quorum.
+          mon ["getmap", "-o", updated]
+          callChild "ceph-mon" (cephArguments settings ++ ["-i", nameString (name this), "--no-mon-config", "--inject-monmap", updated])
+        _ -> pure ()
+      privateFile file >>= \target -> write Durable (Just 0o600) target (State.encodeState 1 current)
 
 -- A new monitor's store is made once the addresses of all declared monitors
 -- are known, and ceph.conf has them: the first monitors then find each other,

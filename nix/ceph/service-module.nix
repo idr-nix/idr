@@ -82,33 +82,40 @@ top: {
     };
   };
   sizeType = types.strMatching "[1-9][0-9]*[MGT]";
+  # A bound, or none.
+  bound = type: types.nullOr (types.either type (types.enum ["unlimited"]));
   quotaOption = what:
     mkOption {
       type = types.nullOr (types.submodule {
         options = {
           max_size = mkOption {
-            type = types.nullOr sizeType;
+            type = bound sizeType;
             default = null;
             example = "10G";
-            description = "The most data, in mebibytes, gibibytes or tebibytes; left as it is when null.";
+            description = "The most data, in mebibytes, gibibytes or tebibytes, or `\"unlimited\"`; left as it is when null.";
           };
           max_objects = mkOption {
-            type = types.nullOr types.ints.positive;
+            type = bound types.ints.positive;
             default = null;
-            description = "The most objects; left as they are when null.";
+            description = "The most objects, or `\"unlimited\"`; left as they are when null.";
           };
         };
       });
       default = null;
       description = "A quota for ${what}, as `radosgw-admin quota set`, which then holds; left as it is when null.";
     };
-  limitsOf = bytes: quota:
+  # A quota as Ceph takes it, where `unlimited` is the bound that means none.
+  limitsOf = bytes: unlimited: quota: let
+    value = render: v:
+      if v == "unlimited"
+      then unlimited
+      else if v == null
+      then null
+      else render v;
+  in
     lib.filterAttrs (_: v: v != null) {
-      max_bytes =
-        if quota.${bytes} == null
-        then null
-        else common.bytes quota.${bytes};
-      inherit (quota) max_objects;
+      max_bytes = value common.bytes quota.${bytes};
+      max_objects = value lib.id quota.max_objects;
     };
 
   # Every entity of the cluster: the declared ones, with Ceph's capabilities
@@ -330,10 +337,11 @@ top: {
     pools =
       lib.mapAttrs (_: pool: {
         inherit (pool) type erasure_code_profile application;
-        quota = limitsOf "max_bytes" pool.quota;
+        quota = limitsOf "max_bytes" 0 pool.quota;
         properties = lib.mapAttrs (_: common.render) (lib.filterAttrs (_: v: v != null) pool.properties);
       })
       cfg.cluster.pools;
+    existing_pool_properties = lib.mapAttrs (_: properties: lib.mapAttrs (_: common.render) (lib.filterAttrs (_: v: v != null) properties)) cfg.cluster.existing_pool_properties;
     fs =
       lib.mapAttrs (_: fs: {
         inherit (fs) metadata_pool data_pools;
@@ -369,8 +377,8 @@ top: {
           then null
           else cfg.cluster.rgw.accounts.${user.account}.id;
       }
-      // lib.optionalAttrs (user.user_quota != null) {user_quota = limitsOf "max_size" user.user_quota;}
-      // lib.optionalAttrs (user.bucket_quota != null) {bucket_quota = limitsOf "max_size" user.bucket_quota;})
+      // lib.optionalAttrs (user.user_quota != null) {user_quota = limitsOf "max_size" (-1) user.user_quota;}
+      // lib.optionalAttrs (user.bucket_quota != null) {bucket_quota = limitsOf "max_size" (-1) user.bucket_quota;})
     cfg.cluster.rgw.users;
     rgw_buckets = lib.mapAttrs (_: bucket: {inherit (bucket) owner versioning policy;}) cfg.cluster.rgw.buckets;
     rgw_endpoint = cfg.cluster.rgw.endpoint;
@@ -473,9 +481,12 @@ top: {
     lib.mapAttrsToList (name: subvolume: {
       inherit group name;
       inherit (subvolume) namespace_isolated;
+      # 0 for none, which Ceph calls infinite.
       size =
         if subvolume.size == null
         then null
+        else if subvolume.size == "unlimited"
+        then 0
         else common.bytes subvolume.size;
     });
   imagesOf = pool: namespace:
@@ -676,6 +687,30 @@ in {
       default = pkgs.ceph;
       defaultText = lib.literalExpression "pkgs.ceph";
       description = "The Ceph package.";
+    };
+
+    secretSettings = mkOption {
+      type = common.secretSections top.idr-lib.types.secretSource;
+      default = {};
+      example = lib.literalExpression ''
+        {
+          "client.rgw.a" = {
+            rgw_keystone_barbican_password.secret = {sopsFile = ./rgw.enc.json; key = "barbican";};
+            rgw_keystone_admin_password_path.secretFile = {sopsFile = ./rgw.enc.json; key = "keystone";};
+          };
+        }
+      '';
+      description = ''
+        Options of the clients' ceph.conf whose values are secrets, by
+        section and option, in the section `client` or a client's `entity`
+        section, as `client.rgw.a`: no daemon of the cluster reads a secret
+        option. Ceph does not tell whether an option takes a file or a
+        value, so `secretFile` gives the path of the secret's file and
+        `secret` the value itself, each with the secret's source. The
+        machine of each client whose sections hold an option provides its
+        secret, and a ceph.conf with values in it is for the readers of the
+        client's key alone.
+      '';
     };
 
     settings = mkOption {
@@ -908,7 +943,7 @@ in {
               type = types.nullOr (types.nonEmptyListOf (types.strMatching "(take|choose|chooseleaf|emit|set_[a-z_]+)( [A-Za-z0-9._~:-]+)*"));
               default = null;
               example = ["take default class ssd" "chooseleaf firstn 1 type host" "emit" "take default class hdd" "chooseleaf firstn -1 type host" "emit"];
-              description = "The rule's steps in the language of the CRUSH map, in place of `root`, `failure_domain` and `device_class`: for what the other forms cannot say, as replicas on devices of two classes.";
+              description = "The rule's steps in the language of the CRUSH map, each without its `step`, in place of `root`, `failure_domain` and `device_class`: for what the other forms cannot say, as replicas on devices of two classes. The cluster's `crushtool` checks them before they are installed.";
             };
             type = mkOption {
               type = types.enum ["replicated" "erasure"];
@@ -1031,15 +1066,15 @@ in {
             };
             quota = {
               max_bytes = mkOption {
-                type = types.nullOr sizeType;
+                type = bound sizeType;
                 default = null;
                 example = "100G";
-                description = "How much the pool may hold, as `ceph osd pool set-quota <pool> max_bytes`, in mebibytes, gibibytes or tebibytes; left as it is when null.";
+                description = "How much the pool may hold, as `ceph osd pool set-quota <pool> max_bytes`, in mebibytes, gibibytes or tebibytes, or `\"unlimited\"`; left as it is when null.";
               };
               max_objects = mkOption {
-                type = types.nullOr types.ints.positive;
+                type = bound types.ints.positive;
                 default = null;
-                description = "How many objects the pool may hold, as `ceph osd pool set-quota <pool> max_objects`; left as it is when null.";
+                description = "How many objects the pool may hold, as `ceph osd pool set-quota <pool> max_objects`, or `\"unlimited\"`; left as it is when null.";
               };
             };
             properties = mkOption {
@@ -1060,16 +1095,28 @@ in {
         '';
       };
 
+      existing_pool_properties = mkOption {
+        type = types.attrsOf (types.attrsOf common.value);
+        default = {};
+        example = lib.literalExpression ''{".mgr".crush_rule = "replicated-ssd";}'';
+        description = ''
+          Properties of pools that Ceph makes itself, such as `.mgr`, as
+          `ceph osd pool set` takes them, by the pool's name. A pool that is
+          not there yet gets them when Ceph has made it. The pool, its other
+          properties and its quota stay Ceph's, also when an entry leaves.
+        '';
+      };
+
       fs = mkOption {
         type = let
           subvolumes = mkOption {
             type = types.attrsOf (types.submodule {
               options = {
                 size = mkOption {
-                  type = types.nullOr sizeType;
+                  type = bound sizeType;
                   default = null;
                   example = "50G";
-                  description = "The subvolume's quota, in mebibytes, gibibytes or tebibytes. It grows to a larger size, and is not set below what the subvolume holds.";
+                  description = "The subvolume's quota, in mebibytes, gibibytes or tebibytes, or `\"unlimited\"`. It grows to a larger size, and is not set below what the subvolume holds.";
                 };
                 namespace_isolated = mkOption {
                   type = types.bool;
@@ -1650,7 +1697,8 @@ in {
                     rgw_zone = cfg.cluster.rgw.zone.name;
                   };
               })
-              (lib.filterAttrs (section: _: section == "global" || section == "client" || lib.hasPrefix "client." section) cfg.settings);
+              (lib.filterAttrs (section: _: lib.elem section ["global" "client" cfg.clients.${name}.entity]) cfg.settings);
+            secretSettings = lib.filterAttrs (section: _: lib.elem section ["client" cfg.clients.${name}.entity]) cfg.secretSettings;
           };
           client = cfg.clients.${name};
         };
@@ -1671,8 +1719,12 @@ in {
           message = "idr.ceph.settings.global.fsid of ${unit} must be the cluster's UUID.";
         }
         {
-          assertion = common.singleLine cfg.settings && common.singleLine cfg.cluster.config;
-          message = "idr.ceph.settings and idr.ceph.cluster.config of ${unit}: sections, options and values are single lines.";
+          assertion = common.singleLine cfg.settings && common.singleLine (lib.mapAttrs (_: lib.mapAttrs (_: _: "")) cfg.secretSettings) && common.singleLine cfg.cluster.config;
+          message = "idr.ceph.settings, idr.ceph.secretSettings and idr.ceph.cluster.config of ${unit}: sections, options and values are single lines.";
+        }
+        {
+          assertion = lib.all (section: lib.elem section (["client"] ++ map (c: c.entity) (lib.attrValues cfg.clients))) (lib.attrNames cfg.secretSettings);
+          message = "idr.ceph.secretSettings of ${unit}: only clients read options with secret values, in the section `client` or a declared client's entity, as `client.rgw.a`.";
         }
         {
           assertion = cfg.mons != [] && lib.allUnique cfg.mons;
@@ -1705,8 +1757,8 @@ in {
         }
         {
           # Ceph reads spaces and dashes in an option's name as underscores.
-          assertion = lib.all (options: lib.all (name: !(lib.elem (lib.concatStringsSep "_" (lib.filter (part: part != "") (lib.splitString "_" (lib.replaceStrings [" " "-" "\t"] ["_" "_" "_"] name)))) reserved)) (lib.attrNames options)) (lib.attrValues cfg.settings);
-          message = "idr.ceph.settings of ${unit}: idr sets the daemons' directories and devices (${lib.concatStringsSep ", " reserved}).";
+          assertion = lib.all (options: lib.all (name: !(lib.elem (lib.concatStringsSep "_" (lib.filter (part: part != "") (lib.splitString "_" (lib.replaceStrings [" " "-" "\t"] ["_" "_" "_"] name)))) reserved)) (lib.attrNames options)) (lib.attrValues cfg.settings ++ lib.attrValues cfg.secretSettings);
+          message = "idr.ceph.settings and secretSettings of ${unit}: idr sets the daemons' directories and devices (${lib.concatStringsSep ", " reserved}).";
         }
         {
           assertion = lib.all (osd: osd.encryption.key == null || (osd.db == null && osd.wal == null)) (lib.attrValues cfg.daemons.osd);
@@ -1747,6 +1799,7 @@ in {
             within cfg.cluster.config
             && lib.all within (lib.attrValues cfg.cluster.config)
             && within cfg.cluster.pools
+            && lib.all within (lib.attrValues cfg.cluster.existing_pool_properties)
             && lib.all (pool: within pool.properties && within pool.application && lib.all within (lib.attrValues pool.application) && (pool.erasure_code_profile == null || named pool.erasure_code_profile)) (lib.attrValues cfg.cluster.pools)
             && within cfg.cluster.crush.rules
             && within cfg.cluster.erasure_code_profiles
@@ -1756,6 +1809,10 @@ in {
             && within cfg.cluster.rbd
             && lib.all (pool: imagesNamed pool.images && within pool.namespaces && lib.all (namespace: imagesNamed namespace.images) (lib.attrValues pool.namespaces)) (lib.attrValues cfg.cluster.rbd);
           message = "idr.ceph.cluster of ${unit}: sections, options, pools, properties, rules, profiles, filesystems, subvolumes, namespaces, images and their snapshots are named with letters, digits and `._/:$-`, starting with a letter or digit, as `osd_pool_default_size`.";
+        }
+        {
+          assertion = lib.all (name: !(lib.hasPrefix "-" name) && builtins.match "[^[:cntrl:]]+" name != null && !(cfg.cluster.pools ? ${name})) (lib.attrNames cfg.cluster.existing_pool_properties);
+          message = "idr.ceph.cluster.existing_pool_properties of ${unit}: name a pool that Ceph makes itself, not a declared one, without a leading `-` and on one line.";
         }
         {
           # Ceph names an isolated subvolume's RADOS namespace after its
@@ -1844,6 +1901,7 @@ in {
     idr.ceph.cluster.osds = lib.listToAttrs (map (name: lib.nameValuePair (lib.removePrefix "osd." name) {}) (lib.filter (lib.hasPrefix "osd.") (lib.attrNames cfg.cluster.auth)));
 
     idr.mesh = {
+      restartUnitsOnAddressChange = map (daemon: daemon.unit) local;
       peers = lib.mkMerge (
         [
           {

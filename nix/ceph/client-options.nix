@@ -87,7 +87,7 @@ in {
             });
             default = {};
             example = lib.literalExpression ''{"rbd/vm1" = {};}'';
-            description = "RBD images that the kernel maps for the service, as `<pool>/<image>` or `<pool>/<namespace>/<image>`.";
+            description = "RBD images that the kernel maps for the service, as `<pool>/<image>` or `<pool>/<namespace>/<image>`, with `@<snapshot>` after it for a snapshot, which is mapped for reading only.";
           };
         };
         mounts = mkOption {
@@ -130,15 +130,15 @@ in {
               };
               quota = {
                 max_bytes = mkOption {
-                  type = types.nullOr (types.strMatching "[1-9][0-9]*[MGT]");
+                  type = types.nullOr (types.either (types.strMatching "[1-9][0-9]*[MGT]") (types.enum ["unlimited"]));
                   default = null;
                   example = "100G";
-                  description = "The most that the mounted directory holds, in mebibytes, gibibytes or tebibytes. The client sets it, and needs `p` among its capabilities of the metadata servers, as `allow rwp`.";
+                  description = "The most that the mounted directory holds, in mebibytes, gibibytes or tebibytes; `\"unlimited\"` removes its bound, and null leaves it as it is. The client sets it, and needs `p` among its capabilities of the metadata servers, as `allow rwp`.";
                 };
                 max_files = mkOption {
-                  type = types.nullOr types.ints.positive;
+                  type = types.nullOr (types.either types.ints.positive (types.enum ["unlimited"]));
                   default = null;
-                  description = "The most files and directories that the mounted directory holds.";
+                  description = "The most files and directories that the mounted directory holds; `\"unlimited\"` removes its bound, and null leaves it as it is.";
                 };
               };
             };

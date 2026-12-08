@@ -4,7 +4,7 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
     common = import ./common.nix {inherit top lib;};
-    declaration = common.cluster {};
+    declaration = common.cluster {idr.ceph.cluster.rbd.rbd.images.raw.snapshots.base = {};};
     # The cluster without its client, a pool, its filesystem and a monitor.
     reduced = let
       ceph = declaration.idr.ceph;
@@ -53,6 +53,9 @@ top: {lib, ...}: {
           }: let
             store = config.system.services.store;
           in {
+            # The 6.18 series, whose client takes the keys as of 6.18.66.
+            boot.kernelPackages = pkgs.linuxPackages_6_18;
+
             # A service that uses the cluster as the client `app`.
             system.services.store = {
               imports = [top.self.modules.service.mesh config.system.services.ceph.idr.ceph.clients.app.module common.manual];
@@ -60,6 +63,7 @@ top: {lib, ...}: {
               idr.ceph-client.app = {
                 rbd.maps."rbd/disk".mount.path = "/mnt/disk";
                 rbd.maps."rbd/raw" = {};
+                rbd.maps."rbd/raw@base" = {};
                 mounts."/mnt/shared" = {
                   fs = "shared";
                   quota = {
@@ -98,6 +102,10 @@ top: {lib, ...}: {
 
           with subtest("a client service uses RADOS, an RBD image and CephFS"):
               started(gamma, "store", 240)
+              gamma.succeed("uname -r | grep -q '^6\\.18\\.'")
+              # The first two bytes of a key tell its type: the kernel's
+              # client takes this one, CEPH_CRYPTO_AES256KRB5.
+              alpha.succeed(admin + "auth get-key client.app | base64 --decode | od --endian=little -An -tu2 -N2 | grep -E '^ +2$'")
               gamma.succeed("as-store rados --pool data put greeting /etc/hostname")
               gamma.succeed("as-store rados --pool data get greeting - | grep gamma")
               # Its capabilities name the pools that it uses.
@@ -110,6 +118,9 @@ top: {lib, ...}: {
               gamma.succeed("getfattr --only-values --name ceph.quota.max_files /mnt/shared | grep -x 1000")
               # An image without a filesystem is a device that the service's group reads and writes, also after udev sets its owner and mode again.
               raw = gamma.succeed("readlink -f /run/idr-ceph-store-app-host/rbd/rbd/raw").strip()
+              # A snapshot is mapped for reading only.
+              gamma.succeed("test $(blockdev --getro /run/idr-ceph-store-app-host/rbd/rbd/raw@base) = 1")
+              gamma.succeed("rbd device list --format json | jq -e 'map(select(.name == \"raw\" and .snap == \"base\")) | length == 1'")
               gamma.succeed(f"udevadm trigger --action=change --settle {raw}")
               gamma.succeed(f"getfacl --omit-header {raw} | grep -E '^group:.+:rw-'")
 

@@ -18,6 +18,9 @@ module IDR.Ceph.Types
     parseName,
     nameText,
     nameString,
+    PoolName,
+    parsePoolName,
+    poolNameText,
     Kind (..),
     kindText,
     Entity,
@@ -27,7 +30,7 @@ module IDR.Ceph.Types
 where
 
 import Data.Aeson (FromJSON (..), FromJSONKey (..), FromJSONKeyFunction (..), ToJSON (..), ToJSONKey, withText)
-import Data.Char (isAsciiLower, isAsciiUpper, isDigit, isHexDigit)
+import Data.Char (isAsciiLower, isAsciiUpper, isControl, isDigit, isHexDigit)
 import Data.Text (Text)
 import Data.Text qualified as T
 
@@ -80,6 +83,25 @@ nameText (Name n) = n
 
 nameString :: Name -> String
 nameString = T.unpack . nameText
+
+-- A pool that Ceph made itself, as `.mgr`, under a name that no declared
+-- pool has. It reaches a command as one argument, which is no option.
+newtype PoolName = PoolName {poolNameText :: Text}
+  deriving stock (Eq, Ord, Show)
+
+parsePoolName :: Text -> Maybe PoolName
+parsePoolName raw
+  | not (T.null raw) && not ("-" `T.isPrefixOf` raw) && not (T.any isControl raw) = Just (PoolName raw)
+  | otherwise = Nothing
+
+instance FromJSON PoolName where
+  parseJSON = withText "pool name" poolNamed
+
+instance FromJSONKey PoolName where
+  fromJSONKey = FromJSONKeyTextParser poolNamed
+
+poolNamed :: (MonadFail m) => Text -> m PoolName
+poolNamed raw = maybe (fail ("not the name of a pool: " ++ show raw)) pure (parsePoolName raw)
 
 instance FromJSON Name where
   parseJSON = withText "name" named

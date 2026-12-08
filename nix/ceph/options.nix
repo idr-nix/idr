@@ -15,6 +15,12 @@ in rec {
   # Sections as in ceph.conf: `global`, a daemon type, or one daemon.
   sections = types.attrsOf (types.attrsOf value);
 
+  # Sections whose options are secrets, each as `{secret = source;}` or
+  # `{secretFile = source;}`.
+  secretSections = sourceType:
+    types.attrsOf (types.attrsOf (types.addCheck (types.lazyAttrsOf sourceType)
+        (v: lib.attrNames v == ["secret"] || lib.attrNames v == ["secretFile"])));
+
   render = v:
     if lib.isBool v
     then lib.boolToString v
