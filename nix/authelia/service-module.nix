@@ -78,8 +78,10 @@ top: {
   credentialOf = key: "authelia-${lib.replaceStrings ["." "_"] ["-" "-"] key}";
   variableOf = key: "AUTHELIA_${lib.toUpper (lib.replaceStrings ["."] ["_"] key)}_FILE";
 
-  # Use Authelia's own identities where they are defined. Other list entries
-  # can opt into merging with an IDR-only _id. Position is independent of ID.
+  # Use Authelia's own identities where they are mandatory and unique; OIDC
+  # keys have none, as a key_id is optional and unique only per use. Other
+  # list entries can opt into merging with an IDR-only _id. Position is
+  # independent of ID.
   belowSettings = loc:
     if loc == []
     then []
@@ -95,8 +97,6 @@ top: {
       in
         if path == ["identity_providers" "oidc" "clients"]
         then "client_id"
-        else if path == ["identity_providers" "oidc" "jwks"]
-        then "key_id"
         else if path == ["session" "cookies"]
         then "domain"
         else "_id";
@@ -206,10 +206,15 @@ top: {
   start = pkgs.writers.writeNu "authelia-start" ''
     def main [binary: string, configuration: string] {
       let result = (^$binary config validate --config $configuration | complete)
+      let report = $"($env.RUNTIME_DIRECTORY)/validation.log"
       if $result.exit_code != 0 {
-        print --stderr "Authelia configuration validation failed. Check the settings and runtime credentials."
+        # The validator's report can show secret values, so it stays out of
+        # the journal, in the service's private runtime directory.
+        [$result.stdout $result.stderr] | str join (char newline) | save --force $report
+        print --stderr $"Authelia configuration validation failed. Read ($report) as root."
         exit $result.exit_code
       }
+      rm --force $report
       exec $binary --config $configuration
     }
   '';
@@ -276,7 +281,15 @@ top: {
     if lib.isList items
     then map (item: item.${value} or null) items
     else [];
-  storedKeys = lib.filter (key: key != null && !(isSecret key)) (inList "key" ["identity_providers" "oidc" "jwks"]);
+  jwksPath = ["identity_providers" "oidc" "jwks"];
+  storedKeys = lib.filter (key: !(isSecret key)) (inList "key" jwksPath);
+  # Authelia requires a key_id to be unique among the keys of one use, and
+  # counts every use but enc as signing.
+  keyIds = lib.filter lib.isString (lib.zipListsWith (id: use:
+    if lib.isString id && id != ""
+    then id + lib.optionalString (use == "enc") " (enc)"
+    else null) (inList "key_id" jwksPath) (inList "use" jwksPath));
+  sharedKeyIds = lib.unique (lib.filter (id: lib.count (other: other == id) keyIds > 1) keyIds);
   clientsPath = ["identity_providers" "oidc" "clients"];
   plainClientSecrets = lib.filter (secret: secret != null && secret != "" && !(isSecret secret) && !(lib.isString secret && lib.hasPrefix "$" secret && !(lib.hasPrefix "$plaintext$" secret))) (inList "client_secret" clientsPath);
   # Authelia also translates these deprecated settings after reading the file.
@@ -424,8 +437,8 @@ in {
         a key in `identity_providers.oidc.jwks` or a client's `client_secret`:
         Authelia reads it on the machine. Scalar settings that Authelia can
         read from a file also accept a source in `secrets`.
-        List entries merge by their native ID, such as `client_id`, or by an
-        `_id` on lists without a native ID. IDR removes `_id` from the
+        Clients merge by `client_id` and cookies by `domain`, entries of
+        other lists by an `_id` that they share. IDR removes `_id` from the
         generated list entries. Entries keep the order of their first
         occurrence, including the ordering of definitions by `lib.mkBefore`
         and `lib.mkAfter`. A null setting is omitted before applying defaults.
@@ -537,7 +550,7 @@ in {
         }
         {
           assertion = usersSecret == null || lib.all (path: at path cfg.settings != false) [["authentication_backend" "password_reset" "disable"] ["authentication_backend" "password_change" "disable"]];
-          message = "idr.authelia.users or usersFile of service ${unit} is read-only, so authentication_backend.password_reset and password_change must stay disabled.";
+          message = "idr.authelia.users or usersFile of service ${unit} is read-only, so authentication_backend.password_reset and password_change must stay disabled. For an external reset, set only password_reset.custom_url.";
         }
         {
           assertion = cookieProblems == [];
@@ -549,7 +562,11 @@ in {
         }
         {
           assertion = storedKeys == [];
-          message = "idr.authelia.settings.identity_providers.oidc.jwks of service ${unit}: give each key as a secret reference, not as text or a file in the store.";
+          message = "idr.authelia.settings.identity_providers.oidc.jwks of service ${unit}: give each key as a secret reference, not as text or a file in the store. Entries that give parts of one key merge by a shared `_id`, not by `key_id`.";
+        }
+        {
+          assertion = sharedKeyIds == [];
+          message = "idr.authelia.settings.identity_providers.oidc.jwks of service ${unit}: keys of one use share a key_id: ${lib.concatStringsSep ", " sharedKeyIds}. Give each key its own key_id, or give entries that are parts of one key a shared `_id`.";
         }
         {
           assertion = plainClientSecrets == [];
@@ -615,6 +632,10 @@ in {
         User = instance;
         StateDirectory = instance;
         StateDirectoryMode = "0700";
+        # Holds the validator's report over the restarts of a unit that fails.
+        RuntimeDirectory = instance;
+        RuntimeDirectoryMode = "0700";
+        RuntimeDirectoryPreserve = "restart";
         UMask = "0077";
         LoadCredential = lib.mapAttrsToList (name: secret: "${name}:${toString secret.path}") loaded;
         # Started once Authelia answers; failed once it has gone.

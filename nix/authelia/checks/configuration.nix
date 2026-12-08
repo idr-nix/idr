@@ -98,6 +98,13 @@
               redirect_uris = ["https://app.example.test/callback"];
             }
           ];
+          idr.authelia.settings.identity_providers.oidc.jwks = [
+            {
+              key_id = "main";
+              use = "enc";
+              key = secret "jwk-enc";
+            }
+          ];
         }
       ];
       idr.authelia = {
@@ -276,7 +283,7 @@ in
   # Secrets stay out of the store, also from configurations with lists.
   && lib.assertMsg (!(lib.any (name: lib.hasInfix (marker name) (configText secondService + builtins.toJSON first.serviceConfig + builtins.toJSON first.environment)) ["storage" "users"])) "No secret bytes may reach the configuration or the unit."
   && lib.assertMsg (lib.hasInfix ''"key":{{ secret "/run/credentials/auth.service/authelia-ref-'' oidcText && lib.hasInfix ''"client_secret":{{ secret "/run/credentials/auth.service/authelia-ref-'' oidcText && !(lib.hasInfix "/run/test-secrets" oidcText)) "Secrets in lists must reach Authelia through its credentials and the template filter."
-  && lib.assertMsg (builtins.length oidc.idr.authelia.settings.identity_providers.oidc.clients == 1 && lib.hasInfix ''"redirect_uris":["https://app.example.test/callback"]'' oidcText) "Modules must be able to configure different fields of the same OIDC client."
+  && lib.assertMsg (builtins.length oidc.idr.authelia.settings.identity_providers.oidc.clients == 1 && lib.hasInfix ''"redirect_uris":["https://app.example.test/callback"]'' oidcText && builtins.length oidc.idr.authelia.settings.identity_providers.oidc.jwks == 2) "Modules must be able to configure different fields of the same OIDC client, and keys that share a key_id stay apart."
   && lib.assertMsg (scalarUnit.environment.AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE
     == "/run/credentials/auth.service/authelia-storage-encryption-key"
     && lib.elem "authelia-storage-encryption-key:/run/test-secrets/storage" scalarUnit.serviceConfig.LoadCredential
@@ -360,6 +367,20 @@ in
     ];
   }) "A portal outside its cookie domain must fail evaluation."
   && lib.assertMsg (refuses "give each key as a secret reference" {idr.authelia.settings.identity_providers.oidc.jwks = [{key = "-----BEGIN PRIVATE KEY-----";}];}) "An OIDC key in the store must fail evaluation."
+  && lib.assertMsg (refuses "share a key_id: main." {
+      idr.authelia.settings.identity_providers.oidc.jwks = [
+        {
+          key_id = "main";
+          key = secret "jwk";
+        }
+        {
+          key_id = "main";
+          use = "sig";
+          key = secret "jwk-next";
+        }
+      ];
+    }
+    && !(lib.any (lib.hasInfix "share a key_id") (failed oidc))) "Keys of one use that share a key_id must fail evaluation, unlike keys of different uses."
   && lib.assertMsg (refuses "must be a digest" {
     idr.authelia.settings.identity_providers.oidc.clients = [
       {

@@ -87,11 +87,11 @@ defaults, which the settings replace:
 | `authentication_backend.file.path` | the users file, with `users` or `usersFile` |
 | `authentication_backend.password_reset.disable`, `password_change.disable` | `true` with `users` or `usersFile` |
 
-Modules can contribute to the same list. Clients merge by `client_id`,
-OIDC signing keys by `key_id`, and cookies by `domain`. In other lists use
-`_id` to merge matching entries. IDR removes that field from the generated
-configuration. List entries keep the order of their first occurrence, so
-use `lib.mkBefore` and `lib.mkAfter` to order contributions to access rules.
+Modules can contribute to the same list. Clients merge by `client_id` and
+cookies by `domain`. In other lists use `_id` to merge matching entries. IDR
+removes that field from the generated configuration. List entries keep the
+order of their first occurrence, so use `lib.mkBefore` and `lib.mkAfter` to
+order contributions to access rules.
 For example, an application role can supply `client_id = "grafana"` and its
 redirect URIs while the auth role supplies the same client's secret reference.
 
@@ -144,8 +144,10 @@ Each of `users` takes the fields of a user in Authelia's
 [users file](https://www.authelia.com/reference/guides/passwords/#yaml-format),
 with its password hash as a secret, and the machine writes the file.
 `usersFile` takes a whole file in that format instead. To change a user,
-edit it and deploy. For a deployment-managed writable file, leave both unset
-and set
+edit it and deploy. To send users to an external password reset service, set
+`settings.authentication_backend.password_reset.custom_url`: Authelia
+links to it in place of a reset of its own. For a deployment-managed
+writable file, leave both unset and set
 `settings.authentication_backend.file.path` to a provisioned file in the
 service's persistent state directory, writable by the service.
 
@@ -620,7 +622,8 @@ it, which signs out users whose sessions are in memory; protected routes answer
 answers `/api/health`, and the unit fails when Authelia refuses
 its configuration or a users file, or cannot reach its database or LDAP; it
 keeps retrying every five seconds. The journal reports validation failures
-without printing the validator's credential-bearing output.
+and names a file in the service's private runtime directory that holds the
+validator's output, which can show secrets.
 
 A new Authelia version migrates the database when it starts. Rolling back the
 machine's generation does not migrate it back; restore the backup taken

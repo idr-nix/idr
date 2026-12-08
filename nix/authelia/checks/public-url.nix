@@ -107,6 +107,17 @@ top: {lib, ...}: {
                   timeout=60,
               )
               assert site("/reports", jar="alice")[0] == 200
+
+          with subtest("a unit that fails validation leaves the validator's report to root"):
+              dropin = "/run/systemd/system/auth.service.d/90-validation.conf"
+              beta.succeed("mkdir -p /run/systemd/system/auth.service.d")
+              beta.succeed(f"printf '%s\n' '[Service]' 'Environment=AUTHELIA_THEME=invalid-theme' > {dropin}")
+              beta.succeed("systemctl daemon-reload && systemctl restart --no-block auth.service")
+              report = "/run/authelia-auth/validation.log"
+              beta.wait_until_succeeds(f"grep -q invalid-theme {report}", timeout=60)
+              beta.succeed(f"test $(stat -c %a {report}) = 600")
+              beta.succeed(f"rm {dropin} && systemctl daemon-reload && systemctl restart auth.service")
+              beta.fail(f"test -e {report}")
         '';
     });
   };
