@@ -117,7 +117,48 @@ top: {lib, ...}: {
       lt-cred-mech = true;
       psql-userdb = "host=db.example.com dbname=coturn user=coturn";
     };
+    overlap = allow:
+      failed (evaluate {
+        turn = gateway {
+          settings = {
+            listening-port = 443;
+            min-port = 443;
+            max-port = 444;
+            no-udp = true;
+            no-auth = true;
+            no-tcp-relay = allow;
+          };
+        };
+      });
     data = builtins.fromJSON (builtins.unsafeDiscardStringContext turn.configData."coturn.json".text);
+    # A certificate that an application of the machine renews.
+    withCertificate = path:
+      evaluate {
+        turn = {config, ...}: {
+          imports = [
+            (gateway {
+              settings = {
+                no-auth = true;
+                cert = config.idr.secrets.renewed;
+                pkey = config.idr.secrets.renewed;
+              };
+            })
+          ];
+          idr.secrets.renewed.path = path;
+        };
+      };
+    renewedMachine = withCertificate "/var/lib/acme/turn/full.pem";
+    renewed = renewedMachine.system.services.turn;
+    renewedData = builtins.fromJSON (builtins.unsafeDiscardStringContext renewed.configData."coturn.json".text);
+    plainFile = failed (evaluate {
+      turn = gateway {
+        settings = {
+          no-auth = true;
+          cert = "/var/lib/acme/turn/full.pem";
+          pkey = secret "tls";
+        };
+      };
+    });
     # Without a credential mechanism, coturn would relay for anyone.
     open = failed (evaluate {turn = gateway {};});
     tokens = failed (evaluate {
@@ -130,6 +171,18 @@ top: {lib, ...}: {
         };
       };
     });
+    realmPeers = settings:
+      failed (evaluate {
+        turn = gateway {
+          privateAddresses = ["10.80.0.10"];
+          privatePeers = ["10.81.2.0/24"];
+          settings = {no-auth = true;} // settings;
+          database = {
+            allowedPeerIps."turn.example.com" = ["10.81.2.1"];
+            deniedPeerIps."turn.example.com" = ["10.81.2.2"];
+          };
+        };
+      });
     invalidPrivate = failed (evaluate {
       turn = gateway {
         relay = "private";
@@ -137,7 +190,6 @@ top: {lib, ...}: {
         privatePeers = ["fdad:41::/64"];
         settings = {
           no-auth = true;
-          allowed-peer-ip = "0.0.0.0-255.255.255.255";
         };
       };
     });
@@ -157,6 +209,7 @@ top: {lib, ...}: {
       ]) "An internet gateway publishes its listeners, TLS without DTLS, to their sources, and its relay ports to any.";
     assert lib.assertMsg (internet.idr.mesh.internet.enable && lib.all (entry: entry.port.from == 1024) internet.idr.mesh.internet.allow) "An internet gateway's relays reach the internet from port 1024 up.";
     assert lib.assertMsg (lib.elem "192.168.0.0-192.168.255.255" internet.idr.coturn.settings.denied-peer-ip) "An internet gateway denies private peers by default.";
+    assert lib.assertMsg (!(lib.any (lib.hasInfix "distinct on the same transport") (overlap true)) && lib.any (lib.hasInfix "distinct on the same transport") (overlap false)) "A TCP listener overlaps only a TCP relay.";
     assert lib.assertMsg (turn.idr.mesh.publish == [] && !turn.idr.mesh.internet.enable) "A mesh gateway without public listeners publishes nothing and has no internet.";
     assert lib.assertMsg (private.idr.coturn.relay == "private" && private.idr.mesh.publish == [] && !private.idr.mesh.internet.enable) "The private gateway binds its attachment without publishing on the host.";
     assert lib.assertMsg (private.idr.coturn.settings.allowed-peer-ip == ["10.81.2.0-10.81.2.255" "fdad:41:0:0:0:0:0:42-fdad:41:0:0:0:0:0:42"]) "Private peers include the entire IPv4 CIDR and the single permitted IPv6 endpoint.";
@@ -171,7 +224,11 @@ top: {lib, ...}: {
       && lib.length onlyRelay.idr.coturn.ipsecRules.inbound == 2
       && onlyRelay.idr.coturn.settings.allocation-default-address-family == "ipv6") "A private IPv6 relay with mesh-only listeners opens its relay range on the attachment.";
     assert lib.assertMsg (lib.length private.idr.coturn.ipsecRules.inbound == 3 && lib.length private.idr.coturn.ipsecRules.outboundLocal == 2 && lib.all (entry: entry.proto == "udp") private.idr.coturn.ipsecRules.outboundLocal && private.idr.coturn.ipsecRules.outbound == []) "A private UDP relay permits outbound traffic from its own listener and relay range.";
-    assert lib.assertMsg (lib.all (fragment: lib.any (lib.hasInfix fragment) invalidPrivate) ["Each family" "Use idr.coturn.privatePeers"]) "The private relay refuses unavailable address families and conflicting peer rules.";
+    assert lib.assertMsg (lib.any (lib.hasInfix "Each family") invalidPrivate) "The private relay refuses unavailable address families.";
+    assert lib.assertMsg (
+      lib.all (fragment: lib.any (lib.hasInfix fragment) (realmPeers {})) ["cannot limit a realm" "deniedPeerIps cannot take effect"]
+      && !(lib.any (lib.hasInfix "allowedPeerIps cannot") (realmPeers {allowed-peer-ip = [];}))
+    ) "A private relay refuses realm peers that its own peer lists make ineffective: ${builtins.toJSON (realmPeers {})}";
     assert lib.assertMsg (turn.idr.coturn.settings.allowed-peer-ip == ["fd5a:1c3e:9b27:5555:5555:5555::-fd5a:1c3e:9b27:5555:5555:5555:ffff:ffff"]) "A mesh gateway allows the ranges of relayTo.";
     assert lib.assertMsg (turn.idr.mesh.peers."555555555555".inbound
       == [
@@ -194,6 +251,14 @@ top: {lib, ...}: {
     assert lib.assertMsg (lib.hasInfix "/run/secrets/alice" turn.configData.secrets.text) "Root copies the secrets of the database.";
     assert lib.assertMsg (lib.hasInfix "/svc-turn--coturn-psql-userdb " withPassword.configData.secrets.text && !lib.hasInfix "db.example.com" withPassword.configData."coturn.json".text) "With userdbPassword, the machine generates the PostgreSQL connection string as a secret.";
     assert lib.assertMsg (lib.any (entry: !entry.assertion && lib.hasInfix "userdbPassword needs" entry.message) (userdb {realm = "turn.example.com";}).assertions) "userdbPassword needs settings.psql-userdb.";
+    assert lib.assertMsg (
+      renewedMachine.systemd.paths.turn-renewal.pathConfig.PathChanged
+      == ["/var/lib/acme/turn/full.pem"]
+      && lib.hasInfix "/var/lib/acme/turn/full.pem " renewed.configData.secrets.text
+      && lib.all (entry: entry ? secretFile) (lib.filter (entry: lib.elem entry.key ["cert" "pkey"]) renewedData.settings)
+    ) "The gateway stages a machine file on deployment and watches it for renewal.";
+    assert lib.assertMsg (lib.any (lib.hasInfix "secret paths without spaces") (failed (withCertificate "/var/lib/acme/turn/full chain.pem"))) "The gateway must reject spaces in a staged certificate path.";
+    assert lib.assertMsg (lib.any (lib.hasInfix "must give cert as secret references") plainFile) "The module refuses a file setting written as a path: ${builtins.toJSON plainFile}";
     assert lib.assertMsg (lib.any (lib.hasInfix "relays for anyone") open) "The module refuses a gateway without a credential mechanism: ${builtins.toJSON open}";
     assert lib.assertMsg (lib.all (fragment: lib.any (lib.hasInfix fragment) tokens) ["oauth needs lt-cred-mech" "prometheus-path"]) "The module refuses oauth without lt-cred-mech, and another Prometheus path: ${builtins.toJSON tokens}";
     assert lib.assertMsg (lib.all (fragment: lib.any (lib.hasInfix fragment) refusing) ["relay-ip, external-ip" "checks only TURN REST API credentials" "relayTo needs relay = \"mesh\"" "must be a peer"]) "The module refuses settings that it owns, users with use-auth-secret, and relayTo without mesh mode or peers: ${builtins.toJSON refusing}";

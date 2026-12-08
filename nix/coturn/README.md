@@ -153,6 +153,10 @@ default. Give customer clients a TURN URI such as `turn:10.80.0.10:3478`
 or use a DNS name for that address. Set `privateListeners = false` to
 serve clients through the mesh listener alone.
 
+Every realm may relay to all of `privatePeers` by default. To give each
+realm its own peers among them, set `settings.allowed-peer-ip = []` and
+list the realm's peers in `database.allowedPeerIps.<realm>`.
+
 To connect private clients to a mesh media server, keep the private listener,
 set `relay = "mesh"` and list the server in `relayTo`. Permit the gateway on
 the server's mesh media ports. An IPv4 client can then receive an IPv6 relay
@@ -210,9 +214,10 @@ of every service in `relayTo`. Use separate gateways for different sets of peers
 Public listeners accept any public source by default. Restrict them with
 `idr.coturn.public.sources` or turn them off with
 `idr.coturn.public.enable = false`. Keep at least one listener enabled and
-choose listening ports outside the relay range. With `no-tcp-relay = true`, the gateway opens
-only UDP relay ports. Clients can still allocate a UDP relay through a TCP
-or TLS listener.
+choose listening ports outside the relay range of the same transport. With
+`no-tcp-relay = true`, the gateway opens only UDP relay ports, and with
+`no-udp-relay = true` only TCP ones. Clients can still allocate a UDP relay
+through a TCP or TLS listener.
 
 Each allocation uses a relay port, so an instance holds at most 10000
 allocations at once by default. Widen the range or add instances for more
@@ -255,9 +260,33 @@ idr.coturn.settings.static-auth-secret = config.idr.secrets.rest;
 
 When the gateway starts coturn, it writes the secret's content into coturn's
 private configuration. The secret never enters the Nix store. File settings
-(`cert`, `pkey`, `dh-file` and `CA-file`) receive the secret's path.
-Text values, including secrets used as text, must fit on one line and
-must not end with a semicolon.
+(`cert`, `pkey`, `dh-file` and `CA-file`) take only secrets and receive the
+path of the gateway's private copy. Text values, including secrets used as
+text, must fit on one line and must not end with a semicolon.
+
+When an application such as ACME renews a
+[file of the machine](../secrets/README.md#use-a-file-of-the-machine),
+the gateway updates the copy and coturn rereads it while serving allocations.
+
+```nix
+# In system.services.turn in nix/role/turn/nixos-module.nix
+idr.secrets = {
+  turn-cert = {path = "/var/lib/acme/turn.example.com/fullchain.pem"; group = "turn-tls";};
+  turn-key = {path = "/var/lib/acme/turn.example.com/key.pem"; group = "turn-tls";};
+};
+idr.coturn.settings = {
+  cert = config.idr.secrets.turn-cert;
+  pkey = config.idr.secrets.turn-key;
+};
+```
+
+Give the certificate that group in the role's NixOS configuration:
+
+```nix
+# In config of nix/role/turn/nixos-module.nix
+users.groups.turn-tls = {};
+security.acme.certs."turn.example.com".group = "turn-tls";
+```
 
 The gateway exports coturn's metrics from every generation through its
 metrics file. You can set `prometheus-username-labels` to include usernames.

@@ -115,21 +115,19 @@ top: {
     from = get "min-port" 20000;
     to = get "max-port" 29999;
   };
-  tcpRelays = !(set "no-tcp-relay");
-  relayEntries =
-    [
-      {
-        proto = "udp";
-        port = relayPorts;
-      }
-    ]
-    ++ lib.optional tcpRelays {
+  relayEntries = lib.optionals (!(set "stun-only")) (
+    lib.optional (!(set "no-udp-relay")) {
+      proto = "udp";
+      port = relayPorts;
+    }
+    ++ lib.optional (!(set "no-tcp-relay")) {
       proto = "tcp";
       port = relayPorts;
-    };
+    }
+  );
   privateRelay = cfg.relay == "private";
   privateListenerEntries = lib.optionals cfg.privateListeners listenerEntries;
-  privateRelayEntries = lib.optionals (privateRelay && !(set "stun-only")) (lib.filter (entry: entry.proto != "udp" || !(set "no-udp-relay")) relayEntries);
+  privateRelayEntries = lib.optionals privateRelay relayEntries;
   ip = import ../ipsec/addresses.nix {inherit lib;};
   privateAllowed = map (network: let bounds = ip.bounds network; in "${bounds.first}-${bounds.last}") cfg.privatePeers;
   deniedAll = ["0.0.0.0-255.255.255.255" "::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"];
@@ -192,20 +190,19 @@ top: {
   # secret, whose content or path the supervisor puts in at run time.
   secretName = secret: "s-${builtins.substring 0 16 (builtins.hashString "sha256" (toString secret.path))}";
   line = key: entry:
-    if isSecret entry
-    then
-      if lib.elem key fileKeys
-      then {
-        inherit key;
-        secretFile = secretName entry;
-      }
-      else {
-        inherit key;
-        secret = secretName entry;
-      }
-    else {
+    if !(isSecret entry)
+    then {
       inherit key;
       value = toString entry;
+    }
+    else if lib.elem key fileKeys
+    then {
+      inherit key;
+      secretFile = secretName entry;
+    }
+    else {
+      inherit key;
+      secret = secretName entry;
     };
   lines = lib.concatLists (lib.mapAttrsToList (key: entry:
     if entry == true
@@ -215,9 +212,16 @@ top: {
     else map (line key) (lib.toList entry))
   settings);
   settingSecrets = lib.filter isSecret (lib.concatMap lib.toList (lib.attrValues settings));
-  # Files that settings name without a secret, which the supervisor watches
-  # for changes, as of certificates that the mesh issues.
-  watchedFiles = lib.concatMap (key: lib.filter lib.isString (lib.toList (settings.${key} or []))) fileKeys;
+  fileEntries = key: lib.toList (settings.${key} or []);
+  # Machine files can change independently of a deployment or secret reload.
+  watchedFiles = lib.unique (map (entry: toString entry.path) (lib.filter
+    (entry: isSecret entry && entry ? source && top.idr-lib.isFileSource entry.source && !lib.hasPrefix builtins.storeDir (toString entry.path))
+    (lib.concatMap fileEntries fileKeys)));
+  renewal =
+    if watchedFiles == []
+    then null
+    else "renewal";
+  plainFiles = lib.filter (key: lib.any (entry: !(isSecret entry)) (fileEntries key)) fileKeys;
 
   database = cfg.database;
   databaseSecrets = lib.optionals (database != null) (
@@ -262,7 +266,7 @@ top: {
 
   data = {
     inherit (cfg) relay slots drainLimit privateAddresses privateListeners;
-    inherit listeners relayPorts tcpRelays;
+    inherit listeners;
     public = cfg.public.enable;
     slotPorts = cfg.slotPorts.from;
     maxLifetime = get "max-allocate-lifetime" 3600;
@@ -272,7 +276,8 @@ top: {
     # generation listens.
     stunProbe = !(set "no-stun" || set "secure-stun");
     settings = lines;
-    files = watchedFiles;
+    # Older supervisors require this list of unstaged paths on reload.
+    files = [];
     database = databaseData;
     turnserver = lib.getExe' cfg.package "turnserver";
     schema = "${cfg.package}/share/turnserver/schema.sql";
@@ -352,7 +357,7 @@ in {
       type = types.listOf (types.addCheck types.str ip.isNetwork);
       default = [];
       example = ["10.81.2.0/24" "fdad:41::42"];
-      description = "Addresses or CIDRs whose media may use a private relay. Each needs a privateAddresses entry of its address family.";
+      description = "Addresses or CIDRs whose media may use a private relay: the bounds of its firewall, and its `allowed-peer-ip` by default. Each needs a privateAddresses entry of its address family.";
     };
     ipsecRules = mkOption {
       readOnly = true;
@@ -391,8 +396,8 @@ in {
         coturn's turnserver.conf, by its option names: `true` for a flag, a
         list for an option given several times. Any value may be a runtime
         secret reference from `idr.secrets`, whose source is in
-        `idr.secrets`: `cert`, `pkey`, `dh-file` and `CA-file` take
-        the secret's path, every other option its content. The gateway sets the
+        `idr.secrets`: `cert`, `pkey`, `dh-file` and `CA-file` take only
+        secrets, by their path, every other option its content. The gateway sets the
         addresses, the logs and Prometheus itself, and derives what it
         publishes and opens from the ports and listeners set here.
       '';
@@ -551,6 +556,21 @@ in {
         message = "idr.coturn.database.secrets need use-auth-secret in idr.coturn.settings.";
       }
       {
+        assertion = database == null || lib.all (range: !lib.hasInfix "/" range) (lib.concatLists (lib.attrValues database.allowedPeerIps ++ lib.attrValues database.deniedPeerIps));
+        message = "idr.coturn.database.allowedPeerIps and deniedPeerIps take addresses or `<first>-<last>` ranges, not CIDRs.";
+      }
+      # coturn allows what allowed-peer-ip lists before it reads a realm's
+      # allowed peers, and denies what denied-peer-ip lists before it reads the
+      # realm's denied ones. A private relay's firewall passes only privatePeers.
+      {
+        assertion = !(privateRelay && cfg.privatePeers != [] && database != null && databaseData.allowedPeerIps != [] && lib.all (range: lib.elem range (lib.toList (settings.allowed-peer-ip or []))) privateAllowed);
+        message = "idr.coturn.settings.allowed-peer-ip allows all privatePeers to every realm, so database.allowedPeerIps cannot limit a realm: set allowed-peer-ip to [] or to the peers that every realm may use.";
+      }
+      {
+        assertion = !(database != null && databaseData.deniedPeerIps != [] && lib.all (range: lib.elem range (lib.toList (settings.denied-peer-ip or []))) deniedAll);
+        message = "idr.coturn.settings.denied-peer-ip denies every peer, as it does by default with a mesh or private relay, so database.deniedPeerIps cannot take effect: limit a private relay's realms with allowedPeerIps, and use a gateway for each set of mesh peers.";
+      }
+      {
         assertion = cfg.relayTo == [] || cfg.relay == "mesh";
         message = "idr.coturn.relayTo needs relay = \"mesh\".";
       }
@@ -571,10 +591,6 @@ in {
         message = "Each family of idr.coturn.privatePeers needs an address of its family in privateAddresses.";
       }
       {
-        assertion = !privateRelay || (settings.allowed-peer-ip == privateAllowed && settings.denied-peer-ip == deniedAll);
-        message = "Use idr.coturn.privatePeers for the address ranges that a private relay grants permissions to.";
-      }
-      {
         assertion = lib.all (id: mesh.peers.${id}.psk != null && mesh.peers.${id}.etcd == null) cfg.relayTo;
         message = "Each service of idr.coturn.relayTo must be a peer in idr.mesh.peers of the gateway's own cluster.";
       }
@@ -591,8 +607,19 @@ in {
         message = "idr.coturn.slotPorts must leave room for every slot and overlap neither the relay ports nor the listening ports.";
       }
       {
-        assertion = !(lib.any (port: overlaps relayPorts (single port)) listenerPorts);
-        message = "coturn's relay ports must not include its listening ports.";
+        # The switch sends a listener's port and transport to the current
+        # generation.
+        assertion = !(lib.any (listener: lib.any (entry: entry.proto == listener.proto && overlaps entry.port (single listener.port)) relayEntries) listenerEntries);
+        message = "coturn's listener and relay ports must be distinct on the same transport.";
+      }
+      {
+        assertion = plainFiles == [];
+        message = "idr.coturn.settings must give ${lib.concatStringsSep ", " plainFiles} as secret references: for a file of the machine, declare idr.secrets.<name>.path and use config.idr.secrets.<name>.";
+      }
+      {
+        # The staging manifest lists one space-separated path and name per line.
+        assertion = lib.all (secret: builtins.match "[^ \n]*" (toString secret.path) != null) references;
+        message = "idr.coturn needs secret paths without spaces or line breaks.";
       }
       {
         assertion = !(settings ? cert) || settings ? pkey;
@@ -658,9 +685,7 @@ in {
     idr.mesh = {
       nftables.tables.coturn_private = lib.mkIf (cfg.privateAddresses != []) {content = privateFirewall;};
       # Every peer may use the gateway over the mesh, as a client.
-      firewall.input = ''
-        meta l4proto { tcp, udp } ct original proto-dst { ${lib.concatMapStringsSep ", " toString listenerPorts} } accept
-      '';
+      firewall.input = lib.concatMapStrings (entry: "meta l4proto ${entry.proto} ct original proto-dst ${toString entry.port} accept\n") listenerEntries;
       # Those that relays reach also send to the relay ports.
       peers = lib.genAttrs cfg.relayTo (_: {inbound = relayEntries;});
       publish =
@@ -683,7 +708,7 @@ in {
             })
           (
             if cfg.relay == "internet"
-            then relayEntries
+            then lib.unique (map (entry: {inherit (entry) proto;}) relayEntries ++ lib.optional (cfg.public.enable && (listeners.udp != null || listeners.dtls != null)) {proto = "udp";})
             else [{proto = "udp";}]
           );
       };
@@ -714,6 +739,19 @@ in {
     };
 
     process.argv = [supervisor "run" directory];
+
+    # Stage renewed files through the same root helper as a deployment. A
+    # running supervisor keeps its original supplementary groups on reload.
+    systemd.paths.${renewal} = {
+      wantedBy = ["paths.target"];
+      pathConfig.PathChanged = watchedFiles;
+    };
+    systemd.services.${renewal} = {
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${lib.getExe' systemdPackage "systemctl"} reload ${unit}.service";
+      };
+    };
 
     systemd.service = let
       copySecrets = "+${supervisor} secrets ${directory}";

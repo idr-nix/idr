@@ -15,6 +15,7 @@ top: {lib, ...}: {
         openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout key.pem -out cert.pem -subj /CN=${name} -days 3650
         cat cert.pem key.pem > $out
       '';
+    dhParameters = name: pkgsLinux.runCommand "coturn-test-dh-${name}.pem" {nativeBuildInputs = [pkgsLinux.openssl];} "openssl dhparam -dsaparam -out $out 2048";
   in {
     checks.coturn-gateway = pkgs.testers.runNixOSTest ({meshFixture, ...}: {
       imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
@@ -26,6 +27,8 @@ top: {lib, ...}: {
           "C /run/mesh-test-secrets/turn-rest 0400 root root - ${pkgsLinux.writeText "turn-rest" "north"}"
           "C /run/mesh-test-secrets/turn-db 0400 root root - ${pkgsLinux.writeText "turn-db" "south"}"
           "C /run/mesh-test-secrets/turn-tls 0400 root root - ${certificate "one"}"
+          # A file of the machine, which its secret's group reads.
+          "C /run/turn-dh/parameters.pem 0440 root root - ${dhParameters "one"}"
         ];
       };
 
@@ -67,8 +70,9 @@ top: {lib, ...}: {
           # Internet access from the mesh needs a name server, which nothing
           # asks here.
           idr.mesh.internet.nameservers = ["192.168.1.1"];
-          system.services.turn = {
+          system.services.turn = {config, ...}: {
             imports = [top.self.modules.service.coturn];
+            idr.secrets.turn-dh.path = "/run/turn-dh/parameters.pem";
             idr.mesh = {
               id = turnId;
               peers.${mediaId}.psk = meshFixture.secret "psk";
@@ -79,6 +83,7 @@ top: {lib, ...}: {
               static-auth-secret = meshFixture.secret "turn-rest";
               cert = meshFixture.secret "turn-tls";
               pkey = meshFixture.secret "turn-tls";
+              dh-file = config.idr.secrets.turn-dh;
               dtls = true;
               min-port = 20000;
               max-port = 20255;
@@ -102,7 +107,11 @@ top: {lib, ...}: {
               settings = {
                 realm = "turn.test";
                 use-auth-secret = true;
-                listening-port = 3479;
+                # A TCP listener on a port of the UDP relays.
+                listening-port = 443;
+                min-port = 443;
+                max-port = 450;
+                no-udp = true;
                 no-tcp-relay = true;
               };
               database.secrets."turn.test" = [(meshFixture.secret "turn-db")];
@@ -117,9 +126,12 @@ top: {lib, ...}: {
             };
             idr.coturn = {
               privateAddresses = ["172.29.0.1" "fdad:29::1"];
-              privatePeers = ["172.29.0.2" "fdad:29::/64"];
+              # The realm's own peers, among those of the network.
+              privatePeers = ["172.29.0.0/24" "fdad:29::/64"];
+              database.allowedPeerIps."turn.test" = ["172.29.0.2" "fdad:29::2"];
               settings = {
                 realm = "turn.test";
+                allowed-peer-ip = [];
                 static-auth-secret = meshFixture.secret "turn-rest";
                 listening-port = 3491;
                 no-tcp-relay = true;
@@ -249,6 +261,14 @@ top: {lib, ...}: {
             assert current("turn")["pid"] == before["pid"], status("turn")
             assert len(generations("turn")) == 1, status("turn")
 
+        with subtest("a machine file is staged again on renewal"):
+            reread = "journalctl --unit turn.service --output cat | grep --count --fixed-strings 'files that coturn reads changed' || true"
+            seen = int(beta.succeed(reread))
+            beta.succeed("grep --recursive --quiet --fixed-strings dh-file=/run/idr-coturn-turn/secrets/ /run/idr-coturn-turn")
+            beta.succeed("cp ${dhParameters "two"} /run/turn-dh/parameters.pem")
+            beta.wait_until_succeeds(f"test $({reread}) -gt {seen}", timeout=30)
+            assert current("turn")["pid"] == before["pid"], status("turn")
+
         with subtest("a restarted supervisor finds its generation again, which goes on serving"):
             before = current("turn")
             main = beta.succeed("systemctl show turn.service --property=MainPID --value").strip()
@@ -265,8 +285,8 @@ top: {lib, ...}: {
         with subtest("the mesh gateway relays a client on the internet into the mesh service of relayTo, over IPv6, and nowhere else"):
             media = mesh_address(alpha, "media")
             app = mesh_address(alpha, "app")
-            lossless(client(f"-W south -u inward -e {media} -r 3480 -n 20 -z 20 -p 3479"))
-            refused = alpha.succeed(f"turnutils_uclient -c --no-even-port -W south -u elsewhere -e {app} -r 8080 -n 5 -z 20 -p 3479 192.168.1.2 2>&1 || true")
+            lossless(client(f"-W south -u inward -e {media} -r 3480 -n 20 -z 20 -t -p 443"))
+            refused = alpha.succeed(f"turnutils_uclient -c --no-even-port -W south -u elsewhere -e {app} -r 8080 -n 5 -z 20 -t -p 443 192.168.1.2 2>&1 || true")
             assert "error 403" in refused, refused
 
         with subtest("the user database changes in place"):
@@ -274,8 +294,8 @@ top: {lib, ...}: {
             beta.succeed("cp ${pkgsLinux.writeText "turn-db" "south2"} /run/mesh-test-secrets/turn-db")
             beta.succeed("systemctl reload turnmesh.service", timeout=150)
             media = mesh_address(alpha, "media")
-            lossless(client(f"-W south2 -u renewed -e {media} -r 3480 -n 20 -z 20 -p 3479"))
-            alpha.fail(f"turnutils_uclient -c --no-even-port -W south -u old -e {media} -r 3480 -n 5 -z 20 -p 3479 192.168.1.2 2>&1 | grep -q 'Total lost packets 0 '")
+            lossless(client(f"-W south2 -u renewed -e {media} -r 3480 -n 20 -z 20 -t -p 443"))
+            alpha.fail(f"turnutils_uclient -c --no-even-port -W south -u old -e {media} -r 3480 -n 5 -z 20 -t -p 443 192.168.1.2 2>&1 | grep -q 'Total lost packets 0 '")
             assert current("turnmesh")["pid"] == before["pid"], status("turnmesh")
 
         with subtest("a change that cannot apply fails the reload, shows in the status, and leaves the generation alone"):
