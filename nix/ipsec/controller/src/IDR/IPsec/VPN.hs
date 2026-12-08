@@ -10,6 +10,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
 import Data.List (find)
+import Data.Map.Strict qualified as M
 import Data.Maybe (catMaybes, fromMaybe)
 import Data.PEM (PEM (..), pemParseBS, pemWriteBS)
 import Data.Set qualified as S
@@ -37,6 +38,13 @@ instance FromJSON Credentials where
       Just path -> pure (PSK path)
       Nothing -> Certificate <$> o .: "certificate" <*> o .: "privateKey" <*> o .: "ca"
 
+-- A further strongSwan setting of the connection or child, as VICI takes it.
+newtype Setting = Setting Vici.Field
+
+instance FromJSON Setting where
+  parseJSON (String value) = pure (Setting (Vici.Atom (encodeUtf8 value)))
+  parseJSON value = Setting . Vici.Items . map encodeUtf8 <$> parseJSON value
+
 data Site = Site
   { siteName :: String,
     interfaceId :: String,
@@ -53,7 +61,9 @@ data Site = Site
     childRekeyTime :: Text,
     dpdDelay :: Text,
     initiate :: Bool,
-    forceEncapsulation :: Bool
+    forceEncapsulation :: Bool,
+    connectionSettings :: M.Map Text Setting,
+    childSettings :: M.Map Text Setting
   }
 
 instance FromJSON Site where
@@ -75,6 +85,8 @@ instance FromJSON Site where
       <*> o .: "dpdDelay"
       <*> o .: "initiate"
       <*> o .: "forceEncapsulation"
+      <*> o .: "connectionSettings"
+      <*> o .: "childSettings"
 
 runtime, xfrm, protocol :: String
 runtime = "/run/idr-ipsec"
@@ -137,7 +149,9 @@ loadCredentials site ike = case credentials site of
   PSK path -> do
     secret <- stripSuffix "\r" . stripSuffix "\n" <$> readRegularFile path
     when (BS.null secret) $ fail "The site PSK is empty"
-    command ike "load-shared"
+    command
+      ike
+      "load-shared"
       [field "id" (connectionName site), field "type" "IKE", field "data" secret, textList "owners" [remoteId site]]
     pure ([field "auth" "psk"], [field "auth" "psk"], Nothing)
   Certificate certPath keyPath caPath -> do
@@ -177,29 +191,38 @@ load site ike = withCredentialLock (install `finally` discardUnusedKeys ike)
           remotes = case localAddress site of
             Nothing -> remoteAddresses site
             Just address -> filter ((== sameFamily address) . sameFamily) (remoteAddresses site)
+          -- A further setting replaces IDR's field of the same name instead
+          -- of being sent beside it.
+          extend settings base =
+            let extras = [(encodeUtf8 key, value) | (key, Setting value) <- M.toList (settings site)]
+             in extras ++ filter ((`notElem` map fst extras) . fst) base
           child =
-            [ textList "local_ts" (localSubnets site),
-              textList "remote_ts" (remoteSubnets site),
-              field "if_id_in" (BC.pack (interfaceId site)),
-              field "if_id_out" (BC.pack (interfaceId site)),
-              seconds "rekey_time" (childRekeyTime site),
-              field "start_action" start,
-              field "close_action" start,
-              field "dpd_action" (if initiate site then "restart" else "clear")
-            ] ++ optionalList "esp_proposals" (espProposals site)
+            extend childSettings $
+              [ textList "local_ts" (localSubnets site),
+                textList "remote_ts" (remoteSubnets site),
+                field "if_id_in" (BC.pack (interfaceId site)),
+                field "if_id_out" (BC.pack (interfaceId site)),
+                seconds "rekey_time" (childRekeyTime site),
+                field "start_action" start,
+                field "close_action" start,
+                field "dpd_action" (if initiate site then "restart" else "clear")
+              ]
+                ++ optionalList "esp_proposals" (espProposals site)
           connection =
-            [ field "version" "2",
-              field "mobike" "no",
-              field "keyingtries" "0",
-              field "encap" encapsulation,
-              textList "local_addrs" [fromMaybe "%any" (localAddress site)],
-              textList "remote_addrs" remotes,
-              seconds "rekey_time" (ikeRekeyTime site),
-              seconds "dpd_delay" (dpdDelay site),
-              ("local", Vici.Section (idField (localId site) : localAuth)),
-              ("remote", Vici.Section (idField (remoteId site) : remoteAuth)),
-              ("children", Vici.Section [(name, Vici.Section child)])
-            ] ++ optionalList "proposals" (ikeProposals site)
+            extend connectionSettings $
+              [ field "version" "2",
+                field "mobike" "no",
+                field "keyingtries" "0",
+                field "encap" encapsulation,
+                textList "local_addrs" [fromMaybe "%any" (localAddress site)],
+                textList "remote_addrs" remotes,
+                seconds "rekey_time" (ikeRekeyTime site),
+                seconds "dpd_delay" (dpdDelay site),
+                ("local", Vici.Section (idField (localId site) : localAuth)),
+                ("remote", Vici.Section (idField (remoteId site) : remoteAuth)),
+                ("children", Vici.Section [(name, Vici.Section child)])
+              ]
+                ++ optionalList "proposals" (ikeProposals site)
           keyFile = siteFile site "key-id"
       command ike "load-conn" [(name, Vici.Section connection)]
       case keyId of
@@ -229,9 +252,10 @@ unload site ike = withCredentialLock (withdraw `finally` revoke)
           `catch` \(err :: Vici.Rejected) -> do
             remaining <- listSAs ike [selector]
             unless (null remaining) $ throwIO err
-    revoke = revokeShared ike name `finally` do
-      removeIfExists (siteFile site "key-id")
-      discardUnusedKeys ike
+    revoke =
+      revokeShared ike name `finally` do
+        removeIfExists (siteFile site "key-id")
+        discardUnusedKeys ike
 
 owned :: Site -> Link -> Bool
 owned site link =
@@ -318,6 +342,6 @@ run action profile = do
     "reload" -> Vici.withConnection (load site)
     "stop" -> do
       removeIfExists (siteFile site "ready")
-      gatewayLink site True `finally`
-        (Vici.withConnectionIfAvailable (unload site) `finally` clearKernel site)
+      gatewayLink site True
+        `finally` (Vici.withConnectionIfAvailable (unload site) `finally` clearKernel site)
     _ -> fail ("Unknown IPsec VPN action " ++ action)

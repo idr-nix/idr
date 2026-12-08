@@ -1,3 +1,4 @@
+import json
 import re
 import shlex
 
@@ -56,6 +57,15 @@ def wait_media(legs):
         machine.wait_until_succeeds(f"test $({count}) -gt {before + 5}", timeout=25)
 
 
+def capture_media(unit, customer_interface):
+    for machine, capture in [
+        (customer, f"tcpdump -i {customer_interface}"),
+        (alpha, "nsenter --net=/run/idr-mesh-netns/voice/namespace tcpdump -i idr-mesh"),
+    ]:
+        machine.succeed(f"{run} --unit={unit} {capture} --immediate-mode -U -s 0 -w /tmp/call.pcap udp")
+        machine.wait_until_succeeds(f"journalctl -u {unit} | grep -q 'listening on'")
+
+
 def dialog_messages(source):
     output = customer.succeed(
         f"tcpdump -tt -nn -A -r /tmp/call.pcap 'udp and src host {source} and port 5080' 2>/dev/null"
@@ -80,7 +90,7 @@ for machine in [alpha, beta, customer, east, west]:
     machine.start()
 alpha.wait_for_unit("idr-etcd-rbac-main.service")
 customer.wait_for_unit("strongswan-swanctl")
-customer.succeed("systemctl start handset")
+customer.succeed("systemctl start handset handset2")
 run = "systemd-run --setenv=PATH=/run/current-system/sw/bin"
 customer.succeed(f"{run} --unit=private-peer ip netns exec handset turnutils_peer -L {phone_ip} -p 3480")
 customer.wait_until_succeeds("swanctl --list-sas --child customer | grep -q INSTALLED", timeout=120)
@@ -94,7 +104,6 @@ sip_healthy = (
 beta.wait_until_succeeds(sip_healthy, timeout=120)
 for unit in ["turnin", "turnout"]:
     beta.wait_until_succeeds(f"jq -e 'any(.content.generations[]; .state == \"current\")' /run/idr-coturn-{unit}/status.json")
-zulu.start()
 turn_client = "turnutils_uclient -v -c --no-even-port -u alice -W public-test-turn"
 
 with subtest("a mesh client obtains a private IPv4 allocation and exchanges data with the customer"):
@@ -120,23 +129,49 @@ with subtest("an IPv4 customer allocates an IPv6 TURN relay to reach a mesh medi
 
 voice_ip = mesh_address(alpha, "voice")
 sip_mesh_ip = mesh_address(beta, "sip")
+
+with subtest("one SIP workload uses different VPNs for two private carriers"):
+    customer.wait_until_succeeds("swanctl --list-sas --child customer2 | grep -q INSTALLED", timeout=55)
+    namespace = "nsenter --net=/run/idr-mesh-netns/sip/namespace"
+    routes = [
+        json.loads(beta.wait_until_succeeds(
+            f"{namespace} ip -j route get {phone} | jq -e '.[] | select(.dev | startswith(\"idri\"))'",
+            timeout=30,
+        ))
+        for phone in [phone_ip, second_phone_ip]
+    ]
+    assert routes[0]["dev"] != routes[1]["dev"], routes
+    assert all(route["prefsrc"] == sip_ip for route in routes), routes
+    capture_media("second-capture", "handset2-lan")
+    voice_command("/dial sip:+4930444@provider2.test")
+    customer.wait_until_succeeds("journalctl -u handset2 | grep -q 'Call established'", timeout=30)
+    wait_media([
+        (alpha, voice_ip, sip_mesh_ip),
+        (alpha, sip_mesh_ip, voice_ip),
+        (customer, second_phone_ip, sip_ip),
+        (customer, sip_ip, second_phone_ip),
+    ])
+    voice_command("/hangup")
+    customer.wait_until_succeeds("journalctl -u handset2 | grep -q terminated", timeout=15)
+    alpha.wait_until_succeeds("journalctl -u voice | grep -q terminated", timeout=15)
+    for machine in (alpha, customer):
+        machine.succeed("systemctl stop second-capture")
+
+zulu.start()
+zulu.wait_for_unit("multi-user.target")
+zulu.wait_for_unit("idr-mesh-firewall@sip.service")
 legs = [
     (alpha, voice_ip, sip_mesh_ip),
     (alpha, sip_mesh_ip, voice_ip),
     (customer, phone_ip, sip_ip),
     (customer, sip_ip, phone_ip),
 ]
-for machine, capture in [
-    (customer, "tcpdump -i handset-lan"),
-    (alpha, "nsenter --net=/run/idr-mesh-netns/voice/namespace tcpdump -i idr-mesh"),
-]:
-    machine.succeed(f"{run} --unit=capture {capture} --immediate-mode -U -s 0 -w /tmp/call.pcap udp")
-    machine.wait_until_succeeds("journalctl -u capture | grep -q 'listening on'")
+capture_media("capture", "handset-lan")
 
 with subtest("a private IPv4 trunk calls the IPv6 mesh application and gets a routable address in its SDP and SIP route"):
     phone_command(f"/dial sip:+4930111@{sip_ip}")
-    for machine, unit in [(alpha, "voice"), (customer, "handset")]:
-        machine.wait_until_succeeds(f"journalctl -u {unit} | grep -q 'Call established'", timeout=45)
+    for machine, unit, count in [(alpha, "voice", 2), (customer, "handset", 1)]:
+        machine.wait_until_succeeds(f"test $(journalctl -u {unit} | grep -c 'Call established') -ge {count}", timeout=45)
     wait_media(legs)
     answer = next(m for m in dialog_messages(sip_ip) if "SIP/2.0 200 " in m and f"c=IN IP4 {sip_ip}" in m)
     assert any(sip_ip in line for line in answer.splitlines() if line.lower().startswith("record-route:")), answer
@@ -160,7 +195,6 @@ with subtest("the standby gateway carries both media sessions after the active g
     customer.succeed("systemctl stop turn-client")
 
 with subtest("the second SIP machine restores the established call on both negotiated addresses and ports"):
-    zulu.wait_for_unit("idr-mesh-agent.service")
     beta.crash()
     zulu.wait_until_succeeds(sip_healthy, timeout=55)
     assert mesh_address(zulu, "sip") == sip_mesh_ip
@@ -186,7 +220,7 @@ with subtest("the second SIP machine restores the established call on both negot
         retry(lambda _: bool(answered_invites(call_id) - before), timeout_seconds=20)
     wait_media(legs)
     phone_command("/hangup")
-    alpha.wait_until_succeeds("journalctl -u voice | grep -q terminated", timeout=15)
+    alpha.wait_until_succeeds("test $(journalctl -u voice | grep -c terminated) -ge 2", timeout=15)
     for machine in [alpha, customer]:
         machine.succeed("systemctl stop capture")
 
@@ -201,7 +235,7 @@ with subtest("the client allocates again on the replacement TURN machine using t
 
 with subtest("the mesh application starts a new outbound call through both replacements"):
     voice_command("/dial sip:+4930222@provider.test")
-    for machine, unit in [(alpha, "voice"), (customer, "handset")]:
-        machine.wait_until_succeeds(f"test $(journalctl -u {unit} | grep -c 'Call established') -ge 2", timeout=30)
+    for machine, unit, count in [(alpha, "voice", 3), (customer, "handset", 2)]:
+        machine.wait_until_succeeds(f"test $(journalctl -u {unit} | grep -c 'Call established') -ge {count}", timeout=30)
     voice_command("/hangup")
     customer.wait_until_succeeds("test $(journalctl -u handset | grep -c terminated) -ge 2", timeout=15)

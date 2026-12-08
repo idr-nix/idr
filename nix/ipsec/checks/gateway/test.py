@@ -63,6 +63,13 @@ with subtest("native IPv4 and IPv6 traffic in both directions over each authenti
                 expect_sender(alpha, exchange(remote_ip, proto, size=size), work_ip, site["work"])
                 expect_sender(customer, exchange(work_ip, proto, source=remote_ip, size=size), remote_ip)
 
+with subtest("an attachment without port filtering carries ICMP"):
+    site = sites["site6"]
+    local, remote = site["workload"][0], site["customer"][0]
+    for destination in site["customer"]:
+        alpha.succeed(route_command(f"ping -c 1 -W 3 {destination}", "work6"))
+    customer.succeed(f"ping -I {remote} -c 1 -W 3 {local}")
+
 with subtest("an IPv6 workload learns the MTU of the protected path"):
     site = sites["site6"]
     beta.succeed("ip -n idr-mesh-site6 link set dev ipsec0 mtu 1280")
@@ -85,9 +92,11 @@ with subtest("both directions enforce the declared port and workload identity"):
     expect_sender(alpha, exchange(remote_ip, "udp", port=restricted, source=work_ip, source_port=media_port), work_ip, site["work"])
     alpha.fail(route_command(exchange(remote_ip, "udp", port=restricted, source=work_ip, source_port=media_port + 1), site["work"]))
     alpha.fail(route_command(exchange(remote_ip), "app"))
-    # An application on another site also has a working tunnel and an
-    # internet route, but no attachment to site4.
-    alpha.fail(route_command(exchange(remote_ip), "work6"))
+    # The workload of site6 also reaches this site through a second
+    # attachment. The address of its first attachment cannot leave here.
+    expect_sender(alpha, exchange(remote_ip), second_site_addresses[0], "work6")
+    alpha.fail(route_command(exchange(remote_ip, source=sites["site6"]["workload"][0]), "work6"))
+    alpha.fail(route_command(f"ping -c 1 -W 1 {remote_ip}", "work6"))
     # The wrong inner source still falls within IKE's broad local selector.
     # No datagram may reach the customer, even if replies cannot return.
     wrong = "10.44.0.99"
@@ -134,6 +143,8 @@ with subtest("the gateway reloads its PSK and requires the replacement for new I
 with subtest("only the site's current CA can authenticate its certificate peer"):
     customer.succeed("swanctl --terminate --ike site6 --timeout 10")
     beta.wait_until_fails("test -f /run/idr-ipsec/site6/ready")
+    expect_sender(alpha, exchange(sites["site4"]["customer"][0]), second_site_addresses[0], "work6")
+    alpha.fail(route_command(exchange(sites["site6"]["customer"][0]), "work6"))
     beta.succeed(
         f"install -m 0400 {unrelated_ca} /run/mesh-test-secrets/ca",
         "systemctl reload idr-ipsec-vpn-site6.service",

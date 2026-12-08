@@ -18,7 +18,7 @@ top: {
   inSelectors = subnets: address: lib.any (subnet: ip.contains subnet address) subnets;
   destinations = a: lib.filter (prefix: lib.any (sameFamily prefix) a.addresses) cfg.remoteSubnets;
   spec = a: {
-    inherit (a) addresses inbound outbound outboundLocal;
+    inherit (a) addresses inbound outbound outboundLocal filterPorts;
     remoteCidrs =
       if a.remoteSubnets == null
       then destinations a
@@ -43,6 +43,14 @@ top: {
       type = types.listOf (types.strMatching "[a-zA-Z0-9_-]+");
       default = [];
     };
+  swanctlSettings = description: let
+    scalar = types.oneOf [types.str types.int types.bool];
+  in
+    mkOption {
+      inherit description;
+      type = types.attrsOf (types.either scalar (types.listOf scalar));
+      default = {};
+    };
   idOption = description:
     mkOption {
       inherit description;
@@ -65,6 +73,11 @@ top: {
         type = types.nullOr (types.nonEmptyListOf t.network);
         default = null;
         description = "Workload-visible destination prefixes, optionally narrowing the site's protected customer networks.";
+      };
+      filterPorts = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Filter TCP and UDP by the attachment rules. Disable to pass all IP protocols within the assigned addresses and routes.";
       };
       inbound = mkOption {
         type = t.rules;
@@ -90,16 +103,10 @@ top: {
     };
     config.module = {config, ...}: {
       imports = [top.self.modules.service.mesh mesh.peers.${name}.module routing];
-      options.idr.ipsecAttachment.addresses = mkOption {
-        type = types.listOf t.address;
-        readOnly = true;
-        description = "Assigned private addresses for services to bind and advertise.";
-      };
       config = {
         idr.mesh.id = lib.mkDefault name;
         idr.mesh.singleton.enable = lib.mkIf a.failover true;
-        idr.ipsecAttachment.addresses = a.addresses;
-        idr.ipsecRouting.attachment = spec a // {gatewayId = mesh.id;};
+        idr.ipsecRouting.attachments.${mesh.id} = spec a;
         assertions = [
           {
             assertion = config.idr.mesh.id == name;
@@ -154,6 +161,22 @@ in {
     ikeRekeyTime = time "Interval between IKE rekeys." "4h";
     childRekeyTime = time "Interval between ESP rekeys." "1h";
     dpdDelay = time "Dead peer detection interval." "30s";
+    swanctl = {
+      connection = swanctlSettings ''
+        Additional strongSwan connection settings, using `swanctl.conf` field names
+        and lists for fields that take multiple values. They may override IDR's
+        `mobike = no` and `keyingtries = 0`. IDR owns the IKE version, endpoint
+        addresses, local port, authentication, child and XFRM interface IDs.
+        `ikeProposals`, `ikeRekeyTime`, `dpdDelay` and `forceEncapsulation` set
+        their fields.
+      '';
+      child = swanctlSettings ''
+        Additional strongSwan settings for the gateway's CHILD_SA, using `swanctl.conf`
+        field names and lists for fields that take multiple values. IDR owns the
+        traffic selectors, policy mode, XFRM interface IDs and lifecycle actions.
+        `espProposals` and `childRekeyTime` set their fields.
+      '';
+    };
     initiate = mkOption {
       type = types.bool;
       default = true;
@@ -204,6 +227,20 @@ in {
       readyMaxAgeSeconds = lib.mkIf cfg.initiate 10;
     };
     assertions = [
+      {
+        assertion = let
+          owned = ["version" "local_addrs" "remote_addrs" "local_port" "local" "remote" "children" "if_id_in" "if_id_out" "proposals" "rekey_time" "dpd_delay" "encap"];
+        in
+          lib.intersectLists owned (lib.attrNames cfg.swanctl.connection) == [];
+        message = "IPsec gateway ${config.systemd.unitName}: swanctl.connection must leave the IKE version, endpoint addresses, local port, authentication, child and XFRM IDs to IDR. Set proposals, rekey_time, dpd_delay and encap with ikeProposals, ikeRekeyTime, dpdDelay and forceEncapsulation.";
+      }
+      {
+        assertion = let
+          owned = ["local_ts" "remote_ts" "mode" "policies" "if_id_in" "if_id_out" "start_action" "close_action" "dpd_action" "esp_proposals" "rekey_time"];
+        in
+          lib.intersectLists owned (lib.attrNames cfg.swanctl.child) == [];
+        message = "IPsec gateway ${config.systemd.unitName}: swanctl.child must leave selectors, policy mode, XFRM IDs and lifecycle actions to IDR. Set esp_proposals and rekey_time with espProposals and childRekeyTime.";
+      }
       {
         assertion = lib.attrNames sources == ["psk"] || lib.attrNames sources == ["ca" "certificate" "privateKey"];
         message = "An IPsec gateway needs either a runtime PSK or a certificate, its private key, and the customer CA.";

@@ -15,12 +15,20 @@ top: {
   specs =
     if ipsecGateway
     then cfg.gateway.attachments
-    else if cfg.attachment != null
-    then {${cfg.attachment.gatewayId} = cfg.attachment;}
-    else {};
+    else cfg.attachments;
+  ip = import ./addresses.nix {inherit lib;};
+  addresses = lib.concatMap (a: a.addresses) (lib.attrValues cfg.attachments);
+  # Keep the first spelling and order when gateways share an IPv6 address.
+  firstAddress = lib.listToAttrs (map (value: lib.nameValuePair (ip.normalized value) value) addresses);
+  localAddresses = map (key: firstAddress.${key}) (lib.unique (map ip.normalized addresses));
+  allRoutes = lib.concatMap (a: a.remoteCidrs) (lib.attrValues cfg.attachments);
   fields = {
     addresses = mkOption {type = types.nonEmptyListOf t.address;};
     remoteCidrs = mkOption {type = types.nonEmptyListOf t.network;};
+    filterPorts = mkOption {
+      type = types.bool;
+      default = true;
+    };
     inbound = mkOption {
       type = t.rules;
       default = [];
@@ -112,6 +120,10 @@ top: {
         if f == "ip"
         then "icmp type { destination-unreachable, time-exceeded, parameter-problem }"
         else "icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem }";
+      verdict =
+        if a.filterPorts
+        then "jump ${chain}_ports"
+        else "accept";
     in
       lib.optionalString (family f a.addresses != [] && family f a.remoteCidrs != []) ''
         ${f} ${local} ${locals} ${lib.optionalString (!incoming) "${f} daddr ${remotes}"} ${errors} ${
@@ -119,17 +131,19 @@ top: {
           then "accept"
           else "ct state related jump errors_${id}_${f}"
         }
-        ${f} ${local} ${locals} ${f} ${remote} ${remotes} jump ${chain}_ports
+        ${f} ${local} ${locals} ${f} ${remote} ${remotes} ${verdict}
       '') ["ip" "ip6"];
   in ''
     chain ${chain} {
       ${addresses}
       counter drop
     }
-    chain ${chain}_ports {
-      ${permitted}
-      counter drop
-    }
+    ${lib.optionalString a.filterPorts ''
+      chain ${chain}_ports {
+        ${permitted}
+        counter drop
+      }
+    ''}
   '';
   # A router can report a lower MTU from outside the remote selectors. Its
   # quoted TCP/UDP connection must still match this attachment's permissions.
@@ -145,9 +159,18 @@ top: {
     in
       lib.optionalString (!ipsecGateway && family f a.addresses != [] && family f a.remoteCidrs != []) ''
         chain errors_${id}_${f} {
-          ${match remotes locals "original proto-dst" a.inbound}
-          ${match locals remotes "original proto-dst" a.outbound}
-          ${match locals remotes "reply proto-dst" a.outboundLocal}
+          ${
+          if a.filterPorts
+          then ''
+            ${match remotes locals "original proto-dst" a.inbound}
+            ${match locals remotes "original proto-dst" a.outbound}
+            ${match locals remotes "reply proto-dst" a.outboundLocal}
+          ''
+          else ''
+            ct original ${f} saddr ${remotes} ct original ${f} daddr ${locals} accept
+            ct original ${f} saddr ${locals} ct original ${f} daddr ${remotes} accept
+          ''
+        }
           counter drop
         }
       '') ["ip" "ip6"];
@@ -167,33 +190,36 @@ top: {
       iifname "ipsec0" drop
     }
   '';
-  gatewayFirewall = let
-    a = cfg.attachment;
-    id = a.gatewayId;
-    dev = device id;
-    protect = f: field: values: verdict:
+  workloadFirewall = let
+    onTunnels = direction: chain:
+      lib.concatStrings (lib.mapAttrsToList (id: _: ''
+          ${direction}name "${device id}" jump ${chain}_${id}
+        '')
+        specs);
+    protect = f: field: values:
       lib.optionalString (family f values != []) ''
-        ${f} ${field} ${set (family f values)} ${verdict}
+        ${f} ${field} ${set (family f values)} drop
       '';
+    protectAddresses = field: lib.concatMapStrings (f: protect f field localAddresses) ["ip" "ip6"];
   in ''
     chain ingress {
       type filter hook prerouting priority -110; policy accept;
-      iifname "${dev}" jump from_site_${id}
+      ${onTunnels "iif" "from_site"}
       iifname "lo" accept
-      ${lib.concatMapStrings (f: protect f "daddr" a.addresses "drop") ["ip" "ip6"]}
+      ${protectAddresses "daddr"}
     }
     chain egress {
       # Generation switches may rewrite a SIP or TURN source port in srcnat.
       type filter hook postrouting priority 110; policy accept;
-      oifname "${dev}" jump to_site_${id}
+      ${onTunnels "oif" "to_site"}
       oifname "lo" accept
-      ${lib.concatMapStrings (f: protect f "saddr" a.addresses "drop") ["ip" "ip6"]}
-      ${lib.concatMapStrings (f: protect f "daddr" a.remoteCidrs "drop") ["ip" "ip6"]}
+      ${protectAddresses "saddr"}
+      ${lib.concatMapStrings (f: protect f "daddr" allRoutes) ["ip" "ip6"]}
     }
     chain forward {
       type filter hook forward priority filter; policy accept;
-      iifname "${dev}" drop
-      oifname "${dev}" drop
+      iifname "idri*" drop
+      oifname "idri*" drop
     }
   '';
 in {
@@ -208,19 +234,34 @@ in {
       default = null;
       internal = true;
     };
-    attachment = mkOption {
-      type = types.nullOr (types.submodule {
-        options = fields // {gatewayId = mkOption {type = t.meshId;};};
-      });
-      default = null;
+    attachments = mkOption {
+      type = types.attrsOf (types.submodule {options = fields;});
+      default = {};
       internal = true;
     };
   };
-  config = lib.mkIf (ipsecGateway || cfg.attachment != null) {
+  options.idr.ipsecAttachment.addresses = mkOption {
+    type = types.listOf t.address;
+    readOnly = true;
+    default = localAddresses;
+    description = "Private IP addresses assigned to this workload across its IPsec attachments.";
+  };
+  config = lib.mkIf (ipsecGateway || cfg.attachments != {}) {
     assertions = [
       {
-        assertion = !ipsecGateway || cfg.attachment == null;
+        assertion = !ipsecGateway || cfg.attachments == {};
         message = "An IPsec router and attachment require separate workload namespaces.";
+      }
+      {
+        assertion = let
+          claims = lib.concatLists (lib.mapAttrsToList (id: a: map (cidr: {inherit id cidr;}) a.remoteCidrs) cfg.attachments);
+        in
+          lib.all (x: lib.all (y: x.id == y.id || !(ip.contains x.cidr y.cidr)) claims) claims;
+        message = "IPsec gateways attached to ${unit} must not claim overlapping destination prefixes.";
+      }
+      {
+        assertion = !(lib.any (cidr: lib.any (ip.contains cidr) addresses) allRoutes);
+        message = "The private addresses of ${unit} and the destinations of its IPsec gateways must be disjoint.";
       }
       {
         assertion = lib.allUnique (map device (lib.attrNames specs));
@@ -236,7 +277,7 @@ in {
       + (
         if ipsecGateway
         then ipsecGatewayFirewall
-        else gatewayFirewall
+        else workloadFirewall
       );
 
     systemd.service = {

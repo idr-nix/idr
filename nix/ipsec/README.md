@@ -36,6 +36,7 @@ in {
       authentication.psk = {sopsFile = ./customer-ike.enc.json; key = "psk";};
       localSubnets = ["100.64.10.0/24"];
       remoteSubnets = ["192.168.40.0/24"];
+      swanctl.connection.reauth_time = "8h";
       attachments.${sipId} = {
         addresses = ["100.64.10.1"];
         inbound = [
@@ -58,6 +59,8 @@ in {
 
 Each list starts empty. Replies to allowed flows pass, including after IPsec gateway
 takeover. Set the attachment's `remoteSubnets` to restrict customer destinations.
+Set `filterPorts = false` on an attachment to carry every IP protocol
+between its addresses and the customer's networks, such as ICMP.
 
 ### Connect the customer site
 
@@ -74,6 +77,10 @@ reauthentication, end the IKE association once both sides have the new credentia
 
 Set `ikeProposals`, `espProposals`, `ikeRekeyTime` and `childRekeyTime`
 to match the peer. Empty proposal lists use strongSwan's defaults.
+`swanctl.connection` and `swanctl.child` take the other settings of the
+connection and its child by their
+[swanctl.conf](https://docs.strongswan.org/docs/latest/swanctl/swanctlConf.html)
+names, such as `reauth_time` in the example above.
 Sites on one machine share a strongSwan daemon and have separate XFRM
 interfaces. Give each PSK site its own remote IKE identity.
 
@@ -90,6 +97,8 @@ in [
 ];
 ```
 
+A workload can import the modules of several gateways, one for each
+customer, whose `remoteSubnets` do not overlap.
 The module assigns `idr.ipsecAttachment.addresses` at startup. The SIP and
 TURN guides show how to use these addresses and derive the port rules.
 [Private SIP carriers](../sip/README.md#private-carriers) ·
@@ -141,3 +150,19 @@ nsenter --net=/run/idr-mesh-netns/customer-vpn/namespace ip -6 route
 Send traffic to an allowed address, protocol and port. Check that the
 installed CHILD_SA covers the expected prefixes and that its packet
 counters increase on both peers.
+
+To debug a peer, raise the IKE daemon's log levels on the machine and read
+its log with `journalctl -u idr-ipsec-charon`. `idr.ipsec.daemon.settings`
+takes the daemon's
+[strongswan.conf](https://docs.strongswan.org/docs/latest/config/strongswanConf.html)
+settings.
+
+```nix
+# On vpn-1
+top: {...}: {
+  idr.ipsec.daemon.settings.charon-systemd.journal = {ike = 2; cfg = 2;};
+  system.services.customer-vpn = {
+    # ...
+  };
+}
+```

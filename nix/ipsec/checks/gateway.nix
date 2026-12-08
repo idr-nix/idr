@@ -63,6 +63,7 @@ top: {lib, ...}: {
         forceEncapsulation = false;
       };
     };
+    secondSiteAddresses = ["10.44.0.6" "fd42:44::6"];
     peerSource = {
       sopsFile = ../../devshell/checks/fixtures/etcd/initial.enc.json;
       format = "json";
@@ -108,10 +109,12 @@ top: {lib, ...}: {
           idr.mesh.internet.nameservers = ["192.168.1.3"];
           system.services = lib.mapAttrs' (name: site:
             lib.nameValuePair site.work {
-              imports = [nodes.beta.system.services.${name}.idr.ipsec.attachments.${site.workId}.module];
+              imports =
+                [nodes.beta.system.services.${name}.idr.ipsec.attachments.${site.workId}.module]
+                ++ lib.optional (name == "site6") nodes.beta.system.services.site4.idr.ipsec.attachments.${site.workId}.module;
               process.argv =
                 [(lib.getExe guestPkgs.python3) "${./gateway/traffic.py}" "listen" "--addresses"]
-                ++ site.workload ++ ["--ports"] ++ testPorts;
+                ++ site.workload ++ lib.optionals (name == "site6") secondSiteAddresses ++ ["--ports"] ++ testPorts;
               systemd.service = {
                 wantedBy = lib.mkOverride 900 [];
                 serviceConfig.DynamicUser = true;
@@ -128,6 +131,7 @@ top: {lib, ...}: {
         beta = {
           idr.network.physical.enable = true;
           imports = [top.self.modules.nixos.ipsec];
+          idr.ipsec.daemon.settings.charon-systemd.journal.ike = 2;
           networking.interfaces.eth1.ipv6.addresses = [
             {
               address = "2001:db8:1::2";
@@ -142,7 +146,7 @@ top: {lib, ...}: {
               imports = [top.self.modules.service.ipsec];
               idr.mesh = {
                 id = site.gatewayId;
-                peers.${site.workId}.psk = peerSource;
+                peers = lib.genAttrs ([site.workId] ++ lib.optional (name == "site4") sites.site6.workId) (_: {psk = peerSource;});
               };
               idr.ipsec = {
                 localAddress = site.gatewayOuter;
@@ -153,21 +157,36 @@ top: {lib, ...}: {
                 initiate = false;
                 ikeProposals = ["aes256-sha256-prfsha256-ecp384"];
                 espProposals = ["aes256gcm16-ecp384"];
+                swanctl = {
+                  connection.fragmentation = true;
+                  child.life_time = "90m";
+                };
                 authentication =
                   if name == "site4"
                   then {psk = meshFixture.secret "key4";}
                   else lib.genAttrs ["certificate" "privateKey" "ca"] meshFixture.secret;
-                attachments.${site.workId} = {
-                  addresses = site.workload;
-                  inbound = rule permitted;
-                  outbound = rule permitted;
-                  outboundLocal = [
-                    {
-                      proto = "udp";
-                      port = mediaPort;
-                    }
-                  ];
-                };
+                attachments =
+                  {
+                    ${site.workId} = {
+                      filterPorts = name == "site4";
+                      addresses = site.workload;
+                      inbound = rule permitted;
+                      outbound = rule permitted;
+                      outboundLocal = [
+                        {
+                          proto = "udp";
+                          port = mediaPort;
+                        }
+                      ];
+                    };
+                  }
+                  // lib.optionalAttrs (name == "site4") {
+                    ${sites.site6.workId} = {
+                      addresses = secondSiteAddresses;
+                      inbound = rule permitted;
+                      outbound = rule permitted;
+                    };
+                  };
               };
               systemd.service.wantedBy = lib.mkOverride 900 [];
             })
@@ -198,6 +217,7 @@ top: {lib, ...}: {
         + ''
           sites = json.loads('${builtins.toJSON sites}')
           traffic = "${traffic}"
+          second_site_addresses = json.loads('${builtins.toJSON secondSiteAddresses}')
           tcpdump = "${lib.getExe guestPkgs.tcpdump}"
           permitted, restricted, media_port = ${toString permitted}, ${toString restricted}, ${toString mediaPort}
           old_psk = "${psk}"

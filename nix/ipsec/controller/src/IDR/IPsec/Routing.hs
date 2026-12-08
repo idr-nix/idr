@@ -21,7 +21,7 @@ import Network.Socket.ByteString qualified as NSB
 import System.Directory (doesDirectoryExist)
 import System.Environment (getEnv)
 import System.Exit (ExitCode (ExitSuccess))
-import System.FilePath ((</>), takeDirectory)
+import System.FilePath (takeDirectory, (</>))
 import System.IO.Error (isDoesNotExistError, tryIOError)
 import Text.Read (readMaybe)
 
@@ -49,7 +49,7 @@ instance FromJSON Endpoint where
   parseJSON = withObject "routing endpoint" $ \o ->
     Endpoint <$> (o .: "addresses" >>= traverse parseIP) <*> o .: "remoteCidrs" <*> (o .: "peerRange" >>= range) <*> o .: "interface"
 
-range :: MonadFail m => String -> m (AddrRange IPv6)
+range :: (MonadFail m) => String -> m (AddrRange IPv6)
 range = maybe (fail "Invalid routing IPv6 range") pure . readMaybe
 
 localDevice, groupId, protocol :: String
@@ -64,7 +64,8 @@ fallbackMetric = 32000
 
 ownedLinks :: IO (M.Map String Link)
 ownedLinks =
-  M.fromList . map (\link -> (interfaceName link, link))
+  M.fromList
+    . map (\link -> (interfaceName link, link))
     . filter (\link -> group link `elem` [Just (Number 1229214257), Just (String "1229214257")])
     <$> links []
 
@@ -251,9 +252,7 @@ run action config = do
       (status, _) <- readProcessBytes InheritStderr "nft" ["list", "table", "inet", "idr_ipsec_routing"]
       unless (status == ExitSuccess) (fail "The IPsec routing firewall is unavailable")
       fallbacks profile False
-      unless (gateway profile) $ case M.elems (endpoints profile) of
-        [spec] -> localAddresses (addresses spec)
-        _ -> fail "Expected one IPsec gateway for an IPsec attachment"
+      unless (gateway profile) $ localAddresses (concatMap addresses (M.elems (endpoints profile)))
       reconcile profile
       touch marker
       notifyReady

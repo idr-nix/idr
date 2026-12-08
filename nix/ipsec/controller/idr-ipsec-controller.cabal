@@ -13,7 +13,10 @@ custom-setup
 
 executable idr-ipsec-controller
   default-language:   GHC2021
-  default-extensions: LambdaCase OverloadedStrings
+  default-extensions:
+    LambdaCase
+    OverloadedStrings
+
   ghc-options:        -Wall -Werror=incomplete-patterns -threaded
   hs-source-dirs:     app src
   main-is:            Main.hs
@@ -48,8 +51,8 @@ executable idr-ipsec-controller
     , crypton-pem
     , crypton-x509
     , directory
-    , filepath
     , filelock
+    , filepath
     , idr-common
     , iproute
     , network

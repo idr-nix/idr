@@ -58,20 +58,21 @@ _top: {
     '';
   controller = "${lib.getExe (pkgs.callPackage ./controller {})} vpn";
   buildController = lib.getExe (pkgs.buildPackages.callPackage ./controller {});
-  charonConfig = pkgs.writeText "idr-ipsec-strongswan.conf" ''
-    swanctl {
-      socket = unix:///run/idr-ipsec/charon.vici
-    }
-    charon {
-      load = random nonce x509 revocation constraints pubkey pkcs1 pkcs7 pkcs8 pem openssl gmp kdf mgf1 drbg kernel-netlink socket-default vici
-      install_routes = no
-      plugins {
-        vici {
-          socket = unix:///run/idr-ipsec/charon.vici
-        }
-      }
-    }
-  '';
+  settings = import ./settings.nix {inherit lib;};
+  daemonSettings = config.idr.ipsec.daemon.settings;
+  socket = "unix:///run/idr-ipsec/charon.vici";
+  # charon-systemd reads its own section before the charon section.
+  integration = {
+    load = "random nonce x509 revocation constraints pubkey pkcs1 pkcs7 pkcs8 pem openssl gmp kdf mgf1 drbg kernel-netlink socket-default vici";
+    install_routes = false;
+    plugins.vici.socket = socket;
+  };
+  charonConfig = pkgs.writeText "idr-ipsec-strongswan.conf" (settings.render (lib.recursiveUpdate daemonSettings {
+    swanctl.socket = socket;
+    charon = integration;
+    charon-systemd = integration;
+  }));
+  daemonConfigPath = "idr-ipsec/strongswan.conf";
   daemon = "idr-ipsec-charon.service";
   family = address:
     if lib.hasInfix ":" address
@@ -97,11 +98,18 @@ _top: {
       meta l4proto esp drop
     }
   '';
+  # VICI takes every value as a string or a list of strings.
+  vici = lib.mapAttrs (_: value:
+    if builtins.isList value
+    then map settings.string value
+    else settings.string value);
   siteUnit = name: site: let
     profile = pkgs.writeText "idr-ipsec-${name}.json" (builtins.toJSON {
       inherit name;
       inherit (site) localAddress remoteAddresses localId remoteId localSubnets remoteSubnets credentials ikeProposals espProposals ikeRekeyTime childRekeyTime dpdDelay initiate forceEncapsulation;
       ifId = interfaceId name;
+      connectionSettings = vici site.swanctl.connection;
+      childSettings = vici site.swanctl.child;
     });
     netns = "idr-mesh-netns@${name}.service";
     owner =
@@ -141,8 +149,28 @@ _top: {
     });
 in {
   key = toString ./vpn.nix;
+  options.idr.ipsec.daemon.settings = lib.mkOption {
+    type = settings.type;
+    default = {};
+    description = ''
+      strongswan.conf settings of the host's IKE daemon, which serves every IPsec
+      gateway of the machine. A change reloads the daemon, so settings that
+      strongSwan reads only at start apply at its next restart. IDR owns the VICI
+      socket, route installation, IKE ports, plugin list and `rdn_matching`.
+    '';
+  };
   config = lib.mkIf (config.idr.mesh.enable && sites != {}) {
     assertions = [
+      {
+        assertion = let
+          # The identity check keeps PSK sites apart under strongSwan's
+          # default DN matching.
+          reserved = [["socket"] ["load"] ["load_modular"] ["install_routes"] ["port"] ["port_nat_t"] ["rdn_matching"] ["plugins" "vici" "socket"] ["plugins" "kernel-netlink" "install_routes_xfrmi"]];
+        in
+          !(lib.hasAttrByPath ["swanctl" "socket"] daemonSettings)
+          && lib.all (ns: lib.all (path: !(lib.hasAttrByPath ([ns] ++ path) daemonSettings)) reserved) ["charon" "charon-systemd"];
+        message = "idr.ipsec.daemon.settings must leave the VICI socket, route installation, UDP ports 500 and 4500, the plugin list and rdn_matching to IDR.";
+      }
       {
         assertion = !config.services.strongswan.enable && !config.services.strongswan-swanctl.enable;
         message = "IDR IPsec gateways own the host's IKE ports. Disable the host strongSwan service before enabling a gateway.";
@@ -171,6 +199,7 @@ in {
     boot.kernelModules = ["xfrm_interface" "esp4" "esp6" "ip6_tunnel"];
     environment.systemPackages = [pkgs.strongswan];
     environment.etc."strongswan.conf".source = lib.mkDefault charonConfig;
+    environment.etc.${daemonConfigPath}.source = charonConfig;
     idr.secrets-reloads = lib.concatLists (lib.mapAttrsToList (name: site:
       map (target: {
         inherit target;
@@ -215,7 +244,8 @@ in {
           bindsTo = [firewall];
           partOf = [firewall];
           after = ["network-online.target" firewall "systemd-modules-load.service"];
-          environment.STRONGSWAN_CONF = charonConfig;
+          environment.STRONGSWAN_CONF = "/etc/${daemonConfigPath}";
+          reloadTriggers = [charonConfig];
           # If charon restarts, the active site controllers reload their own
           # credentials and connections, including responder-only profiles.
           unitConfig.StartLimitIntervalSec = 0;
@@ -224,6 +254,7 @@ in {
             RuntimeDirectoryMode = "0700";
             RuntimeDirectoryPreserve = "yes";
             ExecStart = "${pkgs.strongswan}/sbin/charon-systemd";
+            ExecReload = "${pkgs.strongswan}/bin/swanctl --uri ${socket} --reload-settings";
             Type = "notify";
             Restart = "on-failure";
             RestartSec = "1s";
