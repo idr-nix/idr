@@ -112,7 +112,8 @@ subscriptions (Runtime run) kinds stats generation =
 -- count from its start, as its configuration dump shows them.
 applied :: Runtime -> [Resources] -> Maybe Statistics -> Maybe FilePath -> IO ()
 applied run kinds before generation = do
-  deadline <- (+ 15) <$> now
+  seconds <- applyTimeout
+  deadline <- (+ fromIntegral seconds) <$> now
   let attempt = do
         state <- trySync look
         let (refused, pending) = either (const ([], ["Envoy's admin interface does not answer"])) id state

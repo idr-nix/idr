@@ -8,6 +8,8 @@ top: {
   inherit (lib) mkOption types;
   inherit (top.idr-lib) isSecret;
   cfg = config.idr.envoy;
+  defaultApplyTimeout = 15;
+  defaultStartupTimeout = 50;
   coraza = import ./coraza.nix {inherit lib;};
   # Each application has already evaluated its ordered SecLang directives.
   # Multiple replicas of one mesh ID must contribute the same policy.
@@ -149,7 +151,7 @@ top: {
     then lib.concatLists (lib.imap0 (position: inner: camelCased "${path}[${toString position}]" inner) value)
     else [];
 
-  bootstrap = builtins.removeAttrs cfg ["gateways" "package" "args" "drainOnStop" "httpRedirect" "metrics" "meshClusters" "meshTls" "resources" "caSecret" "issued" "ownChains" "hostPorts" "sources" "coraza" "signer"];
+  bootstrap = builtins.removeAttrs cfg ["gateways" "package" "args" "drainOnStop" "applyTimeoutSeconds" "startupTimeoutSeconds" "httpRedirect" "metrics" "meshClusters" "meshTls" "resources" "caSecret" "issued" "ownChains" "hostPorts" "sources" "coraza" "signer"];
   # On a mesh-only egress listener, idr picks the
   # filter chain by a matcher that it builds from the chains'
   # filter_chain_match: first by the connection's direct source, so that an
@@ -1251,6 +1253,16 @@ in {
             so that clients move on to another instance. 0 stops at once.
           '';
         };
+        applyTimeoutSeconds = mkOption {
+          type = types.ints.positive;
+          default = defaultApplyTimeout;
+          description = "Seconds that a start or a reload waits for Envoy to apply each kind of resources, as clusters and listeners, which warm before they serve.";
+        };
+        startupTimeoutSeconds = mkOption {
+          type = types.ints.positive;
+          default = defaultStartupTimeout;
+          description = "Seconds that a new Envoy has to serve, with the resources that it fetches first. One that takes longer is stopped, and the previous one goes on.";
+        };
         httpRedirect = {
           enable = mkOption {
             type = types.bool;
@@ -1789,9 +1801,19 @@ in {
         # Once Envoy has the certificates, root tells the mesh their CA.
         report = generation: "+${generation}/ca-helper report ${generation}";
       in {
-        # Other runtime directories may join it in RUNTIME_DIRECTORY.
-        environment.IDR_ENVOY_RUNTIME = runtime;
+        environment = {
+          # Other runtime directories may join it in RUNTIME_DIRECTORY.
+          IDR_ENVOY_RUNTIME = runtime;
+          IDR_ENVOY_APPLY_TIMEOUT = toString cfg.applyTimeoutSeconds;
+          IDR_ENVOY_STARTUP_TIMEOUT = toString cfg.startupTimeoutSeconds;
+        };
         serviceConfig = {
+          # Allow an extra apply interval per resource kind and one startup
+          # interval above the normal systemd budget.
+          TimeoutStartSec =
+            90
+            + 4 * lib.max 0 (cfg.applyTimeoutSeconds - defaultApplyTimeout)
+            + lib.max 0 (cfg.startupTimeoutSeconds - defaultStartupTimeout);
           DynamicUser = true;
           RuntimeDirectory = runtimeDirectory;
           RuntimeDirectoryMode = "0700";

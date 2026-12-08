@@ -1,7 +1,7 @@
 -- Starts Envoy, and a new Envoy for each request whose configuration the
 -- serving one cannot apply: it takes over the listeners while the previous
 -- one drains its connections and exits. A new Envoy that fails while starting,
--- or does not start within 50 seconds and is stopped, leaves the previous one
+-- or does not start within its time and is stopped, leaves the previous one
 -- serving, and the request fails. Envoy then starts no other until the
 -- service restarts. The kernel decides; see Kernel.agda.
 module IDR.Envoy.Supervisor.Run
@@ -136,7 +136,8 @@ run runtime'@(Runtime root) directory base = do
       Just start -> do
         serves <- (== Just (number start)) <$> serving runtime'
         time <- now
-        case decideProgress serves (abandoned start) (time - begun start > 50) of
+        seconds <- startupTimeout
+        case decideProgress serves (abandoned start) (time - begun start > fromIntegral seconds) of
           Started -> do
             answer runtime' (asked start) True ""
             put (TE.encodeUtf8 (wanted (asked start))) (root </> "current")
@@ -146,7 +147,7 @@ run runtime'@(Runtime root) directory base = do
             -- does. SIGTERM would make it end the serving Envoy too.
             -- It may have exited meanwhile, and its process be gone.
             forM_ (process start) $ \handle -> void (trySync (getPid handle >>= mapM_ (signalProcess sigKILL)))
-            failed <- stick (asked start) ("Envoy of restart epoch " <> shown (number start) <> " did not start within 50 seconds and was stopped.")
+            failed <- stick (asked start) ("Envoy of restart epoch " <> shown (number start) <> " did not start within " <> shown seconds <> " seconds and was stopped.")
             pure (state {stuck = Just failed, starting = Just start {abandoned = True}}, found)
           Wait -> pure (state, found)
 

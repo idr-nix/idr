@@ -95,14 +95,16 @@ reload run@(Runtime root) directory = do
 -- Waits for run's answer to a request.
 outcome :: Runtime -> Text -> IO ()
 outcome (Runtime root) asked = do
-  deadline <- (+ 60) <$> now
+  -- run stops an Envoy that does not serve in time, and then answers.
+  seconds <- (+ 10) <$> startupTimeout
+  deadline <- (+ fromIntegral seconds) <$> now
   let attempt = do
         written <- readOptionalFile (root </> "outcome")
         case written >>= either (const Nothing) Just . eitherDecodeStrict' of
           Just answer | answered answer == asked -> unless (ok answer) (fail (T.unpack (message answer)))
           _ -> do
             time <- now
-            when (time > deadline) $ fail "Envoy did not start the configuration within 60 seconds"
+            when (time > deadline) $ fail ("Envoy did not start the configuration within " ++ show seconds ++ " seconds")
             threadDelay 200000
             attempt
   attempt

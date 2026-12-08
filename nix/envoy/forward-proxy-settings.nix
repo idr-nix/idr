@@ -1,52 +1,54 @@
 {lib}: let
   inherit (lib) mkOption types;
-  object = types.attrsOf types.json;
-  duration = description: example:
+  message = description: owned:
     mkOption {
-      type = types.nullOr types.nonEmptyStr;
-      default = null;
-      inherit description example;
+      type = types.attrsOf types.json;
+      default = {};
+      description = ''
+        Fields of Envoy's `${description}` for this forward proxy grant, in
+        snake_case. The proxy refuses those that carry its routing, address
+        filter and TLS, which it sets itself.
+      '';
+      apply = value: let
+        camel = lib.filter (field: lib.toLower field != field) (lib.attrNames value);
+        clash = lib.findFirst (path: lib.hasAttrByPath path value) null owned;
+      in
+        if camel != []
+        then throw "Write the forward proxy's ${description} fields in snake_case: ${lib.concatStringsSep ", " camel}."
+        else if clash != null
+        then throw "The forward proxy owns ${description} field ${lib.concatStringsSep "." clash}."
+        else value;
     };
+  fields = map lib.singleton;
 in {
   options = {
-    httpConnectionManager = {
-      access_log = mkOption {
-        type = types.listOf object;
-        default = [];
-        description = ''
-          Envoy access log configurations for this client's proxy traffic,
-          as a list of `envoy.config.accesslog.v3.AccessLog` objects.
-        '';
-      };
-      stream_idle_timeout = duration "How long an idle proxy stream can stay open." "120s";
-      request_headers_timeout = duration "How long Envoy waits to receive the client's request headers." "10s";
-    };
-
-    cluster = {
-      connect_timeout = duration "How long Envoy waits to establish an upstream connection. The proxy defaults to 5s." "3s";
-      circuit_breakers = mkOption {
-        type = types.nullOr object;
-        default = null;
-        example.thresholds = [{max_connections = 64;}];
-        description = "Upstream concurrency limits for this client, as Envoy's `envoy.config.cluster.v3.CircuitBreakers` object.";
-      };
-    };
-
-    dnsCache = {
-      max_hosts = mkOption {
-        type = types.nullOr (types.ints.between 1 4294967295);
-        default = null;
-        example = 256;
-        description = "Maximum number of entries in this client's DNS cache.";
-      };
-      host_ttl = duration "How long unused hosts can remain cached before Envoy evicts them." "120s";
-      dns_query_timeout = duration "How long Envoy waits for a DNS query." "3s";
-      dns_cache_circuit_breaker = mkOption {
-        type = types.nullOr object;
-        default = null;
-        example.max_pending_requests = 32;
-        description = "DNS lookup concurrency limit for this client, as Envoy's `DnsCacheCircuitBreakers` object with `max_pending_requests`.";
-      };
-    };
+    httpConnectionManager = message "HttpConnectionManager" (fields [
+        "@type"
+        "route_config"
+        "rds"
+        "scoped_routes"
+        "http_filters"
+        "upgrade_configs"
+        "codec_type"
+        "use_remote_address"
+        "skip_xff_append"
+        "strip_matching_host_port"
+        "strip_any_host_port"
+      ]
+      ++ [["http_protocol_options" "allow_absolute_url"]]);
+    cluster = message "Cluster" (fields [
+      "name"
+      "type"
+      "cluster_type"
+      "eds_cluster_config"
+      "load_assignment"
+      "lb_policy"
+      "load_balancing_policy"
+      "transport_socket"
+      "transport_socket_matches"
+      "transport_socket_matcher"
+      "typed_extension_protocol_options"
+    ]);
+    dnsCache = message "DnsCacheConfig" (fields ["name" "resolved_address_filter"]);
   };
 }

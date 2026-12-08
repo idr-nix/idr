@@ -33,6 +33,15 @@
         };
       };
     }).system.services.proxy;
+  timedUnit =
+    (machine {
+      proxy = envoy {
+        idr.envoy = {
+          applyTimeoutSeconds = 45;
+          startupTimeoutSeconds = 110;
+        };
+      };
+    }).systemd.services.proxy;
   file = name: builtins.fromJSON (builtins.unsafeDiscardStringContext service.configData.${name}.source.text);
   failed = config: map (assertion: assertion.message) (lib.filter (assertion: !assertion.assertion) config.assertions);
   manager = {
@@ -622,8 +631,16 @@
     allowHttp = true;
     tls = false;
     envoy = {
-      httpConnectionManager.stream_idle_timeout = "30s";
-      cluster.connect_timeout = "3s";
+      # Envoy's own fields, beside those that the proxy sets.
+      httpConnectionManager = {
+        stream_idle_timeout = "30s";
+        http_protocol_options.enable_trailers = true;
+      };
+      dnsCache.dns_refresh_rate = "30s";
+      cluster = {
+        connect_timeout = "3s";
+        per_connection_buffer_limit_bytes = 8192;
+      };
     };
   };
   multiEgress = {
@@ -763,12 +780,14 @@
     forwardProxy.allowPublic = true;
     forwardProxies.webhooks = publicGrant;
   };
-  unsupportedProxyManager = field: value:
-    (forwardWorker "worker" {
+  refusedProxyField = group: field: value: let
+    worker = forwardWorker "worker" {
       forwardProxies.webhooks =
         publicGrant
-        // {envoy.httpConnectionManager.${field} = value;};
-    }).idr.envoy.gateways.outbound.egress.forwardProxies.webhooks.envoy.httpConnectionManager;
+        // {envoy.${group}.${field} = value;};
+    };
+  in
+    !(builtins.tryEval (builtins.deepSeq worker.idr.envoy.gateways.outbound.egress.forwardProxies.webhooks.envoy.${group} true)).success;
   destinationManager = gateway:
     (lib.head (lib.head (lib.head gateway.idr.envoy.resources.listeners).filter_chains).filters).typed_config;
   destinationRoutes = gateway: lib.filter (route: route ? route) (lib.head (destinationManager gateway).route_config.virtual_hosts).routes;
@@ -1422,6 +1441,13 @@ in
     && partnerListener.address.socket_address.port_value == partnerGrant.port
     && lib.attrNames proxyClusters == [publicClusterName partnerClusterName]
     && partnerManager.stream_idle_timeout == "30s"
+    && partnerManager.http_protocol_options
+    == {
+      allow_absolute_url = true;
+      enable_trailers = true;
+    }
+    && proxyClusters.${partnerClusterName}.cluster_type.typed_config.dns_cache_config.dns_refresh_rate == "30s"
+    && proxyClusters.${partnerClusterName}.per_connection_buffer_limit_bytes == 8192
     && proxyClusters.${partnerClusterName}.connect_timeout == "3s"
     && proxyClusters.${publicClusterName}.connect_timeout == "5s") "A grant's Envoy settings must apply to its listener and upstream cluster."
   && lib.assertMsg (failed combinedGateway
@@ -1436,8 +1462,10 @@ in
     && wrongProxyGateway.idr.forwardProxy.clients == {}) "A gateway must only import grants addressed to it."
   && lib.assertMsg (lib.any (lib.hasInfix "must set idr.forwardProxy.port to 3128") (failed wrongProxyPort)) "The legacy grant's listener port must match the gateway's port."
   && lib.assertMsg (lib.all (worker: lib.any (lib.hasInfix "must use a different listener port") (failed worker)) [duplicateProxy legacyProxyConflict]) "Every named or legacy proxy grant must use a different port for the same workload."
-  && lib.assertMsg (!(builtins.tryEval (builtins.deepSeq (unsupportedProxyManager "route_config" {}) true)).success
-    && !(builtins.tryEval (builtins.deepSeq (unsupportedProxyManager "http_filters" []) true)).success) "Named grants must keep Envoy's routes and HTTP filters under IDR's control."
+  && lib.assertMsg (refusedProxyField "httpConnectionManager" "route_config" {}
+    && refusedProxyField "httpConnectionManager" "http_filters" []
+    && refusedProxyField "cluster" "typed_extension_protocol_options" {}
+    && refusedProxyField "cluster" "connectTimeout" "3s") "Named grants must keep Envoy's routes, HTTP filters and upstream TLS under IDR's control, and take Envoy's fields in snake_case."
   && lib.assertMsg (connectAuthorities customPortGateway
     == [''(?i:[a-z0-9][a-z0-9.-]*|\[[0-9a-f:.]+\]):(443|8443|9443)'']
     && internetPorts customPortGateway == [443 8443 9443]) "A grant's ports must extend its CONNECT tunnels and the gateway's internet access."
@@ -1527,6 +1555,12 @@ in
   && lib.assertMsg (lib.all (perFilter:
     lib.any (lib.hasInfix "envoy.filters.http.ext_authz (in upgrades)")
     (unguardedFailures [authz] [upgradeWithoutAuthz] perFilter)) [enabling (wrapped true)]) "An upgrade must include any installed filter that a route turns on, including one with optional configuration."
+  && lib.assertMsg (timedUnit.environment.IDR_ENVOY_APPLY_TIMEOUT
+    == "45"
+    && timedUnit.environment.IDR_ENVOY_STARTUP_TIMEOUT == "110"
+    && timedUnit.serviceConfig.TimeoutStartSec == 90 + 4 * 30 + 60
+    && service.idr.envoy.applyTimeoutSeconds == 15
+    && service.idr.envoy.startupTimeoutSeconds == 50) "The waits of a start and a reload must reach the supervisor and systemd's own limit."
   && lib.assertMsg (sopsReload
     == [
       (builtins.toJSON {

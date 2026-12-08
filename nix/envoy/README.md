@@ -274,13 +274,18 @@ the default ports, and every tunnel still goes through the address filter.
 Have the worker validate customer URLs and redirect targets, sign deliveries,
 and handle retries.
 
-Each grant accepts these native Envoy fields under `envoy`.
+Each grant takes Envoy's own fields under `envoy`, for the messages that
+the proxy makes for it. The proxy sets the fields that carry its routing,
+address filter and TLS itself, and refuses those.
 
-| Group | Fields |
-|---|---|
-| `httpConnectionManager` | `access_log`, `stream_idle_timeout`, `request_headers_timeout` |
-| `cluster` | `connect_timeout`, `circuit_breakers` |
-| `dnsCache` | `max_hosts`, `host_ttl`, `dns_query_timeout`, `dns_cache_circuit_breaker` |
+| Group | Envoy message | Examples |
+|---|---|---|
+| `httpConnectionManager` | `HttpConnectionManager` | `access_log`, `stream_idle_timeout`, `request_headers_timeout`, `max_request_headers_kb` |
+| `cluster` | `Cluster` | `connect_timeout`, `circuit_breakers`, `per_connection_buffer_limit_bytes` |
+| `dnsCache` | `DnsCacheConfig` | `max_hosts`, `host_ttl`, `dns_query_timeout`, `dns_refresh_rate`, `typed_dns_resolver_config` |
+
+The proxy resolves names with getaddrinfo, on 10 threads with 3 retries. A
+grant's `typed_dns_resolver_config` replaces that whole.
 
 Forward proxy grants decrypt HTTPS by default with the egress's CA, which
 the worker trusts. The gateway needs `idr.envoy.caSecret`. The egress CA
@@ -1235,6 +1240,10 @@ Envoy accepted the updates and that listeners and clusters are ready.
 
 If a deployment changes a systemd startup setting, such as the service's
 sandbox, NixOS automatically drains and restarts the service to apply it.
+
+For a configuration that takes Envoy longer to warm, such as one with many
+clusters, raise `idr.envoy.applyTimeoutSeconds` and
+`idr.envoy.startupTimeoutSeconds`.
 
 When systemd stops or restarts the service, Envoy drains connections for
 `idr.envoy.drainOnStop` seconds (5 by default). This gives active requests

@@ -28,6 +28,8 @@ module IDR.Envoy.Supervisor.Runtime
     Staged (..),
     now,
     decodeFile,
+    applyTimeout,
+    startupTimeout,
   )
 where
 
@@ -48,6 +50,20 @@ import IDR.Common.File (Durability (Atomic), listIfPresent, privateFile, readOpt
 import System.Environment (getEnv)
 import System.FilePath ((</>))
 import System.Posix.Files (fileMode, getFileStatus)
+import Text.Read (readMaybe)
+
+-- Seconds that the service module gives: for Envoy to apply a kind of
+-- resources, and for a new Envoy to serve.
+applyTimeout, startupTimeout :: IO Int
+applyTimeout = seconds "IDR_ENVOY_APPLY_TIMEOUT"
+startupTimeout = seconds "IDR_ENVOY_STARTUP_TIMEOUT"
+
+seconds :: String -> IO Int
+seconds setting = do
+  value <- readMaybe <$> getEnv setting
+  case value of
+    Just n | n > 0 -> pure n
+    _ -> fail (setting ++ " must be a positive number of seconds")
 
 newtype Runtime = Runtime FilePath
 

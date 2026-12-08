@@ -44,8 +44,8 @@ top: {
   };
   dnsCache = resource: client: let
     config =
-      settings client "dnsCache"
-      // {
+      {
+        dns_lookup_family = "ALL";
         resolved_address_filter = addressFilter;
         # Like the bootstrap's resolver, with Envoy's most threads: a single
         # one would let a client's unanswered name hold up its other lookups.
@@ -61,7 +61,8 @@ top: {
               num_retries = 3;
             };
         };
-      };
+      }
+      // settings client "dnsCache";
     # Envoy shares a cache by name and configuration. Give changed settings
     # a different name so they can load while the previous cache drains.
     version = builtins.substring 0 12 (builtins.hashString "sha256" (builtins.toJSON config));
@@ -69,7 +70,6 @@ top: {
     config
     // {
       name = "${resource}-${version}";
-      dns_lookup_family = "ALL";
     };
   dfpFilter = resource: client: extra: {
     name = "envoy.filters.http.dynamic_forward_proxy";
@@ -299,13 +299,14 @@ top: {
   manager = client: fields: {
     name = "envoy.filters.network.http_connection_manager";
     typed_config =
-      settings client "httpConnectionManager"
-      // typed "filters.network.http_connection_manager.v3.HttpConnectionManager"
-      // {
-        use_remote_address = true;
-        skip_xff_append = true;
-      }
-      // fields;
+      lib.recursiveUpdate
+      (typed "filters.network.http_connection_manager.v3.HttpConnectionManager"
+        // {
+          use_remote_address = true;
+          skip_xff_append = true;
+        }
+        // fields)
+      (settings client "httpConnectionManager");
   };
   virtualHost = routes: {
     inherit name routes;
