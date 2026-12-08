@@ -572,6 +572,19 @@ in {
         description = "Connections that the workload may open to the internet. Their source becomes the host's address.";
       };
     };
+
+    onResolversChange = mkOption {
+      type = types.enum ["none" "reload" "restart"];
+      default = "none";
+      description = ''
+        What happens to the workload's running units when a deployment
+        changes the resolvers in their `/etc/resolv.conf`, as the machine's
+        `idr.mesh.internet.nameservers` and `internet.enable` do: `none` for
+        programs that read the file for each lookup, `reload` for units whose
+        reload command makes them read it again, or `restart` for programs
+        that read it only at start. Rolling restarts restart by turns.
+      '';
+    };
   };
 
   config.assertions = [

@@ -430,7 +430,9 @@ The connections leave with the host's address; others fail at once. Without
 `destinations`, any address is allowed. The workload resolves names outside the
 mesh with the machine's `idr.mesh.internet.nameservers`, by default
 `networking.nameservers`. Changing the access does not restart the workload. Like
-published ports, it uses a veth to the uplink namespace.
+published ports, it uses a veth to the uplink namespace. For a program that
+reads its resolvers only at start, set `idr.mesh.onResolversChange = "restart";`:
+a deployment that changes them restarts the workload.
 
 ### Firewall
 

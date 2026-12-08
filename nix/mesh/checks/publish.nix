@@ -106,6 +106,7 @@ top: {lib, ...}: {
             imports = [top.self.modules.service.mesh];
             idr.mesh = {
               id = "777777777777";
+              onResolversChange = "restart";
               internet = {
                 enable = true;
                 allow = [
@@ -139,9 +140,10 @@ top: {lib, ...}: {
           networking.firewall.allowedUDPPorts = lib.mkIf (name == "beta") [53];
           # Leaves port 53 to CoreDNS.
           services.resolved.settings.Resolve.DNSStubListener = lib.mkIf (name == "beta") false;
-          # Changes front's ports to a range, and gives app its first one and
-          # internet access.
+          # Changes front's ports to a range, gives app its first one and
+          # internet access, and adds a resolver.
           specialisation = lib.mkIf (name == "alpha") {
+            ports.configuration.idr.mesh.internet.nameservers = lib.mkForce ["2001:db8:1::2" "192.168.1.2"];
             ports.configuration.system.services = {
               front.idr.mesh.publish = lib.mkForce [
                 {
@@ -347,9 +349,20 @@ top: {lib, ...}: {
                   return alpha.succeed(inside("cat /etc/hosts", "app"))
 
               assert "gateway-only.test" not in app_hosts()
+              def main_pid(unit):
+                  return alpha.succeed(f"systemctl show {unit}.service --property=MainPID --value").strip()
+
               before = invocations()
+              outbound = main_pid("outbound")
               alpha.succeed("/run/booted-system/specialisation/ports/bin/switch-to-configuration test", timeout=180)
               assert invocations() == before
+              # outbound restarts for its new resolver, after the copy, and app
+              # keeps running.
+              assert main_pid("outbound") != outbound
+              assert "192.168.1.2" in alpha.succeed(inside("cat /etc/resolv.conf", "outbound"))
+              copied = int(alpha.succeed("stat -c %Y /run/idr-mesh-resolv/outbound.conf"))
+              started = int(alpha.succeed('date -d "$(systemctl show outbound.service --property=ExecMainStartTimestamp --value)" +%s'))
+              assert copied <= started, (copied, started)
               assert "gateway-only.test" in app_hosts()
               for address in ["2001:db8:1::1", "192.168.1.1"]:
                   for port in [8443, 8444]:

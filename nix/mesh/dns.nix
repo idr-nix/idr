@@ -196,6 +196,7 @@
     };
   };
   dnsServices = name: service: let
+    onChange = meshServices.${name}.onResolversChange;
     namespace = "idr-mesh-netns@${name}.service";
     state = "/run/idr-mesh-dns-link/${name}/state.json";
     createLink = utils.escapeSystemdExecArgs [setupExe "dns-transport" "create-link" "--" name inventory state];
@@ -209,6 +210,8 @@
       environment.LD_LIBRARY_PATH = lib.mkDefault "${userNss}";
       wants = ["idr-mesh-resolv@${name}.service"];
       after = ["idr-mesh-resolv@${name}.service"];
+      restartTriggers = lib.optional (onChange == "restart") resolverFiles."${name}.conf";
+      reloadTriggers = lib.optional (onChange == "reload") resolverFiles."${name}.conf";
       serviceConfig = {
         BindReadOnlyPaths = [
           "/run/idr-mesh-resolv/${name}.conf:/etc/resolv.conf"
@@ -262,12 +265,25 @@
     builtins.length values == builtins.length (lib.unique values);
 in {
   config = lib.mkIf cfg.enable {
-    assertions = [
-      {
-        assertion = uniqueField "interface" && uniqueField "clientAddress";
-        message = "Mesh DNS links must have distinct interface names and IPv6 subnets.";
-      }
-    ];
+    assertions =
+      [
+        {
+          assertion = uniqueField "interface" && uniqueField "clientAddress";
+          message = "Mesh DNS links must have distinct interface names and IPv6 subnets.";
+        }
+      ]
+      ++ lib.concatLists (lib.mapAttrsToList (name: service:
+        map (unit: let
+          serviceConfig = config.systemd.services.${unit}.serviceConfig;
+        in {
+          assertion =
+            service.onResolversChange
+            != "reload"
+            || toString (serviceConfig.ExecReload or "") != ""
+            || (serviceConfig.Type or "") == "notify-reload";
+          message = "idr.mesh.onResolversChange of ${name} is reload, but its unit ${unit} has no reload command: give it one, or set onResolversChange to restart.";
+        }) (units name))
+      meshServices);
 
     users.groups.${readerGroup} = {};
     systemd.tmpfiles.rules =
