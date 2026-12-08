@@ -88,9 +88,9 @@ recordFiles of' = do
 
 -- Keeps keepFree percent of the state directory's filesystem free, as df
 -- counts it, without the blocks that only root may use: below it, the oldest
--- complete records go, also those that S3 did not take yet, as while it is
--- down or no bucket is set. Only those that waited two minutes more than
--- their kind's minAge, so that a working upload takes them first.
+-- complete records go, also those that the upload did not take yet, as while
+-- its remote is down or none is set. Only those that waited two minutes more
+-- than their kind's minAge, so that a working upload takes them first.
 keepFree :: Paths -> Records -> IO Kept
 keepFree at' of' = do
   found <- recordFiles of'
@@ -290,7 +290,7 @@ writeStatus context _ started generations records' = do
             gauge "idr_sip_registration_registered" "Whether the provider accepted this instance's registration." ["idr_sip_registration_registered" <> account' account to <> " " <> bool accepted | (account, to, _, accepted, _) <- registrations'],
             gauge "idr_sip_trunk_servers" "Servers of a trunk that the gateway checks, and those that do not answer." (concat [["idr_sip_trunk_servers" <> labels <> " " <> shown (length found), "idr_sip_trunk_servers_down" <> labels <> " " <> shown (length (filter (not . snd) found))] | (app, named, found) <- checked, let labels = "{application=\"" <> app <> "\",trunk=\"" <> label named <> "\"}"]),
             gauge "idr_sip_banned_addresses" "Addresses that the gateway ignores." ["idr_sip_banned_addresses " <> shown bans],
-            gauge "idr_sip_records_bytes" "Size of the complete records of a kind that the gateway still has, as those that S3 did not take yet; upload says whether the kind goes to S3." ["idr_sip_records_bytes" <> kind' left <> " " <> shown (bytes left) | left <- kinds' records'],
+            gauge "idr_sip_records_bytes" "Size of the complete records of a kind that the gateway still has, as those that its upload did not take yet; upload says whether the kind has one." ["idr_sip_records_bytes" <> kind' left <> " " <> shown (bytes left) | left <- kinds' records'],
             gauge "idr_sip_records_files" "Complete records of a kind that the gateway still has." ["idr_sip_records_files" <> kind' left <> " " <> shown (files left) | left <- kinds' records'],
             gauge "idr_sip_records_oldest_seconds" "How long the oldest complete record of a kind that the gateway still has has waited since it was complete." ["idr_sip_records_oldest_seconds" <> kind' left <> " " <> shown (oldest left) | left <- kinds' records'],
             counter "idr_sip_records_deleted_total" "Records that the gateway deleted, uploaded or not, to keep keepFree of its filesystem free." ["idr_sip_records_deleted_total " <> shown (deleted records')],

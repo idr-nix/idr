@@ -211,6 +211,13 @@ top: {lib, ...}: {
           idr.mesh.id = gatewayId;
           systemd.service.wantedBy = lib.mkOverride 900 [];
           idr.sip.gateway.tls.certificates.tls-vault = ../../envoy/checks/fixtures/vault-first.enc.json;
+          idr.sip.gateway.tls.serverProfiles."impostor.test" = {
+            certificate.path = "${oidc}/impostor.pem";
+            private_key.path = "${oidc}/impostor.pem";
+            ca_list.path = "${oidc}/ca.pem";
+            verify_certificate = true;
+            require_certificate = true;
+          };
           idr.sip.gateway.wss.port = 8443;
           idr.sip.gateway.replicas.psk.exec = "printf %s ${meshFixture.psk}";
         };
@@ -660,6 +667,10 @@ top: {lib, ...}: {
                     # And the phone decrypted the gateway's.
                     alpha.fail(f"journalctl -u {service} | grep -q 'failed to decrypt'")
 
+            with subtest("a named TLS server profile serves its own identity and requires a trusted client"):
+                handshake = "timeout 8 ${lib.getExe pkgsLinux.openssl} s_client -connect [${hosts.beta.address}]:5061 -tls1_2 -servername impostor.test -verify_hostname impostor.test -CAfile ${oidc}/ca.pem -verify_return_error"
+                alpha.fail(handshake + " </dev/null")
+                alpha.succeed(handshake + " -cert ${oidc}/idp.pem -key ${oidc}/idp.pem </dev/null")
             with subtest("a phone with a token of the OpenID provider registers over TLS"):
                 token = alpha.succeed("cat ${oidc}/token").strip()
                 forged = alpha.succeed("cat ${oidc}/forged").strip()
@@ -723,10 +734,13 @@ top: {lib, ...}: {
                 status = "/run/idr-sip-gateway/status.json"
                 beta.wait_until_succeeds(f"jq -e '.registrations | any(.held and .registered)' {status}", timeout=30)
                 beta.succeed(f"jq -e '.applications[0].instances | length == 1' {status}")
-                # Through the mesh's textfile directory.
-                beta.wait_until_succeeds(f"grep -q '^idr_sip_up{{gateway=\"gateway\"}} 1' {metrics}", timeout=60)
-                beta.succeed(f"grep -q '^idr_sip_registration_registered{{.*}} 1' {metrics}")
-                beta.succeed(f"grep -q '^idr_sip_instances_healthy{{gateway=\"gateway\",application=\"${voiceId}\"}} 1' {metrics}")
+                # The mesh copies the supervisor's latest sample every 30 seconds.
+                beta.wait_until_succeeds(
+                    f"grep -q '^idr_sip_up{{gateway=\"gateway\"}} 1' {metrics}"
+                    + f" && grep -q '^idr_sip_registration_registered{{.*}} 1' {metrics}"
+                    + f" && grep -q '^idr_sip_instances_healthy{{gateway=\"gateway\",application=\"${voiceId}\"}} 1' {metrics}",
+                    timeout=75,
+                )
 
             with subtest("LiveKit calls out through the provider, which authenticates the gateway"):
                 alpha.succeed(

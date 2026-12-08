@@ -129,6 +129,7 @@ top: {lib, ...}: {
               idr.mesh.id = gatewayId;
               systemd.service.wantedBy = lib.mkOverride 900 [];
             };
+            specialisation.media-timeout.configuration.system.services.gateway.idr.sip.gateway.rtpengine.settings.rtpengine.timeout = 240;
           };
         };
 
@@ -230,6 +231,14 @@ top: {lib, ...}: {
           memory = {kind: int(beta.succeed(f"grep '^idr_sip_kamailio_shared_memory_{kind}{{gateway=\"gateway\",slot=\"0\",state=\"current\"}} ' {metrics} | cut -d' ' -f2").strip()) for kind in ["bytes", "used_bytes"]}
           assert 0 < memory["used_bytes"] < memory["bytes"], memory
 
+          current = "/run/idr-sip-gateway-rtpengine/current.json"
+
+          def media_timeout():
+              database = int(beta.succeed(f"jq -e .content.database {current}"))
+              return beta.succeed(inside(f"sh -c 'echo list timeout | nc -w2 127.0.0.1 {9900 + database}'", "gateway")).strip()
+
+          assert media_timeout() == "TIMEOUT=60"
+
           with subtest("a caller with in-band DTMF gets the application's DTMF as tones, and the application gets the caller's tones as events, also after rtpengine's replacement"):
               capture("caller", public)
               before = count(established)
@@ -238,11 +247,11 @@ top: {lib, ...}: {
               alpha.sleep(1)
               round_trip(5)
               # Another rtpengine takes the call over, and goes on converting.
-              current = "/run/idr-sip-gateway-rtpengine/current.json"
               replaced = beta.succeed(f"jq -e .content.pid {current}").strip()
-              beta.succeed("systemctl reload gateway-rtpengine", timeout=180)
+              beta.succeed("/run/booted-system/specialisation/media-timeout/bin/switch-to-configuration test", timeout=180)
               beta.wait_until_succeeds(f"pid=$(jq -e .content.pid {current}) && test \"$pid\" != {replaced} && kill -0 \"$pid\"", timeout=30)
               beta.fail(f"kill -0 {replaced}")
+              assert media_timeout() == "TIMEOUT=240"
               round_trip(8)
               command("/hangup")
               succeeded("caller")

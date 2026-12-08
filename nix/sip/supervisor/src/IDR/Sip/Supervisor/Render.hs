@@ -132,7 +132,7 @@ render at directory network = do
       entriesOf
         Parties
         (named <> ":")
-        ( passed (trunkRaw trunk) ["app", "host", "uriHost", "sources", "port", "transport", "in", "out", "media", "accepts", "codecs.both", "codecs.pass", "codecs.convert", "t38", "dtmf", "fromUser", "callerId", "pings", "maxCalls", "checks", "record", "authUser", "realm", "set"]
+        ( passed (trunkRaw trunk) ["app", "host", "uriHost", "requestUriDomain", "identityDomain", "sources", "port", "transport", "in", "out", "media", "accepts", "codecs.both", "codecs.pass", "codecs.convert", "t38", "dtmf", "fromUser", "callerId", "pings", "maxCalls", "checks", "record", "authUser", "realm", "set"]
             ++ [("outboundNumbers", one (not (null (outboundNumbers trunk))))]
         )
         ++ [Entry' Routes ("out:" <> trunkApp trunk <> ":" <> fromMaybe "" (trunkDomain trunk)) (Just named) | out trunk]
@@ -190,7 +190,7 @@ render at directory network = do
         ++ [Entry' Routes ("cli:" <> at' <> ":" <> allowed) (Just named) | allowed <- if null (users client) then ["*"] else users client]
         ++ authenticated
   -- The gateway's names in its certificates, which clients may route through.
-  let ofNames = [Entry' Parties ("name:" <> T.toLower name) (Just "1") | certificate <- certificates (tls gateway), name <- domains certificate]
+  let ofNames = [Entry' Parties ("name:" <> T.toLower name) (Just "1") | certificate <- certificates (tls gateway), name <- domains certificate] ++ [Entry' Parties ("name:" <> T.toLower name) (Just "1") | name <- Map.keys (tlsServers (tls gateway)), name /= "default"]
       ofEmergency = [Entry' Parties ("emergency:" <> number) (Just "1") | number <- emergencyNumbers gateway]
       -- Each party by a stable hash of its key, which Record-Route carries.
       ofHashes =

@@ -181,10 +181,10 @@ data Certificate = Certificate {path :: FilePath, domains :: [Text]}
 instance FromJSON Certificate where
   parseJSON = withObject "certificate" $ \o -> Certificate <$> o .: "path" <*> o .: "domains"
 
-data Tls = Tls {certificates :: [Certificate], meshTls :: Bool, trunkHosts :: [Text]}
+data Tls = Tls {certificates :: [Certificate], meshTls :: Bool, tlsClients :: Map Text (Map Text Text), tlsServers :: Map Text (Map Text Text)}
 
 instance FromJSON Tls where
-  parseJSON = withObject "tls" $ \o -> Tls <$> o .: "certificates" <*> o .: "mesh" <*> o .: "trunkHosts"
+  parseJSON = withObject "tls" $ \o -> Tls <$> o .: "certificates" <*> o .: "mesh" <*> o .: "clients" <*> o .: "servers"
 
 data Cdrs = Cdrs {rotation :: Int, cdrsDirectory :: FilePath}
 

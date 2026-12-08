@@ -207,6 +207,45 @@ top: {
     + trunk.host;
   setOfTrunk = key: lib.findFirst (set: lib.elem key sets.${set}.trunks) null (lib.attrNames sets);
 
+  # TLS profiles: Kamailio's parameters, whose files are secrets that the
+  # gateway stages.
+  tlsTrunks = lib.filterAttrs (_: trunk: trunk.transport == "tls") trunks;
+  tlsSecret = side: name: field: "sip-profile-" + builtins.hashString "sha256" (builtins.toJSON [side name field]);
+  tlsSettings = side: name: profile:
+    lib.mapAttrs (field: value:
+      if builtins.isAttrs value
+      then "/run/${runtimeDirectory}/secrets/${tlsSecret side name field}"
+      else if builtins.isBool value
+      then
+        (
+          if value
+          then "yes"
+          else "no"
+        )
+      else toString value)
+    profile;
+  tlsSecrets = side: profiles:
+    lib.concatMapAttrs (name: profile:
+      lib.mapAttrs' (field: source: lib.nameValuePair (tlsSecret side name field) source)
+      (lib.filterAttrs (_: builtins.isAttrs) profile))
+    profiles;
+  tlsProfileType = types.submodule {
+    freeformType = types.attrsOf (types.oneOf [types.singleLineStr types.int types.bool]);
+    options = lib.genAttrs ["certificate" "private_key" "ca_list" "crl"] (field:
+      mkOption {
+        type = types.nullOr top.idr-lib.types.secret;
+        default = null;
+        description = "Secret for Kamailio's `${field}` TLS profile parameter, such as `{ path = \"/etc/carrier/root.pem\"; }` for a file of the machine.";
+      });
+  };
+  # Kamailio's aliases of parameters, which would escape the gateway's defaults
+  # and its staging of files, and a key's passphrase, which would be in the
+  # store.
+  refusedTlsParameters = ["tls_method" "verify_cert" "require_cert" "cert_file" "pkey_file" "calist_file" "private_key_password" "pkey_password"];
+  setParameters = lib.mapAttrs (_: lib.filterAttrs (_: value: value != null));
+  clientProfiles = setParameters cfg.tls.clientProfiles;
+  serverProfiles = lib.mapAttrs' (name: lib.nameValuePair (lib.toLower name)) (setParameters cfg.tls.serverProfiles);
+
   # Provider accounts that the gateway registers, by the name of the mesh lease
   # whose holder registers them.
   registering = lib.filterAttrs (_: trunk: trunk.registration != null) trunks;
@@ -264,10 +303,9 @@ top: {
     trunks =
       lib.mapAttrs (key: trunk: {
         inherit (trunk) app name host transport domain fromUser callerId authUser realm outboundNumbers;
-        uriHost =
-          if lib.hasInfix ":" trunk.host
-          then "[${trunk.host}]"
-          else trunk.host;
+        uriHost = top.idr-lib.normalizeHost trunk.host;
+        requestUriDomain = top.idr-lib.normalizeHost trunk.requestUriDomain;
+        identityDomain = top.idr-lib.normalizeHost trunk.identityDomain;
         # For requests in the trunk's calls, which an outbound trunk has no
         # set for.
         sources = lib.concatStringsSep ";" trunk.sources;
@@ -313,7 +351,8 @@ top: {
       then []
       else lib.unique (lib.concatMap (client: client.origins) wssClients);
     # Certificates of the public TLS listener, and whether applications use
-    # TLS over the mesh, and the hosts of trunks over TLS.
+    # TLS over the mesh, the client profiles of the hosts of trunks over TLS,
+    # and the server profiles.
     tls = {
       certificates =
         lib.mapAttrsToList (name: sopsFile: {
@@ -322,7 +361,14 @@ top: {
         })
         cfg.tls.certificates;
       mesh = lib.any (app: app.transport == "tls") (lib.attrValues apps);
-      trunkHosts = lib.unique (map (trunk: trunk.host) (lib.filter (trunk: trunk.transport == "tls") (lib.attrValues trunks)));
+      clients = lib.mapAttrs' (_: trunk:
+        lib.nameValuePair ("trunk:" + trunk.host) (
+          {server_name = trunk.host;}
+          // lib.optionalAttrs (trunk.tlsProfile != null)
+          (tlsSettings "client" trunk.tlsProfile (clientProfiles.${trunk.tlsProfile} or {}))
+        ))
+      tlsTrunks;
+      servers = lib.mapAttrs (tlsSettings "server") serverProfiles;
     };
     media = cfg.mediaPorts;
     inherit (cfg) kamailioPorts;
@@ -349,7 +395,7 @@ top: {
         lib.mapAttrsToList (name: kind: {
           inherit name;
           inherit (kind) directory minAge;
-          upload = kind.s3 != null;
+          upload = kind.upload != null;
         })
         kinds;
     };
@@ -505,12 +551,13 @@ top: {
       meta l4proto { udp, tcp } drop
     }
   '';
+  serverIdentity = cfg.tls.certificates != {} || lib.any (profile: profile ? certificate && profile ? private_key) (lib.attrValues serverProfiles);
   tlsPort =
-    if cfg.tls.certificates != {}
+    if serverIdentity
     then cfg.tls.port
     else null;
   wssPort =
-    if cfg.tls.certificates != {}
+    if serverIdentity
     then cfg.wss.port
     else null;
   # Whether the gateway offers a transport publicly.
@@ -564,7 +611,7 @@ top: {
   checksExpire = (cfg.trunkChecks.failures + 2) * (cfg.trunkChecks.interval + 10);
 
   # Records of calls: CDRs, captures and recordings, each in a directory in
-  # the gateway's state directory, and from there in S3 if the gateway uploads
+  # the gateway's state directory, and from there on the remote if it uploads
   # them. Units other than the gateway's own write and read them as the gateway's
   # user, with its state directory.
 
@@ -683,30 +730,52 @@ top: {
   # without upload once complete, as do empty ones.
   kinds = {
     cdrs = {
-      inherit (cfg.cdrs) directory s3;
+      inherit (cfg.cdrs) directory;
+      upload = destination cfg.cdrs;
       # Kamailio's CDR files rotate within five seconds of their time,
       # captures at their first message after it.
       minAge = cfg.cdrs.rotation + 15;
       drop = [];
     };
     captures = {
-      inherit (cfg.captures) directory s3;
+      inherit (cfg.captures) directory;
+      upload = destination cfg.captures;
       minAge = cfg.captures.rotation + 15;
       # sipdump's notes of Kamailio's processes, beside its captures.
       drop = [".meta"];
     };
     recordings = {
-      inherit (cfg.recordings) directory s3;
+      inherit (cfg.recordings) directory;
+      upload = destination cfg.recordings;
       minAge = 0;
       drop = [];
     };
   };
+  # The short form for S3, as an rclone remote.
+  destination = kind:
+    if kind.s3 == null
+    then kind.upload
+    else let
+      inherit (kind) s3;
+    in {
+      path = s3.bucket + "/" + s3.prefix;
+      remote = {
+        type = "s3";
+        provider = "Other";
+        # The bucket exists; the keys need not create buckets.
+        no_check_bucket = true;
+        inherit (s3) endpoint region;
+        access_key_id = s3.accessKeyId;
+        secret_access_key = s3.secretAccessKey;
+      };
+    };
   # Also once a kind is off, for its files that are left.
-  uploads = lib.filterAttrs (_: kind: kind.s3 != null) kinds;
-  s3Secret = kind: "records-${kind}-secret-access-key";
+  uploads = lib.filterAttrs (_: kind: kind.upload != null) kinds;
+  remoteVariable = key: "RCLONE_CONFIG_RECORDS_${lib.toUpper key}";
+  remoteSecrets = upload: lib.filterAttrs (_: top.idr-lib.isSecret) upload.remote;
   # The units of records, as the gateway has them: the recording daemon, the
-  # media capture, and an uploader for each kind of records that goes to
-  # S3, every 30 seconds with idr's systemd NixOS module, in the host's
+  # media capture, and an uploader for each kind of records that goes to a
+  # remote, every 30 seconds with idr's systemd NixOS module, in the host's
   # network, as the gateway's user.
   recordUnits = {options, ...}: {
     config = lib.mkMerge [
@@ -714,13 +783,10 @@ top: {
         assertions = [
           {
             assertion = uploads == {} || options ? systemd.timers;
-            message = "The S3 uploads of idr.sip.gateway's cdrs, captures and recordings need idr's systemd NixOS module, for their timers.";
+            message = "The uploads of idr.sip.gateway's cdrs, captures and recordings need idr's systemd NixOS module, for their timers.";
           }
         ];
-        # The uploaders' secret access keys.
-        idr.secrets =
-          lib.mapAttrs' (kind: upload: lib.nameValuePair (s3Secret kind) upload.s3.secretAccessKey)
-          uploads;
+        idr.secrets-used = lib.concatMap (entry: lib.attrValues (remoteSecrets entry.upload)) (lib.attrValues uploads);
         systemd.services =
           {
             # rtpengine's recorded calls as audio files, from its spool, which
@@ -775,27 +841,40 @@ top: {
               };
             };
           }
-          // lib.mapAttrs' (kind: upload: let
-            secret = config.idr.secrets.${s3Secret kind};
+          // lib.mapAttrs' (kind: entry: let
+            inherit (entry) upload;
+            secrets = lib.mapAttrs' (key: lib.nameValuePair (remoteVariable key)) (remoteSecrets upload);
+            targets = lib.unique (map (secret: secret.restartTarget) (lib.attrValues secrets));
             settings = pkgs.writeText "idr-sip-upload-${kind}.json" (builtins.toJSON {
-              inherit (upload) directory minAge drop;
+              inherit (entry) directory minAge drop;
               inherit unit;
-              inherit (upload.s3) endpoint region bucket prefix accessKeyId;
+              inherit (upload) path;
+              credentials = lib.attrNames secrets;
             });
           in
             lib.nameValuePair "upload-${kind}" {
               description = "Upload of the ${kind} of the SIP gateway ${unit}";
-              wants = [secret.restartTarget];
-              after = [secret.restartTarget];
+              wants = targets;
+              after = targets;
+              environment =
+                {RCLONE_CONFIG = "/dev/null";}
+                // lib.mapAttrs' (key: value:
+                  lib.nameValuePair (remoteVariable key) (
+                    if lib.isBool value
+                    then lib.boolToString value
+                    # systemd expands percent specifiers in Environment=.
+                    else lib.replaceStrings ["%"] ["%%"] (toString value)
+                  ))
+                (removeAttrs upload.remote (lib.attrNames (remoteSecrets upload)));
               # As the gateway's user, which owns the files that it removes once
               # they are uploaded; the gateway's other processes, Kamailio's too,
-              # could read the S3 credentials of a running upload.
+              # could read the credentials of a running upload.
               serviceConfig = {
                 Type = "oneshot";
                 DynamicUser = true;
                 User = unit;
                 StateDirectory = stateDirectory;
-                LoadCredential = ["secret-access-key:${secret.path}"];
+                LoadCredential = lib.mapAttrsToList (variable: secret: "${variable}:${secret.path}") secrets;
                 ExecStart = "${lib.getExe records} upload ${settings}";
               };
             })
@@ -832,6 +911,37 @@ top: {
       default = 3600;
       description = "Seconds after which a new file of ${what} starts.";
     };
+  uploadOption = what:
+    mkOption {
+      type = types.nullOr (types.submodule {
+        options = {
+          remote = mkOption {
+            # rclone names a remote's options with lower-case, underscore-separated keys.
+            type =
+              types.addCheck (types.attrsOf (types.oneOf [types.str types.bool types.int types.float top.idr-lib.types.secret]))
+              (fields: lib.all (key: builtins.match "[a-z][a-z0-9_]*" key != null) (lib.attrNames fields));
+            example = lib.literalExpression ''
+              {
+                type = "s3";
+                provider = "AWS";
+                region = "eu-central-1";
+                access_key_id = "AKIAIOSFODNN7EXAMPLE";
+                secret_access_key = config.idr.secrets.records-key;
+              }
+            '';
+            description = "rclone's options of the remote by their names in its configuration file, with the backend's `type`; omitted options take rclone's defaults. An option that is a secret, such as `secret_access_key`, takes a runtime secret reference or a secret source, which the uploader gets as a systemd credential. A password option such as `pass` holds the form that `rclone obscure` prints, as in rclone's configuration file, also in a secret.";
+          };
+          path = mkOption {
+            type = types.str;
+            default = "";
+            example = "voice-records";
+            description = "Destination path within the remote, including the bucket on bucket-based backends. The files go to `<path>/<host name>/<gateway unit>/<file>`, with the machine's host name.";
+          };
+        };
+      });
+      default = null;
+      description = "Remote for completed ${what}. The gateway retries every 30 seconds and removes successfully uploaded files.";
+    };
   s3Option = what:
     mkOption {
       type = types.nullOr (types.submodule {
@@ -854,7 +964,7 @@ top: {
             type = types.strMatching "([A-Za-z0-9!_.*'()-]+/)*";
             default = "";
             example = "voice/";
-            description = "Key prefix of the files, which go to `<prefix><host name>/<file>`, with the machine's host name.";
+            description = "Key prefix of the files, which go to `<prefix><host name>/<gateway unit>/<file>`, with the machine's host name.";
           };
           accessKeyId = mkOption {
             type = types.nonEmptyStr;
@@ -868,9 +978,10 @@ top: {
       });
       default = null;
       description = ''
-        An S3 bucket that ${what} go to once complete. The gateway removes the
-        files that it uploaded, keeps the others and tries again every 30
-        seconds. Without a bucket, the files stay in `directory`.
+        An S3 bucket that ${what} go to once complete: the short form of
+        `upload` for S3. The gateway removes the files that it uploaded, keeps
+        the others and tries again every 30 seconds. Without a bucket or an
+        `upload`, the files stay in `directory`.
       '';
     };
   # Kamailio's dialogs in the gateway's Valkey, as db_redis reads them: a file
@@ -883,11 +994,58 @@ top: {
   '';
 
   supervisor = lib.getExe (program "idr-sip-supervisor" (pkgs.callPackage ./supervisor {}) [pkgs.coreutils pkgs.util-linux pkgs.iproute2 pkgs.curl pkgs.getent pkgs.openssl pkgs.nftables pkgs.conntrack-tools cfg.packages.kamailio] []);
-  # rtpengine's own, which changes only with its addresses and ports.
+  # rtpengine's own, which changes only with its addresses, ports and settings.
   rtpengineLauncher = lib.getExe (program "idr-sip-rtpengine" (pkgs.callPackage ./launcher {}) [pkgs.iproute2] []);
+  rtpengineSettings =
+    lib.recursiveUpdate {
+      rtpengine = {
+        timeout = 60;
+        tos = 184;
+        delete-delay = 0;
+        redis-cmd-timeout = 1000;
+      };
+    }
+    cfg.rtpengine.settings;
+  rtpengineConfig = lib.generators.toINI {} rtpengineSettings;
+  # The options that launcher/src/IDR/Sip/Rtpengine.hs sets or that its call
+  # handover depends on, and listeners on fixed ports, which two rtpengines
+  # cannot bind at once during a handover.
+  managedRtpengine = [
+    "config-file"
+    "config-section"
+    "interface"
+    "interfaces-config"
+    "listen-ng"
+    "listen-cli"
+    "port-min"
+    "port-max"
+    "table"
+    "no-fallback"
+    "b2b-url"
+    "xmlrpc-format"
+    "recording-dir"
+    "recording-method"
+    "redis"
+    "redis-write"
+    "redis-subscribe"
+    "subscribe-keyspace"
+    "active-switchover"
+    "pidfile"
+    "foreground"
+    "listen-udp"
+    "listen-tcp"
+    "listen-tcp-ng"
+    "listen-http"
+    "listen-https"
+  ];
+  reservedRtpengineSettings = lib.intersectLists managedRtpengine (lib.attrNames (cfg.rtpengine.settings.rtpengine or {}));
 
-  secretNames = lib.attrNames (lib.filterAttrs (name: _: lib.hasPrefix "sip-" name) config.idr.secrets);
-  references = map (name: config.idr.secrets.${name}) secretNames;
+  # TLS profiles' secrets are used, not declared: which fields hold one
+  # depends on their values.
+  profileSecrets = tlsSecrets "client" clientProfiles // tlsSecrets "server" serverProfiles;
+  # The secrets that the gateway copies to its runtime directory, by file name.
+  staged = lib.filterAttrs (name: _: lib.hasPrefix "sip-" name) config.idr.secrets // profileSecrets;
+  references = lib.attrValues staged;
 in {
   _class = "service";
   key = toString ./gateway.nix;
@@ -923,7 +1081,17 @@ in {
       port = mkOption {
         type = types.port;
         default = 5061;
-        description = "Public port for SIP over TLS, offered when the gateway has `certificates`.";
+        description = "Public port for SIP over TLS, offered when the gateway has a certificate, from `certificates` or a server profile.";
+      };
+      clientProfiles = mkOption {
+        type = types.attrsOf tlsProfileType;
+        default = {};
+        description = "Kamailio's TLS client parameters by profile name, which a trunk over TLS selects by `tlsProfile`. Trunks to one host select the same profile. The gateway sets `server_id`, and defaults that a parameter replaces: `server_name` the trunk's host, `verify_certificate` and `require_certificate` on, `ca_list` the system's CAs, `method` TLSv1.2+.";
+      };
+      serverProfiles = mkOption {
+        type = types.attrsOf tlsProfileType;
+        default = {};
+        description = "Native Kamailio TLS server settings keyed by SNI hostname, wildcard hostname, or default. File parameters take secrets.";
       };
       certificates = mkOption {
         type = types.attrsOf types.path;
@@ -931,9 +1099,10 @@ in {
         example = lib.literalExpression ''{"tls-sip" = ./certs.enc.json;}'';
         description = ''
           Certificates of the gateway's names: names of certificates issued by
-          `idr-update-certs`, and their JSON SOPS files. The name that a client asks for chooses the
-          certificate, the first by name otherwise. Without certificates, the
-          gateway offers no TLS to the internet. The gateway's machine reads them.
+          `idr-update-certs`, and their JSON SOPS files. The name that a client
+          asks for chooses the certificate, the first by name otherwise. Server
+          profiles may also provide a gateway certificate. The gateway's
+          machine reads them.
         '';
       };
     };
@@ -943,7 +1112,8 @@ in {
       example = 8443;
       description = ''
         Public port for SIP over secure WebSocket, for browsers, with the TLS
-        `certificates`; `null` offers none.
+        certificate, from `certificates` or a server profile; `null` offers
+        none.
       '';
     };
     emergencyNumbers = mkOption {
@@ -1028,6 +1198,22 @@ in {
         description = "Last public port for media. An audio call uses four ports.";
       };
     };
+    rtpengine.settings = mkOption {
+      type = types.attrsOf (types.attrsOf (types.oneOf [types.bool types.int types.float types.str]));
+      default = {};
+      example = {
+        rtpengine = {
+          timeout = 120;
+          silent-timeout = 7200;
+        };
+      };
+      description = ''
+        rtpengine's configuration file as INI sections and options. Put daemon
+        options under `rtpengine`. IDR sets the media interfaces and ports,
+        control sockets, callback, recording spool and call-state handover.
+        Use public values and paths to files readable by rtpengine.
+      '';
+    };
     kamailioPorts.from = mkOption {
       type = types.ints.between 1 65456;
       default = 64919;
@@ -1055,8 +1241,8 @@ in {
       default = 10;
       description = ''
         Percent of the filesystem of the gateway's state directory that the gateway
-        keeps free for its records, as while S3 does not take them or no
-        bucket is set: below it, the oldest complete CDR files, captures and
+        keeps free for its records, as while their remote does not take them or
+        none is set: below it, the oldest complete CDR files, captures and
         recordings go, also those not uploaded, each with a line in the
         gateway's log. 0 keeps them all.
       '';
@@ -1068,6 +1254,7 @@ in {
       '';
       directory = recordsDirectory "cdrs";
       rotation = rotationOption "CDRs";
+      upload = uploadOption "CDR files";
       s3 = s3Option "CDR files";
     };
     captures = {
@@ -1082,6 +1269,7 @@ in {
       };
       directory = recordsDirectory "captures";
       rotation = rotationOption "captures";
+      upload = uploadOption "capture files";
       s3 = s3Option "capture files";
     };
     recordings = {
@@ -1111,6 +1299,7 @@ in {
         default = "wav";
         description = "Audio format of the recordings.";
       };
+      upload = uploadOption "recordings";
       s3 = s3Option "recordings";
     };
     packages = {
@@ -1153,6 +1342,10 @@ in {
         };
     };
     assertions = [
+      {
+        assertion = reservedRtpengineSettings == [];
+        message = "idr.sip.gateway.rtpengine.settings of ${unit}: these settings are reserved by IDR's call handover: ${lib.concatStringsSep ", " reservedRtpengineSettings}.";
+      }
       {
         assertion = lib.allUnique (map ipv6 cfg.privateAddresses);
         message = "idr.sip.gateway.privateAddresses supports one local address per IP family.";
@@ -1245,8 +1438,39 @@ in {
         message = "The ports of idr.sip.gateway's listeners, and 5060 and 5061, must leave out the 80 ports from idr.sip.gateway.kamailioPorts.from.";
       }
       {
-        assertion = cfg.wss.port == null || cfg.tls.certificates != {};
-        message = "idr.sip.gateway.wss.port needs idr.sip.gateway.tls.certificates.";
+        assertion = cfg.wss.port == null || serverIdentity;
+        message = "idr.sip.gateway.wss.port requires a TLS server identity.";
+      }
+      {
+        assertion = lib.all (trunk: trunk.tlsProfile == null || (trunk.transport == "tls" && builtins.hasAttr trunk.tlsProfile clientProfiles)) (lib.attrValues trunks);
+        message = "Each selected SIP trunk tlsProfile must name a gateway TLS client profile and use TLS transport.";
+      }
+      {
+        # Kamailio's connections to a host share its profile.
+        assertion = lib.all (group: lib.length (lib.unique (map (trunk: trunk.tlsProfile) group)) == 1) (lib.attrValues (lib.groupBy (trunk: trunk.host) (lib.attrValues tlsTrunks)));
+        message = "SIP trunks over TLS to the same host must select the same tlsProfile.";
+      }
+      {
+        assertion =
+          lib.allUnique (map lib.toLower (lib.attrNames cfg.tls.serverProfiles))
+          && lib.all (name: name == "default" || builtins.match "(\\*\\.)?[A-Za-z0-9.-]+" name != null) (lib.attrNames serverProfiles)
+          && lib.all (profile: !(profile ? server_id) && !(profile ? server_name)) (lib.attrValues serverProfiles)
+          && lib.all (profile: !(profile ? server_id)) (lib.attrValues clientProfiles)
+          && lib.all (profile: lib.all (key: builtins.match "[a-z][a-z0-9_]*" key != null) (lib.attrNames profile)) (lib.attrValues clientProfiles ++ lib.attrValues serverProfiles);
+        message = "The SIP gateway manages TLS server_id and server profile names. Use a hostname, wildcard or default for each server profile.";
+      }
+      {
+        assertion = lib.all (profile: lib.intersectLists refusedTlsParameters (lib.attrNames profile) == []) (lib.attrValues clientProfiles ++ lib.attrValues serverProfiles);
+        message = "idr.sip.gateway's TLS profiles take Kamailio's parameters by their full names (method, verify_certificate, require_certificate, certificate, private_key, ca_list) and no private_key_password: give private_key decrypted, as a secret.";
+      }
+      {
+        assertion = lib.all (profile: (profile ? certificate) == (profile ? private_key)) (lib.attrValues clientProfiles ++ lib.attrValues serverProfiles);
+        message = "Each of idr.sip.gateway's TLS profiles takes certificate and private_key together or neither.";
+      }
+      {
+        # The gateway lists the files to stage a line each, path and name.
+        assertion = lib.all (secret: builtins.match "[^ \n]*" (toString secret.path) != null) references;
+        message = "The files of idr.sip.gateway's secrets, as those of its TLS profiles, need paths without spaces and line breaks.";
       }
       {
         assertion = lib.allUnique (lib.mapAttrsToList (_: trunk: "${trunk.app}/${trunk.domain}") (lib.filterAttrs (_: isOutbound) trunks));
@@ -1266,19 +1490,30 @@ in {
       }
       {
         # The registered address is on this listener.
-        assertion = lib.all (trunk: (cfg.${trunk.transport}.port or null) != null) (lib.attrValues registering);
+        assertion = lib.all (trunk: offers trunk.transport) (lib.attrValues registering);
         message = "The transport of a SIP trunk with a registration needs a port on the gateway.";
       }
       {
         assertion =
           lib.all (client: client.transports == null || lib.all offers client.transports) (lib.attrValues clients)
-          && lib.all (trunk: !(isInbound trunk) || offers trunk.transport) (lib.attrValues trunks)
-          && lib.all (trunk: trunk.transport != "tls" || tlsPort != null) (lib.attrValues trunks);
-        message = "Every transport of a SIP trunk that takes inbound calls, and every transport listed for a client group, must have a port on the gateway; TLS also needs idr.sip.gateway.tls.certificates, as does a trunk over TLS.";
+          && lib.all (trunk: !(isInbound trunk) || offers trunk.transport) (lib.attrValues trunks);
+        message = "Every transport of a SIP trunk that takes inbound calls, and every transport listed for a client group, must have a port on the gateway.";
+      }
+      {
+        assertion = lib.all (kind: cfg.${kind}.s3 == null || cfg.${kind}.upload == null) (lib.attrNames kinds);
+        message = "idr.sip.gateway's cdrs, captures and recordings each take s3 or upload, not both.";
+      }
+      {
+        # rclone builds the remote from its backend.
+        assertion = lib.all (kind: cfg.${kind}.upload == null || cfg.${kind}.upload.remote ? type) (lib.attrNames kinds);
+        message = "The upload remote of idr.sip.gateway's cdrs, captures and recordings needs rclone's backend `type`.";
       }
     ];
 
     idr.mesh = {
+      # Both Kamailio and rtpengine bind the workload's mesh address.
+      restartOnAddressChange = lib.mkDefault true;
+      restartUnitsOnAddressChange = ["rtpengine"];
       # The gateway's instances on other machines, which share registrations.
       peers = lib.mkMerge [
         (lib.mkIf (cfg.replicas.psk != null) {
@@ -1355,12 +1590,14 @@ in {
         key = "${name}_cert_pem";
       })
     cfg.tls.certificates;
+    idr.secrets-used = lib.attrValues profileSecrets;
 
     configData = {
       "gateway.json".text = builtins.toJSON data;
       "gateway.cfg".text = gatewayCfg;
       "kamailio.cfg".source = ./kamailio.cfg;
-      "secrets".text = lib.concatMapStrings (name: "${secretPath name} ${name}\n") secretNames;
+      "rtpengine.conf".text = rtpengineConfig;
+      "secrets".text = lib.concatStrings (lib.mapAttrsToList (name: secret: "${toString secret.path} ${name}\n") staged);
     };
 
     process.argv = [supervisor "run" directory];
@@ -1426,7 +1663,7 @@ in {
       description = "rtpengine of the SIP gateway ${unit}";
       # A change starts a new rtpengine, which takes the calls over; a
       # restarted one takes them back from Valkey, with their ports.
-      restartTriggers = [(builtins.toJSON cfg.mediaPorts)] ++ lib.optional private (builtins.toJSON cfg.privateAddresses);
+      restartTriggers = [(builtins.toJSON cfg.mediaPorts) rtpengineConfig] ++ lib.optional private (builtins.toJSON cfg.privateAddresses);
       reloadIfChanged = true;
       stopIfChanged = false;
       wants = ["${unit}-valkey.service"];

@@ -38,9 +38,9 @@
 +		goto error;
 +	}
 +
-+	/* A verified outbound connection without a server name of its own,
-+	 * as of a request that tm makes itself, takes its profile's. */
-+	if(state == S_TLS_CONNECTING && dom->verify_cert > 0
++	/* An outbound connection without a server name of its own takes its
++	 * profile's, for SNI and for the check of the server's certificate. */
++	if(state == S_TLS_CONNECTING
 +			&& (sname == NULL || sname->len <= 0) && dom->server_name.len > 0)
 +		sname = &dom->server_name;
 +

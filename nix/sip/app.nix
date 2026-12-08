@@ -105,6 +105,11 @@ top: {
           against the system's CAs.
         '';
       };
+      tlsProfile = mkOption {
+        type = types.nullOr common.partyName;
+        default = null;
+        description = "Gateway TLS client profile for connections to this trunk. The default verifies the provider using the system CA bundle.";
+      };
       port = mkOption {
         type = types.nullOr types.port;
         default = defaultSipPort config.transport;
@@ -121,6 +126,18 @@ top: {
           view, so by default the application keeps the provider's address.
           Required when `host` is an IP address.
         '';
+      };
+      requestUriDomain = mkOption {
+        type = types.strMatching "[A-Za-z0-9.:-]+";
+        default = config.host;
+        defaultText = lib.literalExpression "host";
+        description = "Provider-facing Request-URI host. The gateway routes the packet using host and port.";
+      };
+      identityDomain = mkOption {
+        type = types.strMatching "[A-Za-z0-9.:-]+";
+        default = config.host;
+        defaultText = lib.literalExpression "host";
+        description = "Host in the provider-facing From and P-Asserted-Identity URIs.";
       };
       direction = mkOption {
         type = types.enum ["inbound" "outbound" "both"];
@@ -237,7 +254,7 @@ top: {
         type = types.nullOr (types.strMatching "([A-Za-z0-9.!~*'()&=+$/_-]|%[0-9A-Fa-f]{2})+");
         default = null;
         example = "198";
-        description = "The From of outbound calls, `sip:<fromUser>@<host>`, for providers that accept only their account; the application's caller then goes in P-Asserted-Identity (`callerId = \"pai\"`). When `null`, the caller at `host`.";
+        description = "The From of outbound calls, `sip:<fromUser>@<identityDomain>`, for providers that accept only their account; the application's caller then goes in P-Asserted-Identity (`callerId = \"pai\"`). When `null`, the caller at `identityDomain`.";
       };
       callerId = mkOption {
         type = types.enum ["from" "pai" "both"];
@@ -249,7 +266,7 @@ top: {
         description = ''
           Where outbound calls carry the application's caller, the user of the
           From that it sends: in From (`from`), in a P-Asserted-Identity
-          `sip:<caller>@<host>` while From has `fromUser` (`pai`), or in both.
+          `sip:<caller>@<identityDomain>` while From has `fromUser` (`pai`), or in both.
           The application's own identity headers do not go to the provider.
         '';
       };

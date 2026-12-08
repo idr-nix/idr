@@ -130,8 +130,10 @@ gateway replies `488 Not Acceptable Here`.
 | `sources` | IP addresses or CIDR ranges the provider may send SIP from. With the default `[]`, a registered trunk accepts calls to its registered contact from any source IP. For an unregistered trunk, the gateway matches the source IP against the addresses of `host` and, when `port = null`, its DNS SRV targets. |
 | `authentication` | By default, the gateway forwards the provider’s authentication challenges to the application. Set `username` and `password` for the gateway to answer SIP Digest challenges on outbound calls. Optionally set `realm` to restrict the credentials to that realm. |
 | `registration` | If the provider requires registration for incoming calls, set `registration = {};` to register at `host` using the trunk’s `authentication` credentials. Set `registration.authentication` if the registrar requires different credentials. One gateway instance maintains the registration at a time, and another takes over if it stops. Registration is disabled by default. |
-| `fromUser` | Set this if the provider requires its account name in the `From` header of outbound calls. The gateway sends `sip:<fromUser>@<host>` in `From` and puts the application’s caller identity in `P-Asserted-Identity`. By default, the gateway keeps the user from the application’s `From` header. |
-| `callerId` | Without `fromUser`, the gateway sends the caller identity in `From` (`"from"`, the default). Set `"both"` if the provider also requires `P-Asserted-Identity`. With `fromUser` set, `"pai"` is automatic and required. The gateway builds the caller URI `sip:<caller>@<host>` from the user in the application’s `From` header and discards identity headers supplied by the application. |
+| `requestUriDomain`, `identityDomain` | The host of the Request-URI that the provider gets, and the host in `From` and `P-Asserted-Identity`. Both default to `host`, which the gateway still connects to. |
+| `tlsProfile` | A [TLS client profile](#tls-profiles) of the gateway for this trunk, by its name. With the default `null`, the gateway checks the provider’s certificate for `host` against the system’s trusted CAs. |
+| `fromUser` | Set this if the provider requires its account name in the `From` header of outbound calls. The gateway sends `sip:<fromUser>@<identityDomain>` in `From` and puts the application’s caller identity in `P-Asserted-Identity`. By default, the gateway keeps the user from the application’s `From` header. |
+| `callerId` | Without `fromUser`, the gateway sends the caller identity in `From` (`"from"`, the default). Set `"both"` if the provider also requires `P-Asserted-Identity`. With `fromUser` set, `"pai"` is automatic and required. The gateway builds the caller URI `sip:<caller>@<identityDomain>` from the user in the application’s `From` header and discards identity headers supplied by the application. |
 | `mediaEncryption` | Audio encryption between the gateway and the provider. The default `["none"]` uses plain RTP. `"sdes"` uses SRTP with keys in SDP, and `"dtls"` uses DTLS-SRTP. The gateway accepts any listed method from the provider and offers its first choice. For example, `["sdes" "none"]` offers SRTP but allows the provider to answer with plain RTP. |
 | `codecs` | Audio codecs the provider accepts, listed by SDP name, for example `["PCMA" "PCMU"]`. Defaults to the application’s codec setting. The gateway passes through offered codecs that both sides accept. If the offer contains no common codec, the gateway can transcode supported formats when `idr.sip.gateway.transcoding` is enabled (the default). |
 | `t38` | Set to `true` if the provider accepts T.38 fax. With the default `false`, the gateway converts a T.38 offer from the application to audio fax for the provider. The T.38 stream itself is unencrypted regardless of `mediaEncryption`. |
@@ -224,9 +226,10 @@ top: {...}: {
 |---|---|
 | `idr.sip.gateway.udp.port`, `idr.sip.gateway.tcp.port` | UDP and TCP signaling ports for phones and trunks. Both default to `5060`. Set either to `null` to disable it. |
 | `idr.sip.gateway.privateAddresses` | Native addresses on the private carrier network, up to one per family. The default `[]` selects the public network. |
-| `idr.sip.gateway.tls.certificates` | Map each gateway certificate’s name to its JSON SOPS file, for example `{"tls-sip" = ./certs.enc.json;}`. Adding a certificate enables SIP over TLS. Trunks using `"tls"` also require this setting. The gateway verifies the provider’s certificate using the system’s trusted CAs. |
-| `idr.sip.gateway.tls.port` | Listener port for SIP over TLS. Defaults to `5061` when at least one gateway certificate is configured. |
-| `idr.sip.gateway.wss.port` | Listener port for SIP signaling over secure WebSocket (WSS). Set a port, for example `8443`, to enable the listener. It uses `idr.sip.gateway.tls.certificates`. The default `null` disables it. |
+| `idr.sip.gateway.tls.certificates` | Map each gateway certificate’s name to its JSON SOPS file, for example `{"tls-sip" = ./certs.enc.json;}`. Adding a certificate enables SIP over TLS. |
+| `idr.sip.gateway.tls.clientProfiles`, `idr.sip.gateway.tls.serverProfiles` | Kamailio’s own [TLS profiles](#tls-profiles): towards providers by name, and for the names that clients ask for. Both default to `{}`. |
+| `idr.sip.gateway.tls.port` | Listener port for SIP over TLS, when the gateway has a certificate, from `tls.certificates` or a server profile. Defaults to `5061`. |
+| `idr.sip.gateway.wss.port` | Listener port for SIP signaling over secure WebSocket (WSS), when the gateway has a certificate, from `tls.certificates` or a server profile. Set a port, for example `8443`, to enable the listener. The default `null` disables it. |
 | `idr.sip.gateway.mediaPorts.from`, `idr.sip.gateway.mediaPorts.to` | UDP port range the gateway uses to relay media. Defaults to `20000` through `29999`, inclusive. A typical audio call uses four ports, one for RTP and one for RTCP on each side of the call. |
 | `idr.sip.gateway.kamailioPorts.from` | First of 80 consecutive ports Kamailio uses internally. The default range is `64919` through `64998`. Choose a range clear of the gateway’s public SIP and media ports and the mesh SIP ports `5060` and `5061`. Changing this setting restarts Kamailio. |
 | `idr.sip.gateway.transcoding` | Enabled by default. If the caller offers no audio codec both sides accept, rtpengine can convert between supported codecs. Set to `false` to require a common audio codec. Trunks and client groups using `dtmf = "inband"` require transcoding. |
@@ -269,6 +272,96 @@ or receive a `481` response, the gateway sends `BYE` to both sides.
 Even with `pings` disabled, the gateway sends `BYE` to both sides if neither
 sends media for one minute. For calls on hold, that timeout is one hour.
 
+`idr.sip.gateway.rtpengine.settings` takes rtpengine's own
+[options](https://github.com/sipwise/rtpengine/blob/mr13.5.1.31/docs/rtpengine.md)
+by the sections of its configuration file. This example raises the two
+timeouts above, in seconds: `timeout` for calls without media and
+`silent-timeout` for calls on hold. The gateway refuses the options that its
+call handover depends on, such as interfaces, ports and listeners.
+
+```nix
+# nix/machine/gateway-1/configuration.nix
+top: {...}: {
+  # ...
+  config = {
+    # ...
+    system.services.gateway = {
+      # ...
+      idr.sip.gateway.rtpengine.settings.rtpengine = {
+        timeout = 120;
+        silent-timeout = 7200;
+      };
+    };
+  };
+}
+```
+
+### TLS profiles
+
+A trunk over TLS presents a client certificate to its provider with a client
+profile of the gateway, which it selects by `tlsProfile`. A profile takes
+Kamailio's
+[TLS parameters](https://www.kamailio.org/docs/modules/6.1.x/modules/tls.html).
+Its files, `certificate`, `private_key`, `ca_list` and `crl`, are
+[secrets](../secrets/README.md#secrets-in-module-options); public ones can
+come from the repository.
+
+```nix
+# nix/machine/voice-1/configuration.nix
+top: {...}: {
+  # ...
+  config = {
+    # ...
+    system.services.voice = {
+      # ...
+      idr.sip.gateways.main = {
+        # ...
+        trunks.carrier = {
+          host = "sip.carrier.example";
+          transport = "tls";
+          tlsProfile = "carrier";
+        };
+      };
+    };
+  };
+}
+```
+
+```nix
+# nix/machine/gateway-1/configuration.nix
+top: {...}: {
+  # ...
+  config = {
+    # ...
+    system.services.gateway = {
+      # ...
+      idr.sip.gateway.tls = {
+        certificates.tls-sip = ./certs.enc.json;
+        clientProfiles.carrier = {
+          certificate.path = ./carrier-client.pem;
+          private_key = {sopsFile = ./carrier.enc.json; key = "client_key";};
+          ca_list.path = ./carrier-root.pem;
+        };
+        serverProfiles."trunks.example.com" = {
+          verify_certificate = true;
+          require_certificate = true;
+          ca_list.path = ./carrier-root.pem;
+        };
+      };
+    };
+  };
+}
+```
+
+The gateway verifies the provider's certificate for the trunk's `host` using
+the system's trusted CAs. A client profile can replace them with its
+`server_name` and `ca_list`. `serverProfiles` maps a name that clients ask for,
+a wildcard such as `"*.example.com"` or `default` to the parameters of
+inbound TLS and WSS. Here, a client that asks for `trunks.example.com`, a name
+of the gateway's certificate, must present a certificate from the carrier's
+CA. The requirement binds only connections that ask for that name: a trunk's
+`sources` and authentication still decide whose calls the gateway takes.
+
 ### Private carriers
 
 Use separate gateway services and mesh IDs for private and public carriers.
@@ -299,6 +392,10 @@ system.services.private-sip = {config, ...}: {
 };
 ```
 
+To reach carriers through several IPsec gateways, import each attachment and
+give the SIP workload the same address in all of them, because the gateway
+takes one private address per family.
+
 Kamailio and rtpengine use the private addresses for SIP listeners,
 registration contacts and SDP. An IPv4 carrier can reach an IPv6 mesh
 application. The gateway enforces trunk and client `sources` on the private
@@ -316,7 +413,8 @@ The gateway stores call detail records in `cdrs/`, packet captures in
 directory is `/var/lib/idr-sip-gateway/`.
 
 This example uploads completed call detail records to the `voice-records`
-S3 bucket and keeps SIP packet captures on `gateway-1`.
+S3 bucket with an access key, and audio recordings to the same bucket with
+the machine's AWS role. SIP packet captures stay on `gateway-1`.
 
 ```nix
 # nix/machine/gateway-1/configuration.nix
@@ -339,6 +437,17 @@ top: {...}: {
           };
         };
         captures.enable = true;
+        recordings.upload = {
+          remote = {
+            type = "s3";
+            provider = "AWS";
+            region = "eu-central-1";
+            env_auth = true;
+            # The bucket exists; the role need not create buckets.
+            no_check_bucket = true;
+          };
+          path = "voice-records/recordings";
+        };
       };
     };
   };
@@ -348,11 +457,12 @@ top: {...}: {
 | Option | Purpose |
 |---|---|
 | `cdrs.enable` | Write a call detail record when a forwarded call ends, including calls that go unanswered. Each record is one line of JSON. Calls the gateway rejects before forwarding have no record. Disabled by default. |
-| `captures.enable`, `captures.media` | Set `captures.enable = true` to write SIP messages to pcap files. Messages are readable even when the connection uses TLS or WSS. Set `captures.media = true` to also capture media packets in separate files. Both options default to `false`. SIP captures can contain credentials and bearer tokens, so restrict access to the files and their S3 bucket. |
+| `captures.enable`, `captures.media` | Set `captures.enable = true` to write SIP messages to pcap files. Messages are readable even when the connection uses TLS or WSS. Set `captures.media = true` to also capture media packets in separate files. Both options default to `false`. SIP captures can contain credentials and bearer tokens, so restrict access to the files and their upload's remote. |
 | `cdrs.rotation`, `captures.rotation` | Set how often the gateway starts a new CDR file or packet capture file, respectively. Each interval defaults to `3600` seconds (one hour). |
 | `recordings.fileName` | Path template for audio recordings, relative to `recordings/` and without the file extension. Defaults to `%Y-%m-%d/%H%M%S-%{party}-%c-%t`. |
 | `recordings.format` | Audio file format. Defaults to `"wav"`. Set to `"mp3"` for MP3 recordings. |
-| `cdrs.s3`, `captures.s3`, `recordings.s3` | Upload completed files of this kind to an existing S3 bucket. Set `endpoint`, `bucket`, `accessKeyId` (a string), and `secretAccessKey` (a [secret reference or source](../secrets/README.md#secrets-in-module-options)). `region` defaults to `"us-east-1"` and `prefix` to `""`. The example above stores CDR files under `cdrs/gateway-1/gateway/` in the `voice-records` bucket. |
+| `cdrs.upload`, `captures.upload`, `recordings.upload` | Upload completed files of this kind through an [rclone remote](https://rclone.org/docs/): `remote` takes the backend's `type` and its options, where an option that is a secret, such as `secret_access_key`, takes a [secret](../secrets/README.md#secrets-in-module-options); `path` is the destination in the remote, such as a bucket. |
+| `cdrs.s3`, `captures.s3`, `recordings.s3` | The short form for S3: upload completed files of this kind to an existing S3 bucket. Set `endpoint`, `bucket`, `accessKeyId` (a string), and `secretAccessKey` (a [secret reference or source](../secrets/README.md#secrets-in-module-options)). `region` defaults to `"us-east-1"` and `prefix` to `""`. The example above stores CDR files under `cdrs/gateway-1/gateway/` in the `voice-records` bucket. |
 
 Uploads require IDR’s systemd NixOS module and use the host’s network.
 Every 30 seconds, the uploader checks for completed files. CDR and capture
@@ -361,9 +471,9 @@ change. Finalized audio recordings are eligible on the next run.
 
 After a successful upload, the gateway removes the local file. Failed uploads
 are retried while the file remains on disk, even if collection has been
-disabled and S3 is still configured. If free space falls below
+disabled and an upload is still configured. If free space falls below
 `idr.sip.gateway.keepFree`, the gateway may delete the oldest completed files
-before they reach S3.
+before they are uploaded.
 
 **Call detail record fields**
 
@@ -439,13 +549,13 @@ Use the following expressions in Prometheus alerting rules. For example, set
   shared memory and starts failing calls, restart the gateway service.
 - `idr_sip_records_oldest_seconds{upload="true"} > 3600` means at least one
   file has remained on the gateway for more than an hour since it became
-  eligible for S3 upload. The `kind` label identifies whether it is a CDR
+  eligible for upload. The `kind` label identifies whether it is a CDR
   file, packet capture, or audio recording.
 - `time() - idr_sip_records_deleted_time_seconds < 3600 or
   increase(idr_sip_records_deleted_total[1h]) > 0` means the gateway deleted
   completed files in the past hour to maintain `idr.sip.gateway.keepFree`. Some
-  files may have been deleted before reaching S3. Check the gateway service log
-  for their paths.
+  files may have been deleted before they were uploaded. Check the gateway
+  service log for their paths.
 
 ### Deployments
 
@@ -467,7 +577,8 @@ serving calls. The gateway waits five minutes before retrying the same
 Kamailio configuration. Deploying a corrected configuration lets it try
 again sooner.
 
-When a deployment changes the rtpengine package or `idr.sip.gateway.mediaPorts`,
+When a deployment changes the rtpengine package, `idr.sip.gateway.mediaPorts`,
+`idr.sip.gateway.privateAddresses` or `idr.sip.gateway.rtpengine.settings`,
 the gateway starts a replacement rtpengine before stopping the old process.
 Active calls keep their existing media ports. New calls use the configured
 port range.
@@ -524,7 +635,8 @@ the peer PSK to both services. For a runtime reference, also set
 
 The new owner restores the negotiated RTP sockets of confirmed UDP trunk
 calls before accepting new calls. The endpoints and store must stay available,
-and routing and takeover must complete within the 60-second media timeout.
+and routing and takeover must complete within rtpengine's media `timeout`,
+60 seconds by default.
 TCP, TLS and WebSocket peers must reconnect. Browser media also requires ICE
 renegotiation.
 

@@ -203,7 +203,8 @@ start directory program on previous = do
   Gateway media private recovery <- decoded (directory </> "gateway.json") >>= maybe (fail "gateway.json does not tell the media ports") pure
   network <- addresses private
   runtime <- getEnv "RUNTIME_DIRECTORY"
-  let interface name link address = (\l a -> "--interface=" ++ name ++ "/" ++ T.unpack l ++ "!" ++ T.unpack a) <$> link <*> address
+  let config = directory </> "rtpengine.conf"
+      interface name link address = (\l a -> "--interface=" ++ name ++ "/" ++ T.unpack l ++ "!" ++ T.unpack a) <$> link <*> address
       interfaces =
         catMaybes
           [ interface "public4" (link4 network) (public4 (public network)),
@@ -214,10 +215,8 @@ start directory program on previous = do
       standby = case previous of
         Just earlier -> ["--redis-subscribe=" ++ valkeyAt, "--subscribe-keyspace=" ++ show (index earlier), "--active-switchover"]
         Nothing -> []
-      -- A call that has no media either way for a minute ends: the current
-      -- Kamailio of the gateway, at its mesh port, sends BYE to both sides.
-      -- A command that Valkey does not answer fails after a second.
-      timeouts = ["--timeout=60", "--b2b-url=http://[" ++ T.unpack (mesh network) ++ "]:5060/RPC2", "--xmlrpc-format=2", "--redis-cmd-timeout=1000"]
+      -- Kamailio sends BYE to both sides of a call that times out.
+      callback = ["--b2b-url=http://[" ++ T.unpack (mesh network) ++ "]:5060/RPC2", "--xmlrpc-format=2"]
       pidfile = runtime </> ("rtpengine-" ++ show (index on) ++ ".pid")
       -- Calls that Kamailio has recorded leave their metadata here, with
       -- their SDP and its keys, which only the gateway's recording daemon reads,
@@ -235,10 +234,10 @@ start directory program on previous = do
   (status, _, errors) <-
     readProcessWithExitCode
       program
-      ( ["--table=-1", "--no-fallback"]
+      ( ["--config-file=" ++ config, "--table=-1", "--no-fallback"]
           ++ interfaces
-          ++ ["--listen-ng=127.0.0.1:" ++ show ngPort, "--listen-cli=127.0.0.1:" ++ show (cliPort + index on), "--port-min=" ++ show (from media), "--port-max=" ++ show (to media), "--tos=184", "--delete-delay=0"]
-          ++ timeouts
+          ++ ["--listen-ng=127.0.0.1:" ++ show ngPort, "--listen-cli=127.0.0.1:" ++ show (cliPort + index on), "--port-min=" ++ show (from media), "--port-max=" ++ show (to media)]
+          ++ callback
           ++ ["--recording-dir=" ++ spool, "--recording-method=proc", "--redis=" ++ valkeyAt ++ "/" ++ show (index on), "--pidfile=" ++ pidfile]
           ++ standby
       )

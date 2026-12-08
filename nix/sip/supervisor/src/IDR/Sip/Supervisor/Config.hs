@@ -19,13 +19,14 @@ import Control.Monad (filterM, forM, forM_, unless, void, when)
 import Data.Aeson (FromJSON (..), withObject, (.!=), (.:?))
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
-import Data.List (isPrefixOf, sort, sortOn)
-import Data.Maybe (catMaybes, fromMaybe, isJust)
+import Data.List (isPrefixOf, nub, sort, sortOn)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time.Clock.POSIX (getPOSIXTime)
-import IDR.Common.File (Durability (Atomic), listIfPresent, privateFile, readOptionalFile, removeIfExists, write)
+import IDR.Common.File (Durability (Atomic), listIfPresent, privateFile, readOptionalFile, readRegularFile, removeIfExists, write)
 import IDR.Common.Log (logLine, trySync)
 import IDR.Common.MeshValue (thisVersion)
 import IDR.Sip.Network
@@ -35,7 +36,7 @@ import IDR.Sip.Supervisor.Render (stagedFile)
 import IDR.Sip.Supervisor.Rpc
 import IDR.Sip.Valkey
 import Numeric (readHex)
-import System.Directory (canonicalizePath, createDirectoryIfMissing, doesPathExist, removePathForcibly)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, doesPathExist, removePathForcibly)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
@@ -115,6 +116,10 @@ instanceConfig context gateway slot remote previous writer = do
           (over, offset) <- [("udp", 0), ("tcp", 0), ("tls", 1), ("wss", 2)],
           Just advertised <- [listener (listeners gateway) over]
         ]
+      -- Kamailio selects outgoing sockets by protocol and address family.
+      -- These slot sockets have no DNAT, advertised service port or ingress rule.
+      outgoingTls = not (Map.null (tlsClients (tls gateway))) && not (isJust (tls' (listeners gateway)))
+      outgoingLines = ["listen=tls:" <> bracket' link <> ":" <> shown (to + 1) <> socketName (if T.any (== ':') link then "tls6" else "tls4") | outgoingTls, (link, _) <- families]
       listens =
         [ define "MESH6" own,
           define "MESH_NETWORK" (meshPrefix gateway <> "::/48"),
@@ -140,7 +145,7 @@ instanceConfig context gateway slot remote previous writer = do
           define "REG_DB_URL" ("text://" <> T.pack (config </> "reg")),
           define "REG_CONTACT" (bracket' mask <> ":" <> maybe "" shown (case udp (listeners gateway) of Just found -> Just found; Nothing -> tcp (listeners gateway))),
           define "PUBLIC6_TCP" (case (link6 net, tcp (listeners gateway)) of (Just link, Just _) -> "tcp:[" <> link <> "]:" <> shown to; _ -> ""),
-          define "PUBLIC6_TLS" (case (link6 net, tls' (listeners gateway)) of (Just link, Just _) -> "tls:[" <> link <> "]:" <> shown (to + 1); _ -> ""),
+          define "PUBLIC6_TLS" (case link6 net of Just link | outgoingTls || isJust (tls' (listeners gateway)) -> "tls:[" <> link <> "]:" <> shown (to + 1); _ -> ""),
           define "TLS_CONFIG" (T.pack (config </> "tls.cfg")),
           number "WSS_PORT" (if isJust (wss (listeners gateway)) then shown (to + 2) else "0"),
           define "WSS_ORIGINS" (T.unwords (origins gateway)),
@@ -183,7 +188,7 @@ instanceConfig context gateway slot remote previous writer = do
       -- socket's address, which is not the mesh's then. The mesh's TCP and
       -- TLS sockets stay the defaults of their family.
       isUdp = ("listen=udp:" `T.isPrefixOf`)
-  pure (T.unlines (filter isUdp publicLines ++ ["listen=udp:[" <> own <> "]:" <> shown to <> socketName "mesh-udp"] ++ listens ++ filter (not . isUdp) publicLines))
+  pure (T.unlines (filter isUdp publicLines ++ ["listen=udp:[" <> own <> "]:" <> shown to <> socketName "mesh-udp"] ++ listens ++ filter (not . isUdp) publicLines ++ outgoingLines))
 
 -- The certificate that the gateway presents where it has none of its names, as
 -- on the mesh: made once for the gateway on this machine.
@@ -205,48 +210,76 @@ ownCertificate paths' = do
 served :: Paths -> Gateway -> IO [(Certificate, FilePath)]
 served paths' gateway = catMaybes <$> forM (certificates (tls gateway)) (\certificate -> fmap ((,) certificate) <$> stagedFile paths' (path certificate))
 
--- Kamailio's TLS profiles: the certificate of each of the gateway's names, the
--- first or its own one otherwise; towards TLS trunks, a check of their
--- certificates against the system's CAs, which every process loads.
+-- Each SNI name chooses a server profile. Client profiles are selected by the
+-- trunk's server_id, with the host and system trust bundle as defaults.
+tlsProfiles :: Paths -> Gateway -> IO [(Text, Map.Map Text Text)]
+tlsProfiles paths' gateway = do
+  found <- served paths' gateway
+  let tls' = tls gateway
+      identity file = Map.fromList [("certificate", T.pack file), ("private_key", T.pack file)]
+      identityOf = Map.filterWithKey (\parameter _ -> parameter `elem` ["certificate", "private_key"])
+      servedNames = Map.fromList [(T.toLower name, identity file) | (certificate, file) <- found, name <- domains certificate]
+      configured = tlsServers tls'
+      names = Map.delete "default" (Map.unionWith Map.union configured servedNames)
+      hasIdentity profile = Map.member "certificate" profile && Map.member "private_key" profile
+      firstNative = listToMaybe (filter hasIdentity (Map.elems configured))
+  fallback <- case found of
+    (_, file) : _ -> pure (identity file)
+    []
+      | Just profile <- firstNative -> pure (identityOf profile)
+      | meshTls tls' -> identity <$> ownCertificate paths'
+      | otherwise -> pure (identity "")
+  let base = Map.fromList [("method", "TLSv1.2+"), ("verify_certificate", "no"), ("require_certificate", "no")]
+      outbound = Map.fromList [("verify_certificate", "yes"), ("require_certificate", "yes"), ("ca_list", "/etc/ssl/certs/ca-certificates.crt")] <> base
+      defaultServer = Map.findWithDefault Map.empty "default" configured <> fallback <> base
+      -- Last matching domain wins. Exact names take precedence over wildcards.
+      ordered = sortOn (\(name, _) -> (not ("*." `T.isPrefixOf` name), T.length name)) (Map.toList names)
+      server (name, profile) =
+        let match = case T.stripPrefix "*." name of
+              Just domain' -> Map.fromList [("server_name", domain'), ("server_name_mode", "2")]
+              Nothing -> Map.singleton "server_name" name
+         in ("server:any", profile <> match <> identityOf defaultServer <> base)
+      client (name, profile) = ("client:any", Map.singleton "server_id" name <> profile <> outbound)
+  pure ([("server:default", defaultServer), ("client:default", base)] ++ map server ordered ++ map client (Map.toList (tlsClients tls')))
+
 tlsConfig :: Paths -> Gateway -> IO Text
 tlsConfig paths' gateway = do
-  found <- served paths' gateway
-  fallback <- case found of
-    (_, file) : _ -> pure file
-    [] -> ownCertificate paths'
-  let server file = ["method = TLSv1.2+", "verify_certificate = no", "require_certificate = no", "certificate = " <> T.pack file, "private_key = " <> T.pack file]
-      profiles = [(name, file) | (certificate, file) <- found, name <- domains certificate]
-      wild = ("*." `T.isPrefixOf`)
-      -- Kamailio takes the last matching profile first: exact names win
-      -- over wildcards, which match the names below their domain, and
-      -- wildcards of longer domains over shorter ones.
-      names =
-        concat [["", "[server:any]", "server_name = " <> T.drop 2 name, "server_name_mode = 2"] ++ server file | (name, file) <- sortOn (T.length . fst) (filter (wild . fst) profiles)]
-          ++ concat [["", "[server:any]", "server_name = " <> name] ++ server file | (name, file) <- filter (not . wild . fst) profiles]
-      -- One for each host, whose name its connections check, and which only
-      -- its requests use.
-      toTrunks = concat [["", "[client:any]", "server_name = " <> name, "server_id = trunk:" <> name, "method = TLSv1.2+", "verify_certificate = yes", "require_certificate = yes", "ca_list = /etc/ssl/certs/ca-certificates.crt"] | name <- trunkHosts (tls gateway)]
-  pure (T.unlines (["[server:default]"] ++ server fallback ++ names ++ ["", "[client:default]", "method = TLSv1.2+", "verify_certificate = no", "require_certificate = no"] ++ toTrunks))
+  profiles <- tlsProfiles paths' gateway
+  let quoted value = "\"" <> T.replace "\"" "\\\"" (T.replace "\\" "\\\\" value) <> "\""
+      section (header, profile) = ("[" <> header <> "]") : [parameter <> " = " <> quoted value | (parameter, value) <- Map.toList profile]
+  pure (T.unlines (concatMap section profiles))
 
 -- What the certificates that Kamailio serves consist of.
 certificatesHash :: Paths -> Gateway -> IO Text
 certificatesHash paths' gateway = do
   found <- served paths' gateway
-  hashes <- mapM (fmap sha256 . BS.readFile . snd) found
+  let profiles = Map.elems (tlsClients (tls gateway)) ++ Map.elems (tlsServers (tls gateway))
+      files = nub (map snd found ++ [T.unpack file | profile <- profiles, parameter <- ["certificate", "private_key", "ca_list", "crl"], Just file <- [Map.lookup parameter profile]])
+  hashes <- mapM (fmap (either (const "unreadable") sha256) . trySync . readRegularFile) files
   pure (sha256 (TE.encodeUtf8 (T.concat hashes)))
 
--- Whether each certificate file holds a certificate and the key of it.
+-- Whether the files of the TLS profiles hold what Kamailio loads, before a new
+-- generation takes a slot for them: each certificate and its key, which a
+-- profile may take from the default or a served name, the CA lists and CRLs.
 certificatesValid :: Paths -> Gateway -> IO Bool
 certificatesValid paths' gateway = do
-  found <- served paths' gateway
-  and
-    <$> forM
-      found
-      ( \(_, file) -> do
-          (status, certificate, _) <- readProcessWithExitCode "openssl" ["x509", "-in", file, "-noout", "-pubkey"] ""
-          (status', secret', _) <- readProcessWithExitCode "openssl" ["pkey", "-in", file, "-pubout"] ""
-          pure (status == ExitSuccess && status' == ExitSuccess && certificate == secret')
-      )
+  profiles <- map snd <$> tlsProfiles paths' gateway
+  let readPem args input = readProcessWithExitCode "openssl" args (T.unpack input)
+      pathsFor parameter = nub [T.unpack file | profile <- profiles, Just file <- [Map.lookup parameter profile], not (T.null file)]
+      identities = nub [(cert, keyFile) | profile <- profiles, let cert = Map.findWithDefault "" "certificate" profile, let keyFile = Map.findWithDefault "" "private_key" profile, not (T.null cert && T.null keyFile)]
+  pairs <- forM identities $ \(cert, keyFile) -> do
+    (certStatus, pub, _) <- readPem ["x509", "-in", T.unpack cert, "-noout", "-pubkey"] ""
+    (keyStatus, pub', _) <- readPem ["pkey", "-in", T.unpack keyFile, "-pubout"] ""
+    pure (certStatus == ExitSuccess && keyStatus == ExitSuccess && pub == pub')
+  cas <- forM (pathsFor "ca_list") $ \file -> do
+    (firstCert, _, _) <- readPem ["x509", "-in", file, "-noout"] ""
+    (bundle, _, _) <- readPem ["crl2pkcs7", "-nocrl", "-certfile", file, "-out", "/dev/null"] ""
+    pure (firstCert == ExitSuccess && bundle == ExitSuccess)
+  crls <- forM (pathsFor "crl") $ \file -> do
+    (status, _, _) <- readPem ["crl", "-in", file, "-noout"] ""
+    pure (status == ExitSuccess)
+  directories <- mapM doesDirectoryExist (pathsFor "ca_path")
+  pure (and (pairs ++ cas ++ crls ++ directories))
 
 -- What a reload applies: the configuration and the secrets.
 fingerprint :: Paths -> FilePath -> IO Text
@@ -352,8 +385,9 @@ launch context slot = do
   inherited <- getEnvironment
   let config = slotDirectory (at context) slot
       -- Shared memory for TLS too: each process loads the CAs once for
-      -- every host of a TLS trunk.
-      memory = 256 + 96 * length (trunkHosts (tls gateway))
+      -- every client profile, one for each host of a TLS trunk, and every
+      -- configured server profile.
+      memory = 256 + 96 * (Map.size (tlsClients (tls gateway)) + Map.size (tlsServers (tls gateway)))
       -- Private memory of each process, in which Kamailio parses its
       -- configuration and db_text reads the gateway's tables, with rows for
       -- 100000 entries at once: Kamailio's 8 MB leave too little room for

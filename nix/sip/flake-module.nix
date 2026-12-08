@@ -11,9 +11,13 @@ top: {lib, ...}: {
       Check whether Kamailio and rtpengine releases make idr's patches of
       them unnecessary, and drop those that they do.
 
-      - nix/sip/kamailio-tls-server-name.patch: verified TLS connections check
-        the server's name (verify_server_name, Kamailio commit f9ef0dd), take
-        only connections of their own profile, and fail without one.
+      - nix/sip/kamailio-tls-server-name.patch: an outbound TLS connection
+        without a server name of its own sends its profile's server_name as
+        SNI, on which every TLS trunk relies; verified connections check the
+        server's name (verify_server_name, Kamailio commit f9ef0dd); with
+        tls_connection_match_domain, a request without a profile takes any
+        connection to the address; and a connection that asks for a profile
+        that is not there fails. Drop each hunk once a release does the same.
       - nix/sip/kamailio-redis-timeout.patch: db_redis's commands fail after
         the connection's timeout when the server does not answer, and a
         reconnect that fails while appending a command reads as a failure.

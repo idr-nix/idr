@@ -93,7 +93,7 @@ top: {lib, ...}: {
       control = 5601;
     };
     # A carrier's server, as the carrier's DNS names two of them by SRV
-    # records of carrier.test, which has no address: it challenges the gateway's
+    # records of edge.carrier.example, which has no address: it challenges the gateway's
     # calls and passes them to the callee, and passes its callers' calls to
     # the gateway.
     carrier = pkgsLinux.writeText "carrier.cfg" ''
@@ -162,6 +162,7 @@ top: {lib, ...}: {
             exit;
           }
           consume_credentials();
+          xlog("L_INFO", "provider Request-URI host $rd on $Ri:$Rp\n");
           xlog("L_INFO", "carrier: $rU from $fU@$fd with CSeq $cs, asserted $ai ($hdrc(P-Asserted-Identity)), preferred $pu\n");
           # A number that the first server has no room for.
           if ($rU == "+4930557" && $Rp == 5080) {
@@ -200,9 +201,12 @@ top: {lib, ...}: {
           id = gatewayId;
           psk.exec = "printf %s ${meshFixture.psk}";
           trunks.carrier = {
-            host = "carrier.test";
+            host = "edge.carrier.example";
+            domain = "carrier.test";
             port = null;
             fromUser = "+4930999";
+            requestUriDomain = "voice.customer.example";
+            identityDomain = "customer.example";
             numbers = ["+4930111"];
             authentication = {
               username = "gateway-account";
@@ -211,7 +215,7 @@ top: {lib, ...}: {
           };
           # The carrier's numbers of a prefix, through a trunk of one call.
           trunks.limited = {
-            host = "carrier.test";
+            host = "edge.carrier.example";
             port = null;
             domain = "limited.test";
             numbers = ["+4930222*"];
@@ -318,7 +322,8 @@ top: {lib, ...}: {
           call_out("carrier1")
           for header in ["P-Asserted-Identity", "P-Preferred-Identity"]:
               command(f"/uarmheader {header} 0")
-          alpha.succeed("journalctl -u carrier1 | grep -q 'carrier: +4930555 from +4930999@carrier.test with CSeq [0-9]*, asserted sip:app@carrier.test (1), preferred <null>$'")
+          alpha.succeed("journalctl -u carrier1 | grep -Fq 'provider Request-URI host voice.customer.example on 192.168.1.1:5080'")
+          alpha.succeed("journalctl -u carrier1 | grep -q 'carrier: +4930555 from +4930999@customer.example with CSeq [0-9]*, asserted sip:app@customer.example (1), preferred <null>$'")
 
       with subtest("the carrier's next server takes the application's calls when the first one does not answer"):
           # After the first server's 8 seconds: it answers the checks, but
@@ -345,13 +350,13 @@ top: {lib, ...}: {
           # Once a check gets its answer.
           beta.wait_until_succeeds(checked_more("answers again"), timeout=60)
           call_out("carrier2", "+4930557")
-          answered = cseqs("carrier1", "carrier: +4930557 from +4930999@carrier.test")[-1]
+          answered = cseqs("carrier1", "carrier: +4930557 from +4930999@customer.example")[-1]
           assert cseqs("carrier1", "carrier: +4930557 challenged")[-1] + 1 == answered, answered
           # The second server gets the CSeq that the first one's challenge
           # raised, and raises it once more with its own, which the call's
           # ACK has too.
           challenged = cseqs("carrier2", "carrier: +4930557 challenged")[-1]
-          invite = cseqs("carrier2", "carrier: +4930557 from +4930999@carrier.test")[-1]
+          invite = cseqs("carrier2", "carrier: +4930557 from +4930999@customer.example")[-1]
           ack = cseqs("carrier2", "carrier: ACK")[-1]
           assert (challenged, invite, ack) == (answered, answered + 1, answered + 1), (answered, challenged, invite, ack)
 
@@ -382,8 +387,10 @@ top: {lib, ...}: {
           alpha.succeed(f"{outbound} -sf ${refused appCalls "403"} -s +4930556 -p 5092")
           alpha.succeed(f"{outbound} -sf ${refused otherTo "403"} -s +4930555 -key to +4930556 -p 5098")
           beta.wait_until_succeeds("journalctl -t kamailio | grep -q 'calls +4930555 with +4930556 in To'", timeout=10)
-          alpha.succeed(f"{outbound} -sf ${appUac} -s 112 -p 5093 -d 1000")
-          alpha.succeed("journalctl -u carrier1 | grep -q 'carrier: 112 from provider@carrier.test'")
+          # UDP may deliver the callee's 180 after its 200 during the pause.
+          # SIPp must still establish the call, send BYE and receive its 200.
+          alpha.succeed(f"{outbound} -sf ${appUac} -s 112 -p 5093 -d 1000 -pause_msg_ign")
+          alpha.succeed("journalctl -u carrier1 | grep -q 'carrier: 112 from provider@edge.carrier.example'")
           # A phone at an address that the gateway ignores reaches nobody but
           # an emergency number, and its call goes on.
           alpha.succeed("ip address add 192.168.1.11/24 dev eth1 && ip address add 192.168.1.12/24 dev eth1")
@@ -622,8 +629,8 @@ top: {lib, ...}: {
                 bind-dynamic = true;
                 no-resolv = true;
                 srv-host = [
-                  "_sip._udp.carrier.test,sip1.carrier.test,5080,10,10"
-                  "_sip._udp.carrier.test,sip2.carrier.test,5082,20,10"
+                  "_sip._udp.edge.carrier.example,sip1.carrier.test,5080,10,10"
+                  "_sip._udp.edge.carrier.example,sip2.carrier.test,5082,20,10"
                 ];
                 host-record = ["sip1.carrier.test,192.168.1.1" "sip2.carrier.test,192.168.1.1"];
               };
@@ -709,7 +716,7 @@ top: {lib, ...}: {
                 before = established(alpha)
                 answered = count(alpha, "callee", "Call established")
                 ended = count(alpha, "callee", "terminated")
-                taken = f"carrier: {number} from +4930999@carrier.test"
+                taken = f"carrier: {number} from +4930999@customer.example"
                 reached = count(alpha, server, taken)
                 command(f"/dial sip:{number}@carrier.test;transport=tls")
                 alpha.wait_until_succeeds(f"test $(journalctl -u {server} | grep -c '{taken}') -gt {reached}", timeout=30)
@@ -725,7 +732,7 @@ top: {lib, ...}: {
             # The gateway's lines about the checks of the carrier's first server
             # that say `text`, and a condition that there are more than `before`.
             def checked(text):
-                return f"journalctl -t kamailio | grep -c 'the trunk server sip:192.168.1.1:5080 for carrier.test {text}' || true"
+                return f"journalctl -t kamailio | grep -c 'the trunk server sip:192.168.1.1:5080 for edge.carrier.example {text}' || true"
 
             def checked_more(text, before=0):
                 return f"test $({checked(text)}) -gt {before}"

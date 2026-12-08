@@ -53,6 +53,7 @@ data State = State
     -- could not load renewed ones.
     loaded :: Text,
     reloadFailures :: Int,
+    rejectedTls :: Maybe Text,
     -- A configuration that did not start, which is tried again after five
     -- minutes, or once it changes.
     failed :: (Text, Integer),
@@ -91,7 +92,7 @@ run from = do
   -- the certificates once.
   let fresh = null adopted
   applied' <- if fresh then fingerprint paths' from else pure ""
-  loaded' <- if fresh || null (certificates (tls gateway)) then certificatesHash paths' gateway else pure ""
+  loaded' <- if fresh || (null (certificates (tls gateway)) && Map.null (tlsClients (tls gateway)) && Map.null (tlsServers (tls gateway))) then certificatesHash paths' gateway else pure ""
   -- Room for the tables that a generation starts with, also after the gateway
   -- stopped on a full filesystem.
   kept <- keepFree paths' (records gateway)
@@ -123,6 +124,7 @@ run from = do
         { generations = running,
           applied = applied',
           loaded = loaded',
+          rejectedTls = Nothing,
           reloadFailures = 0,
           failed = ("", 0),
           desired = wanted',
@@ -168,9 +170,11 @@ loop context self state0 = do
   -- with. Every minute, each generation takes every state again, also one
   -- that it could not take when it started or reloaded its instances.
   checked <- checkHealth context (states state0) (liveSlots (generations state0)) (tick state0 `mod` 30 == 0 || refreshHealth state0)
+  served <- certificatesHash paths' gateway
   now' <- seconds
   let state1 = state0 {desired = wanted, states = checked, refreshHealth = False}
-      retried = fst (failed state1) /= wanted || now' - snd (failed state1) >= 300
+      candidate = wanted <> served
+      retried = rejectedTls state1 /= Just candidate && (fst (failed state1) /= candidate || now' - snd (failed state1) >= 300)
       changed = wanted /= config current && retried
   -- A new generation learns of the gateway's other instances from the start,
   -- and takes their registrations: once two checks, 30 seconds apart, find
@@ -190,9 +194,8 @@ loop context self state0 = do
   -- fails, as when connections keep older ones in memory, is tried again;
   -- the third failure starts a new generation, unless the certificates are
   -- broken, which Kamailio would not start with.
-  served <- certificatesHash paths' gateway
   (renewed, state3) <-
-    if not (changed || alone) && served /= loaded state2
+    if retried && wanted == config current && not alone && served /= loaded state2
       then do
         reloaded <- succeeded <$> rpc paths' ["tls.reload"]
         if reloaded
@@ -200,20 +203,16 @@ loop context self state0 = do
           else do
             let failures = reloadFailures state2 + 1
             logLine ("Kamailio could not load the renewed certificates (" ++ show failures ++ " times)")
-            if failures < 3
-              then pure (False, state2 {reloadFailures = failures})
-              else do
-                valid <- certificatesValid paths' gateway
-                if valid
-                  then pure (True, state2 {reloadFailures = failures})
-                  else do
-                    logLine "the renewed certificates or their keys are not valid; the gateway keeps the loaded ones"
-                    pure (False, state2 {loaded = served, reloadFailures = 0})
+            pure (failures >= 3, state2 {reloadFailures = failures})
       else pure (False, state2)
-  let replace = changed || alone || renewed
-  state4 <- case loadAt state3 of
-    Just due | now' >= due -> loadDialogs context (slot current) >> pure state3 {loadAt = Nothing}
-    _ -> pure state3
+  let wantsSlot = changed || alone || renewed
+  valid <- if wantsSlot && (changed || served /= loaded state3) then certificatesValid paths' gateway else pure True
+  unless valid $ logLine "the renewed TLS credentials are not valid; the gateway keeps the loaded ones"
+  let replace = wantsSlot && valid
+      checkedTls = if valid then state3 else state3 {rejectedTls = Just candidate, reloadFailures = 0}
+  state4 <- case loadAt checkedTls of
+    Just due | now' >= due -> loadDialogs context (slot current) >> pure checkedTls {loadAt = Nothing}
+    _ -> pure checkedTls
   -- One that has not exited half a minute after it was told to stop is
   -- ended, so that its slot is free and the next one can stop.
   forM_ (generations state4) $ \generation -> case phase generation of
@@ -245,13 +244,13 @@ loop context self state0 = do
       case next of
         Nothing -> do
           logLine "a new Kamailio did not start; the current one goes on"
-          pure state4 {generations = remaining, failed = (wanted, now')}
+          pure state4 {generations = remaining, failed = (candidate, now')}
         Just new -> do
           -- It drains from now on.
           switched <- seconds
           let everyone = [if isCurrent generation then generation {phase = Draining, since = switched} else generation | generation <- remaining] ++ [new]
           saveGenerations paths' everyone
-          pure state4 {generations = everyone, loaded = served, reloadFailures = 0, started = since new, loadAt = Just (since new + 10), refreshHealth = True}
+          pure state4 {generations = everyone, loaded = served, rejectedTls = Nothing, reloadFailures = 0, started = since new, loadAt = Just (since new + 10), refreshHealth = True}
     _ -> pure state4 {generations = remaining}
   serving <- currentOf (generations state5)
   -- Leases taken or lost apply at once.

@@ -1,5 +1,5 @@
 -- A SIP gateway's records of calls: uploads its complete CDR files, captures
--- and recordings to S3, publishes the recording daemon's finished
+-- and recordings to a remote, publishes the recording daemon's finished
 -- recordings where the uploader and people find them, and captures the
 -- calls' media.
 module IDR.Sip.Records
@@ -13,8 +13,8 @@ where
 import Control.Monad (filterM, forM, forM_, unless, void, when)
 import Data.Aeson (FromJSON (..), eitherDecodeFileStrict', withObject, (.:))
 import Data.ByteString.Char8 qualified as BC
-import Data.Char (isDigit, isSpace)
-import Data.List (isSuffixOf, sortOn)
+import Data.Char (isDigit)
+import Data.List (dropWhileEnd, isSuffixOf, sortOn)
 import Data.Ord (Down (..))
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Foreign.C.Error (eEXIST, getErrno, throwErrnoPath)
@@ -75,30 +75,25 @@ data Upload = Upload
     minAge :: Double,
     drop' :: [String],
     unit :: String,
-    endpoint :: String,
-    region :: String,
-    bucket :: String,
-    prefix :: String,
-    accessKeyId :: String
+    remotePath :: String,
+    credentials :: [String]
   }
 
 instance FromJSON Upload where
   parseJSON = withObject "upload" $ \o ->
-    Upload <$> o .: "directory" <*> o .: "minAge" <*> o .: "drop" <*> o .: "unit" <*> o .: "endpoint" <*> o .: "region" <*> o .: "bucket" <*> o .: "prefix" <*> o .: "accessKeyId"
+    Upload <$> o .: "directory" <*> o .: "minAge" <*> o .: "drop" <*> o .: "unit" <*> o .: "path" <*> o .: "credentials"
 
--- Uploads the complete files of a directory to S3 with rclone, which removes
--- each file that it uploaded and leaves the others for the next run.
+-- Uploads the complete files of a directory to a remote with rclone, which
+-- removes each file that it uploaded and leaves the others for the next run.
 --
 -- The settings are a JSON file: directory; minAge, the seconds that a file
 -- stays unchanged once complete; drop, endings of the names of complete
--- files that go without upload, as do empty ones; unit, the gateway's; and the
--- bucket's endpoint, region, bucket, key prefix and accessKeyId. The
--- uploader reads the secret access key from
-
--- $CREDENTIALS_DIRECTORY/secret-access-key. Files go to
--- <prefix><host name>/<unit>/<path in directory>, unique to this gateway. Those
+-- files that go without upload, as do empty ones; unit, the gateway's; path,
+-- in the remote `records`, which the unit's environment configures; and
+-- credentials, the rclone variables whose values the uploader reads from the
+-- files of the same names in $CREDENTIALS_DIRECTORY. Files go to
+-- <path>/<host name>/<unit>/<path in directory>, unique to this gateway. Those
 -- of the recording daemon in .partial wait until it has finished them.
-
 upload :: FilePath -> IO ()
 upload settings = do
   to <- eitherDecodeFileStrict' settings >>= either fail pure
@@ -108,31 +103,21 @@ upload settings = do
   forM_ (filter dropped complete) (removeIfExists . path)
   let kept = filter (not . dropped) complete
   unless (null kept) $ do
-    credentials <- getEnv "CREDENTIALS_DIRECTORY"
-    key <- trim <$> readFile (credentials </> "secret-access-key")
+    secretEnv <- forM (credentials to) $ \variable -> do
+      credentialDir <- getEnv "CREDENTIALS_DIRECTORY"
+      value <- readFile (credentialDir </> variable)
+      pure (variable, dropWhileEnd (`elem` ("\r\n" :: String)) value)
     host <- nodeName <$> getSystemID
     inherited <- getEnvironment
     let list = unlines [makeRelative (directory to) (path entry) | entry <- kept]
-        settings' =
-          [ ("RCLONE_CONFIG", "/dev/null"),
-            ("RCLONE_CONFIG_S3_TYPE", "s3"),
-            ("RCLONE_CONFIG_S3_PROVIDER", "Other"),
-            ("RCLONE_CONFIG_S3_ENV_AUTH", "false"),
-            ("RCLONE_CONFIG_S3_ENDPOINT", endpoint to),
-            ("RCLONE_CONFIG_S3_REGION", region to),
-            ("RCLONE_CONFIG_S3_ACCESS_KEY_ID", accessKeyId to),
-            ("RCLONE_CONFIG_S3_SECRET_ACCESS_KEY", key),
-            -- The bucket exists; the keys need not create buckets.
-            ("RCLONE_CONFIG_S3_NO_CHECK_BUCKET", "true")
-          ]
-        rclone = (proc "rclone" ["move", directory to, "s3:" ++ bucket to ++ "/" ++ prefix to ++ host ++ "/" ++ unit to, "--files-from-raw", "-", "--no-traverse"]) {env = Just (settings' ++ filter ((`notElem` map fst settings') . fst) inherited)}
+        destination = "records:" ++ (remotePath to </> host </> unit to)
+        rclone = (proc "rclone" ["move", directory to, destination, "--files-from-raw", "-", "--no-traverse"]) {env = Just (secretEnv ++ filter ((`notElem` credentials to) . fst) inherited)}
     (status, output, errors) <- readCreateProcessWithExitCode rclone list
     logLine' (output ++ errors)
     when (status /= ExitSuccess) $ fail ("rclone failed (" ++ show status ++ ")")
     prune (directory to)
   where
-    logLine' text = unless (null text) (logLine (dropWhileEnd' (== '\n') text))
-    dropWhileEnd' p = reverse . dropWhile p . reverse
+    logLine' text = unless (null text) (logLine (dropWhileEnd (== '\n') text))
 
 -- An absolute path without `.` and `..`, which follows no link.
 expand :: FilePath -> IO FilePath
@@ -190,9 +175,6 @@ atCwd = -100
 
 noReplace :: CUInt
 noReplace = 1
-
-trim :: String -> String
-trim = dropWhile isSpace . reverse . dropWhile isSpace . reverse
 
 -- The recording daemon's notice of a finished recording, a file in the
 -- directory's .partial, which goes to the same path in the directory.

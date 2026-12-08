@@ -88,7 +88,8 @@ top: {lib, ...}: {
             StateDirectory = "s3";
           };
         };
-        # The gateway, with records that go to S3 every ten seconds.
+        # The gateway, with records that go to S3 every ten seconds: CDRs and
+        # captures by the short form, recordings through rclone's own options.
         beta = {nodes, ...}: {
           # The gateway resolves no names of the internet.
           idr.mesh.internet.nameservers = ["192.168.1.1"];
@@ -112,7 +113,17 @@ top: {lib, ...}: {
               };
               recordings = {
                 fileName = "%{direction}/%{called}-%H%M%S-%c-%t";
-                s3 = s3 "recordings/";
+                upload = {
+                  path = "records/recordings";
+                  remote = {
+                    type = "s3";
+                    provider = "Other";
+                    endpoint = "http://192.168.1.1:9000";
+                    access_key_id = "records";
+                    secret_access_key.exec = "printf %s records-secret";
+                    no_check_bucket = true;
+                  };
+                };
               };
             };
             systemd.service.wantedBy = lib.mkOverride 900 [];
@@ -152,10 +163,11 @@ top: {lib, ...}: {
 
         s3 = "AWS_ACCESS_KEY_ID=records AWS_SECRET_ACCESS_KEY=records-secret AWS_DEFAULT_REGION=us-east-1 aws --endpoint-url http://127.0.0.1:9000 s3"
 
-        # The objects of a prefix of the bucket, downloaded.
+        # The objects of a prefix of the bucket, under the gateway's host and
+        # unit, downloaded.
         def download(prefix):
             # Nothing yet, until the first upload.
-            alpha.execute(f"rm -rf /tmp/s3/{prefix} && mkdir -p /tmp/s3/{prefix} && {s3} cp --recursive s3://records/{prefix}/ /tmp/s3/{prefix}/")
+            alpha.execute(f"rm -rf /tmp/s3/{prefix} && mkdir -p /tmp/s3/{prefix} && {s3} cp --recursive s3://records/{prefix}/beta/gateway/ /tmp/s3/{prefix}/")
             return f"/tmp/s3/{prefix}"
 
         def cdrs():
