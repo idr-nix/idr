@@ -42,6 +42,7 @@
 - [IPsec gateways](./nix/ipsec/README.md)
 - [SIP gateways](./nix/sip/README.md)
 - [TURN and STUN gateways](./nix/coturn/README.md)
+- [Mail gateways](./nix/kumomta/README.md)
 - [Ceph](./nix/ceph/README.md)
 - [nix-grpc-store](./nix/nix-grpc-store/README.md)
 - [PostgreSQL](./nix/postgresql/README.md)

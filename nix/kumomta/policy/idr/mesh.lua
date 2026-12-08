@@ -1,0 +1,49 @@
+-- Mail for a domain that a client receives goes to the client's ready
+-- instances, which the mesh lists in the peer's file; the config monitor
+-- watches the file, so that a new epoch follows its changes.
+local kumo = require 'kumo'
+
+local mod = {}
+
+-- Addresses as kumod takes them resolved: an IPv6 address with a port is no
+-- name that it resolves.
+local function host(received, address)
+  return {
+    name = received.name,
+    addr = string.format('[%s]:%d', address, received.port),
+  }
+end
+
+local function hosts(received)
+  local found, peers = pcall(kumo.json_load, received.peers)
+  local list = {}
+  for _, instance in ipairs(found and peers.instances or {}) do
+    table.insert(list, host(received, instance.address))
+  end
+  if #list == 0 then
+    -- The client's network address, which no instance has: the delivery
+    -- fails at once, and the mail waits for its next attempt. Without a host,
+    -- kumod would look up the domain's MX hosts, which are the gateways.
+    table.insert(list, host(received, received.network))
+  end
+  return list
+end
+
+-- settings gives the queue data's settings for a domain.
+function mod.setup(config, settings)
+  kumo.on('get_queue_config', function(domain)
+    local received = config.received[domain]
+    -- Nothing, rather than nil, lets the next handler answer.
+    if not received then
+      return
+    end
+    local params = settings(domain) or {}
+    -- Egress sources are for the internet.
+    params.egress_pool = nil
+    params.refresh_strategy = 'Epoch'
+    params.protocol = { smtp = { mx_list = hosts(received) } }
+    return kumo.make_queue_config(params)
+  end)
+end
+
+return mod

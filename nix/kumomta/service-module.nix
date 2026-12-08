@@ -1,0 +1,671 @@
+# KumoMTA as a mesh workload, deployed as upstream's reference
+# configuration: its policy helpers read the data of idr.kumomta, in their own
+# formats, and policy/init.lua adds what the mesh gives, its clients by their
+# addresses and delivery to them.
+top: {
+  config,
+  lib,
+  systemdPackage,
+  ...
+}: let
+  inherit (lib) mkOption types;
+  inherit (top.idr-lib) isSecret mapSettingsSecrets;
+  cfg = config.idr.kumomta;
+  # Service modules receive no pkgs; the service manager's package tells the
+  # machine's system.
+  inherit (systemdPackage.stdenv.hostPlatform) system;
+  pkgs = top.inputs.nixpkgs.legacyPackages.${system};
+  meshId = config.idr.mesh.id;
+  prefix = config.idr.mesh.ipv6Prefix;
+
+  # idr's systemd module names the unit; without it, the directory of the
+  # configuration data has its name.
+  unit = config.systemd.unitName or (baseNameOf (dirOf config.configData."idr.json".path));
+  # The dynamic user and state directory, of at most 31 characters, as user
+  # names are.
+  instance =
+    if builtins.match "[A-Za-z0-9_-]{1,22}" unit != null
+    then "kumomta-${unit}"
+    else "kumomta-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
+  # kumod's administration and metrics, on every address of the workload.
+  adminPort = 8000;
+  # The configuration that kumod runs with: a copy of the deployed one, made
+  # as it starts and reloads. A process whose restart a deployment defers,
+  # for rolling restarts, keeps its own until then: the new one may name
+  # secrets that only the restart lets it read.
+  pinned = "/run/${instance}/idr.json";
+
+  json =
+    (top.idr-lib.types.jsonMergedBy {
+      key = _: null;
+      atomTypes = [top.idr-lib.types.settingsSecret];
+    }).json;
+  data = description:
+    mkOption {
+      type = types.attrsOf json;
+      default = {};
+      inherit description;
+    };
+
+  # A client's addresses on the mesh: its instances are in the /96 of its ID.
+  network = client: "${prefix}:${lib.concatMapStringsSep ":" (offset: builtins.substring offset 4 client.meshId) [0 4 8]}::";
+  receiving = lib.filterAttrs (_: client: client.receive.domains != []) cfg.clients;
+  received = lib.concatLists (lib.mapAttrsToList (name: client: map (domain: {inherit name client domain;}) client.receive.domains) receiving);
+
+  isObject = value: lib.isAttrs value && !(value ? outPath) && !(isSecret value);
+  datasets = {inherit (cfg) listener spool logs queues shaping dkim listenerDomains;};
+  # A client module declares the gateway as its peer with this.
+  peerModule = id: config.idr.mesh.peers.${id}.module;
+  secrets =
+    (top.idr-lib.secretSettings {
+      inherit pkgs;
+      name = "kumomta";
+      settings = datasets;
+    }).secrets;
+  # The secrets that the policy may read too.
+  groups = lib.unique (map (secret: secret.group) (secrets ++ lib.attrValues config.idr.secrets));
+
+  listener =
+    cfg.listener
+    // {
+      relay_hosts = (cfg.listener.relay_hosts or ["127.0.0.1" "::1"]) ++ map (client: "${network client}/96") (lib.attrValues cfg.clients);
+    }
+    // lib.optionalAttrs (cfg.clients != {}) {
+      # A client's connections carry its name.
+      peer = lib.recursiveUpdate (cfg.listener.peer or {}) (lib.mapAttrs' (name: client: lib.nameValuePair "${network client}/96" {meta.x_idr_client = name;}) cfg.clients);
+    };
+  # Listener parameters that kumod reads before it asks for the dynamic ones,
+  # anywhere in the parameters, as in peer blocks.
+  proxied = value: lib.optional (value ? require_proxy_protocol) value.require_proxy_protocol ++ lib.concatMap proxied (lib.filter isObject (lib.attrValues value));
+  # Deferred queueing skips smtp_server_message_received, and deferred
+  # spooling skips the save before the SMTP reply.
+  deferred = params:
+    (params.deferred_queue or false)
+    == true
+    || (params.deferred_spool or false) == true
+    || lib.any deferred (lib.attrValues (params.peer or {}))
+    || lib.any deferred (lib.attrValues (params.via or {}));
+  # The files that the configuration names, by their store paths.
+  files = path:
+    {
+      listener = path "listener.json";
+      queues = path "queues.json";
+      shaping = ["${cfg.package}/share/kumomta/policy-extras/shaping.toml" (path "shaping.json")];
+      policy = path "policy.lua";
+    }
+    // lib.optionalAttrs (cfg.dkim != {}) {dkim = path "dkim.json";}
+    // lib.optionalAttrs (cfg.listenerDomains != {}) {listenerDomains = path "listener-domains.json";};
+  settings = secretPath: path: monitor:
+    {
+      clients = lib.mapAttrs (_: client: {senders = map lib.toLower client.senders;}) cfg.clients;
+      received = lib.listToAttrs (map (entry:
+        lib.nameValuePair (lib.toLower entry.domain) {
+          domain = lib.toLower entry.domain;
+          name = "${entry.client.meshId}.mesh";
+          peers = "/run/idr-mesh/peers/${entry.client.meshId}.json";
+          network = network entry.client;
+          inherit (entry.client.receive) port;
+        })
+      received);
+      inherit monitor;
+    }
+    // startup secretPath
+    // files path;
+  # What kumod applies as it starts only.
+  startup = secretPath: {
+    spool = mapSettingsSecrets secretPath cfg.spool;
+    logs = mapSettingsSecrets secretPath cfg.logs;
+    tsa = cfg.tsa.enable;
+  };
+  contents = secretPath: {
+    "listener.json" = mapSettingsSecrets secretPath listener;
+    "queues.json" = mapSettingsSecrets secretPath cfg.queues;
+    "shaping.json" = mapSettingsSecrets secretPath cfg.shaping;
+    "dkim.json" = mapSettingsSecrets secretPath dkim;
+    "listener-domains.json" = mapSettingsSecrets secretPath cfg.listenerDomains;
+  };
+  stored = secretPath:
+    lib.mapAttrs (name: value: pkgs.writeText "kumomta-${name}" (builtins.toJSON value)) (contents secretPath)
+    // {"policy.lua" = pkgs.writeText "kumomta-policy.lua" "local kumo = require 'kumo'\n${cfg.policy}";};
+  deployed = stored (secret: toString secret.path);
+
+  # What the build validates: the same data, with KumoMTA's own validation,
+  # and keys made for it, with which the DKIM helper signs a message for each
+  # domain. Other files of the machine are named, not read.
+  validationKeys = pkgs.runCommand "kumomta-validation-keys" {nativeBuildInputs = [pkgs.openssl];} ''
+    mkdir $out
+    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out $out/rsa.pem
+    openssl genpkey -algorithm ED25519 -out $out/ed25519.pem
+  '';
+  signerKeys = entry:
+    if entry ? filename
+    then
+      entry
+      // {
+        filename =
+          if (entry.algo or null) == "ed25519"
+          then "${validationKeys}/ed25519.pem"
+          else "${validationKeys}/rsa.pem";
+      }
+    else entry;
+  validationFiles =
+    stored (_: "/run/kumomta-validation/secret")
+    // {
+      "dkim.json" = pkgs.writeText "kumomta-validation-dkim.json" (builtins.toJSON (let
+        rendered = mapSettingsSecrets (_: "/run/kumomta-validation/secret") dkim;
+      in
+        rendered
+        // lib.optionalAttrs (rendered ? domain) {domain = lib.mapAttrs (_: signerKeys) rendered.domain;}
+        // lib.optionalAttrs (rendered ? signature) {signature = lib.mapAttrs (_: signerKeys) rendered.signature;}));
+    };
+  # The queue helper's validation wants its data among the monitored files.
+  validationConfig = pkgs.writeText "kumomta-validation.json" (builtins.toJSON (settings (_: "/run/kumomta-validation/secret") (name: "${validationFiles.${name}}") (map toString (lib.attrValues validationFiles))));
+  # The epoch changes with the pinned configuration, which names the data in
+  # the store, and with the clients' ready instances.
+  monitor = [pinned "/run/idr-mesh/peers/*.json"];
+  deployedConfig = pkgs.writeText "kumomta.json" (builtins.toJSON (settings (secret: toString secret.path) (name: "${deployed.${name}}") monitor));
+  luaPath = "${./policy}/?.lua;${cfg.package}/share/kumomta/?.lua;;";
+  validated =
+    if pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform
+    then
+      pkgs.runCommand "kumomta.json" {
+        IDR_KUMOMTA_CONFIG = validationConfig;
+        LUA_PATH = luaPath;
+        KUMO_NODE_ID = "00000000-0000-4000-8000-000000000000";
+      } ''
+        export STATE_DIRECTORY=$TMPDIR/state
+        mkdir $STATE_DIRECTORY
+        # kumod parses /etc/resolv.conf as it configures any resolver, and
+        # the build has none. One that answers nothing stands in: the shaping
+        # helper's lookups of MX hosts fail, with warnings.
+        printf 'nameserver 127.0.0.1\noptions timeout:1 attempts:1\n' > resolv.conf
+        LD_PRELOAD=${pkgs.libredirect}/lib/libredirect.so NIX_REDIRECTS=/etc/resolv.conf=$PWD/resolv.conf \
+          ${lib.getExe' cfg.package "kumod"} --policy ${./policy}/init.lua --validate
+        cp ${deployedConfig} $out
+      ''
+    else deployedConfig;
+
+  retention = pkgs.writers.writeNu "kumomta-log-retention" ''
+    def main [directory: path, days: int] {
+      if not ($directory | path exists) { return }
+      let cutoff = (date now) - ($days * 1day)
+      # kumod makes a segment read-only once it has closed it.
+      glob $"($directory)/**/*" --no-dir
+      | each {|file| ls --long --full-paths $file | first }
+      | where {|file| $file.modified < $cutoff and ($file.mode | str substring 1..1) == "-" }
+      | each {|file| rm $file.name }
+      | ignore
+    }
+  '';
+
+  # The signer needs the headers to sign.
+  dkim = lib.optionalAttrs (cfg.dkim != {}) (lib.recursiveUpdate {base.headers = ["From" "To" "Subject" "Date" "Message-ID" "MIME-Version" "Content-Type" "Sender"];} cfg.dkim);
+
+  # The application's options: where it submits.
+  clientOptions = {
+    _class = "service";
+    key = "${toString ./service-module.nix}#client-options";
+    options.idr.kumomta-client = mkOption {
+      type = types.attrsOf (types.submodule {
+        options = {
+          host = mkOption {
+            type = types.str;
+            readOnly = true;
+            description = "Name of the gateway's instances that take mail, to submit to over SMTP without TLS or authentication.";
+          };
+          port = mkOption {
+            type = types.port;
+            readOnly = true;
+            description = "Port of the gateway's SMTP listener.";
+          };
+        };
+      });
+      default = {};
+      description = "The KumoMTA gateways that the service sends mail through, by its client name in each.";
+    };
+  };
+in {
+  _class = "service";
+  key = toString ./service-module.nix;
+  # The client's options too, for the option reference.
+  imports = [top.self.modules.service.mesh top.self.modules.service.telemetry clientOptions];
+
+  options.idr.kumomta = {
+    package = mkOption {
+      type = types.package;
+      default = top.self.packages.${system}.kumomta;
+      defaultText = "idr's kumomta package";
+      description = "KumoMTA package, with `kumod`, `kcli` and `tsa-daemon`.";
+    };
+
+    hostname = mkOption {
+      type = types.nonEmptyStr;
+      example = "mx1.example.com";
+      description = ''
+        Name of this machine's public addresses, IPv4 and IPv6, which their
+        PTR records give: the greeting of the SMTP listener and the EHLO name
+        of deliveries.
+      '';
+    };
+
+    clients = mkOption {
+      type = types.attrsOf (types.submodule ({
+        name,
+        config,
+        ...
+      }: let
+        client = config;
+      in {
+        options = {
+          meshId = mkOption {
+            type = types.strMatching "[0-9a-f]{12}";
+            example = "a1a1a1a1a1a1";
+            description = "Mesh ID of the client's service. The gateway knows its instances by their addresses in `<ipv6Prefix>:<meshId>::/96`.";
+          };
+          psk = mkOption {
+            type = top.idr-lib.types.secret;
+            description = "WireGuard preshared key of the gateway and the client: a secret source, as `{sopsFile = ...; key = ...;}`, which `module` carries to the client's machine.";
+          };
+          senders = mkOption {
+            type = types.listOf types.str;
+            default = [];
+            example = ["example.com" "billing@example.org"];
+            description = ''
+              Domains, without their subdomains, and addresses that the
+              client may use as envelope sender and in every mailbox of the
+              From header; `"*"` allows any, but the gateway signs only mail
+              whose From the other entries list. The gateway refuses other
+              mail of the client with the temporary error 451 4.7.1. A null
+              envelope sender passes, and its From is checked.
+            '';
+          };
+          receive = {
+            domains = mkOption {
+              type = types.listOf types.nonEmptyStr;
+              default = [];
+              example = ["billing.example.com"];
+              description = ''
+                Domains whose mail the gateway accepts, from the internet and
+                from its clients, and delivers to the client's ready instances
+                over the mesh, without TLS. While none is ready, the mail
+                waits in the gateway's queue; its queue's `retry_interval`
+                defaults to 1 minute and `max_retry_interval` to 5 minutes.
+                A wildcard such as `*.example.com` matches subdomains.
+                Each domain belongs to one client.
+              '';
+            };
+            port = mkOption {
+              type = types.port;
+              default = 25;
+              description = "Port of the client's SMTP server that takes the mail of `receive.domains`.";
+            };
+          };
+          module = mkOption {
+            type = types.deferredModule;
+            readOnly = true;
+            description = ''
+              Module for the client's service to import, from any machine
+              that runs the gateway. It declares the gateway as the service's
+              mesh peer with the PSK, opens `receive.port` to the gateway
+              when the client receives mail, and sets
+              `idr.kumomta-client.<name>` in the service.
+            '';
+          };
+        };
+        config.module = {config, ...}: {
+          _class = "service";
+          key = "${toString ./service-module.nix}#client#${meshId}#${name}";
+          imports = [
+            top.self.modules.service.mesh
+            clientOptions
+            (peerModule client.meshId)
+          ];
+          assertions = [
+            {
+              assertion = config.idr.mesh.id == client.meshId;
+              message = "The service with mesh ID ${config.idr.mesh.id} imports idr.kumomta.clients.${name}.module of the gateway ${meshId}, whose meshId is ${client.meshId}.";
+            }
+          ];
+          idr.mesh.peers.${meshId}.inbound = lib.mkIf (client.receive.domains != []) [
+            {
+              proto = "tcp";
+              inherit (client.receive) port;
+            }
+          ];
+          idr.kumomta-client.${name} = {
+            host = "${meshId}.mesh";
+            port = 25;
+          };
+        };
+      }));
+      default = {};
+      description = ''
+        Mesh services that send mail through the gateway, or receive mail from
+        it, by a name of lowercase letters, digits and dashes. The name is the
+        client's tenant in KumoMTA's queues and logs. The gateway makes each
+        client its mesh peer and opens its SMTP port to it.
+      '';
+    };
+
+    listener = data ''
+      Parameters of `kumo.start_esmtp_listener` for the SMTP listener on
+      `[::]:25`, which apply to each new connection. IDR sets `listen`, makes
+      `hostname` default to `idr.kumomta.hostname`, adds the clients' networks
+      to `relay_hosts` (by default loopback) and adds a `peer` block for each
+      client. IPv4 peers have IPv4-mapped addresses, as
+      `::ffff:203.0.113.0/120`, except in a message's `received_from`. A
+      change reloads kumod, one of `max_connections` or
+      `require_proxy_protocol` restarts it.
+    '';
+    spool = data ''
+      Parameters of `kumo.define_spool` for the `data` and `meta` spools in
+      the state directory. IDR sets `name` and `path`; `kind` defaults to
+      `"RocksDB"` and `min_free_inodes` to 0, for filesystems that count no
+      inodes. With `flush = true`, IDR also requests synchronous writes of
+      the message and metadata before SMTP acceptance. A change restarts kumod.
+    '';
+    logs = data ''
+      Parameters of `kumo.configure_local_logs`. IDR sets `log_dir` to `logs`
+      in the state directory; `max_segment_duration` defaults to
+      `"5 minutes"` and `min_free_inodes` to 0. A change restarts kumod.
+    '';
+    logRetentionDays = mkOption {
+      type = types.nullOr types.ints.positive;
+      default = 30;
+      description = "Days for which the completed segments of the logs are kept; null keeps them.";
+    };
+    queues = data ''
+      Data of KumoMTA's queue helper, as in its `queues.toml`. The client's
+      name is a message's tenant, unless `default_tenant` or `tenant_header`
+      give another. kumod resolves names on the internet only, not those
+      below `mesh`. A change reloads kumod.
+    '';
+    shaping = data ''
+      Data of KumoMTA's shaping helper, as in a `shaping.toml`, which applies
+      after KumoMTA's default rules. `default.ehlo_domain` defaults to
+      `idr.kumomta.hostname`, and each domain that a client receives to
+      delivery without TLS and MTA-STS. A change reloads kumod.
+    '';
+    dkim = data ''
+      Data of KumoMTA's DKIM helper, as in its `dkim_data.toml`, with each
+      key as a secret in `filename`. `base.headers` defaults to From, To,
+      Subject, Date, Message-ID, MIME-Version, Content-Type and Sender. IDR
+      signs the mail of its clients only. A change reloads kumod.
+    '';
+    listenerDomains = data ''
+      Data of KumoMTA's listener domains helper, as in its
+      `listener_domains.toml`. Each domain that a client receives defaults to
+      `relay_to = true`. A change reloads kumod.
+    '';
+
+    policy = mkOption {
+      type = types.lines;
+      default = "";
+      example = ''
+        kumo.on('smtp_server_message_received', function(msg)
+          msg:remove_all_named_headers 'X-Internal'
+        end)
+      '';
+      description = ''
+        Lua that kumod runs as it loads its policy, in KumoMTA's terms, with
+        `kumo` as KumoMTA's module, before IDR sets up the helpers. Handlers
+        of `init`, `smtp_server_ehlo` and `smtp_server_message_received` run
+        after IDR's; for a message, after the sender check and the queue
+        helper and before DKIM signing.
+        `get_queue_config` handlers run after IDR's for received domains and
+        before the queue helper's. An event that IDR or a helper handles
+        itself fails the build: `smtp_server_get_dynamic_parameters`,
+        `get_egress_path_config`, and `get_listener_domain` while
+        `listenerDomains` or a received domain is set. Secrets of the
+        service's `idr.secrets` are readable by their paths. A change of one
+        only reloads kumod, so give one that an `init` handler reads, which
+        runs at start only, its `restartTarget` in the service's
+        `idr.secrets-restarts`. The build runs the policy and its `init`
+        handlers with `_VALIDATING_CONFIG` true, without those files. A change
+        restarts kumod.
+      '';
+    };
+
+    tsa.enable = lib.mkEnableOption "KumoMTA's traffic shaping automation daemon in the workload, with the shaping data: kumod publishes its deliveries' results to it and follows its rules";
+  };
+
+  config = {
+    assertions = let
+      ids = map (client: client.meshId) (lib.attrValues cfg.clients);
+      domains = map (entry: lib.toLower entry.domain) received;
+      owned = lib.filter (path: lib.hasAttrByPath path cfg) [["listener" "listen"] ["spool" "name"] ["spool" "path"] ["logs" "log_dir"]];
+    in [
+      {
+        assertion = lib.all (name: builtins.match "[a-z0-9][a-z0-9-]*" name != null) (lib.attrNames cfg.clients);
+        message = "idr.kumomta.clients of service ${unit} are named with lowercase letters, digits and dashes.";
+      }
+      {
+        assertion = lib.allUnique ids && !(lib.elem meshId ids);
+        message = "idr.kumomta.clients of service ${unit} have one mesh ID each, other than the gateway's.";
+      }
+      {
+        assertion = lib.allUnique domains;
+        message = "idr.kumomta.clients of service ${unit}: each domain of receive.domains belongs to one client.";
+      }
+      {
+        assertion = (cfg.spool.flush or false) != true || !deferred (mapSettingsSecrets (secret: toString secret.path) cfg.listener);
+        message = "idr.kumomta of service ${unit}: spool.flush requires deferred_queue and deferred_spool to be off throughout listener, including peer and via blocks.";
+      }
+      {
+        assertion = owned == [];
+        message = "idr.kumomta of service ${unit}: ${lib.concatMapStringsSep ", " (lib.concatStringsSep ".") owned} are IDR's to set.";
+      }
+    ];
+
+    idr.kumomta = {
+      listener.hostname = lib.mkDefault cfg.hostname;
+      spool = {
+        kind = lib.mkDefault "RocksDB";
+        min_free_inodes = lib.mkDefault 0;
+      };
+      logs = {
+        max_segment_duration = lib.mkDefault "5 minutes";
+        min_free_inodes = lib.mkDefault 0;
+      };
+      shaping = lib.mkMerge ([{default.ehlo_domain = lib.mkDefault cfg.hostname;}]
+        ++ map (entry: {
+          ${lib.toLower entry.domain} = {
+            mx_rollup = lib.mkDefault false;
+            enable_tls = lib.mkDefault "Disabled";
+            enable_mta_sts = lib.mkDefault false;
+          };
+        })
+        received);
+      listenerDomains = lib.mkMerge (map (entry: {${lib.toLower entry.domain}.relay_to = lib.mkDefault true;}) received);
+      # Mail that waited for a client's instances follows them soon.
+      queues.queue = lib.mkMerge (map (entry: {
+          ${lib.toLower entry.domain} = {
+            retry_interval = lib.mkDefault "1 minute";
+            max_retry_interval = lib.mkDefault "5 minutes";
+          };
+        })
+        received);
+    };
+
+    idr.mesh = {
+      instanceName = lib.mkDefault {generate = true;};
+      peers = lib.mkMerge (lib.mapAttrsToList (_: client: {
+          ${client.meshId} = {
+            inherit (client) psk;
+            inbound = [
+              {
+                proto = "tcp";
+                port = 25;
+              }
+            ];
+          };
+        })
+        cfg.clients);
+      # Deliveries to MX hosts, and MTA-STS policies over HTTPS.
+      internet = {
+        enable = lib.mkDefault true;
+        allow = lib.mkDefault [
+          {
+            proto = "tcp";
+            port = 25;
+          }
+          {
+            proto = "tcp";
+            port = 443;
+          }
+        ];
+      };
+      # Fails too while the spool or the logs lack space.
+      healthChecks.kumod.http = {
+        port = adminPort;
+        path = "/api/check-liveness/v1";
+      };
+      units = lib.optional cfg.tsa.enable "tsa";
+      onResolversChange = "restart";
+    };
+
+    idr.stateDirectories = {
+      default = "/var/lib/private/${instance}";
+      tsa = lib.mkIf cfg.tsa.enable "/var/lib/private/${instance}-tsa";
+    };
+
+    idr.telemetry = let
+      own = ''source=${builtins.toJSON unit},endpoint="kumomta"'';
+    in {
+      metrics.kumomta = {
+        format = "prometheus";
+        tcp = {
+          address = "::1";
+          port = adminPort;
+        };
+      };
+      alerts."idr-kumomta-${builtins.substring 0 12 (builtins.hashString "sha256" unit)}".rules = lib.mapAttrsRecursive (_: lib.mkDefault) {
+        IdrKumoMTAQueueStalled = {
+          expr = "sum by (machine, source) (queued_count_by_provider{${own}}) > 0 unless on (machine, source) (sum by (machine, source) (increase(total_messages_delivered{${own}}[15m])) > 0)";
+          for = "15m";
+          annotations.summary = "KumoMTA {{ $labels.source }} on {{ $labels.machine }} has queued mail and no successful deliveries.";
+        };
+        IdrKumoMTADeliveryFailures = {
+          expr = "sum by (machine, source) (increase(total_messages_fail{${own}}[15m])) > 10";
+          annotations.summary = "KumoMTA {{ $labels.source }} on {{ $labels.machine }} has over ten permanent delivery failures in 15 minutes.";
+        };
+      };
+    };
+
+    idr.secrets-used = secrets;
+    # KumoMTA reads its keys, certificates and passwords again by itself; a
+    # new epoch makes it do so at once.
+    idr.secrets-reloads = lib.unique (map (secret: secret.reloadTarget) (secrets ++ lib.attrValues config.idr.secrets));
+
+    configData."idr.json".source = validated;
+
+    process.argv = [(lib.getExe' cfg.package "kumod") "--policy" "${./policy}/init.lua"];
+
+    systemd.service = {
+      description = "KumoMTA mail gateway ${unit}";
+      environment = {
+        IDR_KUMOMTA_CONFIG = pinned;
+        LUA_PATH = luaPath;
+        KUMO_NODE_ID_PATH = "/var/lib/${instance}/nodeid";
+      };
+      # New connections, messages and queues follow the data in a new epoch;
+      # kumod applies the rest as it starts.
+      reloadTriggers = [deployedConfig];
+      restartTriggers = [
+        deployed."policy.lua"
+        (builtins.toJSON (startup (secret: toString secret.path)))
+        (builtins.toJSON {
+          max_connections = cfg.listener.max_connections or null;
+          require_proxy_protocol = proxied cfg.listener;
+        })
+      ];
+      serviceConfig = {
+        Type = "exec";
+        DynamicUser = true;
+        User = instance;
+        StateDirectory = instance;
+        StateDirectoryMode = "0700";
+        RuntimeDirectory = [instance];
+        UMask = "0077";
+        SupplementaryGroups = groups;
+        ExecStartPre = "${lib.getExe' pkgs.coreutils "cp"} --force ${config.configData."idr.json".path} ${pinned}";
+        # A reload before kumod listens leaves the new epoch to its config
+        # monitor, which starts with one.
+        ExecReload = [
+          "${lib.getExe' pkgs.coreutils "cp"} --force ${config.configData."idr.json".path} ${pinned}.new"
+          "${lib.getExe' pkgs.coreutils "mv"} --force ${pinned}.new ${pinned}"
+          # Nushell's http commands do not take an IPv6 address as host.
+          "-${lib.getExe pkgs.curl} --fail --silent --show-error --max-time 10 --request POST http://[::1]:${toString adminPort}/api/admin/bump-config-epoch"
+        ];
+        AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
+        CapabilityBoundingSet = ["CAP_NET_BIND_SERVICE"];
+        LimitNOFILE = 65536;
+        Restart = "always";
+        RestartSec = 2;
+        # kumod finishes its sessions and saves what it holds, as upstream's
+        # unit allows.
+        TimeoutStopSec = 300;
+        PrivateTmp = true;
+        ProtectHome = true;
+        ProtectClock = true;
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectKernelLogs = true;
+        ProtectControlGroups = true;
+        RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
+        RestrictRealtime = true;
+        LockPersonality = true;
+        SystemCallArchitectures = "native";
+      };
+    };
+
+    systemd.services =
+      lib.optionalAttrs cfg.tsa.enable {
+        tsa = {
+          description = "KumoMTA traffic shaping automation of ${unit}";
+          environment = {
+            IDR_KUMOMTA_CONFIG = config.configData."idr.json".path;
+            LUA_PATH = luaPath;
+          };
+          serviceConfig = {
+            ExecStart = "${lib.getExe' cfg.package "tsa-daemon"} --policy ${./policy}/tsa.lua";
+            DynamicUser = true;
+            StateDirectory = "${instance}-tsa";
+            StateDirectoryMode = "0700";
+            Restart = "always";
+            RestartSec = 2;
+            PrivateTmp = true;
+            ProtectHome = true;
+            RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6"];
+          };
+        };
+      }
+      // lib.optionalAttrs (cfg.logRetentionDays != null) {
+        logs = {
+          description = "Remove old logs of KumoMTA ${unit}";
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = "${retention} /var/lib/${instance}/logs ${toString cfg.logRetentionDays}";
+            # kumod's user, with its state directory.
+            DynamicUser = true;
+            User = instance;
+            StateDirectory = instance;
+            StateDirectoryMode = "0700";
+            PrivateNetwork = true;
+            ProtectHome = true;
+          };
+        };
+      };
+
+    systemd.timers = lib.optionalAttrs (cfg.logRetentionDays != null) {
+      logs = {
+        wantedBy = ["timers.target"];
+        timerConfig = {
+          OnCalendar = "daily";
+          Persistent = true;
+          RandomizedDelaySec = "1h";
+        };
+      };
+    };
+  };
+}
