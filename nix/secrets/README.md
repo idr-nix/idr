@@ -89,7 +89,9 @@ idr.secrets = {
 Such a secret is named after its path, so every use of one file is one
 secret. Outside the store, the machine gives the file the secret's group at
 boot and at each deployment, and creates its missing directory, which the
-group may write to.
+group may write to. A secret that the machine generates from the file waits
+until the file exists and its writer reloads the file's reload target, as
+[Connect a service](#connect-a-service) describes.
 
 `group` gives any secret an existing group instead of one of its own, such as
 a group that another application reads the file with:
