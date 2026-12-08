@@ -69,7 +69,8 @@ def desired-permission [permission: record] {
     } else if $is_key {
       0x[]
     } else {
-      $permission.target.to | into binary
+      # etcd writes a range without an end as the end 0.
+      if $permission.target.to == null { 0x[00] } else { $permission.target.to | into binary }
     })
     access: $permission.access
     declaration: $permission
@@ -102,11 +103,18 @@ def revoke-permission [role: string, permission: record] {
 }
 
 def grant-permission [role: string, permission: record] {
-  let flags = if $permission.prefix { ["--prefix"] } else { [] }
-  let target = if ($permission.target | describe) == "string" {
+  let is_key = ($permission.target | describe) == "string"
+  let flags = if $permission.prefix {
+    ["--prefix"]
+  } else if not $is_key and $permission.target.to == null {
+    ["--from-key"]
+  } else {
+    []
+  }
+  let target = if $is_key {
     [$permission.target]
   } else {
-    [$permission.target.from $permission.target.to]
+    [$permission.target.from $permission.target.to] | compact
   }
   ectl role grant-permission ...$flags -- $role $permission.access ...$target | ignore
 }

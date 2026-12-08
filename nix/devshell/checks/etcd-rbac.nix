@@ -44,7 +44,11 @@ top: {lib, ...}: {
         ];
         systemd.targets.etcd-rbac-test-secrets = {};
         idr.etcd.clusters.main.rbac = {
-          roles.monitor.permissions = [{target = "/status";}];
+          roles.monitor.permissions = [
+            {target = "/status";}
+            # A range without an end.
+            {target.from = "/tail/";}
+          ];
           users.monitor = {
             password = config.idr.secrets.application-password;
             roles = ["monitor"];
@@ -102,6 +106,9 @@ top: {lib, ...}: {
             alpha.succeed(admin + "put /status healthy")
             assert alpha.succeed(monitor + "get /status --print-value-only").strip() == "healthy"
             alpha.fail(monitor + "put /status denied", monitor + "get /application/message")
+            alpha.succeed(admin + "put /zz last")
+            assert alpha.succeed(monitor + "get /zz --print-value-only").strip() == "last"
+            alpha.fail(monitor + "get /tail")
 
         with subtest("enforce prefix, exact-key, and half-open range permissions"):
             alpha.fail("ip netns exec physical etcdctl get /application/message")

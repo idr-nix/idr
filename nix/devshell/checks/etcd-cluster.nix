@@ -23,6 +23,11 @@ top: {lib, ...}: {
             publicPort = 2381;
             allowedIPs = ["192.168.1.0/24"];
             peers = lib.genAttrs (lib.filter (peer: peer != name) ["alpha" "beta" "gamma"]) (_: {});
+            settings = {
+              heartbeat-interval = 150;
+              # etcd reads no peer certificates on the members' private network.
+              peer-trusted-ca-file.path = ./fixtures/etcd/ca.pem;
+            };
           };
           virtualisation.emptyDiskImages = [
             {
@@ -46,6 +51,7 @@ top: {lib, ...}: {
         };
       testScript = {nodes, ...}: let
         psk = machine: nodes.${machine}.idr.secrets.alpha-beta-psk;
+        peerCA = nodes.alpha.idr.etcd.clusters.test.instances.alpha.settings.peer-trusted-ca-file;
       in ''
         import json
         import urllib.parse
@@ -59,6 +65,13 @@ top: {lib, ...}: {
             machine.wait_for_unit(f"idr-etcd-test@{name}.service")
         alpha.wait_until_succeeds("etcdctl endpoint health --cluster")
         alpha.wait_until_succeeds(test_client + "endpoint health --cluster")
+
+        with subtest("a member takes etcd's own options, and a file as the path of its secret"):
+            unit = "idr-etcd-test@alpha.service"
+            environment = alpha.succeed(f"systemctl show --property Environment {unit}")
+            assert "ETCD_HEARTBEAT_INTERVAL=150" in environment, environment
+            assert "ETCD_PEER_TRUSTED_CA_FILE=${toString peerCA.path}" in environment, environment
+            assert "${peerCA.group}" in alpha.succeed(f"systemctl show --property SupplementaryGroups {unit}")
 
         with subtest("bootstrap three HTTPS members connected through WireGuard"):
             listing = json.loads(alpha.succeed("etcdctl member list --write-out=json"))["members"]

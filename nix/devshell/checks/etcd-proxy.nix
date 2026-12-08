@@ -22,15 +22,15 @@ top: {lib, ...}: {
       nodes.alpha = {
         idr.etcd.metrics.textfileDirectory = "/run/etcd-test-metrics";
         systemd.tmpfiles.rules = ["d /run/etcd-test-metrics 0755 root root -"];
-        systemd.services."idr-etcd-main@alpha".environment.ETCD_AUTH_TOKEN_TTL = "15";
+        idr.etcd.clusters.main.instances.alpha.settings.auth-token-ttl = 15;
         specialisation = {inherit replaced;};
       };
       nodes.beta = {
-        systemd.services."idr-etcd-main@beta".environment.ETCD_AUTH_TOKEN_TTL = "15";
+        idr.etcd.clusters.main.instances.beta.settings.auth-token-ttl = 15;
         specialisation = {inherit replaced;};
       };
       nodes.gamma = {
-        systemd.services."idr-etcd-main@gamma".environment.ETCD_AUTH_TOKEN_TTL = "15";
+        idr.etcd.clusters.main.instances.gamma.settings.auth-token-ttl = 15;
         specialisation = {inherit replaced;};
       };
       nodes.proxy = {

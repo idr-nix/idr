@@ -37,13 +37,18 @@ idr.etcd = {
     publicPort = 2379;
     allowedIPs = ["192.0.2.0/24" "2001:db8::/64"];
     peers = { beta = {}; gamma = {}; };
+    settings = { heartbeat-interval = 250; election-timeout = 2500; };
   };
 };
 ```
 
 Configure the other hosts with their own member names, certificates, WireGuard
-keys, and peer lists. Use the same cluster name and `clusterToken` within a
-cluster, and the same preshared key for each pair of hosts.
+keys, and peer lists. Use the same cluster name, `clusterToken`,
+`heartbeat-interval` and `election-timeout` within a cluster, and the same
+preshared key for each pair of hosts. The example's timings suit members with a
+long round trip between them, such as in different regions; without them, etcd
+uses 100 and 1000 milliseconds, as its
+[tuning guide](https://etcd.io/docs/v3.7/tuning/#time-parameters) describes.
 
 Create and mount the `dataDir` dataset in the machine configuration. The module
 bind-mounts it into the member's private state directory and runs etcd with
@@ -58,7 +63,10 @@ Use `etcdctl watch --progress-notify` or the equivalent client option for idle
 progress updates about every five seconds.
 
 Use [IDR secret references](../secrets/README.md) for certificates and private
-keys. `allowedIPs` controls access to the HTTPS client port.
+keys. `allowedIPs` controls access to the HTTPS client port. `settings` takes
+etcd's other options by their
+[command-line names](https://etcd.io/docs/v3.7/op-guide/configuration/)
+without the leading `--`, and a secret for an option that takes a file.
 
 ### Certificates from the cluster's own authority
 
@@ -169,6 +177,7 @@ connect.
 
 A permission's `target` can be an exact key, a string with `prefix = true`, or
 `{ from = "/first"; to = "/last"; }` for an inclusive start and exclusive end.
+Without `to`, the range has no end.
 `access` accepts `read`, `write`, or `readwrite` and defaults to `read`.
 
 Endpoint ports default to `2379`. An endpoint's optional `ip` adds a local hosts

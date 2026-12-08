@@ -30,6 +30,38 @@ top: {
       lib.nameValuePair "idr-etcd-peer-${toString index}" peer.psk)
     cfg.privateNetwork.peers);
   networkTargets = lib.unique (map (secret: secret.restartTarget) (lib.attrValues networkSecrets));
+  peerURL = address: "http://${top.idr-lib.normalizeHost address}:${toString peerPort}";
+  # etcd's options that the module sets for a member, from its own options.
+  owned = name: instance: {
+    inherit (instance) name;
+    data-dir = "/var/lib/idr-etcd-${name}";
+    auto-compaction-retention = instance.autoCompactionRetention;
+    quota-backend-bytes = toString instance.quotaBackendBytes;
+    cert-file =
+      if instance.ca != null
+      then "${tlsState name}/served/cert.pem"
+      else toString instance.cert.path;
+    key-file =
+      if instance.ca != null
+      then "${tlsState name}/served/key.pem"
+      else toString instance.certKey.path;
+    initial-cluster-token = instance.clusterToken;
+    initial-cluster-state = instance.initialClusterState;
+    initial-cluster = lib.concatStringsSep "," (
+      ["${instance.name}=${peerURL instance.address}"]
+      ++ lib.mapAttrsToList (name: peer: "${name}=${peerURL peer.address}") instance.peers
+    );
+    initial-advertise-peer-urls = peerURL instance.address;
+    listen-peer-urls = peerURL instance.address;
+    listen-client-urls = "https://[::]:${toString instance.publicPort}";
+    advertise-client-urls = "https://${top.idr-lib.normalizeHost instance.publicHostname}:${toString instance.publicPort}";
+  };
+  settingSecrets = instance: lib.filter top.idr-lib.isSecret (lib.attrValues instance.settings);
+  # toString would write false as the empty string, which etcd reads as unset.
+  render = value:
+    if top.idr-lib.isSecret value
+    then toString value.path
+    else lib.generators.mkValueStringDefault {} value;
   # A member with a certificate authority issues its own certificate, as root,
   # into a directory whose served files etcd's group reads.
   issuing = lib.filterAttrs (_: instance: instance.ca != null) instances;
@@ -101,7 +133,36 @@ in {
   config = lib.mkIf (cfg.enable && instances != {}) {
     idr.secrets-used =
       lib.attrValues networkSecrets
-      ++ lib.concatMap (instance: lib.filter (secret: secret != null) [instance.cert instance.certKey (instance.ca.caKey or null)]) (lib.attrValues instances);
+      ++ lib.concatMap (instance: lib.filter (secret: secret != null) [instance.cert instance.certKey (instance.ca.caKey or null)] ++ settingSecrets instance) (lib.attrValues instances);
+    assertions =
+      lib.mapAttrsToList (name: instance: let
+        # config-file makes etcd ignore its environment, and the others
+        # replace the cluster that the module declares.
+        refused = lib.filter (key: builtins.match "[a-z][a-z0-9-]*" key == null || owned name instance ? ${key} || lib.elem key ["config-file" "force-new-cluster" "discovery"] || lib.hasPrefix "discovery-" key) (lib.attrNames instance.settings);
+      in {
+        assertion = refused == [];
+        message = "idr.etcd member ${name}: settings takes etcd's option names, without those that the module or its own options set, or that would override them: ${lib.concatStringsSep ", " refused}.";
+      })
+      instances
+      ++ lib.mapAttrsToList (name: instance: let
+        reaches = client: lib.any (endpoint: endpoint.domain == instance.publicHostname && endpoint.port == instance.publicPort) client.endpoints;
+        clients =
+          lib.mapAttrsToList (cluster: _: "the RBAC controller of ${cluster}") (lib.filterAttrs (_: cluster: cluster.rbac != null && reaches cluster.rbac) cfg.clusters)
+          ++ lib.mapAttrsToList (proxy: _: "proxy ${proxy}") (lib.filterAttrs (_: proxy: proxy.enable && reaches proxy) cfg.proxy);
+        # True spellings accepted by Go’s flag parser, including integer 1.
+        clientAuth = render (instance.settings.client-cert-auth or false);
+        requiresCertificate = (instance.settings.trusted-ca-file or "") != "" || lib.elem clientAuth ["1" "t" "T" "TRUE" "true" "True"];
+      in {
+        assertion = !requiresCertificate || clients == [];
+        message = "idr.etcd member ${name}: with trusted-ca-file or client-cert-auth in settings, etcd requires a client certificate, which ${lib.concatStringsSep " and " clients} on this machine cannot present. Remove them from settings.";
+      })
+      instances;
+    # etcd only warns about an option in its environment that it does not
+    # know, so the build parses the settings as arguments. A build for
+    # another platform cannot run etcd.
+    system.checks = lib.optionals (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) (lib.mapAttrsToList (_: instance:
+      pkgs.runCommand "idr-etcd-settings" {} "${lib.escapeShellArgs (["${instance.package}/bin/etcd"] ++ lib.mapAttrsToList (key: value: "--${key}=${render value}") instance.settings ++ ["--version"])} > $out")
+    (lib.filterAttrs (_: instance: instance.settings != {}) instances));
     idr.network.physical = lib.mkIf physical.enabled {
       netdevs.${interface} = "private";
       extraInputRules = inputRules;
@@ -199,7 +260,14 @@ in {
         service = tlsUnit name;
         target = instance.ca.caKey.restartTarget;
       })
-      issuing;
+      issuing
+      # etcd opens the files of its settings when it starts.
+      ++ lib.concatLists (lib.mapAttrsToList (name: instance:
+        map (secret: {
+          target = secret.restartTarget;
+          service = "idr-etcd-${name}";
+        }) (settingSecrets instance))
+      instances);
 
     systemd.services =
       {
@@ -241,41 +309,23 @@ in {
           # With an authority, the member's certificate is issued first.
           then ["${tlsUnit name}.service"]
           else lib.unique [instance.cert.restartTarget instance.certKey.restartTarget];
-        peerURL = address: "http://${top.idr-lib.normalizeHost address}:${toString peerPort}";
+        settingTargets = lib.unique (map (secret: secret.restartTarget) (settingSecrets instance));
       in
         lib.nameValuePair unitName (physical.client {
           description = "etcd member ${name}";
           wantedBy = ["multi-user.target"];
           requires = lib.optional (!physical.enabled) deviceUnit;
-          wants = targets ++ lib.optional physical.enabled deviceUnit;
-          after = [deviceUnit "network.target"] ++ targets;
-          environment = {
-            ETCD_NAME = instance.name;
-            ETCD_DATA_DIR = "/var/lib/${unitName}";
-            ETCD_FEATURE_GATES = "InitialCorruptCheck=true";
-            ETCD_AUTO_COMPACTION_MODE = "periodic";
-            ETCD_AUTO_COMPACTION_RETENTION = instance.autoCompactionRetention;
-            ETCD_QUOTA_BACKEND_BYTES = toString instance.quotaBackendBytes;
-            ETCD_WATCH_PROGRESS_NOTIFY_INTERVAL = "5s";
-            ETCD_CERT_FILE =
-              if instance.ca != null
-              then "${tlsState name}/served/cert.pem"
-              else toString instance.cert.path;
-            ETCD_KEY_FILE =
-              if instance.ca != null
-              then "${tlsState name}/served/key.pem"
-              else toString instance.certKey.path;
-            ETCD_INITIAL_CLUSTER_TOKEN = instance.clusterToken;
-            ETCD_INITIAL_CLUSTER_STATE = instance.initialClusterState;
-            ETCD_INITIAL_CLUSTER = lib.concatStringsSep "," (
-              ["${instance.name}=${peerURL instance.address}"]
-              ++ lib.mapAttrsToList (name: peer: "${name}=${peerURL peer.address}") instance.peers
-            );
-            ETCD_INITIAL_ADVERTISE_PEER_URLS = peerURL instance.address;
-            ETCD_LISTEN_PEER_URLS = peerURL instance.address;
-            ETCD_LISTEN_CLIENT_URLS = "https://[::]:${toString instance.publicPort}";
-            ETCD_ADVERTISE_CLIENT_URLS = "https://${top.idr-lib.normalizeHost instance.publicHostname}:${toString instance.publicPort}";
-          };
+          wants = targets ++ settingTargets ++ lib.optional physical.enabled deviceUnit;
+          after = [deviceUnit "network.target"] ++ targets ++ settingTargets;
+          environment = lib.mapAttrs' (key: lib.nameValuePair "ETCD_${lib.toUpper (lib.replaceStrings ["-"] ["_"] key)}") (
+            {
+              feature-gates = "InitialCorruptCheck=true";
+              auto-compaction-mode = "periodic";
+              watch-progress-notify-interval = "5s";
+            }
+            // lib.mapAttrs (_: render) instance.settings
+            // owned name instance
+          );
           serviceConfig = {
             Type = "notify";
             ExecStart = "${instance.package}/bin/etcd";
@@ -288,10 +338,12 @@ in {
             CapabilityBoundingSet = ["CAP_NET_BIND_SERVICE"];
             StateDirectory = unitName;
             StateDirectoryMode = "0700";
-            SupplementaryGroups =
-              if instance.ca != null
-              then [(tlsGroup name)]
-              else lib.unique [instance.cert.group instance.certKey.group];
+            SupplementaryGroups = lib.unique ((
+                if instance.ca != null
+                then [(tlsGroup name)]
+                else [instance.cert.group instance.certKey.group]
+              )
+              ++ map (secret: secret.group) (settingSecrets instance));
             IOSchedulingClass = "best-effort";
             IOSchedulingPriority = 2;
           };

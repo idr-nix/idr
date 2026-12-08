@@ -62,12 +62,19 @@ top: {
                       types.str
                       (types.submodule {
                         options = {
-                          from = mkOption {type = types.str;};
-                          to = mkOption {type = types.str;};
+                          from = mkOption {
+                            type = types.str;
+                            description = "First key of the range.";
+                          };
+                          to = mkOption {
+                            type = types.nullOr types.str;
+                            default = null;
+                            description = "The key that the range ends before; `null` for every key from `from` on.";
+                          };
                         };
                       })
                     ];
-                    description = "Exact key, prefix, or a range with inclusive from and exclusive to.";
+                    description = "Exact key, prefix, or a range with inclusive from and exclusive to, which has no end without to.";
                   };
                   access = mkOption {
                     type = types.enum ["read" "write" "readwrite"];
@@ -208,6 +215,27 @@ in {
                   default = 8 * 1024 * 1024 * 1024;
                   defaultText = "8 GiB";
                   description = "Size of the member's database, in bytes, at which etcd stops accepting writes. etcd recommends at most 8 GiB.";
+                };
+                settings = mkOption {
+                  type = types.attrsOf (types.oneOf [types.bool types.int types.str secret]);
+                  default = {};
+                  example = lib.literalExpression ''
+                    {
+                      heartbeat-interval = 250;
+                      election-timeout = 2500;
+                    }
+                  '';
+                  description = ''
+                    etcd's own options by their command-line names, without the
+                    leading `--`. A setting replaces the module's default for
+                    the same option. An option that takes a file also takes a
+                    secret, whose path etcd gets; a change of it restarts the
+                    member. `trusted-ca-file` and `client-cert-auth` make etcd
+                    require a client certificate, which the RBAC controller and
+                    the local proxies do not present. Evaluation checks matching
+                    endpoints on this machine only. Check clients on other
+                    machines before enabling either option.
+                  '';
                 };
                 ca = mkOption {
                   type = types.nullOr types.raw;
