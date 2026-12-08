@@ -141,7 +141,12 @@ top: {...}: {
           }];
         }];
       };
-      coraza.routes.https.api.orders = {mode = "block";};
+      coraza.routes.https.api.orders = {
+        mode = "block";
+        files."waf/orders.conf" = ./waf/orders.conf;
+        files."waf/words.txt" = ./waf/words.txt;
+        afterCRS = ["Include waf/orders.conf"];
+      };
     };
   };
 }
@@ -211,8 +216,9 @@ HTTP routes.
 When an ingress forwards requests to agentgateway, they all arrive from the
 ingress's mesh address. To inspect a named HTTP route for all callers, add
 `coraza.routes.<name>` beside `routes` inside the gateway's
-`idr.agentgateway-server` block. If both policies apply, either can block the
-exchange.
+`idr.agentgateway-server` block, and `coraza.endpoints.llm` or
+`coraza.endpoints.mcp` for a built-in endpoint. If both policies apply,
+either can block the exchange.
 [Agentgateway setup](../agentgateway/README.md#applications).
 
 ### Configure a policy
@@ -225,27 +231,39 @@ exchange.
 | `afterCRS` | `[]` | Load SecLang directives in order after CRS, including rule exclusions. |
 | `requestBody` | `true` | Buffer and inspect the request body. |
 | `responseBody` | `false` | Buffer and inspect the response body. |
+| `requestBodyLimit`, `responseBodyLimit` | 1 MiB | The most of a body that the policy inspects, in bytes. |
+| `requestBodyLimitAction`, `responseBodyLimitAction` | by `mode` | `"Reject"` refuses a body above the limit. `"ProcessPartial"` inspects it up to the limit and forwards all of it. |
+| `failureMode` | by `mode` | `"open"` lets traffic through while the processor does not answer, and `"closed"` rejects it. |
+| `files` | `{}` | Rule files and the data that their rules read, from the Nix store. |
 
 An active policy inspects request and response headers. For each enabled body,
-detection mode inspects up to 1 MiB and forwards the original body, subject to
+detection mode inspects up to the limit and forwards the original body, subject to
 gateway limits. Blocking mode rejects bodies that exceed the inspection limit.
 If the gateway loses its connection to the processor, detection mode allows
-traffic through and blocking mode rejects it.
+traffic through and blocking mode rejects it. The limit actions and
+`failureMode` replace these defaults.
+
+Name rule files `*.conf` and load each with its own `Include`, as in the
+gateway route example. Declare every file that a rule file reads in `files`
+too. A rule file names its data and further rule files relative to itself:
+`@pmFromFile words.txt` in `waf/orders.conf` reads `waf/words.txt`.
 
 ### Set body limits and preserve streaming
 
 On Envoy, the listener's `per_connection_buffer_limit_bytes` can lower the
 inspection limit. A 32 KiB buffer limits what detection mode sees. With full
 buffering, Envoy can return HTTP 413 for a larger request or HTTP 500 for a
-larger response. Set the listener buffer to at least `1048576` bytes to allow
-the full 1 MiB. [Envoy ingress example](../envoy/README.md#example-an-ingress-for-a-public-status-page).
+larger response. Set the listener buffer to at least the policy's limit:
+`1048576` bytes allow the default 1 MiB. [Envoy ingress example](../envoy/README.md#example-an-ingress-for-a-public-status-page).
+On agentgateway, raise `frontendPolicies.http.maxBufferSize` in the gateway's
+`idr.agentgateway-server` likewise for a limit above its default of 2 MiB
+(32 MiB for LLM requests).
 
 Leave `responseBody = false` for LLM token streams and long-lived MCP responses
 so buffering does not delay delivery. On agentgateway 1.7.0, buffering a
 response can also drop its trailers. Set `requestBody = false` when a
 detection-only route needs HTTP/1.1 request trailers. Blocking mode preserves
-request trailers with full buffering. Raising agentgateway's LLM buffer above
-its 32 MiB default can exceed the processor's 33 MiB gRPC message limit.
+request trailers with full buffering.
 
 Response buffering and size limits apply to every MIME type when enabled.
 Coraza inspects plain text, HTML, XML, JSON (including `application/problem+json`)

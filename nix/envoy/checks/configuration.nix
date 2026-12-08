@@ -1029,6 +1029,47 @@
     }).system.services.gateway;
   agreeing = replicaGateway replicaPolicy;
   replicaPolicies = lib.attrValues agreeing.idr.coraza.policies;
+  bufferedRoute = limits:
+    (machine {
+      proxy = envoy {
+        idr.envoy = {
+          coraza.routes.http.orders.upload.requestBodyLimit = 65536;
+          resources = {
+            listeners = [
+              {
+                name = "small";
+                address.socket_address = {
+                  address = "::";
+                  port_value = 8000;
+                };
+                per_connection_buffer_limit_bytes = 32768;
+                filter_chains = [{filters = [(lib.recursiveUpdate manager {typed_config.http_filters = [(lib.last manager.typed_config.http_filters)];})];}];
+              }
+            ];
+            routes = [
+              {
+                name = "http";
+                virtual_hosts = [
+                  {
+                    name = "orders";
+                    domains = ["*"];
+                    routes = [
+                      ({
+                          name = "upload";
+                          match.prefix = "/";
+                          direct_response.status = 200;
+                        }
+                        // limits)
+                    ];
+                  }
+                ];
+              }
+            ];
+          };
+        };
+      };
+    }).system.services.proxy;
+  smallBuffer = limits: lib.any (mentionsCoraza "small") (failed (bufferedRoute limits));
   tcpClient = conditions:
     (meshMachine {
       app = {
@@ -1323,6 +1364,7 @@ in
   && lib.assertMsg (import ./coraza-routes.nix {inherit lib meshMachine owner manager failed;}) "Coraza route overrides must resolve uniquely within the application's own ingress routes or its reachable egress tables."
   && lib.assertMsg (lib.length replicaPolicies == 1 && (lib.head replicaPolicies).beforeCRS == replicaPolicy.beforeCRS && (lib.head replicaPolicies).afterCRS == replicaPolicy.afterCRS && !(lib.any (mentionsCoraza "") (failed agreeing))) "A gateway must accept the same effective policy from both replicas without doubling its SecLang directives."
   && lib.assertMsg (!(builtins.tryEval (builtins.deepSeq (replicaGateway (replicaPolicy // {mode = "block";})).idr.coraza.policies true)).success) "Replicas with different Coraza policies for one gateway must report a configuration conflict."
+  && lib.assertMsg (smallBuffer {} && !(smallBuffer {request_body_buffer_limit = 65536;})) "A policy's own body limit must fit the buffer of each listener that serves its route, which the route can raise."
   && lib.assertMsg (formatter.secret_configs.token ? sds_config) "A %SECRET()% formatter's secret must load from its file."
   && lib.assertMsg (lib.hasPrefix builtins.storeDir bundle.validation_context.trusted_ca.filename) "A file that Nix writes must stay a path."
   && lib.assertMsg (lib.any (lib.hasInfix "listener http: absent") (failed missing)) "A matcher that leads to a missing filter chain must fail evaluation."

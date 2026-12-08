@@ -257,6 +257,10 @@ in {
           (route "trailers" "/trailers" 8081)
           (route "plain" "/" 8080)
         ];
+        # The gateway's own policy for every caller of the endpoint.
+        coraza.endpoints.mcp = policy "block" [
+          ''SecRule REQUEST_HEADERS:X-Gateway "@streq endpoint" "id:11020,phase:1,deny,status:403,log"''
+        ];
         coraza.routes = {
           crs.mode = "block";
           protected =
@@ -328,6 +332,8 @@ in {
         assert status == 200 and '"serverInfo"' in body, (status, body)
         assert call("first", "/mcp", *mcp, "--header", "X-Caller: first", port=8082)[0] == 403
         assert call("plain", "/mcp", *mcp, "--header", "X-Caller: tools", port=8082)[0] == 403
+        for caller in ["plain", "second"]:
+            assert call(caller, "/mcp", *mcp, "--header", "X-Gateway: endpoint", port=8082)[0] == 403
         assert call("plain", "/", "--header", "X-Caller: tools") == (200, "ok")
 
     with subtest("two callers choose different policies for the same named HTTP route"):

@@ -316,6 +316,32 @@ top: {lib, ...}: {
               nodes.alpha.system.services.legacy.idr.envoy.gateways.public.module
             ];
             idr.envoy = {
+              # A limit of its own, with each action above it.
+              coraza.routes.apps.shared.limited = {
+                mode = "block";
+                crs = false;
+                requestBodyLimit = 128;
+                afterCRS = [formRule];
+              };
+              coraza.routes.apps.shared.prefix = {
+                mode = "block";
+                crs = false;
+                requestBodyLimit = 128;
+                requestBodyLimitAction = "ProcessPartial";
+                afterCRS = [formRule];
+              };
+              # Rules and their data as files.
+              coraza.routes.apps.shared.bundle = {
+                mode = "block";
+                crs = false;
+                files = {
+                  "rules/main.conf" = pkgs.writeText "coraza-main.conf" ''
+                    SecRule REQUEST_HEADERS:X-Word "@pmFromFile words.txt" "id:10030,phase:1,deny,status:409"
+                  '';
+                  "rules/words.txt" = pkgs.writeText "waf-words" "review-marker";
+                };
+                afterCRS = ["Include rules/main.conf"];
+              };
               coraza.routes.apps.shared.crs.mode = "block";
               # Independent gateway protection still applies on a route where
               # its application explicitly opts out.
@@ -324,7 +350,7 @@ top: {lib, ...}: {
                 crs = false;
                 afterCRS = [(routeRule 10008 "gateway")];
               };
-              resources.routes = table [(namedRoute "crs" "/crs")];
+              resources.routes = table [(namedRoute "crs" "/crs") (namedRoute "limited" "/limited") (namedRoute "prefix" "/prefix") (namedRoute "bundle" "/bundle")];
             };
           };
         };
@@ -427,6 +453,17 @@ top: {lib, ...}: {
               check(incoming, "/crs", 403, *host, "-X", "PROPFIND", "-H", "X-Trace: rejected-by-crs")
               alpha.wait_until_succeeds("journalctl -u ingress-coraza.service -g " + shlex.quote('"rule_id":911100'), timeout=10)
               alpha.fail("journalctl -u app.service -g 'received /crs rejected-by-crs$'")
+
+          with subtest("a policy's own limit refuses a larger body, or inspects its start"):
+              padding = "pad=" + "x" * 200
+              check(incoming, "/limited", 403, "--data", "form=check")
+              check(incoming, "/limited", 413, "--data", padding)
+              check(incoming, "/prefix", 403, "--data", "form=check&" + padding)
+              assert check(incoming, "/prefix?count", 200, "--data", padding + "&form=check") == str(len(padding + "&form=check"))
+
+          with subtest("a policy reads its rules and their data from its files"):
+              check(incoming, "/bundle", 200, "-H", "X-Word: plain")
+              check(incoming, "/bundle", 409, "-H", "X-Word: review-marker")
 
           marked = ["-H", "X-Policy-Test: marked"]
           replaced = ["-H", "X-Route-Test: replacement"]

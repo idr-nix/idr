@@ -38,7 +38,10 @@ top: {
   };
   manifest = pkgs.writeTextFile {
     name = "idr-coraza-policies.json";
-    text = builtins.toJSON {inherit (cfg) policies callerGroups;};
+    text = builtins.toJSON {
+      inherit (cfg) callerGroups;
+      policies = lib.mapAttrs (_: p: builtins.removeAttrs p ["failureMode"]) cfg.policies;
+    };
     checkPhase = lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
       ${processor} check "$target"
     '';

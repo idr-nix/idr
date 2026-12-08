@@ -98,6 +98,22 @@
       };
   in
     walk [];
+  # Protobuf JSON also takes an integer as a string.
+  bytes = value:
+    if lib.isString value
+    then lib.toIntBase10 value
+    else value;
+  # A stream over HTTP/1.1 buffers each body, a response's too, up to its
+  # listener's per_connection_buffer_limit_bytes, or up to the first of these
+  # limits that is set where that is larger. HTTP/2 and HTTP/3 streams buffer
+  # up to their stream window instead.
+  routeBuffer = host: route:
+    bytes (lib.findFirst (limit: limit != null) 0 [
+      (route.request_body_buffer_limit or null)
+      (host.request_body_buffer_limit or null)
+      (route.per_request_buffer_limit_bytes or null)
+      (host.per_request_buffer_limit_bytes or null)
+    ]);
   visitHost = visit: host: let
     routes = map (visit []) (host.routes or []);
     matched = matcherRoutes visit (host.matcher or {});
@@ -118,6 +134,7 @@
               if lib.isString (route.name or null)
               then route.name
               else "";
+            buffer = routeBuffer host route;
             inherit location;
           })
           host).all)
@@ -133,17 +150,17 @@
   processorType = "envoy.extensions.filters.http.ext_proc.v3.";
   grpc = {envoy_grpc.cluster_name = clusterName;};
   processing = policy: upgrade: let
-    body = enabled:
-      if !enabled || upgrade
+    body = field:
+      if !policy.${field} || upgrade
       then "NONE"
-      else if policy.mode == "detect"
+      else if shared.partial policy field
       then "BUFFERED_PARTIAL"
       else "BUFFERED";
   in {
     request_header_mode = "SEND";
     response_header_mode = "SEND";
-    request_body_mode = body policy.requestBody;
-    response_body_mode = body policy.responseBody;
+    request_body_mode = body "requestBody";
+    response_body_mode = body "responseBody";
     request_trailer_mode = "SEND";
     response_trailer_mode = "SEND";
   };
@@ -193,7 +210,7 @@
                 typed_config = processor egressProcessor {
                   grpc_service = grpc // {initial_metadata = metadata "egress" caller upgrade;};
                   processing_mode = processing caller.policy upgrade;
-                  failure_mode_allow = caller.policy.mode == "detect";
+                  failure_mode_allow = shared.failOpen caller.policy;
                 };
               };
             })
@@ -372,6 +389,18 @@ in {
         message = "Coraza attachments to Envoy route ${route.name} must agree on the policy, identify a single application, and reach an HTTP connection manager.";
       })
       selected
+      ++ map (route: let
+        policy = selectors.${route.key}.policy;
+        limits = map (field: policy."${field}Limit") (lib.filter (field: policy.${field} && (policy."${field}Limit" or null) != null) ["requestBody" "responseBody"]);
+        # Envoy's default per_connection_buffer_limit_bytes is 1 MiB.
+        buffer = item: lib.max route.buffer (bytes (item.listener.per_connection_buffer_limit_bytes or 1048576));
+        http1 = item: lib.elem (item.manager.codec_type or item.manager.codecType or "AUTO") ["AUTO" "HTTP1"];
+        short = lib.optionals (limits != []) (lib.unique (map (item: item.listener.name or "") (lib.filter (item: http1 item && managerLocation item == route.location && lib.any (limit: limit > buffer item) limits) http)));
+      in {
+        assertion = short == [];
+        message = "The Coraza policy of Envoy route ${route.name} inspects a body larger than the HTTP/1.1 buffer of listener ${lib.concatStringsSep ", " short}. Raise the route's request_body_buffer_limit or the listener's per_connection_buffer_limit_bytes to at least the policy's body limit.";
+      })
+      selected
       ++ map (caller: {
         assertion = forCaller caller != [];
         message = "idr.envoy.gateways.<name>.egress.coraza of service ${caller.service} needs an HTTP connection manager reachable from that service on a selected egress listener.";
@@ -392,7 +421,7 @@ in {
           overrides = {
             grpc_initial_metadata = metadata "ingress" attachment upgrade;
             processing_mode = processing attachment.policy upgrade;
-            failure_mode_allow = attachment.policy.mode == "detect";
+            failure_mode_allow = shared.failOpen attachment.policy;
           };
         };
     };
@@ -530,7 +559,7 @@ in {
               (processor egressFilter {
                 grpc_service = grpc // {initial_metadata = metadata "egress" bound upgrade;};
                 processing_mode = processing bound.policy upgrade;
-                failure_mode_allow = bound.policy.mode == "detect";
+                failure_mode_allow = shared.failOpen bound.policy;
               })
             ]
             ++ filters

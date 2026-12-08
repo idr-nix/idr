@@ -110,6 +110,8 @@ top: {
       "private_key"
       "path_config_source"
       "per_connection_buffer_limit_bytes"
+      "request_body_buffer_limit"
+      "per_request_buffer_limit_bytes"
       "default_filter_chain"
       "filter_chain_match"
       "direct_source_prefix_ranges"

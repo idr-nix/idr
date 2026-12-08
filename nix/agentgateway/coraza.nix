@@ -6,6 +6,7 @@
   settings,
   callers,
   routes,
+  endpoints,
   port,
   gateway,
 }: let
@@ -52,25 +53,24 @@
 
   protected = route: (routePolicy route != null || (routeGroup route).policies != {}) && http route != [];
   managed = lib.filter protected httpRoutes;
-  managedFeatures =
-    if clients == {}
-    then []
-    else lib.filter (name: (endpointGroup name).policies != {}) features;
-  active = clients != {} || routes != {};
+  # The gateway's own policy for every caller of a built-in endpoint.
+  endpointPolicy = name: endpoints.${name} or null;
+  managedFeatures = lib.filter (name: endpointPolicy name != null || (endpointGroup name).policies != {}) features;
+  active = clients != {} || routes != {} || endpoints != {};
 
   # Agentgateway selects one conditional entry and accepts at most 64 per
   # policy. Group by the three transport choices, irrespective of the number
   # of clients or distinct SecLang configurations.
   transport = policies: {
     failureMode =
-      if lib.any (p: p.mode == "block") policies
+      if lib.any (p: !policy.failOpen p) policies
       then "failClosed"
       else "failOpen";
     processingOptions = let
       body = field: let
         inspecting = lib.filter (p: p.${field}) policies;
       in
-        if lib.any (p: p.mode == "block") inspecting
+        if lib.any (p: !policy.partial p field) inspecting
         then "buffered"
         else if inspecting != []
         then "bufferedPartial"
@@ -261,8 +261,10 @@
     else
       lib.listToAttrs (map (g: lib.nameValuePair g.revision g)
         (lib.filter (g: g.policies != {}) (map routeGroup managed ++ map endpointGroup managedFeatures)));
+  missingEndpoints = lib.subtractLists features (attrNames endpoints);
   usedPolicies =
     lib.optionals (routes != {}) (lib.filter (p: p != null) (map routePolicy managed))
+    ++ lib.filter (p: p != null) (map endpointPolicy managedFeatures)
     ++ lib.concatMap (g: attrValues g.policies) (attrValues usedGroups);
 in {
   policies = lib.listToAttrs (map (p: lib.nameValuePair (policy.revision p) p) usedPolicies);
@@ -276,7 +278,7 @@ in {
         else route)
       settings.routes;
     }
-    // lib.genAttrs managedFeatures (name: attach settings.${name} null (endpointGroup name));
+    // lib.genAttrs managedFeatures (name: attach settings.${name} (endpointPolicy name) (endpointGroup name));
   assertions =
     [
       {
@@ -286,6 +288,10 @@ in {
       {
         assertion = missing == [];
         message = "idr.agentgateway-server.coraza.routes entries ${lib.concatStringsSep ", " missing} must name an existing, unambiguous route attached to an HTTP or HTTPS listener.";
+      }
+      {
+        assertion = missingEndpoints == [];
+        message = "idr.agentgateway-server.coraza.endpoints entries ${lib.concatStringsSep ", " missingEndpoints} must name an LLM or MCP section with an HTTP or HTTPS listener.";
       }
       {
         assertion = !active || conflictingPaths == [];

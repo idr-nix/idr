@@ -11,11 +11,14 @@ import (
 	"log/slog"
 	"maps"
 	"net/netip"
+	"os"
+	"path"
 	"reflect"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"testing/fstest"
 
 	corazaconf "github.com/corazawaf/coraza-coreruleset/coraza/v3"
 	crs "github.com/corazawaf/coraza-coreruleset/crs/v4"
@@ -26,12 +29,42 @@ import (
 const bodyLimit = 1 << 20
 
 type policy struct {
-	Mode         string   `json:"mode"`
-	CRS          bool     `json:"crs"`
-	BeforeCRS    []string `json:"beforeCRS"`
-	AfterCRS     []string `json:"afterCRS"`
-	RequestBody  bool     `json:"requestBody"`
-	ResponseBody bool     `json:"responseBody"`
+	Mode                    string   `json:"mode"`
+	CRS                     bool     `json:"crs"`
+	BeforeCRS               []string `json:"beforeCRS"`
+	AfterCRS                []string `json:"afterCRS"`
+	RequestBody             bool     `json:"requestBody"`
+	ResponseBody            bool     `json:"responseBody"`
+	RequestBodyLimit        int      `json:"requestBodyLimit,omitempty"`
+	ResponseBodyLimit       int      `json:"responseBodyLimit,omitempty"`
+	RequestBodyLimitAction  string   `json:"requestBodyLimitAction,omitempty"`
+	ResponseBodyLimitAction string   `json:"responseBodyLimitAction,omitempty"`
+	// The policy's files by name, each a path in the Nix store.
+	Files map[string]string `json:"files,omitempty"`
+}
+
+// The most of a body that the policy inspects.
+func (p policy) limit(response bool) int {
+	limit := p.RequestBodyLimit
+	if response {
+		limit = p.ResponseBodyLimit
+	}
+	if limit == 0 {
+		return bodyLimit
+	}
+	return limit
+}
+
+// Whether a body above the limit is refused, rather than inspected in part.
+func (p policy) rejects(response bool) bool {
+	action := p.RequestBodyLimitAction
+	if response {
+		action = p.ResponseBodyLimitAction
+	}
+	if action == "" {
+		return p.Mode == "block"
+	}
+	return action == "Reject"
 }
 
 type manifest struct {
@@ -180,6 +213,16 @@ func customDirectives(fragments []string) (string, error) {
 		if changesManagedSetting(actionList(directive, options)) {
 			return "", errors.New("ctl action changes a processor-managed setting")
 		}
+		// A rule file is read here as well, which its name tells from data.
+		// Coraza matches a pattern from the root, where no policy's files are.
+		if target := unquote(strings.TrimSpace(options)); directive == "include" && !strings.HasPrefix(target, "@") {
+			if !strings.HasSuffix(target, ".conf") {
+				return "", errors.New("Include takes rule files, which are named *.conf")
+			}
+			if strings.ContainsAny(target, "*?[") {
+				return "", errors.New("Include names one of the policy's files, not a pattern")
+			}
+		}
 		if directive == "secresponsebodymimetype" {
 			// HTTP media types are case-insensitive. Preserve parameters and
 			// keep the original line numbers for subsequent compilation errors.
@@ -202,6 +245,28 @@ func customDirectives(fragments []string) (string, error) {
 		return "", errors.New("unfinished SecLang continuation")
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+// The policy's files, with the rule set's own under its @ aliases, which its
+// rules also use for their data.
+type ruleFS struct{ files fstest.MapFS }
+
+func bundled(name string) bool {
+	return strings.HasPrefix(name, "@") || strings.Contains(name, "/@")
+}
+
+func (r ruleFS) Open(name string) (fs.File, error) {
+	if bundled(name) {
+		return crs.FS.Open(name)
+	}
+	return r.files.Open(name)
+}
+
+func (r ruleFS) Glob(pattern string) ([]string, error) {
+	if bundled(pattern) {
+		return fs.Glob(crs.FS, pattern)
+	}
+	return fs.Glob(r.files, pattern)
 }
 
 func compile(p policy) (*compiledPolicy, error) {
@@ -232,10 +297,45 @@ func compile(p policy) (*compiledPolicy, error) {
 			logger.(*slog.Logger).Info("Coraza rule matched", "rule_id", match.Rule().ID(), "phase", int(match.Rule().Phase()))
 		}
 	}
-	config := coraza.NewWAFConfig().WithRootFS(crs.FS).WithErrorCallback(matches).
+	config := coraza.NewWAFConfig().WithErrorCallback(matches).
 		WithDirectives(string(base)).
-		WithDirectives("SecResponseBodyMimeType text/plain text/html text/xml application/json application/problem+json application/xml text/event-stream").
-		WithDirectives(before)
+		WithDirectives("SecResponseBodyMimeType text/plain text/html text/xml application/json application/problem+json application/xml text/event-stream")
+	withAfter := func(config coraza.WAFConfig) coraza.WAFConfig { return config.WithDirectives(after) }
+	if len(p.Files) == 0 {
+		config = config.WithRootFS(crs.FS).WithDirectives(before)
+	} else {
+		// Coraza keeps what an operator read from a file by the file's path:
+		// revisions with a file of one name get directories of their own. The
+		// custom directives are files there, which their Includes start from.
+		content, err := json.Marshal(p.Files)
+		if err != nil {
+			return nil, err
+		}
+		directory := "policy-" + digest(content)
+		files := make(fstest.MapFS, len(p.Files)+2)
+		for name, source := range p.Files {
+			if !fs.ValidPath(name) || name == "." || bundled(name) || strings.HasPrefix(name, ".idr-") {
+				return nil, fmt.Errorf("invalid policy file name %q", name)
+			}
+			data, err := os.ReadFile(source)
+			if err != nil {
+				return nil, fmt.Errorf("policy file %q: %w", name, err)
+			}
+			if strings.HasSuffix(name, ".conf") {
+				rules, err := customDirectives([]string{string(data)})
+				if err != nil {
+					return nil, fmt.Errorf("policy file %q: %w", name, err)
+				}
+				data = []byte(rules)
+			}
+			files[path.Join(directory, name)] = &fstest.MapFile{Data: data}
+		}
+		beforePath, afterPath := path.Join(directory, ".idr-before"), path.Join(directory, ".idr-after")
+		files[beforePath] = &fstest.MapFile{Data: []byte(before)}
+		files[afterPath] = &fstest.MapFile{Data: []byte(after)}
+		config = config.WithRootFS(ruleFS{files}).WithDirectivesFromFile(beforePath)
+		withAfter = func(config coraza.WAFConfig) coraza.WAFConfig { return config.WithDirectivesFromFile(afterPath) }
+	}
 	if p.CRS {
 		config = config.WithDirectives("Include @crs-setup.conf.example\nInclude @owasp_crs/*.conf")
 	}
@@ -249,10 +349,12 @@ func compile(p policy) (*compiledPolicy, error) {
 		"SecRuleEngine %s\nSecAuditEngine Off\nSecRequestBodyAccess %s\nSecResponseBodyAccess %s\nSecRequestBodyLimitAction Reject\nSecResponseBodyLimitAction Reject",
 		mode, onOff(p.RequestBody), onOff(p.ResponseBody),
 	)
-	// The connector checks length > bodyLimit. Coraza v3.8.1's write methods
+	// The connector checks length > limit. Coraza v3.8.1's write methods
 	// interrupt on >= their own ceiling, so leave room for the last valid byte.
-	config = config.WithDirectives(after).WithDirectives(fixed).
-		WithRequestBodyLimit(bodyLimit + 1).WithRequestBodyInMemoryLimit(bodyLimit + 1).WithResponseBodyLimit(bodyLimit + 1)
+	// A request body above 1 MiB goes to the processor's temporary directory.
+	// Coraza refuses a memory limit above the body's.
+	config = withAfter(config).WithDirectives(fixed).
+		WithRequestBodyLimit(p.limit(false) + 1).WithRequestBodyInMemoryLimit(min(bodyLimit, p.limit(false)) + 1).WithResponseBodyLimit(p.limit(true) + 1)
 	waf, err := coraza.NewWAF(config)
 	if err != nil {
 		return nil, err

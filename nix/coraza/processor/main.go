@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -80,9 +81,9 @@ func serve(address, directory, socket, engine string) error {
 	if err := os.Chmod(socket, 0600); err != nil {
 		return err
 	}
-	// Agentgateway's default LLM buffer can carry 32 MiB in one gRPC message.
-	// Allow its protobuf envelope as well. Each WAF consumes at most 1 MiB.
-	server := grpc.NewServer(grpc.MaxRecvMsgSize(33 << 20))
+	// The gateway's own buffer limit bounds each message: Envoy's
+	// per_connection_buffer_limit_bytes and agentgateway's maxBufferSize.
+	server := grpc.NewServer(grpc.MaxRecvMsgSize(math.MaxInt32))
 	ext.RegisterExternalProcessorServer(server, &processor{registry: r})
 	defer server.Stop()
 	failed := make(chan error, 2)

@@ -101,10 +101,11 @@ func contentLength(headers *core.HeaderMap) int64 {
 
 func (e *exchange) bodyPrefix(body *ext.HttpBody, info bodyInfo, side string) ([]byte, bool) {
 	data := body.GetBody()
-	if e.policy.settings.Mode == "block" && (len(data) > bodyLimit || info.declared > int64(len(data))) {
+	limit := e.policy.settings.limit(side == "response")
+	if e.policy.settings.rejects(side == "response") && (len(data) > limit || info.declared > int64(len(data))) {
 		return nil, false
 	}
-	size := min(len(data), bodyLimit)
+	size := min(len(data), limit)
 	if len(data) > size || info.declared > int64(size) ||
 		(info.partial && !body.GetEndOfStream() && info.declared < 0) {
 		e.logger.Info("Coraza inspected a body prefix", "body", side, "inspected_bytes", size)
@@ -376,7 +377,7 @@ func immediate(code int) *ext.ProcessingResponse {
 }
 
 func (e *exchange) rejectBody(side string, phase, code int, declared int64, received int) *ext.ProcessingResponse {
-	log := e.logger.With("body", side, "phase", phase, "status", code, "limit_bytes", bodyLimit)
+	log := e.logger.With("body", side, "phase", phase, "status", code, "limit_bytes", e.policy.settings.limit(side == "response"))
 	if declared >= 0 {
 		log = log.With("declared_bytes", declared)
 	}
@@ -397,13 +398,14 @@ func (e *exchange) inspect(msg *ext.ProcessingRequest) (*ext.ProcessingResponse,
 		if pc := msg.GetProtocolConfig(); pc != nil && !e.upgrade {
 			e.request.partial = pc.GetRequestBodyMode() == mode.ProcessingMode_BUFFERED_PARTIAL
 			e.response.partial = pc.GetResponseBodyMode() == mode.ProcessingMode_BUFFERED_PARTIAL
-			if e.policy.settings.Mode == "block" &&
-				((e.policy.settings.RequestBody && pc.GetRequestBodyMode() != mode.ProcessingMode_BUFFERED) ||
-					(e.policy.settings.ResponseBody && pc.GetResponseBodyMode() != mode.ProcessingMode_BUFFERED)) {
-				return nil, errors.New("blocking inspection requires full buffered bodies")
+			// A part of a body cannot show that all of it is within the limit.
+			settings := e.policy.settings
+			if (settings.RequestBody && settings.rejects(false) && pc.GetRequestBodyMode() != mode.ProcessingMode_BUFFERED) ||
+				(settings.ResponseBody && settings.rejects(true) && pc.GetResponseBodyMode() != mode.ProcessingMode_BUFFERED) {
+				return nil, errors.New("rejecting bodies above the limit requires full buffered bodies")
 			}
 		}
-		if e.policy.settings.Mode == "block" && e.policy.settings.RequestBody && e.request.declared > bodyLimit && !e.upgrade && !m.RequestHeaders.GetEndOfStream() {
+		if e.policy.settings.rejects(false) && e.policy.settings.RequestBody && e.request.declared > int64(e.policy.settings.limit(false)) && !e.upgrade && !m.RequestHeaders.GetEndOfStream() {
 			return e.rejectBody("request", 1, http.StatusRequestEntityTooLarge, e.request.declared, -1), nil
 		}
 		interrupt, err = e.startRequest(msg, m.RequestHeaders)

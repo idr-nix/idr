@@ -21,7 +21,7 @@ top: {
   # agentgateway's own configuration: what is not idr's.
   coraza = import ./coraza.nix {
     inherit lib policy;
-    inherit (cfg.coraza) callers routes;
+    inherit (cfg.coraza) callers routes endpoints;
     settings = builtins.removeAttrs cfg ["package" "args" "drainOnStop" "threadPerCore" "oidcCookieSecret" "issued" "coraza" "htpasswd"];
     inherit (config.idr.coraza) port;
     gateway = config.idr.mesh.id;
@@ -309,6 +309,11 @@ in {
             type = types.attrsOf policy.type;
             default = {};
             description = "Coraza policy for every caller of a named HTTP route in routes, by its name.";
+          };
+          endpoints = mkOption {
+            type = types.attrsOf policy.type;
+            default = {};
+            description = "Coraza policy for every caller of a built-in endpoint, by its section: `llm` or `mcp`.";
           };
           callers = mkOption {
             # Check the entire declaration, including absent and explicitly
