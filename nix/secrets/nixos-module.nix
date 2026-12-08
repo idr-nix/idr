@@ -406,9 +406,22 @@ in {
               template = templateSecrets.${templateName};
               group = groupOf templateName;
               mkSecret = generator template;
+              # Inputs that the machine does not install from SOPS may not
+              # exist yet, as a file that an application keeps at boot: the
+              # secret is generated once they do, when their reload targets
+              # reload.
+              awaited = lib.filter (input: let
+                source = byTarget.${input.reloadTarget} or null;
+              in
+                source != null && !(isSopsSecret sources.${source}))
+              (lib.attrValues template.secrets);
             in ''
               echo "/${templateName}" >> "$RUNTIME_DIRECTORY/.ignore"
               echo "/${templateName}" >> "$RUNTIME_DIRECTORY/.input-hashes/.ignore"
+
+              if ! { ${lib.concatStringsSep " && " (map (input: "[[ -f ${lib.escapeShellArg (toString input.path)} ]]") awaited ++ ["true"])}; }; then
+                echo ${lib.escapeShellArg "${templateName} waits for its inputs"} >&2
+              else
 
               idr_secret_bindings=()
               ${lib.concatStringsSep "\n" (lib.mapAttrsToList (name: secret: ''
@@ -454,6 +467,7 @@ in {
 
               chown ${lib.escapeShellArg "root:${group}"} "$RUNTIME_DIRECTORY/${templateName}"
               chmod 0440 "$RUNTIME_DIRECTORY/${templateName}"
+              fi
             '')
             orderedTemplateNames)}
 
