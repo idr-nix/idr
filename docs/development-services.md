@@ -166,7 +166,9 @@ nix build --out-link result-linux-deps .#default.passthru.deps.nixos-image \
 ```
 
 Shell entry starts these dependencies, project documentation, and the search
-catalogs in the background.
+catalogs in the background. Set `IDR_NO_BACKGROUND_BUILDS` to enter a shell
+that starts none of them, as for a script that only runs commands. Such a
+shell builds, on demand, what the last shell entry without it requested.
 
 For offline search, let the `documentation-inputs` and `documentation-tools`
 jobs finish before disconnecting. You can wait for them inside the devshell

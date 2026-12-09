@@ -71,6 +71,8 @@ in {
     }
   ];
   devshell.startup.idr-build-background.text = ''
-    ${lib.getExe builder} start
+    if [ -z "''${IDR_NO_BACKGROUND_BUILDS:-}" ]; then
+      ${lib.getExe builder} start
+    fi
   '';
 }
