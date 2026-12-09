@@ -135,6 +135,7 @@ and run `nix run "git+https://github.com/idr-nix/idr" -- idr-mk-project .`
 - [nix-grpc-store](./nix/nix-grpc-store/README.md)
 - [PostgreSQL](./nix/postgresql/README.md)
 - [RabbitMQ](./nix/rabbitmq/README.md)
+- [YugabyteDB](./nix/yugabytedb/README.md)
 - [Kafka](./nix/kafka/README.md)
 - [step-ca](./nix/step-ca/README.md)
 - [Valkey](./nix/valkey/README.md)

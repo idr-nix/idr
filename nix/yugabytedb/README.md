@@ -1,0 +1,383 @@
+## YugabyteDB
+
+Run a [YugabyteDB](https://docs.yugabyte.com/) cluster as one service on
+the [service mesh](../mesh/README.md). Every node runs a tablet server; the
+nodes selected by `masters` also run a master. Applications are mesh peers of
+the cluster: each imports a module that the cluster offers for it, and
+reaches YSQL on port 5433, and YCQL on 9042 when allowed, as a role of its
+own, without a password.
+
+Import `inputs.idr.modules.service.yugabytedb` into the cluster's service.
+It runs IDR's `yugabyte_2026_1` package, and the role installs
+`idr-yugabytedb`, which runs upstream's programs on a node.
+
+### A cluster
+
+Define the cluster's service in a role of its own. Set its mesh ID and a PSK
+shared by its nodes, and give each node a data directory on a ZFS dataset,
+as [data directories](../systemd/README.md#data-directories-of-modular-services)
+describe.
+
+```nix
+# nix/role/orders-db/nixos-module.nix
+top: {config, lib, pkgs, ...}: let
+  inherit (lib.importJSON ./meta.json) id;
+  roleName = "orders-db-${id}";
+  cfg = config.idr.roles.${roleName};
+  shopId = (lib.importJSON ../shop/meta.json).id;
+in {
+  key = toString ./nixos-module.nix;
+  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the orders database";
+
+  config = lib.mkIf cfg.enable {
+    environment.systemPackages = [top.inputs.idr.packages.${pkgs.stdenv.hostPlatform.system}.idr-yugabytedb];
+    disko.devices.zpool.p1.datasets.orders-db.type = "zfs_fs";
+
+    system.services.orders-db = {
+      imports = [top.inputs.idr.modules.service.yugabytedb];
+      idr.mesh.id = id;
+      idr.mesh.peers.${id}.psk = {sopsFile = ./cluster-psk.enc.json; key = "psk";};
+      idr.dataDirs.default = {
+        path = "/p1/orders-db";
+        mount = true;
+      };
+      idr.yugabytedb = {
+        masters = 3;
+        clients.shop = {
+          meshId = shopId;
+          psk = {sopsFile = ./shop-psk.enc.json; key = "psk";};
+        };
+        backup.schedule = "daily";
+      };
+    };
+  };
+}
+```
+
+```nix
+# nix/machine/db/configuration.nix
+idr.roles."orders-db-<id>".enable = true;
+```
+
+Generate each PSK with `wg genpsk` and keep it in a SOPS file of its own.
+Deploy the same machine configuration on three VMs, each with its own
+empty disk and network address. Each VM generates its own mesh name. The
+nodes wait for three members, agree on the masters and start the cluster.
+A single VM can run a cluster with `masters = 1;`.
+
+The mesh keeps the selected names in the
+[shared value](../mesh/README.md#shared-values) `yb-masters` across restarts,
+even when every VM stops. Keep the same master count. When moving a
+database to another VM, move `instance-name.json` with it, here in
+`/p1/orders-db`. The mesh address can change.
+
+To add tablet servers, deploy more VMs with the same configuration and
+empty disks. A fresh VM gets a new identity
+even when an earlier VM has stopped. It does not take over a missing
+master's vote.
+
+Choose an odd number of masters, usually three or five. A majority must
+run for the cluster to work.
+
+### Replica placement
+
+To spread replicas over three zones, give the role a `location` option.
+Set it to `dc.eu.a`, `dc.eu.b` and `dc.eu.c` on the three machines and use
+these settings in the role.
+
+```nix
+system.services.orders-db.idr.yugabytedb = {
+  masters = 3;
+  inherit (cfg) location;
+  placement = "dc.eu.a,dc.eu.b,dc.eu.c";
+};
+```
+
+`location` is the node's cloud, region and zone, and `placement` the zones
+that keep a replica of each tablet, as upstream's
+[`modify_placement_info`](https://docs.yugabyte.com/stable/admin/yb-admin/#modify-placement-info)
+takes them. Here each zone keeps one of three replicas, so the cluster keeps
+serving when a machine or a zone fails. The number of replicas is the
+master's flag `replication_factor`, by default the number of masters, up to
+three.
+
+### Applications
+
+An application's service imports the module that the cluster has for its
+client, from any machine that runs the cluster:
+
+```nix
+# nix/role/shop/nixos-module.nix
+top: {config, lib, pkgs, ...}: let
+  inherit (lib.importJSON ./meta.json) id;
+  roleName = "shop-${id}";
+  cfg = config.idr.roles.${roleName};
+  ordersDb = top.self.nixosConfigurations.db-1.config.system.services.orders-db;
+in {
+  key = toString ./nixos-module.nix;
+  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the shop";
+
+  config = lib.mkIf cfg.enable {
+    system.services.shop = {
+      imports = [
+        top.inputs.idr.modules.service.mesh
+        ordersDb.idr.yugabytedb.clients.shop.module
+      ];
+      idr.mesh.id = id;
+      process.argv = [(lib.getExe top.self.packages.${pkgs.stdenv.hostPlatform.system}.shop)];
+      systemd.service.serviceConfig.DynamicUser = true;
+    };
+  };
+}
+```
+
+The shop's main unit gets `PGHOST=<cluster id>.mesh`, `PGPORT=5433`,
+`PGUSER=shop` and `PGDATABASE=shop`, which libpq and most PostgreSQL drivers
+read. The cluster creates the role `shop`, with `LOGIN`, and the database
+`shop`, which the role owns, and admits the role from the shop's mesh
+addresses to its database and those that it owns: there is no password to
+keep or rotate.
+`<cluster id>.mesh` resolves to the nodes that are ready; YugabyteDB's smart
+drivers reach the other nodes that they discover, which are the shop's peers
+too.
+
+A client that uses another client's database, such as a reporting service
+on the shop's, sets `database = "shop"`, and the database's
+[`sql`](#roles-databases-and-sql) grants it what it needs.
+
+For the service's other units, and for a driver that takes its settings in
+another form, read `config.idr.yugabytedb-client.shop`: `host`, `port`,
+`user`, `database`, `url`, `ycqlPort` and `environment`. A further unit reaches the
+cluster when it runs in the service's workload:
+
+```nix
+# nix/role/shop/nixos-module.nix
+system.services.shop = {config, ...}: {
+  # ... imports, mesh ID and process as above
+  idr.mesh.units = ["migrate"];
+  systemd.services.migrate.environment = config.idr.yugabytedb-client.shop.environment;
+};
+```
+
+Set `ycql = true` on a client that also uses YCQL. YCQL keeps upstream's
+default of no authentication, so such a client has every right there.
+
+```nix
+# nix/role/orders-db/nixos-module.nix, in system.services.orders-db
+idr.yugabytedb.clients.events = {
+  meshId = (lib.importJSON ../events/meta.json).id;
+  psk = {sopsFile = ./events-psk.enc.json; key = "psk";};
+  ycql = true;
+};
+```
+
+A client in another project imports the module from that project's input,
+and the PSK's source lists its machines in `recipientMachines`.
+
+### Roles, databases and SQL
+
+Declare further roles and databases, and SQL that sets up a database, in
+the cluster's service:
+
+```nix
+# nix/role/orders-db/nixos-module.nix, in system.services.orders-db
+idr.yugabytedb = {
+  ysql.roles.report = {
+    password = {sopsFile = ./report.enc.json; key = "password";};
+    options."CONNECTION LIMIT" = 5;
+  };
+  ysql.databases.shop = {
+    options.colocation = true;
+    sql = ''
+      CREATE EXTENSION IF NOT EXISTS pgcrypto;
+      GRANT CONNECT ON DATABASE shop TO report;
+      ALTER DEFAULT PRIVILEGES FOR ROLE shop IN SCHEMA public GRANT SELECT ON TABLES TO report;
+    '';
+  };
+};
+```
+
+Each node applies the roles and databases when it starts and when a
+deployment changes them: it creates the roles and databases that are
+missing, applies each role's `options` and `password`, and runs each
+database's `sql` as the superuser. `sql` runs again each time, so write it
+to succeed on its own result, as the `IF NOT EXISTS` forms do. A database
+belongs to the role of its name unless `owner` names another one. A
+client's role owns its database, so its migrations create and grant what
+they need, and the client also reaches every other database that its role
+owns. A database's `options` apply only when it is created: decide on
+`colocation`, which keeps the database's small tables together, before the
+first deployment. A role or client removed from the configuration loses its
+login and password; what it owns stays, and so do databases.
+
+A role with a `password` logs in from the cluster's mesh peers, such as a
+client's workload or a service that the cluster's service lets in on TCP
+port 5433, as the scraper's peer under [Administration](#administration),
+by upstream's line `host all all all scram-sha-256`.
+
+### Team access
+
+People reach YSQL on any node through an
+[ingress](../envoy/README.md#gateways), which ends their TLS, and give an
+access token of the [identity provider](../authelia/README.md) as their
+password. YSQL's `jwt` method checks it against the provider's keys, which
+it fetches at each login, and lets its groups choose the role:
+
+```nix
+# nix/role/orders-db/nixos-module.nix, in system.services.orders-db
+idr.yugabytedb = {
+  ysql.roles.analysts.options.LOGIN = true;
+  ysql.databases.shop.sql = ''
+    GRANT SELECT ON ALL TABLES IN SCHEMA public TO analysts;
+  '';
+  gateways.public.hba = [''shop analysts jwt map=idp jwt_jwks_url=https://auth.example.com/jwks.json jwt_issuers=https://auth.example.com jwt_audiences=yugabyte jwt_matching_claim_key=groups''];
+  # The group analysts logs in as the role analysts.
+  settings.tserver.ysql_ident_conf_csv = ["idp analysts analysts"];
+};
+idr.envoy.gateways.public = {
+  id = "b2b2b2b2b2b2";
+  psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
+  # The role declares ysql.example.com's certificate in its flake-module.nix.
+  ingress.certificates = [top.config.idr.certs."ysql-${(lib.importJSON ./meta.json).id}"];
+};
+# The provider's keys, behind the same ingress.
+idr.mesh.peers."b2b2b2b2b2b2".names = ["auth.example.com"];
+```
+
+The ingress publishes port 5432 and has a listener `postgresql` on it,
+with the TLS inspector and a server-name matcher, as its `https` listener in
+[Envoy's example](../envoy/README.md#example-an-ingress-for-a-public-status-page).
+Authelia's client `yugabyte` is public, with the redirect URI
+`http://127.0.0.1:18581/callback`, the audience `yugabyte`, JWT access
+tokens and a claims policy that puts `groups` in them. A person takes a
+token with `idr-oidc-login` and connects with psql 17 or later, whose direct
+SSL the ingress takes:
+
+```console
+$ (umask 077; idr-oidc-login --issuer https://auth.example.com --client-id yugabyte --scope groups --json \
+    | jq -r '"ysql.example.com:5432:*:*:" + .access_token' > ~/.config/ysql.pgpass)
+$ PGPASSFILE=~/.config/ysql.pgpass psql "host=ysql.example.com sslmode=verify-full sslrootcert=system sslnegotiation=direct dbname=shop user=analysts"
+```
+
+Sessions last beyond the token; a new login takes a new one.
+
+### Settings
+
+`settings.master` and `settings.tserver` are the flags of yb-master and
+yb-tserver, by name:
+
+```nix
+# nix/role/orders-db/nixos-module.nix, in system.services.orders-db
+idr.yugabytedb.settings = {
+  master.replication_factor = 5;
+  tserver = {
+    ysql_max_connections = 500;
+    ysql_pg_conf_csv = ["log_min_duration_statement=1000"];
+  };
+};
+```
+
+A list is one CSV value, as the flags ending in `_csv` take. A
+[secret](../secrets/README.md#secrets-in-module-options) in place of a value
+or of a list's element stands for its file's content, which never enters
+the Nix store. The module sets the flags of addresses, directories and
+placement, which change only with `lib.mkForce`; it also logs to the
+journal, turns off upstream's call home and turns on YSQL authentication.
+
+A change of `ysql_hba_conf_csv` or `ysql_ident_conf_csv` applies at once,
+after the lines of the clients and one that refuses the superuser
+`yugabyte` over the network. Every other change restarts the nodes in turn.
+
+### Changes and upgrades
+
+The nodes restart one at a time, each once all other nodes are ready, as
+[rolling restarts](../mesh/README.md#health-checks-and-rolling-restarts)
+describe; a node is ready when its tablets are up, YSQL and YCQL answer, and
+its master, if any, leads or follows the leader. Raft moves the leaders away from the node
+that stops. Deploy such changes while all nodes run: a node that stopped
+and left the mesh does not count, and a restart then takes a second replica
+of its tablets away for a while.
+
+A new release, as after `idr-update-packages yugabyte_2026_1` and an update
+of the IDR input, restarts each node's master and tablet server together,
+node by node. New features of the release stay off until you finalize the
+upgrade, once every node runs it; until then, deploying the previous
+release rolls it back.
+
+```console
+# idr-yugabytedb orders-db yb-admin finalize_upgrade
+```
+
+The module does not upgrade YSQL to a new major version of PostgreSQL:
+[upstream's procedure](https://docs.yugabyte.com/stable/manage/ysql-major-upgrade-local/)
+upgrades every master before the first tablet server, and the module
+restarts each node's master and tablet server together.
+
+### Backups
+
+With `backup.schedule`, the node that holds the service's mesh lease
+`backup` dumps the roles into `globals.sql` and each database into a file of
+its name, in a set of the time it started, in `backups/` of its data
+directory. Each node keeps its newest `backup.keep` sets, 7 by default.
+[Backups](../backup/README.md) of the machines' ZFS datasets carry them
+off-site. Only the timer takes a dump; for one on demand, as before an
+upgrade, run `ysql_dump` through `idr-yugabytedb`:
+
+```console
+# idr-yugabytedb orders-db ysql_dump --create --include-yb-metadata -f /p1/orders-db/shop.sql shop
+```
+
+To restore a database, stop its applications and replace it with its file,
+here of the set on `db-2`:
+
+```console
+# ls /p1/orders-db/data/backups/
+2026-12-08T00:00:00Z  2026-12-09T00:00:00Z
+# idr-yugabytedb orders-db ysqlsh -c 'DROP DATABASE shop'
+# idr-yugabytedb orders-db ysqlsh -v ON_ERROR_STOP=1 -f /p1/orders-db/data/backups/2026-12-09T00:00:00Z/shop.sql
+```
+
+For a new cluster, restore `globals.sql` first. The dumps cover YSQL only:
+YCQL's keyspaces are not in them, and snapshots of the data directory
+while a node runs are not consistent. For point-in-time recovery, add a
+snapshot schedule with `yb-admin create_snapshot_schedule`.
+
+### Machines
+
+A master that loses its database but keeps its instance name can rejoin
+a running majority. It becomes ready after it catches up.
+
+Upstream replaces the replicas of a node that stays away for the tablet
+servers' `follower_unavailable_considered_failed_sec`, 15 minutes by
+default, on the other nodes where the placement allows it, or on the node
+that replaces it. Until then each tablet still counts the lost replica:
+after replacing a node, wait until the masters' `/api/v1/health-check` on
+port 7000 lists no `under_replicated_tablets` before a deployment that
+restarts nodes, or each restart takes tablets below a majority.
+
+To retire a tablet server that runs no master, move its tablets away
+first and remove the machine once the move is complete. Its tablet server
+appears as `DEAD` in the masters' list a minute later. Remove it there
+and take its address off the blacklist so that another server can use it.
+
+```console
+# idr-yugabytedb orders-db yb-admin list_all_tablet_servers
+# idr-yugabytedb orders-db yb-admin change_blacklist ADD <address>:9100
+# idr-yugabytedb orders-db yb-admin get_load_move_completion
+# idr-yugabytedb orders-db yb-admin remove_tablet_server <uuid>
+# idr-yugabytedb orders-db yb-admin change_blacklist REMOVE <address>:9100
+```
+
+### Administration
+
+Run `idr-yugabytedb <service> <program> [arguments]` as root on a machine
+of the cluster, with the name of the service in `system.services`. It runs
+the program of the node's release: `yb-admin` with the cluster's masters
+and `yb-ts-cli` with the node's tablet server, in the node's mesh network,
+and `ysqlsh`, `ysql_dump` and `ysql_dumpall` as the superuser `yugabyte`
+over the node's socket.
+
+```console
+# idr-yugabytedb orders-db yb-admin get_universe_config
+# idr-yugabytedb orders-db ysqlsh -c 'SELECT * FROM yb_servers()'
+```
