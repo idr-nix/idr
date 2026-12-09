@@ -23,6 +23,10 @@ In this example, supply `CLOUDFLARE_PROJECT_TOKEN` when running the updater.
 List machines of other projects that use the certificate in its
 `recipientMachines`.
 
+For HTTP-01, set `legoFlags = ["--http" "--http.webroot" "/srv/acme"];`.
+Give the updater write access to the webroot and let the HTTP server
+traverse it. The server can read new challenge tokens under its own user.
+
 ### Issue and update
 
 From the development shell, run:
@@ -32,7 +36,7 @@ idr-update-certs
 ```
 
 The command issues missing certificates. It replaces a certificate when it has
-been in use for at least `renewAfter` days or when its `domains` change.
+been in use for at least `renewAfter` days or when its `domains` or ACME directory change.
 `renewAfter` defaults to 30 days for an ACME certificate and 90 days for a
 certificate authority. For an ACME certificate, set it well below the validity
 that the authority issues. Pass certificate names to update only those
@@ -47,6 +51,24 @@ combined PEM file in the configured SOPS JSON or YAML file. The domains and
 issue date are unencrypted.
 Certificates can share a file; unrelated entries are preserved. Changed files
 are staged in Git for review.
+
+Another ACME authority, such as a private step-ca, issues a certificate
+whose `acmeServer` names its directory; `acmeRoot` is the root of its TLS
+where the system does not trust it. The directory URL is saved
+unencrypted. Configure the [provisioner](../step-ca/README.md#an-authority)
+to issue certificates for longer than the renewal and deployment interval.
+
+```nix
+idr.certs."db-${(lib.importJSON ./meta.json).id}" = {
+  sopsFile = ./certs.enc.json;
+  domains = ["db.internal.example.com"];
+  email = "ops@example.com";
+  acmeServer = "https://ca.example.com/acme/acme/directory";
+  acmeRoot = ./ca-root.crt;
+  legoFlags = ["--dns" "cloudflare"];
+  envRename.CLOUDFLARE_DNS_API_TOKEN = "CLOUDFLARE_PROJECT_TOKEN";
+};
+```
 
 Lego stores its account and certificate state under `$PRJ_DATA_DIR/lego`
 (normally `.data/lego`). Preserve that directory between runs to reuse accounts.

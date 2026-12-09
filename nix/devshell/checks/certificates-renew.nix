@@ -21,7 +21,7 @@ top: {lib, ...}: {
             update = 'direnv exec . env LEGO_PATH="$PWD/.data/custom-acme" idr-update-certs tls-first'
             operator(update)
             operator("test ! -e .data/lego")
-            operator("bash -o pipefail -c " + shlex.quote("find .data/custom-acme/accounts -type f -exec sha256sum {} + | sort > /tmp/account-before.sha256"))
+            operator("bash -o pipefail -c " + shlex.quote("find .data/custom-acme -path '*/accounts/*' -type f -exec sha256sum {} + | sort > /tmp/account-before.sha256"))
             original = decrypt("nix/role/tls/certs.enc.yaml")
 
         def set_issue_age(days):
@@ -47,13 +47,21 @@ top: {lib, ...}: {
             assert renewed["application_token"] == original["application_token"]
             # Read-only checks must not reload startup metadata after renewal.
             operator("sha256sum --check /tmp/account-before.sha256")
-            assert operator("find .data/custom-acme/accounts -name account.json | wc -l").strip() == "1"
+            assert operator("find .data/custom-acme -name account.json | wc -l").strip() == "1"
             operator("git diff --exit-code -- nix/role/tls/certs.enc.yaml")
 
         with subtest("a repeated scheduled update does not rewrite the renewed secrets"):
             operator("direnv exec . sha256sum nix/role/tls/certs.enc.yaml > /tmp/renewed-cert.sha256")
             operator(update)
             operator("sha256sum --check /tmp/renewed-cert.sha256")
+
+        with subtest("a change of issuer replaces a recent certificate"):
+            operator(update.replace("env LEGO_PATH", "env LEGO_SERVER=https://acme.test:14000/dir?new LEGO_PATH"))
+            changed = decrypt("nix/role/tls/certs.enc.yaml")
+            assert changed["tls-first_cert"] != renewed["tls-first_cert"]
+            assert changed["tls-first_acme_server_unencrypted"].endswith("/dir?new")
+            operator(update)
+            renewed = decrypt("nix/role/tls/certs.enc.yaml")
 
         with subtest("save missing domains from the certificate without replacing it"):
             operator(

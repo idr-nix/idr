@@ -1,6 +1,11 @@
 use idr-common.nu [save-atomic]
 use idr-sops.nu [patch]
 
+# The directory that issues a certificate: its own, or Lego'"'"'s.
+def acme-server [cert: record] {
+  $cert.acmeServer? | default ($env.LEGO_SERVER? | default "https://acme-v02.api.letsencrypt.org/directory")
+}
+
 # "due" to issue, "domains" to only save the domains, or "current". A
 # certificate authority is due like a certificate, and made here.
 def cert-state [cert_name: string, cert: record] {
@@ -21,6 +26,9 @@ def cert-state [cert_name: string, cert: record] {
   if $cert.ca {
     return (if ($saved | get -o $"($cert_name)_domains_unencrypted" | default [] | sort) == $declared { "current" } else { "due" })
   }
+  # Older entries came from the environment's directory.
+  let issuer = $saved | get -o $"($cert_name)_acme_server_unencrypted" | default (acme-server {})
+  if $issuer != (acme-server $cert) { return "due" }
   let domains = $saved | get -o $"($cert_name)_domains_unencrypted"
   if $domains != null {
     return (if ($domains | sort) == $declared { "current" } else { "due" })
@@ -111,19 +119,25 @@ def make-authority [cert_name: string, cert: record] {
     $"($cert_name)_ca_cert_unencrypted": $result.cert
     $"($cert_name)_issue_date_unencrypted": (date now | format date "%+")
     $"($cert_name)_domains_unencrypted": $cert.domains
-  } [$"($cert_name)_cert" $"($cert_name)_cert_key" $"($cert_name)_cert_pem"]
+  } [$"($cert_name)_cert" $"($cert_name)_cert_key" $"($cert_name)_cert_pem" $"($cert_name)_acme_server_unencrypted"]
   print $"Certificate authority ($cert_name): made."
 }
 
-def account-exists [email: string] {
-  let server = $env.LEGO_SERVER? | default "https://acme-v02.api.letsencrypt.org/directory"
+# Lego keys accounts by host and certificates by first domain. Separate
+# directories, including two provisioners on the same host.
+def lego-path [server: string] {
+  if $server == "https://acme-v02.api.letsencrypt.org/directory" { return $env.LEGO_PATH }
+  $env.LEGO_PATH | path join "issuers" ($server | hash sha256)
+}
+
+def account-exists [server: string, email: string] {
   # Lego keeps an account under its server's host and port, with "_" for ":".
   # A server given by Lego's short name is not matched: its accounts start serially.
   let authority = $server | parse --regex '^[a-zA-Z][a-zA-Z0-9+.-]*://(?<authority>[^/?#]+)' | get -o authority.0
   if $authority == null {
     return false
   }
-  let account_dir = [$env.LEGO_PATH "accounts" ($authority | str replace --all --regex '[:\\]' "_") $email] | path join
+  let account_dir = [(lego-path $server) "accounts" ($authority | str replace --all --regex '[:\\]' "_") $email] | path join
 
   let account_file_exists = [$account_dir "account.json"] | path join | path exists
   let key_file_exists = [$account_dir $"($email).key"] | path join | path exists
@@ -131,9 +145,11 @@ def account-exists [email: string] {
 }
 
 def issue-cert [cert_name: string, cert: record] {
+  let server = acme-server $cert
   let cert_env = $cert.envRename | items {|k,v| {$k: ($env | get $v)}} | reduce --fold {} {|it acc| $acc | merge $it}
+    | merge (if $cert.acmeRoot? != null {{LEGO_CA_CERTIFICATES: $cert.acmeRoot}} else {{}})
 
-  with-env $cert_env {
+  with-env ($cert_env | upsert LEGO_PATH (lego-path $server)) {
     let flags = $cert.legoFlags ++ (if "--dns" not-in $cert.legoFlags or "--dns.propagation.wait" in $cert.legoFlags {[]} else {[
       "--dns.propagation.wait"
       "180s"
@@ -143,10 +159,12 @@ def issue-cert [cert_name: string, cert: record] {
     # domains: Lego's own renewal window, its merging of the saved
     # certificate's domains and its random delay off a terminal do not apply.
     do --capture-errors {
-      lego run --renew-force --force-cert-domains --no-random-sleep --pem -a -m $cert.email ...($flags) ...($cert.domains | each {|d| ["-d" $d]} | flatten)
+      let webroot = ($env.LEGO_HTTP_WEBROOT? | default "") != "" or ($flags | any {|f| $f == "--http.webroot" or ($f | str starts-with "--http.webroot=")})
+      let lego = if $webroot { $env.IDR_LEGO_WEBROOT } else { "lego" }
+      ^$lego run --server $server --renew-force --force-cert-domains --no-random-sleep --pem -a -m $cert.email ...($flags) ...($cert.domains | each {|d| ["-d" $d]} | flatten)
     }
 
-    {cert_name: $cert_name, cert: $cert}
+    {cert_name: $cert_name, cert: $cert, server: $server, path: $env.LEGO_PATH}
   }
 }
 
@@ -155,15 +173,16 @@ def save-cert [issued: record] {
   let cert = $issued.cert
   let sops_file = $cert.sopsFile
   let first_domain = ($cert.domains | first | str replace --all "*" "_")
-  let cert_value = (open --raw $"($env.LEGO_PATH)/certificates/($first_domain).crt")
-  let cert_key = (open --raw $"($env.LEGO_PATH)/certificates/($first_domain).key")
-  let cert_pem = (open --raw $"($env.LEGO_PATH)/certificates/($first_domain).pem")
+  let cert_value = (open --raw $"($issued.path)/certificates/($first_domain).crt")
+  let cert_key = (open --raw $"($issued.path)/certificates/($first_domain).key")
+  let cert_pem = (open --raw $"($issued.path)/certificates/($first_domain).pem")
 
   save-secrets $sops_file {
     $"($cert_name)_cert": $cert_value
     $"($cert_name)_cert_key": $cert_key
     $"($cert_name)_cert_pem": $cert_pem
     $"($cert_name)_issue_date_unencrypted": (date now | format date "%+")
+    $"($cert_name)_acme_server_unencrypted": $issued.server
     # Unencrypted, so that evaluation can read them.
     $"($cert_name)_domains_unencrypted": $cert.domains
   } [$"($cert_name)_ca_key" $"($cert_name)_ca_cert_unencrypted"]
@@ -209,8 +228,8 @@ def main [...cert_names: string] {
   # Lego has no account-only registration command. Issue one real certificate
   # per ACME account serially, so a missing account is initialized once, then
   # issue the remaining certificates in parallel.
-  let bootstrap_names = ($due_certs | each {|cert| $cert.config.email} | uniq | where {|email| not (account-exists $email)} | each {|email|
-    $due_certs | where {|cert| $cert.config.email == $email} | first | get name
+  let bootstrap_names = ($due_certs | each {|cert| {server: (acme-server $cert.config), email: $cert.config.email}} | uniq | where {|account| not (account-exists $account.server $account.email)} | each {|account|
+    $due_certs | where {|cert| (acme-server $cert.config) == $account.server and $cert.config.email == $account.email} | first | get name
   })
 
   let bootstrap_issued = ($due_certs | where {|cert| $cert.name in $bootstrap_names} | each {|cert| issue-cert $cert.name $cert.config})

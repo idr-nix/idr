@@ -13,7 +13,8 @@ in {
     tls-first = certificate "first.example.test" ./certs.enc.yaml;
     tls-second = certificate "second.example.test" ./certs.enc.yaml;
     tls-third = certificate "third.example.test" ./certs.enc.json;
-    tls-fourth = certificate "fourth.example.test" ./certs.enc.yaml;
+    # As from a private authority, which the fixture's ACME server stands for.
+    tls-fourth = certificate "second.example.test" ./certs.enc.yaml // {acmeServer = "https://acme.test:14000/dir?private";};
     # Made by the updater itself, with no ACME account.
     tls-authority = {
       sopsFile = ./authority.enc.json;

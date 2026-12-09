@@ -1,0 +1,551 @@
+## Valkey
+
+A Valkey service runs `valkey-server` on the [service mesh](../mesh/README.md).
+Applications reach it as mesh peers and log in as users that the service
+declares. With [Sentinel](#replicas-and-failover), the service's instances on
+several machines replicate one primary and fail over by themselves; as a
+[Valkey Cluster](#valkey-cluster), they spread the keys over several primaries.
+
+### A Valkey service
+
+Import `inputs.idr.modules.service.valkey` in a service with a mesh ID. Give
+it a [data directory](../systemd/README.md#data-directories-of-modular-services)
+and declare each application that uses it as a client.
+
+```nix
+# nix/role/orders/nixos-module.nix
+top: {config, lib, pkgs, ...}: let
+  inherit (lib.importJSON ./meta.json) id;
+  roleName = "orders-${id}";
+  cfg = config.idr.roles.${roleName};
+  shopId = (lib.importJSON ../shop/meta.json).id;
+in {
+  key = toString ./nixos-module.nix;
+  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the orders store";
+
+  config = lib.mkIf cfg.enable {
+    disko.devices.zpool.p1.datasets.orders.type = "zfs_fs";
+    # Valkey forks to save its data, which may then need its memory twice.
+    boot.kernel.sysctl."vm.overcommit_memory" = 1;
+
+    system.services.orders = {
+      imports = [top.inputs.idr.modules.service.valkey];
+      idr.mesh.id = id;
+      idr.dataDirs.default = {path = "/p1/orders"; mount = true;};
+      idr.valkey = {
+        settings = {
+          appendonly = true;
+          maxmemory = "4gb";
+          maxmemory-policy = "noeviction";
+        };
+        clients.shop = {
+          meshId = shopId;
+          psk = {sopsFile = ./shop.enc.json; key = "psk";};
+          passwords = [{sopsFile = ./shop.enc.json; key = "password";}];
+        };
+      };
+    };
+  };
+}
+```
+
+```nix
+# nix/machine/db1/configuration.nix
+idr.roles."orders-<id>".enable = true;
+```
+
+Valkey listens on port 6379 in its mesh namespace, and only the shop's
+instances reach it, as the user `shop` with access to every key and command.
+Keep the shop's PSK and password in a SOPS file of their own: the shop's
+machines read it too. The data is in `/p1/orders/data` on the host. Run the
+service on one machine: instances on several machines without Sentinel or a
+cluster would be separate stores behind one name.
+
+### Applications
+
+In the application's role, import the client's module from a machine that
+runs the Valkey service. The application's user, password and address are
+then in `config.idr.valkey-client.<name>`.
+
+```nix
+# nix/role/shop/nixos-module.nix
+top: {config, lib, ...}: let
+  inherit (lib.importJSON ./meta.json) id;
+  roleName = "shop-${id}";
+  cfg = config.idr.roles.${roleName};
+  orders = top.self.nixosConfigurations.db1.config.system.services.orders;
+in {
+  key = toString ./nixos-module.nix;
+  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the shop";
+
+  config = lib.mkIf cfg.enable {
+    system.services.shop = {config, ...}: let
+      valkey = config.idr.valkey-client.shop;
+    in {
+      imports = [
+        top.inputs.idr.modules.service.mesh
+        orders.idr.valkey.clients.shop.module
+      ];
+      idr.mesh.id = id;
+      # ... the shop's process
+      systemd.service.environment = {
+        VALKEY_HOST = valkey.host;
+        VALKEY_PORT = toString valkey.port;
+        VALKEY_USER = valkey.user;
+        VALKEY_PASSWORD_FILE = valkey.password.path;
+      };
+    };
+  };
+}
+```
+
+The module makes `orders` the shop's mesh peer with the same PSK, provides
+the first password on the shop's machines, lets the shop's main unit read
+it and restarts the unit when it changes. Other units of the service read it
+with `valkey.password.group`. The client's name is the application's key in
+`idr.valkey-client`: an application that uses several Valkey services needs
+a different name in each, such as `shop-sessions`.
+
+| `idr.valkey-client.<name>` | Value |
+|---|---|
+| `host` | `<id>.mesh`, the Valkey service's ready instances |
+| `port`, `tlsPort` | The plaintext and TLS ports, or `null` |
+| `sentinel` | With Sentinel, `{port; primaryName;}`, or `null` |
+| `cluster` | Whether the service is a Valkey Cluster |
+| `user` | The client's name |
+| `password` | The first password as a secret, with `path` and `group`, or `null` |
+
+### Settings
+
+`idr.valkey.settings` are [valkey.conf directives](https://github.com/valkey-io/valkey/blob/9.1.4/valkey.conf)
+by name. A value is one argument, a list is one line's arguments, and a list
+of lists is one line each; `null` leaves a directive out, and booleans are
+`yes` and `no`. A secret in place of an argument, written as in
+[`idr.secrets`](../secrets/README.md#secrets-in-module-options), gives its
+file's path to `include` and to directives that end in `-file` or `-dir`,
+and its content otherwise. The module sets the directives that it relies
+on, such as `dir`, `aclfile` and `unixsocket`, and refuses them in
+`settings`. A new value applies to the running server, with `CONFIG SET`. A
+directive added or removed, and one that Valkey reads only at its start,
+such as `databases` or `loadmodule`, restart the server.
+
+A cache keeps no snapshots and evicts the keys that it uses least:
+
+```nix
+# nix/role/sessions/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services.sessions.idr.valkey.settings = {
+  save = "";
+  maxmemory = "2gb";
+  maxmemory-policy = "allkeys-lru";
+};
+```
+
+For TLS on top of the mesh's encryption, give the service a
+[mesh certificate](../mesh/README.md#certificates) and point the TLS
+directives at it. Applications that import a client's module trust it.
+Valkey reads the renewed certificate every 60 seconds.
+
+```nix
+# nix/role/orders/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services.orders = {config, ...}: {
+  idr.mesh.tls = {
+    caSecret = {sopsFile = ./orders-ca.enc.json; key = "passphrase";};
+    certificates.valkey.names = ["${id}.mesh"];
+  };
+  idr.valkey.settings = {
+    tls-port = 6380;
+    tls-cert-file = config.idr.mesh.tls.certificates.valkey.cert;
+    tls-key-file = config.idr.mesh.tls.certificates.valkey.key;
+    tls-auth-clients = "no";
+  };
+};
+```
+
+The application connects to `tlsPort` and verifies the certificate with its
+trust bundle, `/etc/ssl/certs/ca-certificates.crt`. With Sentinel, the
+Sentinels name the primary at its plaintext port, which the mesh encrypts:
+TLS serves only connections made straight to `tlsPort`.
+
+### Users and passwords
+
+A client may by default do what Valkey's own default user may: every key,
+channel and command. `rules` narrow that, as `ACL SETUSER` takes them.
+Sentinel-aware clients check the primary with `ROLE`, which `-@admin` takes
+away:
+
+```nix
+# nix/role/orders/nixos-module.nix, in system.services.orders
+idr.valkey.clients.shop.rules = ["on" "~orders:*" "&orders:*" "+@all" "-@admin" "+role"];
+```
+
+Passwords never enter the store: write a rule with a password as
+`#<sha256 hash>`, or give it in `passwords`. Nobody logs in as Valkey's
+`default` user, unless a client named `default` configures it; with
+`gateways`, it asks for the role alone. A program that is not on the mesh is
+one of `users`, with its rules and passwords.
+
+To change a password, add the new one after the current one and deploy,
+move it to the front and deploy, then remove the old one and deploy. Each
+step works whatever the order in which machines deploy, and the server
+applies passwords and rules without a restart. Connections keep the login
+that they made: close those of a user with `CLIENT KILL USER <name>`.
+
+```nix
+# nix/role/orders/nixos-module.nix, in system.services.orders
+idr.valkey.clients.shop.passwords = [
+  {sopsFile = ./shop.enc.json; key = "password";}
+  {sopsFile = ./shop.enc.json; key = "password-next";}
+];
+```
+
+### Team access
+
+People log in through an [ingress](../envoy/README.md#gateways) by a client
+certificate from [step-ca](../step-ca/README.md), whose URI names their
+groups: Valkey takes `urn:idr:group:analysts` as the user of that name, the
+first such name of a user that it has, for a person in several groups. The
+ingress passes their TLS through, by its server name, to the primary's
+`tls-port`; applications keep the plaintext port on the mesh.
+
+```nix
+# nix/role/orders/nixos-module.nix, in system.services.orders
+idr.valkey = let
+  # Declared in the role's flake-module.nix.
+  certificate = top.config.idr.certs."valkey-${(lib.importJSON ./meta.json).id}";
+in {
+  settings = {
+    tls-port = 6380;
+    tls-cert-file = certificate.cert;
+    tls-key-file = certificate.certKey;
+    # People's certificates, from step-ca; applications have none.
+    tls-ca-cert-file = ./ca-root.crt;
+    tls-auth-clients = "optional";
+    tls-auth-clients-user = "URI";
+  };
+  users."urn:idr:group:analysts".rules = ["on" "~orders:*" "+@read"];
+  gateways.public = ["valkey.example.com"];
+};
+idr.envoy.gateways.public = {
+  id = "b2b2b2b2b2b2";
+  psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
+};
+```
+
+The server's certificate names `valkey.example.com`, as
+[`idr.certs`](../certs/README.md) issues it, also by step-ca. The ingress
+imports the gateway's module, as for any application. A person connects
+with the certificate that step-ca gave them:
+
+```console
+$ valkey-cli --tls --sni valkey.example.com -h valkey.example.com -p 443 \
+    --cert alice.crt --key alice.key --cacert ca-root.crt
+```
+
+### Replicas and failover
+
+Enable Sentinel and the role on three or more machines. Each instance then
+runs a Sentinel beside its server. Give the instances a PSK among themselves
+and the members' own user `idr` a password. The mesh selects the first
+eligible member once. Sentinels remember members by their mesh DNS
+names, so keep each instance name with its data.
+
+```nix
+# nix/role/orders/nixos-module.nix
+top: {config, lib, pkgs, ...}: let
+  inherit (lib.importJSON ./meta.json) id;
+  roleName = "orders-${id}";
+  cfg = config.idr.roles.${roleName};
+  shopId = (lib.importJSON ../shop/meta.json).id;
+in {
+  key = toString ./nixos-module.nix;
+  options.idr.roles.${roleName} = {
+    enable = lib.mkEnableOption "the orders store";
+  };
+
+  config = lib.mkIf cfg.enable {
+    # ... dataset and sysctl as above
+    system.services.orders = {
+      # ... imports, mesh ID, data directory, settings and clients as above
+      # The members' connections to each other: replication and Sentinels.
+      idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk";};
+      idr.valkey.sentinel = {
+        enable = true;
+        voters = 3;
+        monitor.down-after-milliseconds = 5000;
+      };
+      idr.valkey.memberPasswords = [{sopsFile = ./members.enc.json; key = "password";}];
+    };
+  };
+}
+```
+
+```nix
+# nix/machine/db1/configuration.nix
+idr.roles."orders-<id>".enable = true;
+```
+
+Enable the same role on `db2` and `db3`. Where two
+copies of the data suffice, `db3` can be a small machine whose member runs
+the Sentinel alone, with `idr.valkey.sentinel.arbiter = true`: it votes in
+failovers and holds no data. Set `voters` to the number of Sentinels,
+including arbiters, and update it when adding or removing a machine.
+All voters must agree to start the first primary empty. Subsequent
+starts need a majority and at least `monitor.quorum` matching answers.
+Applications find the primary through the Sentinels with a Sentinel-aware
+client, which asks for the primary without a password or as its user:
+
+```nix
+# nix/role/shop/nixos-module.nix, in system.services.shop
+systemd.service.environment = {
+  VALKEY_SENTINEL = "${valkey.host}:${toString valkey.sentinel.port}";
+  VALKEY_PRIMARY_NAME = valkey.sentinel.primaryName;
+  VALKEY_USER = valkey.user;
+  VALKEY_PASSWORD_FILE = valkey.password.path;
+};
+```
+
+The members restart [by turns](../mesh/README.md#health-checks-and-rolling-restarts),
+each once the others are ready, for a deployment and for `systemctl restart`.
+A stopping primary requests a coordinated failover. If no replica
+can take over or the handover times out, it logs the failure and stops. When a
+primary's machine fails instead, the Sentinels promote a replica after
+`down-after-milliseconds` (30 seconds by default). Replication is
+asynchronous: writes that the failed primary acknowledged but had not passed
+on are lost; `min-replicas-to-write` in `settings` bounds that. A server
+that crashes starts again sooner, still as the primary, with what its files
+hold, and its replicas copy that: without `appendonly`, they lose the writes
+since its last snapshot. During a failover, `<id>.mesh` may name no instance
+for a few seconds.
+
+`sentinel.monitor` sets the primary's parameters, such as `quorum` (2 by
+default) and `down-after-milliseconds`, and `sentinel.settings` Sentinel's
+own directives, in the forms of `settings`. A change of either restarts the
+Sentinels, which keep their state.
+
+To add a member, enable the role on another machine: it joins as a replica.
+A member that lost its disk joins in the same way, under a new Sentinel
+identity. A replica that starts without data takes part in failovers only
+once it holds the primary's. Sentinels remember the members and Sentinels that they have seen,
+and need a majority of those for a failover. After disabling the role on a
+machine, or after a member rejoins without its old state, run
+`SENTINEL RESET valkey` on each remaining member, one at a time, about
+30 seconds apart:
+
+```console
+# idr-valkey-cli orders --sentinel SENTINEL RESET valkey
+```
+
+To give a running service without Sentinel its replicas, enable Sentinel on
+its machine, with `initialPrimary`, and on the new ones in one deployment.
+Set `initialPrimary = false;` on the new members for this deployment.
+The running instance becomes the primary with its data. Switch its
+applications to the Sentinels, as above, in the same deployment:
+`<id>.mesh` then names the replicas too, which refuse writes.
+
+### Valkey Cluster
+
+A cluster spreads the keys over shards, each a primary and its replicas,
+and fails over within a shard by itself. It needs three shards or more, as a
+failover needs the votes of a majority of the primaries.
+
+#### Automatic placement
+
+Enable the same role on six VMs with fresh storage. Each VM needs its
+own machine ID. The first six members form three shards, each with a
+primary and one replica. They wait for all six before taking slots.
+
+```nix
+# nix/role/sessions/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services.sessions = {
+  imports = [top.inputs.idr.modules.service.valkey];
+  idr.mesh.id = id;
+  idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk";};
+  idr.dataDirs.default = {path = "/persist/sessions"; mount = "/persist";};
+  idr.valkey = {
+    memberPasswords = [{sopsFile = ./members.enc.json; key = "password";}];
+    cluster = {
+      enable = true;
+      replicasPerShard = 1;
+    };
+  };
+};
+```
+
+Keep `replicasPerShard` fixed. Each shard needs that many replicas plus
+its primary, all on distinct machines. The mesh keeps assignments by
+persistent instance name in `valkey-shards`. To replace a member, stop
+the original and move its data directory, including `instance-name.json`,
+to the replacement. A fresh instance gets a new place.
+
+For each additional shard, start another complete group of VMs. With
+one replica per shard, the seventh VM waits for the eighth. The new
+pair joins empty. Once all members agree on the slot map and replication
+is healthy, the holder of the `valkey-rebalance` mesh lease moves slots
+to the new shard using Valkey's atomic slot migration. It moves one range
+at a time and checks the cluster again before continuing. A restart or
+failover alone does not start a rebalance.
+
+For custom slot weights, set `idr.valkey.cluster.rebalance = false;`
+before adding shards and use the rebalance command below. Wait until
+automatic transfers finish before moving slots by hand or retiring a shard.
+Once the new shard appears in `valkey-shards`, its `rebalance` field is
+present only while transfers are pending. Check from a member host:
+
+```console
+# nsenter --target "$(systemctl show -P MainPID sessions.service)" --mount cat /run/idr-mesh/shared/<id>/valkey-shards.json
+```
+
+#### Explicit placement
+
+To choose the shards and preferred primaries yourself, set `shards`,
+`shard` and `primary` on the members. Keep each shard's members on
+different machines and spread the preferred primaries so that losing
+one machine leaves a majority.
+
+```nix
+# nix/role/sessions/nixos-module.nix
+top: {config, lib, ...}: let
+  inherit (lib.importJSON ./meta.json) id;
+  roleName = "sessions-${id}";
+  cfg = config.idr.roles.${roleName};
+  member = shard: primary: {
+    imports = [top.inputs.idr.modules.service.valkey];
+    idr.mesh.id = id;
+    # The members' connections to each other: replication and the cluster bus.
+    idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk";};
+    idr.dataDirs.default = {path = "/p1/sessions-${shard}"; mount = true;};
+    idr.valkey = {
+      # ... settings and clients as above
+      memberPasswords = [{sopsFile = ./members.enc.json; key = "password";}];
+      cluster = {
+        enable = true;
+        shards = {a = 2; b = 2; c = 2;};
+        inherit shard primary;
+      };
+    };
+  };
+in {
+  key = toString ./nixos-module.nix;
+  options.idr.roles.${roleName} = {
+    enable = lib.mkEnableOption "the sessions store";
+    shards = lib.mkOption {
+      type = lib.types.attrsOf lib.types.bool;
+      description = "This machine's shards, and whether it is their preferred primary.";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    # ... a dataset for each shard, and the sysctl, as above
+    system.services = lib.mapAttrs' (shard: primary: lib.nameValuePair "sessions-${shard}" (member shard primary)) cfg.shards;
+  };
+}
+```
+
+```nix
+# nix/machine/db1/configuration.nix
+idr.roles."sessions-<id>" = {enable = true; shards = {a = true; c = false;};};
+```
+
+Give `db2` the shards `{b = true; a = false;}` and `db3` `{c = true; b = false;}`.
+Set `cluster.shards` to the number of members of each shard, including
+its primary. Formation waits for all declared members and one preferred
+primary per shard. Each primary takes an even share of the 16384 slots
+in shard name order, and the shard's other members replicate it.
+
+#### Operating a cluster
+
+Valkey keeps the cluster's state in `nodes.conf` beside the data.
+The members restart by turns, and a stopping
+primary hands its shard to a replica in sync. When a primary's machine fails,
+a replica takes over after `cluster-node-timeout` (15 seconds by default).
+A preferred primary takes its role back at its start and at a reload, once it
+is in sync. A member that lost its data joins again as a replica, under a new
+node ID, and the members forget the former one.
+
+Applications connect with a cluster client, from `host` and `port`, and
+follow its redirects to the members' mesh addresses:
+
+```nix
+# nix/role/shop/nixos-module.nix, in system.services.shop
+systemd.service.environment.VALKEY_CLUSTER = "${valkey.host}:${toString valkey.port}";
+```
+
+`idr-valkey-cli <service> --cluster ...` runs [valkey-cli's cluster
+manager](https://valkey.io/topics/cluster-tutorial/) in the service's
+workload as the members' user, for changes of the shards:
+
+```console
+# idr-valkey-cli sessions-a --cluster check <id>.mesh:6379
+```
+
+- With explicit placement, add a shard to `shards` with its members and
+  deploy. With explicit placement or automatic transfers disabled, move
+  slots to the new shard with
+  `--cluster rebalance <id>.mesh:6379
+  --cluster-use-empty-masters --cluster-use-atomic-slot-migration`.
+- To remove a shard, move its slots away with the same command and
+  `--cluster-weight <node ID>=0`; its members then replicate other shards.
+  Stop the retired members and remove them from the deployment. With
+  explicit placement also remove the shard from `shards`. Forget the
+  retired nodes with
+  `--cluster call <id>.mesh:6379 CLUSTER FORGET <node ID>`.
+- When every member of a shard lost its data, restore their data directories
+  from snapshots, or give its slots to the other primaries, without its
+  keys, with `--cluster fix <id>.mesh:6379`.
+- `--cluster import <id>.mesh:6379 --cluster-from <host>:<port>
+  --cluster-copy` copies the keys of another Valkey server into the cluster.
+
+### Data and backups
+
+The service keeps its data and, with Sentinel or a cluster, their state in
+its data directory. On a machine that resets its root at boot, set
+`idr.dataDirs.default` to preserve them. Sentinel deployments and clusters
+need this even for a cache. Valkey's defaults apply: snapshots at its save points, no
+append-only file. Choose `appendonly` before the first start. To change
+it on a running service, pause writes and back up the data first. To
+enable it, run `CONFIG SET appendonly yes` and wait for the initial rewrite
+to finish successfully in `INFO persistence` before deploying the setting.
+To disable it, run `SAVE`, stop the service and move the append-only
+directory aside before deploying. Keep writes paused until the deployment
+finishes and verify the data before resuming.
+
+Valkey saves a snapshot as it stops, and systemd kills it after two
+minutes. Give a large data set without an append-only file more time with
+`systemd.service.serviceConfig.TimeoutStopSec` in the service.
+
+[Backups](../backup/README.md) are ZFS snapshots of the dataset that holds
+the data directory. Valkey loads the files of a snapshot as after a crash.
+Exclude a cache's dataset with `syncoid:sync=false`.
+
+To restore a service without Sentinel, stop it, delete `dump.rdb` and
+`appendonlydir` in `/p1/orders/data/`, copy those of
+`/p1/orders/.zfs/snapshot/<snapshot>/data/` there with `cp -a`, which keeps
+their owner, and start it. With Sentinel, restore on the primary, the
+member on which `idr-valkey-cli orders ROLE` answers `master`: stop the
+replicas, then the primary, restore its files, start it, and then the
+replicas, which copy its data.
+
+### Administration
+
+Install `idr-valkey-cli` in the role:
+
+```nix
+# nix/role/orders/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+environment.systemPackages = [top.inputs.idr.packages.${pkgs.stdenv.hostPlatform.system}.idr-valkey-cli];
+```
+
+On a machine that runs the service, `idr-valkey-cli <service> ...` runs
+`valkey-cli` as root with the given arguments, as the service's local
+administrator; `--sentinel` connects to its Sentinel instead:
+
+```console
+# idr-valkey-cli orders INFO replication
+# idr-valkey-cli orders --sentinel SENTINEL PRIMARY valkey
+# idr-valkey-cli orders --sentinel SENTINEL FAILOVER valkey COORDINATED
+```
+
+The last moves the primary to a replica without losing writes. A new
+package of the same Valkey series restarts the members by turns; for a new
+series, follow Valkey's upgrade notes, as a newer server's files do not load
+in an older one. An instance is ready once it has loaded its data and, as a
+replica, follows its primary.

@@ -47,6 +47,8 @@
 - [PostgreSQL](./nix/postgresql/README.md)
 - [RabbitMQ](./nix/rabbitmq/README.md)
 - [Kafka](./nix/kafka/README.md)
+- [step-ca](./nix/step-ca/README.md)
+- [Valkey](./nix/valkey/README.md)
 - [Monitoring](./docs/monitoring.md)
   - [Telemetry](./nix/telemetry/README.md)
   - [Alloy collector](./nix/alloy/README.md)

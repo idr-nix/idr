@@ -92,6 +92,21 @@ in {
           default = null;
           description = "ACME account contact email; required unless `ca` is set.";
         };
+        acmeServer = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          example = "https://ca.example.com/acme/acme/directory";
+          description = ''
+            The directory of the ACME authority that issues the certificate,
+            such as a private one's; null for Let's Encrypt, or `LEGO_SERVER`
+            where the calling environment sets it.
+          '';
+        };
+        acmeRoot = lib.mkOption {
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+          description = "The root certificate of `acmeServer`'s TLS, where the system does not trust it.";
+        };
         legoFlags = lib.mkOption {
           type = lib.types.listOf lib.types.str;
           default = [];

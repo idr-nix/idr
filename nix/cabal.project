@@ -19,3 +19,4 @@ packages:
   telemetry/follow
   coturn/supervisor
   oidc-tokens/login
+  valkey/programs

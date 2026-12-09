@@ -28,7 +28,7 @@ top: {lib, ...}: {
             assert "tls-second_cert" not in first and "tls-fourth_cert" not in first
             assert "tls-third_cert" not in decrypt("nix/role/tls/certs.enc.json")
             assert operator("git show :nix/role/tls/certs.enc.yaml").strip() == operator("cat nix/role/tls/certs.enc.yaml").strip()
-            operator("find .data/lego/accounts -type f -exec sha256sum {} + | sort > /tmp/account-before.sha256")
+            operator("find .data/lego -path '*/accounts/*' -type f -exec sha256sum {} + | sort > /tmp/account-before.sha256")
 
         with subtest("issue all remaining certificates into shared YAML and separate JSON files"):
             operator("direnv exec . idr-update-certs")
@@ -37,12 +37,15 @@ top: {lib, ...}: {
             assert both["tls-first_cert"] == first["tls-first_cert"]
             assert "BEGIN CERTIFICATE" in both["tls-second_cert"]
             assert "BEGIN CERTIFICATE" in both["tls-fourth_cert"]
+            assert both["tls-fourth_acme_server_unencrypted"].endswith("/dir?private")
+            assert both["tls-fourth_cert"] != both["tls-second_cert"]
             assert "BEGIN CERTIFICATE" in decrypt("nix/role/tls/certs.enc.json")["tls-third_cert"]
             # Evaluation reads the domains without decrypting the file.
             assert json.loads(operator("cat nix/role/tls/certs.enc.json"))["tls-third_domains_unencrypted"] == ["third.example.test"]
             assert both["tls-second_domains_unencrypted"] == ["second.example.test"]
             operator("sha256sum --check /tmp/account-before.sha256")
-            assert operator("find .data/lego/accounts -name account.json | wc -l").strip() == "1"
+            assert operator("find .data/lego -name account.json | wc -l").strip() == "2"
+            assert not operator("find .data/lego -type f \\( -name '*.key' -o -name '*.pem' \\) -perm /077 -print")
             operator("git diff --exit-code -- nix/role/tls/certs.enc.yaml nix/role/tls/certs.enc.json")
             operator("git ls-files --error-unmatch nix/role/tls/certs.enc.yaml nix/role/tls/certs.enc.json")
 

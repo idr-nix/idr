@@ -44,9 +44,6 @@ in {
     systemd.tmpfiles.rules = ["d /var/lib/acme-http 0755 operator users -"];
     services.nginx = {
       enable = true;
-      # Lego inherits the updater's private umask; serve challenges as their owner.
-      user = "operator";
-      group = "operator";
       virtualHosts.acme-challenges = {
         listen = [
           {
