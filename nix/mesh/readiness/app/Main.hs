@@ -4,7 +4,7 @@
 module Main (main) where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (concurrently_, mapConcurrently_, race_)
+import Control.Concurrent.Async (concurrently_, mapConcurrently_, race, race_)
 import Control.Concurrent.STM
 import Control.Exception (bracket, finally, mask, onException)
 import Control.Monad (forever, unless, void, when)
@@ -37,6 +37,7 @@ import System.Posix.Process (executeFile)
 import System.Posix.Signals (sigKILL, signalProcessGroup)
 import System.Process (CreateProcess (..), StdStream (NoStream), createProcess, getPid, proc, waitForProcess)
 import System.Timeout (timeout)
+import Text.Read (readMaybe)
 
 foreign import ccall safe "idr_readiness_start" startMonitor :: CString -> CString -> CString -> IO CInt
 
@@ -174,14 +175,22 @@ launch config report program args = do
 
 -- This can run as the last ExecStartPost, including for notify services. The
 -- actual main program is already running, and its monitor checks this same
--- invocation without waiting for systemd's start job to finish.
+-- invocation without waiting for systemd's start job to finish. systemd waits
+-- for this command also when the main program exits meanwhile, so the wait
+-- ends with a failure then; without a start timeout it would last forever.
 waitReady :: FilePath -> IO ()
 waitReady file = do
   invocation <- invocationId
   let attempt = do
         ready <- fromMaybe False . fmap Report.ready <$> Report.readReport file invocation
         unless ready (threadDelay 200000 >> attempt)
-  attempt
+  lookupEnv "MAINPID" >>= \case
+    Nothing -> attempt
+    Just value -> do
+      pid <- maybe (die ("Invalid MAINPID " ++ value)) pure (readMaybe value)
+      let open = fromIntegral <$> throwErrnoIfMinus1 "pidfd_open main process" (pidfdOpen pid 0)
+      outcome <- bracket open closeFd (\fd -> race (threadWaitRead fd) attempt)
+      either (const (die "The main process exited before the workload became ready.")) pure outcome
 
 main :: IO ()
 main =
