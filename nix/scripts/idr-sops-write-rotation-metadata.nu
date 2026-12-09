@@ -1,5 +1,5 @@
 use idr-common.nu [save-atomic]
-use idr-sops.nu [decrypt-if-accessible]
+use idr-sops.nu [patch]
 
 def main [] {
   if not ($env.PRJ_ROOT | path exists) or (ls --directory --long $env.PRJ_ROOT | first | get readonly) {
@@ -33,26 +33,10 @@ def main [] {
         }
 
         if ($columns | any $need_rotation_metadata) or ($columns != ($columns | sort)) {
-          let decrypted = decrypt-if-accessible $file
-          if $decrypted == null {
+          let metadata = $columns | where $need_rotation_metadata | reduce --fold {} {|col, added| $added | insert $"($col)@_unencrypted" $rotation}
+          if not (patch $file $metadata --sort) {
             return $file
           }
-          let secrets = $decrypted | if ($file | str ends-with ".yaml") {
-            from yaml
-          } else {
-            from json
-          }
-
-          let encrypted = ($secrets
-            | transpose key value
-            | append ($columns | where $need_rotation_metadata | each {|col| {key: $"($col)@_unencrypted", value: $rotation}})
-            | sort-by key
-            | transpose -rd
-            | if ($file | str ends-with ".yaml") {to yaml} else {to json}
-            | sops encrypt --filename-override $file
-          )
-
-          $encrypted | save-atomic $file
         }
       }
       null
