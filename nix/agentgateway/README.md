@@ -523,7 +523,9 @@ IDR applies changes without stopping the service.
   the old process ends its connections and exits first. The service cannot
   answer requests until the new process is ready.
   When a deployment changes `threadPerCore` in either direction, the old
-  process also ends its connections and exits before the new one starts.
+  process also ends its connections and exits before the new one starts,
+  which waits up to 70 seconds until the connections that the old one closed
+  release its ports.
 
 ### Monitoring
 

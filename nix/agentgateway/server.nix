@@ -509,9 +509,10 @@ in {
         TimeoutStopSec = cfg.drainOnStop + 30;
         # A start or reload waits for a new process to be ready, where
         # processes do not overlap after the serving one ended its
-        # connections, and for it to apply the configuration; a reload that
+        # connections and, for one of the other kind, up to 70 seconds for
+        # its ports, and for it to apply the configuration; a reload that
         # fails waits as long again for the previous one.
-        TimeoutStartSec = 2 * cfg.drainOnStop + 240;
+        TimeoutStartSec = 2 * (cfg.drainOnStop + 70) + 240;
         AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
         CapabilityBoundingSet = ["CAP_NET_BIND_SERVICE"];
       };

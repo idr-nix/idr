@@ -27,6 +27,7 @@ executable idr-agentgateway-supervisor
 
   other-modules:
     IDR.Agentgateway.Supervisor.Commands
+    IDR.Agentgateway.Supervisor.Ports
     IDR.Agentgateway.Supervisor.Run
     IDR.Agentgateway.Supervisor.Runtime
     IDR.Agentgateway.Supervisor.Socket
