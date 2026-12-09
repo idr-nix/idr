@@ -22,6 +22,9 @@ top: {lib, ...}: {
         ];
 
         idr.test.direnv.offline = true;
+        # The archive takes the project's .data without the builds that shell
+        # entry would start, which write there until they finish.
+        defaults.environment.variables.IDR_NO_BACKGROUND_BUILDS = "1";
         name = "rotate-keys-deploy";
         globalTimeout = lib.mkForce (45 * 60);
 
