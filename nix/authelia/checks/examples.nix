@@ -1,11 +1,23 @@
 # The README's Authelia configurations, with the deployment's secrets given
 # by the caller: `secret name` returns a secret reference or source.
-{secret}: {
-  # One instance, its users from a file, its state in SQLite.
+{secret}: let
+  user = name: groups: {
+    displayname = name;
+    email = "${name}@example.test";
+    inherit groups;
+    password = secret "${name}-hash";
+  };
+  users = {
+    alice = user "alice" ["admins"];
+    bob = user "bob" ["staff"];
+    carol = user "carol" [];
+  };
+in {
+  # One instance, its users declared one by one, its state in SQLite.
   file = {
     idr.authelia = {
       secrets."storage.encryption_key" = secret "storage-key";
-      usersFile = secret "users";
+      inherit users;
       settings = {
         session.cookies = [
           {
@@ -107,7 +119,7 @@
         "storage.encryption_key" = secret "storage-key";
         "identity_providers.oidc.hmac_secret" = secret "oidc-hmac";
       };
-      usersFile = secret "users";
+      inherit users;
       settings = {
         session.cookies = [
           {
@@ -171,7 +183,7 @@
         "session.secret" = secret "session-secret";
         "session.redis.password" = secret "redis-password";
       };
-      usersFile = secret "users";
+      inherit users;
       settings = {
         session = {
           cookies = [

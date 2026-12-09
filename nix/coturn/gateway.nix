@@ -25,7 +25,13 @@ top: {
   item = types.oneOf [types.int types.str secretType];
   value = types.either (types.oneOf [types.bool item]) (types.listOf item);
 
-  settings = cfg.settings;
+  # With userdbPassword, the PostgreSQL connection string is a secret that
+  # a generator makes at run time.
+  settings =
+    cfg.settings
+    // lib.optionalAttrs (cfg.userdbPassword != null) {
+      psql-userdb = config.idr.secrets.coturn-psql-userdb;
+    };
   get = key: default: settings.${key} or default;
   set = key: (settings.${key} or false) == true;
   # Settings whose value is a file, which a secret gives as its path.
@@ -392,6 +398,16 @@ in {
       '';
     };
 
+    userdbPassword = mkOption {
+      type = types.nullOr top.idr-lib.types.secret;
+      default = null;
+      description = ''
+        Password of the PostgreSQL user that `settings.psql-userdb` connects
+        as, given there as `keyword=value` pairs without the password. The
+        gateway adds it at run time.
+      '';
+    };
+
     database = mkOption {
       type = types.nullOr (types.submodule {
         options = {
@@ -505,6 +521,10 @@ in {
 
   config = {
     assertions = [
+      {
+        assertion = cfg.userdbPassword == null || (lib.isString (cfg.settings.psql-userdb or null) && !lib.hasInfix "://" cfg.settings.psql-userdb);
+        message = "idr.coturn.userdbPassword needs settings.psql-userdb as keyword=value pairs.";
+      }
       {
         assertion = refused == [];
         message = "idr.coturn.settings must not set ${lib.concatStringsSep ", " refused}: the gateway sets them itself, or does not support them.";
@@ -680,7 +700,18 @@ in {
     # A deployment reloads the gateway itself when a SOPS secret that it uses
     # changes, and so fails when it cannot apply it.
     idr.secrets-reloads = lib.unique (map (secret: secret.reloadTarget) references);
-    idr.secrets-used = references;
+    idr.secrets-used = references ++ lib.optional (cfg.userdbPassword != null) cfg.userdbPassword;
+    # libpq takes a quoted value, in which `\` and `'` are escaped. A line
+    # end of the password's file is no part of it, as of the other secrets.
+    idr.secrets = lib.mkIf (cfg.userdbPassword != null) {
+      coturn-psql-userdb = {
+        secrets.PASSWORD = cfg.userdbPassword;
+        exec = pkgs.writers.writeNu "coturn-psql-userdb" ''
+          let password = $env.PASSWORD | str trim --right --char "\n" | str trim --right --char "\r" | str replace --all '\' '\\' | str replace --all "'" "\\'"
+          ${builtins.toJSON (cfg.settings.psql-userdb or "")} + " password='" + $password + "'"
+        '';
+      };
+    };
 
     process.argv = [supervisor "run" directory];
 

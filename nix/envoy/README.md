@@ -127,7 +127,9 @@ The application can use plain HTTP to reach the egress even when the egress
 uses HTTPS to reach the upstream host. The egress role gives Envoy
 [internet access](../mesh/README.md#internet-access) and defines the listeners,
 without publishing them. The egress opens the listener ports listed in the
-workload's `egress.listeners` for that gateway.
+workload's `egress.listeners` for that gateway. A listener also carries
+other TCP protocols, with a chain of Envoy's `tcp_proxy`, as for
+[Authelia's LDAP](../authelia/README.md#ldap).
 
 Applications sharing a listener can each declare several chains, matched by
 `filter_chain_match`. A chain the workload defines in its gateway entry's

@@ -22,23 +22,12 @@ pkgs.runCommand "authelia-test-fixtures" {nativeBuildInputs = [pkgs.openssl pkgs
   digest() {
     authelia crypto hash generate "$1" --password "$2" | sed -n 's/^Digest: //p'
   }
-  user() {
-    printf '  %s:\n    displayname: %s\n    email: %s@example.test\n    groups: [%s]\n    password: "%s"\n' \
-      "$1" "$1" "$1" "$2" "$(digest argon2 "$3")"
-  }
-  {
-    echo users:
-    user alice admins alice-password
-    user bob staff bob-password
-    user carol "" carol-password
-  } > users.yml
-  # After a deployment that changes bob's password.
-  {
-    echo users:
-    user alice admins alice-password
-    user bob staff bob-new-password
-    user carol "" carol-password
-  } > users-rotated.yml
+  # The users' password hashes, and bob's after a deployment that changes
+  # it.
+  for user in alice bob carol; do
+    digest argon2 "$user-password" | tr -d '\n' > "$user-hash"
+  done
+  digest argon2 bob-new-password | tr -d '\n' > bob-hash-rotated
 
   printf 'synthetic-storage-key-0123456789abcdef' > storage-key
   printf 'synthetic-storage-key-rotated-0123456789' > storage-key-rotated

@@ -102,6 +102,21 @@ top: {lib, ...}: {
         };
       };
     });
+    userdb = settings:
+      (evaluate {
+        turn = gateway {
+          inherit settings;
+          userdbPassword = secret "postgres";
+        };
+      })
+      .system
+      .services
+      .turn;
+    withPassword = userdb {
+      realm = "turn.example.com";
+      lt-cred-mech = true;
+      psql-userdb = "host=db.example.com dbname=coturn user=coturn";
+    };
     data = builtins.fromJSON (builtins.unsafeDiscardStringContext turn.configData."coturn.json".text);
     # Without a credential mechanism, coturn would relay for anyone.
     open = failed (evaluate {turn = gateway {};});
@@ -177,6 +192,8 @@ top: {lib, ...}: {
         }
       ]) "Database users reach the supervisor by their secret's name.";
     assert lib.assertMsg (lib.hasInfix "/run/secrets/alice" turn.configData.secrets.text) "Root copies the secrets of the database.";
+    assert lib.assertMsg (lib.hasInfix "/svc-turn--coturn-psql-userdb " withPassword.configData.secrets.text && !lib.hasInfix "db.example.com" withPassword.configData."coturn.json".text) "With userdbPassword, the machine generates the PostgreSQL connection string as a secret.";
+    assert lib.assertMsg (lib.any (entry: !entry.assertion && lib.hasInfix "userdbPassword needs" entry.message) (userdb {realm = "turn.example.com";}).assertions) "userdbPassword needs settings.psql-userdb.";
     assert lib.assertMsg (lib.any (lib.hasInfix "relays for anyone") open) "The module refuses a gateway without a credential mechanism: ${builtins.toJSON open}";
     assert lib.assertMsg (lib.all (fragment: lib.any (lib.hasInfix fragment) tokens) ["oauth needs lt-cred-mech" "prometheus-path"]) "The module refuses oauth without lt-cred-mech, and another Prometheus path: ${builtins.toJSON tokens}";
     assert lib.assertMsg (lib.all (fragment: lib.any (lib.hasInfix fragment) refusing) ["relay-ip, external-ip" "checks only TURN REST API credentials" "relayTo needs relay = \"mesh\"" "must be a peer"]) "The module refuses settings that it owns, users with use-auth-secret, and relayTo without mesh mode or peers: ${builtins.toJSON refusing}";

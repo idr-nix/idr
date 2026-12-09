@@ -27,6 +27,24 @@ top: {
   state = "/var/lib/${instance}";
   credentials = "/run/credentials/${unit}.service";
 
+  # The users file: given whole, or written on the machine from the users,
+  # with each password hash in place of its placeholder.
+  usersSecret =
+    if cfg.usersFile != null
+    then cfg.usersFile
+    else if cfg.users != {}
+    then config.idr.secrets.authelia-users
+    else null;
+  hashes = lib.imap0 (index: name: {
+    inherit name;
+    variable = "PASSWORD_${toString index}";
+  }) (lib.attrNames cfg.users);
+  usersSkeleton = pkgs.writeText "${instance}-users.json" (builtins.toJSON {
+    users = lib.listToAttrs (map (hash:
+      lib.nameValuePair hash.name (cfg.users.${hash.name} // {password = "@IDR_${hash.variable}@";}))
+    hashes);
+  });
+
   # Settings that Authelia takes from a file named by an environment
   # variable, `AUTHELIA_<KEY>_FILE`: those of Authelia 4.39 whose key ends in
   # key, secret, password, token or certificate_chain, outside lists.
@@ -131,7 +149,7 @@ top: {
     // lib.optionalAttrs (!(lib.any (notifier: defined ["notifier" notifier]) ["filesystem" "smtp"])) {
       notifier.filesystem.filename = "${state}/notification.txt";
     }
-    // lib.optionalAttrs (cfg.usersFile != null) {
+    // lib.optionalAttrs (usersSecret != null) {
       authentication_backend = {
         file.path = "${credentials}/authelia-users";
         # Authelia cannot write the file, which the deployment gives.
@@ -200,7 +218,7 @@ top: {
   scalarSecrets = cfg.secrets // scalarReferences;
   loaded =
     lib.mapAttrs' (key: secret: lib.nameValuePair (credentialOf key) secret) scalarSecrets
-    // lib.optionalAttrs (cfg.usersFile != null) {authelia-users = cfg.usersFile;}
+    // lib.optionalAttrs (usersSecret != null) {authelia-users = usersSecret;}
     // lib.listToAttrs (map (secret: lib.nameValuePair (referenceCredential secret) secret) references);
   restarts = lib.unique (map (secret: secret.restartTarget) (lib.attrValues loaded));
 
@@ -441,12 +459,37 @@ in {
         a dedicated virtual host.
       '';
     };
+    users = mkOption {
+      type = types.attrsOf (types.submodule {
+        freeformType = (pkgs.formats.json {}).type;
+        options.password = mkOption {
+          type = top.idr-lib.types.secret;
+          description = "The user's password hash, as `authelia crypto hash generate` prints it.";
+        };
+      });
+      default = {};
+      example = lib.literalExpression ''
+        {
+          alice = {
+            displayname = "Alice";
+            email = "alice@example.com";
+            groups = ["admins"];
+            password = {sopsFile = ./authelia.enc.json; key = "alice";};
+          };
+        }
+      '';
+      description = ''
+        Users by name, in the format of Authelia's users file, with each
+        password hash as a secret. The machine writes the file, which Authelia
+        reads as `usersFile`.
+      '';
+    };
     usersFile = mkOption {
       type = types.nullOr top.idr-lib.types.secret;
       default = null;
       description = ''
         Authelia's file of users and password hashes, in its YAML format, as a
-        secret reference or source. Authelia reads it as
+        secret reference or source, in place of `users`. Authelia reads it as
         `authentication_backend.file.path` and cannot change it, so users can
         neither reset nor change their passwords. A change restarts Authelia.
       '';
@@ -485,12 +528,16 @@ in {
           message = "idr.authelia.settings of service ${unit}: the trace log level can expose sensitive values.";
         }
         {
-          assertion = cfg.usersFile == null || !(defined ["authentication_backend" "file" "path"] || defined ["authentication_backend" "ldap"]);
-          message = "idr.authelia.usersFile of service ${unit} sets authentication_backend.file.path; leave it and authentication_backend.ldap out of the settings.";
+          assertion = cfg.users == {} || cfg.usersFile == null;
+          message = "idr.authelia of service ${unit} takes users or usersFile, not both.";
         }
         {
-          assertion = cfg.usersFile == null || lib.all (path: at path cfg.settings != false) [["authentication_backend" "password_reset" "disable"] ["authentication_backend" "password_change" "disable"]];
-          message = "idr.authelia.usersFile of service ${unit} is read-only, so authentication_backend.password_reset and password_change must stay disabled.";
+          assertion = usersSecret == null || !(defined ["authentication_backend" "file" "path"] || defined ["authentication_backend" "ldap"]);
+          message = "idr.authelia.users or usersFile of service ${unit} sets authentication_backend.file.path; leave it and authentication_backend.ldap out of the settings.";
+        }
+        {
+          assertion = usersSecret == null || lib.all (path: at path cfg.settings != false) [["authentication_backend" "password_reset" "disable"] ["authentication_backend" "password_change" "disable"]];
+          message = "idr.authelia.users or usersFile of service ${unit} is read-only, so authentication_backend.password_reset and password_change must stay disabled.";
         }
         {
           assertion = cookieProblems == [];
@@ -529,7 +576,22 @@ in {
         }
       ];
 
-    idr.secrets-used = lib.attrValues loaded;
+    idr.secrets-used = lib.attrValues loaded ++ map (user: user.password) (lib.attrValues cfg.users);
+    idr.secrets = lib.mkIf (cfg.users != {} && cfg.usersFile == null) {
+      authelia-users = {
+        secrets = lib.listToAttrs (map (hash: lib.nameValuePair hash.variable cfg.users.${hash.name}.password) hashes);
+        # JSON is YAML. Trailing newlines of a hash are dropped, as of
+        # Authelia's other secrets.
+        exec = pkgs.writers.writeNu "${instance}-users" ''
+          mut text = open --raw ${usersSkeleton}
+          for variable in ${builtins.toJSON (map (hash: hash.variable) hashes)} {
+            let hash = $env | get $variable | str trim --right --char "\n" | to json
+            $text = $text | str replace $'"@IDR_($variable)@"' $hash
+          }
+          $text
+        '';
+      };
+    };
     # Authelia reads its credentials when it starts, so a changed secret
     # restarts it.
     idr.secrets-restarts = restarts;

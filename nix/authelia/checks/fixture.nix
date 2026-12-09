@@ -229,7 +229,6 @@ in {
     examples = import ./examples.nix {
       secret = name:
         file ({
-            users = "users.yml";
             oidc-jwk = "oidc-jwk.pem";
             agentgateway-client-digest = "agentgateway-client-digest";
           }

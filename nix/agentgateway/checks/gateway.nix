@@ -17,9 +17,9 @@ top: {lib, ...}: {
     rotatedKey = "public-test-provider-key-rotated";
     # A key of the provider that an application brings itself.
     ownKey = "public-test-application-key";
-    # The UI's user `admin` with the password `public-test-ui`, as htpasswd
-    # writes it.
-    uiUsers = "admin:$2y$05$uxEMxDh5eEFu/tXNoU4ASuddnUM0L9Bp4ZRZwRRD3nGTy0lYdRsg.\n";
+    # The hash of the password `public-test-ui` of the UI's user `admin`, as
+    # htpasswd writes it.
+    uiHash = "$2y$05$uxEMxDh5eEFu/tXNoU4ASuddnUM0L9Bp4ZRZwRRD3nGTy0lYdRsg.\n";
     # A CA and the stand-in provider's certificate, made for this test only.
     pki = pkgsLinux.runCommand "agentgateway-pki" {nativeBuildInputs = [pkgsLinux.openssl];} ''
       mkdir $out
@@ -285,11 +285,12 @@ top: {lib, ...}: {
                   }
                 ];
                 # The UI, for those who have its password.
+                htpasswd.ui.users.admin = meshFixture.secret "ui-admin";
                 ui = {
                   gateways = ["ui"];
                   policies.basicAuth = {
                     mode = "strict";
-                    htpasswd.file = meshFixture.secret "ui-users";
+                    htpasswd.file = config.idr.agentgateway-server.htpasswd.ui.file;
                   };
                 };
               };
@@ -301,7 +302,7 @@ top: {lib, ...}: {
               "C /run/mesh-test-secrets/gateway-ca 0400 root root - ${pkgsLinux.writeText "gateway-ca" "public-test-gateway-ca"}"
               "C /run/mesh-test-secrets/provider-key 0400 root root - ${pkgsLinux.writeText "provider-key" providerKey}"
               "C /run/mesh-test-secrets/not-a-certificate 0400 root root - ${pkgsLinux.writeText "not-a-certificate" "none"}"
-              "C /run/mesh-test-secrets/ui-users 0400 root root - ${pkgsLinux.writeText "ui-users" uiUsers}"
+              "C /run/mesh-test-secrets/ui-admin 0400 root root - ${pkgsLinux.writeText "ui-admin" uiHash}"
               "C /run/mesh-test-secrets/oidc-cookie 0400 root root - ${pkgsLinux.writeText "oidc-cookie" (lib.concatStrings (lib.genList (_: "ab") 32))}"
               "C /run/mesh-test-secrets/oidc-client 0400 root root - ${pkgsLinux.writeText "oidc-client" "public-test-oidc-client"}"
             ];
