@@ -1,4 +1,5 @@
 use idr-common.nu [save-atomic]
+use idr-sops.nu [patch]
 
 # "due" to issue, "domains" to only save the domains, or "current". A
 # certificate authority is due like a certificate, and made here.
@@ -40,14 +41,17 @@ def cert-domains [cert_name: string, sops_file: string] {
 
 # Merges values into a SOPS file, removes the dropped ones, and stages it.
 def save-secrets [sops_file: string, values: record, drop: list<string> = []] {
-  let secrets = if ($sops_file | path exists) {
-    sops decrypt --output-type json $sops_file | from json
-  } else { {} }
-  let encrypted = $secrets | merge $values | reject --optional ...$drop | to json | sops encrypt --input-type json --filename-override $sops_file | complete
-  if $encrypted.exit_code != 0 {
-    error make {msg: $"Could not encrypt ($sops_file): ($encrypted.stderr | str trim)"}
+  if ($sops_file | path exists) {
+    if not (patch $sops_file $values --drop $drop) {
+      error make {msg: $"Could not decrypt ($sops_file)"}
+    }
+  } else {
+    let encrypted = $values | to json | sops encrypt --input-type json --filename-override $sops_file | complete
+    if $encrypted.exit_code != 0 {
+      error make {msg: $"Could not encrypt ($sops_file): ($encrypted.stderr | str trim)"}
+    }
+    $encrypted.stdout | save-atomic $sops_file
   }
-  $encrypted.stdout | save-atomic $sops_file
 
   git add -- $sops_file
 }
