@@ -1,7 +1,7 @@
-# Authelia on beta with its users and groups from IDR LDAP on alpha: the name
-# through the mesh's resolvers, LDAPS verified against the deployment's CA,
-# the host firewall that lets beta's address in, a reader account for the
-# searches, and LDAP's outages.
+# Authelia on beta with its users and groups from IDR LDAP on alpha: LDAPS
+# through an egress on beta, which resolves the name with the deployment's
+# DNS, verified against the deployment's CA, the host firewall that lets
+# beta's address in, a reader account for the searches, and LDAP's outages.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: {
     checks.authelia-ldap = pkgs.testers.runNixOSTest ({
@@ -10,6 +10,8 @@ top: {lib, ...}: {
       ...
     }: let
       inherit (autheliaFixture) fixtures file psk ingressId autheliaId hosts;
+      egressId = "cccccccccccc";
+      ldaps = "${autheliaId}-ldaps";
       # Only the deployment's CA, for Authelia to trust.
       authorities = pkgs.runCommand "authelia-test-authorities" {} ''
         mkdir "$out"
@@ -53,7 +55,7 @@ top: {lib, ...}: {
             cert = config.idr.secrets.ldap-cert;
             certKey = config.idr.secrets.ldap-cert-key;
             rootPassword = config.idr.secrets.ldap-root;
-            # Authelia's connections leave beta with its address.
+            # The egress's connections leave beta with its address.
             allowedIPs = [hosts.beta];
             readers = ["authelia"];
             users = {
@@ -76,7 +78,7 @@ top: {lib, ...}: {
           };
           networking.firewall.allowedUDPPorts = [53];
         };
-        beta = {
+        beta = {config, ...}: {
           environment.systemPackages = [pkgs.openldap pkgs.openssl];
           environment.variables.LDAPTLS_CACERT = "${fixtures}/ca.pem";
           # The deployment's DNS, also for the workload's resolvers.
@@ -84,9 +86,73 @@ top: {lib, ...}: {
           idr.mesh.internet.nameservers = [hosts.alpha];
           system.services.auth = {
             imports = [top.self.modules.service.authelia autheliaFixture.examples.ldap];
+            idr.mesh.id = autheliaId;
+            idr.authelia.settings.certificates_directory = "${authorities}";
+            idr.envoy.gateways.public = {
+              id = ingressId;
+              inherit psk;
+              ingress = {};
+            };
+            # LDAPS on alpha, through the egress, as the README shows.
+            idr.envoy.gateways.outbound = {
+              id = egressId;
+              inherit psk;
+              egress = {
+                domains = ["ldap.example.test"];
+                listeners = ["ldaps"];
+                envoy.resources = {
+                  listeners = [
+                    {
+                      name = "ldaps";
+                      filter_chains = [
+                        {
+                          name = ldaps;
+                          filters = [
+                            {
+                              name = "envoy.filters.network.tcp_proxy";
+                              typed_config = {
+                                "@type" = "type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy";
+                                stat_prefix = ldaps;
+                                cluster = ldaps;
+                              };
+                            }
+                          ];
+                        }
+                      ];
+                    }
+                  ];
+                  clusters = [
+                    {
+                      name = ldaps;
+                      type = "LOGICAL_DNS";
+                      load_assignment = {
+                        cluster_name = ldaps;
+                        endpoints = [
+                          {
+                            lb_endpoints = [
+                              {
+                                endpoint.address.socket_address = {
+                                  address = "ldap.example.test";
+                                  port_value = 636;
+                                };
+                              }
+                            ];
+                          }
+                        ];
+                      };
+                    }
+                  ];
+                };
+              };
+            };
+          };
+          system.services.egress = {
+            imports = [
+              top.self.modules.service.envoy
+              config.system.services.auth.idr.envoy.gateways.outbound.module
+            ];
             idr.mesh = {
-              id = autheliaId;
-              # LDAPS on alpha, whose name the mesh's resolvers find.
+              id = egressId;
               internet = {
                 enable = true;
                 allow = [
@@ -98,12 +164,15 @@ top: {lib, ...}: {
                 ];
               };
             };
-            idr.authelia.settings.certificates_directory = "${authorities}";
-            idr.envoy.gateways.public = {
-              id = ingressId;
-              inherit psk;
-              ingress = {};
-            };
+            idr.envoy.resources.listeners = [
+              {
+                name = "ldaps";
+                address.socket_address = {
+                  address = "::";
+                  port_value = 636;
+                };
+              }
+            ];
           };
           system.services.whoami = {
             imports = [autheliaFixture.whoami];
@@ -125,6 +194,7 @@ top: {lib, ...}: {
           search = "ldapsearch -LLL -H ldaps://ldap.example.test "
 
           def ready():
+              wait_registered(beta, "egress")
               beta.wait_for_unit("auth.service")
               wait_registered(beta, "auth")
               wait_registered(beta, "whoami")
@@ -149,11 +219,12 @@ top: {lib, ...}: {
               own = beta.succeed(search + f"-D uid=bob,ou=users,{base} -w bob-ldap-password -b {base} '(objectClass=inetOrgPerson)' uid")
               assert "uid: bob" in own and "uid: alice" not in own, own
 
-          with subtest("Authelia reaches LDAPS by name from its namespace, with beta's address"):
+          with subtest("Authelia reaches LDAPS by name through its egress, with beta's address"):
               status, _, _ = login("alice", "alice", "alice-ldap-password")
               assert status == 200, status
-              # allowedIPs lets in only beta's IPv6 address, which Authelia's
-              # connections leave with; beta's IPv4 address stays out.
+              # allowedIPs lets in only beta's IPv6 address, which the
+              # egress's connections leave with; beta's IPv4 address stays
+              # out.
               beta.fail("timeout 5 openssl s_client -connect 192.168.1.1:636 < /dev/null")
               beta.succeed("timeout 5 openssl s_client -connect [${hosts.alpha}]:636 < /dev/null")
               status, _, body = https("app.example.test", "/", "alice")

@@ -259,18 +259,6 @@ private configuration. The secret never enters the Nix store. File settings
 Text values, including secrets used as text, must fit on one line and
 must not end with a semicolon.
 
-The gateway rejects two kinds of settings.
-
-- **The gateway sets** `listening-ip`, `relay-ip`, `external-ip`, `pidfile`,
-  `log-file`, `simple-log`, the CLI address and port, and the Prometheus
-  listener. Declaring `database` also selects `userdb` and rules out other
-  database backends.
-- **Unsupported settings** include device binding, `keep-address-family`,
-  process identity and daemon options, `drain-min-allocations`, `syslog`,
-  `no-stdout-log`, `web-admin`, alternate and multiplexed listeners,
-  `rfc5780`, `aux-server`, `udp-self-balance`, `tcp-proxy-port`, and
-  Prometheus path and TLS options.
-
 The gateway exports coturn's metrics from every generation through its
 metrics file. You can set `prometheus-username-labels` to include usernames.
 
@@ -285,8 +273,19 @@ origins to realms. For third-party tokens, set `oauthKeys` and enable both
 `oauth` and `lt-cred-mech` in `settings`.
 
 For a separately managed database, leave `database = null` and set the
-connection in `settings`, for example with `psql-userdb`. Pass the whole
-connection string as a secret reference if it contains a password.
+connection in `settings`. For PostgreSQL, give the password in
+`userdbPassword`, which the gateway adds to the connection string:
+
+```nix
+# In system.services.turn in nix/role/turn/nixos-module.nix
+idr.coturn = {
+  settings.psql-userdb = "host=postgres.internal.example.com dbname=coturn user=coturn sslmode=verify-full sslrootcert=system";
+  userdbPassword = {sopsFile = ./turn.enc.json; key = "postgres";};
+};
+```
+
+For another backend, give the whole connection string as a secret
+reference.
 
 #### Rotate a REST secret
 

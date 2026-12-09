@@ -49,7 +49,8 @@ top: {lib, ...}: {
       openssl genrsa -out "$out/oidc-jwk" 2048 2> /dev/null
       ${authelia} crypto hash generate pbkdf2 --variant sha512 --password synthetic-client-secret \
         | sed -n 's/^Digest: //p' > "$out/agentgateway-client-digest"
-      cat > "$out/users" <<EOF
+      # The users file that the machine writes from the examples' users.
+      cat > "$out/svc-auth--authelia-users" <<EOF
       users:
         alice:
           displayname: Alice

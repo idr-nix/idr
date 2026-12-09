@@ -65,12 +65,22 @@
   throws = value: !(builtins.tryEval (builtins.deepSeq value true)).success;
   configText = service: builtins.unsafeDiscardStringContext (builtins.readFile service.configData."authelia.yml".source);
 
-  # Two instances on one machine, one of them below another service.
+  # Two instances on one machine, one of them below another service, with
+  # its users declared one by one.
   both = machine {
     auth = portal "aaaaaaaaaaaa" {};
     outer = {
       process.argv = ["/run/current-system/sw/bin/sleep" "infinity"];
-      services.inner = portal "bbbbbbbbbbbb" {};
+      services.inner = portal "bbbbbbbbbbbb" {
+        idr.authelia = {
+          usersFile = lib.mkForce null;
+          users.alice = {
+            displayname = "Alice";
+            groups = ["admins"];
+            password = source "users";
+          };
+        };
+      };
     };
   };
   first = both.systemd.services.auth;
@@ -261,6 +271,7 @@ in
   && lib.assertMsg (lib.all (lib.hasInfix "/run/idr-secrets/svc-outer-inner--") second.serviceConfig.LoadCredential && lib.all (lib.hasInfix "/run/idr-secrets/svc-auth--") first.serviceConfig.LoadCredential) "A nested instance's secrets must be its own, named after its unit."
   && lib.assertMsg (second.environment.AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE == "/run/credentials/outer-inner.service/authelia-storage-encryption-key") "A nested instance must read its credentials from its own unit."
   && lib.assertMsg (lib.hasInfix "/var/lib/authelia-outer-inner/db.sqlite3" (configText secondService) && lib.hasInfix "/run/credentials/outer-inner.service/authelia-users" (configText secondService) && !(lib.hasInfix "authelia-auth" (configText secondService))) "A nested instance's configuration must name only its own files."
+  && lib.assertMsg (lib.elem "authelia-users:/run/idr-secrets/svc-outer-inner--authelia-users" second.serviceConfig.LoadCredential) "Users declared one by one must reach Authelia as a file that the machine writes."
   && lib.assertMsg (lib.hasInfix "[::]:9091" (configText secondService) && lib.elem "idr-mesh-netns@outer-inner.service" second.partOf) "Each instance must listen in its own mesh namespace."
   # Secrets stay out of the store, also from configurations with lists.
   && lib.assertMsg (!(lib.any (name: lib.hasInfix (marker name) (configText secondService + builtins.toJSON first.serviceConfig + builtins.toJSON first.environment)) ["storage" "users"])) "No secret bytes may reach the configuration or the unit."
@@ -323,6 +334,7 @@ in
   ]) "The trace log level and its deprecated names must fail evaluation."
   && lib.assertMsg (refuses "leave it and authentication_backend.ldap out" {idr.authelia.settings.authentication_backend.ldap.address = "ldaps://ldap.example.test";}) "A users file beside LDAP must fail evaluation."
   && lib.assertMsg (refuses "must stay disabled" {idr.authelia.settings.authentication_backend.password_change.disable = false;}) "Password changes with a users file must fail evaluation."
+  && lib.assertMsg (refuses "users or usersFile, not both" {idr.authelia.users.alice.password = source "alice";}) "Users beside a users file must fail evaluation."
   && lib.assertMsg (refuses "not a mesh name" {
     idr.authelia.settings.session.cookies = lib.mkForce [
       {

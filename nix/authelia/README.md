@@ -35,7 +35,12 @@ in {
       idr.dataDirMount = true;
       idr.authelia = {
         secrets."storage.encryption_key" = {sopsFile = ./authelia.enc.json; key = "storage_key";};
-        usersFile = {sopsFile = ./authelia.enc.json; key = "users";};
+        users.alice = {
+          displayname = "Alice";
+          email = "alice@example.com";
+          groups = ["admins"];
+          password = {sopsFile = ./authelia.enc.json; key = "alice";};
+        };
         settings = {
           session.cookies = [{
             domain = "example.com";
@@ -79,8 +84,8 @@ defaults, which the settings replace:
 |---|---|
 | `storage.local.path` | `<state>/db.sqlite3`, unless `storage` names another database |
 | `notifier.filesystem.filename` | `<state>/notification.txt`, unless `notifier` names one |
-| `authentication_backend.file.path` | the `usersFile`, when it is set |
-| `authentication_backend.password_reset.disable`, `password_change.disable` | `true` with a `usersFile` |
+| `authentication_backend.file.path` | the users file, with `users` or `usersFile` |
+| `authentication_backend.password_reset.disable`, `password_change.disable` | `true` with `users` or `usersFile` |
 
 Modules can contribute to the same list. Clients merge by `client_id`,
 OIDC signing keys by `key_id`, and cookies by `domain`. In other lists use
@@ -92,8 +97,7 @@ redirect URIs while the auth role supplies the same client's secret reference.
 
 A `null` setting is omitted before applying defaults. For example,
 `storage.local = null` still selects the SQLite default if no other backend
-is configured. Evaluation refuses `server.tls`, the `trace` log level and
-plaintext secret settings.
+is configured.
 
 ### Secrets
 
@@ -132,14 +136,16 @@ Make the values with Authelia's own commands:
 | Secret | Command |
 |---|---|
 | Storage key, session and HMAC secrets | `authelia crypto rand --length 64 --charset alphanumeric` |
-| A user's password hash, in `usersFile` | `authelia crypto hash generate argon2` |
+| A user's password hash | `authelia crypto hash generate argon2` |
 | An OIDC signing key | `authelia crypto pair rsa generate --directory .` |
 | An OIDC client secret and its digest | `authelia crypto hash generate pbkdf2 --variant sha512 --random --random.length 72 --random.charset rfc3986` |
 
-The users file follows Authelia's
-[format](https://www.authelia.com/reference/guides/passwords/#yaml-format). To
-change a credential supplied by `usersFile`, edit it and deploy. For a
-deployment-managed writable file, leave `usersFile` unset and set
+Each of `users` takes the fields of a user in Authelia's
+[users file](https://www.authelia.com/reference/guides/passwords/#yaml-format),
+with its password hash as a secret, and the machine writes the file.
+`usersFile` takes a whole file in that format instead. To change a user,
+edit it and deploy. For a deployment-managed writable file, leave both unset
+and set
 `settings.authentication_backend.file.path` to a provisioned file in the
 service's persistent state directory, writable by the service.
 
@@ -328,8 +334,7 @@ the query suffix. The example's `^/public(/.*)?$` bypass covers bare
 normal session check. Restrict sensitive paths by prefix, as `^/admin` above.
 Without a session, a browser is sent to the portal and other clients get
 `401`. While Authelia does not answer, the protected routes answer `503`.
-Evaluation fails when a route turns on a filter that its connection manager lacks, including
-the filters of its `upgrade_configs`. Several ingress instances share one
+Several ingress instances share one
 `idr.envoy.gateways.public.id`; another ingress needs a filter of its own.
 
 agentgateway's `extAuthz` policy passes Authelia's cookies to the
@@ -354,7 +359,7 @@ in {
   config = lib.mkIf cfg.enable {
     idr.ldap.main = {
       # ... domain components, certificate and root password
-      allowedIPs = ["2001:db8::20"];  # the address of auth-1
+      allowedIPs = ["2001:db8::30"];  # the address of egress-1, Authelia's egress
       readers = ["authelia"];
       users.authelia = {
         firstName = "Authelia";
@@ -367,13 +372,46 @@ in {
 }
 ```
 
+Authelia reaches the directory through an [egress](../envoy/README.md#gateways),
+which passes its LDAPS connections on as they are:
+
 ```nix
 # nix/role/auth/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.auth = {
+system.services.auth = {config, ...}: let
+  ldaps = "${config.idr.mesh.id}-ldaps";
+in {
   # ...
-  idr.mesh.internet = {
-    enable = true;
-    allow = [{proto = "tcp"; port = 636; destinations = ["2001:db8::10"];}];
+  idr.envoy.gateways.outbound = {
+    id = "c3c3c3c3c3c3";
+    psk = {sopsFile = ./egress-psk.enc.json; key = "psk";};
+    egress = {
+      domains = ["ldap.example.com"];
+      listeners = ["ldaps"];
+      envoy.resources = {
+        listeners = [{
+          name = "ldaps";
+          filter_chains = [{
+            name = ldaps;
+            filters = [{
+              name = "envoy.filters.network.tcp_proxy";
+              typed_config = {
+                "@type" = "type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy";
+                stat_prefix = ldaps;
+                cluster = ldaps;
+              };
+            }];
+          }];
+        }];
+        clusters = [{
+          name = ldaps;
+          type = "LOGICAL_DNS";
+          load_assignment = {
+            cluster_name = ldaps;
+            endpoints = [{lb_endpoints = [{endpoint.address.socket_address = {address = "ldap.example.com"; port_value = 636;};}];}];
+          };
+        }];
+      };
+    };
   };
   idr.authelia = {
     secrets."authentication_backend.ldap.password" = {sopsFile = ./authelia.enc.json; key = "ldap_bind";};
@@ -397,12 +435,36 @@ system.services.auth = {
 };
 ```
 
-The connections leave with the address of Authelia's host, which
-`allowedIPs` must list. Authelia resolves `ldap.example.com` with the
-machine's `idr.mesh.internet.nameservers`. It trusts the system's
-certificates; for a private CA, set `settings.certificates_directory` to a
-directory holding only its PEM certificate. Authelia does not start while
-LDAP is unreachable, and keeps retrying.
+The egress role defines the listener and lets the egress connect to the
+directory, which resolves `ldap.example.com` for it with the machine's
+`idr.mesh.internet.nameservers`. The connections leave with the address of
+the egress's host, which `allowedIPs` lists above.
+
+```nix
+# nix/role/egress/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
+system.services.egress = {
+  imports = [
+    top.inputs.idr.modules.service.envoy
+    top.self.nixosConfigurations.auth-1.config.system.services.auth.idr.envoy.gateways.outbound.module
+  ];
+  idr.mesh = {
+    id = "c3c3c3c3c3c3";
+    internet = {
+      enable = true;
+      allow = [{proto = "tcp"; port = 636; destinations = ["2001:db8::10"];}];
+    };
+  };
+  idr.envoy.resources.listeners = [{
+    name = "ldaps";
+    address.socket_address = {address = "::"; port_value = 636;};
+  }];
+};
+```
+
+Authelia trusts the system's certificates; for a private CA, set
+`settings.certificates_directory` to a directory holding only its PEM
+certificate. Authelia does not start while LDAP is unreachable, and keeps
+retrying.
 
 A deployment-supplied LDAP directory can support password changes and resets
 when Authelia's bind account can update passwords. For resets, configure the
@@ -500,7 +562,7 @@ answer then.
 Several instances, on several machines, can share one service ID when they
 share a PostgreSQL or MySQL database and Redis sessions, the same storage key,
 session secret, OIDC keys and HMAC secret, and the same users: from LDAP, or the
-same `usersFile`. Each instance with its own SQLite database
+same `users`. Each instance with its own SQLite database
 or its sessions in memory is a separate portal whose sessions others do not
 know. idr does not provision the database or Redis.
 
@@ -530,8 +592,8 @@ system.services.auth = {
 ```
 
 The database and Redis services list Authelia's ports in their own `inbound`
-for Authelia's service ID. For a server outside the mesh, allow it in
-`idr.mesh.internet` instead; so too for SMTP. Authelia checks its clock
+for Authelia's service ID. Reach a server outside the mesh through an
+egress instead, as for [LDAP](#ldap); so too for SMTP. Authelia checks its clock
 against `ntp.address` at start, and only logs a warning when it cannot reach
 it; keep the host's clock synchronized, as TOTP codes depend on it.
 

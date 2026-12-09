@@ -22,7 +22,7 @@ top: {
   coraza = import ./coraza.nix {
     inherit lib policy;
     inherit (cfg.coraza) callers routes;
-    settings = builtins.removeAttrs cfg ["package" "args" "drainOnStop" "threadPerCore" "oidcCookieSecret" "issued" "coraza"];
+    settings = builtins.removeAttrs cfg ["package" "args" "drainOnStop" "threadPerCore" "oidcCookieSecret" "issued" "coraza" "htpasswd"];
     inherit (config.idr.coraza) port;
     gateway = config.idr.mesh.id;
   };
@@ -362,6 +362,25 @@ in {
             policy. A changed key starts a new process.
           '';
         };
+        htpasswd = mkOption {
+          type = types.attrsOf (types.submodule ({name, ...}: {
+            options = {
+              users = mkOption {
+                type = types.attrsOf top.idr-lib.types.secret;
+                description = "Users by name, each with its password hash: what `htpasswd -nB <user>` prints after the colon.";
+              };
+              file = mkOption {
+                type = top.idr-lib.types.secret;
+                readOnly = true;
+                description = "The htpasswd file of the users, which the machine writes, for the `htpasswd.file` of a `basicAuth` policy.";
+              };
+            };
+            config.file = config.idr.secrets."agentgateway-htpasswd-${name}";
+          }));
+          default = {};
+          example = lib.literalExpression ''{ui.users.admin = config.idr.secrets.ui-admin;}'';
+          description = "htpasswd files by name, which keep the user names in Nix and only the password hashes in secrets.";
+        };
         threadPerCore = mkOption {
           type = types.bool;
           default = true;
@@ -383,6 +402,11 @@ in {
         assertion = lib.all (argument: !lib.hasInfix "\n" argument) cfg.args;
         message = "idr.agentgateway-server.args must not contain newlines.";
       }
+      (lib.mapAttrsToList (name: file: {
+          assertion = lib.all (user: builtins.match "[^:[:space:]]+" user != null) (lib.attrNames file.users);
+          message = "idr.agentgateway-server.htpasswd.${name}: a user's name has no colon and no space.";
+        })
+        cfg.htpasswd)
       {
         assertion = !(native ? binds);
         message = "idr.agentgateway-server: use gateways, not the deprecated binds.";
@@ -438,7 +462,22 @@ in {
     # A deployment reloads agentgateway itself when a SOPS secret it uses
     # changes, and so fails when agentgateway refuses the secret.
     idr.secrets-reloads = targets;
-    idr.secrets-used = lib.optional (cfg.oidcCookieSecret != null) cfg.oidcCookieSecret;
+    idr.secrets-used = lib.optional (cfg.oidcCookieSecret != null) cfg.oidcCookieSecret ++ lib.concatMap (file: lib.attrValues file.users) (lib.attrValues cfg.htpasswd);
+    idr.secrets = lib.mapAttrs' (name: file: let
+      entries = lib.imap0 (index: user: {
+        inherit user;
+        variable = "HASH_${toString index}";
+      }) (lib.attrNames file.users);
+    in
+      lib.nameValuePair "agentgateway-htpasswd-${name}" {
+        secrets = lib.listToAttrs (map (entry: lib.nameValuePair entry.variable file.users.${entry.user}) entries);
+        exec = pkgs.writers.writeNu "agentgateway-htpasswd-${name}" ''
+          open ${pkgs.writeText "agentgateway-htpasswd-${name}.json" (builtins.toJSON entries)}
+          | each {|entry| $"($entry.user):($env | get $entry.variable | str trim)\n" }
+          | str join
+        '';
+      })
+    cfg.htpasswd;
 
     process.argv = [supervisor "run"];
 

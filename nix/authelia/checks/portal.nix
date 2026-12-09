@@ -1,7 +1,8 @@
-# A single instance with users from a file and SQLite, its portal on the
-# ingress, and an application that the ingress protects with it: logins,
+# A single instance with users declared one by one and SQLite, its portal on
+# the ingress, and an application that the ingress protects with it: logins,
 # groups, a second factor, forged headers, Authelia's outages, a changed
-# users file, a broken one, and a reboot that keeps only its data directory.
+# password, a broken users file, and a reboot that keeps only its data
+# directory.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: {
     checks.authelia-portal = pkgs.testers.runNixOSTest ({
@@ -48,7 +49,7 @@ top: {lib, ...}: {
           # Deployments: one changes bob's password, one the storage key too, and
           # one breaks the users file.
           specialisation = let
-            rotated.system.services.auth.idr.authelia.usersFile = lib.mkForce (file "users-rotated.yml");
+            rotated.system.services.auth.idr.authelia.users.bob.password = lib.mkForce (file "bob-hash-rotated");
             rekeyed = {
               imports = [rotated];
               system.services.auth.idr.authelia.secrets."storage.encryption_key" = lib.mkForce (file "storage-key-rotated");
@@ -58,9 +59,12 @@ top: {lib, ...}: {
             rekeyed.configuration = rekeyed;
             broken.configuration = {
               imports = [rekeyed];
-              system.services.auth.idr.authelia.usersFile = lib.mkOverride 10 {
-                exec = "printf 'users: [unclosed'";
-                secrets = {};
+              system.services.auth.idr.authelia = {
+                users = lib.mkForce {};
+                usersFile = {
+                  exec = "printf 'users: [unclosed'";
+                  secrets = {};
+                };
               };
             };
           };
@@ -249,7 +253,7 @@ top: {lib, ...}: {
               assert https("auth.example.test", "/api/secondfactor/totp", "alice", data={"token": totp(secret)})[0] == 200
               assert https("app.example.test", "/admin", "alice")[0] == 200
 
-          with subtest("a deployment that changes the users file restarts Authelia with it"):
+          with subtest("a deployment that changes a password hash restarts Authelia with it"):
               before = invocation()
               beta.succeed("/run/booted-system/specialisation/rotated/bin/switch-to-configuration test")
               beta.wait_until_succeeds(f"test $(systemctl show auth.service --property=InvocationID --value) != {before}", timeout=60)

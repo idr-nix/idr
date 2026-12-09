@@ -290,8 +290,6 @@ is under `<idr.dataDir>/data`.
 [Service data directories](../systemd/README.md#data-directories-of-modular-services)
 
 IDR sets `config.adminAddr` and `config.readinessAddr` to Unix sockets.
-It rejects settings for either address and for `config.xdsAddress` and
-`config.localXdsPath`. It also rejects the deprecated `binds`. Use `gateways`.
 Set a field to `null` to omit it and unset its default. Setting
 `config.statsAddr = null` turns off Prometheus metrics, just as `"off"` does.
 IDR treats every `$` literally, so `$VAR` stays as written and a regular
@@ -306,22 +304,23 @@ those peers or an ingress sees the UI.
 
 ```nix
 # nix/role/llm-gateway/nixos-module.nix, in system.services.gateway
-idr.secrets.ui-users = {sopsFile = ./ui.enc.json; key = "htpasswd";};
 # A peer whose users open the UI.
 idr.mesh.peers."dddddddddddd".inbound = [{proto = "tcp"; port = 8081;}];
 idr.agentgateway-server = {
+  htpasswd.ui.users.admin = {sopsFile = ./ui.enc.json; key = "admin";};
   gateways.ui.port = 8081;
   ui = {
     gateways = ["ui"];
     policies.basicAuth = {
       mode = "strict";
-      htpasswd.file = config.idr.secrets.ui-users;
+      htpasswd.file = config.idr.agentgateway-server.htpasswd.ui.file;
     };
   };
 };
 ```
 
-The secret holds one line per user, as `htpasswd -nB <user>` prints. Peer
+Each user's secret is its password hash, what `htpasswd -nB <user>` prints
+after the colon, and the machine writes the file. Peer
 `dddddddddddd` then opens `http://cccccccccccc.mesh:8081/ui/`. To open
 the UI in a browser outside the mesh, serve this gateway through an ingress,
 as in [Access from outside the mesh](#access-from-outside-the-mesh). The
