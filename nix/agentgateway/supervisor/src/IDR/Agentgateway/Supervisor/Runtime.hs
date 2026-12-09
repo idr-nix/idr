@@ -36,6 +36,7 @@ module IDR.Agentgateway.Supervisor.Runtime
     processDirectory,
     serving,
     now,
+    vacating,
   )
 where
 
@@ -70,6 +71,12 @@ runtime = Runtime <$> getEnv "IDR_AGENTGATEWAY_RUNTIME"
 -- Seconds on a clock that wall-clock changes leave alone.
 now :: IO Double
 now = getMonotonicTime
+
+-- Seconds that a process of the other kind than the one that served waits at
+-- most until the connections that the other closed release its ports: a
+-- minute in TIME-WAIT or FIN-WAIT-2, and a margin. See Ports.hs.
+vacating :: Int
+vacating = 70
 
 decodeFile :: (FromJSON a) => FilePath -> IO a
 decodeFile file = BS.readFile file >>= either (fail . ((file ++ ": ") ++)) pure . eitherDecodeStrict'

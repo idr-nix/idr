@@ -3,8 +3,9 @@
 -- starts beside the serving one, which is told to end its connections and
 -- exit once the new one is ready; one that fails while starting, or is not
 -- ready within 50 seconds and is stopped, leaves the previous one serving, and
--- the request fails. Where they may not, the serving one exits first. The
--- kernel decides; see Kernel.agda.
+-- the request fails. Where they may not, the serving one exits first, and a
+-- new one of the other kind waits for the ports that it leaves. The kernel
+-- decides; see Kernel.agda.
 module IDR.Agentgateway.Supervisor.Run
   ( run,
     Request (..),
@@ -19,18 +20,19 @@ import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy qualified as BL
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust, isNothing)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
+import IDR.Agentgateway.Supervisor.Ports (lingering, listening)
 import IDR.Agentgateway.Supervisor.Runtime
 import IDR.Agentgateway.Supervisor.Socket (forward, newForwarder, ready)
 import IDR.Agentgateway.Supervisor.Types
-import IDR.Common.File (readOptionalFile)
+import IDR.Common.File (readOptionalFile, removeIfExists)
 import IDR.Common.Log (describe, logLine, trySync)
 import MAlonzo.Code.IDR.Agentgateway.Supervisor.Foreign (decideExit, decideLaunch, decideProgress)
 import System.Directory (createDirectoryIfMissing, removePathForcibly)
-import System.Environment (getEnvironment)
+import System.Environment (getEnv, getEnvironment)
 import System.Exit (ExitCode (..), exitFailure, exitSuccess)
 import System.FilePath ((</>))
 import System.Posix.Signals (Handler (Catch), installHandler, sigKILL, sigTERM, signalProcess)
@@ -63,6 +65,43 @@ data Start = Start {asked :: Request, number :: Int, begun :: Double, abandoned 
 
 data Exited = Exited Int Int
 
+-- The ports that the processes told to exit listened on, whether they shared
+-- them, and since when a new process waits for them.
+data Vacated = Vacated {ports :: [Int], shared :: Bool, since :: Maybe Double}
+
+-- What a stop leaves for the next start in the state directory, as
+-- vacated.json: the ports of the processes that it ended, and their kind.
+-- The runtime directory goes with the stop.
+data Remembered = Remembered Int [Int] Bool
+
+instance FromJSON Remembered where
+  parseJSON = withObject "vacated ports" $ \o -> Remembered <$> o .: "version" <*> o .: "ports" <*> o .: "shared"
+
+leftFile :: IO FilePath
+leftFile = (</> "vacated.json") <$> getEnv "STATE_DIRECTORY"
+
+-- A stop records the ports before its processes end their connections.
+leave :: State -> IO ()
+leave state = void . trySync $ do
+  processes <- catMaybes <$> mapM (maybe (pure Nothing) getPid . snd) (running state)
+  taken <- listening (map fromIntegral processes)
+  file <- leftFile
+  BL.writeFile file (encode (object ["version" .= (1 :: Int), "ports" .= taken, "shared" .= shares state]))
+
+-- The ports that the previous stop left, once.
+recall :: IO (Maybe Vacated)
+recall =
+  either (const Nothing) id
+    <$> trySync
+      ( do
+          file <- leftFile
+          written <- readOptionalFile file
+          removeIfExists file
+          pure $ case written >>= either (const Nothing) Just . eitherDecodeStrict' of
+            Just (Remembered 1 taken kind) -> Just (Vacated taken kind Nothing)
+            _ -> Nothing
+      )
+
 data State = State
   { -- The request to start a process for, and the one that a process is
     -- starting for.
@@ -79,7 +118,8 @@ data State = State
     -- Whether the newest process that started shares its listeners' ports.
     shares :: Bool,
     next :: Int,
-    running :: [(Int, Maybe ProcessHandle)]
+    running :: [(Int, Maybe ProcessHandle)],
+    vacated :: Maybe Vacated
   }
 
 -- Starts a process, which reports its exit status. agentgateway logs to the
@@ -129,8 +169,9 @@ run runtime'@(Runtime root) = do
   stopping <- newIORef False
   void (installHandler sigTERM (Catch (writeIORef stopping True)) Nothing)
   first <- fingerprint runtime' root Installed
+  left <- recall
   time <- now
-  loop exits forwarder stopping State {pending = Just (Request "start" first), starting = Nothing, seen = Nothing, current = Nothing, newest = Nothing, settled = time - 60, retiring = False, shares = False, next = 0, running = []}
+  loop exits forwarder stopping State {pending = Just (Request "start" first), starting = Nothing, seen = Nothing, current = Nothing, newest = Nothing, settled = time - 60, retiring = False, shares = False, next = 0, running = [], vacated = left}
   where
     loop exits forwarder stopping state = do
       stop <- readIORef stopping
@@ -142,6 +183,7 @@ run runtime'@(Runtime root) = do
     -- configuration gives it, and the service's stop bounds.
     finish :: Chan Exited -> State -> IO ()
     finish exits state = do
+      leave state
       forM_ (running state) (signal False . snd)
       let wait left = unless (null left) $ do
             Exited process _ <- readChan exits
@@ -163,14 +205,27 @@ run runtime'@(Runtime root) = do
           answer runtime' asked' (isNothing failed) (maybe "" T.pack failed)
           pure state {pending = Nothing}
         (Launch, Just asked') -> do
-          installed <- fingerprint runtime' root Installed
-          handle <- launch runtime' exits (next state)
-          pure state {pending = Nothing, retiring = False, starting = Just (Start asked' (next state) time False (overlap found) installed), running = running state ++ [(next state, handle)], next = next state + 1}
+          -- A process of the other kind cannot bind the ports that connections
+          -- of the one that exited still take, and waits a while for them.
+          blocked <- case vacated state of
+            Just gone | shared gone /= overlap found && maybe True ((< fromIntegral vacating) . (time -)) (since gone) -> lingering (ports gone)
+            _ -> pure False
+          if blocked
+            then do
+              when (isNothing (vacated state >>= since)) $
+                logLine ("agentgateway waits up to " ++ show vacating ++ " seconds until the connections that the previous process closed release its ports, which a process of the other kind cannot bind meanwhile")
+              pure state {vacated = fmap (\gone -> gone {since = Just (fromMaybe time (since gone))}) (vacated state)}
+            else do
+              installed <- fingerprint runtime' root Installed
+              handle <- launch runtime' exits (next state)
+              pure state {pending = Nothing, retiring = False, starting = Just (Start asked' (next state) time False (overlap found) installed), running = running state ++ [(next state, handle)], next = next state + 1, vacated = Nothing}
         (Retire, _) -> do
           logLine "agentgateway ends its connections and exits, as the new startup settings need a new process and two cannot serve at once"
+          processes <- catMaybes <$> mapM (maybe (pure Nothing) getPid . snd) (running state)
+          taken <- listening (map fromIntegral processes)
           forM_ (running state) (signal False . snd)
           -- It serves no request's settings any more, also not a later one's.
-          pure state {retiring = True, current = Nothing}
+          pure state {retiring = True, current = Nothing, vacated = Just (Vacated taken (shares state) Nothing)}
         _ -> pure state
 
     -- Waits a while for a process to exit.

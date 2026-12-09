@@ -114,7 +114,8 @@ prepare run@(Runtime root) directory = do
 -- Waits until the first process is ready and applied the configuration.
 started :: Runtime -> IO ()
 started run = do
-  outcome run "start" 60
+  -- The first process may wait for the ports that a stop left; see run.
+  outcome run "start" (60 + vacating)
   applied run
   tidy run
 
@@ -127,11 +128,15 @@ reload :: Runtime -> FilePath -> IO ()
 reload run@(Runtime root) directory = do
   validate run directory
   before <- settings root
+  after <- settings directory
   let kept = map (root </>) ["names.json", "command", "settings.json", "mark", "config.json"]
   previous <- mapM readOptionalFile kept
   -- Where processes do not overlap, also when only one of the two settings
-  -- has them do so, the serving one ends its connections first.
-  let limit found = if overlap before && overlap found then 60 else 60 + max (drain before) (drain found)
+  -- has them do so, the serving one ends its connections first, and one of
+  -- the other kind waits for its ports; so too on the way back.
+  let limit
+        | overlap before && overlap after = 60
+        | otherwise = 60 + max (drain before) (drain after) + (if overlap before /= overlap after then vacating else 0)
       request = do
         asked <- T.pack . concatMap hex . BS.unpack <$> getRandomBytes 16
         installed <- fingerprint run root Installed
@@ -139,13 +144,12 @@ reload run@(Runtime root) directory = do
         pure asked
       forth = do
         install run directory
-        found <- settings root
-        request >>= \asked -> outcome run asked (limit found)
+        request >>= \asked -> outcome run asked limit
         applied run
       -- What fails here leaves the first failure to be told.
       back = void . trySync $ do
         forM_ (zip kept previous) (\(file, content) -> forM_ content (`put` file))
-        request >>= \asked -> outcome run asked (limit before)
+        request >>= \asked -> outcome run asked limit
   forth `onException` back
   tidy run
   where

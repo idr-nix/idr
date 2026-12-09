@@ -523,8 +523,18 @@ top: {lib, ...}: {
             reply = alpha.succeed(inside("curl --noproxy '*' --silent --show-error --max-time 5 http://${gatewayId}.mesh:15020/metrics", "chat"))
             assert "agentgateway_build_info" in reply, reply[:400]
 
-        with subtest("without a thread per core, the serving agentgateway exits before the new one starts"):
+        with subtest("without a thread per core, the serving agentgateway exits before the new one starts, once its closed connections release the ports"):
+            # A client keeps a connection open that the serving process closes
+            # as it exits. The kernel keeps the server's side, which takes the
+            # port from a process of the other kind, here for five seconds.
+            namespace = "--net=/run/idr-mesh-netns/gateway/namespace"
+            beta.succeed(f"nsenter {namespace} sysctl --quiet --write net.ipv4.tcp_fin_timeout=5")
+            held = "exec 3<>/dev/tcp/${name}/80; printf 'GET / HTTP/1.1\\r\\nHost: ${name}\\r\\n\\r\\n' >&3; sleep 600"
+            alpha.succeed("systemd-run --unit=held --property=Environment=PATH=/run/current-system/sw/bin " + inside("bash -c " + json.dumps(held), "chat"))
+            beta.wait_until_succeeds(f"nsenter {namespace} ss -Htan state established '( sport = :80 )' | grep -q .", timeout=30)
             beta.succeed(deploy("single"), timeout=180)
+            beta.succeed("journalctl -u gateway.service | grep -q 'release its ports'")
+            alpha.succeed("systemctl stop held.service")
             alpha.wait_until_succeeds(chat("chat", "gpt-chat") + " | grep 'key=Bearer ${rotatedKey}'", timeout=60)
             single = processes()
             assert len(single) == 1 and single.isdisjoint(replaced), (replaced, single)
