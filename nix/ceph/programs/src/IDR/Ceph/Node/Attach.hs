@@ -12,7 +12,8 @@ where
 import Control.Concurrent (threadDelay)
 import Control.Exception (finally)
 import Control.Monad (filterM, forM_, unless, void, when)
-import Data.Aeson (FromJSON (..), eitherDecodeStrict', withObject, (.!=), (.:), (.:?))
+import Data.Aeson (FromJSON (..), eitherDecodeStrict', object, withObject, (.!=), (.:), (.:?), (.=))
+import Data.Aeson.Types (Parser, parseEither)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
 import Data.List (find, isSuffixOf)
@@ -21,13 +22,15 @@ import Data.String (fromString)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time.Clock.POSIX (getPOSIXTime)
+import IDR.Ceph.Command (output)
+import IDR.Ceph.Mesh (instanceName)
 import IDR.Ceph.Types
-import IDR.Common.File (readOptionalFile)
+import IDR.Common.File (Durability (..), privateFile, readOptionalFile, write)
 import IDR.Common.Log (describe, logLine, trySync)
 import IDR.Common.Process (ChildStderr (..), callChild, limitDescriptors, readProcessBytes)
-import IDR.Common.State (readJson)
-import MAlonzo.Code.IDR.Ceph.Foreign (decideDevice)
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, removeFile)
+import IDR.Common.State qualified as State
+import MAlonzo.Code.IDR.Ceph.Foreign (decideSlot)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getSymbolicLinkTarget, listDirectory, removeFile)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (</>))
@@ -56,7 +59,12 @@ data Attached = Attached
 
 -- An image or a snapshot of it, the link to its device, and where its
 -- filesystem is mounted. A snapshot is only read.
-data Mapped = Mapped {pool :: Name, namespace :: Maybe Name, image :: Name, snapshot :: Maybe Name, link :: FilePath, mapOptions :: [Text], filesystem :: Maybe Formatted}
+data Mapped = Mapped {pool :: Name, namespace :: Maybe Name, image :: Name, snapshot :: Maybe Name, link :: FilePath, mapOptions :: [Text], filesystem :: Maybe Formatted, provision :: Maybe Provision}
+
+data Provision = Provision {meshId :: Text, initialSize :: String, record :: FilePath}
+
+instance FromJSON Provision where
+  parseJSON = withObject "per-instance image" $ \o -> Provision <$> o .: "id" <*> o .: "size" <*> o .: "record"
 
 data Formatted = Formatted {at :: FilePath, fsType :: Name, options :: [Text]}
 
@@ -73,7 +81,7 @@ instance FromJSON Attached where
   parseJSON = withObject "attachments" $ \o -> Attached <$> o .: "conf" <*> o .: "entity" <*> o .: "keyring" <*> o .: "fsid" <*> o .: "namespace" <*> o .: "runtime" <*> o .: "group" <*> o .: "maps" <*> o .: "mounts"
 
 instance FromJSON Mapped where
-  parseJSON = withObject "map" $ \o -> Mapped <$> o .: "pool" <*> o .:? "namespace" <*> o .: "image" <*> o .:? "snapshot" <*> o .: "link" <*> o .:? "options" .!= [] <*> o .:? "mount"
+  parseJSON = withObject "map" $ \o -> Mapped <$> o .: "pool" <*> o .:? "namespace" <*> o .: "image" <*> o .:? "snapshot" <*> o .: "link" <*> o .:? "options" .!= [] <*> o .:? "mount" <*> o .:? "provision"
 
 instance FromJSON Formatted where
   parseJSON = withObject "mount" $ \o -> Formatted <$> o .: "path" <*> o .: "fsType" <*> o .:? "options" .!= []
@@ -107,10 +115,71 @@ local = ["--conf", "/dev/null"]
 spec :: Mapped -> String
 spec mapped = nameString (pool mapped) ++ "/" ++ maybe "" ((++ "/") . nameString) (namespace mapped) ++ nameString (image mapped) ++ maybe "" (('@' :) . nameString) (snapshot mapped)
 
+-- Detach uses the same saved name, even when a deployment has already
+-- removed the workload or changed its mesh ID.
+readAttached :: FilePath -> IO Attached
+readAttached settings = do
+  attached <- State.readJson settings
+  let resolve mapped = case provision mapped of
+        Nothing -> pure mapped
+        Just request -> do
+          owner <- instanceName (hostRuntime attached </> "instance.json")
+          let full = "idr-" <> meshId request <> "." <> nameText owner <> "." <> nameText (image mapped)
+          actual <- maybe (fail "Invalid per-instance image name") pure (parseName full)
+          pure mapped {image = actual}
+  resolved <- mapM resolve (maps attached)
+  pure attached {maps = resolved}
+
+data Binding = Binding {imageId :: Text, commissioned :: Bool, commit :: IO ()}
+
+-- Record an unused name before asking Ceph to create it. A lost reply
+-- can then be retried. Pin the image ID before writing anything, and
+-- never replace a missing image or format a commissioned one.
+reserve :: Integer -> Attached -> Mapped -> Provision -> IO Binding
+reserve began attached mapped request = do
+  let file = record request
+      target = spec mapped
+      rbd args = output "nsenter" (inside attached "rbd" (cluster attached ++ args))
+      readRecord = withObject "RBD reservation" $ \o -> do
+        clusterId <- o .: "fsid"
+        previous <- o .: "image"
+        unless (clusterId == fsid attached && previous == target) $ fail "RBD reservation belongs to another cluster or instance"
+        (,) <$> (o .: "id" :: Parser (Maybe Text)) <*> o .: "ready"
+      save :: Maybe Text -> Bool -> IO ()
+      save identifier ready = do
+        dest <- privateFile file
+        write Durable (Just 0o600) dest (State.encodeState 1 (object ["fsid" .= fsid attached, "image" .= target, "id" .= identifier, "ready" .= ready]))
+  held <- State.readHeld 1 readRecord file
+  (previous, ready) <- case held of
+    State.Unusable reason -> fail (file ++ ": " ++ reason)
+    State.Held (Just identifier, ready) -> pure (Just identifier, ready)
+    State.Held (Nothing, True) -> fail (file ++ ": missing image ID")
+    _ -> do
+      listing <- patiently began $ rbd ["ls", takeDirectory target, "--format", "json"]
+      names <- either fail pure (eitherDecodeStrict' listing) :: IO [Text]
+      let exists = nameText (image mapped) `elem` names
+      case held of
+        State.Absent -> do
+          when exists $ fail (target ++ " exists without its reservation " ++ file)
+          save Nothing False
+        _ -> pure ()
+      unless exists $ void (rbd ["create", "--size", initialSize request, "--image-feature", "exclusive-lock", target])
+      pure (Nothing, False)
+  info <- patiently began $ rbd ["info", target, "--format", "json"]
+  let identify = withObject "RBD image" $ \o -> do
+        features <- o .: "features" :: Parser [Text]
+        unless ("exclusive-lock" `elem` features) $ fail "RBD image lacks exclusive-lock"
+        o .: "id"
+  identifier <- either fail pure (eitherDecodeStrict' info >>= parseEither identify)
+  case previous of
+    Just expected -> unless (identifier == expected) $ fail (target ++ " has been replaced")
+    Nothing -> save (Just identifier) False
+  pure (Binding identifier ready (unless ready (save (Just identifier) True)))
+
 -- The device that the kernel has mapped the image to, if any. The kernel
 -- tells without the cluster, and without the service's ceph.conf, which may
 -- be gone when its images are detached.
-mapped' :: Attached -> Mapped -> IO (Maybe FilePath)
+mapped' :: Attached -> Mapped -> IO (Maybe Device')
 mapped' attached mapped = do
   (status, shown) <- readProcessBytes InheritStderr "rbd" (local ++ ["device", "list", "--format", "json"])
   unless (status == ExitSuccess) $ fail "rbd device list failed"
@@ -118,20 +187,22 @@ mapped' attached mapped = do
   -- Of this cluster: another cluster's image may have the same name.
   devices <- filterM ours listed
   pure $
-    devicePath
-      <$> find
-        ( \d ->
-            devicePool d == nameText (pool mapped)
-              && deviceNamespace d == maybe "" nameText (namespace mapped)
-              && deviceImage d == nameText (image mapped)
-              && deviceSnapshot d == maybe "-" nameText (snapshot mapped)
-        )
-        devices
+    find
+      ( \d ->
+          devicePool d == nameText (pool mapped)
+            && deviceNamespace d == maybe "" nameText (namespace mapped)
+            && deviceImage d == nameText (image mapped)
+            && deviceSnapshot d == maybe "-" nameText (snapshot mapped)
+      )
+      devices
   where
     -- Whether the kernel mapped the device from this cluster.
     ours device = do
-      found <- readOptionalFile ("/sys/bus/rbd/devices/" ++ T.unpack (deviceId device) ++ "/cluster_fsid")
+      found <- readOptionalFile (sysfs device "cluster_fsid")
       pure (fmap (T.strip . T.pack . BC.unpack) found == Just (fsid attached))
+
+sysfs :: Device' -> FilePath -> FilePath
+sysfs device field = "/sys/bus/rbd/devices" </> T.unpack (deviceId device) </> field
 
 -- The type and the source of what is mounted at a path, if anything is.
 mounted :: FilePath -> IO (Maybe (Text, Text))
@@ -160,25 +231,33 @@ attach settings = do
   -- All of it within the time that the unit has to start.
   began <- floor <$> getPOSIXTime :: IO Integer
   limitDescriptors
-  attached <- readJson settings
+  attached <- readAttached settings
   -- The service starts only with what this run attached.
   removeFile (marker attached) `catchIOError` const (pure ())
   unless (null (maps attached)) $ void (readProcessBytes CloseStderr "modprobe" ["rbd"])
   unless (null (mounts attached)) $ void (readProcessBytes CloseStderr "modprobe" ["ceph"])
   forM_ (maps attached) $ \mapped -> do
+    binding <- traverse (reserve began attached mapped) (provision mapped)
     existing <- mapped' attached mapped
-    device <- case existing of
+    mapping <- case existing of
+      Just _ | isJust binding -> fail (spec mapped ++ " is already mapped on this machine")
       Just device -> pure device
       Nothing -> do
         -- The device's events do not reach the service's network namespace:
         -- RBD does not wait for them.
         patiently began $ bounded began "nsenter" (inside attached "rbd" (cluster attached ++ ["device", "map"] ++ ["--read-only" | isJust (snapshot mapped)] ++ ["--options", T.unpack (T.intercalate "," ("noudev" : mapOptions mapped)), spec mapped]))
         mapped' attached mapped >>= maybe (fail ("rbd mapped no device for " ++ spec mapped)) pure
+    let device = devicePath mapping
     createDirectoryIfMissing True (takeDirectory (link mapped))
     removeFile (link mapped) `catchIOError` const (pure ())
     createSymbolicLink device (link mapped)
+    forM_ binding $ \bound -> do
+      -- The name may have changed hands between 'rbd info' and the map.
+      actual <- BC.strip <$> BS.readFile (sysfs mapping "image_id")
+      unless (actual == BC.pack (T.unpack (imageId bound))) $ fail (spec mapped ++ " mapped a different image")
     -- An image without a filesystem is the service's to read and write.
     when (null (filesystem mapped)) $ do
+      forM_ binding commit
       -- By an access list, which stays when udev sets the device's owner and mode again.
       callChild "setfacl" ["--modify", "group:" ++ readers attached ++ (if isJust (snapshot mapped) then ":r" else ":rw"), device]
     forM_ (filesystem mapped) $ \formatted -> do
@@ -197,12 +276,13 @@ attach settings = do
           -- blkid finds nothing on a device that it cannot read, too: the image
           -- also reads as one that was never written.
           untouched <- if found == Nothing then unwritten device else pure False
-          case decideDevice label untouched of
+          case decideSlot (maybe False commissioned binding) label untouched of
             Refuse -> fail (spec mapped ++ " holds other data than a " ++ nameString (fsType formatted) ++ " filesystem: not mounted")
             Adopt -> pure ()
             Format -> do
               callChild ("mkfs." ++ nameString (fsType formatted)) [device]
               logLine ("Made a " ++ nameString (fsType formatted) ++ " filesystem on " ++ spec mapped)
+          forM_ binding commit
           createDirectoryIfMissing True (at formatted)
           callChild "mount" (["--types", nameString (fsType formatted)] ++ optionArguments (options formatted) ++ [device, at formatted])
   forM_ (mounts attached) $ \mount -> do
@@ -247,24 +327,25 @@ attach settings = do
     bounded start program arguments = do
       time <- floor <$> getPOSIXTime
       callChild "timeout" (["--kill-after=5", show (max 10 (160 - (time - start)))] ++ program : arguments)
-    -- The cluster may not have the client's key yet, or not yet what it
-    -- attaches, as while a deployment reaches the cluster's machines: tried
-    -- again for a good while, and never so long that an attempt outlasts
-    -- the time that the unit has to start, and attaches after the unit gave up.
-    patiently :: Integer -> IO () -> IO ()
-    patiently start action = do
-      let go first = do
-            outcome <- trySync action
-            time <- floor <$> getPOSIXTime
-            case outcome of
-              Right () -> pure ()
-              Left failure
-                | time - start >= 100 -> fail (describe failure)
-                | otherwise -> do
-                    when first $ logLine ("Not attached yet, trying again: " ++ describe failure)
-                    threadDelay 5000000
-                    go False
-      go True
+
+-- The cluster may not have the client's key yet, or not yet what it
+-- attaches, as while a deployment reaches the cluster's machines: tried
+-- again for a good while, and never so long that an attempt outlasts
+-- the time that the unit has to start, and attaches after the unit gave up.
+patiently :: Integer -> IO a -> IO a
+patiently start action = do
+  let go first = do
+        outcome <- trySync action
+        time <- floor <$> getPOSIXTime
+        case outcome of
+          Right result -> pure result
+          Left failure
+            | time - start >= 100 -> fail (describe failure)
+            | otherwise -> do
+                when first $ logLine ("Not attached yet, trying again: " ++ describe failure)
+                threadDelay 5000000
+                go False
+  go True
 
 -- What `attach` made, in reverse. What the filesystems have yet to write is
 -- written first, for as long as a busy image may take. A cluster that is
@@ -275,7 +356,7 @@ attach settings = do
 detach :: FilePath -> IO ()
 detach settings = do
   limitDescriptors
-  attached <- readJson settings
+  attached <- readAttached settings
   endOthers
   start <- floor <$> getPOSIXTime
   let unmount = unmountSince start
@@ -285,7 +366,13 @@ detach settings = do
     present <- mounted (path mount)
     when (fmap fst present == Just "ceph") $ void (unmount (path mount))
   forM_ (maps attached) $ \mapped -> do
-    existing <- mapped' attached mapped
+    -- A refused local collision must not unmap the other user's device.
+    found <- fmap devicePath <$> mapped' attached mapped
+    existing <- case provision mapped of
+      Nothing -> pure found
+      Just _ -> do
+        owned <- (Just <$> getSymbolicLinkTarget (link mapped)) `catchIOError` const (pure Nothing)
+        pure (if found == owned then found else Nothing)
     clean <- case filesystem mapped of
       Nothing -> pure True
       Just formatted -> do

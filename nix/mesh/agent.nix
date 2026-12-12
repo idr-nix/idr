@@ -53,7 +53,13 @@ in {
         wantedBy = ["multi-user.target"];
         requires = ["idr-mesh-agent.socket"];
         wants = ["network-online.target" "idr-mesh-netd.socket"] ++ meshEtcd.targets;
-        after = ["network-online.target" "idr-mesh-agent.socket" "idr-mesh-netd.socket"] ++ meshEtcd.targets;
+        # Keep the host's addresses while workloads that stop before the
+        # agent flush their network filesystems. Scripted networking can
+        # remove an address independently of network-online.target.
+        after =
+          ["network-online.target" "idr-mesh-agent.socket" "idr-mesh-netd.socket"]
+          ++ meshEtcd.targets
+          ++ lib.optionals (!config.networking.useNetworkd) (map (interface: "network-addresses-${interface.name}.service") (lib.attrValues config.networking.interfaces));
         # A changed inventory reloads the agent, which reconciles its workloads.
         reloadTriggers = [config.environment.etc."idr-mesh/services.json".source];
         unitConfig = {

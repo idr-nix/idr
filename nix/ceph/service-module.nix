@@ -45,21 +45,62 @@ top: {
   fsid = cfg.settings.global.fsid or null;
   kinds = ["mon" "mgr" "osd" "mds" "rbd-mirror" "cephfs-mirror"];
   mirrors = ["rbd-mirror" "cephfs-mirror"];
+  inherit (cfg.daemons) autoControl autoMds;
+  # A unit per selected ID lets a deployment remove just the standbys.
+  # Only the instance that owns the ID starts its unit.
+  byId = cfg.daemons // {mds = cfg.daemons.mds // lib.genAttrs autoMds (_: {});};
+  placedMds = kind: id: kind == "mds" && lib.elem id autoMds;
   # The machine's daemons, as their kind, ID and entity.
-  local = lib.concatMap (kind:
-    map (id: {
-      inherit kind id;
+  fixed = lib.concatMap (kind:
+    lib.mapAttrsToList (id: options: {
+      inherit kind id options;
       name = "${kind}.${id}";
       # A mirror is one of the cluster's clients.
       entity =
         if lib.elem kind mirrors
         then "client.${kind}.${id}"
         else "${kind}.${id}";
-      unit = "${kind}-${id}";
-      options = cfg.daemons.${kind}.${id};
-    }) (lib.attrNames cfg.daemons.${kind}))
+      unit = "${lib.optionalString (placedMds kind id) "auto-"}${kind}-${id}";
+    })
+    byId.${kind})
   kinds;
-  hasMons = cfg.daemons.mon != {};
+  bootstrap = "client.bootstrap-osd";
+  # OSDs sharing a machine must share its failure domain. Keep the
+  # numbered OSDs' host if present, and respect explicit placement.
+  meshHost =
+    cfg.daemons.osd
+    == {}
+    && !lib.any (
+      section:
+        lib.any (option: lib.elem (lib.replaceStrings [" " "-"] ["_" "_"] option) ["crush_location" "crush_location_hook"]) (lib.attrNames section)
+    ) [(cfg.settings.global or {}) (cfg.settings.osd or {}) (cfg.cluster.config.global or {}) (cfg.cluster.config.osd or {})];
+  automatic =
+    lib.mapAttrsToList (slot: disk: rec {
+      kind = "osd";
+      id = "auto-${slot}";
+      name = "osd.${id}";
+      entity = bootstrap;
+      unit = "osd-${id}";
+      options = {
+        inherit (disk) device;
+        inherit meshHost;
+        db = null;
+        wal = null;
+        encryption.key = null;
+      };
+    })
+    cfg.daemons.autoOsd;
+  # One pair of units. The mesh assigns their Ceph ID before they start.
+  control = lib.optionals autoControl (map (kind: rec {
+    inherit kind;
+    id = "auto";
+    name = "${kind}.${id}";
+    entity = name;
+    unit = "${kind}-${id}";
+    options = {};
+  }) ["mon" "mgr"]);
+  local = fixed ++ automatic ++ control;
+  hasMons = autoControl || cfg.daemons.mon != {};
   # Crash reports of the machine's daemons reach the cluster as this entity.
   crash = local != [] && cfg.cluster.auth ? "client.crash";
   siteOption = what: example: {
@@ -138,6 +179,11 @@ top: {
           osd = "allow rw tag cephfs metadata=*, allow r tag cephfs data=*";
           mgr = "allow r";
         }
+        else if name == bootstrap
+        then {
+          mon = "profile bootstrap-osd, allow command 'osd dump', allow command 'versions'";
+          mgr = "allow command 'osd ok-to-stop'";
+        }
         else if name == "client.crash"
         then {
           mon = "profile crash";
@@ -160,6 +206,9 @@ top: {
     if daemon.kind == "mon"
     then config.idr.secrets.mon-keyring
     else config.idr.secrets.${secretName daemon.entity};
+
+  managers = lib.genAttrs (lib.filter (id: cfg.cluster.auth ? ${"mgr.${id}"}) cfg.mons) (id: config.idr.secrets.${secretName "mgr.${id}"});
+  controlFile = "/run/idr-mesh/shared/${meshId}/control.json";
 
   # What idr sets in ceph.conf. Daemons keep their data below the service's
   # state directory, and their sockets in runtime directories of their own.
@@ -195,12 +244,14 @@ top: {
           run_dir = "/run/${runtime}-${daemon.name}";
           admin_socket = "$run_dir/asok";
         }))
-    local);
+    fixed)
+    // lib.optionalAttrs autoControl (lib.mapAttrs' (id: key: lib.nameValuePair "mgr.${id}" {keyring = key.path;}) managers);
   settings = lib.recursiveUpdate defaults cfg.settings;
 
   # A daemon restarts when what it reads at its start changes: its package,
   # its sections of ceph.conf and its own options. Not for the list of
   # monitors, which only a new monitor reads.
+  assigned = daemon: autoControl && lib.elem daemon.kind ["mon" "mgr"];
   generation = daemon:
     builtins.hashString "sha256" (builtins.toJSON [
       (toString cfg.package)
@@ -209,7 +260,8 @@ top: {
         then cfg.peers
         else {}
       )
-      (map (section: removeAttrs (settings.${section} or {}) ["mon_initial_members"]) (["global" daemon.entity]
+      (map (section: removeAttrs (settings.${section} or {}) ["mon_initial_members"]) (["global"]
+        ++ lib.optional (!(assigned daemon)) daemon.entity
         ++ (
           if lib.elem daemon.kind mirrors
           then ["client"]
@@ -243,6 +295,17 @@ top: {
         then config.idr.secrets.mon-keyring.path
         else null;
     };
+    control =
+      if autoControl
+      then {
+        value = controlFile;
+        stored = "${shared}/values/${meshId}/control.json";
+        proposal = "${shared}/proposals/control.json";
+        instance = "${shared}/host/instance.json";
+        managers = lib.mapAttrs (_: key: key.path) managers;
+        inherit autoMds;
+      }
+      else null;
     roll = {
       stored = "${shared}/values/${meshId}/roll.json";
       proposal = "${shared}/proposals/roll.json";
@@ -265,9 +328,23 @@ top: {
         inherit (daemon) kind id;
         unit = "${unit}-${daemon.unit}";
         generation = generation daemon;
-        keyring = (keyringOf daemon).path;
+        keyring =
+          if autoControl && daemon.kind == "mgr"
+          then ""
+          else (keyringOf daemon).path;
       }
-      // lib.optionalAttrs (daemon.kind == "osd") {
+      // lib.optionalAttrs (assigned daemon) {
+        sections =
+          lib.mapAttrs (_: section: builtins.hashString "sha256" (builtins.toJSON section))
+          (lib.filterAttrs (name: _: lib.hasPrefix "${daemon.kind}." name) cfg.settings);
+      }
+      // lib.optionalAttrs (daemon.entity == bootstrap) {
+        allocate = {
+          inherit (daemon.options) device meshHost;
+          reserved = lib.attrNames cfg.cluster.osds;
+        };
+      }
+      // lib.optionalAttrs (daemon.kind == "osd" && daemon.entity != bootstrap) {
         inherit (daemon.options) device db wal;
         inherit (cfg.cluster.osds.${daemon.id}) uuid;
         encryption =
@@ -299,6 +376,13 @@ top: {
         if mine == []
         then config.idr.secrets.mon-keyring.path
         else "${state}/mon/${lib.head mine}/keyring";
+      control =
+        if autoControl
+        then {
+          value = controlFile;
+          stores = "${state}/mon";
+        }
+        else null;
       admin = config.idr.secrets.admin-keyring.path;
       auth = config.idr.secrets.auth.path;
       lease = "/run/idr-mesh/leases/apply.json";
@@ -619,15 +703,18 @@ top: {
       else toString set;
     address = top.idr-lib.listenerAddress host;
   in
-    if cfg.daemons.mgr != {} && lib.elem "prometheus" modules && address != null
+    if (autoControl || cfg.daemons.mgr != {}) && lib.elem "prometheus" modules && address != null
     then {
       inherit address;
       port = managerPort "mgr/prometheus/server_port" 9283;
     }
     else null;
   daemonUnit = daemon: let
-    keyring = keyringOf daemon;
-    targets = [keyring.restartTarget] ++ lib.optional (sealed daemon) config.idr.secrets."luks-osd-${daemon.id}".restartTarget;
+    keyrings =
+      if autoControl && daemon.kind == "mgr"
+      then lib.attrValues managers
+      else [(keyringOf daemon)];
+    targets = map (key: key.restartTarget) keyrings ++ lib.optional (sealed daemon) config.idr.secrets."luks-osd-${daemon.id}".restartTarget;
     exe =
       {
         mon = "ceph-mon";
@@ -656,7 +743,7 @@ top: {
         StateDirectoryMode = "0750";
         RuntimeDirectory = "${runtime}-${daemon.name}";
         SyslogIdentifier = "${unit}-${daemon.unit}";
-        SupplementaryGroups = [keyring.group] ++ lib.optional (daemon.kind == "osd") "disk" ++ lib.optionals (reaches daemon) (map (site: config.idr.secrets."peer-${site}".group) (lib.attrNames cfg.peers));
+        SupplementaryGroups = map (key: key.group) keyrings ++ lib.optional (daemon.kind == "osd") "disk" ++ lib.optionals (reaches daemon) (map (site: config.idr.secrets."peer-${site}".group) (lib.attrNames cfg.peers));
         LimitNOFILE = 1048576;
         LimitNPROC = 1048576;
         TasksMax = "infinity";
@@ -665,6 +752,9 @@ top: {
         RestartSec = 5;
         # An OSD flushes what it has on a stop.
         TimeoutStopSec = 120;
+      }
+      // lib.optionalAttrs (placedMds daemon.kind daemon.id) {
+        ExecCondition = "${node} selected ${directory}/node.json ${daemon.kind} ${daemon.id}";
       }
       // lib.optionalAttrs (daemon.kind == "osd") {
         # BlueStore asks for the device's properties.
@@ -694,7 +784,11 @@ top: {
 in {
   _class = "service";
   key = toString ./service-module.nix;
-  imports = [top.self.modules.service.mesh top.self.modules.service.telemetry];
+  imports = [
+    top.self.modules.service.mesh
+    top.self.modules.service.telemetry
+    ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${runtime}";};})
+  ];
 
   options.idr.ceph = {
     package = mkOption {
@@ -750,7 +844,7 @@ in {
     mons = mkOption {
       type = types.listOf (types.strMatching common.daemonId);
       example = ["a" "b" "c"];
-      description = "The IDs of the cluster's monitors, on all of its machines. Each runs where `daemons.mon` has it. A monitor that leaves this list leaves the cluster.";
+      description = "The IDs of the cluster's monitors, on all of its machines. Use `daemons.autoControl` to assign them or place each with `daemons.mon`. A monitor that leaves this list leaves the cluster.";
     };
 
     psk = mkOption {
@@ -811,6 +905,25 @@ in {
     };
 
     daemons = {
+      autoControl = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Claim one ID from `mons` for a monitor and a manager on this
+          mesh instance. Set this on all control machines and declare
+          `cluster.auth."mgr.<id>".key` for each ID.
+        '';
+      };
+      autoMds = mkOption {
+        type = types.listOf (types.strMatching common.daemonId);
+        default = [];
+        example = ["a" "b" "c"];
+        description = ''
+          IDs from `mons` on which to run a CephFS metadata server alongside
+          the monitor and manager. Give all `autoControl` instances the same
+          list and declare `cluster.auth."mds.<id>".key` for each listed ID.
+        '';
+      };
       mon = mkOption {
         type = types.attrsOf (types.submodule {});
         default = {};
@@ -840,6 +953,21 @@ in {
         default = {};
         example = {a = {};};
         description = "CephFS mirrors on this machine, by their IDs: each replicates the snapshots of mirrored directories to the `peers` that the filesystems name. Each needs `cluster.auth.\"client.cephfs-mirror.<id>\"`.";
+      };
+      autoOsd = mkOption {
+        type = types.attrsOf (types.submodule {
+          options.device = mkOption {
+            type = types.externalPath;
+            description = "Blank block device for the first start, then the same device on every boot.";
+          };
+        });
+        default = {};
+        example = {data.device = "/dev/vdb";};
+        description = ''
+          Dedicated devices by stable local slot name. Ceph assigns each
+          OSD a number on first start with the key of `client.bootstrap-osd`.
+          The same slots can be used on every machine.
+        '';
       };
       osd = mkOption {
         type = types.attrsOf (types.submodule {
@@ -900,8 +1028,9 @@ in {
         description = ''
           The cluster's cephx entities other than `mon.`, `client.admin` and
           the `clients`: one for each manager, OSD and metadata server, as
-          `osd.0`. The cluster has exactly these: an entity that leaves the
-          configuration is removed from the cluster, with its access.
+          `osd.0`. Ceph owns the keys of automatically allocated OSDs.
+          Any other entity that leaves the configuration is removed from
+          the cluster, with its access.
         '';
       };
 
@@ -1755,12 +1884,28 @@ in {
           message = "idr.ceph.keys.mon and idr.ceph.keys.admin of ${unit} are required on a machine with monitors.";
         }
         {
-          assertion = lib.all (daemon: daemon.kind == "mon" || entities ? ${daemon.entity}) local;
+          assertion = !autoControl || (cfg.daemons.mon == {} && cfg.daemons.mgr == {} && config.idr.mesh.instanceName != null && lib.all (id: managers ? ${id}) cfg.mons);
+          message = "idr.ceph.daemons.autoControl of ${unit} needs idr.mesh.instanceName, a cluster.auth.\"mgr.<id>\".key for every ID in mons, and no explicit daemons.mon or daemons.mgr.";
+        }
+        {
+          assertion = autoMds == [] || (autoControl && lib.allUnique autoMds && lib.all (id: lib.elem id cfg.mons && !(cfg.daemons.mds ? ${id})) autoMds);
+          message = "idr.ceph.daemons.autoMds of ${unit} needs autoControl and distinct IDs from mons that are not also in daemons.mds.";
+        }
+        {
+          assertion = automatic == [] || (config.idr.mesh.instanceName != null && cfg.cluster.auth ? ${bootstrap});
+          message = "idr.ceph.daemons.autoOsd of ${unit} needs idr.mesh.instanceName and cluster.auth.\"${bootstrap}\".key.";
+        }
+        {
+          assertion = lib.all (daemon: daemon.kind == "mon" || entities ? ${daemon.entity}) fixed;
           message = "idr.ceph.daemons of ${unit}: each manager, OSD and metadata server needs its key in idr.ceph.cluster.auth.";
         }
         {
           assertion = lib.all (name: builtins.match "(mgr|osd|mds|client)\\.[A-Za-z0-9][A-Za-z0-9._-]{0,62}" name != null) entityNames && !(cfg.cluster.auth ? "client.admin") && lib.all (client: client.entity != "client.admin") (lib.attrValues cfg.clients);
           message = "idr.ceph.cluster.auth of ${unit}: entities are named as mgr.<id>, osd.<number>, mds.<id> or client.<name>; mon. and client.admin are in idr.ceph.keys.";
+        }
+        {
+          assertion = lib.all (osd: builtins.match "1dce0001-....-8.*" osd.uuid == null) (lib.attrValues cfg.cluster.osds);
+          message = "idr.ceph.cluster.osds of ${unit}: UUIDs starting with 1dce0001-xxxx-8 are reserved for automatic OSDs.";
         }
         {
           assertion = lib.all (id: builtins.match common.osdId id != null) (lib.attrNames cfg.daemons.osd ++ lib.attrNames cfg.cluster.osds);
@@ -1792,7 +1937,7 @@ in {
           message = "idr.ceph of ${unit}: each entity and client has capabilities.";
         }
         {
-          assertion = lib.allUnique (lib.concatMap (osd: lib.filter (path: path != null) [osd.device osd.db osd.wal]) (lib.attrValues cfg.daemons.osd));
+          assertion = lib.allUnique (map (disk: disk.device) (lib.attrValues cfg.daemons.autoOsd) ++ lib.concatMap (osd: lib.filter (path: path != null) [osd.device osd.db osd.wal]) (lib.attrValues cfg.daemons.osd));
           message = "idr.ceph.daemons.osd of ${unit}: each OSD has devices of its own, also for its RocksDB and write-ahead log.";
         }
         {
@@ -1911,12 +2056,13 @@ in {
       ++ map (kind: {
         assertion = lib.all (id: builtins.match common.daemonId id != null) (lib.attrNames cfg.daemons.${kind});
         message = "idr.ceph.daemons.${kind} of ${unit}: IDs are letters, digits, `_` and `-`.";
-      }) ["mon" "mgr" "mds" "rbd-mirror" "cephfs-mirror"];
+      }) ["mon" "mgr" "mds" "rbd-mirror" "cephfs-mirror" "autoOsd"];
 
     idr.ceph.cluster.osds = lib.listToAttrs (map (name: lib.nameValuePair (lib.removePrefix "osd." name) {}) (lib.filter (lib.hasPrefix "osd.") (lib.attrNames cfg.cluster.auth)));
 
     idr.mesh = {
       restartUnitsOnAddressChange = map (daemon: daemon.unit) local;
+      instanceName = lib.mkIf (autoControl || automatic != []) (lib.mkDefault {generate = true;});
       peers = lib.mkMerge (
         [
           {
@@ -1945,7 +2091,7 @@ in {
         })
         cfg.peers
       );
-      shared = ["mons" "roll" "monkey"];
+      shared = ["mons" "roll" "monkey"] ++ lib.optional autoControl "control";
       # The agent reads the monitors' addresses itself.
       reloadOnShared = false;
       # The machines with monitors apply the declaration deployed last, with
@@ -1968,7 +2114,8 @@ in {
     };
 
     idr.secrets =
-      lib.listToAttrs (map (daemon: lib.nameValuePair (secretName daemon.entity) (common.keyring daemon.entity entities.${daemon.entity}.key)) (lib.filter (daemon: daemon.kind != "mon") local))
+      lib.listToAttrs (map (daemon: lib.nameValuePair (secretName daemon.entity) (common.keyring daemon.entity entities.${daemon.entity}.key)) (lib.filter (daemon: daemon.kind != "mon") (fixed ++ automatic)))
+      // lib.optionalAttrs autoControl (lib.mapAttrs' (id: _: lib.nameValuePair (secretName "mgr.${id}") (common.keyring "mgr.${id}" entities."mgr.${id}".key)) managers)
       // lib.optionalAttrs crash {${secretName "client.crash"} = common.keyring "client.crash" entities."client.crash".key;}
       // lib.mapAttrs' (site: peer: lib.nameValuePair "peer-${site}" (common.keyring peer.entity peer.key)) cfg.peers
       // lib.listToAttrs (map (daemon: lib.nameValuePair "luks-osd-${daemon.id}" daemon.options.encryption.key) (lib.filter sealed local))
@@ -2034,6 +2181,11 @@ in {
       description = "Ceph on ${unit}";
       wants = ["${unit}-roll.service"];
       serviceConfig = {
+        # Recreate the DynamicUser state link before placement checks for a
+        # monitor store on a machine whose root was reset at boot.
+        StateDirectory = lib.mkIf autoControl runtime;
+        StateDirectoryMode = lib.mkIf autoControl "0750";
+        ExecStartPre = lib.optional autoControl "+${node} place ${directory}/node.json ${unit}";
         DynamicUser = true;
         User = runtime;
         RuntimeDirectory = runtime;

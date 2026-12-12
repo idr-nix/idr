@@ -271,9 +271,12 @@ plan part declared secrets observed = case part of
   where
     grants = M.fromList [(m, g) | (name, g) <- M.toList (granted secrets), Just m <- [managed name]]
     held = M.fromList [(m, e) | (name, e) <- M.toList (entities observed), Just m <- [managed name]]
+    automatic = M.filter isAllocated (slots observed)
+    automaticEntities = S.fromList ["osd." <> nameText slot | slot <- M.keys automatic]
     authSteps =
       [ step
       | entity <- both grants held,
+        nameText (managedName entity) `S.notMember` automaticEntities,
         let same = case (M.lookup entity grants, M.lookup entity held) of
               (Just g, Just (key', caps')) -> keyText (key g) == key' && M.mapKeys nameText (caps g) == caps'
               _ -> False,
@@ -353,7 +356,7 @@ plan part declared secrets observed = case part of
         all ((== build (ownVersion observed)) . build) (osdVersions observed),
         -- Also those that are down: the cluster counts the versions of
         -- the OSDs that are up, and an older one could not come back.
-        and [maybe False snd (M.lookup slot (slotStates observed)) | slot <- M.keys (osds declared)],
+        and [maybe False snd (M.lookup slot (slotStates observed)) | slot <- M.keys (osds declared) ++ M.keys automatic],
         step <- kept (OsdRelease release) True True (requiredRelease observed == nameText release)
       ]
     groupSteps =
@@ -591,7 +594,7 @@ undeclared declared observed =
   [ ("pool", filter (`M.notMember` pools declared) (M.keys (poolsFound observed))),
     ("filesystem", filter (`M.notMember` filesystems declared) (M.keys (filesystemsFound observed))),
     ("gateway user", filter (`M.notMember` rgwUsers declared) (M.keys (gatewayUsers observed))),
-    ("osd", filter (`M.notMember` osds declared) (M.keys (slots observed)))
+    ("osd", filter (`M.notMember` osds declared) (M.keys (M.filter (not . isAllocated) (slots observed))))
   ]
 
 -- A gateway user's declared keys: secret keys by access keys.

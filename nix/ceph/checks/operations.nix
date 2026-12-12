@@ -171,7 +171,9 @@ top: {lib, ...}: {
       name = "ceph-osd-addition";
       restart = ["mon.b" "mgr.b" "osd.0" "osd.2"];
       changes.cluster.auth."osd.3".key = common.key "osd-3";
+      changes.cluster.auth."client.bootstrap-osd".key = common.key "mgr-c";
       daemons = lib.recursiveUpdate common.daemons {
+        gamma.autoOsd.extra.device = "/dev/vdc";
         beta.osd."3" = {
           device = "/dev/vdc";
           encryption.key = common.key "luks";
@@ -181,8 +183,9 @@ top: {lib, ...}: {
         switch("changed")
         wait_for_roll()
 
-        with subtest("an OSD is added on an encrypted volume"):
-            alpha.wait_until_succeeds(admin + "osd dump --format json | jq -e '[.osds[] | select(.up == 1)] | length == 4'", timeout=240)
+        with subtest("a new automatic OSD leaves the declared number to the encrypted OSD"):
+            alpha.wait_until_succeeds(admin + "osd dump --format json | jq -e '[.osds[] | select(.up == 1)] | length == 5'", timeout=240)
+            gamma.succeed("grep -qx 4 /var/lib/private/idr-ceph-ceph/osd/auto-extra/whoami")
             beta.succeed("cryptsetup status idr-ceph-ceph-osd-3 | grep -q 'type: *LUKS2'")
             # The device holds nothing that tells what it is for.
             beta.fail("ceph-bluestore-tool show-label --dev /dev/vdc")

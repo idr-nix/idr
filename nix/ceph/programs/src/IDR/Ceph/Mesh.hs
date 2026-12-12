@@ -6,6 +6,10 @@ module IDR.Ceph.Mesh
   ( Mons (..),
     Keys (..),
     known,
+    Control (..),
+    instanceName,
+    assigned,
+    workloadName,
     monHost,
     Shared (..),
     readShared,
@@ -16,9 +20,12 @@ module IDR.Ceph.Mesh
 where
 
 import Control.Concurrent (threadDelay)
+import Control.Monad (unless)
 import Data.Aeson (FromJSON (..), ToJSON (..), Value, eitherDecodeStrict', encode, object, withObject, (.!=), (.:), (.:?), (.=))
 import Data.Aeson.Types (Parser, parseMaybe)
 import Data.ByteString.Lazy qualified as BL
+import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
+import Data.List (nub)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as M
 import Data.Maybe (mapMaybe)
@@ -28,7 +35,42 @@ import IDR.Ceph.Types
 import IDR.Common.File (Private, handOff, readOptionalFile)
 import IDR.Common.MeshValue (Proposal (Proposal), Revision, Stored (Stored))
 import IDR.Common.Process (ChildStderr (..), readProcessBytes)
+import IDR.Common.State qualified as State
 import System.Exit (ExitCode (..))
+
+-- A monitor ID stays with its mesh instance, even while the instance
+-- is away or the ID has left the monitor map.
+data Control = Control Text (Map Name Name)
+
+instance FromJSON Control where
+  parseJSON = withObject "Ceph control nodes" $ \o -> do
+    version <- o .: "version"
+    unless (version == (1 :: Int)) $ fail "Unknown Ceph control version"
+    owners <- o .: "owners"
+    let valid n = T.length (nameText n) <= 40 && T.all (\c -> isAsciiLower c || isAsciiUpper c || isDigit c || c == '_' || c == '-') (nameText n)
+    unless (all valid (M.keys owners) && length (nub (M.elems owners)) == M.size owners) $ fail "Invalid Ceph control assignments"
+    Control <$> o .: "fsid" <*> pure owners
+
+instance ToJSON Control where
+  toJSON (Control cluster owners) = object ["version" .= (1 :: Int), "fsid" .= cluster, "owners" .= owners]
+
+instanceName :: FilePath -> IO Name
+instanceName path = do
+  result <- State.readHeld 1 parseJSON path
+  case result of
+    State.Held n -> pure n
+    _ -> fail "Missing mesh instance name"
+
+workloadName :: FilePath
+workloadName = "/run/idr-mesh/host/instance.json"
+
+assigned :: Text -> FilePath -> FilePath -> IO Name
+assigned expected source file = do
+  owner <- instanceName source
+  found <- readShared file
+  case found of
+    Set _ (Control cluster owners) | cluster == expected, [member] <- M.keys (M.filter (== owner) owners) -> pure member
+    _ -> fail ("No Ceph monitor assigned to " ++ nameString owner)
 
 -- {"mons": {"a": "fdb4:…"}}: the mesh address of each monitor.
 newtype Mons = Mons (Map Name Address)

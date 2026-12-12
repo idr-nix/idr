@@ -77,8 +77,16 @@ leaves : Nat → Nat → Bool → Bool
 leaves = K.leaves
 {-# COMPILE GHC leaves as leaves #-}
 
+mayReserve : Bool → Bool → Bool
+mayReserve = K.mayReserve
+{-# COMPILE GHC mayReserve as mayReserve #-}
+
+decideSlot : Bool → Label → Bool → Device
+decideSlot ready l b = deviceOut (K.commission ready (K.decideDevice (labelIn l) b))
+{-# COMPILE GHC decideSlot as decideSlot #-}
+
 decideDevice : Label → Bool → Device
-decideDevice l b = deviceOut (K.decideDevice (labelIn l) b)
+decideDevice = decideSlot Bool.false
 {-# COMPILE GHC decideDevice as decideDevice #-}
 
 data Lock : Set where

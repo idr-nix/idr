@@ -4,7 +4,12 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
     common = import ./common.nix {inherit top lib;};
-    declaration = common.cluster {idr.ceph.cluster.rbd.rbd.images.raw.snapshots.base = {};};
+    declaration = common.cluster {
+      idr.ceph.cluster.rbd.rbd = {
+        images.raw.snapshots.base = {};
+        namespaces.replicas = {};
+      };
+    };
     # The cluster without its client, a pool, its filesystem and a monitor.
     reduced = let
       ceph = declaration.idr.ceph;
@@ -38,8 +43,22 @@ top: {lib, ...}: {
 
       nodes = lib.mkMerge [
         (lib.mapAttrs (name: local: {
+            config,
+            pkgs,
+            ...
+          }: {
             imports = [(common.machine name)];
             system.services.ceph = common.service declaration local;
+            system.services.replica = {
+              imports = [top.self.modules.service.mesh config.system.services.ceph.idr.ceph.clients.app.module common.manual];
+              idr.mesh.id = declaration.idr.ceph.clients.app.meshId;
+              idr.ceph-client.app.rbd.maps."rbd/replicas/data" = {
+                perInstanceSize = "128M";
+                mount.path = "/mnt/replica";
+              };
+              process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
+              systemd.service.serviceConfig.DynamicUser = true;
+            };
             specialisation.reduced.configuration.system.services = lib.mkForce {
               ceph = common.service reduced reducedDaemons.${name};
             };
@@ -89,8 +108,11 @@ top: {lib, ...}: {
       testScript =
         common.script
         + ''
+          import json
+          from shlex import quote
+
           with subtest("the monitors form a quorum, and the OSDs join"):
-              form_cluster((gamma, "store"))
+              form_cluster((gamma, "store"), (alpha, "replica"), (beta, "replica"))
 
           with subtest("the declared state is applied"):
               alpha.wait_until_succeeds(admin + "fs ls --format json | jq -e '.[0].name == \"shared\"'", timeout=120)
@@ -129,6 +151,51 @@ top: {lib, ...}: {
               started(gamma, "store", 120)
               gamma.wait_until_succeeds("grep image /mnt/disk/file && grep filesystem /mnt/shared/file", timeout=60)
 
+          with subtest("identical replicas create separate exclusive images"):
+              identity = "/var/lib/idr-mesh-names/replica.json"
+              volumes = {}
+              for machine in (alpha, beta):
+                  started(machine, "replica", 120)
+                  owner = json.loads(machine.succeed(f"cat {identity}"))["state"]
+                  volume = f"rbd/replicas/idr-${declaration.idr.ceph.clients.app.meshId}.{owner}.data"
+                  volumes[machine.name] = volume
+                  alpha.succeed(f"idr-ceph ceph rbd info {volume} --format json | jq -e '.size == 134217728'")
+                  machine.succeed("mountpoint /mnt/replica", "hostname > /mnt/replica/owner && sync")
+              assert volumes["alpha"] != volumes["beta"]
+              gamma.fail("timeout 15 idr-ceph ceph rbd device map --options noudev,exclusive,mount_timeout=5 " + volumes["alpha"])
+              gamma.succeed("dmesg | grep -F 'peer will not release lock'")
+
+          with subtest("an instance detaches at shutdown and gets its own data back"):
+              beta.shutdown()
+              beta.start()
+              beta.wait_for_unit("multi-user.target")
+              beta.succeed("systemctl start --no-block ceph.service replica.service")
+              started(beta, "replica", 90)
+              beta.succeed("grep -x beta /mnt/replica/owner")
+              alpha.wait_until_succeeds(healthy, timeout=90)
+
+          with subtest("the name and reservations move the volume to a replacement VM"):
+              alpha.succeed("systemctl stop idr-mesh-netns@replica.service")
+              alpha.fail("findmnt /mnt/replica")
+              for path in alpha.succeed(f"ls {identity}*").split():
+                  contents = alpha.succeed(f"cat {path}")
+                  gamma.succeed(f"umask 077; printf %s {quote(contents)} > {path}")
+              alpha.succeed(f"mv {identity}* /root/")
+              gamma.succeed("systemctl start --no-block replica.service")
+              started(gamma, "replica", 60)
+              gamma.succeed("grep -x alpha /mnt/replica/owner")
+              beta.succeed("grep -x beta /mnt/replica/owner")
+
+          with subtest("a different image under the same name is refused"):
+              beta.succeed("systemctl stop idr-mesh-netns@replica.service")
+              image = volumes["beta"]
+              alpha.succeed(f"idr-ceph ceph rbd mv {image} {image}-kept",
+                            f"idr-ceph ceph rbd create --size 128M {image}")
+              beta.succeed("systemctl start --no-block replica.service")
+              beta.wait_until_succeeds(f"journalctl -b -u replica-ceph-app-attach -o cat | grep -F '{image} has been replaced'", timeout=45)
+              beta.fail("findmnt /mnt/replica")
+              beta.succeed("systemctl stop idr-mesh-netns@replica.service")
+
           with subtest("what leaves the configuration keeps its data and loses its access"):
               # The service's machine first: its image and filesystem are
               # detached while the cluster still serves them.
@@ -136,7 +203,7 @@ top: {lib, ...}: {
               for machine in [gamma, alpha, beta]:
                   machine.succeed("/run/booted-system/specialisation/reduced/bin/switch-to-configuration test >&2", timeout=180)
               # The service is gone, with what the kernel held for it.
-              gamma.fail("findmnt /mnt/shared || findmnt /mnt/disk")
+              gamma.fail("findmnt /mnt/shared || findmnt /mnt/disk || findmnt /mnt/replica")
               # Nothing on the machine waits for the cluster that it no longer reaches.
               gamma.succeed("timeout 60 sync")
               alpha.wait_until_succeeds(admin + "auth ls --format json | jq -e '[.auth_dump[].entity] | index(\"client.app\") | not'", timeout=120)
@@ -144,6 +211,7 @@ top: {lib, ...}: {
               alpha.wait_until_succeeds(admin + "fs dump --format json | jq -e '.filesystems[0].mdsmap | .flags_state.refuse_client_session and .max_mds == 0'", timeout=120)
               # The pool and its object are there for the administrator.
               alpha.succeed("idr-ceph ceph rados --pool data get greeting - | grep gamma")
+              alpha.succeed("idr-ceph ceph rbd info " + volumes["alpha"])
               alpha.succeed(admin + "fs ls --format json | jq -e '.[0].name == \"shared\"'")
               alpha.succeed(admin + "osd pool ls --format json | jq -e 'index(\"data\")'")
 

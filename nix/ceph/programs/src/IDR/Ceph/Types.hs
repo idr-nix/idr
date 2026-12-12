@@ -16,6 +16,8 @@ module IDR.Ceph.Types
     addressText,
     Name,
     parseName,
+    allocatedUuid,
+    isAllocated,
     nameText,
     nameString,
     PoolName,
@@ -83,6 +85,14 @@ nameText (Name n) = n
 
 nameString :: Name -> String
 nameString = T.unpack . nameText
+
+-- A UUIDv8 namespace for OSDs whose auth entry belongs to Ceph. The
+-- monitor can distinguish them even after the bootstrap key is retired.
+allocatedUuid :: Text -> Text
+allocatedUuid randomUuid = "1dce0001-" <> T.take 5 (T.drop 9 randomUuid) <> "8" <> T.drop 15 randomUuid
+
+isAllocated :: Text -> Bool
+isAllocated u = T.length u == 36 && allocatedUuid u == u
 
 -- A pool that Ceph made itself, as `.mgr`, under a name that no declared
 -- pool has. It reaches a command as one argument, which is no option.

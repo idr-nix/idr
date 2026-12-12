@@ -54,6 +54,17 @@ in {
           };
           maps = mkOption {
             type = types.attrsOf (types.submodule {
+              options.perInstanceSize = mkOption {
+                type = types.nullOr (types.strMatching "[1-9][0-9]*[MGT]");
+                default = null;
+                example = "20G";
+                description = ''
+                  Initial size of an exclusive image per named mesh instance.
+                  The map's last component names the volume within the instance.
+                  Changing this size leaves existing images intact. With null
+                  the map uses the named image or snapshot as given.
+                '';
+              };
               options.options = mkOption {
                 type = types.listOf (types.strMatching "[A-Za-z0-9_=.:-]+");
                 default = [];

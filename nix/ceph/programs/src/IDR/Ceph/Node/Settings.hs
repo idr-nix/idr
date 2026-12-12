@@ -4,11 +4,19 @@
 module IDR.Ceph.Node.Settings
   ( Settings (..),
     MonSettings (..),
+    Placement (..),
+    readDaemonSettings,
+    readHostSettings,
     RollSettings (..),
     TurnSettings (..),
     KeySettings (..),
     Daemon (..),
     Disk (..),
+    Allocation (..),
+    Storage (..),
+    disk,
+    daemonDirectory,
+    principal,
     Sealed (..),
     block,
     daemonName,
@@ -19,10 +27,13 @@ where
 
 import Control.Monad (unless)
 import Data.Aeson (FromJSON (..), withObject, (.!=), (.:), (.:?))
+import Data.Map.Strict qualified as M
 import Data.Text (Text)
 import Data.Text qualified as T
+import IDR.Ceph.Mesh (assigned, workloadName)
 import IDR.Ceph.Types
 import IDR.Common.State (readJson)
+import System.FilePath ((</>))
 
 data Settings = Settings
   { fsid :: Text,
@@ -37,6 +48,7 @@ data Settings = Settings
     -- The agent's runtime directory; a daemon's has its name after a dash.
     runtime :: FilePath,
     mons :: MonSettings,
+    control :: Maybe Placement,
     lock :: RollSettings,
     -- Where the machines tell each other the key of the monitors that each
     -- has been given; a client has none.
@@ -64,6 +76,19 @@ data MonSettings = MonSettings
     monKeyring :: Maybe FilePath
   }
 
+data Placement = Placement
+  { controlValue :: FilePath,
+    controlStored :: FilePath,
+    controlProposal :: FilePath,
+    controlInstance :: FilePath,
+    managers :: M.Map Name FilePath,
+    autoMds :: [Name]
+  }
+
+instance FromJSON Placement where
+  parseJSON = withObject "automatic control" $ \o ->
+    Placement <$> o .: "value" <*> o .: "stored" <*> o .: "proposal" <*> o .: "instance" <*> o .: "managers" <*> o .:? "autoMds" .!= []
+
 data RollSettings = RollSettings {lockStored :: FilePath, lockProposal :: FilePath, meshTurn :: Maybe TurnSettings}
 
 -- The turn belongs to the main workload; its root controller keeps this
@@ -73,12 +98,27 @@ data TurnSettings = TurnSettings {turnWorkload :: String, turnJournal :: FilePat
 data Daemon = Daemon
   { kind :: Kind,
     name :: Name,
+    localId :: Name,
     unit :: String,
     -- Changes when the daemon is to restart.
     generation :: Text,
+    -- Per-ID settings of a unit whose ID is assigned at runtime.
+    sections :: M.Map Text Text,
     keyring :: FilePath,
-    disk :: Maybe Disk
+    storage :: Storage
   }
+
+data Storage = NoDisk | Numbered Disk | Automatic Allocation
+
+disk :: Daemon -> Maybe Disk
+disk daemon = case storage daemon of
+  Numbered d -> Just d
+  _ -> Nothing
+
+data Allocation = Allocation {targetDevice :: FilePath, reserved :: [Name], meshHost :: Bool}
+
+instance FromJSON Allocation where
+  parseJSON = withObject "automatic OSD" $ \o -> Allocation <$> o .: "device" <*> o .: "reserved" <*> o .: "meshHost"
 
 -- An OSD's devices. With `sealed`, its data is on a LUKS volume of `device`.
 data Disk = Disk {device :: FilePath, db :: Maybe FilePath, wal :: Maybe FilePath, uuid :: Text, sealed :: Maybe Sealed}
@@ -98,7 +138,7 @@ instance FromJSON Settings where
   parseJSON = withObject "node settings" $ \o -> do
     version <- o .: "version"
     unless (version == (1 :: Int)) $ fail "node settings of another version"
-    Settings <$> o .: "fsid" <*> o .: "state" <*> o .: "static" <*> o .:? "private_config" .!= False <*> o .: "conf" <*> o .: "runtime" <*> o .: "mons" <*> o .: "roll" <*> o .:? "keys" <*> o .: "stage" <*> (o .:? "drafts" .!= "/var/lib/idr-mesh/drafts") <*> o .: "addresses" <*> o .: "daemons" <*> o .: "units"
+    Settings <$> o .: "fsid" <*> o .: "state" <*> o .: "static" <*> o .:? "private_config" .!= False <*> o .: "conf" <*> o .: "runtime" <*> o .: "mons" <*> o .:? "control" <*> o .: "roll" <*> o .:? "keys" <*> o .: "stage" <*> (o .:? "drafts" .!= "/var/lib/idr-mesh/drafts") <*> o .: "addresses" <*> o .: "daemons" <*> o .: "units"
 
 instance FromJSON MonSettings where
   parseJSON = withObject "monitor settings" $ \o ->
@@ -113,21 +153,54 @@ instance FromJSON TurnSettings where
 instance FromJSON Daemon where
   parseJSON = withObject "daemon" $ \o -> do
     kind' <- o .: "kind"
-    disk' <- case kind' of
-      Osd -> Just <$> (Disk <$> o .: "device" <*> o .:? "db" <*> o .:? "wal" <*> o .: "uuid" <*> o .:? "encryption")
-      _ -> pure Nothing
-    Daemon kind' <$> o .: "id" <*> o .: "unit" <*> o .: "generation" <*> o .: "keyring" <*> pure disk'
+    devices <- case kind' of
+      Osd -> do
+        allocate <- o .:? "allocate"
+        case allocate of
+          Just request -> pure (Automatic request)
+          Nothing -> Numbered <$> (Disk <$> o .: "device" <*> o .:? "db" <*> o .:? "wal" <*> o .: "uuid" <*> o .:? "encryption")
+      _ -> pure NoDisk
+    identifier <- o .: "id"
+    Daemon kind' identifier identifier <$> o .: "unit" <*> o .: "generation" <*> o .:? "sections" .!= M.empty <*> o .: "keyring" <*> pure devices
 
 -- As Ceph names the daemon: `osd.0`.
 daemonName :: Daemon -> String
 daemonName daemon = T.unpack (kindText (kind daemon)) ++ "." ++ nameString (name daemon)
 
+principal :: Daemon -> String
+principal daemon = case storage daemon of
+  Automatic _ -> "client.bootstrap-osd"
+  _ -> T.unpack (entityText (entityOf (kind daemon) (name daemon)))
+
+daemonDirectory :: Settings -> Daemon -> FilePath
+daemonDirectory settings daemon = state settings </> T.unpack (kindText (kind daemon)) </> nameString (name daemon)
+
 -- The daemon's runtime directory, with its admin socket.
 daemonRuntime :: Settings -> Daemon -> FilePath
-daemonRuntime settings daemon = runtime settings ++ "-" ++ daemonName daemon
+daemonRuntime settings daemon = runtime settings ++ "-" ++ daemonName daemon {name = localId daemon}
 
 readSettings :: FilePath -> IO Settings
 readSettings = readJson
+
+-- Unit names and runtime directories stay local. Ceph, the monitor store
+-- and the rolling controller all use the ID committed by the mesh.
+resolve :: (Placement -> FilePath) -> (Placement -> FilePath) -> Settings -> IO Settings
+resolve identity view settings = case control settings of
+  Nothing -> pure settings
+  Just placement -> do
+    member <- assigned (fsid settings) (identity placement) (view placement)
+    let choose d = case kind d of
+          Mon -> [d {name = member}]
+          Mgr -> [d {name = member, keyring = key} | Just key <- [M.lookup member (managers placement)]]
+          Mds | name d `elem` autoMds placement -> [d | name d == member]
+          _ -> [d]
+    pure settings {mons = (mons settings) {local = [member]}, daemons = concatMap choose (daemons settings)}
+
+readDaemonSettings :: FilePath -> IO Settings
+readDaemonSettings path = readSettings path >>= resolve (const workloadName) controlValue
+
+readHostSettings :: FilePath -> IO Settings
+readHostSettings path = readSettings path >>= resolve controlInstance controlStored
 
 -- The shared value of the monitors' keys: as the workload reads it, and as
 -- root reads and proposes it on the host.

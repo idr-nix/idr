@@ -144,6 +144,17 @@ leaves-safe _ zero true ()
 leaves-safe _ (suc zero) true ()
 leaves-safe _ (suc (suc (suc _))) true ()
 
+-- A control instance with no assignment may claim an ID only for a
+-- fresh store. A reservation survives failure, regardless of liveness.
+mayReserve : (hasStore reserved : Bool) → Bool
+mayReserve false false = true
+mayReserve _ _ = false
+
+reserve-fresh : ∀ s r → mayReserve s r ≡ true → (s ≡ false) × (r ≡ false)
+reserve-fresh false false refl = refl , refl
+reserve-fresh false true ()
+reserve-fresh true _ ()
+
 -- OSD devices --------------------------------------------------------------------
 
 -- What a device's BlueStore label says.
@@ -186,6 +197,17 @@ format-blank foreign _ ()
 -- A device that holds this OSD is never formatted again.
 own-kept : ∀ b → decideDevice own b ≡ adopt
 own-kept _ = refl
+
+-- After a dynamic slot has been commissioned, a missing label may
+-- mean the wrong device was attached. Never make a replacement on boot.
+commission : Bool → Device → Device
+commission true format = refuse
+commission _ d = d
+
+commissioned-never-formats : ∀ d → commission true d ≡ format → ⊥
+commissioned-never-formats format ()
+commissioned-never-formats adopt ()
+commissioned-never-formats refuse ()
 
 -- The cluster's lock --------------------------------------------------------------
 

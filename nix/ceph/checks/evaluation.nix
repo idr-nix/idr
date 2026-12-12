@@ -37,6 +37,17 @@
   monitors = host common.daemons.alpha;
   # A machine with an OSD only.
   storage = host {osd."2".device = "/dev/vdb";};
+  automatic = machine {
+    ceph = common.service (common.cluster {idr.ceph.cluster.auth."client.bootstrap-osd".key = common.key "osd-3";}) {
+      autoOsd.data.device = "/dev/vdb";
+      autoOsd.extra.device = "/dev/vdc";
+    };
+  };
+  controlNode = local:
+    machine {
+      ceph = common.service (common.cluster {idr.ceph.cluster.auth."mgr.c".key = common.key "mgr-c";}) ({autoControl = true;} // local);
+    };
+  control = controlNode {autoMds = ["a"];};
   json = service: name: builtins.fromJSON (builtins.unsafeDiscardStringContext service.configData.${name}.text);
   conf = service: builtins.unsafeDiscardStringContext service.configData."ceph.conf".text;
   cluster = json monitors.system.services.ceph "cluster.json";
@@ -44,11 +55,11 @@
   secrets = config: lib.attrNames config.system.services.ceph.idr.secrets;
   failed = config: map (assertion: assertion.message) (lib.filter (assertion: !assertion.assertion) config.assertions);
   refuses = changes: text: lib.any (lib.hasInfix text) (failed (machine {ceph = common.service (common.cluster changes) common.daemons.alpha;}).system.services.ceph);
-  consumer =
+  appWith = settings:
     (machine {
       ceph = common.service declaration common.daemons.alpha;
-      app = {config, ...}: {
-        imports = [top.self.modules.service.mesh monitors.system.services.ceph.idr.ceph.clients.app.module];
+      app = {
+        imports = [top.self.modules.service.mesh monitors.system.services.ceph.idr.ceph.clients.app.module settings];
         idr.mesh.id = "a1a1a1a1a1a1";
         idr.ceph-client.app.rbd.maps."rbd/tenant/disk".mount.path = "/mnt/disk";
         process.argv = ["/bin/app"];
@@ -57,6 +68,8 @@
     .system
     .services
     .app;
+  consumer = appWith {};
+  perInstance = {idr.ceph-client.app.rbd.maps."rbd/tenant/disk".perInstanceSize = "1G";};
 in
   # ceph.conf has the declared sections, without options that are null, and
   # each daemon's keyring.
@@ -118,6 +131,39 @@ in
     generation node "osd" != generation other "osd" && generation node "mon" == generation other "mon";
   # A machine reads the keys of its own daemons; one with monitors, all.
   assert secrets storage == ["key-osd-2"];
+  assert secrets automatic == ["key-client-bootstrap-osd"];
+  assert !(lib.elem "control" automatic.system.services.ceph.idr.mesh.shared);
+  assert control.system.services.ceph.idr.mesh.instanceName.generate;
+  assert (failed control.system.services.ceph) == [];
+  assert lib.elem "control" control.system.services.ceph.idr.mesh.shared;
+  assert lib.all (name: lib.elem name (secrets control)) ["admin-keyring" "mon-keyring" "key-mgr-a" "key-mgr-b" "key-mgr-c" "key-mds-a"];
+  assert let
+    rejects = local: message: lib.any (lib.hasInfix message) (failed (controlNode local).system.services.ceph);
+  in
+    rejects {
+      autoControl = false;
+      autoMds = ["a"];
+    } "autoMds"
+    && rejects {autoMds = ["a" "a"];} "autoMds"
+    && rejects {autoMds = ["d"];} "autoMds"
+    && rejects {
+      autoMds = ["a"];
+      mds.a = {};
+    } "autoMds"
+    && rejects {autoMds = ["b"];} "needs its key";
+  assert refuses {
+    idr.ceph.daemons.autoControl = true;
+    idr.ceph.cluster.auth."mgr.c".key = common.key "mgr-c";
+  } "no explicit";
+  assert lib.any (lib.hasInfix "autoControl") (failed (host {autoControl = true;}).system.services.ceph);
+  assert automatic.system.services.ceph.idr.stateDirectories.default == "/var/lib/private/idr-ceph-ceph";
+  assert automatic.system.services.ceph.idr.mesh.instanceName.generate;
+  assert (failed automatic.system.services.ceph) == [];
+  assert refuses {idr.ceph.daemons.autoOsd.data.device = "/dev/vdc";} "client.bootstrap-osd";
+  assert refuses {
+    idr.ceph.cluster.auth."client.bootstrap-osd".key = common.key "osd-3";
+    idr.ceph.daemons.autoOsd.data.device = "/dev/vdb";
+  } "devices of its own";
   assert !(storage.system.services.ceph.configData ? "cluster.json");
   assert lib.elem "auth" (secrets monitors) && lib.elem "mon-keyring" (secrets monitors) && lib.elem "admin-keyring" (secrets monitors);
   assert lib.elem "apply" monitors.system.services.ceph.idr.mesh.units && !(lib.elem "apply" storage.system.services.ceph.idr.mesh.units);
@@ -156,6 +202,20 @@ in
   in
     lib.hasInfix "fsid = ${common.fsid}\n" text && lib.hasInfix "[client.app]\nkeyring = /run/idr-secrets/svc-app--ceph-app\n" text && !(lib.hasInfix "[osd]" text);
   assert lib.attrNames consumer.idr.mesh.peers == [common.meshId];
+  assert consumer.idr.mesh.instanceName == null;
+  assert (appWith perInstance).idr.mesh.instanceName.generate;
+  assert failed (appWith perInstance) == [];
+  assert let
+    refused = settings: lib.any (lib.hasInfix "perInstanceSize") (failed (appWith (lib.recursiveUpdate perInstance settings)));
+  in
+    refused {idr.mesh.instanceName = null;}
+    && refused {
+      idr.mesh.instanceName = {
+        generate = true;
+        path = "/mnt/disk/instance.json";
+      };
+    }
+    && refused {idr.ceph-client.app.rbd.maps."rbd/copy@base".perInstanceSize = "1G";};
   # Mistakes.
   assert failed monitors.system.services.ceph == [];
   assert refuses {idr.ceph.settings.global.fsid = "main";} "must be the cluster's UUID";

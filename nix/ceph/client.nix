@@ -28,6 +28,10 @@
     '');
   own = config.idr.ceph-client.${name};
   attaches = own.rbd.maps != {} || own.mounts != {};
+  perInstance = lib.filterAttrs (_: image: image.perInstanceSize != null) own.rbd.maps;
+  mesh = config.idr.mesh;
+  meshPaths = import ../mesh/paths.nix {inherit lib;};
+  identity = meshPaths.nameFile unit mesh.instanceName (config.idr.dataDirs.default.path or null);
   hostRuntime = "${runtime}-host";
   attached = "/run/${hostRuntime}/attach.json";
   paths = lib.mapAttrsToList (_: map': map'.mount.path) (lib.filterAttrs (_: map': map'.mount != null) own.rbd.maps) ++ lib.attrNames own.mounts;
@@ -58,7 +62,15 @@
         inherit (map') mount;
         # An image with a filesystem is one machine's alone: a second
         # machine that mounted it would corrupt it.
-        options = map'.options ++ lib.optional (map'.mount != null) "exclusive";
+        options = map'.options ++ lib.optional (map'.mount != null || map'.perInstanceSize != null) "exclusive";
+        provision =
+          if map'.perInstanceSize == null
+          then null
+          else {
+            inherit (mesh) id;
+            size = map'.perInstanceSize;
+            record = "${identity}.rbd-${builtins.substring 0 24 (builtins.hashString "sha256" (builtins.toJSON [name spec]))}.json";
+          };
       })
       own.rbd.maps;
     mounts =
@@ -185,6 +197,16 @@ in {
         assertion = lib.all (spec: !(lib.hasInfix "@" spec) || own.rbd.maps.${spec}.mount == null) (lib.attrNames own.rbd.maps);
         message = "idr.ceph-client.${name}.rbd.maps: a snapshot is mapped only as a read-only device, without `mount`. To read its filesystem, clone the snapshot with `parent` and map the clone.";
       }
+      {
+        assertion = perInstance == {} || (mesh.instanceName != null && lib.all (path: path != identity && !(lib.hasPrefix "${toString path}/" identity)) paths);
+        message = "idr.ceph-client.${name}.rbd.maps: perInstanceSize needs a mesh instance name stored outside the client's mounts.";
+      }
+      {
+        # A 128-character image name includes the mesh ID and up to 63
+        # characters for the instance name.
+        assertion = lib.all (spec: !(lib.hasInfix "@" spec) && lib.stringLength (lib.last (lib.splitString "/" spec)) <= 47) (lib.attrNames perInstance);
+        message = "idr.ceph-client.${name}.rbd.maps: perInstanceSize needs a volume name of at most 47 characters and no snapshot.";
+      }
     ];
 
     idr.ceph-client.${name} = {
@@ -200,6 +222,7 @@ in {
     };
 
     idr.mesh = {
+      instanceName = lib.mkIf (perInstance != {}) (lib.mkDefault {generate = true;});
       peers.${cluster.meshId} = {
         inherit (client) psk;
         shared = ["mons"];
@@ -308,7 +331,8 @@ in {
           # After the unit that writes ceph.conf, so that it stops before it,
           # and after the keyring only through the service's own target,
           # which never restarts.
-          after = ["idr-mesh-netns@${unit}.service" "${unit}-ceph-${name}.service" "idr-secrets-for-${unit}.target"];
+          # Keep the mesh registration until the kernel flushes and detaches.
+          after = ["idr-mesh-agent.service" "idr-mesh-netns@${unit}.service" "${unit}-ceph-${name}.service" "idr-secrets-for-${unit}.target"];
           wants = ["idr-secrets-for-${unit}.target"];
           # A deployment restarts it in one job, which reaches the service as
           # a restart: the service's instances take turns and keep their
@@ -324,7 +348,9 @@ in {
             RemainAfterExit = true;
             # It detaches what it attached, from the copy that it keeps, also
             # after a deployment that changed what the service declares.
-            ExecStart = ["${lib.getExe' pkgs.coreutils "install"} -m 0644 ${attachFile} ${attached}" "${host} attach ${attached}"];
+            ExecStart =
+              lib.optional (perInstance != {}) "${lib.getExe' pkgs.coreutils "install"} -m 0644 ${meshPaths.shared unit mesh}/host/instance.json /run/${hostRuntime}/instance.json"
+              ++ ["${lib.getExe' pkgs.coreutils "install"} -m 0644 ${attachFile} ${attached}" "${host} attach ${attached}"];
             ExecStop = "${host} detach ${attached}";
             # Also what an attachment that failed halfway left.
             ExecStopPost = "${host} detach ${attached}";

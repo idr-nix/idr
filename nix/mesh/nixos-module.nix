@@ -8,7 +8,7 @@ top: {
   cfg = config.idr.mesh;
   port = types.ints.between 1 65535;
   ipv6Prefix = types.strMatching "fd[0-9a-f]{2}(:[0-9a-f]{4}){2}";
-  inherit (import ./paths.nix {inherit lib;}) identity shared;
+  inherit (import ./paths.nix {inherit lib;}) identity shared nameFile;
   value = name: service: declaration: "${shared name service}/values/${service.id}/${declaration}.json";
   # The instance's declarations, which the workload sees as
   # /run/idr-mesh/declarations.
@@ -120,11 +120,7 @@ top: {
       nameFile =
         if !lib.isAttrs declared.instanceName
         then null
-        else if declared.instanceName.path != null
-        then toString declared.instanceName.path
-        else if declared.dataDir != null
-        then "${declared.dataDir}/instance-name.json"
-        else "/var/lib/idr-mesh-names/${name}.json";
+        else nameFile name declared.instanceName declared.dataDir;
       singleton =
         declared.singleton
         // {

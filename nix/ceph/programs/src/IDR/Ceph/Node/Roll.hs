@@ -146,8 +146,8 @@ outdated settings' this = do
       pure (maybe False (/= now') noted)
   pure (active == ExitSuccess && maybe False (\stamped -> left || rekeyed || stamped /= wanted) running)
 
--- A command to the cluster as the daemon itself, whose key its profile
--- lets ask: nothing when it succeeds, else what Ceph says.
+-- Automatic OSDs use the bootstrap principal for roll checks. Their
+-- generated OSD profile lacks permission to ask ok-to-stop.
 ceph :: Settings -> Daemon -> [String] -> IO (Maybe String)
 ceph settings' this arguments = do
   -- A monitor asks with the key that it runs with.
@@ -155,7 +155,7 @@ ceph settings' this arguments = do
   (status, _, errors) <-
     command
       "ceph"
-      (cephArguments settings' ++ ["--name", T.unpack (entityText (entityOf (kind this) (name this))), "--keyring", held, "--connect-timeout", "20"] ++ arguments)
+      (cephArguments settings' ++ ["--name", principal this, "--keyring", held, "--connect-timeout", "20"] ++ arguments)
   -- The last line: before it, the command warns that the daemon has its socket.
   let said = filter (not . T.null) (map T.strip (T.lines (TE.decodeUtf8Lenient errors)))
   pure (if status == ExitSuccess then Nothing else Just (T.unpack (if null said then "no answer" else last said)))
@@ -171,7 +171,7 @@ behind settings' this
       (status, shown, _) <-
         command
           "ceph"
-          (cephArguments settings' ++ ["--name", T.unpack (entityText (entityOf (kind this) (name this))), "--keyring", keyring this, "--connect-timeout", "20", "versions", "--format", "json"])
+          (cephArguments settings' ++ ["--name", principal this, "--keyring", keyring this, "--connect-timeout", "20", "versions", "--format", "json"])
       (_, printed, _) <- command "ceph" ["--version"]
       -- The build: a daemon tells more after it than the command line does.
       let build = T.unwords . take 5 . T.words
@@ -205,7 +205,14 @@ cluster settings' this = case kind this of
   Mon
     | name this `elem` declared (mons settings'), length (declared (mons settings')) < 3 -> ceph settings' this ["fsid"]
     | otherwise -> ceph settings' this ["mon", "ok-to-stop", nameString (name this)]
-  Osd -> ceph settings' this ["osd", "ok-to-stop", nameString (name this)]
+  Osd -> do
+    number <- case storage this of
+      Automatic _ -> do
+        raw <- BC.strip <$> BS.readFile (daemonDirectory settings' this </> "whoami")
+        unless (not (BS.null raw) && BC.all (\c -> c >= '0' && c <= '9') raw) $ fail "Invalid OSD number"
+        pure (BC.unpack raw)
+      _ -> pure (nameString (name this))
+    ceph settings' this ["osd", "ok-to-stop", number]
   -- A mirror serves no data: it catches up once it runs again.
   _ -> ceph settings' this ["fsid"]
 
@@ -352,7 +359,7 @@ pendingRestart settings' = case meshTurn (lock settings') of
 -- this operation. An unresolved restart still reserves its turn.
 stopRoll :: FilePath -> IO ()
 stopRoll path = do
-  settings' <- readSettings path
+  settings' <- readHostSettings path
   pending <- pendingRestart settings'
   case pending of
     Nothing -> pure ()
@@ -390,7 +397,7 @@ roll path = do
   released <- newIORef Nothing
   forever $ do
     outcome <- trySync $ do
-      settings' <- readSettings path
+      settings' <- readHostSettings path
       address <- ownAddress
       case address of
         Nothing -> do

@@ -1,9 +1,11 @@
 ## Ceph
 
 Run the cluster as one service on the [service mesh](../mesh/README.md).
-Its instances share a mesh ID and a cluster declaration. Each machine declares
-which monitors, managers, OSDs and metadata servers it runs. Applications,
-RADOS gateways and NFS servers connect as separate mesh services.
+Its instances share a mesh ID and a cluster declaration. Start
+[identical control VMs](#identical-control-vms) for monitors and managers
+and [identical storage VMs](#identical-storage-vms) for OSDs, or place
+daemons explicitly. Applications, RADOS gateways and NFS servers connect
+as separate mesh services.
 
 ### Configure the cluster
 
@@ -26,9 +28,9 @@ in {
   options.idr.roles.${roleName} = {
     enable = lib.mkEnableOption "the storage role";
     daemons = lib.mkOption {
-      type = with lib.types; attrsOf (attrsOf (attrsOf anything));
+      type = lib.types.attrsOf lib.types.anything;
       default = {};
-      description = "Ceph daemons to run on this machine, by kind and ID.";
+      description = "Local Ceph daemon settings.";
     };
   };
 
@@ -167,10 +169,12 @@ single active metadata server and a standby. Follow Ceph's
 [upgrade notes for metadata servers in non-cephadm clusters](https://docs.ceph.com/en/latest/releases/tentacle/#upgrading-non-cephadm-clusters).
 Under `cluster.fs.<fs>.properties`, reduce `max_mds` to 1 if it is higher
 and set `allow_standby_replay` to `false` if it is enabled. Deploy the
-changes and wait until only one rank is active per filesystem. Remove each
-standby from its machine's `daemons.mds` and deploy before upgrading.
-Add the standbys back and deploy once each filesystem's active metadata
-server runs the new release.
+changes and wait until only one rank is active per filesystem. Use
+`idr-ceph ceph ceph fs status` to identify the standbys. Remove their
+IDs from the role's `daemons.autoMds`, or their entries from each
+machine's `daemons.mds` for explicit placement. Keep the keys in
+`cluster.auth` and deploy before upgrading. Add the standbys back and
+deploy once each filesystem's active metadata server runs the new release.
 
 To upgrade Ceph, deploy the new `idr.ceph.package` to all cluster machines.
 Daemons restart one at a time across the cluster. Monitors restart first,
@@ -411,6 +415,46 @@ if the monitors allow pool deletion (`mon_allow_pool_delete`).
 
 ### Disks
 
+#### Identical storage VMs
+
+Add one bootstrap key to the storage role on the monitors and storage
+VMs. Each VM gets its own persistent mesh instance name. OSDs use it as
+their CRUSH host unless the machine also runs numbered OSDs or you set
+placement explicitly. Ceph assigns each disk a number. The VM generates
+its cephx key and keeps it in the service's state directory.
+
+```nix
+# nix/role/storage/nixos-module.nix, alongside the other cluster.auth entries
+system.services.ceph.idr.ceph.cluster.auth."client.bootstrap-osd".key =
+  cephxKey ./bootstrap-osd.enc.json;
+```
+
+```nix
+# nix/machine/storage/configuration.nix on a machine with /persist
+system.services.ceph.idr.dataDirs.default = {
+  path = "/persist/ceph";
+  mount = "/persist";
+};
+idr.roles."storage-<id>" = {
+  enable = true;
+  daemons.autoOsd.data.device = "/dev/vdb";
+};
+```
+
+Start more copies with fresh machine state and a blank disk at the same
+path. Give each additional disk on a VM its own slot like `data`.
+Keep the slot names, mesh identity, service state and disks together
+across reboots. Leave these OSDs out of `cluster.osds` and `cluster.auth`.
+Use numbered OSDs for LUKS or separate DB and WAL devices.
+
+Retire a VM manually. Find its OSD numbers with `idr-ceph ceph ceph osd tree`
+on a monitor. For each number, mark it out with `idr-ceph ceph ceph osd out <number>`
+and wait for `idr-ceph ceph ceph osd safe-to-destroy <number>` to succeed.
+Stop the VM before purging each OSD as below. A temporary outage needs
+no retirement.
+
+#### Numbered OSDs
+
 To add an OSD, set `idr.ceph.cluster.auth."osd.<number>".key` in the
 storage role. On the machine that owns the disk, set the role's
 `daemons.osd."<number>".device`. The OSD UUID defaults to one derived from
@@ -481,6 +525,65 @@ from the surviving copies. Check recovery with
 
 ### Monitors
 
+#### Identical control VMs
+
+For a new cluster, use the storage role above with one manager key per
+ID in `mons`. With `["a" "b" "c"]`, add the third key to the role.
+For CephFS, give each metadata server its own key as well. The role
+above already declares `mds.a`.
+
+```nix
+# nix/role/storage/nixos-module.nix
+system.services.ceph.idr.ceph.cluster.auth = {
+  "mgr.c".key = cephxKey ./mgr-c.enc.json;
+  "mds.b".key = cephxKey ./mds-b.enc.json;
+  "mds.c".key = cephxKey ./mds-c.enc.json;
+};
+```
+
+Start three VMs with this same configuration and fresh persistent
+storage on each. Each claims one ID for both daemons. The monitors
+form quorum once all three have published their addresses. One manager
+becomes active and the others are standbys.
+
+```nix
+# nix/machine/control/configuration.nix on a machine with /persist
+system.services.ceph.idr.dataDirs.default = {
+  path = "/persist/ceph";
+  mount = "/persist";
+};
+idr.roles."storage-<id>" = {
+  enable = true;
+  daemons.autoControl = true;
+  daemons.autoMds = ["a" "b" "c"]; # For CephFS
+};
+```
+
+For CephFS, set `autoMds` to the same list of monitor IDs on every
+control VM. A VM runs a metadata server if its monitor's ID is on the
+list. Ceph assigns active ranks and keeps the other servers on standby.
+To add or retire a metadata server, change the list and its entry in
+`cluster.auth`. Remove the ID from `autoMds` when retiring its monitor.
+
+Use automatic placement for all monitors and managers in the cluster.
+Leave `autoControl` off on storage-only VMs. To run both on one VM,
+also set `daemons.autoOsd.data.device` and supply the
+[OSD bootstrap key](#identical-storage-vms).
+
+Keep the [mesh instance name](../mesh/README.md#named-instances) and the
+service state together. The assignment survives an outage. To move the
+instance, stop the original before moving both to the new VM.
+`journalctl -u ceph` shows the assigned ID.
+
+To grow the control group or replace a lost VM, add a fresh ID to
+`mons` and its manager key to `cluster.auth`. Start another copy and
+check `idr-ceph ceph ceph quorum_status` before retiring an old member.
+Follow the [removal procedure](#removing-a-monitor), then disable
+`autoControl` on the retired VM or shut it down, and remove its manager
+key from the role. Its ID stays reserved.
+
+#### Explicit placement
+
 To add a monitor, put its ID in `idr.ceph.mons` in the storage role and in
 the role's `daemons.mon` on its machine. It discovers and joins the cluster
 over the mesh.
@@ -488,11 +591,14 @@ over the mesh.
 Keep each monitor ID on its machine. To move a monitor, add one with a new
 ID on the new machine. Once it joins quorum, remove the old ID.
 
+#### Removing a monitor
+
 To remove a monitor, drop its ID from `mons`. In a map of three or more,
 the module stops the monitor once Ceph reports that it is safe
 (`mon ok-to-stop`), then removes it from the map while the remaining
-monitors have quorum. Once the ID has left the map, remove its `daemons.mon`
-entry. A monitor omitted from `mons` stays down on subsequent starts.
+monitors have quorum. For explicit placement, remove the `daemons.mon`
+entry once the ID has left the map. A monitor omitted from `mons` stays
+down on subsequent starts.
 
 With two monitors, both must be running and in quorum for one to leave the
 map. Stopping either daemon while the map contains both IDs costs the
@@ -649,6 +755,42 @@ When the cluster becomes unreachable, kernel I/O can block indefinitely.
 The example's `osd_request_timeout=120` lets outstanding OSD requests on
 that map time out after 120 seconds. Writes can then fail during any
 outage that exceeds the timeout.
+
+#### One RBD image per instance
+
+To give each replica its own disk, set `perInstanceSize` on a map in the
+application role. Declare the pool and any namespace in the storage role
+and give the client the RBD capabilities above. Leave the individual
+images out of `cluster.rbd`.
+
+```nix
+# nix/role/storage/nixos-module.nix
+system.services.ceph.idr.ceph.cluster.rbd.rbd.namespaces.replicas = {};
+```
+
+```nix
+# nix/role/app/nixos-module.nix
+system.services.app.idr.ceph-client.app.rbd.maps."rbd/replicas/data" = {
+  perInstanceSize = "20G";
+  mount.path = "/srv/app/disk";
+  mount.fsType = "ext4";
+};
+```
+
+Start more VMs with the same configuration and fresh local state.
+Each creates `rbd/replicas/idr-<mesh-id>.<instance-name>.data` and maps
+it exclusively. The size applies at creation. Without `mount`, the
+device appears at `rbd/replicas/data` under the client's `rbd.directory`.
+
+Keep the [mesh name](../mesh/README.md#named-instances) and its adjacent
+`.rbd-*.json` files on persistent storage outside the mapped disks.
+With an explicit name, the records are under `/var/lib/idr-mesh-names`
+beside the default name location. For a replacement VM, stop the old
+writer and move these files together before starting the replacement.
+To retire a replica, stop it and remove its image manually once its
+data is no longer needed. Stopping the service only detaches the disk.
+
+#### CephFS subvolumes
 
 To isolate tenants on CephFS, give each client access only to its own
 subvolume. Restrict its MDS capability to `/volumes/<group>/<name>`, or

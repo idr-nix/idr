@@ -49,12 +49,21 @@ import Data.Map.Strict qualified as M
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Read (decimal)
+import IDR.Ceph.Mesh (assigned, workloadName)
 import IDR.Ceph.Types
 import IDR.Common.State (decodeJson, readJson)
+import System.FilePath ((</>))
+
+data ControlStore = ControlStore FilePath FilePath
+
+instance FromJSON ControlStore where
+  parseJSON = withObject "control store" $ \o -> ControlStore <$> o .: "value" <*> o .: "stores"
 
 data Declared = Declared
   { conf :: FilePath,
     keyring :: FilePath,
+    control :: Maybe ControlStore,
+    fsid :: Text,
     -- The administrator's keyring.
     adminKeyring :: FilePath,
     -- The secret with the entities.
@@ -246,6 +255,8 @@ instance FromJSON Declared where
     Declared
       <$> o .: "conf"
       <*> o .: "keyring"
+      <*> o .:? "control"
+      <*> o .: "fsid"
       <*> o .: "admin"
       <*> o .: "auth"
       <*> o .: "lease"
@@ -282,7 +293,16 @@ instance FromJSON OsdSlot where
       else fail "not a UUID"
 
 readDeclared :: FilePath -> IO Declared
-readDeclared = readJson
+readDeclared path = do
+  declaration <- readJson path
+  case control declaration of
+    Nothing -> pure declaration
+    Just (ControlStore file stores) -> do
+      member <- assigned (fsid declaration) workloadName file
+      pure $
+        if member `elem` mons declaration
+          then declaration {keyring = stores </> nameString member </> "keyring"}
+          else declaration
 
 -- The file is one line, with each secret written into it as its own file
 -- has it. A line break in it is a secret's, as of a key whose file ends

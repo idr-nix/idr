@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- A machine's part of a Ceph cluster: root tells the mesh the addresses of
@@ -5,8 +6,10 @@
 -- all of them, and each daemon starts through `daemon`, which first makes a
 -- new monitor's store or a new OSD on its device.
 module IDR.Ceph.Node.Run
-  ( proposeMons,
+  ( place,
+    proposeMons,
     run,
+    selected,
     daemon,
     await,
     awaitCurrent,
@@ -26,11 +29,12 @@ where
 
 import Control.Monad (forM_, forever, unless, when)
 import Crypto.Hash (SHA256 (..), hashWith)
-import Data.Aeson (FromJSON (..), Value, eitherDecodeStrict', withObject, (.:), (.:?))
+import Data.Aeson (FromJSON (..), Value, eitherDecodeStrict', encode, object, withObject, (.:), (.:?), (.=))
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Types (Parser, parseMaybe)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
+import Data.ByteString.Lazy qualified as BL
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (find)
 import Data.Map.Strict qualified as M
@@ -38,23 +42,24 @@ import Data.Maybe (catMaybes, isJust, isNothing)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import IDR.Ceph.Command (command)
-import IDR.Ceph.Mesh
+import IDR.Ceph.Command (command, output)
+import IDR.Ceph.Mesh hiding (assigned)
 import IDR.Ceph.Node.Settings
 import IDR.Ceph.Types
 import IDR.Common.File (Durability (..), Private, private, privateFile, readOptionalFile, write)
 import IDR.Common.Log (logLine)
-import IDR.Common.Process (ChildStderr (..), callChild, readProcessBytes)
+import IDR.Common.Process (ChildStderr (..), callChild, filterBytes, readProcessBytes)
 import IDR.Common.State qualified as State
-import MAlonzo.Code.IDR.Ceph.Foreign (decideDevice)
+import MAlonzo.Code.IDR.Ceph.Foreign (decideDevice, decideSlot, mayReserve)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, doesPathExist, getSymbolicLinkTarget, pathIsSymbolicLink, removeFile, removePathForcibly, renameDirectory)
-import System.Exit (ExitCode (..))
+import System.Exit (ExitCode (..), exitFailure)
 import System.FilePath ((</>))
 import System.IO (IOMode (..), withBinaryFile)
 import System.IO.Error (catchIOError)
 import System.Posix.Files (createSymbolicLink, setFileMode)
 import System.Posix.Process (executeFile)
 import System.Posix.Resource
+import System.Timeout (timeout)
 
 -- Root's directory for proposals: on the filesystem of the mesh's, and
 -- closed to others.
@@ -63,6 +68,38 @@ privateStage directory = do
   createDirectoryIfMissing False directory
   setFileMode directory 0o700
   private directory
+
+-- The first machines can all start at once. Only the committed owner
+-- starts the pair, never the sender of a proposal on the strength of it.
+place :: FilePath -> String -> IO ()
+place path workload = do
+  settings <- readSettings path
+  placement <- maybe (fail "No automatic control placement") pure (control settings)
+  let registered = doesFileExist ("/run/idr-mesh-agent/registered" </> workload) >>= \ok -> unless ok (pause 1 >> registered)
+  registered
+  owner <- instanceName (controlInstance placement)
+  staged <- privateStage (drafts settings)
+  existing <- doesDirectoryExist (state settings </> "mon")
+  let loop = do
+        shared <- readShared (controlStored placement)
+        (revision, owners) <- case shared of
+          Unset -> pure (Nothing, M.empty)
+          Set r (Control cluster held) | cluster == fsid settings -> pure (Just r, held)
+          _ -> fail "Invalid Ceph control assignments or different FSID"
+        case M.keys (M.filter (== owner) owners) of
+          [member] -> logLine ("Ceph monitor and manager " ++ nameString member ++ " assigned to " ++ nameString owner)
+          _ -> case find (mayReserve existing . (`M.member` owners)) (declared (mons settings)) of
+            Nothing | existing && isNothing revision -> pause 1 >> loop
+            Nothing | existing -> fail "No assignment for this monitor store. Restore its mesh instance name."
+            Nothing -> do
+              logLine "All Ceph monitor IDs are reserved. Add a new ID to mons and its manager key to run another control VM."
+              pause 30
+              place path workload
+            Just member -> do
+              propose staged (controlProposal placement) revision (Control (fsid settings) (M.insert member owner owners))
+              pause 1
+              loop
+  loop
 
 -- Sets the address of each of the machine's monitors in the shared value,
 -- unless the value has them already. What other machines have set stays,
@@ -130,11 +167,15 @@ run path = do
 -- by its hash, so that a daemon whose key changed restarts too. A monitor
 -- has the monitors' key in its store, and takes a new one when it starts.
 stampOf :: Text -> Daemon -> IO BS.ByteString
+-- The bootstrap key is only used for enrollment and roll checks.
+stampOf generation' this | Automatic _ <- storage this = pure (TE.encodeUtf8 generation')
 stampOf generation' this = case kind this of
-  Mon -> pure (TE.encodeUtf8 generation')
+  Mon -> pure built
   _ -> do
     held <- BS.readFile (keyring this)
-    pure (TE.encodeUtf8 generation' <> ":" <> BC.pack (show (hashWith SHA256 held)))
+    pure (built <> ":" <> BC.pack (show (hashWith SHA256 held)))
+  where
+    built = TE.encodeUtf8 (generation' <> M.findWithDefault "" (T.pack (daemonName this)) (sections this))
 
 stamp :: Daemon -> IO BS.ByteString
 stamp this = stampOf (generation this) this
@@ -151,15 +192,25 @@ awaitFile path = do
     let wait' = doesFileExist path >>= \found -> unless found (pause 1 >> wait')
     wait'
 
+lookupDaemon :: Settings -> String -> String -> Maybe Daemon
+lookupDaemon settings kindName idName =
+  find (\d -> T.unpack (kindText (kind d)) == kindName && nameString (localId d) == idName) (daemons settings)
+
+-- ExecCondition skips a unit assigned to another control instance.
+selected :: FilePath -> String -> String -> IO ()
+selected path kindName idName = do
+  settings <- readDaemonSettings path
+  when (isNothing (lookupDaemon settings kindName idName)) exitFailure
+
 -- Starts a daemon, in its place: `program` is its executable, and `built`
 -- the generation that the unit with this executable is of. The unit of a
 -- deployment before, started again meanwhile, so notes its own.
 daemon :: FilePath -> String -> String -> String -> FilePath -> IO ()
 daemon path kindName idName built program = do
-  settings <- readSettings path
+  settings <- readDaemonSettings path
   this <-
     maybe (fail ("No daemon " ++ kindName ++ "." ++ idName ++ " on this machine")) pure $
-      find (\d -> T.unpack (kindText (kind d)) == kindName && nameString (name d) == idName) (daemons settings)
+      lookupDaemon settings kindName idName
   awaitFile (conf settings)
   -- With the configuration that its generation is of: the agent may not have
   -- written a deployment's ceph.conf yet.
@@ -178,7 +229,7 @@ daemon path kindName idName built program = do
   -- limit. The daemon gets the service's limit back.
   limits <- getResourceLimit ResourceOpenFiles
   setResourceLimit ResourceOpenFiles limits {softLimit = ResourceLimit 1024}
-  let directory = state settings </> T.unpack (kindText (kind this)) </> nameString (name this)
+  let directory = daemonDirectory settings this
   createDirectoryIfMissing True (state settings </> T.unpack (kindText (kind this)))
   -- A monitor that has left the cluster's monitors stays down: started, it
   -- would join again. But for one of a map of two, which the cluster removes
@@ -208,18 +259,20 @@ daemon path kindName idName built program = do
           when (name this `notElem` declared (mons again)) idle
     idle
     fail ("mon." ++ nameString (name this) ++ " is one of the cluster's monitors again")
-  case (kind this, disk this) of
-    (Mon, _) -> prepareMon settings this directory >> rekeyMon settings this
-    (Osd, Just disk') -> prepareOsd settings this disk' directory
-    _ -> createDirectoryIfMissing False directory
+  let namedId = ["-i", nameString (name this)] ++ ["--run-dir=" ++ daemonRuntime settings this | isJust (control settings) && kind this `elem` [Mon, Mgr]]
+  named <- case storage this of
+    Automatic request -> allocateOsd settings this directory request
+    Numbered disk' -> namedId <$ prepareOsd settings this disk' directory False []
+    NoDisk | kind this == Mon -> namedId <$ (prepareMon settings this directory >> rekeyMon settings this)
+    NoDisk -> do
+      createDirectoryIfMissing False directory
+      pure $ if kind this `elem` [RbdMirror, CephfsMirror] then ["--name", principal this] else namedId
   when (kind this == Mon) $ refreshMonitor settings this directory current
   createDirectoryIfMissing True (state settings </> "crash" </> "posted")
   -- What the daemon runs with, for the unit that restarts outdated ones.
   mark <- privateFile (daemonRuntime settings this </> "generation")
   stampOf (T.pack built) this >>= write Atomic (Just 0o644) mark
   setResourceLimit ResourceOpenFiles limits
-  -- A mirror by its entity: it is a client, whose ID has its kind.
-  let named = if kind this `elem` [RbdMirror, CephfsMirror] then ["--name", T.unpack (entityText (entityOf (kind this) (name this)))] else ["-i", nameString (name this)]
   executeFile program False (["-f"] ++ named ++ cephArguments settings) Nothing
 
 -- Only a surviving quorum may change the monitor map. Never synthesize
@@ -314,13 +367,76 @@ blank target = do
     ExitSuccess -> pure False
     ExitFailure _ -> fail ("Cannot probe " ++ target)
 
-prepareOsd :: Settings -> Daemon -> Disk -> FilePath -> IO ()
-prepareOsd settings this disk' directory = do
+-- Persist the request before sending it. A lost reply to osd new is
+-- retried with the same UUID and key. Once formatted, the disk must
+-- match even if a different, blank device turns up at the same path.
+allocateOsd :: Settings -> Daemon -> FilePath -> Allocation -> IO [String]
+allocateOsd settings this directory request = do
+  host <- instanceName workloadName
+  let file = state settings </> daemonName this ++ ".json"
+      runDir = daemonRuntime settings this
+      path = targetDevice request
+      readSlot = withObject "OSD slot" $ \o -> do
+        cluster <- o .: "fsid"
+        owner <- o .: "host"
+        unless (cluster == fsid settings && host == owner) $ fail "OSD belongs to another cluster or mesh instance"
+        (,,) <$> o .: "uuid" <*> o .: "key" <*> o .: "number"
+      save u secret number = do
+        target <- privateFile file
+        write Durable (Just 0o600) target (State.encodeState 1 (object ["fsid" .= fsid settings, "host" .= host, "uuid" .= u, "key" .= secret, "number" .= (number :: Maybe Int)]))
+      keyFile = runDir </> "keyring"
+      diskFor u = Disk path Nothing Nothing u Nothing
+      fresh = do
+        u <- allocatedUuid . T.strip . TE.decodeUtf8 <$> BS.readFile "/proc/sys/kernel/random/uuid"
+        found <- label (diskFor u) path
+        clear <- case found of
+          Unlabelled -> blank path
+          _ -> pure False
+        unless clear $ fail (path ++ " is not blank: refusing a new OSD")
+        secret <- T.strip . TE.decodeUtf8 <$> output "ceph-authtool" ["--gen-print-key"]
+        save u secret Nothing
+        pure (u, secret, Nothing)
+  (u, secret, assigned) <-
+    State.readHeld 1 readSlot file >>= \case
+      State.Absent -> fresh
+      State.Unusable reason -> fail (file ++ ": " ++ reason)
+      State.Held slot -> pure slot
+  unless (isAllocated u) $ fail ("Invalid OSD UUID in " ++ file)
+  number <- maybe (registerOsd settings this request u secret) pure assigned
+  ident <- maybe (fail "Invalid OSD number") pure (parseName (T.pack (show number)))
+  when (ident `elem` reserved request) $ fail ("osd." ++ show number ++ " is also declared by number")
+  let args = ["--osd-data", directory, "--keyring", keyFile, "--run-dir", runDir, "--admin-socket", runDir </> "asok"] ++ ["--crush-location=root=default,host=" ++ nameString host | meshHost request]
+  privateFile keyFile >>= \target -> write Atomic (Just 0o600) target (TE.encodeUtf8 ("[osd." <> nameText ident <> "]\nkey = " <> secret <> "\n"))
+  prepareOsd settings this {name = ident} (diskFor u) directory (isJust assigned) args
+  when (isNothing assigned) $ save u secret (Just number)
+  pure (["-i", show number] ++ args)
+
+registerOsd :: Settings -> Daemon -> Allocation -> Text -> Text -> IO Int
+registerOsd settings this request u secret = do
+  let args = cephArguments settings ++ ["--name", principal this, "--keyring", keyring this, "--connect-timeout", "20"]
+      slots = withObject "OSD map" $ \o -> do
+        cluster <- o .: "fsid"
+        unless (cluster == fsid settings) $ fail "Wrong cluster"
+        o .: "osds" >>= mapM (withObject "OSD" (.: "osd")) :: Parser [Int]
+  -- Don't race a monitor creating the numbered OSDs of a new cluster.
+  shown <- output "ceph" (args ++ ["osd", "dump", "--format", "json"])
+  case eitherDecodeStrict' shown >>= maybe (Left "invalid OSD map") Right . parseMaybe slots of
+    Right ids | all (\n -> nameString n `elem` map show ids) (reserved request) -> pure ()
+    Left reason -> fail reason
+    _ -> fail "Waiting for the cluster's declared OSDs"
+  let payload = BL.toStrict (encode (object ["cephx_secret" .= secret]))
+  (status, reply, _) <- timeout 600000000 (filterBytes "ceph" (args ++ ["osd", "new", T.unpack u, "-i", "-"]) payload) >>= maybe (fail "OSD registration timed out") pure
+  case (status, BC.readInt (BC.strip reply)) of
+    (ExitSuccess, Just (n, rest)) | n >= 0 && BS.null rest -> pure n
+    _ -> fail ("Could not register OSD " ++ T.unpack u)
+
+prepareOsd :: Settings -> Daemon -> Disk -> FilePath -> Bool -> [String] -> IO ()
+prepareOsd settings this disk' directory commissioned extraArgs = do
   found <- label disk' (block disk')
   empty <- case found of
     Unlabelled -> blank (block disk')
     _ -> pure False
-  case decideDevice found empty of
+  case decideSlot commissioned found empty of
     Refuse -> fail (block disk' ++ " holds other data than osd." ++ nameString (name this) ++ ": not used")
     Adopt -> do
       createDirectoryIfMissing False directory
@@ -369,7 +485,7 @@ prepareOsd settings this disk' directory = do
       removePathForcibly directory
       createDirectoryIfMissing False directory
       links
-      callChild "ceph-osd" (["--mkfs", "-i", nameString (name this), "--osd-uuid", T.unpack (uuid disk'), "--no-mon-config"] ++ cephArguments settings)
+      callChild "ceph-osd" (["--mkfs", "-i", nameString (name this), "--osd-uuid", T.unpack (uuid disk'), "--no-mon-config"] ++ extraArgs ++ cephArguments settings)
       logLine ("Made osd." ++ nameString (name this) ++ " on " ++ block disk')
   where
     links = do
