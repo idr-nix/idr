@@ -130,7 +130,7 @@ top: {lib, ...}: {
         };
         beta = {
           idr.network.physical.enable = true;
-          imports = [top.self.modules.nixos.ipsec];
+          imports = [top.self.modules.nixos.ipsec top.self.modules.nixos.telemetry];
           idr.ipsec.daemon.settings.charon-systemd.journal.ike = 2;
           networking.interfaces.eth1.ipv6.addresses = [
             {
@@ -212,7 +212,8 @@ top: {lib, ...}: {
         };
       };
 
-      testScript =
+      testScript = assert nodes.beta.idr.telemetry.sources.idr-ipsec.units == ["idr-ipsec-charon.service"];
+      assert lib.all (name: lib.elem "idr-ipsec-vpn-${name}.service" nodes.beta.idr.telemetry.helperUnits.${name}) (lib.attrNames sites);
         meshFixture.script
         + ''
           sites = json.loads('${builtins.toJSON sites}')

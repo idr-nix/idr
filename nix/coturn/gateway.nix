@@ -298,10 +298,39 @@ top: {
         --prefix PATH : ${lib.makeBinPath [pkgs.util-linux pkgs.iproute2 pkgs.nftables pkgs.conntrack-tools systemdPackage pkgs.sqlite]}
     '';
   supervisor = lib.getExe program;
+
+  # Alerts on the gateway's metrics. Each names the gateway's source: the
+  # gateways of other services write the same metrics to the same tenant.
+  own = "source=${builtins.toJSON unit}";
+  alerts = {
+    IdrCoturnSlotsLow = {
+      expr = "idr_coturn_slots_free{${own}} == 0";
+      for = "5m";
+      annotations.summary = "Every slot of the TURN gateway {{ $labels.source }} on {{ $labels.machine }} is taken: its next change stops the oldest draining generation with its allocations.";
+    };
+    IdrCoturnDrainLong = {
+      expr = "idr_coturn_oldest_drain_seconds{${own}} > 86400";
+      annotations.summary = "A replaced generation of the TURN gateway {{ $labels.source }} on {{ $labels.machine }} has drained for a day.";
+    };
+    IdrCoturnForcedStop = {
+      expr = "increase(idr_coturn_forced_stops_total{${own}}[1h]) > 0";
+      annotations.summary = "The TURN gateway {{ $labels.source }} on {{ $labels.machine }} stopped a draining generation with its allocations, for want of a slot.";
+    };
+    IdrCoturnProblem = {
+      expr = "idr_coturn_problem{${own}} == 1";
+      for = "10m";
+      annotations.summary = "The TURN gateway {{ $labels.source }} on {{ $labels.machine }} cannot apply its configuration.";
+    };
+    IdrCoturnStatusStale = {
+      expr = "time() - idr_coturn_status_timestamp_seconds{${own}} > 120";
+      for = "5m";
+      annotations.summary = "The TURN gateway {{ $labels.source }} on {{ $labels.machine }} has not written its metrics for two minutes.";
+    };
+  };
 in {
   _class = "service";
   key = toString ./gateway.nix;
-  imports = [top.self.modules.service.mesh];
+  imports = [top.self.modules.service.mesh top.self.modules.service.telemetry];
 
   options.idr.coturn = {
     package = mkOption {
@@ -712,8 +741,13 @@ in {
             else [{proto = "udp";}]
           );
       };
-      metricsFile = data.metricsFile;
     };
+
+    idr.telemetry.metrics.coturn = {
+      format = "prometheus";
+      file = data.metricsFile;
+    };
+    idr.telemetry.alerts.idr-coturn.rules = lib.mapAttrsRecursive (_: lib.mkDefault) alerts;
 
     configData = {
       "coturn.json".text = builtins.toJSON data;

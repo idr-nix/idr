@@ -135,6 +135,16 @@ and run `nix run "git+https://github.com/idr-nix/idr" -- idr-mk-project .`
 - [nix-grpc-store](./nix/nix-grpc-store/README.md)
 - [PostgreSQL](./nix/postgresql/README.md)
 - [RabbitMQ](./nix/rabbitmq/README.md)
+- [Kafka](./nix/kafka/README.md)
+- [Monitoring](./docs/monitoring.md)
+  - [Telemetry](./nix/telemetry/README.md)
+  - [Alloy collector](./nix/alloy/README.md)
+  - [Loki](./nix/loki/README.md)
+  - [Mimir](./nix/mimir/README.md)
+  - [Tempo](./nix/tempo/README.md)
+  - [Pyroscope](./nix/pyroscope/README.md)
+  - [Grafana](./nix/grafana/README.md)
+  - [Alertmanager](./nix/alertmanager/README.md)
 
 ## License
 

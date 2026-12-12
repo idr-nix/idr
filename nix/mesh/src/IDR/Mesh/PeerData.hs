@@ -82,8 +82,8 @@ data Settings = Settings
     settingsPeers :: Map ServiceId PeerDeclaration,
     -- The names this workload resolves to each peer service's instances.
     settingsNames :: Map ServiceId [Text],
-    -- The peer services on this machine in other meshes, which links reach at
-    -- their local instance.
+    -- The linked peer services on this machine, in this mesh or others,
+    -- which links reach at their local instance.
     settingsLinks :: Map ServiceId Link
   }
 

@@ -1,6 +1,8 @@
 {
   top,
   leaseTTLSeconds ? 12,
+  # A third machine, gamma, for checks of replicas. Its app has no peers.
+  gamma ? false,
 }: {
   config,
   hostPkgs,
@@ -19,21 +21,28 @@
     derived = top.idr-lib.meshRbac "main" (lib.mapAttrs (_: config: {inherit config;}) configs);
   in
     lib.recursiveUpdate derived {
-      users = lib.optionalAttrs (derived.users ? mesh-beta) {mesh-beta.password = secret "etcd-password-mesh-beta";};
+      users = lib.genAttrs (lib.filter (user: derived.users ? ${user}) (["mesh-beta"] ++ lib.optional gamma "mesh-gamma")) (user: {password = secret "etcd-password-${user}";});
     };
   machines = config.nodes;
-  instances = {
-    alpha = {
-      id = "222222222222";
-      address = "192.168.1.1";
-      peer = "beta";
+  instances =
+    {
+      alpha = {
+        id = "222222222222";
+        address = "192.168.1.1";
+        peer = "beta";
+      };
+      beta = {
+        id = "333333333333";
+        address = "192.168.1.2";
+        peer = "alpha";
+      };
+    }
+    // lib.optionalAttrs gamma {
+      gamma = {
+        id = "888888888888";
+        address = "192.168.1.3";
+      };
     };
-    beta = {
-      id = "333333333333";
-      address = "192.168.1.2";
-      peer = "alpha";
-    };
-  };
   # These credentials protect only public test data.
   psk = "Ju9LWIXXFv+NqeYQSeqy88vS/0sz0zQi3+jXbJQuugc=";
   secret = name: {
@@ -84,7 +93,7 @@
   script = ''
     import json
 
-    members = {"alpha": alpha, "beta": beta}
+    members = {"alpha": alpha, "beta": beta${lib.optionalString gamma ", \"gamma\": gamma"}}
     instances = json.loads('${builtins.toJSON instances}')
     initial_psk = "${psk}"
     mesh_prefix = "${prefix}"
@@ -173,6 +182,7 @@ in {
       "d /run/mesh-test-secrets 0750 root root -"
       "C /run/mesh-test-secrets/psk 0400 root root - ${pkgs.writeText "mesh-test-psk" psk}"
       "C /run/mesh-test-secrets/etcd-password-mesh-beta 0440 root root - ${pkgs.writeText "mesh-test-etcd-password" "public-test-mesh-beta"}"
+      "C /run/mesh-test-secrets/etcd-password-mesh-gamma 0440 root root - ${pkgs.writeText "mesh-test-etcd-password-gamma" "public-test-mesh-gamma"}"
     ];
     systemd.targets.mesh-test-secrets = {
       requires = ["systemd-tmpfiles-setup.service"];
@@ -206,8 +216,8 @@ in {
         idr.mesh.etcd.main =
           {username = "mesh-${name}";}
           // (
-            if name == "beta"
-            then {password = secret "etcd-password-mesh-beta";}
+            if name != "alpha"
+            then {password = secret "etcd-password-mesh-${name}";}
             else {
               password = {
                 sopsFile = ./fixtures/etcd-passwords.enc.json;
@@ -217,7 +227,7 @@ in {
           );
         system.services.app = mkService {
           id = instance.id;
-          peers = [instances.${instance.peer}.id];
+          peers = lib.optional (instance ? peer) instances.${instance.peer}.id;
           body = name;
         };
       })

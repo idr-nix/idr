@@ -5,8 +5,6 @@
 -- has, and the commands of each step.
 module IDR.Ceph.Apply.Cluster
   ( observe,
-    accepted,
-    accept,
     observeServices,
     execute,
   )
@@ -1007,16 +1005,6 @@ execute declared secrets observed step = case step of
         else do
           unless sameKey $ with (keyring' True) (tell declared ["auth", "import", "-i", path])
           unless (null words') $ tell declared (["auth", "caps", text name] ++ words')
-
--- The cluster's note of the declaration that it took last, with the monitors.
-note :: String
-note = "idr/declaration"
-
-accepted :: Declared -> IO (Maybe Text)
-accepted declared = M.lookup (T.pack note) <$> (ask declared ["config-key", "dump", note] :: IO (M.Map Text Text))
-
-accept :: Declared -> Text -> IO ()
-accept declared written = tell declared ["config-key", "set", note, T.unpack written]
 
 -- The cluster's note of the zone group and zone that the realm's period took.
 siteNote :: Text

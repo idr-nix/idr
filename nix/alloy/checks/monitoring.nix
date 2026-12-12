@@ -1,0 +1,772 @@
+# The whole monitoring path on the mesh fixture: beta collects the journal,
+# that of a NixOS container, the metrics, traces and logs that three workloads serve, push or write to a
+# file, the spans of an Envoy, those and the metrics that Beyla records of it, and eBPF profiles, and
+# routes them to alpha's Loki, Mimir, Tempo and Pyroscope through their gateways, which take nothing
+# else from it. The
+# test reads the data through Grafana's provisioned data sources. A rule
+# that a workload declares reaches Mimir's ruler and the Alertmanager.
+top: {lib, ...}: {
+  perSystem = {pkgs, ...}: {
+    checks.monitoring = pkgs.testers.runNixOSTest ({
+      config,
+      meshFixture,
+      ...
+    }: let
+      nodePkgs = config.node.pkgs;
+      busybox = lib.getExe nodePkgs.busybox;
+      key = {exec = "printf %s ${meshFixture.psk}";};
+      ids = {
+        alloy = "a11000000001";
+        workload-1 = "100000000001";
+        workload-2 = "100000000002";
+        workload-3 = "100000000003";
+        front = "100000000004";
+        loki = "300000000001";
+        mimir = "300000000002";
+        tempo = "300000000003";
+        pyroscope = "300000000004";
+        grafana = "300000000005";
+        alertmanager = "300000000006";
+        loki-gateway = "300000000011";
+        mimir-gateway = "300000000012";
+        tempo-gateway = "300000000013";
+        pyroscope-gateway = "300000000014";
+        loki-query-gateway = "300000000021";
+        mimir-query-gateway = "300000000022";
+        tempo-query-gateway = "300000000023";
+        pyroscope-query-gateway = "300000000024";
+      };
+      collector = config.nodes.beta.system.services.alloy.idr.alloy.sinks;
+      grafana = config.nodes.alpha.system.services.grafana.idr.grafana.datasources;
+      # A workload of the mesh that serves a page; workload-1 also serves
+      # metrics, pushes with OTLP and declares an alert that always fires.
+      workload = name: extra:
+        lib.recursiveUpdate {
+          imports = [top.self.modules.service.mesh];
+          idr.mesh.id = ids.${name};
+          process.argv = [busybox "httpd" "-f" "-p" "127.0.0.1:9100" "-h" (nodePkgs.writeTextDir "metrics.txt" "check_requests_total{path=\"/\"} 7\n")];
+          systemd.service.serviceConfig.DynamicUser = true;
+        }
+        extra;
+      # An Envoy outside every source that Beyla's selector matches too, and
+      # that claims to be front's.
+      envoy = lib.getExe config.nodes.beta.system.services.front.idr.envoy.package;
+      impostor = nodePkgs.writeText "impostor.json" (builtins.toJSON {
+        static_resources.listeners = [
+          {
+            name = "impostor";
+            address.socket_address = {
+              address = "127.0.0.1";
+              port_value = 9200;
+            };
+            filter_chains = [
+              {
+                filters = [
+                  {
+                    name = "envoy.filters.network.http_connection_manager";
+                    typed_config = {
+                      "@type" = "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager";
+                      stat_prefix = "impostor";
+                      route_config.virtual_hosts = [
+                        {
+                          name = "all";
+                          domains = ["*"];
+                          routes = [
+                            {
+                              match.prefix = "/";
+                              direct_response.status = 204;
+                            }
+                          ];
+                        }
+                      ];
+                      http_filters = [
+                        {
+                          name = "envoy.filters.http.router";
+                          typed_config."@type" = "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router";
+                        }
+                      ];
+                    };
+                  }
+                ];
+              }
+            ];
+          }
+        ];
+      });
+    in {
+      imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
+      name = "monitoring";
+      nodes.beta = {
+        imports = [
+          top.self.modules.nixos.telemetry
+          top.self.modules.nixos.alloy
+          (import ../../preset/base/nixos-containers.nix top)
+        ];
+        # Declared by the rest of the base preset, which the fixture lacks.
+        options.idr.preset.base.enable = lib.mkOption {default = true;};
+        config.containers.probe.config = {};
+        config.virtualisation.memorySize = lib.mkForce 2048;
+        config.system.services = {
+          alloy = {
+            imports = [top.self.modules.service.alloy];
+            idr.mesh.id = ids.alloy;
+            idr.alloy = {
+              sinks = {
+                loki-alpha = {
+                  kind = "loki";
+                  id = ids.loki-gateway;
+                  psk = key;
+                  tenant = "alpha";
+                };
+                loki-beta = {
+                  kind = "loki";
+                  id = ids.loki-gateway;
+                  psk = key;
+                  tenant = "beta";
+                  # The gateway takes each tenant on a port of its own.
+                  port = 3102;
+                };
+                metrics = {
+                  kind = "mimir";
+                  id = ids.mimir-gateway;
+                  psk = key;
+                };
+                traces = {
+                  kind = "tempo";
+                  id = ids.tempo-gateway;
+                  psk = key;
+                };
+                profiles = {
+                  kind = "pyroscope";
+                  id = ids.pyroscope-gateway;
+                  psk = key;
+                };
+              };
+              routes = [
+                {
+                  from = ["workload-1" "workload-2"];
+                  signals = ["logs"];
+                  to = ["loki-alpha"];
+                }
+                {
+                  from = ["workload-1" "workload-3"];
+                  signals = ["logs"];
+                  to = ["loki-beta"];
+                }
+                {
+                  from = ["container-probe"];
+                  signals = ["logs"];
+                  to = ["loki-beta"];
+                }
+                {
+                  from = ["host" "kernel" "audit" "unattributed"];
+                  signals = ["logs"];
+                  to = ["loki-alpha"];
+                }
+                {
+                  signals = ["metrics" "traces" "profiles"];
+                  to = ["metrics" "traces" "profiles"];
+                }
+              ];
+            };
+          };
+          workload-1 = workload "workload-1" {
+            idr.telemetry = {
+              metrics.app = {
+                format = "prometheus";
+                tcp = {
+                  port = 9100;
+                  path = "/metrics.txt";
+                  interval = "5s";
+                };
+              };
+              traces.spans = {};
+              logs.events = {};
+              alerts.check = {
+                interval = "10s";
+                rules.MonitoringCheckFiring = {
+                  expr = "vector(1)";
+                  labels.severity = "none";
+                };
+              };
+              # A dashboard whose logs reach two tenants.
+              dashboards.overview = {
+                file = builtins.toFile "overview.json" (builtins.toJSON {
+                  title = "Workload";
+                  panels = [
+                    {
+                      title = "Requests";
+                      datasource.uid = "\${metrics}";
+                    }
+                    {
+                      title = "Journal";
+                      datasource.uid = "\${logs}";
+                    }
+                  ];
+                });
+                inputs = {
+                  metrics.signal = "metrics";
+                  logs.signal = "logs";
+                };
+              };
+            };
+          };
+          workload-2 = workload "workload-2" {
+            systemd.service.serviceConfig.StateDirectory = "workload-2";
+            idr.telemetry.logs.access = {
+              format = "text";
+              file = "/var/lib/workload-2/access.log";
+            };
+          };
+          workload-3 = workload "workload-3" {};
+          # An Envoy that traces the requests it forwards, as its guide shows,
+          # to a listener of its own that answers with the traceparent that
+          # it received.
+          front = {config, ...}: let
+            typed = type: {"@type" = "type.googleapis.com/envoy.${type}";};
+            router = {
+              name = "envoy.filters.http.router";
+              typed_config = typed "extensions.filters.http.router.v3.Router";
+            };
+            manager = settings: {
+              name = "envoy.filters.network.http_connection_manager";
+              typed_config =
+                typed "extensions.filters.network.http_connection_manager.v3.HttpConnectionManager"
+                // {http_filters = [router];}
+                // settings;
+            };
+            cluster = name: port: options:
+              {
+                inherit name;
+                type = "STATIC";
+                load_assignment = {
+                  cluster_name = name;
+                  endpoints = [
+                    {
+                      lb_endpoints = [
+                        {
+                          endpoint.address.socket_address = {
+                            address = "127.0.0.1";
+                            port_value = port;
+                          };
+                        }
+                      ];
+                    }
+                  ];
+                };
+              }
+              // options;
+          in {
+            imports = [top.self.modules.service.envoy];
+            idr.mesh.id = ids.front;
+            idr.envoy.httpRedirect.enable = false;
+            idr.telemetry.traces.requests = {};
+            # Beyla traces and measures the requests that it serves too.
+            idr.telemetry.beyla = {
+              enable = true;
+              instrument = [{exe_path = "*/bin/envoy";}];
+            };
+            idr.envoy.resources = {
+              listeners = [
+                {
+                  name = "http";
+                  address.socket_address = {
+                    address = "127.0.0.1";
+                    port_value = 8000;
+                  };
+                  filter_chains = [
+                    {
+                      filters = [
+                        (manager {
+                          stat_prefix = "http";
+                          route_config.virtual_hosts = [
+                            {
+                              name = "all";
+                              domains = ["*"];
+                              routes = [
+                                {
+                                  match.prefix = "/";
+                                  route.cluster = "echo";
+                                }
+                              ];
+                            }
+                          ];
+                          tracing.provider = {
+                            name = "envoy.tracers.opentelemetry";
+                            typed_config =
+                              typed "config.trace.v3.OpenTelemetryConfig"
+                              // {
+                                grpc_service.envoy_grpc.cluster_name = "telemetry";
+                                service_name = "front";
+                              };
+                          };
+                        })
+                      ];
+                    }
+                  ];
+                }
+                {
+                  name = "echo";
+                  address.socket_address = {
+                    address = "127.0.0.1";
+                    port_value = 8001;
+                  };
+                  filter_chains = [
+                    {
+                      filters = [
+                        (manager {
+                          stat_prefix = "echo";
+                          route_config.virtual_hosts = [
+                            {
+                              name = "all";
+                              domains = ["*"];
+                              routes = [
+                                {
+                                  match.prefix = "/";
+                                  direct_response.status = 204;
+                                  response_headers_to_add = [
+                                    {
+                                      header = {
+                                        key = "x-traceparent";
+                                        value = "%REQ(traceparent)%";
+                                      };
+                                    }
+                                  ];
+                                }
+                              ];
+                            }
+                          ];
+                        })
+                      ];
+                    }
+                  ];
+                }
+              ];
+              clusters = [
+                (cluster "echo" 8001 {})
+                (cluster "telemetry" config.idr.telemetry.otlp.grpcPort {
+                  typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions" =
+                    typed "extensions.upstreams.http.v3.HttpProtocolOptions"
+                    // {explicit_http_config.http2_protocol_options = {};};
+                })
+              ];
+            };
+          };
+        };
+      };
+
+      nodes.alpha = {
+        config,
+        nodes,
+        ...
+      }: let
+        services = config.system.services;
+      in {
+        imports = [top.self.modules.nixos.telemetry];
+        virtualisation = {
+          memorySize = lib.mkForce 4096;
+          cores = lib.mkForce 4;
+        };
+        system.services = {
+          loki = {
+            imports = [
+              top.self.modules.service.loki
+              collector.loki-alpha.module
+              collector.loki-beta.module
+              grafana.logs-alpha.module
+              grafana.logs-beta.module
+            ];
+            idr.mesh.id = ids.loki;
+            idr.loki.gateway.id = ids.loki-gateway;
+            idr.loki.settings.schema_config.configs = [
+              {
+                from = "2026-01-01";
+                store = "tsdb";
+                object_store = "filesystem";
+                schema = "v13";
+                index = {
+                  prefix = "index_";
+                  period = "24h";
+                };
+              }
+            ];
+          };
+          mimir = {
+            imports = [top.self.modules.service.mimir collector.metrics.module grafana.metrics.module];
+            idr.mesh.id = ids.mimir;
+            idr.mimir.gateway.id = ids.mimir-gateway;
+            idr.mimir.alertmanager = {
+              id = ids.alertmanager;
+              psk = key;
+            };
+          };
+          tempo = {
+            imports = [top.self.modules.service.tempo collector.traces.module grafana.traces.module];
+            idr.mesh.id = ids.tempo;
+            idr.tempo.gateway.id = ids.tempo-gateway;
+          };
+          pyroscope = {
+            imports = [top.self.modules.service.pyroscope collector.profiles.module grafana.profiles.module];
+            idr.mesh.id = ids.pyroscope;
+            idr.pyroscope.gateway.id = ids.pyroscope-gateway;
+          };
+          alertmanager = {
+            imports = [top.self.modules.service.alertmanager services.mimir.idr.mimir.alertmanager.module grafana.alerts.module];
+            idr.mesh.id = ids.alertmanager;
+            idr.alertmanager.settings = {
+              route.receiver = "check";
+              receivers = [{name = "check";}];
+            };
+          };
+          grafana = {config, ...}: {
+            imports = [top.self.modules.service.grafana];
+            idr.mesh.id = ids.grafana;
+            idr.secrets = {
+              secret-key.exec = "printf %s public-test-secret-key";
+              admin.exec = "printf %s public-test-admin";
+            };
+            idr.grafana = {
+              inherit
+                (top.idr-lib.alloy.dashboards {
+                  service = "alloy";
+                  datasources = {
+                    logs-alpha = "loki-alpha";
+                    logs-beta = "loki-beta";
+                    metrics = "metrics";
+                    traces = "traces";
+                    profiles = "profiles";
+                  };
+                } {beta.config = nodes.beta;})
+                dashboards
+                folders
+                ;
+              settings.security = {
+                secret_key = config.idr.secrets.secret-key;
+                admin_password = config.idr.secrets.admin;
+              };
+              datasources = {
+                logs-alpha = {
+                  kind = "loki";
+                  id = ids.loki;
+                  queryGateway = ids.loki-query-gateway;
+                  psk = key;
+                  tenant = "alpha";
+                };
+                logs-beta = {
+                  kind = "loki";
+                  id = ids.loki;
+                  queryGateway = ids.loki-query-gateway;
+                  psk = key;
+                  tenant = "beta";
+                  port = 3102;
+                };
+                metrics = {
+                  kind = "mimir";
+                  id = ids.mimir;
+                  queryGateway = ids.mimir-query-gateway;
+                  psk = key;
+                };
+                traces = {
+                  kind = "tempo";
+                  id = ids.tempo;
+                  queryGateway = ids.tempo-query-gateway;
+                  psk = key;
+                };
+                profiles = {
+                  kind = "pyroscope";
+                  id = ids.pyroscope;
+                  queryGateway = ids.pyroscope-query-gateway;
+                  psk = key;
+                };
+                alerts = {
+                  kind = "alertmanager";
+                  id = ids.alertmanager;
+                  psk = key;
+                };
+              };
+            };
+          };
+        };
+      };
+
+      testScript =
+        meshFixture.script
+        + ''
+          import base64
+          import time
+          import urllib.parse
+
+          curl = "curl --noproxy '*' --fail --silent --show-error --globoff --max-time 10 "
+          ids = json.loads('${builtins.toJSON ids}')
+
+          # Grafana's answer, or an exception that carries it.
+          def grafana(path, data=None):
+              body = "" if data is None else f"-H 'Content-Type: application/json' --data '{data}' "
+              answer = alpha.succeed(inside(
+                  "curl --noproxy '*' --silent --show-error --globoff --max-time 10 --write-out '\\n%{http_code}' "
+                  + "-u admin:public-test-admin " + body + f"'http://127.0.0.1:3000{path}'", "grafana"))
+              text, _, status = answer.rpartition("\n")
+              if int(status) >= 400:
+                  raise Exception(f"{path}: {status} {text}")
+              return json.loads(text)
+
+          def proxy(datasource, path):
+              return f"/api/datasources/proxy/uid/{datasource}{path}"
+
+          def streams(datasource, selector):
+              return grafana(proxy(datasource, "/loki/api/v1/series?match[]=" + urllib.parse.quote(selector)))["data"]
+
+          def lines(datasource, query):
+              result = grafana(proxy(datasource, "/loki/api/v1/query_range?limit=100&query=" + urllib.parse.quote(query)))["data"]["result"]
+              return [line for stream in result for _, line in stream["values"]]
+
+          def eventually(what, check, timeout=120):
+              deadline = time.monotonic() + timeout
+              while True:
+                  try:
+                      value = check()
+                      if value:
+                          return value
+                  except Exception as error:
+                      value = error
+                  if time.monotonic() > deadline:
+                      raise Exception(f"{what}: {value}")
+                  time.sleep(2)
+
+          # A line that journald attributes to the unit: it reads the unit of
+          # a stream's process when the first line arrives, so the writer
+          # stays a moment.
+          def journal_line(unit, text):
+              beta.succeed(f"sh -c 'echo $$ > /sys/fs/cgroup/system.slice/{unit}.service/cgroup.procs && (echo {text}; sleep 2) | systemd-cat -t check'")
+
+          setup_mesh()
+          for unit in ["loki", "mimir", "tempo", "pyroscope", "alertmanager", "grafana", "loki-gateway", "mimir-gateway", "tempo-gateway", "pyroscope-gateway"]:
+              alpha.wait_for_unit(f"{unit}.service", timeout=180)
+          beta.wait_for_unit("alloy.service", timeout=180)
+          for name in ["workload-1", "workload-2", "workload-3"]:
+              beta.wait_for_unit(f"{name}.service")
+              wait_registered(beta, name)
+
+          # Front's Envoy, and an impostor in a unit of no source that claims
+          # to be it, which Beyla finds while the other subtests run.
+          beta.wait_for_unit("front.service")
+          envoy_pid = beta.succeed("pgrep --parent $(systemctl show front.service --property=MainPID --value) --exact envoy").strip()
+          beta.succeed(
+              "systemd-run --unit=impostor --property=Environment=OTEL_SERVICE_NAME=impostor "
+              + f"--property=Environment=OTEL_RESOURCE_ATTRIBUTES=service.instance.id=beta:{envoy_pid},source=front,machine=beta,unit=front.service "
+              + "${envoy} --config-path ${impostor} --base-id 99"
+          )
+
+          with subtest("journal logs follow the routes, with the collector's identity"):
+              for name in ["workload-1", "workload-2", "workload-3"]:
+                  journal_line(name, f"hello-from-{name}")
+              for datasource, expected in [("logs-alpha", ["workload-1", "workload-2"]), ("logs-beta", ["workload-1", "workload-3"])]:
+                  for name in expected:
+                      found = eventually(f"{name} in {datasource}", lambda: lines(datasource, f'{{source="{name}"}} |= "hello-from-{name}"'))
+                      assert found, found
+                  labels = eventually(f"streams of {expected[0]}", lambda: streams(datasource, f'{{source="{expected[0]}", job="journal"}}'))
+                  assert all(stream["machine"] == "beta" and stream["service_name"] == expected[0] for stream in labels), labels
+              assert not lines("logs-alpha", '{source="workload-3"}'), "workload-3 must not reach the tenant alpha"
+              assert not lines("logs-beta", '{source="workload-2"}'), "workload-2 must not reach the tenant beta"
+
+          with subtest("a NixOS container's journal reaches its source's route"):
+              beta.wait_for_unit("container@probe.service")
+              beta.succeed("nixos-container run probe -- logger -t check hello-from-probe")
+              eventually("the container's line", lambda: lines("logs-beta", '{source="container-probe", job="container@probe"} |= "hello-from-probe"'))
+              assert len(lines("logs-beta", '{source=~".+"} |= "hello-from-probe"')) == 1, "the line reaches the tenant beta once"
+              assert not lines("logs-alpha", '{source=~".+"} |= "hello-from-probe"'), "the container must not reach the tenant alpha"
+
+          with subtest("a log file reaches the routes of its source's journal"):
+              # Written by the workload's own user, whom the follower requires.
+              beta.succeed(
+                  'nsenter --target "$(systemctl show workload-2.service --property=MainPID --value)" --mount '
+                  '--setuid "$(systemctl show workload-2.service --property=UID --value)" '
+                  '--setgid "$(systemctl show workload-2.service --property=GID --value)" '
+                  "sh -c 'echo from-the-file >> /var/lib/workload-2/access.log'"
+              )
+              eventually("the file's line", lambda: lines("logs-alpha", '{source="workload-2"} |= "from-the-file"'))
+              assert not lines("logs-beta", '{source="workload-2"}'), "workload-2 must not reach the tenant beta"
+
+          with subtest("a burst of short-lived senders never reaches the source host"):
+              beta.succeed("sh -c 'echo $$ > /sys/fs/cgroup/system.slice/workload-1.service/cgroup.procs && for i in $(seq 40); do logger -t burst burst-check & done; wait'")
+              eventually("the burst", lambda: lines("logs-alpha", '{source=~"workload-1|unattributed"} |= "burst-check"'))
+              assert not lines("logs-alpha", '{source="host"} |= "burst-check"')
+
+          with subtest("pushed logs keep one stream per source, whatever the sender claims"):
+              now = time.time_ns()
+              record = {"resourceLogs": [{"resource": {"attributes": [
+                  {"key": "service.name", "value": {"stringValue": "intruder"}},
+                  {"key": "service.instance.id", "value": {"stringValue": f"instance-{now}"}},
+                  {"key": "source", "value": {"stringValue": "workload-2"}},
+              ]}, "scopeLogs": [{"logRecords": [{"timeUnixNano": str(now), "body": {"stringValue": "pushed-check"}}]}]}]}
+              beta.succeed(inside(curl + "-H 'Content-Type: application/json' --data '" + json.dumps(record) + "' http://localhost:4318/v1/logs", "workload-1"))
+              eventually("the pushed line", lambda: lines("logs-alpha", '{source="workload-1"} |= "pushed-check"'))
+              pushed = streams("logs-alpha", '{source="workload-1", job=""}')
+              assert len(pushed) == 1 and pushed[0]["service_name"] == "workload-1", pushed
+
+          with subtest("pulled metrics reach Mimir with the collector's identity"):
+              def up():
+                  result = grafana(proxy("metrics", "/api/v1/query?query=" + urllib.parse.quote('check_requests_total{source="workload-1"}')))["data"]["result"]
+                  return result
+              series = eventually("the pulled metric", up)
+              labels = series[0]["metric"]
+              assert labels["machine"] == "beta" and labels["job"] == "workload-1" and labels["endpoint"] == "app", labels
+              eventually("node metrics", lambda: grafana(proxy("metrics", "/api/v1/query?query=" + urllib.parse.quote('node_load1{source="host"}')))["data"]["result"])
+
+          with subtest("pushed traces reach Tempo, found by ID"):
+              trace = "5b8efff798038103d269b633813fc60c"
+              now = time.time_ns()
+              spans = {"resourceSpans": [{"resource": {"attributes": [
+                  {"key": "service.name", "value": {"stringValue": "check-api"}},
+                  {"key": "source", "value": {"stringValue": "workload-2"}},
+              ]}, "scopeSpans": [{"spans": [{"traceId": trace, "spanId": "eee19b7ec3c1b174", "name": "check", "kind": 1,
+                  "startTimeUnixNano": str(now), "endTimeUnixNano": str(now + 1000000)}]}]}]}
+              beta.succeed(inside(curl + "-H 'Content-Type: application/json' --data '" + json.dumps(spans) + "' http://localhost:4318/v1/traces", "workload-1"))
+              found = eventually("the trace", lambda: alpha.succeed(inside(curl + "-u admin:public-test-admin -H 'Accept: application/json' " + f"'http://127.0.0.1:3000{proxy('traces', '/api/traces/' + trace)}'", "grafana")))
+              attributes = {a["key"]: list(a["value"].values())[0] for batch in json.loads(found)["batches"] for a in batch["resource"]["attributes"]}
+              assert attributes["source"] == "workload-1" and attributes["machine"] == "beta" and attributes["service.name"] == "check-api", attributes
+
+          with subtest("Envoy's span of a request joins the request's trace"):
+              trace = "4bf92f3577b34da6a3ce929d0e0e4736"
+              answer = beta.wait_until_succeeds(inside(curl + f"--dump-header - --output /dev/null -H 'traceparent: 00-{trace}-00f067aa0ba902b7-01' http://127.0.0.1:8000/", "front"), timeout=60)
+              # The traceparent that Envoy passed on: of the trace, with its own span.
+              forwarded = [line.split(":", 1)[1].strip() for line in answer.splitlines() if line.lower().startswith("x-traceparent:")]
+              assert len(forwarded) == 1 and forwarded[0].startswith(f"00-{trace}-"), answer
+              found = eventually("Envoy's span", lambda: alpha.succeed(inside(curl + "-u admin:public-test-admin -H 'Accept: application/json' " + f"'http://127.0.0.1:3000{proxy('traces', '/api/traces/' + trace)}'", "grafana")))
+              # Envoy's own, as Beyla may trace the request too.
+              batches = [batch for batch in json.loads(found)["batches"] if {"key": "telemetry.sdk.name", "value": {"stringValue": "envoy"}} in batch["resource"]["attributes"]]
+              attributes = {a["key"]: list(a["value"].values())[0] for batch in batches for a in batch["resource"]["attributes"]}
+              assert attributes["source"] == "front" and attributes["machine"] == "beta" and attributes["service.name"] == "front", attributes
+              # Span IDs in hexadecimal, or in base64 as OTLP's JSON has bytes.
+              spans = [span for batch in batches for scope in batch.get("scopeSpans", []) for span in scope["spans"]]
+              hexed = lambda value: value if len(value) == 16 else base64.b64decode(value).hex()
+              assert ("00f067aa0ba902b7", forwarded[0].split("-")[2]) in [(hexed(span.get("parentSpanId", "")), hexed(span["spanId"])) for span in spans], batches
+
+          with subtest("Beyla's spans of a source's process reach Tempo as the source's, and continue the request's trace"):
+              beta.wait_until_succeeds(f"journalctl --unit=alloy-beyla.service --output=cat | grep 'instrumenting process' | grep --quiet ' pid={envoy_pid} '", timeout=120)
+              # Once Beyla measures the impostor's requests, it traces them.
+              forged = "1f0e1f0e1f0e1f0e1f0e1f0e1f0e1f0e"
+              beta.wait_until_succeeds(curl + f"-H 'traceparent: 00-{forged}-1111111111111111-01' http://127.0.0.1:9200/ && " + inside(curl + "http://127.0.0.1:9094/metrics", "alloy") + " | grep --quiet 'service_name=\"impostor\"'", timeout=60)
+              measured = int(beta.succeed("date +%s"))
+              trace = "2a3b2a3b2a3b2a3b2a3b2a3b2a3b2a3b"
+              beta.succeed(inside(curl + f"--output /dev/null -H 'traceparent: 00-{trace}-2222222222222222-01' http://127.0.0.1:8000/", "front"))
+              def beyla_batches(trace):
+                  found = alpha.succeed(inside(curl + "-u admin:public-test-admin -H 'Accept: application/json' " + f"'http://127.0.0.1:3000{proxy('traces', '/api/traces/' + trace)}'", "grafana"))
+                  return [batch for batch in json.loads(found)["batches"] if {"key": "telemetry.sdk.name", "value": {"stringValue": "beyla"}} in batch["resource"]["attributes"]]
+              batches = eventually("Beyla's spans", lambda: beyla_batches(trace))
+              attributes = {a["key"]: list(a["value"].values())[0] for batch in batches for a in batch["resource"]["attributes"]}
+              assert attributes["source"] == "front" and attributes["machine"] == "beta" and attributes["service.instance.id"] == f"beta:{envoy_pid}" and attributes["host.name"] == "beta", attributes
+              # Its span of the request has the request's parent.
+              spans = [span for batch in batches for scope in batch.get("scopeSpans", []) for span in scope["spans"]]
+              assert "2222222222222222" in [hexed(span.get("parentSpanId", "")) for span in spans if span["kind"] == "SPAN_KIND_SERVER"], spans
+              # The impostor's spans, which Beyla sent before, belong to no source.
+              alpha.fail(inside(curl + "-u admin:public-test-admin -H 'Accept: application/json' " + f"'http://127.0.0.1:3000{proxy('traces', '/api/traces/' + forged)}'", "grafana"))
+              # The journal does not hold the prefix of Beyla's instance IDs.
+              prefix = beta.succeed("sed --quiet 's/^BEYLA_HOSTNAME=//p' /run/alloy/beyla.env").strip()
+              assert len(prefix) == 32, prefix
+              beta.fail(f"journalctl --boot --output=cat | grep --quiet --fixed-strings {prefix}")
+
+          with subtest("eBPF profiles reach Pyroscope, attributed to their sources"):
+              def sources():
+                  return grafana(proxy("profiles", "/querier.v1.QuerierService/LabelValues"), json.dumps({"name": "source", "start": int((time.time() - 3600) * 1000), "end": int((time.time() + 60) * 1000)})).get("names", [])
+              found = eventually("profiled sources", lambda: [name for name in sources() if name in ["alloy", "host"]], timeout=180)
+              assert found, found
+
+          with subtest("a source's dashboard reaches Grafana with the data sources of the tenants that get its signals"):
+              dashboard = eventually("the dashboard", lambda: grafana("/api/dashboards/uid/workload-1-overview"))["dashboard"]
+              variables = {variable["name"]: variable for variable in dashboard["templating"]["list"]}
+              assert [variables["logs"]["regex"], variables["logs"]["hide"]] == ["/^(logs-alpha|logs-beta)$/", 0], variables
+              assert [variables["metrics"]["regex"], variables["metrics"]["hide"]] == ["/^(metrics)$/", 2], variables
+              assert grafana("/api/dashboards/uid/idr-mesh-workloads")["dashboard"]["title"] == "Mesh workloads"
+              red = grafana("/api/dashboards/uid/front-beyla")["dashboard"]
+              assert red["title"] == "Beyla requests: front", red
+              variables = {variable["name"]: variable for variable in red["templating"]["list"]}
+              assert variables["metrics"]["regex"] == "/^(metrics)$/", variables
+              assert variables["source"]["query"] == "front", variables
+              alpha.fail(inside(curl + "-u admin:public-test-admin http://127.0.0.1:3000/api/dashboards/uid/workload-1-beyla", "grafana"))
+
+          with subtest("a workload's alert reaches the Alertmanager through Mimir's ruler"):
+              alerts = lambda: alpha.succeed(inside(curl + "http://127.0.0.1:9093/api/v2/alerts", "alertmanager"))
+              eventually("the alert", lambda: "MonitoringCheckFiring" in alerts(), timeout=180)
+
+          with subtest("the collector reaches only the gateways' pushes, to the tenant of each port"):
+              now = time.time_ns()
+              push = json.dumps({"streams": [{"stream": {"source": "forced"}, "values": [[str(now), "forced-tenant-check"]]}]})
+              gateway = f"http://{ids['loki-gateway']}.mesh"
+              beta.succeed(inside(curl + f"-H 'Content-Type: application/json' -H 'X-Scope-OrgID: alpha' --data '{push}' {gateway}:3100/loki/api/v1/push", "alloy"))
+              eventually("the pushed line", lambda: lines("logs-alpha", '{source="forced"} |= "forced-tenant-check"'))
+              assert not lines("logs-beta", '{source="forced"}'), "the gateway sets the tenant of its port"
+              def status(method, url, options=""):
+                  return beta.succeed(inside(f"curl --noproxy '*' --silent --globoff --max-time 10 --output /dev/null --write-out '%{{http_code}}' {options} -X {method} '{url}'", "alloy")).strip()
+              assert status("POST", f"{gateway}:3100/loki/api/v1/push", "-H 'X-Scope-OrgID: beta'") == "503"
+              for method, url, options in [
+                  ("GET", f"{gateway}:3100/loki/api/v1/query_range?query=%7Bsource%3D%22forced%22%7D", ""),
+                  ("GET", f"{gateway}:3102/loki/api/v1/labels", ""),
+                  ("GET", f"{gateway}:3100/loki/api/v1/push", ""),
+                  ("GET", f"{gateway}:3100/config", ""),
+                  ("GET", f"http://{ids['mimir-gateway']}.mesh:8080/prometheus/api/v1/query?query=up", ""),
+                  ("GET", f"http://{ids['mimir-gateway']}.mesh:8080/config", ""),
+                  ("POST", f"http://{ids['pyroscope-gateway']}.mesh:4040/querier.v1.QuerierService/LabelNames", "-H 'Content-Type: application/json' --data '{}'"),
+                  ("GET", f"http://{ids['tempo-gateway']}.mesh:4317/api/search", "--http2-prior-knowledge"),
+              ]:
+                  assert status(method, url, options) == "404", (method, url)
+              # The backends themselves are not the collector's peers.
+              for name, port in [("loki", 3100), ("mimir", 8080), ("tempo", 4317), ("pyroscope", 4040)]:
+                  beta.fail(inside(curl + f"--connect-timeout 2 http://{ids[name]}.mesh:{port}/", "alloy"))
+
+          with subtest("Grafana can only query its tenants through the read-only gateways"):
+              def query_status(method, kind, port, path, tenant="anonymous"):
+                  url = f"http://{ids[kind + '-query-gateway']}.mesh:{port}{path}"
+                  return alpha.succeed(inside(f"curl --silent --globoff --max-time 10 --output /dev/null --write-out '%{{http_code}}' -H 'X-Scope-OrgID: {tenant}' -X {method} '{url}'", "grafana")).strip()
+
+              assert query_status("GET", "loki", 3100, "/loki/api/v1/labels", "alpha") == "200"
+              assert query_status("GET", "loki", 3100, "/loki/api/v1/labels", "beta") == "404"
+              for backend, port, method, path, tenant in [
+                  ("loki", 3100, "POST", "/loki/api/v1/push", "alpha"),
+                  ("mimir", 8080, "POST", "/prometheus/config/v1/rules/check", "anonymous"),
+                  ("tempo", 3200, "GET", "/config", "anonymous"),
+                  ("pyroscope", 4040, "POST", "/push.v1.PusherService/Push", "anonymous"),
+              ]:
+                  assert query_status(method, backend, port, path, tenant) == "404", (backend, path)
+                  alpha.fail(inside(curl + f"--connect-timeout 2 http://{ids[backend]}.mesh:{port}/", "grafana"))
+
+              # A gRPC frame carrying the TraceQL query "{}" in SearchRequest.
+              frame = base64.b64encode(b"\x00\x00\x00\x00\x04\x42\x02{}").decode()
+              url = f"http://{ids['tempo-query-gateway']}.mesh:3200/tempopb.StreamingQuerier/Search"
+              headers = alpha.succeed(f"printf %s {frame} | base64 -d | " + inside(
+                  curl + f"--http2-prior-knowledge --dump-header - --output /dev/null "
+                  f"-H 'Content-Type: application/grpc' -H 'TE: trailers' -H 'X-Scope-OrgID: anonymous' --data-binary @- '{url}'", "grafana"))
+              assert "grpc-status: 0" in headers, headers
+
+          with subtest("logs written while Loki is down arrive once it is back"):
+              alpha.succeed("systemctl stop loki.service")
+              journal_line("workload-2", "during-outage")
+              time.sleep(15)
+              alpha.succeed("systemctl start loki.service")
+              alpha.wait_for_unit("loki.service", timeout=180)
+              eventually("the line from the outage", lambda: lines("logs-alpha", '{source="workload-2"} |= "during-outage"'), timeout=150)
+
+          with subtest("Beyla's metrics of a source's process reach Mimir as the source's"):
+              def metrics(query):
+                  return grafana(proxy("metrics", "/api/v1/query?query=" + urllib.parse.quote(query)))["data"]["result"]
+              # Scraped after Beyla measured the impostor's requests.
+              series = eventually("Beyla's metrics", lambda: metrics(f'timestamp(http_server_request_duration_seconds_count{{source="front", endpoint="beyla", server_port="8000"}}) > {measured}'), timeout=150)
+              labels = metrics('http_server_request_duration_seconds_count{source="front", endpoint="beyla", server_port="8000"}')[0]["metric"]
+              assert labels["job"] == "front" and labels["machine"] == "beta" and labels["exported_instance"] == f"beta:{envoy_pid}", labels
+              assert labels["http_response_status_code"] == "204", labels
+              assert not metrics('{service_name="impostor"}'), "the impostor's metrics belong to no source"
+              for panel in red["panels"]:
+                  for target in panel["targets"]:
+                      metrics(target["expr"].replace("$source", "front"))
+
+          with subtest("Mimir's ruler detects a stopped Beyla through its failed scrape"):
+              selector = 'source="alloy",endpoint="beyla",machine="beta"'
+              eventually("Beyla's restart counter", lambda: metrics('node_systemd_service_restart_total{source="alloy",endpoint="beyla-systemd",machine="beta",name="alloy-beyla.service"} == 0'))
+              eventually("Beyla's healthy scrape", lambda: metrics(f'up{{{selector}}} == 1'))
+              beta.succeed("systemctl stop alloy-beyla.service")
+              # The rule deliberately waits five minutes before notifying.
+              eventually("the pending Beyla alert", lambda: metrics(f'ALERTS{{{selector},alertname="IdrAlloyTargetDown",alertstate="pending"}}'), timeout=125)
+        '';
+    });
+  };
+}

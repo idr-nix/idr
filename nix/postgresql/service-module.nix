@@ -45,6 +45,7 @@ in {
   key = toString ./service-module.nix;
   imports = [
     top.self.modules.service.mesh
+    top.self.modules.service.telemetry
     # Where an operator's idr.dataDir goes, with idr's systemd module.
     #
     # A replica that lost its data copies the leader again. The only member
@@ -411,7 +412,21 @@ in {
         drainSeconds = lib.mkDefault 0;
       };
       units = ["apply"];
-      metricsFile = metrics;
+    };
+
+    idr.telemetry.metrics = {
+      patroni = {
+        format = "prometheus";
+        tcp = {
+          address = "::1";
+          port = apiPort;
+          interval = "10s";
+        };
+      };
+      postgresql = {
+        format = "prometheus";
+        file = metrics;
+      };
     };
 
     # The loop runs as the member's user, beside it in the workload, and

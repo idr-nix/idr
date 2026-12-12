@@ -1,0 +1,19 @@
+cabal-version: 3.0
+name:          idr-telemetry-follow
+version:       0.1.0.0
+build-type:    Simple
+license:       MIT
+synopsis:      Follows a service's log file into the journal
+
+executable idr-telemetry-follow
+  default-language: GHC2021
+  ghc-options:      -Wall -Werror=incomplete-patterns
+  main-is:          Main.hs
+  hs-source-dirs:   app
+  build-depends:
+    , aeson
+    , base        >=4.18 && <5
+    , bytestring
+    , filepath
+    , idr-common
+    , unix

@@ -69,9 +69,6 @@ in {
       def patroni(machine, path="/cluster"):
           return json.loads(machine.succeed(inside(f"curl --silent --fail --max-time 3 'http://[::1]:${toString (import ../api-port.nix)}{path}'", "orders")))
 
-      def metrics(machine):
-          return machine.succeed("cat /var/lib/postgresql-orders/metrics.prom")
-
       def dump(machine):
           machine.execute("journalctl -u orders.service -u orders-apply.service -u orders-backup.service --no-pager -n 60 >&2")
     '';

@@ -8,7 +8,7 @@ top: {lib, ...}: {
       reloadTarget = "test-${name}-reload.target";
     };
     base = {
-      imports = builtins.attrValues {inherit (top.self.modules.nixos) mesh sops secrets systemd;};
+      imports = builtins.attrValues {inherit (top.self.modules.nixos) mesh sops secrets systemd telemetry;};
       idr.mesh = {
         enable = true;
         etcd.main = {
@@ -85,6 +85,19 @@ top: {lib, ...}: {
       }).config;
     absent = machine [];
     both = machine [{system.services = {inherit shared personal;};}];
+    secure = machine [
+      {
+        system.services.personal.imports = [
+          personal
+          {
+            idr.niks3.settings = {
+              tls-cert = secret "cert";
+              server-url = "https://cache.example.test:5752";
+            };
+          }
+        ];
+      }
+    ];
     invalid = overrides: machine [{system.services.shared.imports = [shared {idr.niks3 = overrides;}];}];
     uploader = overrides:
       machine [
@@ -123,7 +136,12 @@ top: {lib, ...}: {
     upload = name: (uploader {}).systemd.services."idr-niks3-upload-${name}";
   in {
     checks.niks3-evaluation = assert !(absent.systemd.services ? shared);
+    assert lib.elem "idr-niks3-upload-releases.service" (uploader {}).idr.telemetry.sources.idr-niks3-upload.units;
     assert !failure both "idr.niks3";
+    assert both.system.services.shared.idr.telemetry.metrics.niks3.tcp.address == "::1";
+    assert both.system.services.personal.idr.telemetry.metrics.niks3.tcp.port == 5752;
+    assert both.system.services.personal.idr.telemetry.metrics.niks3.tcp.tls == null;
+    assert secure.system.services.personal.idr.telemetry.metrics.niks3.tcp.tls.serverName == "cache.example.test";
     assert lib.hasSuffix "/bin/niks3-server" (lib.head args);
     assert builtins.elem "--http-addr=[::]:5751" args;
     assert builtins.elem "--s3-access-key=test-access-key" args;

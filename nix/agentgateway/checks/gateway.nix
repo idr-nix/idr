@@ -83,7 +83,13 @@ top: {lib, ...}: {
       pkgs = pkgsLinux;
     });
 
-    checks.agentgateway-gateway = pkgs.testers.runNixOSTest ({meshFixture, ...}: let
+    checks.agentgateway-gateway = pkgs.testers.runNixOSTest ({
+      config,
+      meshFixture,
+      ...
+    }: let
+      # Where the collector on the gateway's machine reads the statistics.
+      statistics = config.nodes.beta.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.gateway.metrics.agentgateway;
       # The mesh addresses of a service's instances, for a rule by source.
       range = id:
         top.idr-lib.meshRange {
@@ -203,6 +209,13 @@ top: {lib, ...}: {
           # The gateway's role: its ports, the provider's model with its key,
           # and the MCP server.
           beta = {nodes, ...}: {
+            # A collector, which reads the gateway's statistics.
+            imports = [
+              (lib.modules.importApply ../../telemetry/checks/collector.nix {
+                inherit top;
+                meshId = "7e1e00000001";
+              })
+            ];
             idr.network.physical.enable = true;
             system.services.gateway = {config, ...}: {
               imports = [nodes.alpha.system.services.chat.idr.agentgateway.module];
@@ -452,6 +465,14 @@ top: {lib, ...}: {
 
         with subtest("the statistics are served on the mesh"):
             reply = alpha.succeed(inside("curl --noproxy '*' --silent --show-error --max-time 5 http://${gatewayId}.mesh:15020/metrics", "chat"))
+            assert "agentgateway_build_info" in reply, reply[:400]
+
+        with subtest("the collector on the gateway's machine reads the statistics from its own namespace"):
+            beta.wait_for_unit("telemetry-collector.service")
+            reply = beta.wait_until_succeeds(
+                inside("curl --noproxy '*' --fail --silent --show-error --max-time 5 http://${statistics.address}${statistics.path}", "telemetry-collector"),
+                timeout=30,
+            )
             assert "agentgateway_build_info" in reply, reply[:400]
 
         with subtest("the UI answers a peer it is open to with its password, and cannot change the configuration"):

@@ -20,6 +20,17 @@ unlock, the uplink and management SSH socket use the `physical` namespace.
 SSH sessions run in root. The optional `idr.network.physical.rootLink`
 provides published ports and internet access for services in root.
 Root SSH access is controlled through the [team configuration](../../docs/team-input.md#ssh-access).
+A [telemetry collector](../telemetry/README.md) receives these journals:
+
+- SSH and Fail2ban, as the source `ssh`.
+- networkd, resolved, the WPA supplicant and the units that configure
+  `physical`, as the source `network`.
+
+With a collector, the source `network` also has the interface, socket and
+connection-tracking statistics of the namespaces `physical` and root. A
+node_exporter in each namespace serves them on `127.0.0.1`, port `1010` in
+`physical` and `1011` in root. Their series carry `endpoint="physical"` and
+`endpoint="root"`.
 
 Wi-Fi interfaces move together with their radio. Use
 `idr.network.physical.excludedInterfaces` for private interfaces such as a
@@ -179,3 +190,20 @@ With `privateUsers = "no"` and `privateNetwork = false`, IDR reloads container
 configuration changes without a restart when possible. Set
 `idr.preset.base.reloadContainersWhenPossible = false` to use the upstream update
 behavior.
+
+The host keeps each container's journal in
+`/var/log/idr-containers/<name>`. To read it on the host, run
+`journalctl --directory=/var/log/idr-containers/<name>`. The telemetry
+collector takes it as the source `container-<name>`. That source also has the
+journal of the container's unit on the host and the profiles of the
+container's processes. The container's hostname can differ from its name.
+
+The container's machine ID comes from the machine's `idr.preset.base.id` and
+the container's name. It stays the same when the host resets the container's
+root, so journald in the container applies its retention across boots. When
+you remove or rename a container, remove its directory too: no journald
+manages it any more.
+
+A container's console output also reaches its unit's journal on the host. If
+an application sends the same message to its journal and to the console, the
+two entries have different `job` labels.

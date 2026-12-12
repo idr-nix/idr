@@ -10,6 +10,7 @@
 # workload has both from its start, so a running one that cannot be
 # restarted, as Envoy, gains values and trust by a reload.
 {
+  directory,
   setupExe,
   meshServices,
 }: {
@@ -21,7 +22,6 @@
   cfg = config.idr.mesh;
   systemctl = lib.getExe' config.systemd.package "systemctl";
   bundle = "/etc/ssl/certs/ca-certificates.crt";
-  directory = (import ./paths.nix {inherit lib;}).shared;
   # Steps that a workload's start needs leave a file here while they have
   # succeeded: its preparation, its DNS link, its publish link, its firewall
   # and its IPv4 placeholder, if it has one. The workload's start reads them first, so

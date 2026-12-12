@@ -5,7 +5,9 @@ in {
     enable = lib.mkEnableOption "coordinated restarts of this mesh workload's main unit";
     drainSeconds = mkOption {
       type = types.ints.unsigned;
-      default = 35;
+      # Mesh DNS records live 5 seconds and their zones reload every second;
+      # the rest covers the withdrawal's way through etcd to every machine.
+      default = 10;
       description = "Seconds to keep serving cached arrivals after announcing a drain. An observed singleton skips this delay. Application shutdown then uses its usual TimeoutStopSec.";
     };
     admissionTimeoutSeconds = mkOption {

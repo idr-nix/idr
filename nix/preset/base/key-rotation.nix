@@ -1,6 +1,7 @@
 top: {
   config,
   lib,
+  options,
   pkgs,
   ...
 }: let
@@ -84,6 +85,7 @@ top: {
   '';
 in {
   config = lib.mkIf enabled {
+    idr = lib.optionalAttrs (options ? idr.telemetry) {telemetry.sources.idr-disk-unlock.units = ["idr-disk-keys.service"];};
     environment.systemPackages = [revokeDiskKeys];
 
     sops.secrets.idr-disk-key = {

@@ -1,6 +1,7 @@
 {
   config,
   lib,
+  options,
   pkgs,
   ...
 }: let
@@ -63,65 +64,70 @@ in {
     };
   };
 
-  config = lib.mkIf (config.idr.microvmGuest.enable && cfg.enable) {
-    boot.kernelModules = ["vmw_vsock_virtio_transport"];
+  config = lib.mkIf (config.idr.microvmGuest.enable && cfg.enable) (lib.mkMerge [
+    {
+      boot.kernelModules = ["vmw_vsock_virtio_transport"];
 
-    # As with NixOS's authorized_keys.d files, copy the key file into /etc.
-    # StrictModes rejects the group-writable /nix/store ancestor of a symlink.
-    environment.etc."ssh/idr-microvm-deployment-authorized-keys" = {
-      source = authorizedKeys;
-      mode = "0444";
-    };
-
-    # Management SSH must also work when the ordinary network daemon is disabled.
-    users.users.sshd = {
-      isSystemUser = true;
-      group = "sshd";
-      description = "SSH privilege separation user";
-    };
-    users.groups.sshd = {};
-    security.pam.services.idr-microvm-deployment = {
-      startSession = true;
-      unixAuth = false;
-    };
-
-    systemd.sockets.idr-microvm-deployment = {
-      description = "MicroVM management SSH socket";
-      wantedBy = ["sockets.target"];
-      socketConfig = {
-        ListenStream = "vsock::22";
-        Accept = true;
-        TriggerLimitIntervalSec = 0;
+      # As with NixOS's authorized_keys.d files, copy the key file into /etc.
+      # StrictModes rejects the group-writable /nix/store ancestor of a symlink.
+      environment.etc."ssh/idr-microvm-deployment-authorized-keys" = {
+        source = authorizedKeys;
+        mode = "0444";
       };
-    };
 
-    systemd.services."idr-microvm-deployment@" = {
-      description = "MicroVM management SSH connection";
-      after = lib.optional openssh.generateHostKeys "sshd-keygen.service";
-      wants = lib.optional openssh.generateHostKeys "sshd-keygen.service";
-      # A changed template applies to new connections; keep the deployment's
-      # existing inetd session alive until activation and confirmation finish.
-      restartIfChanged = false;
-      stopIfChanged = false;
-      path = [openssh.package];
-      environment.LD_LIBRARY_PATH = config.system.nssModules.path;
-      # Reuse IDR's generation-specific key check even when network SSH is off.
-      preStart = config.system.preSwitchChecks.idr-ssh-host-keys or "";
-      serviceConfig = {
-        ExecStart = "-${lib.getExe' openssh.package "sshd"} -i -D -f ${sshdConfig}";
-        KillMode = "process";
-        StandardInput = "socket";
-        StandardError = "journal";
+      # Management SSH must also work when the ordinary network daemon is disabled.
+      users.users.sshd = {
+        isSystemUser = true;
+        group = "sshd";
+        description = "SSH privilege separation user";
       };
-    };
+      users.groups.sshd = {};
+      security.pam.services.idr-microvm-deployment = {
+        startSession = true;
+        unixAuth = false;
+      };
 
-    system.checks = [
-      (pkgs.runCommand "check-idr-microvm-deployment-sshd-config" {
-          nativeBuildInputs = [validationPackage];
-        } ''
-          sshd -G -T -f ${sshdConfig} > /dev/null
-          touch "$out"
-        '')
-    ];
-  };
+      systemd.sockets.idr-microvm-deployment = {
+        description = "MicroVM management SSH socket";
+        wantedBy = ["sockets.target"];
+        socketConfig = {
+          ListenStream = "vsock::22";
+          Accept = true;
+          TriggerLimitIntervalSec = 0;
+        };
+      };
+
+      systemd.services."idr-microvm-deployment@" = {
+        description = "MicroVM management SSH connection";
+        after = lib.optional openssh.generateHostKeys "sshd-keygen.service";
+        wants = lib.optional openssh.generateHostKeys "sshd-keygen.service";
+        # A changed template applies to new connections; keep the deployment's
+        # existing inetd session alive until activation and confirmation finish.
+        restartIfChanged = false;
+        stopIfChanged = false;
+        path = [openssh.package];
+        environment.LD_LIBRARY_PATH = config.system.nssModules.path;
+        # Reuse IDR's generation-specific key check even when network SSH is off.
+        preStart = config.system.preSwitchChecks.idr-ssh-host-keys or "";
+        serviceConfig = {
+          ExecStart = "-${lib.getExe' openssh.package "sshd"} -i -D -f ${sshdConfig}";
+          KillMode = "process";
+          StandardInput = "socket";
+          StandardError = "journal";
+        };
+      };
+
+      system.checks = [
+        (pkgs.runCommand "check-idr-microvm-deployment-sshd-config" {
+            nativeBuildInputs = [validationPackage];
+          } ''
+            sshd -G -T -f ${sshdConfig} > /dev/null
+            touch "$out"
+          '')
+      ];
+    }
+    (lib.optionalAttrs (options ? idr.telemetry) {
+      idr.telemetry.sources.idr-microvm.units = ["idr-microvm-deployment.socket" "idr-microvm-deployment@.service"];
+    })
+  ]);
 }

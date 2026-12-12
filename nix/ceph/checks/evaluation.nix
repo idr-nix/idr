@@ -121,6 +121,33 @@ in
   assert !(storage.system.services.ceph.configData ? "cluster.json");
   assert lib.elem "auth" (secrets monitors) && lib.elem "mon-keyring" (secrets monitors) && lib.elem "admin-keyring" (secrets monitors);
   assert lib.elem "apply" monitors.system.services.ceph.idr.mesh.units && !(lib.elem "apply" storage.system.services.ceph.idr.mesh.units);
+  # A collector reads the metrics of the machine's managers.
+  assert let
+    metrics = changes: local: lib.mapAttrs (_: declared: {inherit (declared.tcp) address port;}) (machine {ceph = common.service (common.cluster (lib.recursiveUpdate {idr.ceph.cluster.mgr.modules = ["prometheus"];} changes)) local;}).system.services.ceph.idr.telemetry.metrics;
+  in
+    monitors.system.services.ceph.idr.telemetry.metrics
+    == {}
+    && metrics {} common.daemons.alpha
+    == {
+      mgr = {
+        address = "::1";
+        port = 9283;
+      };
+    }
+    && metrics {} common.daemons.gamma == {}
+    && metrics {
+      idr.ceph.cluster.config.mgr = {
+        "mgr/prometheus/server_addr" = "0.0.0.0";
+        "mgr/prometheus/server_port" = 9284;
+      };
+    }
+    common.daemons.alpha
+    == {
+      mgr = {
+        address = "127.0.0.1";
+        port = 9284;
+      };
+    };
   # The cluster's machines peer with each other and with each client.
   assert lib.attrNames monitors.system.services.ceph.idr.mesh.peers == ["a1a1a1a1a1a1" common.meshId];
   # A client has the cluster's general and client sections, and its keyring.

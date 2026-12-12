@@ -24,7 +24,7 @@ top: {lib, ...}: {
         specialArgs = {inherit (top) inputs;};
         modules = [
           {
-            imports = builtins.attrValues {inherit (top.self.modules.nixos) mesh sops secrets oidc-tokens;};
+            imports = builtins.attrValues {inherit (top.self.modules.nixos) mesh sops secrets oidc-tokens telemetry;};
             idr.mesh = {
               enable = true;
               etcd.main = {
@@ -124,6 +124,8 @@ top: {lib, ...}: {
     assert file.group == farm.idr.oidc-tokens.outside.group && token.serviceConfig.Group == file.group;
     assert valid.users.groups ? ${file.group} && valid.users.groups ? ${writer};
     assert valid.systemd.tmpfiles.settings.idr-secrets."/run/farm-oidc-token-outside".d.group == writer;
+    assert lib.elem "idr-oidc-token-ci.service" valid.idr.telemetry.sources.idr-oidc-tokens.units;
+    assert lib.elem "farm-oidc-renewed-outside.path" valid.idr.telemetry.helperUnits.farm;
     assert valid.systemd.paths.farm-oidc-renewed-outside.pathConfig.PathChanged == "/run/farm-oidc-token-outside/.renewed";
     assert valid.idr.secrets-restarted.${file.restartTarget} == ["farm.service"];
     # The machine's own token starts with the machine, without waiting.

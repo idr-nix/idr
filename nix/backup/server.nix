@@ -1,6 +1,7 @@
 _: {
   config,
   lib,
+  options,
   pkgs,
   ...
 }: let
@@ -63,57 +64,64 @@ in {
     };
   };
 
-  config = lib.mkIf cfg.enable {
-    systemd.services =
-      {
-        idr-backup-prepare = {
-          description = "Prepare the backup destination";
-          wantedBy = ["multi-user.target" "sysinit-reactivation.target"];
-          after = ["zfs.target"];
-          before = ["sanoid.service"];
-          partOf = ["sysinit-reactivation.target"];
-          serviceConfig = {
-            Type = "oneshot";
-            RemainAfterExit = true;
-            ExecStart = prepare;
-          };
-        };
-      }
-      // lib.mapAttrs' (name: target:
-        lib.nameValuePair "idr-backup-${name}" {
-          description = "Back up ${name}";
-          startAt = cfg.interval;
-          after =
-            ["idr-backup-prepare.service" "network.target" "sshd.service"]
-            ++ lib.optional physical "idr-physical-netns.service"
-            ++ lib.optional resolved "idr-physical-resolved.service";
-          requires = ["idr-backup-prepare.service"] ++ lib.optional physical "idr-physical-netns.service";
-          wants = lib.optional resolved "idr-physical-resolved.service";
-          path = [pkgs.openssh pkgs.sanoid pkgs.coreutils];
-          serviceConfig =
-            {
+  config = lib.mkIf cfg.enable (lib.mkMerge [
+    {
+      systemd.services =
+        {
+          idr-backup-prepare = {
+            description = "Prepare the backup destination";
+            wantedBy = ["multi-user.target" "sysinit-reactivation.target"];
+            after = ["zfs.target"];
+            before = ["sanoid.service"];
+            partOf = ["sysinit-reactivation.target"];
+            serviceConfig = {
               Type = "oneshot";
-              User = "root";
-              RuntimeDirectory = "idr-backup-${name}";
-              RuntimeDirectoryMode = "0700";
-              UMask = "0077";
-              PrivateTmp = true;
-              ImportCredential = ["idr.workspace-id"];
-              ExecStart = "${worker} ${pkgs.writers.writeJSON "idr-backup-${name}.json" (target // {inherit identity;})}";
-            }
-            // lib.optionalAttrs physical {NetworkNamespacePath = "/run/netns/physical";}
-            // lib.optionalAttrs resolved {
-              BindReadOnlyPaths = ["/run/idr-physical/resolve:/run/systemd/resolve"];
-              InaccessiblePaths = ["-/run/nscd"];
+              RemainAfterExit = true;
+              ExecStart = prepare;
             };
-        })
-      targets;
+          };
+        }
+        // lib.mapAttrs' (name: target:
+          lib.nameValuePair "idr-backup-${name}" {
+            description = "Back up ${name}";
+            startAt = cfg.interval;
+            after =
+              ["idr-backup-prepare.service" "network.target" "sshd.service"]
+              ++ lib.optional physical "idr-physical-netns.service"
+              ++ lib.optional resolved "idr-physical-resolved.service";
+            requires = ["idr-backup-prepare.service"] ++ lib.optional physical "idr-physical-netns.service";
+            wants = lib.optional resolved "idr-physical-resolved.service";
+            path = [pkgs.openssh pkgs.sanoid pkgs.coreutils];
+            serviceConfig =
+              {
+                Type = "oneshot";
+                User = "root";
+                RuntimeDirectory = "idr-backup-${name}";
+                RuntimeDirectoryMode = "0700";
+                UMask = "0077";
+                PrivateTmp = true;
+                ImportCredential = ["idr.workspace-id"];
+                ExecStart = "${worker} ${pkgs.writers.writeJSON "idr-backup-${name}.json" (target // {inherit identity;})}";
+              }
+              // lib.optionalAttrs physical {NetworkNamespacePath = "/run/netns/physical";}
+              // lib.optionalAttrs resolved {
+                BindReadOnlyPaths = ["/run/idr-physical/resolve:/run/systemd/resolve"];
+                InaccessiblePaths = ["-/run/nscd"];
+              };
+          })
+        targets;
 
-    services.sanoid.datasets.${cfg.dataset} = {
-      use_template = ["idr_long_term"];
-      recursive = true;
-      autosnap = false;
-      autoprune = true;
-    };
-  };
+      services.sanoid.datasets.${cfg.dataset} = {
+        use_template = ["idr_long_term"];
+        recursive = true;
+        autosnap = false;
+        autoprune = true;
+      };
+    }
+    (lib.optionalAttrs (options ? idr.telemetry) {
+      idr.telemetry.sources.idr-backup.units =
+        ["idr-backup-prepare.service"]
+        ++ lib.concatMap (name: ["idr-backup-${name}.service" "idr-backup-${name}.timer"]) (lib.attrNames targets);
+    })
+  ]);
 }

@@ -1,0 +1,220 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "description": "The state of the mesh's workloads on each machine, from the source idr-mesh.",
+  "editable": false,
+  "panels": [
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "id": 1,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (machine) (idr_mesh_workload_up{source=\"idr-mesh\", machine=~\"$machine\"})",
+          "legendFormat": "{{machine}} up",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (machine) (idr_mesh_workload_registered{source=\"idr-mesh\", machine=~\"$machine\"})",
+          "legendFormat": "{{machine}} registered",
+          "refId": "B"
+        }
+      ],
+      "title": "Workloads up and registered",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "id": 2,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (machine, workload) (idr_mesh_rollout_current{source=\"idr-mesh\", machine=~\"$machine\"} == 0)",
+          "legendFormat": "{{workload}} on {{machine}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Rollouts behind",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
+      "id": 3,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (machine, workload) (idr_mesh_psk_mismatches{source=\"idr-mesh\", machine=~\"$machine\"})",
+          "legendFormat": "PSK mismatches of {{workload}} on {{machine}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (machine, workload) (idr_mesh_missing_trust{source=\"idr-mesh\", machine=~\"$machine\"})",
+          "legendFormat": "missing trust of {{workload}} on {{machine}}",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (machine, workload) (idr_mesh_denied_services{source=\"idr-mesh\", machine=~\"$machine\"})",
+          "legendFormat": "denied services of {{workload}} on {{machine}}",
+          "refId": "C"
+        }
+      ],
+      "title": "Peers and trust",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
+      "id": 4,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (machine, workload) (idr_mesh_pending_proposals{source=\"idr-mesh\", machine=~\"$machine\"})",
+          "legendFormat": "pending proposals of {{workload}} on {{machine}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (machine, workload) (idr_mesh_reload_failed{source=\"idr-mesh\", machine=~\"$machine\"})",
+          "legendFormat": "failed reload of {{workload}} on {{machine}}",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (machine, workload) (idr_mesh_firewall_outdated{source=\"idr-mesh\", machine=~\"$machine\"})",
+          "legendFormat": "outdated firewall of {{workload}} on {{machine}}",
+          "refId": "C"
+        }
+      ],
+      "title": "Proposals, reloads and firewall",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "${logs}"
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 16
+      },
+      "id": 5,
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "${logs}"
+          },
+          "expr": "{source=\"idr-mesh\", machine=~\"$machine\"}",
+          "refId": "A"
+        }
+      ],
+      "title": "Journal of the mesh's units",
+      "type": "logs"
+    }
+  ],
+  "refresh": "1m",
+  "schemaVersion": 41,
+  "tags": [
+    "idr"
+  ],
+  "templating": {
+    "list": [
+      {
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${metrics}"
+        },
+        "definition": "label_values(idr_mesh_workload_up{source=\"idr-mesh\"}, machine)",
+        "includeAll": true,
+        "label": "Machine",
+        "multi": true,
+        "name": "machine",
+        "query": {
+          "query": "label_values(idr_mesh_workload_up{source=\"idr-mesh\"}, machine)",
+          "refId": "machine"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "title": "Mesh workloads"
+}

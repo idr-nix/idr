@@ -50,18 +50,15 @@ top: {lib, ...}: {
     checks.ceph-declarations = check "ceph-declarations" {inherit newer;} ''
       with subtest("a machine with an older declaration takes nothing back"):
           retry(lambda _: len(holders()) == 1, timeout_seconds=60)
-          first = holders()[0]
-          others = [machine for machine in machines if machine is not first]
-          # The newer declaration reaches the machine that applies.
+          previous = holders()[0]
+          first = next(machine for machine in machines if machine is not previous)
           first.succeed("/run/booted-system/specialisation/newer/bin/switch-to-configuration test >&2", timeout=180)
+          retry(lambda _: holders() == [first], timeout_seconds=120)
           first.wait_until_succeeds(admin + "auth get client.late", timeout=120)
-          # That machine is off: one with the older declaration applies.
           first.succeed("systemctl stop idr-mesh-netns@ceph.service")
-          retry(lambda _: len([m for m in others if m.execute(lease)[0] == 0]) == 1, timeout_seconds=120)
-          second = [m for m in others if m.execute(lease)[0] == 0][0]
-          second.wait_until_succeeds("journalctl --unit ceph-apply.service --no-pager | grep -F 'a later declaration'", timeout=120)
-          second.succeed("sleep 15")
-          second.succeed(admin + "auth get client.late")
+          previous.succeed("sleep 15")
+          assert holders() == []
+          previous.succeed(admin + "auth get client.late")
           first.succeed("systemctl start ceph.service")
           alpha.wait_until_succeeds(admin + "quorum_status --format json | jq -e '.quorum_names | length == 3'", timeout=180)
 

@@ -708,13 +708,9 @@ in {
       Address for Prometheus metrics at `/metrics`, in the workload's
       namespace, as `host:port`; none when null. A peer reads them when
       `idr.mesh.peers.<id>.inbound` lists the port. Use a loopback address
-      for `metricsTextfile` or local status access only.
+      for local access. The telemetry collector scrapes IP literals and
+      `localhost` directly in the workload's namespace.
     '';
-  };
-  metricsTextfile = mkOption {
-    type = types.bool;
-    default = false;
-    description = "Keep the metrics of `metricsListen` in a file too, every 15 seconds, which the mesh copies to node-exporter's textfile directory as `idr-service-<name>.prom`.";
   };
   endpoints = mkOption {
     type = types.attrsOf types.raw;

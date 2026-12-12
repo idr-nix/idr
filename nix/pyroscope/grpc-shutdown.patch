@@ -1,0 +1,37 @@
+--- a/pkg/pyroscope/modules.go
++++ b/pkg/pyroscope/modules.go
+@@ -549,7 +549,7 @@
+ 
+ 	f.Server.HTTPServer.Handler = middleware.Merge(defaultHTTPMiddleware...).Wrap(f.Server.HTTP)
+ 
+-	s := NewServerService(f.Server, servicesToWaitFor, f.logger)
++	s := NewServerService(f.Server, servicesToWaitFor, f.Cfg.Server.ServerGracefulShutdownTimeout, f.logger)
+ 	httpserver.EnableHTTP2(f.Server.HTTPServer)
+ 	f.Server.HTTPServer.Handler = util.RecoveryHTTPMiddleware.Wrap(f.Server.HTTPServer.Handler)
+ 
+@@ -804,7 +804,7 @@
+ // services that need to terminate before server actually stops.
+ // N.B.: this function is NOT Cortex specific, please let's keep it that way.
+ // Passed server should not react on signals. Early return from Run function is considered to be an error.
+-func NewServerService(serv *server.Server, servicesToWaitFor func() []services.Service, log log.Logger) services.Service {
++func NewServerService(serv *server.Server, servicesToWaitFor func() []services.Service, httpShutdownTimeout time.Duration, log log.Logger) services.Service {
+ 	serverDone := make(chan error, 1)
+ 
+ 	runFn := func(ctx context.Context) error {
+@@ -830,8 +830,14 @@
+ 			_ = s.AwaitTerminated(context.Background())
+ 		}
+ 
+-		// shutdown HTTP and gRPC servers (this also unblocks Run)
+-		serv.Shutdown()
++		// shutdown HTTP and gRPC servers (this also unblocks Run). Once the
++		// modules have stopped, a pending gRPC call, such as a health watch or
++		// a Raft read that the shutdown of Raft left unanswered, would hold a
++		// graceful stop of gRPC forever.
++		ctx, cancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
++		defer cancel()
++		_ = serv.HTTPServer.Shutdown(ctx)
++		serv.GRPC.Stop()
+ 
+ 		// if not closed yet, wait until server stops.
+ 		<-serverDone

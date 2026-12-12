@@ -80,21 +80,23 @@ converge :: (Converging es) => NS.Workload -> Scope -> TVar (Maybe Integer) -> E
 converge ns scope switchAt = do
   liftIO (createDirectoryIfMissing True snapshotDirectory)
   snapshot <- newTVarIO Nothing
+  -- Whether the current discovery attempt has read etcd.
+  live <- newTVarIO False
   due <- newTVarIO False
   forTargets <- asks targets
   mapConcurrently_
     id
-    [ discovering ns scope snapshot,
+    [ discovering ns scope snapshot live,
       alarm switchAt due,
       send ns scope snapshot due Nothing,
-      files ns scope snapshot Nothing,
+      files ns scope snapshot live Nothing,
       submitProposals (NS.serviceName ns) (mesh scope) (own scope) (shares scope)
     ]
     `finally` atomically (modifyTVar' forTargets (Map.delete (NS.serviceName ns)))
 
 -- Discovery publishes each snapshot; it restarts five seconds after a failure.
-discovering :: (Converging es) => NS.Workload -> Scope -> TVar (Maybe Snapshot) -> Eff es a
-discovering ns scope snapshot = forever $ do
+discovering :: (Converging es) => NS.Workload -> Scope -> TVar (Maybe Snapshot) -> TVar Bool -> Eff es a
+discovering ns scope snapshot live = forever $ do
   let name = NS.serviceName ns
       cache = snapshotDirectory </> name <.> "json"
       sharing = Set.fromList (map (own scope,) (shares scope) ++ trusts scope ++ reading scope)
@@ -116,7 +118,7 @@ discovering ns scope snapshot = forever $ do
     -- Masked from the attempt's start until its end is awaited, so that a
     -- worker that is cancelled in between does not leave its attempt behind.
     (attempt, outcome) <- mask $ \restore -> do
-      attempt <- async (restore (discover server discovery (atomically . writeTVar snapshot . Just) (atomically (writeTVar answered True))))
+      attempt <- async (restore (discover server discovery (atomically . writeTVar snapshot . Just) (atomically (writeTVar answered True >> writeTVar live True))))
       outcome <- restore (atomically ((Just <$> waitCatchSTM attempt) `orElse` (Nothing <$ overdue))) `onException` forkIO (cancel attempt)
       pure (attempt, outcome)
     case outcome of
@@ -124,19 +126,24 @@ discovering ns scope snapshot = forever $ do
       Nothing -> do
         _ <- forkIO (cancel attempt)
         liftIO (ioError (userError "etcd did not answer the first read of the peers within a minute"))
+  -- A failed watch can leave the local declaration behind a deployment.
+  -- Keep the peer snapshot, but suspend writes until the next read.
+  atomically (writeTVar live False)
   either (logFailure (name ++ ": could not discover peers")) pure result
   threadDelay 5000000
 
 -- Hands netd the shared values that the workload follows or trusts whenever
 -- they change, retrying every five seconds. netd's files are unknown after a
 -- failure, so the retry sends even unchanged values. netd applies a changed
--- configuration itself, also to a workload that no longer follows any.
-files :: (Converging es) => NS.Workload -> Scope -> TVar (Maybe Snapshot) -> Maybe (Map (ServiceId, Text) SharedValue, Set ServiceId, Map Text (Set Text)) -> Eff es ()
-files ns scope snapshot sent
+-- configuration itself, also to a workload that no longer follows any. Once
+-- discovery has read etcd, the values go again, as read from it: netd then
+-- marks them fresh for the namespace that this convergence serves.
+files :: (Converging es) => NS.Workload -> Scope -> TVar (Maybe Snapshot) -> TVar Bool -> Maybe (Map (ServiceId, Text) SharedValue, Set ServiceId, Map Text (Set Text), Bool) -> Eff es ()
+files ns scope snapshot live sent
   | null (shares scope) && null (trusts scope) && null (reading scope) = pure ()
   | otherwise = do
-      current@(values, unread, relied) <- atomically $ do
-        found <- readTVar snapshot >>= maybe retry (\s -> pure (snapShared s, snapUnread s, snapRelied s))
+      current@(values, unread, relied, fresh) <- atomically $ do
+        found <- readTVar snapshot >>= maybe retry (\s -> (snapShared s,snapUnread s,snapRelied s,) <$> readTVar live)
         when (sent == Just found) retry
         pure found
       let delivery =
@@ -146,13 +153,14 @@ files ns scope snapshot sent
               [Sharing.Delivered owner name (sharedRevision v) (sharedValue v) | ((owner, name), v) <- Map.toList values]
               (Set.toList unread)
               (Map.map Set.toList relied)
+              (if fresh then Just (key scope) else Nothing)
       result <- trySync (liftIO (Netd.request (Netd.Deliver ns delivery)))
       case result of
-        Right () -> files ns scope snapshot (Just current)
+        Right () -> files ns scope snapshot live (Just current)
         Left err -> do
           logFailure (NS.serviceName ns ++ ": could not deliver shared values") err
           threadDelay 5000000
-          files ns scope snapshot Nothing
+          files ns scope snapshot live Nothing
 
 -- Raises `due` once a deferred PSK switch may proceed, then waits until netd
 -- has handled it. The time is in netd's status, so it survives a restart of

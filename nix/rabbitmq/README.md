@@ -248,12 +248,13 @@ idr.rabbitmq = {
     "log.console.level" = "warning";
   };
 };
-# The monitoring service scrapes the Prometheus endpoint.
-idr.mesh.peers.${(lib.importJSON ../monitoring/meta.json).id} = {
-  psk = {sopsFile = ./monitoring.enc.json; key = "psk";};
-  inbound = [{proto = "tcp"; port = 15692;}];
-};
 ```
+
+With `rabbitmq_prometheus`, the local [telemetry collector](../telemetry/README.md)
+scrapes the plugin's unauthenticated HTTP listener inside the workload,
+by default `/metrics` on port 15692. It follows `prometheus.path` and the
+`prometheus.tcp.*` listener settings. For a TLS-only listener, declare
+the endpoint with `idr.telemetry.metrics.rabbitmq.tcp.tls` and its port.
 
 The module sets a few settings by default, which `null` removes: an empty
 definitions file at boot, which keeps RabbitMQ from creating `guest` and `/`;

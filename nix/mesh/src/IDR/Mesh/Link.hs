@@ -1,9 +1,10 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- A peer service on the same machine but in another mesh is reached over a
--- veth pair between the two workloads' namespaces. Each end carries its
--- service's address at the local instance, so the other end sees which
--- service it talks to, and routes the other end's address over the pair. Each
+-- A linked peer service on the same machine, in another mesh or in this one,
+-- is reached over a veth pair between the two workloads' namespaces. Each end
+-- carries its service's address at the local instance, which no registration
+-- claims, so the other end sees which service it talks to, and routes the
+-- other end's address over the pair. Each
 -- end's firewall passes only traffic between the two addresses, so neither
 -- workload can send from another address or reach anything else through the
 -- pair. An end can also reach some of the other end's peers through it: the

@@ -31,6 +31,11 @@ top: {
   secrets = server.secrets ++ lib.attrValues oidc.secrets ++ passfile;
   restarts = lib.unique (map (secret: secret.restartTarget) secrets);
   given = name: !(builtins.elem (cfg.settings.${name} or null) [null "" []]);
+  serverUrl = cfg.settings.server-url or null;
+  serverHost =
+    if lib.isString serverUrl
+    then builtins.match "https?://([^:/?#@]+)(:[0-9]+)?(/.*)?" serverUrl
+    else null;
   readProxy = builtins.elem (cfg.settings.enable-read-proxy or false) [true "true"];
   asksReaders = oidc.grantsRead || given "mtls-bound-subject-read";
   rulesKnown = oidc.enabled || !given "oidc-config";
@@ -54,7 +59,7 @@ top: {
 in {
   _class = "service";
   key = toString ./service-module.nix;
-  imports = [top.self.modules.service.mesh (lib.modules.importApply ./ingress.nix top)];
+  imports = [top.self.modules.service.mesh top.self.modules.service.telemetry (lib.modules.importApply ./ingress.nix top)];
   options.idr.niks3 = import ./options.nix {
     inherit flags lib oidc pkgs;
     inherit (top) idr-lib;
@@ -110,6 +115,16 @@ in {
     # niks3 reads its credentials when it starts, so a changed secret
     # restarts it.
     idr.secrets-restarts = restarts;
+    idr.telemetry.metrics.niks3 = {
+      format = "prometheus";
+      tcp = {
+        address = "::1";
+        inherit (cfg) port;
+        tls = lib.mkIf (given "tls-cert") {
+          serverName = lib.mkIf (serverHost != null) (lib.mkDefault (lib.head serverHost));
+        };
+      };
+    };
     idr.mesh.leases = lib.optional cfg.gc.enable "gc";
     idr.mesh.healthChecks.ready =
       if given "tls-cert"

@@ -1,0 +1,346 @@
+top: {lib, ...}: {
+  perSystem = {pkgs, ...}: let
+    guestPkgs = pkgs.pkgsLinux;
+    grafanaId = "9a9a9a9a9a9a";
+    postgresId = "9a9a9a9a9a9b";
+    ingressId = "9a9a9a9a9a9c";
+    domain = "grafana.example.test";
+    path = "/grafana";
+    postgresPort = 5432;
+    postgresData = "/var/lib/test-postgres/data";
+    postgres = lib.getExe' guestPkgs.postgresql_18 "postgres";
+    fleet = title:
+      builtins.toFile "fleet.json" (builtins.toJSON {
+        inherit title;
+        panels = [];
+      });
+  in {
+    checks.grafana-replicas = pkgs.testers.runNixOSTest ({meshFixture, ...}: let
+      psk = {exec = "printf %s ${meshFixture.psk}";};
+      grafanaRange = top.idr-lib.meshRange {
+        ipv6Prefix = meshFixture.prefix;
+        id = grafanaId;
+      };
+      datasource = name: {
+        inherit name;
+        uid = name;
+        type = "grafana-testdata-datasource";
+        access = "proxy";
+      };
+      contactPoint = name: extra: {
+        inherit name;
+        receivers = [
+          ({
+              uid = name;
+              type = "webhook";
+              settings.url = "http://127.0.0.1:9/hook";
+            }
+            // extra)
+        ];
+      };
+      replica = {
+        system.services.grafana = {config, ...}: {
+          imports = [top.self.modules.service.grafana];
+          idr.mesh = {
+            id = grafanaId;
+            peers.${postgresId}.psk = psk;
+          };
+          idr.envoy.gateways.public = {
+            id = ingressId;
+            inherit psk;
+            ingress.routes = "http";
+          };
+          idr.secrets = {
+            key.template = "public-test-grafana-key";
+            hook.template = "public-test-hook-password";
+            admin.template = "public-test-grafana-password";
+          };
+          idr.grafana = {
+            replicas = {
+              enable = true;
+              inherit psk;
+            };
+            settings = {
+              server.root_url = "https://${domain}${path}/";
+              database = {
+                type = "postgres";
+                host = "${postgresId}.mesh:${toString postgresPort}";
+                name = "grafana";
+                user = "grafana";
+                ssl_mode = "disable";
+              };
+              security = {
+                admin_password = config.idr.secrets.admin;
+                secret_key = config.idr.secrets.key;
+              };
+            };
+            dashboards.fleet.file = fleet "Fleet";
+            provision.datasources.datasources = [(datasource "original")];
+            provision.alerting = {
+              contactPoints = [
+                (contactPoint "primary" {})
+                (contactPoint "operators" {
+                  settings = {
+                    url = "http://127.0.0.1:9/hook";
+                    password = config.idr.secrets.hook;
+                  };
+                })
+              ];
+              policies = [
+                {
+                  receiver = "primary";
+                  routes = [{receiver = "operators";}];
+                }
+              ];
+            };
+          };
+        };
+        # A later declaration: another title, the contact point gone and a
+        # template added.
+        specialisation.updated.configuration.system.services.grafana.idr.grafana = {
+          settings.log.level = "warn";
+          dashboards.fleet.file = lib.mkForce (fleet "Fleet v2");
+          provision.datasources.datasources = lib.mkForce [(datasource "replacement")];
+          provision.alerting = lib.mkForce {
+            contactPoints = [(contactPoint "primary" {disableResolveMessage = true;})];
+            policies = [{receiver = "primary";}];
+            templates = [
+              {
+                orgId = 1;
+                name = "updated";
+                template = "{{ define \"updated\" }}v2{{ end }}";
+              }
+            ];
+          };
+        };
+      };
+    in {
+      name = "grafana-replicas";
+      imports = [
+        (lib.modules.importApply ../../mesh/checks/fixture.nix {
+          inherit top;
+          gamma = true;
+        })
+      ];
+
+      nodes = lib.mkMerge [
+        (lib.genAttrs ["alpha" "beta" "gamma"] (_: replica))
+        {
+          gamma.system.services.grafana.idr.grafana.settings.log.level = lib.mkDefault "error";
+          alpha = {nodes, ...}: {
+            virtualisation.memorySize = lib.mkForce 2048;
+            networking.firewall.filterForward = true;
+            system.services.postgres = {
+              imports = [top.self.modules.service.mesh];
+              idr.mesh = {
+                id = postgresId;
+                peers.${grafanaId} = {
+                  inherit psk;
+                  inbound = [
+                    {
+                      proto = "tcp";
+                      port = postgresPort;
+                    }
+                  ];
+                };
+                healthChecks.ready.tcp.port = postgresPort;
+              };
+              process.argv = [postgres "-D" postgresData "-p" (toString postgresPort) "-c" "listen_addresses=::" "-c" "unix_socket_directories=/run/test-postgres"];
+              systemd.service.serviceConfig = {
+                DynamicUser = true;
+                StateDirectory = "test-postgres";
+                RuntimeDirectory = "test-postgres";
+                ExecStartPre = guestPkgs.writers.writeNu "test-postgres-init" ''
+                  let data = "${postgresData}"
+                  if not ($data | path join PG_VERSION | path exists) {
+                    ^${lib.getExe' guestPkgs.postgresql_18 "initdb"} -D $data --username=grafana --no-locale --auth=trust
+                    "host grafana grafana ${grafanaRange} trust\n" | save --append ($data | path join pg_hba.conf)
+                    "CREATE DATABASE grafana;\n" | ^${postgres} --single -D $data postgres
+                  }
+                '';
+              };
+            };
+            system.services.ingress = {
+              imports = [nodes.beta.system.services.grafana.idr.envoy.gateways.public.module];
+              idr.mesh.id = ingressId;
+            };
+          };
+        }
+      ];
+
+      testScript =
+        meshFixture.script
+        + ''
+          import re
+          import shlex
+          from datetime import timedelta
+
+          def http(path, *args, port=3000):
+              return shlex.join([
+                  "curl", "--noproxy", "*", "--fail", "--silent", "--show-error", "--max-time", "4",
+                  "--header", "Host: ${domain}", *args, f"http://127.0.0.1:{port}${path}{path}",
+              ])
+
+          def local(machine, path, *args):
+              return machine.succeed(inside(http(path, *args), "grafana"))
+
+          def ingress(path, *args):
+              return alpha.succeed(inside(http(path, *args, port=80), "ingress"))
+
+          clusters = "curl --fail --silent --show-error --max-time 4 --unix-socket /run/idr-envoy-ingress/admin http://admin/clusters"
+          healthy = clusters + " | grep '^${grafanaId}-grafana::.*health_flags::healthy$' | wc -l"
+
+          def healthy_endpoints(count):
+              alpha.wait_until_succeeds(f"test \"$({healthy})\" = {count}", timeout=40)
+
+          def dns_endpoints(machine, count):
+              addresses = inside("getent ahostsv6 ${grafanaId}.mesh", "grafana") + " | awk '{print $1}' | sort -u | wc -l"
+              machine.wait_until_succeeds(f"test \"$({addresses})\" = {count}", timeout=40)
+
+          def gossip_members(machine, count):
+              machine.wait_until_succeeds(
+                  inside(http("/metrics"), "grafana")
+                  + f" | grep -Fx 'grafana_alertmanager_cluster_members {count}'",
+                  timeout=40,
+              )
+
+          def login(machine):
+              headers = local(
+                  machine, "/login", "--dump-header", "-", "--output", "/dev/null",
+                  "--header", "Content-Type: application/json", "--data",
+                  json.dumps({"user": "admin", "password": "public-test-grafana-password"}),
+              )
+              match = re.search(r"^set-cookie: (grafana_session=[^;]+);", headers, re.I | re.M)
+              assert match, headers
+              return match[1]
+
+          def folder(uid, title):
+              return ["--header", "Content-Type: application/json", "--data", json.dumps({"uid": uid, "title": title})]
+
+          def invocation(machine):
+              return machine.succeed("systemctl show --property=InvocationID --value grafana.service").strip()
+
+          def resources(machine, cookie):
+              def read(path):
+                  code, out = machine.execute(inside(http(path, "--cookie", cookie), "grafana"))
+                  return json.loads(out) if code == 0 else None
+              dashboard = read("/api/dashboards/uid/fleet")
+              points = read("/api/v1/provisioning/contact-points") or []
+              policy = read("/api/v1/provisioning/policies") or {}
+              return {
+                  "sources": sorted(source["uid"] for source in read("/api/datasources") or []),
+                  "receiver": policy.get("receiver"),
+                  "routes": [route["receiver"] for route in policy.get("routes") or []],
+                  "title": dashboard and dashboard["dashboard"]["title"],
+                  "contact points": sorted(point["name"] for point in points),
+                  "muted resolutions": sorted(point["name"] for point in points if point.get("disableResolveMessage")),
+                  "templates": sorted(template["name"] for template in read("/api/v1/provisioning/templates") or []),
+              }
+
+          def provisioned(machine, cookie, expected):
+              def check(_):
+                  found = resources(machine, cookie)
+                  return found == expected
+              retry(check, timeout=timedelta(seconds=120))
+
+          def provision_metric(machine, name):
+              return machine.succeed(f"awk '$1 == \"idr_grafana_provision_{name}\" {{print $2}}' /run/grafana-grafana/provision.prom").strip()
+
+          base = {
+              "title": "Fleet", "contact points": ["operators", "primary"], "templates": [],
+              "sources": ["original"], "receiver": "primary", "routes": ["operators"], "muted resolutions": [],
+          }
+          updated = {
+              "title": "Fleet v2", "contact points": ["primary"], "templates": ["updated"],
+              "sources": ["replacement"], "receiver": "primary", "routes": [], "muted resolutions": ["primary"],
+          }
+
+          start_all()
+          alpha.wait_for_unit("idr-etcd-rbac-main.service")
+          for machine in members.values():
+              machine.wait_until_succeeds("systemctl is-active grafana.service", timeout=90)
+          healthy_endpoints(3)
+          dns_endpoints(beta, 2)
+          for machine in members.values():
+              gossip_members(machine, 3)
+
+          with subtest("replicas share data and sessions"):
+              cookie = login(alpha)
+              assert json.loads(local(beta, "/api/user", "--cookie", cookie))["login"] == "admin"
+              saved = json.loads(local(alpha, "/api/folders", "--cookie", cookie, *folder("shared", "Shared")))
+              assert saved["uid"] == "shared"
+              assert json.loads(local(beta, "/api/folders/shared", "--cookie", cookie))["title"] == "Shared"
+              assert json.loads(ingress("/api/folders/shared", "--cookie", cookie))["title"] == "Shared"
+
+          with subtest("the replicas apply the declared resources through the API"):
+              provisioned(gamma, cookie, base)
+              for machine in members.values():
+                  machine.wait_until_succeeds("grep -Fx 'idr_grafana_provision_current 1' /run/grafana-grafana/provision.prom", timeout=90)
+              writer = "grep -q '^idr_grafana_provision_last_success_timestamp_seconds ' /run/grafana-grafana/provision.prom"
+              retry(lambda _: sum(machine.execute(writer)[0] == 0 for machine in members.values()) == 1, timeout_seconds=60)
+              managed = json.loads(local(alpha, "/apis/dashboard.grafana.app/v1/namespaces/default/dashboards/fleet", "--cookie", cookie))["metadata"]["annotations"]
+              assert managed["grafana.app/managedBy"] == "kubectl" and managed["grafana.app/managerId"] == "provisioned", managed
+
+          with subtest("switching all three replicas keeps reads and writes available"):
+              before = {name: invocation(machine) for name, machine in members.items()}
+              written = set()
+              for machine in members.values():
+                  machine.succeed(
+                      "systemd-run --no-block --unit=grafana-rollout --property=Type=oneshot --property=RemainAfterExit=yes "
+                      "/run/booted-system/specialisation/updated/bin/switch-to-configuration test"
+                  )
+
+              def rollout_finished(_):
+                  assert json.loads(ingress("/api/folders/shared", "--cookie", cookie))["title"] == "Shared"
+                  done = True
+                  draining = []
+                  for name, machine in members.items():
+                      state = machine.succeed("systemctl show --property=SubState --value grafana-rollout.service").strip()
+                      assert state != "failed", machine.succeed("journalctl -u grafana-rollout.service --no-pager")
+                      done = done and state == "exited"
+                      code, _ = machine.execute("jq -e '(.action == \"restart\" or .action == \"try-restart\") and .phase == \"draining\"' /run/idr-mesh-roll/grafana/result.json")
+                      if code == 0:
+                          draining.append(name)
+                  if len(draining) == 1 and draining[0] not in written and int(alpha.succeed(healthy)) == 2:
+                      name = draining[0]
+                      uid = f"rollout-{name}"
+                      result = json.loads(ingress("/api/folders", "--cookie", cookie, *folder(uid, uid)))
+                      assert result["uid"] == uid
+                      written.add(name)
+                  return done
+
+              retry(rollout_finished, timeout=timedelta(seconds=200))
+              assert written == set(members), written
+              healthy_endpoints(3)
+              for name, machine in members.items():
+                  assert invocation(machine) != before[name]
+                  gossip_members(machine, 3)
+                  uid = f"rollout-{name}"
+                  assert json.loads(local(machine, f"/api/folders/{uid}", "--cookie", cookie))["uid"] == uid
+              provisioned(beta, cookie, updated)
+
+          with subtest("a rollback on one replica wins"):
+              # The deployment of the older declaration to beta alone, which
+              # beta receives last.
+              beta.succeed("/run/booted-system/bin/switch-to-configuration test", timeout=300)
+              provisioned(alpha, cookie, base)
+              assert provision_metric(beta, "current") == "1"
+
+          with subtest("other replicas accept sign-ins while a stale replica stops and starts"):
+              alpha.succeed("systemctl stop grafana.service", timeout=60)
+              healthy_endpoints(2)
+              dns_endpoints(beta, 1)
+              gossip_members(beta, 2)
+              new_cookie = login(gamma)
+              assert json.loads(local(beta, "/api/folders/shared", "--cookie", new_cookie))["title"] == "Shared"
+              assert json.loads(ingress("/api/folders", "--cookie", new_cookie, *folder("while-stopped", "While stopped")))["uid"] == "while-stopped"
+              alpha.succeed("systemctl start grafana.service grafana-provision.service", timeout=120)
+              healthy_endpoints(3)
+              assert provision_metric(alpha, "current") == "0"
+              assert resources(gamma, cookie) == base
+              # What a user made stays.
+              assert json.loads(local(gamma, "/api/folders/shared", "--cookie", cookie))["title"] == "Shared"
+        '';
+    });
+  };
+}

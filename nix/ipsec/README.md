@@ -166,3 +166,8 @@ top: {...}: {
   };
 }
 ```
+
+A [telemetry collector](../telemetry/README.md) receives the journal of
+charon, the IKE daemon of all gateways on the machine, as the source
+`idr-ipsec`, and that of `idr-ipsec-vpn-<service>.service` as the source of
+the gateway service.

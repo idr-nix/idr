@@ -33,8 +33,8 @@ static int journal_stream(void)
 
 /* Return the pipe end that the launcher's successful exec closes. The monitor
  * then knows the real program has started. Its other descriptor names that
- * exact process even if its PID is reused. */
-int idr_readiness_start(const char *self, const char *config, const char *report)
+ * exact process even if its PID is reused, and its descriptor 5 is the report. */
+int idr_readiness_start(const char *self, const char *config, int report)
 {
     int log = journal_stream();
     int parent = pidfd_open(getpid(), 0);
@@ -56,16 +56,18 @@ int idr_readiness_start(const char *self, const char *config, const char *report
             _exit(0);
         /* Copy before replacing either destination: applications can start
          * with any subset of the low-numbered descriptors already open. */
-        int life = fcntl(parent, F_DUPFD_CLOEXEC, 5);
-        int gate = fcntl(started[0], F_DUPFD_CLOEXEC, 5);
-        if (life < 0 || gate < 0 || dup2(life, 3) < 0 || dup2(gate, 4) < 0)
+        int life = fcntl(parent, F_DUPFD_CLOEXEC, 6);
+        int gate = fcntl(started[0], F_DUPFD_CLOEXEC, 6);
+        int written = fcntl(report, F_DUPFD_CLOEXEC, 6);
+        if (life < 0 || gate < 0 || written < 0 || dup2(life, 3) < 0 ||
+            dup2(gate, 4) < 0 || dup2(written, 5) < 0)
             _exit(1);
         int null = open("/dev/null", O_RDWR);
         if (null < 0 || dup2(log >= 0 ? log : null, 1) < 0 ||
             dup2(1, 2) < 0 || dup2(null, 0) < 0)
             _exit(1);
-        closefrom(5);
-        execl(self, self, "monitor", config, report, (char *)NULL);
+        closefrom(6);
+        execl(self, self, "monitor", config, (char *)NULL);
         _exit(127);
     }
     int status = 0;

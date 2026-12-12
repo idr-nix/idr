@@ -42,7 +42,7 @@ commands =
         Singleton.monitor <$> readArg "SERVICE" NS.parseService,
       subcommand "turn" "Coordinate service maintenance and native restarts" Rolling.commands,
       subcommand "status" "Print each workload's mesh state as JSON; needs root" (pure Status.printStatus),
-      subcommand "metrics" "Write mesh metrics for node-exporter's textfile collector; needs root" $
+      subcommand "metrics" "Write mesh metrics in the Prometheus text format; needs root" $
         Status.writeMetrics <$> arg "FILE",
       subcommand "dns-transport" "Manage the isolated mesh DNS namespace and links" dnsTransport,
       subcommand "publish" "Manage the links that carry a workload's published ports" publish,

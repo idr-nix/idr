@@ -21,6 +21,7 @@ top: {lib, ...}: {
       billingId = "888888888888";
       otherId = "999999999999";
       member = {config, ...}: {
+        imports = [(lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})];
         options.test.shopRemoved = lib.mkEnableOption "the removal of the client shop";
         config = {
           system.services.orders = {
@@ -141,13 +142,19 @@ top: {lib, ...}: {
             machine.wait_for_unit("orders.service")
         wait_settled()
 
+        def scrape(pattern):
+            address = "${nodes.alpha.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.orders.metrics.patroni.address}"
+            return inside(f"curl -fsS http://{address}/metrics | grep -q '{pattern}'", "telemetry-collector")
+
         with subtest("the members form one cluster in etcd"):
             names = {machine: json.loads(machine.succeed("cat /var/lib/idr-mesh-names/orders.json"))["state"] for machine in members.values()}
             by_name = {name: machine for machine, name in names.items()}
             assert len(by_name) == 2 and set(by_name) == {m["name"] for m in view()}
             alpha.succeed(admin + "user get postgresql-fdb4-cb46-0ef1-${dbId}")
             for machine in members.values():
-                machine.wait_until_succeeds("grep -q '^patroni_primary' /var/lib/postgresql-orders/metrics.prom", timeout=60)
+                machine.wait_for_unit("telemetry-collector.service")
+                machine.wait_until_succeeds(scrape("^patroni_primary"), timeout=60)
+                machine.wait_until_succeeds("grep -q '^idr_postgresql_apply_failing 0' /run/idr-telemetry/files/orders/postgresql.prom", timeout=60)
 
         with subtest("clients connect by their mesh identity, and nothing else does"):
             for service in ("shop", "billing"):
@@ -173,8 +180,11 @@ top: {lib, ...}: {
             switch("settings")
             for machine in members.values():
                 machine.wait_until_succeeds("test \"$(idr-postgresql orders -XAtq -c 'SHOW work_mem')\" = 16MB", timeout=60)
-                machine.wait_until_succeeds("grep -q '^patroni_pending_restart.* 1$' /var/lib/postgresql-orders/metrics.prom", timeout=60)
+                machine.wait_until_succeeds(scrape("^patroni_pending_restart.* 1$"), timeout=60)
             assert started() == before
+            # The local scrape can see the flag before the next heartbeat
+            # publishes it to etcd, where patronictl selects the members.
+            retry(lambda _: {m["name"] for m in view() if m.get("pending_restart")} == set(by_name), timeout_seconds=60)
             alpha.succeed("idr-postgresql orders patronictl restart ${dbId} --pending --force")
             for machine in members.values():
                 machine.wait_until_succeeds("test \"$(idr-postgresql orders -XAtq -c 'SHOW max_connections')\" = 120", timeout=90)

@@ -24,6 +24,15 @@
     idr.mesh.id = "222222222222";
   };
   service = (machine {proxy = envoy proxy;}).system.services.proxy;
+  tcpAdmin =
+    (machine {
+      proxy = envoy {
+        idr.envoy.admin.address.socket_address = {
+          address = "127.0.0.1";
+          port_value = "9901";
+        };
+      };
+    }).system.services.proxy.idr.telemetry.metrics.envoy;
   undeclaredUpstream =
     (machine {
       proxy = envoy {
@@ -1524,6 +1533,7 @@ in
   && lib.assertMsg (lib.any (cluster: cluster.name == "idr-certificates") (tlsFile "envoy.json").static_resources.clusters
     && lib.any (extension: extension.name == "envoy.bootstrap.internal_listener") (tlsFile "envoy.json").bootstrap_extensions) "A forward proxy must have the signer's cluster and internal listeners from its start."
   && lib.assertMsg ((file "envoy.json").node.metadata.domain_matchers == [1 2 1] && lib.length (file "envoy.json").node.metadata.virtual_hosts == 2) "Lists named like Envoy's own fields must merge only where Envoy has them."
+  && lib.assertMsg (tcpAdmin.file == null && tcpAdmin.tcp.port == 9901 && tcpAdmin.tcp.path == "/stats/prometheus") "Scrape a TCP admin listener directly."
   && lib.assertMsg ((file "envoy.json").admin.address.pipe.path == "/run/idr-envoy-proxy/admin") "Setting an admin field must keep the admin socket."
   && lib.assertMsg (lib.length (file "envoy.json").node.metadata.resources.clusters == 2 && !((file "envoy.json").node.metadata.credential ? sds_config)) "Metadata must stay as written."
   && lib.assertMsg (map (chain: chain.name or null) (lib.head (file "xds/listeners/lds.json").resources).filter_chains == ["http" null]) "Named filter chains must merge beside unnamed ones."

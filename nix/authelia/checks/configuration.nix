@@ -269,6 +269,8 @@
   rejectsDeprecated = extra:
     refuses "deprecated secret settings" extra
     && throws (evaluated {auth = portal "aaaaaaaaaaaa" extra;} "auth").configData."authelia.yml".source.text;
+  # What a collector reads, for these metrics settings.
+  metricsWith = metrics: lib.mapAttrs (_: declared: {inherit (declared.tcp) address port path;}) (evaluated {auth = portal "aaaaaaaaaaaa" {idr.authelia.settings.telemetry.metrics = metrics;};} "auth").idr.telemetry.metrics;
 in
   lib.assertMsg (top.self.modules.service ? authelia) "modules.service.authelia must be exported."
   && lib.assertMsg (failed (evaluated {auth = portal "aaaaaaaaaaaa" {};} "auth") == []) "A file-backed instance must evaluate."
@@ -323,6 +325,31 @@ in
       }
     ]) "The ingress must reach the portal's port, and only that."
   && lib.assertMsg ((evaluated {auth = portal "aaaaaaaaaaaa" {};} "auth").idr.mesh.peers == {}) "Without an ingress, no peer may reach Authelia."
+  && lib.assertMsg (metricsWith {enabled = true;}
+    == {
+      authelia = {
+        address = "127.0.0.1";
+        port = 9959;
+        path = "/metrics";
+      };
+    }
+    && (metricsWith {
+      enabled = true;
+      address = "tcp://[::]:9960/";
+    })
+    .authelia
+    == {
+      address = "::1";
+      port = 9960;
+      path = "/";
+    }) "A collector must read the metrics where Authelia serves them."
+  && lib.assertMsg (metricsWith {}
+    == {}
+    && metricsWith {
+      enabled = true;
+      address = "unix:///run/authelia-auth/metrics.sock";
+    }
+    == {}) "A collector must find no metrics while they are off, or not served over TCP."
   # Mistakes that evaluation refuses.
   && lib.assertMsg (refuses "storage.encryption_key of service auth is required" {idr.authelia.secrets = lib.mkForce {};}) "A missing storage key must fail evaluation."
   && lib.assertMsg (refuses "as runtime secret references" {idr.authelia.settings.session.secret = "inline";}) "A secret setting written as text must fail evaluation."

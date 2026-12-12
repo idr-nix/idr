@@ -161,40 +161,27 @@
         { print }
       ' "$idrHostsSource" > "$out"
     '';
-  hostsFile = name:
-    if meshServices.${name}.internet.enable
-    then "internet-hosts"
-    else "hosts";
-  # With internet access, names that the mesh resolver refuses go to the
-  # internet's resolvers.
-  resolvs = lib.mapAttrs (name: service: let
-    upstream = lib.optionals meshServices.${name}.internet.enable (lib.take 2 cfg.internet.nameservers);
-  in
-    pkgs.writeText "idr-mesh-resolv-${service.hash}.conf" (
-      lib.concatMapStrings (address: "nameserver ${address}\n") ([service.serverAddress] ++ upstream)
-    ))
-  services;
-  # A workload binds its resolv.conf and hosts from /run, where the units
-  # below copy them in place. Changing them only reloads those units, and the
-  # workload keeps running and rereads the files.
-  copyHosts = "${lib.getExe' pkgs.coreutils "cp"} /etc/idr-mesh/hosts /etc/idr-mesh/internet-hosts /run/idr-mesh-resolv/";
-  copyResolv = "${lib.getExe' pkgs.coreutils "cp"} /etc/idr-mesh/resolv/%i.conf /run/idr-mesh-resolv/%i.conf";
+  resolverFiles =
+    lib.concatMapAttrs (name: service: let
+      internet = meshServices.${name}.internet.enable;
+      upstream = lib.optionals internet (lib.take 2 cfg.internet.nameservers);
+    in {
+      "${name}.hosts" =
+        if internet
+        then internetHosts
+        else hosts;
+      "${name}.conf" = pkgs.writeText "idr-mesh-resolv-${service.hash}.conf" (
+        lib.concatMapStrings (address: "nameserver ${address}\n") ([service.serverAddress] ++ upstream)
+      );
+    })
+    services;
+  # Copy in place so the workload's bind mounts follow changes to both files,
+  # including when it gains or loses internet access.
+  copyResolv = "${lib.getExe' pkgs.coreutils "cp"} /etc/idr-mesh/resolv/%i.conf /etc/idr-mesh/resolv/%i.hosts /run/idr-mesh-resolv/";
   resolvServices = {
-    idr-mesh-hosts = {
-      description = "Hosts file of the mesh workloads";
-      reloadTriggers = [hosts internetHosts];
-      requires = ["systemd-tmpfiles-setup.service"];
-      after = ["systemd-tmpfiles-setup.service"];
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-        ExecStart = copyHosts;
-        ExecReload = copyHosts;
-      };
-    };
     "idr-mesh-resolv@" = {
       description = "Mesh DNS resolvers for %i";
-      reloadTriggers = lib.attrValues resolvs;
+      reloadTriggers = lib.attrValues resolverFiles;
       requires = ["systemd-tmpfiles-setup.service"];
       after = ["systemd-tmpfiles-setup.service"];
       # An instance stays when its workload leaves the configuration: a
@@ -220,13 +207,13 @@
   in
     lib.genAttrs (units name) (_: {
       environment.LD_LIBRARY_PATH = lib.mkDefault "${userNss}";
-      wants = ["idr-mesh-resolv@${name}.service" "idr-mesh-hosts.service"];
-      after = ["idr-mesh-resolv@${name}.service" "idr-mesh-hosts.service"];
+      wants = ["idr-mesh-resolv@${name}.service"];
+      after = ["idr-mesh-resolv@${name}.service"];
       serviceConfig = {
         BindReadOnlyPaths = [
           "/run/idr-mesh-resolv/${name}.conf:/etc/resolv.conf"
           "${nsswitch}:/etc/nsswitch.conf"
-          "/run/idr-mesh-resolv/${hostsFile name}:/etc/hosts"
+          "/run/idr-mesh-resolv/${name}.hosts:/etc/hosts"
         ];
         IPAddressAllow = ["${service.serverAddress}/128"];
       };
@@ -304,10 +291,8 @@ in {
         };
         "idr-mesh/dns-server.nft".source = firewall.server;
         "idr-mesh/Corefile".source = corefile;
-        "idr-mesh/hosts".source = hosts;
-        "idr-mesh/internet-hosts".source = internetHosts;
       }
-      // lib.mapAttrs' (name: resolv: lib.nameValuePair "idr-mesh/resolv/${name}.conf" {source = resolv;}) resolvs;
+      // lib.mapAttrs' (file: source: lib.nameValuePair "idr-mesh/resolv/${file}" {inherit source;}) resolverFiles;
 
     systemd.services =
       lib.concatMapAttrs dnsServices services

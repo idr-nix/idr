@@ -233,8 +233,9 @@ what it owns stays, and so do databases and extensions.
 
 `settings` apply to every member at once, without a restart. A parameter
 that PostgreSQL reads only at start, as `max_connections`, waits: Patroni
-marks the members as pending a restart. Restart them with `idr-postgresql
-shop-db patronictl restart <id> --pending`, or let the next deployment that
+marks the members as pending a restart. Once `idr-postgresql shop-db
+patronictl list` shows the pending restart on each affected member, run
+`idr-postgresql shop-db patronictl restart <id> --pending`, or let the next deployment that
 restarts the members do it. A change through `patronictl edit-config` lasts
 until the primary applies the declaration again. It does so on takeover,
 on a deployment that changes the declaration and on a restart of its
@@ -488,9 +489,11 @@ It works while the member is stopped too.
 # idr-postgresql shop-db pgbackrest info
 ```
 
-With [mesh metrics](../mesh/README.md#monitoring) on, the member's Patroni
-metrics and the module's appear in `idr-service-shop-db.prom`. Alert when,
-for several minutes:
+The [telemetry collector](../telemetry/README.md) scrapes Patroni's
+`/metrics` every ten seconds through the local gateway. The apply and
+backup loops write their own metrics to `metrics.prom` and `backup.prom`
+in the member's state directory. All three use the member's source, for
+example `source="shop-db"`. Alert when, for several minutes:
 
 - `sum(patroni_primary) != 1` over a cluster's members: it has no primary.
 - `idr_postgresql_apply_failing == 1`: the dynamic configuration, roles or

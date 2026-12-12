@@ -26,6 +26,7 @@ module IDR.Mesh.Netd.Shared
     reload,
     refresh,
     remove,
+    stale,
     prepareWorkload,
     trustedFingerprints,
     describePeers,
@@ -43,7 +44,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Base64 qualified as B64
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy qualified as BL
-import Data.List (nub)
+import Data.List (isPrefixOf, nub)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, mapMaybe)
@@ -177,8 +178,8 @@ prepare name service = do
 -- follows but that were not delivered, as after they were deleted from etcd,
 -- and rebuilds the bundle from the delivered values that it trusts. Returns
 -- whether the workload's reload is due.
-deliver :: String -> Inventory.Service -> Delivery -> IO Bool
-deliver name service delivery = do
+deliver :: String -> Inventory.Service -> Delivery -> Bool -> IO Bool
+deliver name service delivery fresh = do
   unless ((deliveryPrefix delivery, deliveryService delivery) == identity service) $
     fail (name ++ ": the delivered values are for another mesh or service ID")
   recorded <- ensure name service
@@ -211,6 +212,8 @@ deliver name service delivery = do
   reliedNow <- traverse (\f -> (f,) <$> readOptionalFile (reliedDirectory directory </> f)) (Set.toList (Set.fromList existing <> Map.keysSet relied))
   let reliedChanges = [f | (f, previous) <- reliedNow, previous /= Map.lookup f relied]
   marked <- mark name service (not (null changes && null removals && null reliedChanges))
+  -- Values that are not known to be fresh lose the mark before they come.
+  unless fresh $ removeIfExists (freshFile directory)
   forM_ reliedChanges $ \f ->
     maybe (removeIfExists (reliedDirectory directory </> f)) (atomicWriteWithMode 0o600 (reliedDirectory directory </> f)) (Map.lookup f relied)
   forM_ (changes ++ removals) $ \((owner, f), contents) -> do
@@ -221,6 +224,10 @@ deliver name service delivery = do
         atomicWriteWithMode 0o644 (values </> f) bytes
       Nothing -> removeIfExists (values </> f)
   _ <- removeUnfollowed directory (follows service)
+  -- After the values, so that a reader that finds the mark finds them.
+  when fresh $ do
+    makeDirectory (valuesDirectory directory) 0o755 0
+    atomicWriteWithMode 0o644 (freshFile directory) (BL.toStrict (encode (object ["version" .= fileVersion])) <> "\n")
   rebuild name service trusted
   pure marked
   where
@@ -251,6 +258,13 @@ refresh :: String -> Inventory.Service -> IO Bool
 refresh name service = do
   present <- doesDirectoryExist (unitDirectory name)
   if present then prepare name service else pure False
+
+-- The namespace goes down or comes up: no value is fresh for it until the
+-- agent delivers values that it read from etcd for the new one.
+stale :: String -> IO ()
+stale name = do
+  identities <- listIfPresent (unitDirectory name)
+  forM_ identities $ \each -> removeIfExists (freshFile (unitDirectory name </> each))
 
 -- A workload that left the inventory.
 remove :: String -> IO ()
@@ -402,7 +416,7 @@ writeRecord name service trusted
 presentValues :: FilePath -> IO (Map (FilePath, FilePath) ByteString)
 presentValues directory = do
   let values = valuesDirectory directory
-  owners <- listIfPresent values
+  owners <- ownersIn values
   fmap (Map.fromList . concat)
     . traverse
       ( \owner -> do
@@ -410,6 +424,11 @@ presentValues directory = do
           traverse (\f -> ((owner, f),) . fromMaybe BS.empty <$> readOptionalFile (values </> owner </> f)) files
       )
     $ owners
+
+-- The directories of the values of each service, without the mark of their
+-- freshness, which starts with a dot.
+ownersIn :: FilePath -> IO [FilePath]
+ownersIn values = filter (not . ("." `isPrefixOf`)) <$> listIfPresent values
 
 valueFile :: (ServiceId, Text) -> (FilePath, FilePath)
 valueFile (owner, value) = (T.unpack (serviceIdText owner), T.unpack value <.> "json")
@@ -420,7 +439,7 @@ removeUnfollowed :: FilePath -> Set (ServiceId, Text) -> IO Bool
 removeUnfollowed directory followed = do
   let values = valuesDirectory directory
       wanted = Set.map valueFile followed
-  owners <- listIfPresent values
+  owners <- ownersIn values
   fmap or . forM owners $ \owner -> do
     files <- listIfPresent (values </> owner)
     let unwanted = filter (\f -> Set.notMember (owner, f) wanted) files

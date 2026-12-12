@@ -1046,10 +1046,70 @@ top: {
   # The secrets that the gateway copies to its runtime directory, by file name.
   staged = lib.filterAttrs (name: _: lib.hasPrefix "sip-" name) config.idr.secrets // profileSecrets;
   references = lib.attrValues staged;
+
+  # Alerts on the gateway's metrics. Each names the gateway's source: the
+  # gateways of other services write the same metrics to the same tenant.
+  own = "source=${builtins.toJSON unit}";
+  alerts = {
+    IdrSipDown = {
+      expr = "idr_sip_up{${own}} == 0";
+      for = "5m";
+      annotations.summary = "The current Kamailio of the SIP gateway {{ $labels.source }} on {{ $labels.machine }} fails its status check.";
+    };
+    IdrSipStatusStale = {
+      expr = "time() - idr_sip_status_time_seconds{${own}} > 120";
+      for = "5m";
+      annotations.summary = "The SIP gateway {{ $labels.source }} on {{ $labels.machine }} has not written its status for two minutes.";
+    };
+    # Where the mesh runs the gateway's unit, which a standby does not; by
+    # the gateway's mesh ID too, as a workload of another service can have
+    # the unit's name.
+    IdrSipMetricsMissing = {
+      expr = ''label_replace(idr_mesh_workload_active{service=${builtins.toJSON meshId}, workload=${builtins.toJSON unit}} == 1, "source", "$1", "workload", "(.+)") unless on (machine, source) idr_sip_up{${own}}'';
+      for = "10m";
+      annotations.summary = "The SIP gateway {{ $labels.source }} runs on {{ $labels.machine }}, but its metrics do not arrive.";
+    };
+    IdrSipNoHealthyInstance = {
+      expr = "idr_sip_instances_healthy{${own}} == 0";
+      for = "5m";
+      annotations.summary = "The SIP gateway {{ $labels.source }} on {{ $labels.machine }} sees no healthy instance of the application {{ $labels.application }}, and answers its new calls with 503.";
+    };
+    # A registration of any one instance takes the account's calls.
+    IdrSipNotRegistered = {
+      expr = "max by (source, account, registrar) (idr_sip_registration_registered{${own}}) == 0";
+      for = "5m";
+      annotations.summary = "No instance of the SIP gateway {{ $labels.source }} is registered as {{ $labels.account }} at {{ $labels.registrar }}.";
+    };
+    IdrSipTrunkServersDown = {
+      expr = "idr_sip_trunk_servers_down{${own}} > 0";
+      for = "5m";
+      annotations.summary = "The SIP gateway {{ $labels.source }} on {{ $labels.machine }} finds {{ $value }} servers of the trunk {{ $labels.trunk }} down.";
+    };
+    IdrSipKamailioDown = {
+      expr = "idr_sip_kamailio_up{${own}} == 0";
+      for = "5m";
+      annotations.summary = "The {{ $labels.state }} Kamailio in slot {{ $labels.slot }} of the SIP gateway {{ $labels.source }} on {{ $labels.machine }} does not answer.";
+    };
+    IdrSipKamailioMemory = {
+      expr = "idr_sip_kamailio_shared_memory_used_bytes{${own}} / idr_sip_kamailio_shared_memory_bytes{${own}} > 0.8";
+      for = "15m";
+      annotations.summary = "The {{ $labels.state }} Kamailio in slot {{ $labels.slot }} of the SIP gateway {{ $labels.source }} on {{ $labels.machine }} uses {{ $value | humanizePercentage }} of its shared memory.";
+    };
+    IdrSipRecordsWaiting = {
+      expr = ''idr_sip_records_oldest_seconds{${own}, upload="true"} > 3600'';
+      annotations.summary = "The {{ $labels.kind }} of the SIP gateway {{ $labels.source }} on {{ $labels.machine }} have waited for upload for an hour.";
+    };
+    # The time also tells of deletions that the counter of a restarted
+    # gateway does not show.
+    IdrSipRecordsDeleted = {
+      expr = "time() - idr_sip_records_deleted_time_seconds{${own}} < 3600 or increase(idr_sip_records_deleted_total{${own}}[1h]) > 0";
+      annotations.summary = "The SIP gateway {{ $labels.source }} on {{ $labels.machine }} deleted records to keep its filesystem free, possibly before upload.";
+    };
+  };
 in {
   _class = "service";
   key = toString ./gateway.nix;
-  imports = [top.self.modules.service.mesh recordUnits (lib.modules.importApply ./recovery.nix top)];
+  imports = [top.self.modules.service.mesh top.self.modules.service.telemetry recordUnits (lib.modules.importApply ./recovery.nix top)];
 
   options.idr.sip.gateway = {
     ipsecRules = mkOption {
@@ -1578,10 +1638,15 @@ in {
       };
       # The recording daemon takes rtpengine's packets in the workload.
       units = ["rtpengine" "valkey" "recording"];
-      # Written with the status.
-      metricsFile = "/run/${runtimeDirectory}/metrics.prom";
       leases = lib.attrNames registrations;
     };
+
+    # Written with the status.
+    idr.telemetry.metrics.sip = {
+      format = "prometheus";
+      file = "/run/${runtimeDirectory}/metrics.prom";
+    };
+    idr.telemetry.alerts.idr-sip.rules = lib.mapAttrsRecursive (_: lib.mkDefault) alerts;
 
     # Each certificate and its key in one file, as on an Envoy ingress.
     idr.secrets = lib.mapAttrs' (name: sopsFile:

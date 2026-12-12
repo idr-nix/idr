@@ -1,0 +1,176 @@
+## Kafka
+
+Enable one role on three or more VMs. Use one cluster ID from
+`kafka-storage.sh random-uuid` for the entire cluster.
+
+```nix
+# nix/role/kafka/nixos-module.nix
+top: {config, lib, ...}: {
+  options.idr.roles.kafka.enable = lib.mkEnableOption "the Kafka broker";
+
+  config = lib.mkIf config.idr.roles.kafka.enable {
+    system.services.kafka = {config, ...}: {
+      imports = [top.inputs.idr.modules.service.kafka];
+      idr.mesh.id = "4b61666b6101";
+      idr.dataDir = "/persist/kafka";
+      idr.secrets = {
+        replicas = {sopsFile = ./replicas-psk.enc.json; key = "psk";};
+      };
+      idr.kafka = {
+        clusterId = "kQMBc5tiRbisTBRjHmF4FQ";
+        replicas = {
+          enable = true;
+          psk = config.idr.secrets.replicas;
+          controllers = 3;
+        };
+        settings."log.retention.hours" = 72;
+      };
+    };
+  };
+}
+```
+
+Enable `idr.roles.kafka.enable` on each machine. The first three instances
+to claim Kafka IDs are both brokers and controllers.
+They wait for all three names before forming the KRaft quorum. Keep
+`controllers`, the cluster ID and both ports fixed. From a client
+workload, check the voters with
+`kafka-metadata-quorum.sh --bootstrap-server 4b61666b6101.mesh:9092 describe --status`.
+
+Set `idr.dataDir` for every replica. Use a directory as above with
+the [preset's persistent filesystem](../preset/README.md#persistent-data),
+or place it on a dedicated mounted filesystem using
+[`idr.dataDirMount`](../systemd/README.md#data-directories-of-modular-services).
+Keep the whole directory, including `instance-name.json`, with that VM.
+The mesh stores the assignments in the shared value `kafka-genesis`.
+A controller with its name and an empty data directory rejoins the
+surviving quorum.
+
+To add a broker, start another VM with the same configuration and fresh
+storage. It joins without a controller vote. The broker holding the
+`kafka-access` lease moves partition replicas of declared topics to new
+brokers in batches. It waits for in-sync replicas and other reassignments,
+preserves each topic's replication factor and rack diversity, and balances
+replica counts per topic. Internal, undeclared and refused topics stay
+where they are. This can copy substantial data. For manual placement,
+set `idr.kafka.replicas.rebalance = false;` before adding brokers.
+
+Once the new IDs appear in `kafka-genesis`, its `rebalance` field is
+present only while the expansion is pending. Check from a broker host:
+
+```console
+# nsenter --target "$(systemctl show -P MainPID kafka.service)" --mount cat /run/idr-mesh/shared/4b61666b6101/kafka-genesis.json
+```
+
+To retire a broker-only VM, wait for expansion to finish, reassign
+its partitions away, stop it and unregister its ID with
+`kafka-cluster.sh unregister`. IDs remain reserved. To replace a controller,
+stop the original and preserve its identity. A fresh name adds a broker
+and cannot replace a lost voter.
+
+For explicit assignments instead, replace `controllers` in the role
+with the shared assignment and each machine's name. The designated
+broker starts the quorum and the others join it as controllers.
+Keep the assignment mode for the life of the cluster.
+
+```nix
+# nix/role/kafka/nixos-module.nix, in the role's config
+system.services.kafka.idr.kafka.replicas = {
+  nodes = {alpha = 1; beta = 2; gamma = 3;};
+  node = config.networking.hostName;
+  bootstrapNode = "alpha";
+};
+```
+
+Topic defaults, including the replication factors of the internal topics,
+suit three brokers. With producer `acks=all`, a topic at the defaults still
+accepts writes with one broker offline. A change to `idr.kafka.settings` or
+its secrets takes effect on restart. A rolling restart waits until the
+returning controller is in the quorum again and its broker is in sync on its
+partitions. Only then does the next broker restart.
+
+### Clients, topics and ACLs
+
+A client service declares the brokers with the topics and the ACL bindings
+that it needs. The Kafka role imports the module of that declaration from
+the client's machine. Kafka's own formats name them: topic-level
+configuration keys, and the resource types, operations and pattern types of
+ACL bindings. The principal is this service's own by default.
+
+```nix
+# nix/role/orders/nixos-module.nix, in the role's config
+system.services.orders = {config, ...}: {
+  imports = [top.inputs.idr.modules.service.kafka-client];
+  idr.mesh.id = "0d0e00000001";
+  idr.kafkaClients."4b61666b6101" = {
+    psk = {sopsFile = ./kafka-psk.enc.json; key = "psk";};
+    topics.orders = {
+      partitions = 3;
+      config."retention.ms" = 604800000;
+    };
+    acls = {
+      orders = {
+        resource = {type = "TOPIC"; name = "orders";};
+        operations = ["WRITE" "READ" "DESCRIBE"];
+      };
+      workers = {
+        resource = {type = "GROUP"; name = "orders-"; patternType = "PREFIXED";};
+        operations = ["READ"];
+      };
+    };
+  };
+  # The program's Kafka address.
+  systemd.service.environment.KAFKA_BOOTSTRAP = config.idr.kafkaClients."4b61666b6101".bootstrapServers;
+};
+```
+
+```nix
+# nix/role/kafka/nixos-module.nix, in the service above
+imports = [
+  top.inputs.idr.modules.service.kafka
+  top.self.nixosConfigurations.orders-a.config.system.services.orders.idr.kafkaClients."4b61666b6101".module
+];
+```
+
+The Kafka service can also declare topics and bindings itself, as
+`idr.kafka.topics`, and `idr.kafka.acls` with a `principal`. The brokers
+apply the declarations:
+
+- They create each declared topic, add the partitions that it lacks, and
+  keep its configuration as declared.
+- A topic that is no longer declared stays as it is.
+- Kafka keeps the replication factor of an existing topic. To change it, an
+  operator reassigns the partitions.
+- The ACL bindings are exactly those declared. The brokers remove any others.
+- One broker at a time applies the declarations, while it holds the mesh
+  lease `kafka-access`.
+- It applies only the newest declaration, the
+  [mesh declaration](../mesh/README.md#declarations) `kafka-access`.
+
+The `access` metrics carry the cluster ID as `kafka_cluster`. The alerts
+check the latest successful application across the brokers of that cluster
+and report topics that could not be changed.
+
+The principal of a connection is `User:<mesh ID>` of the service that it
+comes from. The mesh proves that ID: WireGuard and the firewall admit a
+peer only from its own addresses, so no client needs a password or
+certificate. A client service of the mesh that no binding names connects
+but reaches no topic or group. A connection from a service of a linked
+cluster has the principal `User:ANONYMOUS`. The brokers themselves, and a
+shell in their workload, are super users. `settings."super.users"` adds
+others.
+
+Kafka clients bootstrap at the shared mesh name and then talk to each
+broker at its own advertised IPv6 address. WireGuard authenticates and
+encrypts the connections. The controller listener is open only to the brokers.
+
+### Monitoring and a local instance
+
+The JMX Exporter serves Kafka's broker, replication and controller metrics on
+the workload's loopback. The machine's
+[telemetry collector](../telemetry/README.md) reads them. Kafka logs to the
+journal.
+
+Omit `replicas` for a single broker and controller with replication factor
+and minimum in-sync replicas of one. Without `idr.dataDir`, it keeps its
+data locally and loses it on an impermanent root after reboot.

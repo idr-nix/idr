@@ -1122,35 +1122,75 @@ chain of its own, with
 On a listener with `filter_chain_matcher`, the matcher selects the service's
 chain by its direct source address instead.
 
-### Metrics
+### Metrics and traces
 
-To expose Envoy's metrics to Prometheus, set `idr.envoy.metrics.textfileDirectory`
-to the directory watched by `node_exporter`'s textfile collector. The
-[mesh monitoring example](../mesh/README.md#monitoring) shows how to configure
-the collector.
+On a machine with a [telemetry collector](../telemetry/README.md), Envoy's
+statistics are metrics of the service's source. Every 15 seconds the unit
+`<service>-metrics` reads the private admin socket and labels each series
+with the service, as in `envoy_server_live{service="ingress"} 1`.
+
+With an admin TCP listener on an IP address or `localhost`, the collector
+scrapes `/stats/prometheus` every 15 seconds. The telemetry proxy allows
+only that request on the admin port. Select the service with
+`source="ingress"` for either transport.
+
+Envoy can also send a span for each request that an HTTP connection manager
+serves. Declare the traces on the service, add a cluster to the collector, and
+name the cluster in the manager's tracer:
 
 ```nix
 # nix/role/ingress/nixos-module.nix
-top: {config, lib, ...}: let
-  roleName = "ingress-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
-in {
-  # ... generated role declarations
-
-  config = lib.mkIf cfg.enable {
-    system.services.ingress = {config, lib, ...}: let
-      # ... listener and certificate definitions
-    in {
-      # ...
-      idr.envoy.metrics.textfileDirectory = "/var/lib/node-exporter-textfile";
-    };
+system.services.ingress = {config, lib, ...}: let
+  typed = type: {"@type" = "type.googleapis.com/envoy.${type}";};
+  telemetry = "${config.idr.mesh.id}-telemetry";
+  manager = options: {
+    name = "envoy.filters.network.http_connection_manager";
+    typed_config =
+      typed "extensions.filters.network.http_connection_manager.v3.HttpConnectionManager"
+      // {
+        # ... as in the ingress example
+        tracing.provider = {
+          name = "envoy.tracers.opentelemetry";
+          typed_config = typed "config.trace.v3.OpenTelemetryConfig" // {
+            grpc_service.envoy_grpc.cluster_name = telemetry;
+            service_name = "ingress";
+          };
+        };
+      }
+      // options;
   };
-}
+in {
+  # ... imports, idr.mesh and the listeners
+  idr.telemetry.traces.requests = {};
+  idr.envoy.resources.clusters = [{
+    name = telemetry;
+    type = "STATIC";
+    typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions" =
+      typed "extensions.upstreams.http.v3.HttpProtocolOptions"
+      // {explicit_http_config.http2_protocol_options = {};};
+    load_assignment = {
+      cluster_name = telemetry;
+      endpoints = [{
+        lb_endpoints = [{
+          endpoint.address.socket_address = {
+            address = "127.0.0.1";
+            port_value = config.idr.telemetry.otlp.grpcPort;
+          };
+        }];
+      }];
+    };
+  }];
+};
 ```
 
-Every 15 seconds, IDR writes `idr-envoy-<service>.prom` to the collector
-directory. For this example, the file is `idr-envoy-ingress.prom` and each
-series carries the label `service="ingress"`.
+- In Envoy's network namespace, the collector takes OTLP on localhost, at
+  `idr.telemetry.otlp.grpcPort`.
+- Envoy continues the trace of a request that has a `traceparent` header, and
+  starts one for a request without it. It passes `traceparent` on to the
+  cluster that serves the request, so that the application's spans join the
+  trace.
+- Envoy traces every request. Set the manager's `tracing.random_sampling` to
+  trace fewer.
 
 ### Deployments
 
@@ -1230,7 +1270,7 @@ you set `idr.envoy.admin.address`, choose an address the service can reach.
 
 The egress reloads daily to check its TLS certificates and renew any that
 need it. If the reload fails, `idr_mesh_reload_failed` is `1`, and the
-service journal gives the reason. See [mesh monitoring](../mesh/README.md#monitoring).
+service journal gives the reason.
 
 If you filter statistics with `idr.envoy.stats_config`, retain those ending
 in `.version_text` or `.update_rejected`, along with
@@ -1267,8 +1307,7 @@ cross-certificates.
 Run `idr-mesh status` on an egress machine to check rotation progress.
 `holdouts` lists instances whose reports omit the new CA. An instance also
 appears under `unlisted` if its report contains none of the egress's listed
-CAs. See [mesh monitoring](../mesh/README.md#monitoring) for Prometheus
-alerts on CA rotation.
+CAs.
 
 If the passphrase leaks, rotate it. For each application instance that trusts
 the egress, wait until its `/etc/ssl/certs/ca-certificates.crt` contains the

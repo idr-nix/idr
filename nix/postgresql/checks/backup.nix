@@ -174,7 +174,7 @@ top: {lib, ...}: {
             beta.succeed("systemctl restart orders-backup.service")
 
         with subtest("the primary takes its first full backup by age"):
-            beta.wait_until_succeeds("grep -q '^idr_postgresql_backup_end_seconds{repo=\"1\",type=\"full\"}' /var/lib/postgresql-orders/metrics.prom", timeout=180)
+            beta.wait_until_succeeds("grep -q '^idr_postgresql_backup_end_seconds{repo=\"1\",type=\"full\"}' /var/lib/postgresql-orders/backup.prom", timeout=180)
             beta.succeed("idr-postgresql orders pgbackrest info | grep -q 'full backup'")
 
         with subtest("the primary archives WAL"):

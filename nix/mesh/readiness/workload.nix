@@ -5,10 +5,10 @@ top: {
   ...
 }: let
   cfg = config.idr.mesh;
-  enrolled = cfg.healthChecks != {} || cfg.rolling.enable;
   pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
   run = lib.getExe (pkgs.callPackage ./. {});
   settings = import ./settings.nix {inherit lib pkgs;} cfg.healthChecks;
+  report = name: "/run/idr-mesh-readiness/${name}/status.json";
   wrap = name: original: let
     parts = builtins.match "[[:space:]]*([-:!+]*)(.*)" (toString original);
     flags = builtins.elemAt parts 0;
@@ -17,10 +17,10 @@ top: {
   in
     if command == ""
     then ""
-    else assert lib.assertMsg (builtins.match "[@|].*" command == null) "The readiness checks of ${name} need a foreground executable. Use a wrapper for an ExecStart that requests a shell or a custom argv[0]."; "${flags}${run} launch ${settings} /run/idr-mesh-readiness/${name}/status.json -- ${command}";
+    else assert lib.assertMsg (builtins.match "[@|].*" command == null) "The readiness checks of ${name} need a foreground executable. Use a wrapper for an ExecStart that requests a shell or a custom argv[0]."; "${flags}${run} launch ${settings} -- ${command}";
 in {
   _class = "service";
-  config = lib.mkIf enrolled {
+  config = lib.mkIf cfg.healthChecked {
     # Wrap the final command including a direct ExecStart override. Preserve
     # service-manager execution flags and substitutions, and leave start
     # pre/post steps, signals and the main PID under systemd's control.
@@ -34,7 +34,11 @@ in {
           };
       };
       config.serviceConfig = lib.mkMerge [
-        {RuntimeDirectory = ["idr-mesh-readiness/${name}"];}
+        # The report is root's, whatever the workload's runtime directories are.
+        {
+          ExecStartPre = lib.mkBefore ["+${run} prepare ${report name}"];
+          OpenFile = ["${report name}:idr-mesh-readiness"];
+        }
         # Not simple: its start would run the readiness ExecStartPost of
         # rolling restarts while the program still sets up its credentials.
         (lib.mkIf cfg.rolling.enable {

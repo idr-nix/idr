@@ -37,7 +37,6 @@ module IDR.Ceph.Apply.Plan
     Quota (..),
     quotaDiffers,
     releaseOf,
-    destructive,
     wantsRefusal,
     wantsDown,
     poolsMismatch,
@@ -764,16 +763,6 @@ releaseOf version = case T.words version of
 -- The release and commit of a version.
 build :: Text -> Text
 build = T.unwords . take 5 . T.words
-
--- A step that takes access away. It is taken only while the cluster still
--- follows the declaration that planned it.
-destructive :: Step -> Bool
-destructive step = case step of
-  Retire _ -> True
-  Shut _ -> True
-  Leave _ -> True
-  Expel _ -> True
-  _ -> False
 
 -- Whether the declaration itself has the filesystem refuse clients.
 wantsRefusal :: Filesystem -> Bool

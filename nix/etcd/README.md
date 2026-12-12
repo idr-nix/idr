@@ -110,22 +110,9 @@ Whenever `caCert` changes, proxies and the RBAC controller keep trusting the
 previous certificates until they can verify every endpoint with the new one
 alone.
 
-Set `idr.etcd.metrics.textfileDirectory` to the node exporter's textfile
-directory. Only root may write to it. Configure these alerts.
-
-- `idr_etcd_certificate_expiry_seconds - time() < 4 * 86400` means a member's
-  certificate expires in less than four days. With the default `certDays`, the
-  member has gone three days without issuing a certificate. Check its
-  `idr-etcd-tls-issue-<cluster>@<member>` and
-  `idr-etcd-tls-renew-<cluster>@<member>` units.
-- `idr_etcd_trust_cross_certificates >= 3` means a proxy can verify a member
-  only through three or more authority replacements. Deploy to the proxy's
-  machine.
-- `idr_etcd_trust_refused_endpoints > 0` means a proxy cannot verify a member
-  with any certificate it trusts. Deploy to the proxy's machine.
-- If `idr_etcd_trust_remembered > 0` holds for a day, a proxy still trusts a
-  replaced authority because a member still uses it. Deploy the new authority
-  to that member.
+On a machine with a [telemetry collector](../telemetry/README.md), members that
+issue their certificates and proxies with `caCert` write metrics. They and the
+journal of the etcd units make up the source `idr-etcd`.
 
 Start the configured members to bootstrap the cluster. Changing `peers` does
 not update membership in an existing database; use etcd's

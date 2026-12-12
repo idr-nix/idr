@@ -198,6 +198,104 @@ top: {lib, ...}: {
       Content-Length: 0
 
     '');
+    # What the gateway's own alerts make of a tenant's series, tested while
+    # the gateway's machine is built.
+    alertTests = let
+      series = name: labels: values: {
+        series = "${name}{${lib.concatStringsSep ", " (lib.mapAttrsToList (label: value: "${label}=${builtins.toJSON value}") labels)}}";
+        inherit values;
+      };
+      mesh = machine: {
+        source = "idr-mesh";
+        inherit machine;
+        workload = "gateway";
+        service = gatewayId;
+      };
+      own = machine: {
+        source = "gateway";
+        inherit machine;
+        gateway = "gateway";
+      };
+      registration = machine: account:
+        own machine
+        // {
+          inherit account;
+          registrar = "provider.test/udp";
+        };
+    in [
+      {
+        interval = "1m";
+        input_series = [
+          # m1 and m4 report, m2 does not, and m3 is a standby.
+          (series "idr_mesh_workload_active" (mesh "m1") "1x20")
+          (series "idr_mesh_workload_active" (mesh "m2") "1x20")
+          (series "idr_mesh_workload_active" (mesh "m3") "0x20")
+          (series "idr_mesh_workload_active" (mesh "m4") "1x20")
+          # On m5, another service's workload of the gateway's name.
+          (series "idr_mesh_workload_active" (mesh "m5" // {service = "cccccccccccc";}) "1x20")
+          (series "idr_sip_up" (own "m1") "1x20")
+          (series "idr_sip_up" (own "m4") "1x20")
+          # One account is registered by one of the instances, the other by none.
+          (series "idr_sip_registration_registered" (registration "m1" "shared@provider.test") "0x20")
+          (series "idr_sip_registration_registered" (registration "m4" "shared@provider.test") "1x20")
+          (series "idr_sip_registration_registered" (registration "m1" "lost@provider.test") "0x20")
+          (series "idr_sip_registration_registered" (registration "m4" "lost@provider.test") "0x20")
+        ];
+        alert_rule_test = [
+          {
+            eval_time = "15m";
+            alertname = "IdrSipMetricsMissing";
+            exp_alerts = [
+              {
+                exp_labels = mesh "m2" // {source = "gateway";};
+                exp_annotations.summary = "The SIP gateway gateway runs on m2, but its metrics do not arrive.";
+              }
+            ];
+          }
+          {
+            eval_time = "15m";
+            alertname = "IdrSipNotRegistered";
+            exp_alerts = [
+              {
+                exp_labels = {
+                  source = "gateway";
+                  account = "lost@provider.test";
+                  registrar = "provider.test/udp";
+                };
+                exp_annotations.summary = "No instance of the SIP gateway gateway is registered as lost@provider.test at provider.test/udp.";
+              }
+            ];
+          }
+        ];
+      }
+      {
+        interval = "1m";
+        input_series = [
+          # m1 never deleted records, m2 at 4000 seconds.
+          (series "idr_sip_records_deleted_time_seconds" (own "m1") "0x180")
+          (series "idr_sip_records_deleted_total" (own "m1") "0x180")
+          (series "idr_sip_records_deleted_time_seconds" (own "m2") "0x66 4000x114")
+          (series "idr_sip_records_deleted_total" (own "m2") "0x66 1x114")
+        ];
+        alert_rule_test = [
+          {
+            eval_time = "2h";
+            alertname = "IdrSipRecordsDeleted";
+            exp_alerts = [
+              {
+                exp_labels = own "m2";
+                exp_annotations.summary = "The SIP gateway gateway on m2 deleted records to keep its filesystem free, possibly before upload.";
+              }
+            ];
+          }
+          {
+            eval_time = "3h";
+            alertname = "IdrSipRecordsDeleted";
+            exp_alerts = [];
+          }
+        ];
+      }
+    ];
     # The checks of a gateway with LiveKit: in two halves, of which `main` says
     # which one.
     gatewayCheck = name: main:
@@ -417,10 +515,13 @@ top: {lib, ...}: {
             # The gateway, published on both families.
             beta = {nodes, ...}: {
               idr.mesh.publicAddresses = lib.mkForce [hosts.beta.address "192.168.1.2"];
-              idr.mesh.metrics.textfileDirectory = "/var/lib/prom";
+              imports = [(lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})];
               security.pki.certificateFiles = ["${oidc}/ca.pem"];
               idr.mesh.internet.nameservers = [hosts.alpha.address];
-              system.services.gateway = gateway nodes;
+              system.services.gateway = {
+                imports = [(gateway nodes)];
+                idr.telemetry.alerts.idr-sip.tests = alertTests;
+              };
               # Other media ports, clear of the mesh's, which a new rtpengine
               # takes the calls over to.
               specialisation.media.configuration.system.services.gateway.idr.sip.gateway.mediaPorts = {
@@ -566,10 +667,10 @@ top: {lib, ...}: {
             )
             alpha.wait_until_succeeds(in_room("bot"), timeout=60)
             # The gateway finds LiveKit healthy, by its health port.
-            metrics = "/var/lib/prom/idr-service-gateway.prom"
+            metrics = "/run/idr-telemetry/files/gateway/sip.prom"
             beta.wait_until_succeeds("grep -q '^idr_sip_instances_healthy{gateway=\"gateway\",application=\"${voiceId}\"} 1' /run/idr-sip-gateway/metrics.prom", timeout=90)
             # Kamailio's shared memory, with the CAs of a TLS trunk's host in each
-            # process, stays clear of the README's alert at 80%.
+            # process, stays clear of IdrSipKamailioMemory, at 80%.
             beta.wait_until_succeeds("grep -q '^idr_sip_kamailio_up{gateway=\"gateway\",slot=\"0\",state=\"current\"} 1' /run/idr-sip-gateway/metrics.prom && grep -q '^idr_sip_kamailio_shared_memory_used_bytes{gateway=\"gateway\",slot=\"0\",' /run/idr-sip-gateway/metrics.prom", timeout=30)
             memory = {kind: int(beta.succeed(f"grep '^idr_sip_kamailio_shared_memory_{kind}{{gateway=\"gateway\",slot=\"0\",' /run/idr-sip-gateway/metrics.prom | cut -d' ' -f2").strip()) for kind in ["bytes", "used_bytes"]}
             print(f"shared memory: {memory['used_bytes']} of {memory['bytes']}")
@@ -734,7 +835,7 @@ top: {lib, ...}: {
                 status = "/run/idr-sip-gateway/status.json"
                 beta.wait_until_succeeds(f"jq -e '.registrations | any(.held and .registered)' {status}", timeout=30)
                 beta.succeed(f"jq -e '.applications[0].instances | length == 1' {status}")
-                # The mesh copies the supervisor's latest sample every 30 seconds.
+                # Through root's copy for the telemetry collector.
                 beta.wait_until_succeeds(
                     f"grep -q '^idr_sip_up{{gateway=\"gateway\"}} 1' {metrics}"
                     + f" && grep -q '^idr_sip_registration_registered{{.*}} 1' {metrics}"

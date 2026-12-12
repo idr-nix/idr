@@ -39,6 +39,7 @@ top: {lib, ...}: {
 
       nodes =
         lib.mapAttrs (name: host: {
+          networking.hosts."192.168.1.2" = ["gateway-only.test"];
           networking.interfaces.eth1.ipv6.addresses = [
             {
               inherit (host) address;
@@ -342,9 +343,14 @@ top: {lib, ...}: {
               def http(address):
                   return f"curl --fail --silent --max-time 4 'http://{target(address)}:8080/'"
 
+              def app_hosts():
+                  return alpha.succeed(inside("cat /etc/hosts", "app"))
+
+              assert "gateway-only.test" not in app_hosts()
               before = invocations()
               alpha.succeed("/run/booted-system/specialisation/ports/bin/switch-to-configuration test", timeout=180)
               assert invocations() == before
+              assert "gateway-only.test" in app_hosts()
               for address in ["2001:db8:1::1", "192.168.1.1"]:
                   for port in [8443, 8444]:
                       beta.wait_until_succeeds(echo("TCP", address, port), timeout=30)
@@ -360,6 +366,7 @@ top: {lib, ...}: {
 
               alpha.succeed("/run/booted-system/bin/switch-to-configuration test", timeout=180)
               assert invocations() == before
+              assert "gateway-only.test" not in app_hosts()
               alpha.fail("ip netns exec idr-mesh-app ip link show dev idr-publish")
               assert "2001:db8:1::2" not in alpha.succeed(inside("cat /etc/resolv.conf", "app"))
               for address in ["2001:db8:1::1", "192.168.1.1"]:

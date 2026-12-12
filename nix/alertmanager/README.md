@@ -1,0 +1,186 @@
+## Alertmanager
+
+Run [Prometheus Alertmanager](https://prometheus.io/docs/alerting/latest/alertmanager/)
+as a workload on the [IDR service mesh](../mesh/README.md). It takes the
+alerts of the rulers of [Mimir](../mimir/README.md) and
+[Loki](../loki/README.md) and groups them. It sends notifications, for
+example to a chat's webhook or by e-mail. [Grafana](../grafana/README.md)
+shows its alerts and silences.
+
+Import `modules.service.alertmanager` into a modular service. Write
+Alertmanager's own configuration, as described in the
+[configuration reference of the default package (0.35.1)](https://github.com/prometheus/alertmanager/blob/v0.35.1/docs/configuration.md),
+under `idr.alertmanager.settings`. Alertmanager listens on port 9093 of its
+mesh namespace. No peer reaches it unless its entry lists the port in
+`inbound`.
+
+### Three replicas
+
+Enable the `alerting` role on three machines in the same mesh. It sends
+alerts with `severity="page"` to a pager and sends other alerts to a chat's
+webhook. Each machine has its own `p1/alertmanager` dataset. Mimir on
+`metrics-1`, Loki on `logs-1` and Grafana on `grafana-1` reach the replicas
+through their modules.
+
+```nix
+# nix/role/alerting/nixos-module.nix
+top: {config, lib, ...}: let
+  roleName = "alerting-${(lib.importJSON ./meta.json).id}";
+  cfg = config.idr.roles.${roleName};
+  services = machine: top.self.nixosConfigurations.${machine}.config.system.services;
+in {
+  key = toString ./nixos-module.nix;
+  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the alerting role";
+
+  config = lib.mkIf cfg.enable {
+    system.services.alertmanager = {
+      imports = [
+        top.inputs.idr.modules.service.alertmanager
+        (services "metrics-1").mimir.idr.mimir.alertmanager.module
+        (services "logs-1").loki.idr.loki.alertmanager.module
+        (services "grafana-1").grafana.idr.grafana.datasources.alerts.module
+      ];
+      idr.mesh.id = "a1e100000001";
+      idr.dataDir = "/p1/alertmanager";
+      idr.dataDirMount = true;
+      # The chat and the pager are on the internet.
+      idr.mesh.internet = {
+        enable = true;
+        allow = [{proto = "tcp"; port = 443;}];
+      };
+      idr.alertmanager = {
+        replicas = {
+          enable = true;
+          psk = {sopsFile = ./alerting-psk.enc.json; key = "replicas";};
+        };
+        settings = {
+          route = {
+            receiver = "chat";
+            group_by = ["alertname" "source"];
+            routes = [{matchers = [''severity="page"'']; receiver = "pager";}];
+          };
+          receivers = [
+            {
+              name = "chat";
+              webhook_configs = [{url_file = {sopsFile = ./alerting.enc.json; key = "chat_webhook";};}];
+            }
+            {
+              name = "pager";
+              webhook_configs = [{
+                url = "https://pager.example.com/api/alerts";
+                http_config.authorization.credentials_file = {sopsFile = ./alerting.enc.json; key = "pager_token";};
+              }];
+            }
+          ];
+        };
+      };
+    };
+
+    disko.devices.zpool.p1.datasets.alertmanager.type = "zfs_fs";
+  };
+}
+```
+
+The rulers' and Grafana's roles name the Alertmanager, each with a PSK of its
+own:
+
+```nix
+# nix/role/metrics/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
+system.services.mimir = {
+  # ...
+  idr.mimir.alertmanager = {
+    id = "a1e100000001";
+    psk = {sopsFile = ./alerting-psk.enc.json; key = "mimir";};
+  };
+};
+
+# nix/role/logs/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
+system.services.loki = {
+  # ...
+  idr.loki.alertmanager = {
+    id = "a1e100000001";
+    psk = {sopsFile = ./alerting-psk.enc.json; key = "loki";};
+  };
+};
+
+# nix/role/grafana/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
+system.services.grafana = {
+  # ...
+  idr.grafana.datasources.alerts = {
+    kind = "alertmanager";
+    id = "a1e100000001";
+    psk = {sopsFile = ./alerting-psk.enc.json; key = "grafana";};
+  };
+};
+```
+
+The imported modules give Mimir, Loki and Grafana API access with their own
+PSKs. Replicas use TCP and UDP 9094 for gossip. API peers can read and post
+alerts and create and expire silences. Routes distinguish tenants only by
+alert labels. Run one Alertmanager cluster per trust domain.
+
+The rulers send each alert to every replica. Gossip shares silences and the
+notification log, so a healthy cluster sends each notification once. More
+than one replica can notify while membership converges or during a network
+partition, as upstream's
+[Alertmanager high availability](https://prometheus.io/docs/alerting/latest/high_availability/)
+describes.
+
+Each replica keeps snapshots of its silences and notification log in
+`/p1/alertmanager/data`, which IDR mounts as its state directory. If all
+replicas crash, changes since their last snapshots can be lost. Without
+`idr.dataDir`, the default machine loses this state at every boot, as
+[Service data directories](../systemd/README.md#data-directories-of-modular-services)
+explains.
+
+For a single instance, enable the role on one machine and omit
+`idr.alertmanager.replicas`.
+
+### Settings
+
+idr sets no defaults in the settings. A secret, as a SOPS source or a
+[secret reference](../secrets/README.md#secrets-in-module-options), takes
+the place of a file's path, as in `url_file` and `credentials_file` of the
+example.
+
+idr serves the API at the root of the port. Give Alertmanager's other flags
+in `process.flags`. For example, `--web.external-url` sets the address of the
+links in its notifications, `http://<host name>:9093` by default. The next
+section explains `--dispatch.start-delay`.
+
+```nix
+# nix/role/alerting/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
+system.services.alertmanager = {
+  # ...
+  process.flags = {
+    "--web.external-url" = "https://alerts.example.com/";
+    "--dispatch.start-delay" = "4m";
+  };
+};
+```
+
+### Deployments
+
+A deployment that changes only the settings or a secret named in them
+reloads Alertmanager and keeps the alerts it holds. If Alertmanager refuses
+the new configuration, it keeps serving the previous one and the deployment
+fails. A change of which secrets the settings hold, of the package or of the
+flags restarts Alertmanager. The mesh restarts the replicas one at a time.
+The rulers find a restarted replica again and send it the firing alerts.
+
+A restarted replica can notify before it receives the alert that inhibits
+the notification. With inhibition rules, set `--dispatch.start-delay` long
+enough for mesh readiness, the rulers' DNS refresh and their next resend. The
+example uses four minutes, with the default one minute for each of DNS
+refresh, resend delay and rule evaluation.
+
+### Monitoring
+
+Alertmanager logs to the journal. Its metrics, at `/metrics` on its port,
+are declared as the [telemetry](../telemetry/README.md) endpoint
+`alertmanager`. The telemetry proxy allows only that scrape.
+The mesh uses `/-/ready` to publish ready replicas in DNS. During
+a rolling restart, a draining replica continues to serve clients that already
+have its address, as
+[Health checks and rolling restarts](../mesh/README.md#health-checks-and-rolling-restarts)
+explains.

@@ -1,6 +1,7 @@
 {rootGateway4}: {
   config,
   lib,
+  options,
   pkgs,
   ...
 }: let
@@ -133,5 +134,8 @@ in {
         };
       };
     })
+    (lib.optionalAttrs (options ? idr.telemetry) (lib.mkIf (physical.enable && cfg.enable && config.services.resolved.enable) {
+      idr.telemetry.sources.network.units = ["idr-physical-root-dns.service"];
+    }))
   ];
 }

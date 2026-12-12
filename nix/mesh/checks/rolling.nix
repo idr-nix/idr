@@ -2,6 +2,7 @@ top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
     serviceId = "777777777777";
     command = lib.getExe' pkgs.pkgsLinux.coreutils "test";
+    declaration = pkgs.writeText "mesh-test-order";
   in {
     checks.mesh-rolling = pkgs.testers.runNixOSTest ({meshFixture, ...}: {
       imports = [
@@ -21,11 +22,22 @@ top: {lib, ...}: {
                 inherit body;
               })
             ];
-            # A secret that the instance reads when it starts.
+            # A secret that the instance reads when it starts, and applies.
             idr.secrets.marker.template = "one";
+            idr.mesh.declarations.order = {
+              file = declaration "A";
+              secrets = [config.idr.secrets.marker];
+            };
             idr.secrets-restarts = [config.idr.secrets.marker.restartTarget];
-            systemd.service.serviceConfig.LoadCredential = ["marker:${config.idr.secrets.marker.path}"];
+            systemd.service.serviceConfig = {
+              LoadCredential = ["marker:${config.idr.secrets.marker.path}"];
+              # A runtime directory that no other user may enter, as Envoy's.
+              RuntimeDirectory = "mesh-test-${body}";
+              RuntimeDirectoryMode = "0700";
+            };
             idr.mesh = {
+              # beta's app resolves the instances.
+              peers."333333333333".psk = meshFixture.secret "psk";
               rolling = {
                 enable = true;
                 drainSeconds = 5;
@@ -47,14 +59,18 @@ top: {lib, ...}: {
           };
         in {
           imports = [node];
+          environment.systemPackages = [(pkgs.pkgsLinux.callPackage ../declaration {})];
           # alpha runs a second instance of the same service.
           system.services =
             {rolling = instance name;}
-            // lib.optionalAttrs (name == "alpha") {rolling-2 = instance "alpha-2";};
+            // lib.optionalAttrs (name == "alpha") {rolling-2 = instance "alpha-2";}
+            // lib.optionalAttrs (name == "beta") {app.idr.mesh.peers.${serviceId}.psk = meshFixture.secret "psk";};
         }) {
           alpha.specialisation = let
             rollback = {
               system.services.rolling.idr.mesh.rolling.wait = false;
+              # A newer declaration than the other instances have.
+              system.services.rolling.idr.mesh.declarations.order.file = lib.mkForce (declaration "B");
               systemd.services.rolling.environment.ROLLING_TEST_VERSION = "A";
               # The test starts the worker after the rollback has been staged.
               systemd.services.idr-mesh-roll-worker-rolling.wantedBy = lib.mkForce [];
@@ -66,7 +82,10 @@ top: {lib, ...}: {
             # it does.
             rotated.configuration = {
               imports = [rollback];
-              system.services = lib.genAttrs ["rolling" "rolling-2"] (_: {idr.secrets.marker.template = lib.mkForce "two";});
+              system.services = lib.recursiveUpdate (lib.genAttrs ["rolling" "rolling-2"] (_: {idr.secrets.marker.template = lib.mkForce "two";})) {
+                # The older declaration again, deployed last.
+                rolling.idr.mesh.declarations.order.file = lib.mkOverride 40 (declaration "A");
+              };
             };
           };
           beta = {
@@ -102,6 +121,27 @@ top: {lib, ...}: {
           wait_registered(alpha, "rolling-2")
           alpha.wait_for_unit("idr-mesh-drain@rolling-2.service")
           all_ready()
+
+          def declared(machine, unit="rolling"):
+              settings = f"/etc/idr-mesh/declarations/{unit}.json"
+              return f"idr-mesh-declaration check $(jq -r '.declarations[0] | .file, .current, .own' {settings})"
+
+          def follows(machine, unit="rolling"):
+              machine.wait_until_succeeds(declared(machine, unit), timeout=60)
+
+          def ignores(machine, unit="rolling"):
+              machine.wait_until_succeeds(f"test \"$({declared(machine, unit)} > /dev/null; echo $?)\" = 1", timeout=60)
+
+          def unknown(machine, unit="rolling"):
+              machine.succeed(f"test \"$({declared(machine, unit)} > /dev/null; echo $?)\" = 2")
+
+          with subtest("the instances follow one declaration"):
+              follows(alpha)
+              follows(alpha, "rolling-2")
+              follows(beta)
+          with subtest("the reports of instances whose runtime directories only they may enter list them in DNS"):
+              alpha.succeed("test \"$(stat -c %a /run/mesh-test-alpha)\" = 700")
+              beta.wait_until_succeeds(inside("getent ahostsv6 ${serviceId}.mesh") + " | awk '{print $1}' | sort -u | wc -l | grep -qx 3", timeout=60)
           with subtest("plain restarts wait for their turn, also of two instances on one machine, with the old invocation still serving"):
               before = {name: inv(machine) for name, machine in members.items()}
               second = inv(alpha, "rolling-2")
@@ -206,10 +246,23 @@ top: {lib, ...}: {
               assert inv(alpha) != before
               alpha.succeed("grep -zFxq ROLLING_TEST_VERSION=A /proc/$(systemctl show -p MainPID --value rolling.service)/environ")
 
+              # This deployment brought a newer declaration.
+              follows(alpha)
+              # beta's instance stopped with its own, older declaration stored:
+              # that value is no longer fresh, and tells nothing.
+              settings = "/etc/idr-mesh/declarations/rolling.json"
+              beta.succeed(f"test \"$(jq -r .value.declaration $(jq -r '.declarations[0].current' {settings}))\" = \"$(sha256sum $(jq -r '.declarations[0].file' {settings}) | cut -d ' ' -f 1)\"")
+              unknown(beta)
+
           with subtest("a deployment that changes a secret restarts the instance that waits and stages the other's restart"):
               marker = "cat /run/credentials/{}.service/marker"
               alpha.succeed("systemctl stop idr-mesh-roll-worker-rolling.service", "systemctl start rolling-2.service")
               alpha.wait_until_succeeds(f"{admin} get {prefix}health/ --prefix --print-value-only | jq -es 'length == 2 and all(.state == \"ready\")'", timeout=60)
+              # The second instance, with the older declaration, never takes it back.
+              ignores(alpha, "rolling-2")
+              alpha.succeed("systemctl start idr-mesh-declare@rolling-2.service")
+              ignores(alpha, "rolling-2")
+              follows(alpha)
               before = {unit: inv(alpha, unit) for unit in ("rolling", "rolling-2")}
               alpha.succeed("/run/booted-system/specialisation/rotated/bin/switch-to-configuration test")
               # The deployment waited for the turn and the restart of the one.
@@ -222,6 +275,14 @@ top: {lib, ...}: {
               alpha.wait_until_succeeds("idr-mesh status | jq -e '.workloads.rolling.rollout.current'", timeout=60)
               assert inv(alpha) != before["rolling"]
               assert alpha.succeed(marker.format("rolling")).strip() == "two"
+
+          with subtest("a rollback to an older declaration is deployed last, and takes effect"):
+              follows(alpha)
+              follows(alpha, "rolling-2")
+
+          with subtest("an instance with the older secret applies nothing"):
+              beta.succeed("systemctl start rolling.service")
+              ignores(beta)
         '';
     });
   };

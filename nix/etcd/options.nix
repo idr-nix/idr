@@ -125,19 +125,6 @@ in {
       defaultText = "Enabled when instances, proxies, or RBAC are configured.";
       description = "Whether to enable the configured etcd services.";
     };
-    metrics.textfileDirectory = mkOption {
-      type = types.nullOr types.str;
-      default = null;
-      example = "/var/lib/node-exporter-textfile";
-      description = ''
-        Directory of the node exporter's textfile collector, which only root may
-        change. Members that issue
-        their certificates write when theirs expires there, as
-        `idr-etcd-tls-<cluster>@<member>.prom`, and proxies how much of
-        replaced certificate authorities they still trust or need, as
-        `idr-etcd-trust-<proxy>.prom`.
-      '';
-    };
     privateNetwork = {
       ipv6Prefix = mkOption {
         type = types.strMatching "[0-9a-fA-F]{4}(:[0-9a-fA-F]{4}){2}";

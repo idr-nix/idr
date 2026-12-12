@@ -303,10 +303,7 @@ top: {
       auth = config.idr.secrets.auth.path;
       lease = "/run/idr-mesh/leases/apply.json";
       status = "/run/${runtime}-apply/status.json";
-      # Which declaration this is, the same on every machine that has it,
-      # and where the machine notes since when it has it.
-      declaration = builtins.hashString "sha256" (builtins.toJSON declaredData);
-      record = "${state}/apply.json";
+      inherit (config.idr.mesh.declarations.cluster) check;
     };
   # The declared manager modules, and those that what is declared needs:
   # the managers keep snapshot schedules in a module of their own.
@@ -610,6 +607,24 @@ top: {
     proto = "tcp";
     inherit port;
   }) (lib.optionals (lib.elem "dashboard" modules) [(managerPort "mgr/dashboard/server_port" 8080) (managerPort "mgr/dashboard/ssl_server_port" 8443)] ++ lib.optional (lib.elem "prometheus" modules) (managerPort "mgr/prometheus/server_port" 9283));
+  # Where a client in the workload's namespace reaches the metrics of the
+  # machine's managers: the address that their prometheus module listens
+  # on, or loopback for a wildcard, as by default. A host name is resolved
+  # only on the machine. A standby manager answers with no metrics.
+  managerMetrics = let
+    set = cfg.cluster.config.mgr."mgr/prometheus/server_addr" or null;
+    host =
+      if set == null
+      then "::"
+      else toString set;
+    address = top.idr-lib.listenerAddress host;
+  in
+    if cfg.daemons.mgr != {} && lib.elem "prometheus" modules && address != null
+    then {
+      inherit address;
+      port = managerPort "mgr/prometheus/server_port" 9283;
+    }
+    else null;
   daemonUnit = daemon: let
     keyring = keyringOf daemon;
     targets = [keyring.restartTarget] ++ lib.optional (sealed daemon) config.idr.secrets."luks-osd-${daemon.id}".restartTarget;
@@ -679,7 +694,7 @@ top: {
 in {
   _class = "service";
   key = toString ./service-module.nix;
-  imports = [top.self.modules.service.mesh];
+  imports = [top.self.modules.service.mesh top.self.modules.service.telemetry];
 
   options.idr.ceph = {
     package = mkOption {
@@ -1933,8 +1948,23 @@ in {
       shared = ["mons" "roll" "monkey"];
       # The agent reads the monitors' addresses itself.
       reloadOnShared = false;
-      leases = lib.optional hasMons "apply";
+      # The machines with monitors apply the declaration deployed last, with
+      # the keys and certificate that the unit `apply` gives the cluster.
+      declarations = lib.mkIf hasMons {
+        cluster = {
+          lease = "apply";
+          file = pkgs.writeText "ceph-${unit}-declaration.json" (builtins.toJSON declaredData);
+          secrets = [config.idr.secrets.auth] ++ lib.optionals (board.ssl.cert != null) [config.idr.secrets.dashboard-cert config.idr.secrets.dashboard-key];
+        };
+      };
       units = map (daemon: daemon.unit) local ++ lib.optional hasMons "apply" ++ lib.optional crash "crash" ++ map (site: "peer-${site}") (lib.attrNames cfg.peers);
+    };
+
+    idr.telemetry.metrics = lib.mkIf (managerMetrics != null) {
+      mgr = {
+        format = "prometheus";
+        tcp = managerMetrics;
+      };
     };
 
     idr.secrets =

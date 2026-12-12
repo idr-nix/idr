@@ -1,6 +1,7 @@
 {
   config,
   lib,
+  options,
   pkgs,
   ...
 }: let
@@ -111,7 +112,7 @@
     done
   '';
 in {
-  imports = [./firewall.nix (lib.modules.importApply ./root-link.nix {inherit rootGateway4;})];
+  imports = [./exporters.nix ./firewall.nix (lib.modules.importApply ./root-link.nix {inherit rootGateway4;})];
   options.idr.network.physical = {
     enable = lib.mkOption {
       type = lib.types.bool;
@@ -327,5 +328,30 @@ in {
       services.openssh.startWhenNeeded = lib.mkIf ssh.enable true;
       systemd.sockets.sshd = lib.mkIf ssh.enable (units.socket {socketConfig.FreeBind = true;});
     })
+    (lib.optionalAttrs (options ? idr.telemetry) (let
+      networkUnits =
+        lib.optionals networkd.enable ["systemd-networkd.service" "systemd-networkd-wait-online.service"]
+        ++ lib.optional config.services.resolved.enable "systemd-resolved.service"
+        # The units that the NixOS wireless module defines.
+        ++ lib.optionals wireless.enable (
+          if wireless.interfaces == []
+          then ["wpa_supplicant.service"]
+          else map (interface: "wpa_supplicant-${interface}.service") wireless.interfaces
+        )
+        ++ lib.optionals cfg.enable (["idr-physical-netns.service" "idr-physical-uplink@.service" "idr-physical-networkd.service"]
+          ++ lib.optional cfg.liveMigration "idr-physical-live-migration.service"
+          ++ lib.optional config.services.resolved.enable "idr-physical-resolved.service");
+      sshUnits =
+        # sshd.service runs the daemon without socket activation: outside physical and in the initrd.
+        lib.optionals ssh.enable ["sshd.service" "sshd.socket" "sshd@.service" "sshd-keygen.service"]
+        ++ lib.optional config.services.fail2ban.enable "fail2ban.service";
+    in {
+      idr.telemetry = {
+        # Not private: the units of many sources run in it.
+        namespaces = lib.mkIf cfg.enable {${units.path}.unit = "idr-physical-netns.service";};
+        sources.network = lib.mkIf (networkUnits != []) {units = networkUnits;};
+        sources.ssh = lib.mkIf (sshUnits != []) {units = sshUnits;};
+      };
+    }))
   ];
 }

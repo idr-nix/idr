@@ -4,11 +4,12 @@
 }: {
   config,
   lib,
+  options,
   pkgs,
   ...
 }: let
   cfg = config.idr.mesh;
-  # Each peer that a service declares in another cluster.
+  # Each peer that a service links to.
   declarations = lib.concatLists (lib.mapAttrsToList (name: service:
     lib.mapAttrsToList (peer: link: {inherit name peer link;}) service.links)
   meshServices);
@@ -35,6 +36,8 @@
     && lib.all (route: (service.peers ? ${route}) != (other.peers ? ${route})) entry.link.routes
     && lib.all (route: !(service.links ? ${route})) entry.link.reaches;
   misrouted = lib.filter (entry: !(routesValid entry)) (lib.filter valid declarations);
+  # In its own cluster, a service reaches others as peers of its own.
+  routedInCluster = lib.filter (entry: entry.link.routes != [] && entry.link.cluster == meshServices.${entry.name}.cluster) declarations;
   reachedTwice = lib.filterAttrs (_: service: !(lib.allUnique (lib.concatMap (link: link.reaches) (lib.attrValues service.links)))) meshServices;
   routing = lib.any (entry: entry.link.routes != []) declarations;
   pairs = lib.unique (map (entry: lib.sort lib.lessThan [entry.name entry.link.workload]) (lib.filter valid declarations));
@@ -81,27 +84,40 @@
     })
   links;
 in {
-  config = lib.mkIf cfg.enable {
-    assertions = [
-      {
-        assertion = invalid == [];
-        message =
-          "A mesh peer in another cluster must be the only service of this machine with that ID in that cluster, and declare the service back: "
-          + lib.concatMapStringsSep ", " (entry: "${entry.name} declares ${entry.peer} in ${entry.link.cluster}") invalid
-          + ".";
-      }
-      {
-        assertion = misrouted == [] && reachedTwice == {};
-        message =
-          "Both services of a link must list the same routes, each a peer of exactly one of them in its cluster and reached by the other through no other peer or link: "
-          + lib.concatStringsSep ", " (map (entry: "${entry.name} and ${entry.link.workload}") misrouted ++ lib.attrNames reachedTwice)
-          + ".";
-      }
-      {
-        assertion = !routing || lib.versionAtLeast config.boot.kernelPackages.kernel.version "6.17";
-        message = "Routes through linked mesh peers need Linux 6.17 or later, for per-interface IPv6 forwarding.";
-      }
-    ];
-    systemd.services = linkServices;
-  };
+  config = lib.mkIf cfg.enable (lib.mkMerge [
+    {
+      assertions = [
+        {
+          assertion = invalid == [];
+          message =
+            "A linked mesh peer must be the only service of this machine with that ID in its cluster, and declare the service back as linked: "
+            + lib.concatMapStringsSep ", " (entry: "${entry.name} declares ${entry.peer} in ${entry.link.cluster}") invalid
+            + ".";
+        }
+        {
+          assertion = misrouted == [] && reachedTwice == {};
+          message =
+            "Both services of a link must list the same routes, each a peer of exactly one of them in its cluster and reached by the other through no other peer or link: "
+            + lib.concatStringsSep ", " (map (entry: "${entry.name} and ${entry.link.workload}") misrouted ++ lib.attrNames reachedTwice)
+            + ".";
+        }
+        {
+          assertion = routedInCluster == [];
+          message =
+            "Only a mesh peer in another cluster can have routes: "
+            + lib.concatMapStringsSep ", " (entry: "${entry.name} declares routes for ${entry.peer}") routedInCluster
+            + ".";
+        }
+        {
+          assertion = !routing || lib.versionAtLeast config.boot.kernelPackages.kernel.version "6.17";
+          message = "Routes through linked mesh peers need Linux 6.17 or later, for per-interface IPv6 forwarding.";
+        }
+      ];
+      systemd.services = linkServices;
+    }
+    # A link works for two workloads, so its journal is the mesh's own.
+    (lib.optionalAttrs (options ? idr.telemetry) {
+      idr.telemetry.sources.idr-mesh.units = map (name: "${name}.service") (lib.attrNames linkServices);
+    })
+  ]);
 }

@@ -1,0 +1,52 @@
+cabal-version:      3.0
+name:               idr-mesh-declaration
+version:            0.1.0.0
+build-type:         Custom
+license:            MIT
+synopsis:
+  The declaration that a mesh service's instances follow: the newest
+
+extra-source-files: src/IDR/Mesh/Declaration/*.agda
+
+custom-setup
+  setup-depends:
+    , base
+    , idr-agda-setup
+
+executable idr-mesh-declaration
+  default-language: GHC2021
+  ghc-options:      -Wall -Werror=incomplete-patterns -threaded -rtsopts
+  hs-source-dirs:   app src
+  main-is:          Main.hs
+  autogen-modules:
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Builtin.Nat
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.IDR.Mesh.Declaration.Foreign
+    MAlonzo.Code.IDR.Mesh.Declaration.Kernel
+    MAlonzo.RTE
+
+  other-modules:
+    IDR.Mesh.Declaration.Run
+    IDR.Mesh.Declaration.Types
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Builtin.Nat
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.IDR.Mesh.Declaration.Foreign
+    MAlonzo.Code.IDR.Mesh.Declaration.Kernel
+    MAlonzo.RTE
+
+  build-depends:
+    , aeson
+    , base
+    , bytestring
+    , crypton
+    , directory
+    , filepath
+    , idr-common
+    , ram
+    , text
+    , time
+    , unix

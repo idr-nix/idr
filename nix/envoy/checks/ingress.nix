@@ -147,11 +147,16 @@ top: {lib, ...}: {
           # filter chain per certificate, the route table, and the module that
           # Vaultwarden's service generated.
           alpha = {nodes, ...}: {
+            # A collector, for which the ingress writes Envoy's statistics.
+            imports = [
+              (lib.modules.importApply ../../telemetry/checks/collector.nix {
+                inherit top;
+                meshId = "7e1e00000001";
+              })
+            ];
             # The ingress's session ticket keys.
             systemd.tmpfiles.rules = [
               "C /run/mesh-test-secrets/ticket-keys 0440 root root - ${guestPkgs.runCommand "ticket-keys" {} "head -c 80 /dev/urandom > $out"}"
-              # node-exporter's textfile directory, for Envoy's statistics.
-              "d /var/lib/textfile 0755 root root -"
             ];
             system.services.ingress = {
               config,
@@ -195,7 +200,6 @@ top: {lib, ...}: {
                 top.self.modules.service.envoy
                 nodes.beta.system.services.vaultwarden.idr.envoy.gateways.public.module
               ];
-              idr.envoy.metrics.textfileDirectory = "/var/lib/textfile";
               idr.mesh = {
                 id = ingressId;
                 publish = [
@@ -570,8 +574,9 @@ top: {lib, ...}: {
               assert headers.startswith("HTTP/1.1 301"), headers
               assert "location: https://${domain}/alive" in headers.lower(), headers
 
-          with subtest("Envoy's statistics reach node-exporter's textfile directory"):
-              alpha.wait_until_succeeds("grep -qx 'envoy_server_live{service=\"ingress\"} 1' /var/lib/textfile/idr-envoy-ingress.prom", timeout=60)
+          with subtest("Envoy's statistics reach the telemetry collector"):
+              for path in ["/run/ingress-metrics/envoy.prom", "/run/idr-telemetry/files/ingress/envoy.prom"]:
+                  alpha.wait_until_succeeds(f"grep -qx 'envoy_server_live{{service=\"ingress\"}} 1' {path}", timeout=60)
 
           with subtest("published HTTPS and HTTP/3 reach Vaultwarden over the mesh with the client's address"):
               for address in ["2001:db8:1::1", "192.168.1.1"]:

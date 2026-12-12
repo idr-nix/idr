@@ -3,7 +3,7 @@
 # in each timeline and in each repository that lacks it, and takes in each
 # repository the backup that is due by the age of its latest ones: a new
 # primary continues where the last stopped, and a member that was down
-# catches up. It writes the backups' metrics for the apply loop.
+# catches up. It writes the backups' metrics for the collector.
 
 def main [file: path] {
   # The timeline in which the stanza was created.

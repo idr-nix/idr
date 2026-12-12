@@ -269,7 +269,7 @@ waitingProposals name declared = do
 printStatus :: IO ()
 printStatus = collect >>= BLC.putStrLn . encode
 
--- Prometheus text for node-exporter's textfile collector, replaced atomically.
+-- Prometheus text, replaced atomically.
 writeMetrics :: FilePath -> IO ()
 writeMetrics path = do
   host <- collect

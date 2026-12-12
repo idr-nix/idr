@@ -5,6 +5,7 @@ packages:
   haskell/idr-common
   mesh
   mesh/ca
+  mesh/declaration
   mesh/readiness
   ipsec/controller
   agentgateway/supervisor
@@ -15,5 +16,6 @@ packages:
   sip/supervisor
   sip/valkey-loaded
   ceph/programs
+  telemetry/follow
   coturn/supervisor
   oidc-tokens/login

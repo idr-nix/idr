@@ -7,11 +7,10 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently_, mapConcurrently_, race, race_)
 import Control.Concurrent.STM
 import Control.Exception (bracket, finally, mask, onException)
-import Control.Monad (forever, unless, void, when)
-import Data.Aeson (FromJSON (..), encode, withObject, (.:))
-import Data.ByteString.Lazy qualified as BL
-import Data.Foldable (for_)
+import Control.Monad (forM_, forever, unless, void, when)
+import Data.Aeson (FromJSON (..), withObject, (.:))
 import Data.Int (Int64)
+import Data.List (elemIndices)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
@@ -21,25 +20,25 @@ import Foreign.C.Error (throwErrnoIfMinus1)
 import Foreign.C.String (CString, withCString)
 import Foreign.C.Types (CInt (..), CUInt (..))
 import GHC.Conc (threadWaitRead)
-import IDR.Common.File qualified as File
 import IDR.Common.Log (logLine, trySync)
 import IDR.Common.Process (limitDescriptors)
 import IDR.Common.Readiness qualified as Report
 import IDR.Common.State (readJson)
-import System.Directory (makeAbsolute)
+import System.Directory (createDirectory, createDirectoryIfMissing, makeAbsolute, removePathForcibly)
 import System.Environment (getArgs, getEnv, getExecutablePath, lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (ExitSuccess), die)
 import System.FilePath (takeDirectory)
 import System.IO.Error (catchIOError, isDoesNotExistError)
-import System.Posix.Files (setFileMode)
-import System.Posix.IO (closeFd)
-import System.Posix.Process (executeFile)
+import System.Posix.Files (setFdMode, setFileMode)
+import System.Posix.IO (FdOption (CloseOnExec), OpenFileFlags (..), OpenMode (WriteOnly), closeFd, defaultFileFlags, dup, dupTo, openFd, setFdOption)
+import System.Posix.Process (executeFile, getProcessID)
 import System.Posix.Signals (sigKILL, signalProcessGroup)
+import System.Posix.Types (Fd (..))
 import System.Process (CreateProcess (..), StdStream (NoStream), createProcess, getPid, proc, waitForProcess)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
 
-foreign import ccall safe "idr_readiness_start" startMonitor :: CString -> CString -> CString -> IO CInt
+foreign import ccall safe "idr_readiness_start" startMonitor :: CString -> CString -> CInt -> IO CInt
 
 foreign import ccall unsafe "pidfd_open" pidfdOpen :: CInt -> CUInt -> IO CInt
 
@@ -128,19 +127,21 @@ probe samples (name, check) = go Unknown 0 0 0
       threadDelay (micros (intervalSeconds check))
       go next successes failures until'
 
-monitor :: FilePath -> FilePath -> IO ()
-monitor config report = do
+-- The monitor has the report as descriptor 5; see cbits/launch.c.
+monitor :: FilePath -> IO ()
+monitor config = do
   -- Do not pass service-manager sockets or watchdog notifications to probes.
   -- They can use the service's own credentials and environment.
   mapM_ unsetEnv ["NOTIFY_SOCKET", "WATCHDOG_PID", "WATCHDOG_USEC", "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"]
   limitDescriptors
   threadWaitRead 4
   closeFd 4
+  let report = Fd 5
+  setFdOption report CloseOnExec True
   checks <- readJson config
   invocation <- invocationId
   -- Read once: a credential that systemd refreshes is not what this runs.
   definition <- maybe (pure Nothing) Report.rolloutDefinition =<< lookupEnv "CREDENTIALS_DIRECTORY"
-  target <- File.privateFile report
   samples <- newTVarIO Map.empty
   let publish = forever $ do
         now <- Report.bootSeconds
@@ -148,54 +149,94 @@ monitor config report = do
         let results = Map.mapWithKey (\name _ -> effective now (Map.lookup name observed)) checks
             ready = all (== Passing) (Map.elems (Map.intersection results (Map.filter required checks)))
             report' = Report.Readiness invocation (now + Report.freshSeconds) ready (Map.map label results) definition
-        File.write File.Atomic (Just 0o644) target (BL.toStrict (encode report'))
+        Report.writeReport report report'
         threadDelay 1000000
   race_ (threadWaitRead 3) (concurrently_ publish (mapConcurrently_ (probe samples) (Map.toList checks)))
 
-launch :: FilePath -> FilePath -> FilePath -> [String] -> IO ()
-launch config report program args = do
+-- The name of the report's descriptor, which OpenFile= gives.
+reportName :: Text
+reportName = "idr-mesh-readiness"
+
+-- systemd passes the report among the service's descriptors, from 3 on, as
+-- sd_listen_fds(3) describes. The application gets its own descriptors as if
+-- the report had never been among them.
+takeReport :: IO Fd
+takeReport = do
+  pid <- getProcessID
+  owner <- (>>= readMaybe) <$> lookupEnv "LISTEN_PID"
+  count <- (>>= readMaybe) <$> lookupEnv "LISTEN_FDS"
+  names <- maybe [] (T.splitOn ":" . T.pack) <$> lookupEnv "LISTEN_FDNAMES"
+  passed <- case (owner, count) of
+    (Just listener, Just n) | listener == pid && n == length names -> pure n
+    _ -> fail "systemd passed no readiness report"
+  index <- case elemIndices reportName names of
+    [i] -> pure i
+    _ -> fail "Expected one descriptor named idr-mesh-readiness"
+  let at i = Fd (fromIntegral (3 + i))
+  report <- dup (at index)
+  setFdOption report CloseOnExec True
+  forM_ [index + 1 .. passed - 1] $ \i -> dupTo (at i) (at (i - 1))
+  closeFd (at (passed - 1))
+  case take index names ++ drop (index + 1) names of
+    [] -> mapM_ unsetEnv ["LISTEN_PID", "LISTEN_PIDFDID", "LISTEN_FDS", "LISTEN_FDNAMES"]
+    kept -> do
+      setEnv "LISTEN_FDS" (show (length kept))
+      setEnv "LISTEN_FDNAMES" (T.unpack (T.intercalate ":" kept))
+  pure report
+
+launch :: FilePath -> FilePath -> [String] -> IO ()
+launch config program args = do
   void invocationId
-  -- systemd can create the workload's other runtime directories with mode
-  -- 0700. Only this separate directory, containing public check statuses, has
-  -- to be traversable by the mesh agent.
-  setFileMode (takeDirectory report) 0o755
-  -- Applications may already consume RUNTIME_DIRECTORY as a single path.
-  -- The monitoring directory is an implementation detail of the launcher.
-  inherited <- lookupEnv "RUNTIME_DIRECTORY"
-  for_ inherited $ \paths ->
-    case filter (/= T.pack (takeDirectory report)) (T.splitOn ":" (T.pack paths)) of
-      [] -> unsetEnv "RUNTIME_DIRECTORY"
-      kept -> setEnv "RUNTIME_DIRECTORY" (T.unpack (T.intercalate ":" kept))
+  report <- takeReport
   self <- getExecutablePath
   absolute <- makeAbsolute config
   handle <- withCString self $ \exe ->
     withCString absolute $ \settings ->
-      withCString report $ \file -> throwErrnoIfMinus1 "start readiness monitor" (startMonitor exe settings file)
+      throwErrnoIfMinus1 "start readiness monitor" (startMonitor exe settings (fromIntegral report))
+  closeFd report
   executeFile program True args Nothing `onException` closeFd (fromIntegral handle)
+
+-- As root before the main process: an empty report in a directory that only
+-- root changes, which systemd opens for the launcher with OpenFile=. The
+-- previous start's report goes, as does a directory of the workload's own
+-- where a launcher wrote before.
+prepare :: FilePath -> IO ()
+prepare report = do
+  let directory = takeDirectory report
+      parent = takeDirectory directory
+  createDirectoryIfMissing False parent
+  setFileMode parent 0o755
+  removePathForcibly directory
+  createDirectory directory
+  setFileMode directory 0o755
+  fd <- openFd report WriteOnly defaultFileFlags {creat = Just 0o644, exclusive = True, nofollow = True, cloexec = True}
+  setFdMode fd 0o644 `finally` closeFd fd
+
+data Outcome = Ready | Exited
 
 -- This can run as the last ExecStartPost, including for notify services. The
 -- actual main program is already running, and its monitor checks this same
--- invocation without waiting for systemd's start job to finish. systemd waits
--- for this command also when the main program exits meanwhile, so the wait
--- ends with a failure then; without a start timeout it would last forever.
+-- invocation without waiting for systemd's start job to finish. systemd
+-- waits for this command even after the main process exits, whose report
+-- then never turns ready: the start fails instead, and Restart= applies.
 waitReady :: FilePath -> IO ()
 waitReady file = do
   invocation <- invocationId
-  let attempt = do
+  mainPid <- maybe (fail "Missing or invalid MAINPID") pure . (>>= readMaybe) =<< lookupEnv "MAINPID"
+  let open = fromIntegral <$> throwErrnoIfMinus1 "pidfd_open main process" (pidfdOpen mainPid 0)
+      attempt = do
         ready <- fromMaybe False . fmap Report.ready <$> Report.readReport file invocation
-        unless ready (threadDelay 200000 >> attempt)
-  lookupEnv "MAINPID" >>= \case
-    Nothing -> attempt
-    Just value -> do
-      pid <- maybe (die ("Invalid MAINPID " ++ value)) pure (readMaybe value)
-      let open = fromIntegral <$> throwErrnoIfMinus1 "pidfd_open main process" (pidfdOpen pid 0)
-      outcome <- bracket open closeFd (\fd -> race (threadWaitRead fd) attempt)
-      either (const (die "The main process exited before the workload became ready.")) pure outcome
+        if ready then pure Ready else threadDelay 200000 >> attempt
+  outcome <- bracket open closeFd $ \fd -> either id id <$> race (Exited <$ threadWaitRead fd) attempt
+  case outcome of
+    Ready -> pure ()
+    Exited -> die "The main process exited before it was ready"
 
 main :: IO ()
 main =
   getArgs >>= \case
-    "launch" : config : report : "--" : program : args -> launch config report program args
-    ["monitor", config, report] -> monitor config report
-    ["wait", file] -> waitReady file
-    _ -> die "usage: idr-mesh-readiness launch CHECKS REPORT -- PROGRAM [ARG...] | wait REPORT"
+    "launch" : config : "--" : program : args -> launch config program args
+    ["monitor", config] -> monitor config
+    ["prepare", report] -> prepare report
+    ["wait", report] -> waitReady report
+    _ -> die "usage: idr-mesh-readiness launch CHECKS -- PROGRAM [ARG...] | prepare REPORT | wait REPORT"

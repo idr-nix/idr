@@ -138,12 +138,17 @@ in {
       serviceConfig.SupplementaryGroups = [conf.group];
     };
 
+    idr.telemetry.metrics.pgbackrest = {
+      format = "prometheus";
+      file = cfg.internal.backup.metrics;
+    };
     idr.mesh.units = ["backup"];
     systemd.services.backup = {
       description = "pgBackRest backups of ${config.systemd.unitName}";
       inherit environment;
       serviceConfig = {
         ExecStart = "${loop} ${shared.configFile}";
+        ExecStopPost = "${lib.getExe' pkgs.coreutils "rm"} -f ${cfg.internal.backup.metrics}";
         DynamicUser = true;
         User = instance;
         Group = instance;

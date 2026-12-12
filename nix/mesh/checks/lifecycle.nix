@@ -42,9 +42,10 @@ top: {lib, ...}: {
           memorySize = lib.mkForce 2048;
           writableStore = true;
         };
-        idr.mesh.metrics.textfileDirectory = "/var/lib/node-exporter-textfile";
+        imports = [(lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})];
       };
       nodes.alpha = {
+        imports = [./alert-tests.nix];
         system.services = {
           app = {
             idr.mesh.peers."444444444444".psk = meshFixture.secret "psk";
@@ -236,7 +237,7 @@ top: {lib, ...}: {
               expect_clean_state(alpha, ["app", "replica"])
               expect_clean_state(beta, ["app", "keeper"])
 
-          with subtest("report each workload's mesh state to operators and node-exporter"):
+          with subtest("report each workload's mesh state to operators and the telemetry collector"):
               def settled(_):
                   state = json.loads(alpha.succeed("idr-mesh status"))
                   workloads = state["workloads"]
@@ -250,7 +251,7 @@ top: {lib, ...}: {
                       for name, w in workloads.items()
                   )
               retry(settled, timeout_seconds=60)
-              metrics = "/var/lib/node-exporter-textfile/idr-mesh.prom"
+              metrics = "/run/idr-mesh-metrics/mesh.prom"
               # The metrics unit can ask systemd for the reload result.
               alpha.wait_until_succeeds(
                   f"grep -Fx 'idr_mesh_reload_failed{{workload=\"app\",service=\"222222222222\"}} 0' {metrics}",
@@ -261,6 +262,11 @@ top: {lib, ...}: {
                   timeout=60,
               )
               alpha.succeed(f"grep -Fx 'idr_mesh_psk_mismatches{{workload=\"replica\",service=\"333333333333\"}} 0' {metrics}")
+              # Root copies them for the collector.
+              alpha.wait_until_succeeds(
+                  "grep -Fx 'idr_mesh_psk_mismatches{workload=\"replica\",service=\"333333333333\"} 0' /run/idr-telemetry/files/idr-mesh/mesh.prom",
+                  timeout=30,
+              )
 
           with subtest("restart registration without changing the live namespace or instance"):
               before = registration(beta)

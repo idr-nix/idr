@@ -1,0 +1,315 @@
+## Tempo
+
+Run [Grafana Tempo](https://grafana.com/oss/tempo/) as a workload on the
+[IDR service mesh](../mesh/README.md). Tempo stores the traces that the
+machines' [collectors](../alloy/README.md) send, and
+[Grafana](../grafana/README.md) queries them.
+
+Import `modules.service.tempo` into a modular service. Write Tempo's own
+configuration under `idr.tempo.settings`, as the
+[default package's configuration reference (3.1.1)](https://github.com/grafana/tempo/blob/v3.1.1/docs/sources/tempo/configuration/_index.md)
+describes. Tempo receives traces with OTLP over gRPC on port 4317 of its mesh
+namespace, and answers queries on port 3200. No peer reaches either port
+unless its entry lists the port in `inbound`.
+
+### Three replicas with Kafka and S3
+
+Enable the same `traces` role on three machines:
+
+- Each replica runs Tempo's distributor, live-store, querier, query-frontend
+  and backend worker, each as a unit of its mesh workload.
+- The block-builder and the backend scheduler run once, on one of the
+  machines at a time. They run as the sub-service `backend`, with a mesh ID
+  of its own.
+- The distributors write the spans to a Kafka topic. Every live-store reads
+  all of them, for recent queries.
+- The block-builder writes the spans as blocks to S3, which every replica
+  reads.
+
+Declare the S3 user, key and bucket in the Ceph storage role, with the URL of
+its [RADOS gateway](../ceph/README.md#rados-gateways).
+
+```nix
+# nix/role/storage/nixos-module.nix, in the role's config
+system.services.ceph.idr.ceph.cluster.rgw = {
+  endpoint = "http://b2b2b2b2b2b2.mesh";
+  users.tempo.keys.AKIAEXAMPLE000000002 = {sopsFile = ./tempo-s3.enc.json; key = "secret";};
+  buckets.tempo-traces.owner = "tempo";
+};
+```
+
+The replicas and the backend each reach the RADOS gateway with their own
+mesh ID.
+
+```nix
+# nix/role/gateway/nixos-module.nix, in the role's config
+system.services.s3 = {config, ...}: {
+  # ... the RADOS gateway's imports and client
+  idr.mesh.id = "b2b2b2b2b2b2";
+  idr.mesh.peers = lib.genAttrs ["7e3900000001" "7e3900000002"] (_: {
+    psk = {sopsFile = ./tempo-psk.enc.json; key = "psk";};
+    inbound = [{proto = "tcp"; inherit (config.idr.ceph-rgw) port;}];
+  });
+};
+```
+
+The [Kafka brokers](../kafka/README.md) import the module that the traces role
+declares for them. It grants the replicas and the backend what each needs.
+
+```nix
+# nix/role/kafka/nixos-module.nix, in the Kafka service
+imports = [top.self.nixosConfigurations.traces-a.config.system.services.tempo.idr.tempo.replicas.kafka.module];
+```
+
+The traces role takes the S3 key and the RADOS gateway's PSK from those
+declarations. It declares the brokers in `replicas.kafka`, which also sets
+`ingest.kafka.address`. The SOPS files include the replicas among their
+recipients, and the file of the Kafka PSK also the brokers. Each collector
+declares a sink named `traces` with the mesh ID of Tempo's gateway. Grafana
+declares the data source `traces`.
+
+```nix
+# nix/role/traces/nixos-module.nix
+top: {config, lib, ...}: let
+  roleName = "traces-${(lib.importJSON ./meta.json).id}";
+  cfg = config.idr.roles.${roleName};
+  tempoId = "7e3900000001";
+  backendId = "7e3900000002";
+  tempoGatewayId = "7e3900000011";
+  accessKey = "AKIAEXAMPLE000000002";
+  ceph = top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph;
+  s3 = top.self.nixosConfigurations.gateway-a.config.system.services.s3.idr;
+  # What the replicas and the backend each need, by their mesh ID.
+  storageClient = id: {
+    idr.mesh.peers.${s3.mesh.id}.psk = top.idr-lib.secretSourceOf s3.mesh.peers.${id}.psk;
+  };
+in {
+  key = toString ./nixos-module.nix;
+  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the trace store role";
+
+  config = lib.mkIf cfg.enable {
+    system.services.tempo = {
+      imports =
+        [
+          top.inputs.idr.modules.service.tempo
+          (storageClient tempoId)
+          top.self.nixosConfigurations.grafana-1.config.system.services.grafana.idr.grafana.datasources.traces.module
+        ]
+        ++ top.idr-lib.alloy.sinkModules {service = "alloy"; sink = "traces"; id = tempoGatewayId;} top.self.nixosConfigurations;
+      idr.mesh.id = tempoId;
+      services.backend = storageClient backendId;
+      idr.tempo = {
+        gateway.id = tempoGatewayId;
+        replicas = {
+          enable = true;
+          psk = {sopsFile = ./replicas.enc.json; key = "psk";};
+          inherit backendId;
+          kafka = {
+            id = "4b61666b6101";
+            psk = {sopsFile = ./kafka-psk.enc.json; key = "psk";};
+          };
+        };
+        settings = {
+          storage.trace = {
+            backend = "s3";
+            s3 = {
+              endpoint = "${s3.mesh.id}.mesh:${toString s3.ceph-rgw.port}";
+              bucket = "tempo-traces";
+              region = "us-east-1";
+              insecure = true;
+              forcepathstyle = true;
+              access_key = accessKey;
+              secret_key = top.idr-lib.secretSourceOf ceph.cluster.rgw.users.tempo.keys.${accessKey};
+            };
+          };
+          backend_worker.compaction.block_retention = "168h";
+        };
+      };
+    };
+  };
+}
+```
+
+The brokers create the topic, `tempo-<mesh ID>` by default:
+
+- The topic has one partition, which Kafka keeps three times.
+- All spans pass through this partition and the one block-builder. So the
+  replicas add availability and query capacity, not ingest capacity.
+- Tempo takes spans while two of the three brokers run.
+- The topic keeps the spans for the brokers' `log.retention.hours`, 7 days by
+  default, on every broker. Size the brokers' disks for it, or give the topic
+  a shorter retention of its own in the Tempo service's
+  `idr.kafkaClients.<brokers' ID>.topics.<topic>.config."retention.ms"`.
+- Keep that retention longer than the backend may stay down. Otherwise the
+  spans that the backend did not write yet are lost.
+
+While one machine is down, the other replicas take and answer traces. The
+backend moves to another machine within the
+[singleton's lease](../mesh/README.md#a-single-active-instance). The
+live-store of each replica keeps the last 20 minutes of all spans on its disk.
+It keeps nothing that Kafka and S3 do not hold: at boot, it reads the last 40
+minutes of spans from Kafka.
+
+Tempo keeps traces for `backend_worker.compaction.block_retention`, 14 days by
+default.
+
+Import the sink module of every machine that runs the collector. Each sink
+module opens port 4317 of the gateway to its collector, and gives Tempo the
+buffer of that collector. The collectors reach only the gateway, the
+sub-service `gateway` on each replica's machine:
+
+- The gateway takes only spans.
+- It listens on one port for each tenant and accepts writes to that port's tenant.
+- The sinks of one tenant use one port. One tenant can keep the default port
+  4317. Each other tenant needs a port of its own, set in its sinks' `port`.
+
+The data source's module opens the tenant's port on the
+[query gateway](../grafana/README.md#data-sources) to Grafana. Ordinarily
+the first tenant uses port 3200.
+
+### A single instance
+
+For a local evaluation, enable the role on one machine. Omit `replicas`, the
+Kafka client, and the S3 peer and settings. Tempo then runs as one process
+and keeps its blocks in its state directory. Set
+[`idr.dataDir`](../systemd/README.md#data-directories-of-modular-services).
+Without it, the default machine loses the traces at every boot. Instances that
+shared the service ID would each keep only the traces that reached them.
+
+### Settings
+
+idr sets the listeners from `idr.tempo.port` and `idr.tempo.otlpPort`, on
+every address of the namespace. It runs Tempo's internal server on
+`127.0.0.1:3101` for the machine's collector. These defaults apply, and the
+settings replace them:
+
+| Setting | Default |
+|---|---|
+| `storage.trace.backend` | `local`, in `<state>/blocks` |
+| `storage.trace.wal.path`, `live_store.wal.path`, `live_store.shutdown_marker_dir`, `backend_scheduler.local_work_path` | below the state directory |
+| `live_store.wal.ingestion_time_range_slack`, and `block_builder.wal.ingestion_time_range_slack` with replicas | the largest `buffer` of the sinks that send to Tempo, and 30 minutes |
+| `multitenancy_enabled`, `stream_over_http_enabled` | `true` |
+| `server.grpc_listen_address` | `127.0.0.1`, without replicas |
+| `server.register_instrumentation` | `false`: metrics and profiles are on the internal server |
+| `overrides.defaults.ingestion.max_traces_per_user` | `0`, no limit |
+| `distributor.receivers.otlp.protocols.grpc.max_recv_msg_size_mib` | `16`: a collector drops a larger batch of spans. Keep it below `overrides.defaults.ingestion.burst_size_bytes`. |
+| `backend_worker.finish_on_shutdown_timeout` | `5s` |
+| `usage_report.reporting_enabled` | `false` |
+| `ingest.kafka.topic` | `tempo-<mesh ID>`, with replicas |
+| `ingest.kafka.auto_create_topic_default_partitions` | `0`, with replicas: Tempo leaves the brokers' `num.partitions`, which applies to all their topics, as it is |
+
+With replicas, idr also sets each component's `target`, listeners and
+memberlist. It assigns every live-store and the block-builder to the topic's
+partition 0.
+
+### Tenants
+
+Tempo keeps the traces of each tenant apart. A collector's sink names the
+tenant that it writes to, and a Grafana data source names the one that it
+reads. Both are `anonymous` by default. Tempo trusts the name that a client
+gives, and refuses a query without one.
+
+`overrides.defaults` holds the limits of each tenant. With one tenant for all
+machines, these are the limits of the whole fleet. Spans of a trace larger
+than `overrides.defaults.global.max_bytes_per_trace` are dropped after Tempo
+acknowledged them. Only `tempo_discarded_spans_total` shows that.
+
+Tempo reads per-tenant limits from a runtime file every 10 seconds, so a
+change needs no restart. An entry for a tenant, or for `"*"` (every tenant
+without an entry of its own), replaces all of `overrides.defaults`:
+
+- A limit that the entry leaves out is zero.
+- A zero `ingestion.rate_limit_bytes` or `burst_size_bytes` refuses every
+  push.
+
+```nix
+# nix/role/traces/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
+system.services.tempo = {config, ...}: {
+  # ...
+  configData."overrides.json".text = builtins.toJSON {
+    overrides."*" = {
+      ingestion = {
+        rate_limit_bytes = 30000000;
+        burst_size_bytes = 30000000;
+        max_traces_per_user = 0;
+      };
+      global.max_bytes_per_trace = 10000000;
+    };
+  };
+  idr.tempo.settings.overrides.per_tenant_override_config = config.configData."overrides.json".path;
+};
+```
+
+Tempo keeps the previous limits when it cannot read a changed file. It does
+not start with such a file.
+
+### Late spans
+
+While Tempo is down, the collectors keep traces in a queue on disk and send
+them when Tempo is back. Tempo stores spans of any age and finds each one by
+its trace ID. A search over a span's own time finds the span only if it
+arrived soon enough after that time:
+
+- The limit is the largest `buffer` of the collectors' sinks, plus 30
+  minutes. Set `buffer` to the longest outage after which searches should
+  find what the collectors kept.
+- A span that arrived more than 15 minutes late appears in searches once
+  Tempo writes it to a block, within about five minutes.
+
+### Secrets
+
+A [secret reference or source](../secrets/README.md#secrets-in-module-options)
+can take the place of any string in the settings, such as the key of an
+object store:
+
+```nix
+# nix/role/traces/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
+system.services.tempo = {
+  # ...
+  idr.mesh.internet = {
+    enable = true;
+    allow = [{proto = "tcp"; port = 443; destinations = ["2001:db8::30"];}];
+  };
+  idr.tempo.settings.storage.trace = {
+    backend = "s3";
+    s3 = {
+      endpoint = "s3.example.com";
+      region = "eu-central-1";
+      bucket = "traces";
+      access_key = "tempo";
+      secret_key = {sopsFile = ./tempo.enc.json; key = "s3";};
+    };
+  };
+};
+```
+
+Tempo reads the secret, without trailing newlines, when it starts. The
+connections to the object store leave with the address of Tempo's host.
+
+### Deployments
+
+Apart from the per-tenant file, Tempo cannot reload its settings. A change of
+its settings, its package or a secret restarts it. A collector whose buffer
+becomes the largest also restarts it. A start waits until Tempo replayed its
+write-ahead log and answers `/ready`, and so does a deployment that restarts
+Tempo. Meanwhile the collectors keep what they cannot send, and send it once
+Tempo is back.
+
+With replicas, a deployment restarts the replicas one at a time, with all
+their components. Each replica restarts once the previous one answers again.
+The backend restarts on the machine that runs it.
+
+### Monitoring
+
+`systemctl status tempo.service` and its journal show the instance's state.
+The machine's collector reads Tempo's metrics and profiles on the internal
+server, which serves neither pushes nor queries. Route them as those of any
+[source](../telemetry/README.md). The source has the service's name. While
+Tempo has no work to compact, it logs `error calling scheduler` with
+`no jobs found` about once a minute.
+
+With replicas, each component runs as a unit of its own, such as
+`tempo-live-store.service`. The collector reads the metrics and profiles of
+each. `systemctl is-active idr-mesh-active@tempo-backend.target` tells
+whether a machine runs the backend, in `tempo-backend.service` and
+`tempo-backend-block-builder.service`.

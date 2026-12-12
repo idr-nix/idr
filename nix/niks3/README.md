@@ -106,6 +106,13 @@ endpoints answer 404, and so does `/api/cache-stats`, where niks3 shows the
 cache's statistics without a token, unless `idr.niks3.ingress.publishStats`
 is set.
 
+The [telemetry collector](../telemetry/README.md) scrapes `/metrics` on the
+server's port inside its namespace. With `settings.tls-cert`, it uses HTTPS
+and verifies the certificate against the host of `settings.server-url`.
+For another DNS name or a private CA, set `serverName` or `caFile` under
+`idr.telemetry.metrics.niks3.tcp.tls`. Upload workers share the journal
+source `idr-niks3-upload`.
+
 ### Who may read and write
 
 The API token has every permission. `idr.niks3.oidc` is niks3's OIDC

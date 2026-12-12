@@ -79,7 +79,7 @@ top: {lib, ...}: {
         with subtest("the leader holds data and a full backup on PostgreSQL 18"):
             primary.wait_until_succeeds("idr-postgresql orders -XAtq -d shop -c \"SELECT 1 FROM pg_extension WHERE extname = 'vector'\" | grep -q 1", timeout=60)
             query(primary, "CREATE TABLE entries (id int PRIMARY KEY, v vector(3)); INSERT INTO entries SELECT i, '[1,2,3]' FROM generate_series(1, 1000) i", database="shop")
-            primary.wait_until_succeeds("grep -q 'idr_postgresql_backup_end_seconds{repo=\"1\",type=\"full\"}' /var/lib/postgresql-orders/metrics.prom", timeout=120)
+            primary.wait_until_succeeds("grep -q 'idr_postgresql_backup_end_seconds{repo=\"1\",type=\"full\"}' /var/lib/postgresql-orders/backup.prom", timeout=120)
 
         with subtest("the stopped leader's data moves to PostgreSQL 19"):
             replica.succeed("systemctl stop orders.service")

@@ -5,7 +5,11 @@
 # certificates into a directory that the workload sees as /run/idr-mesh/tls
 # and that its group reads. A workload whose certificates changed is reloaded
 # or restarted, as the service chooses; one that is not running is left alone.
-{meshServices}: {
+{
+  meshServices,
+  identity,
+  shared,
+}: {
   config,
   lib,
   pkgs,
@@ -15,9 +19,6 @@
   systemctl = lib.getExe' config.systemd.package "systemctl";
   ca = lib.getExe (pkgs.callPackage ./ca {});
   issuers = lib.filterAttrs (_: service: service.tls.caSecret != null) meshServices;
-  # The files of the service's mesh and ID; see IDR.Mesh.Sharing.
-  identity = service: "${lib.replaceStrings [":"] ["-"] service.ipv6Prefix}-${service.id}";
-  shared = name: service: "/var/lib/idr-mesh/shared/${name}/${identity service}";
   issuedDirectory = name: "/var/lib/idr-mesh/tls/issued/${name}";
   # A group's name has at most 31 characters.
   group = name:

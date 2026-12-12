@@ -10,8 +10,7 @@ idr-mesh status
 ```
 
 Every workload should be active, and every up one registered, with its applied
-revision equal to its discovered revision and its `deniedServices` empty. The
-[monitoring](../nix/mesh/README.md#monitoring) alerts watch the same state.
+revision equal to its discovered revision and its `deniedServices` empty.
 
 ### Follow a rolling restart
 
@@ -45,8 +44,10 @@ Both ends drop the link.
 |---|---|
 | `/var/lib/idr-mesh-agent` | Each workload's instance ID and registration journal |
 | `/var/lib/idr-mesh-psk` | Each workload's PSK key stores |
+| `/var/lib/idr-mesh-declarations` | When each instance first saw each of its declarations |
 | `/run/idr-mesh-agent` | Peer snapshots and unhealthy endpoints |
 | `/run/idr-mesh-apply`, `/run/idr-mesh-netd` | netd's applied state and published status |
 | `/run/idr-mesh-keys` | WireGuard keys, new on each boot or stop |
+| `/run/idr-mesh-metrics` | The mesh's metrics, on a machine with a telemetry collector |
 | `/run/idr-mesh-readiness` | Each workload's latest health check results |
 | `/run/idr-mesh-roll` | Each workload's latest rolling restart |

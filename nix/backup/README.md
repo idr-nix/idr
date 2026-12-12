@@ -97,6 +97,9 @@ Inspect failures with `systemctl --failed` and:
 journalctl -u 'idr-backup-*'
 ```
 
+A [telemetry collector](../telemetry/README.md) receives the journal of these
+units and of Sanoid as the source `idr-backup`.
+
 When the backup server runs in local QEMU, it connects to source VMs in the same
 workspace using their local IPv6 addresses and configured SSH ports.
 

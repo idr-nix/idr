@@ -109,6 +109,8 @@ the machine's `networking.hosts` in `127.0.0.0/24` and `::1`, such as its
 host name. These names mean the workload itself. A workload with `internet`
 access gets the machine's `/etc/hosts` without its entries in `127.0.0.0/8`
 outside `127.0.0.0/24`, such as a [bridge](../bridge/README.md)'s hosts.
+Enabling or disabling internet access updates `/etc/hosts` and
+`/etc/resolv.conf` while the workload runs.
 
 ### Shared values
 
@@ -157,6 +159,78 @@ idr.mesh.peers."333333333333".shared = ["greeting"];
 
 The value stays until it is replaced, also while no instance runs. A change
 replaces the files without restarting the workloads.
+
+### Declarations
+
+Instances can apply one declaration to a state that they share, such as the
+users of a cluster. They then follow the declaration that an instance
+received last. While a deployment reached only some machines, or after a
+machine missed it, the other instances apply nothing. So a machine with an
+older declaration never undoes a newer one.
+
+Declare the file whose content is the declaration, without secrets, and the
+secrets that the unit applies with it. Run its `check` in the unit that
+applies it:
+
+```nix
+# svc-a, 333333333333
+system.services.svc-a = {config, ...}: {
+  idr.mesh.declarations.users = {
+    file = pkgs.writeText "users.json" (builtins.toJSON {alice.roles = ["admin"];});
+    secrets = [config.idr.secrets.alice-password];
+  };
+  idr.mesh.units = ["apply"];
+  systemd.services.apply.serviceConfig = {
+    ExecCondition = lib.escapeShellArgs config.idr.mesh.declarations.users.check;
+    ExecStart = "...";
+  };
+};
+```
+
+A changed secret also makes a newer declaration. `check` itself does not read
+the secrets.
+
+`check` prints its answer and exits with:
+
+- 0 when the service follows this instance's declaration. Apply it.
+- 1 when the service follows another declaration, or none yet. Apply
+  nothing.
+- 2 when it cannot tell. Apply nothing and ask again later.
+
+`check` also answers 2 until the mesh has read the stored value from etcd
+since the workload's namespace came up or its watch failed. A workload that
+starts again waits for a fresh read before applying its declaration.
+
+- `check` runs in any unit of the workload.
+- With `ExecCondition`, a start that comes too early skips the unit. Start it
+  again later, for example from a timer.
+- A program that applies in passes runs `check` before each pass, and before
+  each step that removes something.
+- For a single writer, set `idr.mesh.declarations.users.lease = "apply";`
+  alongside `file` and `secrets`. Only a ready instance with the current
+  declaration can hold this [lease](#workload-details). Check both the
+  lease and the declaration before each write.
+
+With `--json` after `check`, as
+`config.idr.mesh.declarations.users.check ++ ["--json"]`, it exits the same
+way and prints one object in place of the line:
+
+```json
+{"version": 1, "answer": "current", "own": true, "generation": 1796000000, "message": "current: ..."}
+```
+
+- `answer` is `current`, `another` or `unknown`, as the exit codes 0, 1 and 2.
+- `own` tells whether the stored declaration is this instance's. It is null
+  with `unknown`.
+- `generation` is when an instance first saw the stored declaration, in
+  seconds since 1970. A larger value is newer. It is null with `unknown`, and
+  while no declaration is stored.
+
+Each machine records when its instance first saw the declaration, and keeps
+the record across reboots. An instance proposes its declaration while its
+workload runs. The service keeps the newest declaration as the shared value of
+the declaration's name. A rollback is a newer deployment of an older
+declaration, so it takes effect.
 
 ### Trusted certificates
 
@@ -277,7 +351,9 @@ Derive each cluster's users on its RBAC machines with `meshRbac "<cluster>"`.
 A service can link directly to a peer in another cluster on the same machine.
 Declare the peer on both services, with the other's cluster and without a
 PSK. To also route connections to the peer's own peers, list them in `routes` on
-both services:
+both services. To link a peer in the service's own cluster, set `link = true`
+on both services. Each then reaches only the other's instance on this machine,
+as a gateway does in front of its backend.
 
 ```nix
 # 222222222222, in main
@@ -285,6 +361,8 @@ idr.mesh.peers."333333333333" = {
   etcd = "other";
   routes = ["444444444444"];
 };
+# 555555555555, in main, declares 222222222222 with link = true as well
+idr.mesh.peers."555555555555".link = true;
 
 # 333333333333, in other, with the peer 444444444444
 idr.mesh.peers."222222222222" = {
@@ -441,7 +519,7 @@ the instances whose checks pass.
 
 With `idr.mesh.rolling.enable`, a restart of the unit, by a deployment or by
 `systemctl restart`, waits until every other replica of the service is ready.
-The instance then takes no new work for `drainSeconds` (35 by default) and
+The instance then takes no new work for `drainSeconds` (10 by default) and
 restarts; the next replica follows once this one is ready again. Use the same
 checks and setting on every replica. The deployment that enables rolling
 restarts restarts running instances once without waiting for a turn; restart
@@ -517,9 +595,9 @@ their work over them as over replicas on other machines. With rolling
 restarts, they restart one at a time with the other replicas of the service;
 allow for every turn in `admissionTimeoutSeconds`. A published port belongs to
 one instance only. A service with a peer in another cluster runs a single
-instance on the machine. Give each instance its own `idr.mesh.metricsFile`,
-with a label that tells the instances apart on its series, and its own state
-and runtime directories, by its unit name.
+instance on the machine. Give each instance its own state and runtime
+directories, by its unit name. Each instance is a
+[telemetry source](../telemetry/README.md) of its own, named after its unit.
 
 ### Workload details
 
@@ -550,6 +628,8 @@ replica comes first in about three quarters of fresh answers. This applies to
 service IDs, declared DNS names and services reached through a linked peer.
 DNS preserves the integer ratio when its reduced weights fit in 1–255 and
 approximates it otherwise.
+While another instance is registered, it leaves out an instance whose
+registration expired, as on a machine that is cut off from etcd.
 Clients that cache answers or reuse connections can see a different traffic split.
 
 Further units of the service run in its workload when listed:
@@ -557,12 +637,18 @@ Further units of the service run in its workload when listed:
 ```nix
 idr.mesh.units = ["worker"];
 systemd.services.worker.serviceConfig.ExecStart = "...";
+idr.mesh.keepCapabilities.services.worker = ["CAP_NET_RAW"];
 ```
 
 A workload's units cannot change or leave its network namespace. A program
 that needs namespaces of its own, such as a build sandbox, runs with
 `idr.mesh.confine = false`. The workload's units that run as root can then
 leave the namespace.
+
+With confinement enabled, the mesh takes `CAP_NET_ADMIN`, `CAP_NET_RAW` and
+`CAP_SYS_ADMIN` from every unit of the workload. Use
+`keepCapabilities.service` for the main unit or
+`keepCapabilities.services.<name>` for another unit to keep a capability.
 
 A lease is held by one instance of a service at a time:
 
@@ -669,65 +755,12 @@ when the machine can serve.
 
 Run `idr-mesh status` as root to print each workload's mesh state as JSON.
 
-To export the same state to Prometheus, point the mesh at node-exporter's
-textfile directory:
-
-```nix
-idr.mesh.metrics.textfileDirectory = "/var/lib/node-exporter-textfile";
-services.prometheus.exporters.node = {
-  enable = true;
-  enabledCollectors = ["textfile"];
-  extraFlags = ["--collector.textfile.directory=/var/lib/node-exporter-textfile"];
-};
-```
-
-Alert when, for several minutes:
-
-- `idr_mesh_workload_up == 1` but `idr_mesh_workload_registered == 0`: the
-  agent cannot register the workload in etcd.
-- `idr_mesh_applied_revision != idr_mesh_discovered_revision`: netd does not
-  apply discovered peers.
-- `idr_mesh_psk_mismatches > 0`: a peer's PSK has not converged.
-- `idr_mesh_denied_services > 0`: etcd does not let the agent read a peer
-  service, as before the RBAC machines are deployed.
-- `idr_mesh_pending_proposals > 0`: etcd does not store a proposed shared value;
-  the agent's journal says why.
-- `idr_mesh_missing_trust > 0`: a peer value that the workload trusts gives it
-  no certificate; check that the peer shares a value of that name.
-- `idr_mesh_reload_failed == 1`: the workload's last reload failed, so it runs
-  with older configuration, values or certificates; its journal says why.
-- `idr_mesh_firewall_outdated == 1`: the workload's [firewall](#firewall) is
-  not the configured one; the journal of `idr-mesh-firewall-refresh` says why.
-- `increase(idr_mesh_firewall_refused_total[15m]) > 0`: the firewall refused
-  connections from peers, as to a port missing from `inbound`.
-- `idr_mesh_workload_active == 0`: the workload's unit does not run, as when it
-  failed or keeps restarting; its journal says why.
-- `increase(idr_mesh_workload_restarts_total[15m]) > 0`: systemd restarted the
-  workload after it exited, as after a crash.
-- `idr_mesh_workload_ready == 0`: the workload takes no new work, as when its
-  [health checks](#health-checks-and-rolling-restarts) fail or its restart
-  does not finish; `idr-mesh status` lists its `checks`.
-- `idr_mesh_roll_phase{phase="failed"} == 1`: the workload's last rolling
-  restart got no turn and was canceled, or its last stop went ahead without
-  one; `idr-mesh status` gives the reason under `roll`.
-- `idr_mesh_rollout_current == 0`, for longer than a rollout of the service
-  takes: the workload does not run its deployed definition, or does not serve.
-- `idr_mesh_unlisted > 0`: instances rely on none of the certificates of a
-  shared value, such as an egress instance whose certificates applications
-  reject, or an application that trusts none of them. `idr-mesh status` lists
-  them under `unlisted`.
-- `idr_mesh_wireguard_recent_handshakes < idr_mesh_wireguard_peers`: some peers
-  are unreachable.
-- `idr_mesh_public_addresses == 0`: the host advertises no address.
-- `time() - node_textfile_mtime_seconds{file=~".*idr-mesh.prom"} > 120`: the
-  mesh metrics are stale.
-
-Alert when, for a day:
-
-- `idr_mesh_holdouts > 0`: instances still rely on an older certificate of a
-  shared value, such as the egress CA, which then stays trusted. `idr-mesh
-  status` lists them under `holdouts`; restart them.
-
-A service that keeps its own metrics in a file names it with
-`idr.mesh.metricsFile`; the mesh copies it to the same directory as
-`idr-service-<name>.prom`.
+On a machine with a [telemetry collector](../telemetry/README.md), the unit
+`idr-mesh-metrics` writes the same state as metrics every 30 seconds. They and
+the journal of the mesh's own units, such as `idr-mesh-agent` and
+`idr-mesh-netd`, make up the source `idr-mesh`. The journal of the units that
+the mesh runs for a workload, such as `idr-mesh-netns@<workload>`, is the
+workload's.
+The source declares the [dashboard](../telemetry/README.md#dashboards)
+`workloads`, in the folder "Mesh", on its metrics and, where the routes take
+them to a tenant of the Grafana, its logs.

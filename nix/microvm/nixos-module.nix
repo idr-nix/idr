@@ -48,6 +48,14 @@ top: {
       unitName = "idr-microvm-${name}";
       instanceName = "idr-${name}";
       serviceName = "microvm@${instanceName}";
+      vmUnits = [
+        serviceName
+        "microvm-tap-interfaces@${instanceName}"
+        "microvm-macvtap-interfaces@${instanceName}"
+        "microvm-pci-devices@${instanceName}"
+        "microvm-virtiofsd@${instanceName}"
+        "microvm-set-booted@${instanceName}"
+      ];
       machine = vm.machine;
       guest = machine.config;
       guestDisks = guest.disko.devices.disk or {};
@@ -108,7 +116,7 @@ top: {
           }
         else null;
     in {
-      inherit unitName instanceName serviceName machine runtime provision deployment disks guestDisks managedDisks needsHostKey needsInstallation hasManagedZvol;
+      inherit unitName instanceName serviceName vmUnits machine runtime provision deployment disks guestDisks managedDisks needsHostKey needsInstallation hasManagedZvol;
     })
     cfgs;
 
@@ -132,7 +140,7 @@ top: {
     pciAddresses;
 
   servicesFor = name: vm: let
-    inherit (instances.${name}) unitName instanceName serviceName provision deployment needsHostKey runtime disks hasManagedZvol;
+    inherit (instances.${name}) unitName instanceName serviceName vmUnits provision deployment needsHostKey runtime disks hasManagedZvol;
     unit = "${serviceName}.service";
     storageDevices = map (disk: "${utils.escapeSystemdPath disk.path}.device") (builtins.filter (disk: disk.provisioning != "zvol" && lib.hasPrefix "/dev/" disk.path) (builtins.attrValues disks));
     storageMounts = map (disk: systemdPath disk.path) (builtins.attrValues disks);
@@ -157,14 +165,7 @@ top: {
     # Only these drop-ins are changed. Existing microvm.nix VMs keep their
     # service defaults, runners and device setup.
     skipInLocalVM =
-      lib.genAttrs [
-        serviceName
-        "microvm-tap-interfaces@${instanceName}"
-        "microvm-macvtap-interfaces@${instanceName}"
-        "microvm-pci-devices@${instanceName}"
-        "microvm-virtiofsd@${instanceName}"
-        "microvm-set-booted@${instanceName}"
-      ] (service: {
+      lib.genAttrs vmUnits (service: {
         overrideStrategy = "asDropin";
         unitConfig = {
           ConditionCredential = "!idr.workspace-id";
@@ -576,5 +577,18 @@ in {
       ) (lib.mkDefault false);
       environment.etc."qemu/bridge.conf".text = mkIf (networkVMs != {}) (lib.mkDefault (lib.mkAfter "deny ${config.idr.microvm.network.bridgeName}"));
     })
+    (lib.optionalAttrs (options ? idr.telemetry) (mkIf (cfgs != {}) {
+      idr.telemetry.sources.idr-microvm.units =
+        lib.concatMap (name: let
+          inherit (instances.${name}) unitName instanceName vmUnits provision deployment;
+        in
+          map (unit: "${unit}.service") (vmUnits
+            ++ ["install-microvm-${instanceName}"]
+            ++ optional (provision != null) "${unitName}-install"
+            ++ optional (deployment != null) "${unitName}-deploy"))
+        (lib.attrNames cfgs)
+        ++ optional (pressureVMs != {}) "idr-microvm-memory.service"
+        ++ optional (config.boot.initrd.enable && pciVMs != {}) "idr-microvm-pci.service";
+    }))
   ];
 }

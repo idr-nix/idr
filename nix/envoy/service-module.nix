@@ -151,7 +151,7 @@ top: {
     then lib.concatLists (lib.imap0 (position: inner: camelCased "${path}[${toString position}]" inner) value)
     else [];
 
-  bootstrap = builtins.removeAttrs cfg ["gateways" "package" "args" "drainOnStop" "applyTimeoutSeconds" "startupTimeoutSeconds" "httpRedirect" "metrics" "meshClusters" "meshTls" "resources" "caSecret" "issued" "ownChains" "hostPorts" "sources" "coraza" "signer"];
+  bootstrap = builtins.removeAttrs cfg ["gateways" "package" "args" "drainOnStop" "applyTimeoutSeconds" "startupTimeoutSeconds" "httpRedirect" "meshClusters" "meshTls" "resources" "caSecret" "issued" "ownChains" "hostPorts" "sources" "coraza" "signer"];
   # On a mesh-only egress listener, idr picks the
   # filter chain by a matcher that it builds from the chains'
   # filter_chain_match: first by the connection's direct source, so that an
@@ -929,8 +929,34 @@ top: {
   # The signer's intermediate is renewed each day while Envoy runs, which no
   # resource follows: the signer reads the file under its plain name.
   references = lib.unique (staticReferences ++ collect resources ++ lib.optional cfg.signer.issue signerCa);
-  # The file of Envoy's statistics for node-exporter.
-  metricsFile = "${cfg.metrics.textfileDirectory}/idr-envoy-${unit}.prom";
+  inherit (config.idr.telemetry) collecting;
+  # Only the supervisor can read the default private admin socket. A TCP
+  # listener with a known address can be scraped directly in the namespace.
+  metricsEndpoint = let
+    socket = bootstrap.admin.address.socket_address or {};
+    host = socket.address or null;
+    address =
+      if host == "localhost"
+      then "127.0.0.1"
+      else if lib.isString host
+      then top.idr-lib.listenerAddress host
+      else null;
+    value = socket.port_value or null;
+    port =
+      if lib.isString value && builtins.match "[0-9]+" value != null
+      then lib.toIntBase10 value
+      else value;
+  in
+    if address != null && lib.isInt port && port > 0 && port <= 65535
+    then {
+      inherit address port;
+      path = "/stats/prometheus";
+      interval = "15s";
+    }
+    else null;
+  writeMetrics = collecting && metricsEndpoint == null;
+  metricsDirectory = "${unit}-metrics";
+  metricsFile = "/run/${metricsDirectory}/envoy.prom";
   # The reload targets of the secrets Envoy uses.
   targets = lib.unique (map (secret: secret.reloadTarget) (references ++ lib.optional (cfg.caSecret != null) cfg.caSecret));
   kind = secret:
@@ -1186,7 +1212,7 @@ top: {
 in {
   _class = "service";
   key = toString ./service-module.nix;
-  imports = [top.self.modules.service.envoy-gateways top.self.modules.service.coraza (lib.modules.importApply ./forward-proxy.nix top) (lib.modules.importApply ./mesh-tls.nix top)];
+  imports = [top.self.modules.service.envoy-gateways top.self.modules.service.coraza top.self.modules.service.telemetry (lib.modules.importApply ./forward-proxy.nix top) (lib.modules.importApply ./mesh-tls.nix top)];
 
   options.idr.envoy = mkOption {
     description = ''
@@ -1281,16 +1307,6 @@ in {
             default = 80;
             description = "Port of the `http` listener, which the mesh publishes.";
           };
-        };
-        metrics.textfileDirectory = mkOption {
-          type = types.nullOr types.str;
-          default = null;
-          example = "/var/lib/node-exporter-textfile";
-          description = ''
-            node-exporter's textfile directory, to keep Envoy's statistics in:
-            every 15 seconds as `idr-envoy-<service>.prom`, each series labelled
-            with `service`.
-          '';
         };
         meshClusters = mkOption {
           type = types.attrsOf (types.submodule {
@@ -1506,7 +1522,7 @@ in {
             };
           };
         }
-        // lib.optionalAttrs (cfg.metrics.textfileDirectory != null) {
+        // lib.optionalAttrs writeMetrics {
           metrics = {
             wantedBy = ["timers.target"];
             timerConfig = {
@@ -1568,8 +1584,8 @@ in {
             (bootstrap.admin.allow_paths or [])
             == []
             || lib.all (request: lib.any (allows request) bootstrap.admin.allow_paths)
-            (["/server_info" "/stats?format=json&filter=(version_text|update_rejected|listener_create_failure|warming_clusters|total_listeners_warming)$" "/config_dump"] ++ lib.optional (cfg.drainOnStop > 0) "/healthcheck/fail" ++ lib.optional (cfg.metrics.textfileDirectory != null) "/stats/prometheus");
-          message = "idr.envoy.admin.allow_paths must allow /server_info, /config_dump, /stats with a query, as {prefix = \"/stats\";} does, unless drainOnStop is 0, /healthcheck/fail, and with metrics, /stats/prometheus.";
+            (["/server_info" "/stats?format=json&filter=(version_text|update_rejected|listener_create_failure|warming_clusters|total_listeners_warming)$" "/config_dump"] ++ lib.optional (cfg.drainOnStop > 0) "/healthcheck/fail" ++ lib.optional collecting "/stats/prometheus");
+          message = "idr.envoy.admin.allow_paths must allow /server_info, /config_dump, /stats with a query, as {prefix = \"/stats\";} does, unless drainOnStop is 0, /healthcheck/fail, and on a machine that collects telemetry, /stats/prometheus.";
         }
         {
           # Deployments tell each route table's and secret's state apart by
@@ -1618,8 +1634,8 @@ in {
           message = "idr.envoy.caSecret needs idr's systemd NixOS module, for the daily renewal of its certificates.";
         }
         {
-          assertion = cfg.metrics.textfileDirectory == null || options ? systemd.timers;
-          message = "idr.envoy.metrics needs idr's systemd NixOS module, for the timer that writes them.";
+          assertion = !writeMetrics || options ? systemd.timers;
+          message = "idr.envoy on a machine that collects telemetry needs idr's systemd NixOS module, for the timer that writes Envoy's statistics.";
         }
       ];
 
@@ -1744,16 +1760,32 @@ in {
             };
           };
         }
-        // lib.optionalAttrs (cfg.metrics.textfileDirectory != null) {
+        // lib.optionalAttrs writeMetrics {
           metrics = {
-            description = "Envoy's statistics of ${unit} for node-exporter";
+            description = "Envoy's statistics of ${unit} for the telemetry collector";
             environment.IDR_ENVOY_RUNTIME = runtime;
             serviceConfig = {
               Type = "oneshot";
               ExecStart = "${supervisor} metrics ${metricsFile} ${unit} /run/idr-mesh-netns/${unit}/namespace";
+              RuntimeDirectory = metricsDirectory;
+              RuntimeDirectoryMode = "0700";
+              # Kept between runs, which a oneshot's runtime directory is not;
+              # a run while Envoy does not run removes the file. Envoy's own
+              # unit does not, so that a collector that comes or goes does not
+              # change it and restart Envoy.
+              RuntimeDirectoryPreserve = "yes";
+              # Keeps systemd's start and finish lines of every run out of the
+              # service's log; the program's own output stays above the filter.
+              LogLevelMax = "notice";
+              SyslogLevel = "notice";
             };
           };
         };
+      idr.telemetry.metrics.envoy = {
+        format = "prometheus";
+        tcp = metricsEndpoint;
+        file = lib.mkIf (metricsEndpoint == null) metricsFile;
+      };
       # Starts and reloads wait until Envoy has applied the configuration,
       # which its admin interface tells.
       idr.envoy.admin.address = lib.mkDefault {pipe.path = "${runtime}/admin";};
@@ -1827,8 +1859,7 @@ in {
           ExecStartPost = ["${supervisor} started" (report startDirectory)];
           ExecReload = ["+${directory}/coraza-load reload"] ++ rootSteps directory ++ ["${supervisor} reload ${directory}" (report directory)];
           ExecStop = lib.mkIf (cfg.drainOnStop > 0) "${supervisor} stop ${toString cfg.drainOnStop}";
-          # A stopped or removed Envoy leaves no statistics behind.
-          ExecStopPost = "-+${lib.getExe' pkgs.coreutils "rm"} --force ${startDirectory}" + lib.optionalString (cfg.metrics.textfileDirectory != null) " ${metricsFile}";
+          ExecStopPost = "-+${lib.getExe' pkgs.coreutils "rm"} --force ${startDirectory}";
           TimeoutStopSec = lib.max 90 (cfg.drainOnStop + 30);
           AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
           CapabilityBoundingSet = ["CAP_NET_BIND_SERVICE"];

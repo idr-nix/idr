@@ -443,8 +443,11 @@ deployment, once every node runs with `oidc`.
 
 ### Monitoring
 
-Set `metricsListen` for Prometheus metrics, and `metricsTextfile` for
-node-exporter, as with the mesh's [metrics](../mesh/README.md#monitoring).
+Set `idr.nix-grpc-store.metricsListen = "127.0.0.1:9464";` on the service.
+The [telemetry collector](../telemetry/README.md) scrapes `/metrics` every
+15 seconds for an IP address or `localhost`. Remove `metricsTextfile` from
+existing configurations. The `worker` label on `nix_grpc_build_info` is
+the persistent mesh instance name unless you set `workerName`.
 
 A node that loses the lead can report old `nix_grpc_sched` values until
 its clients and builders leave. nix-grpc-store's

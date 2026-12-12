@@ -1,0 +1,187 @@
+## Mimir
+
+Run [Grafana Mimir](https://grafana.com/oss/mimir/) on the
+[IDR service mesh](../mesh/README.md) to store metrics from
+[collectors](../alloy/README.md) and serve queries from Grafana.
+
+### Three replicas on object storage
+
+Give all three replicas the same mesh ID, peer PSK and storage settings.
+Prepare the [Ceph cluster and its RADOS gateway](../ceph/README.md#rados-gateways),
+then declare an S3 user and bucket for Mimir. The cluster creates the bucket
+through the RADOS gateway.
+
+```nix
+# nix/role/storage/nixos-module.nix, in the Ceph role's config
+system.services.ceph.idr.ceph.cluster.rgw = {
+  endpoint = "http://b2b2b2b2b2b2.mesh";
+  users.mimir.keys.MIMIRMETRICS000001 = {sopsFile = ./mimir-s3.enc.json; key = "secret";};
+  buckets.mimir-blocks.owner = "mimir";
+};
+```
+
+Add Mimir as a peer of the RADOS gateway's service.
+
+```nix
+# nix/role/gateway/nixos-module.nix, in the RADOS gateway role's config
+system.services.s3 = {config, ...}: {
+  idr.mesh.peers.cccccccccccc = {
+    psk = {sopsFile = ./mimir-peer.enc.json; key = "psk";};
+    inbound = [{proto = "tcp"; inherit (config.idr.ceph-rgw) port;}];
+  };
+};
+```
+
+In the metrics role, import the RADOS gateway's peer module and use the S3
+key source that Ceph declares. `gateway.id` gives Mimir its
+[gateway for the collectors](#settings-and-access).
+
+```nix
+# nix/role/metrics/nixos-module.nix
+top: {config, lib, ...}: let
+  roleName = "metrics-${(lib.importJSON ./meta.json).id}";
+  cfg = config.idr.roles.${roleName};
+  machines = top.self.nixosConfigurations;
+  s3 = machines.gateway-a.config.system.services.s3;
+  rgw = machines.storage-a.config.system.services.ceph.idr.ceph.cluster.rgw;
+  meshId = "cccccccccccc";
+  mimirGatewayId = "cccccccccccd";
+  accessKey = "MIMIRMETRICS000001";
+in {
+  key = toString ./nixos-module.nix;
+  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the metrics store role";
+
+  config = lib.mkIf cfg.enable {
+    system.services.mimir = {
+      imports =
+        [
+          top.inputs.idr.modules.service.mimir
+          s3.idr.mesh.peers.${meshId}.module
+        ]
+        ++ top.idr-lib.alloy.sinkModules {service = "alloy"; sink = "metrics"; id = mimirGatewayId;} machines;
+      idr.mesh.id = meshId;
+      idr.dataDir = "/p1/mimir";
+      idr.dataDirMount = true;
+      idr.mimir = {
+        gateway.id = mimirGatewayId;
+        replicas = {
+          enable = true;
+          psk = {sopsFile = ./replicas.enc.json; key = "psk";};
+        };
+        settings = {
+          common.storage = {
+            backend = "s3";
+            s3 = {
+              endpoint = "${s3.idr.mesh.id}.mesh:${toString s3.idr.ceph-rgw.port}";
+              insecure = true;
+              access_key_id = accessKey;
+              secret_access_key = top.idr-lib.secretSourceOf rgw.users.mimir.keys.${accessKey};
+            };
+          };
+          blocks_storage.s3.bucket_name = "mimir-blocks";
+          limits.compactor_blocks_retention_period = "90d";
+        };
+      };
+    };
+
+    disko.devices.zpool.p1.datasets.mimir.type = "zfs_fs";
+  };
+}
+```
+
+Enable `idr.roles."metrics-<id>".enable` on each of the three machines.
+Each keeps its write-ahead log and recent blocks in its own `/p1/mimir/data`.
+Without [persistent service state](../systemd/README.md#data-directories-of-modular-services),
+a reboot discards that local data. Mimir keeps uploaded blocks until
+`limits.compactor_blocks_retention_period` expires them.
+Moving an existing filesystem-backed instance to object storage requires
+migrating its blocks before switching the backend.
+
+Collectors declare a sink named `metrics` with `kind = "mimir"` and the
+mesh ID of Mimir's gateway. `sinkModules` imports the sink module of each
+collector. Each sink module grants that collector access, and brings its
+buffer and its alert rules. It also makes the Mimir role evaluate that
+collector's machine.
+
+For evaluation, import the service with a mesh ID and omit `replicas` and
+the object storage settings. A single instance keeps its data on its
+local filesystem.
+
+### Settings and access
+
+Use [Mimir's configuration fields](https://github.com/grafana/mimir/blob/mimir-3.2.6/docs/sources/mimir/configure/configuration-parameters/index.md)
+under `idr.mimir.settings`. Give a key such as `secret_access_key` a
+[secret reference or source](../secrets/README.md#secrets-in-module-options).
+
+Mimir serves its API on port 8080 by default, without authentication. A peer
+that reaches the API can query and administer every tenant. Give Grafana
+access through a [query gateway](../grafana/README.md#data-sources).
+
+The collectors reach only Mimir's gateway, the sub-service `gateway` on each
+replica's machine. The gateway takes only remote writes. It listens on one
+port for each tenant and accepts writes to that port's tenant. The sinks
+of one tenant use one port. One tenant can keep the default port
+8080. Each other tenant needs a port of its own, set in its sinks' `port`.
+
+A collector writes to the tenant `anonymous` unless its sink names another
+tenant. Mimir stores any number of series per tenant by default. Set
+`limits.max_global_series_per_user` to limit them. Mimir accepts samples as
+old as the largest collector buffer plus 30 minutes, measured from the
+tenant's newest sample.
+
+### Rules and alerts
+
+Every replica loads the same rules and the ruler ring assigns each group to
+one replica. Sources' rules arrive through the collectors in the tenant of
+each sink that receives their metrics. Add your own groups under a namespace
+of your choice.
+
+```nix
+# nix/role/metrics/nixos-module.nix, in the role's config
+system.services.mimir.idr.mimir = {
+  alertmanager = {
+    id = "a1e100000001";
+    psk = {sopsFile = ./alerting-psk.enc.json; key = "mimir";};
+  };
+  rules.anonymous.operations.disks.rules = [{
+    alert = "DiskAlmostFull";
+    expr = "node_filesystem_avail_bytes / node_filesystem_size_bytes < 0.05";
+    for = "15m";
+    labels.severity = "page";
+  }];
+};
+```
+
+Each [Alertmanager](../alertmanager/README.md) replica imports
+`top.self.nixosConfigurations.metrics-1.config.system.services.mimir.idr.mimir.alertmanager.module`.
+Mimir discovers every ready instance of the Alertmanager service and sends
+each alert to all of them.
+
+To manage rules through Mimir's API, give `settings.ruler_storage` its own
+bucket, such as `{backend = "s3"; s3.bucket_name = "mimir-rules";}` with the
+common S3 settings above. Declare that bucket in Ceph too. Set
+`idr.mimir.rules = lib.mkForce {}` if collectors contribute deployment-managed
+rules. The ruler reads rules from one backend.
+
+### Deployments and monitoring
+
+A change to the package, settings or their secrets restarts replicas one at
+a time. Mesh DNS publishes ready replicas. With the default replication
+factor of three, writes need two ingesters in the same ring. After a full
+cluster start, allow a few seconds for the ready replicas to discover one
+another. A rules-only deployment takes effect at the ruler's next poll, by
+default within a minute. Allow for queued mesh turns and write-ahead log
+replay in the machine's
+[`activationTimeout`](../../docs/deployment.md#connection-settings-and-timeouts).
+
+To rotate a Ceph S3 key:
+
+1. Deploy a second access key for the same user.
+2. Deploy the replicas with that key.
+3. Remove the old key after all replicas use the new one.
+
+`systemctl status mimir.service` and its journal show the instance's
+state. Inside the workload, `http://[::1]:8080/ready` shows readiness.
+The module declares `/metrics` on the same port through
+[`idr.telemetry`](../telemetry/README.md). The telemetry proxy allows
+only the scrape on that port.

@@ -132,6 +132,29 @@ in
   # One broker role, independent of the machine's host name.
   assert unitText second "rabbitmq" == unitText one "rabbitmq";
   assert unitText second "rabbitmq-definitions" == unitText one "rabbitmq-definitions";
+  assert let
+    metrics = settings:
+      (single {
+        idr.rabbitmq = {
+          plugins = ["rabbitmq_prometheus"];
+          inherit settings;
+        };
+      }).system.services.rabbitmq.idr.telemetry.metrics;
+    custom =
+      (metrics {
+        "prometheus.tcp.ip" = "::";
+        "prometheus.tcp.port" = "15693";
+        "prometheus.path" = "/stats";
+      }).rabbitmq.tcp;
+  in
+    service.idr.telemetry.metrics
+    == {}
+    && (metrics {}).rabbitmq.tcp.port == 15692
+    && custom.address == "::1"
+    && custom.port == 15693
+    && custom.path == "/stats"
+    && metrics {"prometheus.tcp.listener" = "none";} == {}
+    && metrics {"prometheus.authentication.enabled" = true;} == {};
   # The definitions: typed vhosts and clients merged into upstream's lists,
   # entries of the same identity merged. A client's permissions declare their
   # vhost.

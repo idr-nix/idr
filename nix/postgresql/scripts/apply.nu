@@ -84,9 +84,8 @@ def apply-objects [objects: record, passwords: record, changed: bool] {
   } | collect | all { $in }
 }
 
-# Patroni's metrics, the loops' and the archive's, written at once.
+# Metrics of the apply loop and WAL archiving on this member.
 def write-metrics [member: record, status: record, failing: bool] {
-  let patroni = try { http get --raw --max-time 5sec $"($member.api)/metrics" | lines } catch { [] }
   let archive = if $status.role? == "primary" {
     let result = ^psql --no-psqlrc --quiet --tuples-only --no-align --command "SELECT coalesce(last_failed_time > coalesce(last_archived_time, '-infinity'), false)::int FROM pg_stat_archiver" | complete
     if $result.exit_code == 0 {
@@ -97,13 +96,12 @@ def write-metrics [member: record, status: record, failing: bool] {
       ]
     } else { [] }
   } else { [] }
-  let backup = try { open --raw $member.backup.metrics | lines } catch { [] }
   let lines = [
     "# HELP idr_postgresql_apply_failing 1 when the member's last attempt to apply the dynamic configuration, roles or databases failed."
     "# TYPE idr_postgresql_apply_failing gauge"
     $"idr_postgresql_apply_failing ($failing | into int)"
   ]
   let temporary = $"($member.metrics).tmp"
-  $patroni | append $lines | append $archive | append $backup | str join "\n" | $in + "\n" | save --force $temporary
+  $lines | append $archive | str join "\n" | $in + "\n" | save --force $temporary
   mv --force $temporary $member.metrics
 }

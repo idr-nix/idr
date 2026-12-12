@@ -15,6 +15,19 @@ top: {lib, ...}: {
     ./checks/transport.nix
   ];
 
+  idr.reminders.mesh-readiness-legacy-reports = {
+    description = ''
+      Remove the Legacy writer of readiness reports from
+      nix/haskell/idr-common/src/IDR/Common/Readiness.hs, which reads a
+      report that the workload's user owns, once the deployments of every
+      project have restarted their health-checked workloads with a launcher
+      that writes through OpenFile=. Until those restart, their launchers
+      write into the workload's own runtime directory.
+    '';
+    lastReviewedAt = 1796947200; # 2026-12-11 UTC
+    reviewIntervalSec = 182 * 24 * 60 * 60;
+  };
+
   flake.modules = {
     nixos.mesh = lib.modules.importApply ./nixos-module.nix top;
     service.mesh = lib.modules.importApply ./service-module.nix top;
@@ -29,6 +42,7 @@ top: {lib, ...}: {
       packages = {
         idr-mesh = pkgs.callPackage ./. {};
         idr-mesh-ca = pkgs.callPackage ./ca {};
+        idr-mesh-declaration = pkgs.callPackage ./declaration {};
         idr-mesh-readiness = pkgs.callPackage ./readiness {};
       };
     };

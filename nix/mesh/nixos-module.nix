@@ -8,6 +8,11 @@ top: {
   cfg = config.idr.mesh;
   port = types.ints.between 1 65535;
   ipv6Prefix = types.strMatching "fd[0-9a-f]{2}(:[0-9a-f]{4}){2}";
+  inherit (import ./paths.nix {inherit lib;}) identity shared;
+  value = name: service: declaration: "${shared name service}/values/${service.id}/${declaration}.json";
+  # The instance's declarations, which the workload sees as
+  # /run/idr-mesh/declarations.
+  given = name: "/run/idr-mesh-declarations/${name}";
   meshPackage = pkgs.callPackage ./. {};
   meshExe = lib.getExe meshPackage;
   # A package-only switch must not tear down resources held by active oneshots.
@@ -48,7 +53,7 @@ top: {
       ${name} = {
         dataDir = service.idr.dataDir or null;
         stateDirectory = service.idr.stateDirectory or null;
-        inherit (service.idr.mesh) id instanceName initialInstance restartOnAddressChange restartUnitsOnAddressChange etcd peers publish internet firewall nftables shared reloadOnShared ipv4Placeholder units weight leases metricsFile tls healthChecks rolling;
+        inherit (service.idr.mesh) id instanceName initialInstance restartOnAddressChange restartUnitsOnAddressChange etcd peers publish internet firewall nftables shared reloadOnShared ipv4Placeholder units weight leases tls declarations healthChecks healthChecked rolling;
         singleton = service.idr.mesh.singleton or {enable = false;};
       };
     }
@@ -69,7 +74,8 @@ top: {
     if lib.length found == 1
     then lib.head found
     else null;
-  # Gives each mesh service, sub-services too, the prefix of its cluster.
+  # Gives each mesh service, sub-services too, its cluster and the cluster's
+  # prefix.
   prefixModule = {
     config,
     options,
@@ -82,27 +88,30 @@ top: {
       });
     };
     config = lib.optionalAttrs (options ? idr.mesh.ipv6Prefix) {
+      idr.mesh.cluster = clusterOf config.idr.mesh;
       idr.mesh.ipv6Prefix = prefixOf (clusterOf config.idr.mesh);
     };
   };
   # Peers in the service's own cluster are reached over WireGuard, `peers`
-  # here, and those in other clusters over links on this machine, `links`.
+  # here, and those in other clusters or declared with `link` over links on
+  # this machine, `links`.
   meshServices = lib.mapAttrs (name: declared: let
     cluster = clusterOf declared;
     peerCluster = peer:
       if peer.etcd != null
       then peer.etcd
       else cluster;
-    peers = lib.filterAttrs (_: peer: peerCluster peer == cluster) declared.peers;
+    linked = peer: peer.link || peerCluster peer != cluster;
+    peers = lib.filterAttrs (_: peer: !(linked peer)) declared.peers;
     links = lib.mapAttrs (id: peer: {
       cluster = peerCluster peer;
       workload = localService id (peerCluster peer);
-      inherit (peer) names routes trust shared inbound;
+      inherit (peer) names routes trust shared inbound psk;
       # Of the routes, this service forwards its own peers for the linked
       # workload, and reaches the others through it.
       forwards = lib.filter (route: peers ? ${route}) peer.routes;
       reaches = lib.filter (route: !(peers ? ${route})) peer.routes;
-    }) (lib.filterAttrs (_: peer: peerCluster peer != cluster) declared.peers);
+    }) (lib.filterAttrs (_: linked) declared.peers);
     psks = lib.mapAttrs (_: peer: peer.psk) (lib.filterAttrs (_: peer: peer.psk != null) peers);
   in
     declared
@@ -154,11 +163,15 @@ in {
     (importApply ./publish.nix {inherit setupExe reloadStep meshServices;})
     (importApply ./firewall.nix {inherit setupExe meshServices;})
     (importApply ./link.nix {inherit setupExe meshServices;})
-    (importApply ./shared.nix {inherit setupExe meshServices;})
-    (importApply ./tls.nix {inherit meshServices;})
+    (importApply ./shared.nix {
+      inherit setupExe meshServices;
+      directory = shared;
+    })
+    (importApply ./tls.nix {inherit meshServices identity shared;})
+    (importApply ./declarations.nix {inherit meshServices identity shared value given;})
     (importApply ./agent.nix {inherit meshExe meshEtcd;})
     (importApply ./psk.nix {inherit meshExe meshServices;})
-    (importApply ./metrics.nix {inherit meshExe meshServices;})
+    (importApply ./telemetry.nix {inherit meshExe meshServices;})
     (importApply ./rolling.nix {inherit setupExe meshServices meshEtcd;})
   ];
 
@@ -297,7 +310,8 @@ in {
     idr.secrets-used =
       lib.attrValues passwords
       ++ lib.concatMap (service:
-        lib.filter (secret: secret != null) ([service.tls.caSecret] ++ lib.mapAttrsToList (_: peer: peer.psk) service.peers))
+        lib.filter (secret: secret != null) ([service.tls.caSecret] ++ lib.mapAttrsToList (_: peer: peer.psk) service.peers)
+        ++ lib.concatMap (declared: declared.secrets) (lib.attrValues service.declarations))
       (lib.attrValues meshServices);
     # The agent and netd read the enabled services from one generation.
     environment.etc."idr-mesh/services.json".text = builtins.toJSON {
@@ -317,6 +331,17 @@ in {
         # Only a unit that defines a reload command is reloaded.
         reload = service.reloadOnShared && toString (config.systemd.services.${name}.serviceConfig.ExecReload or "") != "";
         inherit (service) weight leases;
+        leaseChecks = lib.concatMapAttrs (key: declared:
+          lib.optionalAttrs (declared.lease != null) {
+            ${declared.lease} = [
+              (lib.getExe (pkgs.callPackage ./declaration {}))
+              "check"
+              "${declared.file}"
+              (value name service key)
+              "${given name}/${key}.json"
+            ];
+          })
+        service.declarations;
         singleton =
           if service.singleton.enable
           then {
@@ -327,7 +352,7 @@ in {
               else (import ./singleton-rules.nix {inherit lib;}).hostTable name;
           }
           else null;
-        healthChecked = service.healthChecks != {} || service.rolling.enable;
+        inherit (service) healthChecked;
       }) (lib.filterAttrs (name: _: config.systemd.services.${name}.enable) meshServices);
     };
     assertions = let
@@ -374,11 +399,11 @@ in {
       }
       {
         assertion = lib.all (service: lib.all (peer: peer.psk != null) (lib.attrValues service.peers)) services;
-        message = "Each mesh peer in its service's own cluster needs a psk.";
+        message = "Each mesh peer in its service's own cluster that is not linked needs a psk.";
       }
       {
-        assertion = lib.all (service: lib.all (link: link.trust == [] && link.shared == []) (lib.attrValues service.links)) services;
-        message = "Only a mesh peer in its service's own cluster can be trusted, or have its shared values read.";
+        assertion = lib.all (service: lib.all (link: link.psk == null && link.trust == [] && link.shared == []) (lib.attrValues service.links)) services;
+        message = "A linked mesh peer takes no psk, and cannot be trusted or have its shared values read: only a peer over WireGuard can.";
       }
     ];
   };

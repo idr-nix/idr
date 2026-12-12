@@ -319,11 +319,14 @@ prepare ns = do
 stored :: NS.Workload -> IO (Maybe D.Desired)
 stored = readState desiredVersion . desiredFile
 
--- Keys, namespace, link and port. A namespace recreated without a Down keeps
--- its keys, so it gets its registered address and peers back at once, unless
--- the workload now runs another service.
+-- Keys, namespace, link and port. The workload gets its registered address and
+-- the peers of the last desired state back at once, unless it now runs
+-- another service, so that its DNS view answers before it starts. A namespace
+-- recreated after a Down has new keys, which the peers install once the agent
+-- registered them; WireGuard repeats its handshake until then.
 up :: (Server es) => NS.Workload -> Eff es ()
 up ns = do
+  liftIO (Shared.stale (NS.serviceName ns))
   liftIO (keys (keysDirectory ns) >> Netns.create ns (keysDirectory ns </> "private-key"))
   Config {firstPort, lastPort} <- asks config
   lock <- asks ports
@@ -360,17 +363,19 @@ migrateTransport ns = do
 
 -- The next Up creates new keys. A peer that initiates then sees a new key and
 -- starts a fresh handshake, instead of keeping a session with the removed link
--- until its next rekey. The stored desired state and the PSK report belong to
--- the removed key, so the next Up waits for the agent's desired state.
+-- until its next rekey. The PSK report belongs to the removed key. The stored
+-- desired state stays for the next Up, whose agreed PSKs the agent's next
+-- desired state corrects where the new key changes them.
 down :: (Server es) => NS.Workload -> Eff es ()
 down ns = do
   closed <- liftIO (Common.trySync (Singleton.withdraw ns))
   either (logLine . ("Closing singleton during namespace removal: " ++) . describe) pure closed
   liftIO $ do
     removeIfExists (statusFile (NS.serviceName ns))
+    Shared.stale (NS.serviceName ns)
     Netns.remove ns
     removePathForcibly (keysDirectory ns)
-    mapM_ removeIfExists [desiredFile ns, Apply.pskStatus (paths ns), reportsFile ns]
+    mapM_ removeIfExists [Apply.pskStatus (paths ns), reportsFile ns]
   -- Its linked workloads no longer resolve the services it forwarded.
   cleared <- trySync . liftIO $ do
     configured <- optionalFile (readJson (Apply.settings (paths ns)))
@@ -437,7 +442,11 @@ deliverValues n ns delivery = do
   unless (any (> n) before) . liftIO $ do
     service <- inventoryEntry ns
     prepare ns
-    due <- Shared.deliver name service delivery
+    -- Fresh only for the namespace that now runs: a convergence that served
+    -- an earlier one, before the agent noticed its new key, delivers its own.
+    current <- readStatus name
+    let fresh = isJust (Sharing.deliveryFresh delivery) && (publicKey <$> current) == Sharing.deliveryFresh delivery
+    due <- Shared.deliver name service delivery fresh
     when due $ Shared.reload name
 
 -- A workload starts: it relies on the certificates that it now trusts. The

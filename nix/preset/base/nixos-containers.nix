@@ -7,6 +7,10 @@ top: moduleArgs @ {
   cfg = config.idr.preset;
   hostSSHKeyPaths = config.sops.age.sshKeyPaths;
   containers = lib.filterAttrs (name: container: container.privateUsers == "no" && !container.privateNetwork) config.containers;
+  journalRoot = "/var/log/idr-containers";
+  journalDirs = lib.mapAttrs (name: _: "${journalRoot}/${name}") config.containers;
+  # Machines may share a host name, not an identifier.
+  machineId = name: builtins.substring 0 32 (builtins.hashString "sha256" "idr.nixos-container:${lib.defaultTo config.networking.hostName (cfg.base.id or null)}:${name}");
 in {
   options.idr.preset.base = {
     reloadContainersWhenPossible = lib.mkOption {
@@ -27,15 +31,26 @@ in {
     }: {
       config = lib.optionalAttrs cfg.base.enable {
         autoStart = lib.mkDefault true;
-        bindMounts = lib.listToAttrs (map (path:
-          lib.nameValuePair "${path}${lib.optionalString (moduleArgs.config.containers.${name}.privateUsers != "no") ":idmap"}" {
-            isReadOnly = true;
-            hostPath = path;
-          })
-        hostSSHKeyPaths);
+        bindMounts = let
+          idmap = lib.optionalString (config.privateUsers != "no") ":idmap";
+        in
+          lib.listToAttrs (map (path:
+            lib.nameValuePair "${path}${idmap}" {
+              isReadOnly = true;
+              hostPath = path;
+            })
+          hostSSHKeyPaths)
+          // {
+            "/var/log/journal${idmap}" = {
+              hostPath = journalDirs.${name};
+              isReadOnly = false;
+            };
+          };
         privateUsers = lib.mkDefault "no";
         specialArgs = {inherit (top) inputs;};
-        extraFlags = ["--link-journal=host"];
+        # nspawn uses the UUID only if the root has no machine ID. The
+        # journal then reuses its directory when the host resets that root.
+        extraFlags = lib.mkBefore ["--link-journal=no" "--uuid=${machineId name}"];
         config = {
           config,
           lib,
@@ -99,6 +114,36 @@ in {
         lib.nameValuePair "container@${name}" {stopIfChanged = false;})
       config.containers;
     }
+
+    (lib.mkIf (journalDirs != {}) {
+      fileSystems.${journalRoot} = {
+        device = journalRoot;
+        fsType = "none";
+        # The collector can read files that the container cannot. A symlink
+        # in a guest-writable directory must not bring those into its stream.
+        options = ["bind" "nosymfollow"];
+      };
+      systemd.tmpfiles.settings.idr-container-journals = lib.mapAttrs' (_: directory:
+        lib.nameValuePair directory {
+          d = {
+            mode = "2755";
+            user = "root";
+            group = "systemd-journal";
+          };
+        })
+      journalDirs;
+    })
+
+    (lib.optionalAttrs (moduleArgs.options ? idr.alloy.containerJournals) {
+      idr.alloy.containerJournals = journalDirs;
+    })
+
+    # A source of each container includes its host unit and process profiles.
+    (lib.optionalAttrs (moduleArgs.options ? idr.telemetry) {
+      idr.telemetry.sources = lib.mapAttrs' (name: _:
+        lib.nameValuePair "container-${name}" {units = ["container@${name}.service"];})
+      config.containers;
+    })
 
     (lib.mkIf cfg.base.reloadContainersWhenPossible {
       systemd.services =

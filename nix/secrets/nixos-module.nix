@@ -260,6 +260,15 @@ in {
     };
   };
   config = lib.mkMerge [
+    (lib.optionalAttrs (options ? idr.telemetry && options ? sops) {
+      # The collector's configuration uses secrets and depends on the list
+      # of sources. Claim these names independently of the secrets in use.
+      idr.telemetry.sources.idr-secrets = {
+        units =
+          ["idr-secrets.service" "idr-secrets-notify.service"]
+          ++ lib.optional config.sops.useSystemdActivation "sops-install-secrets.service";
+      };
+    })
     {
       systemd.tmpfiles.rules = lib.optional (sources == {}) "R /run/idr-secrets - - - -";
 

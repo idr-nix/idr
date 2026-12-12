@@ -514,48 +514,17 @@ banned IPs. After a deployment, `kamailio.generations` shows which Kamailio
 process is current and which are still draining. `version` is the version of
 the file's format, 1 now.
 
-When `idr.mesh.metrics.textfileDirectory` is set, the mesh copies the gateway’s
-Prometheus metrics into that directory as `idr-service-<unit>.prom`. For
-`system.services.gateway` on `gateway-1`, the file is `idr-service-gateway.prom` and
-each series has the label `gateway="gateway"`. See
-[mesh monitoring](../mesh/README.md#monitoring) for the node exporter configuration.
+The gateway writes its Prometheus metrics to `/run/idr-sip-<unit>/metrics.prom`.
+On a machine with a [telemetry collector](../telemetry/README.md), these are
+metrics of the service’s source. For `system.services.gateway` on `gateway-1`,
+each series has the labels `gateway="gateway"`, `source="gateway"` and
+`machine="gateway-1"`.
 
-Use the following expressions in Prometheus alerting rules. For example, set
-`for: 5m` to fire an alert only after its condition has held for five minutes.
-
-- `idr_sip_up == 0` means the current Kamailio process failed its local
-  status check.
-- `time() - idr_sip_status_time_seconds > 120` means the latest gateway status
-  is more than two minutes old.
-- `absent(idr_sip_up{instance="<instance>", gateway="gateway"})` detects a missing
-  series for the example `gateway` service. Replace `<instance>` with the node
-  exporter target’s `instance` label.
-- `idr_sip_instances_healthy == 0` means this gateway instance sees no healthy
-  instance of the application identified by the `application` label. New
-  calls to that application through this gateway receive `503 Service Unavailable`.
-- `max by (gateway, account, registrar) (idr_sip_registration_registered) == 0`
-  means no reporting replica has an accepted registration for that account at
-  that registrar. A registration on any one replica is sufficient.
-- `idr_sip_trunk_servers_down > 0` means this gateway instance has marked at
-  least one of the trunk’s DNS SRV targets down after unanswered SIP
-  `OPTIONS` probes. New outbound calls skip those targets unless all are
-  marked down, in which case the gateway tries them in turn.
-- `idr_sip_kamailio_up == 0` means a Kamailio process failed the
-  supervisor’s status check. Use the `slot` and `state` labels to identify
-  the affected process and see whether it is current or draining.
-- `idr_sip_kamailio_shared_memory_used_bytes / idr_sip_kamailio_shared_memory_bytes > 0.8`
-  means a Kamailio process is using more than 80% of its shared memory.
-  Check whether usage continues to rise. If the current process exhausts
-  shared memory and starts failing calls, restart the gateway service.
-- `idr_sip_records_oldest_seconds{upload="true"} > 3600` means at least one
-  file has remained on the gateway for more than an hour since it became
-  eligible for upload. The `kind` label identifies whether it is a CDR
-  file, packet capture, or audio recording.
-- `time() - idr_sip_records_deleted_time_seconds < 3600 or
-  increase(idr_sip_records_deleted_total[1h]) > 0` means the gateway deleted
-  completed files in the past hour to maintain `idr.sip.gateway.keepFree`. Some
-  files may have been deleted before they were uploaded. Check the gateway
-  service log for their paths.
+The `idr-sip` alert group includes two alerts for records. When
+`IdrSipRecordsWaiting` fires, the `kind` label identifies the CDRs, captures
+or recordings waiting for upload. `IdrSipRecordsDeleted` reports deletions
+to maintain `keepFree`. Check the gateway journal for the paths of files
+that may have been deleted before upload.
 
 ### Deployments
 

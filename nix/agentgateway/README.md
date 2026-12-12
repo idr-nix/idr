@@ -279,9 +279,7 @@ IDR provides five options under `idr.agentgateway-server`.
 | `threadPerCore` | `true` | Run a thread with its own listeners on each core. Only this mode lets a new process start beside the serving one. |
 
 Set `config.statsAddr` to an address with a port, or to `"off"` to disable
-Prometheus metrics. The default is `"[::]:15020"`. A mesh peer can scrape
-`http://<mesh id>.mesh:15020/metrics` at that address when its entry on the
-gateway lists the port in `inbound`.
+[Prometheus metrics](#monitoring). The default is `"[::]:15020"`.
 
 For SQLite, set `config.database.url` to a database file under the gateway's
 state directory, `/var/lib/idr-agentgateway-<service>`. Set `idr.dataDir` to a
@@ -529,27 +527,10 @@ IDR applies changes without stopping the service.
 
 ### Monitoring
 
-A Prometheus that is a mesh peer of the gateway scrapes
-`http://<mesh id>.mesh:15020/metrics`, or the address in `config.statsAddr`,
-when its entry on the gateway lists that port in `inbound`, as in
-`idr.mesh.peers."<Prometheus's mesh ID>".inbound = [{proto = "tcp"; port = 15020;}]`.
-The statistics are those of the process that serves, also while a new one
-takes over.
-
-Alert when, for five minutes:
-
-- `agentgateway_config_synchronized == 0`: agentgateway refused the
-  configuration or a file that it reads, and serves the previous one; its
-  journal says why.
-
-The [mesh's metrics](../mesh/README.md#monitoring) cover the service itself.
-Of its alerts, these tell about a gateway:
-
-- `idr_mesh_reload_failed == 1`: the last deployment or secret change was not
-  applied, and the gateway serves the previous configuration.
-- `idr_mesh_workload_active == 0`: the gateway does not run.
-- `increase(idr_mesh_workload_restarts_total[15m]) > 0`: systemd restarted the
-  gateway, as after its last process exited.
+A [telemetry collector](../telemetry/README.md) on the machine reads the metrics at
+`config.statsAddr`, unless that has a host name other than `localhost`. The
+statistics are those of the process that serves, also while a new one takes
+over.
 
 agentgateway logs to the journal under the identifier `agentgateway`, and its
 supervisor under the service's unit.

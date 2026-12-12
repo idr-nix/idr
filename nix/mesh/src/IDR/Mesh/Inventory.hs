@@ -49,6 +49,7 @@ data Service = Service
     reload :: Bool,
     weight :: Int,
     leases :: [Text],
+    leaseChecks :: Map Text [String],
     singleton :: Maybe Singleton,
     healthChecked :: Bool,
     instanceName :: Maybe InstanceName,
@@ -71,6 +72,7 @@ instance FromJSON Service where
       <*> o .:? "reload" .!= False
       <*> o .:? "weight" .!= 1
       <*> o .:? "leases" .!= []
+      <*> o .:? "leaseChecks" .!= Map.empty
       <*> o .:? "singleton"
       <*> o .:? "healthChecked" .!= False
       <*> o .:? "instanceName"

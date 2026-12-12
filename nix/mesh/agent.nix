@@ -26,8 +26,9 @@ in {
             group = "root";
             mode = "0700";
           })
-          # And the keys of the certificate authorities that services hold.
-          (private ++ ["/var/lib/idr-mesh-ca" "/var/lib/idr-mesh-names"]);
+          # And the keys of the certificate authorities that services hold,
+          # instance names and when each instance first saw its declarations.
+          (private ++ ["/var/lib/idr-mesh-ca" "/var/lib/idr-mesh-names" "/var/lib/idr-mesh-declarations"]);
       };
     })
     {

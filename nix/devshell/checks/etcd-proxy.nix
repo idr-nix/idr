@@ -10,6 +10,8 @@ top: {lib, ...}: {
         sopsFile = ./fixtures/etcd/authority-replaced.enc.json;
       };
     };
+    # Members and proxies write metrics only on a machine with a collector.
+    collector = lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;};
   in {
     checks.etcd-proxy = pkgs.testers.runNixOSTest {
       imports = [
@@ -20,8 +22,7 @@ top: {lib, ...}: {
       ];
       name = "etcd-proxy";
       nodes.alpha = {
-        idr.etcd.metrics.textfileDirectory = "/run/etcd-test-metrics";
-        systemd.tmpfiles.rules = ["d /run/etcd-test-metrics 0755 root root -"];
+        imports = [collector ../../etcd/checks/alert-tests.nix];
         idr.etcd.clusters.main.instances.alpha.settings.auth-token-ttl = 15;
         specialisation = {inherit replaced;};
       };
@@ -34,9 +35,8 @@ top: {lib, ...}: {
         specialisation = {inherit replaced;};
       };
       nodes.proxy = {
+        imports = [collector ../../etcd/checks/alert-tests.nix];
         environment.systemPackages = [pkgs.openssl];
-        idr.etcd.metrics.textfileDirectory = "/run/etcd-test-metrics";
-        systemd.tmpfiles.rules = ["d /run/etcd-test-metrics 0755 root root -"];
         specialisation.replaced.configuration.idr.etcd.proxy.application.caCert = lib.mkForce replacedTrust;
         idr.etcd.proxy.application = {
           endpoints = [
@@ -108,7 +108,7 @@ top: {lib, ...}: {
             served = "openssl s_client -connect etcd-alpha.example.test:2379 </dev/null 2>/dev/null | openssl x509 -noout -checkend {}"
             proxy.succeed(served.format(6 * 86400))
             proxy.fail(served.format(8 * 86400))
-            expiry = float(alpha.succeed("grep -oP 'idr_etcd_certificate_expiry_seconds\\{member=\"main@alpha\"\\} \\K[0-9]+' '/run/etcd-test-metrics/idr-etcd-tls-main@alpha.prom'"))
+            expiry = float(alpha.succeed("grep -oP 'idr_etcd_certificate_expiry_seconds\\{member=\"main@alpha\"\\} \\K[0-9]+' '/var/lib/idr-etcd-tls/main@alpha.prom'"))
             assert 6 * 86400 < expiry - time.time() < 8 * 86400, expiry
 
             # Two members first: clients that trust the replaced authority
@@ -119,7 +119,7 @@ top: {lib, ...}: {
             proxy.fail(health(second))
             # The client says through how many replacements it accepts them.
             proxy.succeed(settle)
-            assert 'idr_etcd_trust_cross_certificates{client="idr-etcd-proxy-application.service"} 1' in proxy.succeed("cat /run/etcd-test-metrics/idr-etcd-trust-application.prom")
+            assert 'idr_etcd_trust_cross_certificates{client="idr-etcd-proxy-application.service"} 1' in proxy.succeed("cat /run/idr-etcd-trust-proxy-application/metrics.prom")
             proxy.succeed(read)
 
             # Then the client, which goes on trusting what the third member
@@ -129,7 +129,7 @@ top: {lib, ...}: {
             proxy.succeed(f"test -s {remembered}", settle, f"test -s {remembered}")
             # It says so: one authority remembered, and none needed between
             # it and what a member serves.
-            metrics = proxy.succeed("cat /run/etcd-test-metrics/idr-etcd-trust-application.prom")
+            metrics = proxy.succeed("cat /run/idr-etcd-trust-proxy-application/metrics.prom")
             assert 'idr_etcd_trust_remembered{client="idr-etcd-proxy-application.service"} 1' in metrics, metrics
             assert 'idr_etcd_trust_cross_certificates{client="idr-etcd-proxy-application.service"} 0' in metrics, metrics
             assert 'idr_etcd_trust_refused_endpoints{client="idr-etcd-proxy-application.service"} 0' in metrics, metrics

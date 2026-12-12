@@ -6,12 +6,10 @@
 module IDR.Ceph.Apply.Run (run) where
 
 import Control.Monad (forM, forever, unless, when)
-import Crypto.Hash (SHA256 (..), hashWith)
-import Data.Aeson (FromJSON (..), ToJSON (..), eitherDecodeStrict', encode, object, withObject, (.:), (.=))
-import Data.ByteString qualified as BS
-import Data.ByteString.Lazy qualified as BL
+import Data.Aeson (FromJSON (..), eitherDecodeStrict', object, withObject, (.:), (.=))
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (sort)
+import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict qualified as M
 import Data.Maybe (isJust)
 import Data.Text (Text)
@@ -26,8 +24,9 @@ import IDR.Ceph.Types
 import IDR.Common.File (Durability (..), privateFile, readOptionalFile, write)
 import IDR.Common.Log (describe, logLine, trySync)
 import IDR.Common.MeshValue (thisVersion)
-import IDR.Common.Process (limitDescriptors)
+import IDR.Common.Process (ChildStderr (CloseStderr), limitDescriptors, readProcessBytes)
 import IDR.Common.State (encodeState)
+import System.Exit (ExitCode (ExitSuccess))
 
 -- {"version": 1, "held": ..., "until": ...}
 data Lease = Lease Bool Integer
@@ -43,45 +42,16 @@ holdsLease declared = do
     Just (Lease held until') -> held && time < until'
     Nothing -> False
 
--- A declaration with its secrets, and since when a machine has it: the time
--- of the deployment that brought it there.
-data Version = Version {of' :: Text, since :: Integer}
-
-instance FromJSON Version where
-  parseJSON = withObject "declaration" $ \o -> Version <$> o .: "declaration" <*> o .: "since"
-
-instance ToJSON Version where
-  toJSON v = object ["declaration" .= of' v, "since" .= since v]
-
--- This machine's, which it notes when it first sees it.
-ownDeclaration :: Declared -> IO Version
-ownDeclaration declared = do
-  secrets <- BS.readFile (auth declared)
-  noted <- readOptionalFile (record declared)
-  time <- floor <$> getPOSIXTime
-  let mine = declaration declared <> ":" <> T.pack (show (hashWith SHA256 secrets))
-  case noted >>= either (const Nothing) Just . eitherDecodeStrict' of
-    Just known | of' known == mine -> pure known
-    _ -> do
-      let new = Version mine time
-      file <- privateFile (record declared)
-      new <$ write Durable (Just 0o640) file (BL.toStrict (encode new))
-
 -- While a deployment has reached only some of the machines, or one missed
--- it, their declarations differ. The cluster follows the one that came
--- last: every machine with monitors tells the cluster its own when that is
--- later than the cluster's, also while another machine applies, and a
--- machine whose declaration the cluster does not follow applies nothing,
--- and so takes nothing back. Whether the cluster follows this machine's.
-latest :: Declared -> IO Bool
-latest declared = do
-  mine <- ownDeclaration declared
-  noted <- accepted declared
-  case noted >>= either (const Nothing) Just . eitherDecodeStrict' . TE.encodeUtf8 of
-    Just taken
-      | of' taken == of' mine -> pure True
-      | since taken >= since mine -> pure False
-    _ -> True <$ accept declared (TE.decodeUtf8 (BL.toStrict (encode mine)))
+-- it, their declarations differ. The cluster follows the one that came last,
+-- as the mesh tells: a machine with another applies nothing, and so takes
+-- nothing back. Fails with the mesh's answer otherwise.
+following :: Declared -> IO ()
+following declared = do
+  let command :| arguments = check declared
+  (status, answer) <- readProcessBytes CloseStderr command arguments
+  unless (status == ExitSuccess) $
+    fail ("This machine's declaration is not applied: " ++ T.unpack (T.strip (TE.decodeUtf8Lenient answer)))
 
 -- One pass: whether the cluster was as declared, or every step succeeded.
 pass :: Declared -> IO (Bool, Int, [(Text, [Name])])
@@ -92,31 +62,21 @@ pass declared = do
   -- that does not match.
   unless (M.keys (granted secrets) == sort (entityNames declared) && M.map M.keys (rgwKeys secrets) == M.map sort (accessKeys declared) && M.keys (dashboardHashes secrets) == maybe [] (M.keys . dashboardUsers) (dashboard declared) && isJust (systemSecret secrets) == isJust (rgwSite declared >>= systemAccess)) $
     fail "The secrets are not those of the declared entities and users yet"
-  followed <- latest declared
-  unless followed $ fail "The cluster follows a later declaration, from another machine: this machine's is not applied"
+  following declared
   cluster <- observe declared
-  checked <- (floor <$> getPOSIXTime :: IO Integer) >>= newIORef
-  first <- steps checked secrets cluster (plan OfCluster declared secrets cluster)
+  first <- steps secrets cluster (plan OfCluster declared secrets cluster)
   services <- observeServices declared cluster
-  second <- steps checked secrets services (plan OfServices declared secrets services)
+  second <- steps secrets services (plan OfServices declared secrets services)
   -- What a service could not tell is told, once the others had their steps.
   unless (null (unobserved services)) $ fail (unwords (map (++ ";") (unobserved services)))
   pure (and (first ++ second), length first + length second, undeclared declared services)
   where
     -- Each step only while this machine holds the lease: another may have
     -- taken over meanwhile, with a newer declaration.
-    steps checked secrets observed planned = forM planned $ \step -> do
+    steps secrets observed planned = forM planned $ \step -> do
       leader <- holdsLease declared
       unless leader $ fail "The lease went to another machine: the pass ends"
-      -- Only while the cluster still follows this declaration: another
-      -- machine may have told it a later one meanwhile. Asked again before
-      -- what takes access away, and else every ten seconds.
-      time <- floor <$> getPOSIXTime
-      before <- readIORef checked
-      when (destructive step || time - before >= (10 :: Integer)) $ do
-        followed <- latest declared
-        unless followed $ fail "The cluster follows a later declaration, from another machine: the pass ends"
-        writeIORef checked time
+      following declared
       logLine ("Ceph: " ++ describeStep step)
       outcome <- trySync (execute declared secrets observed step)
       either (\failure -> False <$ logLine ("Ceph: " ++ describeStep step ++ ": " ++ describe failure)) (const (pure True)) outcome
@@ -126,20 +86,13 @@ run path = do
   limitDescriptors
   reported <- newIORef []
   failed <- newIORef ""
-  turns <- newIORef (0 :: Int)
   -- How many passes in a row changed something.
   streak <- newIORef (0 :: Int)
   forever $ do
     declared <- readDeclared path
     leader <- holdsLease declared
     if not leader
-      then do
-        -- This machine's declaration is noted when it comes, and told to
-        -- the cluster now and then, when the cluster can be asked.
-        turn <- readIORef turns
-        writeIORef turns ((turn + 1) `mod` 6)
-        _ <- trySync (if turn == 0 then () <$ latest declared else () <$ ownDeclaration declared)
-        pause 5
+      then pause 5
       else do
         outcome <- trySync (pass declared)
         time <- floor <$> getPOSIXTime :: IO Integer

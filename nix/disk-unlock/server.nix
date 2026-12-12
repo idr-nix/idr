@@ -1,6 +1,7 @@
 top: {
   config,
   lib,
+  options,
   pkgs,
   ...
 }: let
@@ -61,15 +62,21 @@ in {
 
   config = lib.mkIf cfg.enable {
     networking.firewall.allowedTCPPorts = lib.mkIf (!physical.enabled) [port];
-    idr.network.physical = lib.mkIf physical.enabled {
-      extraInputRules = physical.uplinkRules "iif" "tcp dport ${toString port} accept";
-      reservedPorts = [
-        {
-          proto = "tcp";
-          inherit port;
-        }
-      ];
-    };
+    idr =
+      {
+        network.physical = lib.mkIf physical.enabled {
+          extraInputRules = physical.uplinkRules "iif" "tcp dport ${toString port} accept";
+          reservedPorts = [
+            {
+              proto = "tcp";
+              inherit port;
+            }
+          ];
+        };
+      }
+      // lib.optionalAttrs (options ? idr.telemetry) {
+        telemetry.sources.idr-disk-unlock.units = ["idr-disk-unlock.socket" "idr-disk-unlock@.service"];
+      };
 
     sops.secrets = lib.mapAttrs' (name: target:
       lib.nameValuePair "idr-disk-unlock-${name}" {

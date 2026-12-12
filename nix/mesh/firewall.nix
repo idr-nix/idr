@@ -17,8 +17,9 @@
     else "${toString port.from}-${toString port.to}";
   # One rule for each port or range: a set would refuse those that overlap.
   allowed = source: map (entry: "ip6 saddr ${range source.prefix source.id} meta l4proto ${entry.proto} ct original proto-dst ${ports entry.port} accept") (lib.unique (map (entry: {inherit (entry) proto port;}) source.inbound));
-  # Peers in the workload's own mesh, and those in others, which it reaches
-  # over links. A cluster that is not declared fails an assertion instead.
+  # Peers over WireGuard, and linked ones, in the workload's mesh or others,
+  # whose clusters give their prefixes. A cluster that is not declared fails
+  # an assertion instead.
   sources = service:
     lib.filter (source: source.prefix != null && source.inbound != []) (
       lib.mapAttrsToList (id: peer: {
@@ -45,7 +46,7 @@
       comment "${mark}"
     ${indented content}}
   '';
-  # The workload's WireGuard interface and its links to peers in other meshes
+  # The workload's WireGuard interface and its links to peers on this machine
   # carry the mesh's traffic. A new connection from there passes only to a
   # port that its peer may connect to, or as the workload's own rules decide;
   # others fail at once instead of timing out. A peer's addresses are its

@@ -653,6 +653,7 @@ Authelia refuses to start with a key that does not match its database.
 
 `systemctl status auth.service` and its journal show the instance's state.
 Inside the workload, `http://[::1]:9091/api/health` answers while it serves.
-To export Prometheus metrics, set `telemetry.metrics.address` to
-`tcp://[::]:9959` with `telemetry.metrics.enabled = true`, and list port 9959
-in `inbound` for the scraper's service only.
+To export Prometheus metrics, set `telemetry.metrics.enabled = true`. A
+[telemetry collector](../telemetry/README.md) on the machine reads them at
+`telemetry.metrics.address`, by default TCP port 9959, unless that is a Unix
+socket or has a host name other than `localhost`.

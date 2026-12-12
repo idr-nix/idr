@@ -192,6 +192,47 @@ top: {
     })
     (passwords name client))
   cfg.clients);
+  # The Prometheus plugin takes either an ip:port listener or separate
+  # tcp.ip and tcp.port settings. Its TLS listener can run alongside it.
+  prometheus = let
+    listener = settings."prometheus.tcp.listener" or null;
+    parts =
+      if lib.isString listener
+      then builtins.match "(.+):([0-9]+)" listener
+      else null;
+    host =
+      settings."prometheus.tcp.ip" or (
+        if parts == null
+        then "127.0.0.1"
+        else lib.head parts
+      );
+    port =
+      settings."prometheus.tcp.port" or (
+        if parts == null
+        then 15692
+        else lib.last parts
+      );
+    path = settings."prometheus.path" or "/metrics";
+    address =
+      if lib.isString host
+      then top.idr-lib.listenerAddress (lib.removePrefix "[" (lib.removeSuffix "]" host))
+      else null;
+  in
+    if
+      lib.elem "rabbitmq_prometheus" cfg.plugins
+      && (listener == null || parts != null)
+      && lib.elem (settings."prometheus.authentication.enabled" or false) [false "false"]
+      && address != null
+      && lib.isString path
+      && (lib.isInt port || lib.isString port)
+    then {
+      inherit address path;
+      port =
+        if lib.isInt port
+        then port
+        else lib.toIntBase10 port;
+    }
+    else null;
   managementPort = let
     port = settings."management.tcp.port" or 15672;
   in
@@ -205,6 +246,7 @@ in {
   key = toString ./service-module.nix;
   imports = [
     top.self.modules.service.mesh
+    top.self.modules.service.telemetry
     top.self.modules.service.envoy-gateways
     # Only the clients' services set them; declared here too, so that the
     # option reference lists them.
@@ -465,6 +507,11 @@ in {
     # With an explicit seed the bundled backend needs no Kubernetes API.
     # Unlike classic_config it cannot choose the joining node as a new seed.
     idr.rabbitmq.plugins = lib.mkIf clustered ["rabbitmq_peer_discovery_k8s"];
+    idr.telemetry.metrics.rabbitmq = lib.mkIf (prometheus != null) {
+      format = "prometheus";
+      tcp = prometheus;
+    };
+
     idr.rabbitmq.settings = {
       "cluster_formation.peer_discovery_backend" = lib.mkIf clustered "rabbit_peer_discovery_k8s";
       "cluster_formation.k8s.seed_node" = lib.mkIf clustered "$(<${runtime}/seed)";

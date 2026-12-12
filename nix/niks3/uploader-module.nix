@@ -110,6 +110,9 @@ in {
   };
 
   config = lib.mkIf (cfg.targets != {}) (lib.mkMerge [
+    (lib.optionalAttrs (options ? idr.telemetry) {
+      idr.telemetry.sources.idr-niks3-upload.units = lib.concatMap (name: ["${unit name}.socket" "${unit name}.service"]) (lib.attrNames cfg.targets);
+    })
     # The queues survive the root reset. A dynamic user's state is below
     # /var/lib/private.
     (lib.optionalAttrs (options.environment ? persistence) {

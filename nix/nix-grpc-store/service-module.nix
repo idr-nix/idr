@@ -251,18 +251,18 @@ top: {
     host,
     port,
   }: let
-    reached =
-      {
-        "::" = "::1";
-        "0.0.0.0" = "127.0.0.1";
-      }.${
-        host
-      } or host;
+    reached = lib.defaultTo host (top.idr-lib.listenerAddress host);
   in "${
     if lib.hasInfix ":" reached
     then "[${reached}]"
     else reached
   }:${toString port}";
+  metricsAddress =
+    if metrics == null
+    then null
+    else if metrics.host == "localhost"
+    then "127.0.0.1"
+    else top.idr-lib.listenerAddress metrics.host;
   endpoints = {
     probe = local listening;
     scrape = lib.mapNullable local metrics;
@@ -436,9 +436,7 @@ top: {
   };
   launch = pkgs.writers.writeNu "nix-grpc-store-launch" (builtins.readFile ./launch.nu);
   stop = pkgs.writers.writeNu "nix-grpc-store-stop" (builtins.readFile ./stop.nu);
-  scrape = pkgs.writers.writeNu "nix-grpc-store-metrics" (builtins.readFile ./metrics.nu);
   metricsUrl = "http://${endpoints.scrape}/metrics";
-  metricsFile = "/run/${instance}-metrics/metrics.prom";
 
   # The daemon answers gRPC health checks before it asks who calls. The
   # probe runs in the workload, against its own listener, so it verifies no
@@ -456,7 +454,7 @@ top: {
 in {
   _class = "service";
   key = toString ./service-module.nix;
-  imports = [top.self.modules.service.mesh (lib.modules.importApply ./ingress.nix top) (lib.modules.importApply ./egress.nix top)];
+  imports = [top.self.modules.service.mesh top.self.modules.service.telemetry (lib.modules.importApply ./ingress.nix top) (lib.modules.importApply ./egress.nix top)];
 
   options.idr.nix-grpc-store = import ./options.nix {
     inherit top lib packages;
@@ -518,7 +516,6 @@ in {
           (check (!plain || opened == []) "a farm's member without tls.mesh.enable takes a caller without a token for one of the farm's own, trusted, so only its gateway may reach its port; idr.mesh.peers ${lib.concatStringsSep ", " opened} open it to others. Let mesh services use the farm through farm.meshClients, or set tls.mesh.enable.")
           (check (cfg.farm == null || cfg.niks3 != null) "a farm's member needs niks3, through which the farm shares outputs and picks its scheduler.")
           (check (refused == []) "extraFlags sets ${lib.concatStringsSep ", " refused}, which idr's options set; --idle-timeout has no option, as a mesh workload stays registered while it runs.")
-          (check (!cfg.metricsTextfile || cfg.metricsListen != null) "metricsTextfile needs metricsListen.")
         ]
         ++ lib.optionals (cfg.niks3 != null) [
           (check (lib.versionAtLeast cfg.niks3.package.version "1.18.0") "niks3.package is niks3 ${cfg.niks3.package.version}; nix-grpc-store ${cfg.package.version} needs 1.18.0 or newer.")
@@ -633,8 +630,6 @@ in {
             ];
           };
         };
-        units = lib.mkIf cfg.metricsTextfile ["metrics"];
-        metricsFile = lib.mkIf cfg.metricsTextfile (lib.mkDefault metricsFile);
       };
 
       configData =
@@ -745,18 +740,12 @@ in {
           };
       };
 
-      # The metrics as a file, for node-exporter, while the workload runs.
-      systemd.services = lib.optionalAttrs cfg.metricsTextfile {
-        metrics = {
-          description = "Metrics of nix-grpc-daemon ${unit} as a file";
-          serviceConfig = {
-            ExecStart = "${scrape} ${metricsUrl} ${metricsFile}";
-            DynamicUser = true;
-            RuntimeDirectory = "${instance}-metrics";
-            RuntimeDirectoryMode = "0755";
-            Restart = "always";
-            RestartSec = "15s";
-          };
+      idr.telemetry.metrics.nix-grpc-store = lib.mkIf (metricsAddress != null) {
+        format = "prometheus";
+        tcp = {
+          address = metricsAddress;
+          inherit (metrics) port;
+          interval = "15s";
         };
       };
     }

@@ -1,0 +1,285 @@
+## Loki
+
+Run [Grafana Loki](https://grafana.com/oss/loki/) as a workload on the
+[IDR service mesh](../mesh/README.md). Loki stores the logs that the
+machines' [collectors](../alloy/README.md) send, and
+[Grafana](../grafana/README.md) queries them.
+
+Import `modules.service.loki` into a modular service. Write Loki's own
+configuration under `idr.loki.settings`, as the
+[default package's configuration reference (3.7.10)](https://github.com/grafana/loki/blob/v3.7.10/docs/sources/shared/configuration.md)
+describes. Loki serves its HTTP API on port 3100 of its mesh namespace. No
+peer reaches it unless its entry lists the port in `inbound`.
+
+### Three replicas with S3
+
+Enable the same `logs` role on three machines. The replicas share the TSDB
+index, the chunks and the rules in S3. Declare the user, the key and the
+buckets in the Ceph storage role, with the URL of its
+[RADOS gateway](../ceph/README.md#rados-gateways).
+
+```nix
+# nix/role/storage/nixos-module.nix, in the role's config
+system.services.ceph.idr.ceph.cluster.rgw = {
+  endpoint = "http://b2b2b2b2b2b2.mesh";
+  users.loki.keys.AKIAEXAMPLE000000001 = {sopsFile = ./loki-s3.enc.json; key = "secret";};
+  buckets = {
+    loki-logs.owner = "loki";
+    loki-rules.owner = "loki";
+  };
+};
+```
+
+In the RADOS gateway role, allow Loki to reach the S3 port.
+
+```nix
+# nix/role/gateway/nixos-module.nix, in the role's config
+system.services.s3 = {config, ...}: {
+  # ... the RADOS gateway's imports and client
+  idr.mesh.id = "b2b2b2b2b2b2";
+  idr.mesh.peers."10c100000001" = {
+    psk = {sopsFile = ./loki-psk.enc.json; key = "psk";};
+    inbound = [{proto = "tcp"; inherit (config.idr.ceph-rgw) port;}];
+  };
+};
+```
+
+The logs role takes the S3 key and the RADOS gateway's PSK from those
+declarations. The SOPS files include the replicas among their recipients.
+Each collector declares a sink named `logs` with the mesh ID of Loki's
+gateway.
+
+```nix
+# nix/role/logs/nixos-module.nix
+top: {config, lib, ...}: let
+  roleName = "logs-${(lib.importJSON ./meta.json).id}";
+  cfg = config.idr.roles.${roleName};
+  lokiId = "10c100000001";
+  lokiGatewayId = "10c100000011";
+  accessKey = "AKIAEXAMPLE000000001";
+  ceph = top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph;
+  rgw = top.self.nixosConfigurations.gateway-a.config.system.services.s3.idr;
+  s3 = {
+    endpoint = "${rgw.mesh.id}.mesh:${toString rgw.ceph-rgw.port}";
+    region = "us-east-1";
+    insecure = true;
+    s3forcepathstyle = true;
+    access_key_id = accessKey;
+    secret_access_key = top.idr-lib.secretSourceOf ceph.cluster.rgw.users.loki.keys.${accessKey};
+  };
+in {
+  key = toString ./nixos-module.nix;
+  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the log store role";
+
+  config = lib.mkIf cfg.enable {
+    system.services.loki = {
+      imports =
+        [top.inputs.idr.modules.service.loki]
+        ++ top.idr-lib.alloy.sinkModules {service = "alloy"; sink = "logs"; id = lokiGatewayId;} top.self.nixosConfigurations;
+      idr.mesh.id = lokiId;
+      idr.mesh.peers.${rgw.mesh.id}.psk = top.idr-lib.secretSourceOf rgw.mesh.peers.${lokiId}.psk;
+      idr.dataDir = "/p1/loki";
+      idr.dataDirMount = true;
+      idr.loki = {
+        gateway.id = lokiGatewayId;
+        replicas = {
+          enable = true;
+          psk = {sopsFile = ./replicas.enc.json; key = "psk";};
+        };
+        settings = {
+          schema_config.configs = [{
+            from = "2026-12-01";
+            store = "tsdb";
+            object_store = "s3";
+            schema = "v13";
+            index = {prefix = "index_"; period = "24h";};
+          }];
+          storage_config.aws = s3 // {bucketnames = "loki-logs";};
+          ruler = {
+            enable_api = true;
+            storage = {
+              type = "s3";
+              s3 = s3 // {bucketnames = "loki-rules";};
+            };
+          };
+          limits_config.retention_period = "744h";
+        };
+      };
+    };
+
+    disko.devices.zpool.p1.datasets.loki.type = "zfs_fs";
+  };
+}
+```
+
+Set the first schema period's `from` date before the first logs. To change
+the schema or the store from a later date, add a period. Manage the rules in
+the bucket through Loki's rule API.
+
+For a local evaluation, enable the role on one machine. Omit `replicas`, and
+the S3 peer and settings, and use `object_store = "filesystem"` in the schema
+period. Loki then stores the chunks and the index in its state directory.
+
+Import the sink module of every machine that runs the collector. Each sink
+module opens the gateway's port to its collector. It also adds what only its
+machine declares: the labels that Loki keeps as stream labels of OTLP logs,
+and the buffer of its collector. A machine that you leave out still sends its
+logs, but:
+
+- Loki keeps the labels that only this machine declares on OTLP logs as
+  structured metadata, not as stream labels.
+- After an outage, Loki can refuse this machine's oldest lines.
+
+The build of Loki's machine evaluates every machine passed to `sinkModules`.
+
+The collectors reach only Loki's gateway, the sub-service `gateway` on each
+replica's machine:
+
+- The gateway takes only pushes.
+- It listens on one port for each tenant and accepts writes to that port's tenant.
+- The sinks of one tenant use one port. One tenant can keep the default port
+  3100. Each other tenant needs a port of its own, set in its sinks' `port`.
+
+Without `gateway.id`, the sinks name Loki itself. Loki's port then serves its
+whole API, without authentication, to every machine that runs the collector.
+
+IDR binds the dataset's `/p1/loki/data` to each replica's state directory,
+for its write-ahead log, active index and caches. Without `idr.dataDir`, the
+default machine loses that state at boot, as
+[Service data directories](../systemd/README.md#data-directories-of-modular-services)
+explains. Loki refuses logs while the file system of its write-ahead log is
+90% full.
+
+### Settings
+
+idr sets `server.http_listen_port` from `idr.loki.port`, and Loki listens on
+every address of its namespace. idr also runs Loki's internal server on
+`127.0.0.1:3101` for the machine's collector. The settings cannot set these,
+nor `server.http_listen_address`. These defaults apply, and the settings
+replace them:
+
+| Setting | Default |
+|---|---|
+| `common.path_prefix` | `<state>`, the state directory `/var/lib/loki-<service>` |
+| `storage_config.filesystem.directory` | `<state>/chunks` |
+| `common.instance_addr`, `common.replication_factor`, `common.ring.kvstore.store`, `server.grpc_listen_address`, `ingester.lifecycler.min_ready_duration` | `127.0.0.1`, `1`, `inmemory`, `127.0.0.1`, `0s` for a single instance |
+| `ruler.storage` | `local`, in the directory of `idr.loki.rules` that the deployment gives |
+| `ruler.poll_interval` | `1m` |
+| `ruler.wal.dir` | `<state>/ruler-wal` |
+| `compactor.retention_enabled` | `true` |
+| `compactor.delete_request_store` | the `object_store` of the last schema period |
+| `limits_config.deletion_mode` | `disabled` |
+| `limits_config.otlp_config.resource_attributes.ignore_defaults` | `true`: only the entries of `attributes_config` make resource attributes of OTLP logs stream labels |
+| `limits_config.reject_old_samples_max_age` | the largest buffer of the collectors and 30 minutes, when that is longer than Loki's default week |
+| `analytics.reporting_enabled` | `false` |
+
+Entries of `schema_config.configs` merge by `from`, and Loki gets them sorted
+by it. A `null` setting is left out.
+
+idr adds an entry to
+`limits_config.otlp_config.resource_attributes.attributes_config`. It makes
+`machine`, `source`, `service.name` and the labels of the collectors stream
+labels. An extra stream label is an entry of its own. `lib.mkForce` replaces
+the whole list. A replaced list still needs `machine`, `source` and
+`service.name`, because logs are found by them.
+
+### Tenants
+
+Loki keeps the logs of each tenant apart. A collector's sink names the tenant
+that it writes to, and a Grafana data source names the one that it reads.
+Both are `anonymous` by default. Loki trusts the name that a client gives. For
+a collector, that is the tenant of the gateway's port.
+
+`limits_config` holds the limits of each tenant. With one tenant for all
+machines, these are the limits of the whole fleet. Loki reads per-tenant
+limits from a runtime file every 10 seconds, so a change needs no restart:
+
+```nix
+# nix/role/logs/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
+system.services.loki = {config, ...}: {
+  # ...
+  configData."runtime.json".text = builtins.toJSON {
+    overrides.security.retention_period = "8760h";
+  };
+  idr.loki.settings.runtime_config.file = config.configData."runtime.json".path;
+};
+```
+
+Loki keeps the previous limits when it cannot read a changed file. It does not
+start with such a file.
+
+### Rules and alerts
+
+Loki's ruler evaluates the rule groups of `idr.loki.rules` on the logs of
+their tenant. To use these rules, which the deployment manages, keep the
+default local ruler store with the same rule files on every replica. The
+LogQL alert groups that sources declare in `idr.telemetry` arrive in the
+tenant of each sink that takes the source's logs, as
+[Alerts](../telemetry/README.md#alerts) describes. A role can add rules of its
+own.
+
+```nix
+# nix/role/logs/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
+system.services.loki = {
+  # ...
+  idr.loki.alertmanager = {
+    id = "a1e100000001";
+    psk = {sopsFile = ./alerting-psk.enc.json; key = "loki";};
+  };
+  idr.loki.rules.anonymous.operations.ssh.rules = [{
+    alert = "SshUnknownUsers";
+    expr = ''sum by (machine) (count_over_time({source="ssh"} |= "Invalid user" [10m])) > 50'';
+    labels.severity = "page";
+  }];
+};
+```
+
+The [Alertmanager](../alertmanager/README.md)'s service imports
+`top.self.nixosConfigurations.logs-1.config.system.services.loki.idr.loki.alertmanager.module`,
+which lets Loki in. Loki finds every ready instance at the mesh name and sends
+alerts to each one with `dns+http://<id>.mesh:<port>`. IDR's Loki package
+enables DNS address discovery for these URLs.
+
+### Retention
+
+`limits_config.retention_period` is how long Loki keeps logs, by default
+forever. Every 10 minutes the compactor marks older logs, and it deletes them
+2 hours later. A tenant's own period goes in the runtime file.
+
+Loki's deletion API stays off, because every peer of the port could use it.
+With `limits_config.deletion_mode = "filter-and-delete"`, globally or for a
+tenant in the runtime file, Loki deletes the logs that a request selects, a
+day after the request.
+
+### Secrets
+
+To rotate the example's S3 credential:
+
+1. Deploy a second Ceph key.
+2. Deploy Loki with the new access key.
+3. Remove the old key after all replicas use the new one.
+
+For an external object store, allow egress to its endpoint, as
+[mesh internet access](../mesh/README.md#internet-access) describes.
+
+### Deployments
+
+Loki cannot reload its settings. A change of its settings, its package or a
+secret restarts it. A label that a collector adds also restarts it. A start
+waits until Loki replayed its write-ahead log and answers `/ready`, and so
+does a deployment that restarts Loki.
+
+During a rolling restart, each replica flushes its chunks to S3 when it stops,
+while the others serve writes and queries. Collectors keep what they cannot
+send during an outage. The runtime file and the rule files change without a
+restart.
+
+### Monitoring
+
+`systemctl status loki.service` and its journal show the instance's state.
+The machine's collector reads Loki's metrics and profiles on the internal
+server, which serves neither pushes nor queries. Route them as those of any
+[source](../telemetry/README.md). The source has the service's name. The
+service declares the [dashboard](../telemetry/README.md#dashboards) `loki`, in
+the folder "Loki". It shows Loki's metrics, its journal and its gateway's
+metrics.

@@ -7,7 +7,11 @@
 # with AMQP over TLS and an access token whose group grants it.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: {
-    checks.rabbitmq-broker = pkgs.testers.runNixOSTest ({meshFixture, ...}: let
+    checks.rabbitmq-broker = pkgs.testers.runNixOSTest ({
+      meshFixture,
+      nodes,
+      ...
+    }: let
       brokerId = "4b1c0d2e9f10";
       ordersId = "7d3e5a1b2c40";
       gatewayId = "9e9e9e9e9e9e";
@@ -40,6 +44,7 @@ top: {lib, ...}: {
       }: let
         nixos = config;
       in {
+        imports = [(lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})];
         options.rabbitmqTest.changed = lib.mkEnableOption "the later deployment";
 
         config = {
@@ -88,7 +93,7 @@ top: {lib, ...}: {
               };
               # People with access tokens, whose group mq-writers grants
               # the vhost orders, through the ingress.
-              plugins = ["rabbitmq_auth_backend_oauth2"];
+              plugins = ["rabbitmq_auth_backend_oauth2" "rabbitmq_prometheus"];
               settings = {
                 "auth_backends.1" = "rabbit_auth_backend_internal";
                 "auth_backends.2" = "rabbit_auth_backend_oauth2";
@@ -238,6 +243,11 @@ top: {lib, ...}: {
         alpha.wait_for_unit("rabbitmq-definitions.service")
         wait_registered(alpha, "rabbitmq")
         wait_registered(alpha, "orders")
+
+        with subtest("the local collector scrapes the broker"):
+            alpha.wait_for_unit("telemetry-collector.service")
+            address = "${nodes.alpha.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.rabbitmq.metrics.rabbitmq.address}"
+            alpha.wait_until_succeeds(inside(f"curl -fsS http://{address}/metrics | grep '^rabbitmq_' >/dev/null", "telemetry-collector"), timeout=60)
 
         with subtest("Only what is declared exists, and the data is in the data directory"):
             assert users() == {"orders", "orders-next", "audit"}, users()

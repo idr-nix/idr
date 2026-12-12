@@ -1,0 +1,41 @@
+{
+  "version": "13.0.11",
+  "packages": {
+    "darwin-amd64": {
+      "url": "https://grafana.com/api/plugins/grafana-pyroscope-datasource/versions/13.0.11/download?os=darwin&arch=amd64",
+      "hash": "sha256-4Vn9eLjf2ZH/K/F/f1NpSkFpqZn5uhVs3z/Q1DiYnvs="
+    },
+    "darwin-arm64": {
+      "url": "https://grafana.com/api/plugins/grafana-pyroscope-datasource/versions/13.0.11/download?os=darwin&arch=arm64",
+      "hash": "sha256-1zSSTtlrClexxH0vVu//HtMIIXq9N/R3CRIJTVrWYDY="
+    },
+    "linux-amd64": {
+      "url": "https://grafana.com/api/plugins/grafana-pyroscope-datasource/versions/13.0.11/download?os=linux&arch=amd64",
+      "hash": "sha256-WKOldM5AX1MiP1MQRlGbqxqc8hA7U36yLsJoBjHX2bw="
+    },
+    "linux-arm": {
+      "url": "https://grafana.com/api/plugins/grafana-pyroscope-datasource/versions/13.0.11/download?os=linux&arch=arm",
+      "hash": "sha256-8VyDP7m4rscx4yozIu/fMDv6q85GVhbN7aKY7IJB+Po="
+    },
+    "linux-arm64": {
+      "url": "https://grafana.com/api/plugins/grafana-pyroscope-datasource/versions/13.0.11/download?os=linux&arch=arm64",
+      "hash": "sha256-JQ2fBH8qx3+TEuZ9J8Uo/XYluROcJ1CkiwDlSKCj1hI="
+    },
+    "linux-s390x": {
+      "url": "https://grafana.com/api/plugins/grafana-pyroscope-datasource/versions/13.0.11/download?os=linux&arch=s390x",
+      "hash": "sha256-FJGbwfFrV0nGTZQdNukc7fLFzBE1alrgyly8x+iMCYk="
+    },
+    "windows-amd64": {
+      "url": "https://grafana.com/api/plugins/grafana-pyroscope-datasource/versions/13.0.11/download?os=windows&arch=amd64",
+      "hash": "sha256-KzwZdcZrcjfM8nUcTe/QTljdS44XL+kHAC+/+6FSZ30="
+    },
+    "windows-arm64": {
+      "url": "https://grafana.com/api/plugins/grafana-pyroscope-datasource/versions/13.0.11/download?os=windows&arch=arm64",
+      "hash": "sha256-TTv0LtEAU7epe6K/UmHSLBreMNJYrqKAekyF//+U92U="
+    },
+    "any": {
+      "url": "https://grafana.com/api/plugins/grafana-pyroscope-datasource/versions/13.0.11/download",
+      "hash": "sha256-0sWQdL6A1ML3ACkDU0TVG+sVUd8KWliNQyYwq/Zyhkw="
+    }
+  }
+}

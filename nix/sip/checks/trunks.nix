@@ -662,7 +662,6 @@ top: {lib, ...}: {
               fsType = "tmpfs";
               options = ["size=32m" "mode=0700"];
             };
-            idr.mesh.metrics.textfileDirectory = "/var/lib/prom";
             system.services.gateway = {
               imports = [
                 top.self.modules.service.sip-gateway
@@ -692,8 +691,7 @@ top: {lib, ...}: {
             import json
             import re
             import time
-            # The gateway's own metrics, which it writes every 5 seconds; the mesh
-            # collects them every 30.
+            # The gateway's own metrics, which it writes every 5 seconds.
             metrics = "/run/idr-sip-gateway/metrics.prom"
 
             def healthy(instances):

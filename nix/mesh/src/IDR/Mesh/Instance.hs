@@ -21,7 +21,7 @@ module IDR.Mesh.Instance
 where
 
 import Control.Concurrent.STM (TVar, readTVar, retry)
-import Control.Monad (forM, forM_, forever, unless, void, when)
+import Control.Monad (filterM, forM, forM_, forever, unless, void, when)
 import Data.Aeson
 import Data.Aeson.Types (Parser, parseEither)
 import Data.ByteString (ByteString)
@@ -40,6 +40,7 @@ import Effectful.Concurrent.Async (concurrently_, mapConcurrently, race)
 import Effectful.Concurrent.STM (atomically, newTVarIO, readTVarIO)
 import Effectful.Exception (finally, trySync)
 import Effectful.Reader.Static (Reader, asks)
+import IDR.Common.Process (ChildStderr (CloseStderr), readProcessBytes)
 import IDR.Mesh.Common (atomicWrite, describe, encodeState, listIfPresent, readJson, removeIfExists)
 import IDR.Mesh.Common qualified as Common
 import IDR.Mesh.Duration (Seconds, bootMicros, parseSeconds, secondsValue)
@@ -55,6 +56,7 @@ import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.Netd qualified as Netd
 import IDR.Mesh.PeerData qualified as Peer
 import System.Directory (createDirectoryIfMissing, doesFileExist)
+import System.Exit (ExitCode (ExitSuccess))
 import System.FilePath (isAbsolute, (</>))
 
 data Registrar = Registrar
@@ -391,7 +393,15 @@ campaign ns prefix service claimed lease ttl canHold =
       current <- check previous
       threadDelay 2000000
       go current
-    -- Returns the names to look after next time: those declared, and those
+    eligible entry key = case Map.lookup key (Inventory.leaseChecks entry) of
+      Nothing -> pure True
+      Just [] -> pure False
+      Just (program : args) -> do
+        result <- trySync (liftIO (readProcessBytes CloseStderr program args))
+        case result of
+          Left err -> False <$ logFailure (name ++ ": checking lease " ++ T.unpack key) err
+          Right (status, _) -> pure (status == ExitSuccess)
+    -- Returns the names to look after next time: those eligible, and those
     -- withdrawn whose keys may still be held.
     check previous = do
       loaded <- trySync (liftIO Inventory.readInventory)
@@ -400,12 +410,14 @@ campaign ns prefix service claimed lease ttl canHold =
         Right inventory -> do
           -- Only while the workload is still this service: a deployment can
           -- give its name to another.
-          let declaredNames = case Map.lookup name (Inventory.services inventory) of
-                Just entry | (Inventory.ipv6Prefix entry, Inventory.id entry) == (prefix, service) -> Inventory.leases entry
-                _ -> []
-          available <- if null declaredNames then pure False else canHold
-          let names = if available then declaredNames else []
-              withdrawn = filter (`notElem` names) previous
+          names <- case Map.lookup name (Inventory.services inventory) of
+            Just entry
+              | (Inventory.ipv6Prefix entry, Inventory.id entry) == (prefix, service),
+                not (null (Inventory.leases entry)) -> do
+                  available <- canHold
+                  if available then filterM (eligible entry) (Inventory.leases entry) else pure []
+            _ -> pure []
+          let withdrawn = filter (`notElem` names) previous
           if null names && null withdrawn
             then pure []
             else do

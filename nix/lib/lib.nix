@@ -169,6 +169,8 @@ top @ {lib, ...}: let
   in "file-${word}-${builtins.substring 0 8 (builtins.hashString "sha512" path)}";
 
   # A declaration in idr.certs, rather than a SOPS file or its derivation.
+  # One part of an IPv4 address in dotted-decimal form.
+  ipv4Octet = "(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])";
   isDeclaration = value: lib.isAttrs value && !(value ? outPath);
   # One certificate from several mentions, each a declaration or its SOPS
   # file. They must name the same certificate and file; the declarations'
@@ -730,7 +732,7 @@ in
     : A string potentially representing an IPv6 address
     */
     isIPv6 = ip: let
-      octet = "(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])";
+      octet = ipv4Octet;
       ipv4Tail = builtins.match "(.*:)${octet}\\.${octet}\\.${octet}\\.${octet}" ip;
       # A dotted IPv4 tail occupies two hextets; only its width matters here.
       address =
@@ -741,6 +743,52 @@ in
       !(lib.hasInfix "/" ip)
       && lib.all (part: builtins.stringLength part <= 4) (lib.splitString ":" address)
       && (builtins.tryEval (lib.network.ipv6.fromString address).address).success;
+
+    /**
+    Check whether a string is an IPv4 address in dotted-decimal form,
+    without a prefix length.
+
+    # Type
+
+    ```
+    isIPv4 :: String -> Bool
+    ```
+
+    # Arguments
+
+    ip
+    : A string potentially representing an IPv4 address
+    */
+    isIPv4 = ip: let
+      octet = ipv4Octet;
+    in
+      builtins.match "${octet}\\.${octet}\\.${octet}\\.${octet}" ip != null;
+
+    /**
+    The address at which a client on the same host reaches a server that
+    listens on the given host: loopback for a wildcard, the address itself
+    for an IP literal, and null for a host name, which only the machine
+    resolves.
+
+    # Type
+
+    ```
+    listenerAddress :: String -> String | Null
+    ```
+
+    # Arguments
+
+    host
+    : The host that the server listens on, IPv6 without brackets
+    */
+    listenerAddress = host:
+      if host == "::"
+      then "::1"
+      else if host == "0.0.0.0"
+      then "127.0.0.1"
+      else if idr-lib.isIPv4 host || idr-lib.isIPv6 host
+      then host
+      else null;
 
     /**
     Like mkLocalIPv6, but uses podman's default network as prefix.
@@ -852,6 +900,226 @@ in
     isSecret = value:
       builtins.isAttrs value
       && lib.all (field: value ? ${field}) ["group" "path" "reloadTarget" "restartTarget"];
+
+    /**
+    Replace each secret in settings that are otherwise free-form by what a
+    function makes of it. Attributes that are null are left out.
+
+    # Type
+
+        mapSettingsSecrets :: (Secret -> Any) -> Any -> Any
+
+    # Arguments
+
+    replace
+    : What stands in place of a secret
+
+    settings
+    : The settings, with secrets as `types.settingsSecret` takes them
+    */
+    mapSettingsSecrets = replace: settings: let
+      walk = value:
+        if idr-lib.isSecret value
+        then replace value
+        else if lib.isAttrs value && !(value ? outPath)
+        then lib.mapAttrs (_: walk) (lib.filterAttrs (_: inner: inner != null) value)
+        else if lib.isList value
+        then map walk value
+        else value;
+    in
+      walk settings;
+
+    /**
+    What a module needs in order to give an application its settings as one
+    JSON file, which is also YAML, when the settings hold secrets. The file
+    is written when the service starts, from a template in the store and the
+    secrets as the unit's credentials, so no secret enters the store.
+
+    # Type
+
+        secretSettings :: { pkgs :: Pkgs, name :: String, settings :: Any } -> {
+          secrets :: [Secret],
+          restartTargets :: [String],
+          credentials :: [String],
+          render :: String -> String,
+          placeholders :: Path
+        }
+
+    # Arguments
+
+    pkgs
+    : The package set that the service runs with
+
+    name
+    : A name for the files in the store
+
+    settings
+    : The settings, with secrets as `types.settingsSecret` takes them
+
+    # Result
+
+    secrets
+    : The secrets found, for `idr.secrets-used`
+
+    restartTargets
+    : Their restart targets, for `idr.secrets-restarts`
+
+    credentials
+    : The unit's `LoadCredential` entries
+
+    render
+    : The command, for `ExecStartPre`, that writes the settings with their
+      secrets to the given file
+
+    placeholders
+    : The settings with the text `secret` in place of each secret, for a
+      check when the service is built
+    */
+    secretSettings = {
+      pkgs,
+      name,
+      settings,
+    }: let
+      found = value:
+        if idr-lib.isSecret value
+        then [value]
+        else if lib.isAttrs value && !(value ? outPath)
+        then lib.concatMap found (lib.attrValues value)
+        else if lib.isList value
+        then lib.concatMap found value
+        else [];
+      secrets = lib.unique (found settings);
+      credential = secret: "settings-${builtins.substring 0 16 (builtins.hashString "sha256" (toString secret.path))}";
+      # A secret is a JSON object with this one field, which names its credential.
+      template = pkgs.writeText "${name}-template.json" (builtins.toJSON (idr-lib.mapSettingsSecrets (secret: {"@idr-secret@" = credential secret;}) settings));
+      program = pkgs.writers.writeNu "idr-render-settings" (builtins.readFile ./render-settings.nu);
+    in {
+      inherit secrets;
+      restartTargets = lib.unique (map (secret: secret.restartTarget) secrets);
+      credentials = map (secret: "${credential secret}:${toString secret.path}") secrets;
+      render = output: "${program} ${template} ${output}";
+      placeholders = pkgs.writeText "${name}-placeholders.json" (builtins.toJSON (idr-lib.mapSettingsSecrets (_: "secret") settings));
+    };
+
+    /**
+    The command, for a unit's `ExecStartPost`, that waits until the service
+    answers an HTTP request, and fails as soon as its main process has gone:
+    a start that fails then ends at once.
+
+    # Type
+
+        waitForHttp :: Pkgs -> String -> String -> String
+
+    # Arguments
+
+    pkgs
+    : The package set that the service runs with
+
+    name
+    : The application's name, for the message when it stops
+
+    url
+    : The address to request, which answers with success once the service is ready
+    */
+    waitForHttp = pkgs: name: url: "${pkgs.writers.writeNu "idr-wait-for-http" (builtins.readFile ./wait-for-http.nu)} \$MAINPID ${lib.getExe pkgs.curl} ${lib.escapeShellArg name} ${url}";
+
+    /**
+    The command, for a unit's `ExecReload`, that has an application load its
+    configuration again by an HTTP POST, and fails when the application refuses
+    it, so that the deployment that brought the configuration fails too.
+
+    # Type
+
+        reloadHttp :: Pkgs -> String -> String -> String
+
+    # Arguments
+
+    pkgs
+    : The package set that the service runs with
+
+    name
+    : The application's name, for the message when it refuses
+
+    url
+    : The address to post to, which answers with status 200 once the
+      configuration is loaded
+    */
+    reloadHttp = pkgs: name: url: "${pkgs.writers.writeNu "idr-reload-http" (builtins.readFile ./reload-http.nu)} ${lib.getExe pkgs.curl} ${lib.escapeShellArg name} ${url}";
+
+    /**
+    # Type
+
+
+        types.timeSpan :: OptionType
+
+
+    A time span as a whole number and a unit, `s`, `m`, `h` or `d`, such as
+    `90s` or `6h`. `seconds` gives its length.
+    */
+    types.timeSpan = lib.types.strMatching "[0-9]+[smhd]" // {description = "time span such as 90s or 6h";};
+
+    /**
+    The seconds in a `types.timeSpan`.
+
+    # Type
+
+        seconds :: String -> Int
+
+    # Arguments
+
+    span
+    : The time span
+    */
+    seconds = span: let
+      parts = builtins.match "([0-9]+)([smhd])" span;
+    in
+      lib.toIntBase10 (lib.head parts)
+      * {
+        s = 1;
+        m = 60;
+        h = 3600;
+        d = 86400;
+      }
+      .${
+        lib.last parts
+      };
+
+    /**
+    # Type
+
+
+        types.byteSize :: OptionType
+
+
+    A size as a whole number and a binary unit, `KiB`, `MiB` or `GiB`, such
+    as `512MiB`. `bytes` gives its length.
+    */
+    types.byteSize = lib.types.strMatching "[0-9]+(KiB|MiB|GiB)" // {description = "size such as 512MiB";};
+
+    /**
+    The bytes in a `types.byteSize`.
+
+    # Type
+
+        bytes :: String -> Int
+
+    # Arguments
+
+    size
+    : The size
+    */
+    bytes = size: let
+      parts = builtins.match "([0-9]+)(KiB|MiB|GiB)" size;
+    in
+      lib.toIntBase10 (lib.head parts)
+      * {
+        KiB = 1024;
+        MiB = 1024 * 1024;
+        GiB = 1024 * 1024 * 1024;
+      }
+      .${
+        lib.last parts
+      };
 
     /**
     Generate a sha512 hash & returns first n letters.
@@ -1209,4 +1477,86 @@ in
     : The machines that may use the cluster
     */
     meshRbac = import ../mesh/rbac.nix {inherit lib;};
+
+    /**
+    Helpers for the configuration of Grafana Alloy, which `idr.alloy`
+    renders from Nix attributes.
+
+    `alloy.expr` writes a reference or a call as it stands, such as
+    `expr "loki.write.k_logs.receiver"`. `alloy.block` makes a nested block
+    of a body, where a plain attribute set is an object, and
+    `alloy.labeled` one with a label; a list of blocks repeats the block. A
+    body is an attribute set, or a list of them where the order of its
+    blocks matters. An attribute that is null is left out, and a secret
+    becomes the content of its file, read when Alloy runs.
+
+    `alloy.sinkModules` gives the modules that a backend imports: the
+    `module` of one sink on every machine that runs the collector, since
+    each machine's module also carries what only that machine declares.
+
+    `alloy.dashboards` gives a Grafana's `dashboards` and `folders`: the
+    dashboards of the sources of every machine that runs the collector,
+    whose inputs reach a data source of the Grafana. `datasources` maps
+    each data source's uid to the sink, or the sinks, whose tenant it
+    reads; a sink of the kind `otlp` needs `{sinks = [...]; signal = ...;}`.
+    Each input gets the data sources that receive its signal from its
+    source, by the routes of each machine. A dashboard with no input bound
+    is left out. The dashboard's uid is `<source>-<name>`, or a shortened
+    form with a hash; each folder title of the declarations becomes a
+    folder below `folder`, the Grafana's root folder when null. `exclude`
+    leaves out dashboards by `<source>/<name>`.
+
+    # Example
+
+    ```nix
+    system.services.loki.imports =
+      [idr.modules.service.loki]
+      ++ idr-lib.alloy.sinkModules {service = "alloy"; sink = "logs";} self.nixosConfigurations;
+    ```
+
+    ```nix
+    system.services.grafana.idr.grafana = {
+      inherit
+        (idr-lib.alloy.dashboards {
+          service = "alloy";
+          datasources = {logs = "logs"; metrics = "metrics";};
+        } self.nixosConfigurations)
+        dashboards
+        folders
+        ;
+    };
+    ```
+
+    # Type
+
+    ```
+    alloy.expr :: String -> Expr
+    alloy.block :: (AttrSet | [AttrSet]) -> Block
+    alloy.labeled :: String -> (AttrSet | [AttrSet]) -> Block
+    alloy.render :: { blocks :: AttrSet, components :: AttrSet } -> String
+    alloy.secrets :: Any -> [Secret]
+    alloy.sinkModules :: { service :: String, sink :: String, id :: String | Null } -> AttrSet -> [Module]
+    alloy.dashboards :: { service :: String, datasources :: AttrSet, folder :: String | Null, exclude :: [String] } -> AttrSet -> { dashboards :: AttrSet, folders :: AttrSet }
+    ```
+
+    # Arguments
+
+    service
+    : The collector's name in `system.services`
+
+    sink
+    : The sink's name in the collector's `idr.alloy.sinks`
+
+    id
+    : The mesh ID that the backend's sinks name, its own or its
+      gateway's, to skip machines whose sink of that name leads to another
+      backend; without it, such a machine fails the backend's assertion
+
+    nixosConfigurations
+    : The machines that may run the collector; others are skipped
+    */
+    alloy = import ../alloy/lib.nix {
+      inherit lib;
+      inherit (idr-lib) isSecret;
+    };
   })

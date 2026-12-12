@@ -84,11 +84,39 @@ top: {lib, ...}: {
               body = "relay";
               peers."222222222222".etcd = "main";
             };
+            # front and backend, in the default cluster, are linked. backend
+            # is an instance of beta's app, which front does not reach.
+            front = {
+              imports = [
+                (meshFixture.mkService {
+                  id = "555555555555";
+                  body = "front";
+                  peers = [];
+                })
+              ];
+              idr.mesh.peers."333333333333" = {
+                link = true;
+                names = ["backend.example.test"];
+                inbound = lib.mkForce [];
+              };
+            };
+            backend = {
+              imports = [
+                (meshFixture.mkService {
+                  id = "333333333333";
+                  body = "backend";
+                  peers = [];
+                })
+              ];
+              idr.mesh.peers."555555555555".link = true;
+            };
           };
           specialisation.unlinked.configuration.system.services = {
             app.idr.mesh.peers = lib.mkForce {"333333333333" = psk;};
             gateway.idr.mesh.peers = lib.mkForce {"777777777777" = psk;};
             relay.idr.mesh.peers = lib.mkForce {};
+            front.idr.mesh.peers = lib.mkForce {};
+            backend.idr.mesh.peers = lib.mkForce {};
           };
         };
         # edge reaches gateway over WireGuard in the other cluster.
@@ -130,7 +158,7 @@ top: {lib, ...}: {
         def invocations():
             return {
                 unit: alpha.succeed(f"systemctl show {unit}.service --property=InvocationID --value").strip()
-                for unit in ["app", "gateway", "relay", "idr-mesh-netns@app", "idr-mesh-netns@gateway", "idr-mesh-netns@relay"]
+                for unit in ["app", "gateway", "relay", "front", "backend"] + [f"idr-mesh-netns@{service}" for service in ["app", "gateway", "relay", "front", "backend"]]
             }
 
         requests = {
@@ -153,11 +181,21 @@ top: {lib, ...}: {
                     reply = alpha.wait_until_succeeds(get(host, service), timeout=30)
                     assert reply.strip() == body, (host, reply)
 
+        backend_address = local_address(mesh_prefix, "333333333333")
+        front_address = local_address(mesh_prefix, "555555555555")
+
+        def composed():
+            for host in ["333333333333.mesh", "backend.example.test"]:
+                reply = alpha.wait_until_succeeds(get(host, "front"), timeout=30)
+                assert reply.strip() == "backend", (host, reply)
+                resolved = alpha.succeed(inside(f"getent ahostsv6 {host}", "front"))
+                assert {ipaddress.ip_address(line.split()[0]) for line in resolved.splitlines()} == {ipaddress.ip_address(backend_address)}, resolved
+
         setup_mesh()
-        alpha.succeed("systemctl start gateway.service relay.service")
+        alpha.succeed("systemctl start gateway.service relay.service front.service backend.service")
         beta.succeed("systemctl start edge.service")
-        wait_registered(alpha, "gateway")
-        wait_registered(alpha, "relay")
+        for service in ["gateway", "relay", "front", "backend"]:
+            wait_registered(alpha, service)
         wait_registered(beta, "edge")
 
         with subtest("each cluster holds its own services"):
@@ -180,6 +218,15 @@ top: {lib, ...}: {
             mesh_address = interfaces[0]["addr_info"][0]["local"]
             alpha.fail(inside(f"curl --noproxy '*' --fail --silent --connect-timeout 2 --interface {mesh_address} http://[{gateway_address}]:8080/", "app"))
 
+        with subtest("a link in one cluster reaches only the peer's local instance"):
+            composed()
+            beta_address = json.loads(beta.succeed(inside("ip -json -6 address show dev idr-mesh")))[0]["addr_info"][0]["local"]
+            alpha.wait_until_succeeds(inside(f"curl --noproxy '*' --fail --silent --connect-timeout 2 http://[{beta_address}]:8080/"), timeout=30)
+            alpha.fail(inside(f"curl --noproxy '*' --fail --silent --connect-timeout 2 http://[{beta_address}]:8080/", "front"))
+            # front's inbound admits nothing from backend: refused at once
+            # rather than dropped.
+            alpha.succeed(inside(f"curl --noproxy '*' --silent --connect-timeout 2 http://[{front_address}]:8080/", "backend") + " && false || test $? -eq 7")
+
         with subtest("a link follows its workloads"):
             app = alpha.succeed("systemctl show app.service --property=InvocationID --value")
             alpha.succeed("systemctl stop relay.service")
@@ -201,9 +248,12 @@ top: {lib, ...}: {
             assert invocations() == before
             assert alpha.succeed(links("app")).strip() == "[]"
             alpha.wait_until_fails(get("666666666666.mesh", "app"), timeout=30)
+            assert alpha.succeed(links("front")).strip() == "[]"
+            alpha.wait_until_fails(get("333333333333.mesh", "front"), timeout=30)
             alpha.succeed("/run/booted-system/bin/switch-to-configuration test", timeout=180)
             assert invocations() == before
             linked("gateway", "relay")
+            composed()
       '';
     });
   };

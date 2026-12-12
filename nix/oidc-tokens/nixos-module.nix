@@ -72,6 +72,20 @@ in {
   };
 
   config = lib.mkMerge [
+    (lib.optionalAttrs (options ? idr.telemetry) (let
+      followers = entry: ["${entry.part.renewed}.path" "${entry.part.renewed}.service"];
+    in {
+      idr.telemetry = {
+        sources.idr-oidc-tokens = lib.mkIf (cfg != {}) {
+          units =
+            lib.mapAttrsToList (name: _: "${(part name).unit}.service") cfg
+            ++ lib.concatMap followers (lib.filter (entry: entry.owner == null) withFiles);
+        };
+        helperUnits =
+          lib.mapAttrs (_: entries: lib.concatMap followers entries)
+          (lib.groupBy (entry: entry.owner) (lib.filter (entry: entry.owner != null) withFiles));
+      };
+    }))
     # A login survives the root reset.
     (lib.optionalAttrs (options.environment ? persistence) {
       environment.persistence = lib.mkIf ((config.idr.preset.impermanence.enable or false) && logins != []) {

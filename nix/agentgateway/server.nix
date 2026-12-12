@@ -84,6 +84,23 @@ top: {
     then "off"
     else native.config.statsAddr;
   forwarded = statsAddr != "off" && !(lib.hasPrefix "unix:" statsAddr);
+  # Where a client in the workload's namespace reaches the statistics: the
+  # address that the supervisor listens on, or loopback for a wildcard. A
+  # host name other than localhost is resolved only on the machine.
+  statsEndpoint = let
+    parts = builtins.match "(.*):([0-9]{1,5})" statsAddr;
+    host = lib.removePrefix "[" (lib.removeSuffix "]" (lib.head parts));
+    port = lib.toIntBase10 (lib.last parts);
+    address =
+      if host == ""
+      then "::1"
+      else if host == "localhost"
+      then "127.0.0.1"
+      else top.idr-lib.listenerAddress host;
+  in
+    if forwarded && parts != null && address != null && port >= 1 && port <= 65535
+    then {inherit address port;}
+    else null;
 
   # What the supervisor adds: the sockets of each process, in the directory
   # that its environment names, and a backend whose name tells the
@@ -273,12 +290,21 @@ top: {
   targets = lib.unique (map (secret: secret.reloadTarget) references);
 
   supervisor = lib.getExe (pkgs.callPackage ./supervisor {});
+
+  # Alerts on the gateway's statistics. Each names the gateway's source:
+  # gateways of other services write the same metrics to the same tenant.
+  alerts.IdrAgentgatewayConfigRefused = {
+    expr = "agentgateway_config_synchronized{source=${builtins.toJSON unit}} == 0";
+    for = "5m";
+    annotations.summary = "agentgateway {{ $labels.source }} on {{ $labels.machine }} refused its configuration, or a file that it reads, and serves the previous one.";
+  };
 in {
   _class = "service";
   key = toString ./server.nix;
   imports = [
     top.self.modules.service.mesh
     top.self.modules.service.coraza
+    top.self.modules.service.telemetry
     # Where an operator's idr.dataDir goes, with idr's systemd module.
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectory) {idr.stateDirectory = "/var/lib/private/${runtimeDirectory}";};})
   ];
@@ -450,6 +476,14 @@ in {
     # One certificate for the names of all applications: a gateway presents
     # one. Without an authority, the mesh's assertion tells why none is issued.
     idr.mesh.tls.certificates = lib.mkIf (cfg.issued != []) {agentgateway.names = lib.unique cfg.issued;};
+
+    idr.telemetry = lib.mkIf (statsEndpoint != null) {
+      metrics.agentgateway = {
+        format = "prometheus";
+        tcp = statsEndpoint;
+      };
+      alerts.idr-agentgateway.rules = lib.mapAttrsRecursive (_: lib.mkDefault) alerts;
+    };
 
     idr.agentgateway-server.config = {
       statsAddr = lib.mkDefault "[::]:15020";

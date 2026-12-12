@@ -43,6 +43,7 @@ import Data.Aeson.Types (Parser)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
+import Data.List.NonEmpty (NonEmpty)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as M
 import Data.Text (Text)
@@ -61,10 +62,9 @@ data Declared = Declared
     -- The mesh's file of the lease of the machine that applies.
     lease :: FilePath,
     status :: FilePath,
-    -- Which declaration this is, and where the machine notes since when it
-    -- has it.
-    declaration :: Text,
-    record :: FilePath,
+    -- The mesh's command that tells whether the cluster follows this
+    -- machine's declaration.
+    check :: NonEmpty String,
     mons :: [Name],
     -- Replicated CRUSH rules and erasure code profiles, by their names.
     crushRules :: Map Name CrushRule,
@@ -250,8 +250,7 @@ instance FromJSON Declared where
       <*> o .: "auth"
       <*> o .: "lease"
       <*> o .: "status"
-      <*> o .: "declaration"
-      <*> o .: "record"
+      <*> o .: "check"
       <*> o .: "mons"
       <*> o .: "crush_rules"
       <*> o .: "erasure_code_profiles"

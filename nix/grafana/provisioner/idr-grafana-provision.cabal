@@ -1,0 +1,43 @@
+cabal-version: 3.0
+name:          idr-grafana-provision
+version:       0.1.0.0
+build-type:    Simple
+license:       MIT
+synopsis:
+  Applies a Grafana's declared folders, dashboards and alerting through its API
+
+executable idr-grafana-provision
+  default-language:   GHC2021
+  default-extensions:
+    LambdaCase
+    OverloadedStrings
+
+  ghc-options:        -Wall -Werror=incomplete-patterns -threaded
+  hs-source-dirs:     app src
+  main-is:            Main.hs
+  other-modules:
+    IDR.Grafana.Provision.Api
+    IDR.Grafana.Provision.Apply
+    IDR.Grafana.Provision.Json
+    IDR.Grafana.Provision.Render
+
+  build-depends:
+    , aeson
+    , base               >=4.18 && <5
+    , base64-bytestring
+    , bytestring
+    , containers
+    , crypton
+    , directory
+    , filepath
+    , http-client
+    , http-types
+    , idr-common
+    , process
+    , ram
+    , scientific
+    , systemd
+    , text
+    , time
+    , unix
+    , vector

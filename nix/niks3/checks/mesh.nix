@@ -2,6 +2,7 @@ top: {lib, ...}: {
   perSystem = {pkgs, ...}: {
     checks.niks3-mesh = pkgs.testers.runNixOSTest ({
       config,
+      nodes,
       autheliaFixture,
       meshFixture,
       ...
@@ -105,7 +106,10 @@ top: {lib, ...}: {
         nodes,
         ...
       }: {
-        imports = [top.self.modules.nixos.oidc-tokens];
+        imports = [
+          top.self.modules.nixos.oidc-tokens
+          (lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})
+        ];
         services.postgresql = {
           enable = true;
           ensureDatabases = ["cache"];
@@ -350,7 +354,9 @@ top: {lib, ...}: {
           assert status("/nix-cache-info", *token) == "200"
           assert status("/metrics", *token) == "404"
           assert status("/api/cache-stats", *token) == "404"
-          alpha.succeed(inside("curl --silent --fail http://[::1]:5751/metrics | grep go_goroutines > /dev/null", "cache"))
+          alpha.wait_for_unit("telemetry-collector.service")
+          metrics = "${nodes.alpha.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.cache.metrics.niks3.address}"
+          alpha.wait_until_succeeds(inside(f"curl --silent --fail http://{metrics}/metrics | grep go_goroutines > /dev/null", "telemetry-collector"), timeout=30)
           for name in ("cache", "cache-standby"):
               alpha.succeed(f"systemctl is-active {name}-gc.timer")
 

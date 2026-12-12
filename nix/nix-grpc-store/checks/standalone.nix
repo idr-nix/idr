@@ -57,6 +57,7 @@ top: {lib, ...}: {
         name = "nix-grpc-store-standalone";
 
         nodes.alpha = {config, ...}: {
+          imports = [(lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})];
           system.services = {
             store = {
               imports = [top.self.modules.service.nix-grpc-store];
@@ -271,6 +272,12 @@ top: {lib, ...}: {
             beta.wait_until_succeeds(nix("store", "info", "--store", q(grpc(STORE, "ci"))), timeout=60)
             beta.wait_until_succeeds(nix("store", "info", "--store", q(grpc(ISOLATED, "ci"))), timeout=60)
             beta.wait_until_succeeds(nix("store", "info", "--store", q(grpc(EXTERNAL, "ci"))), timeout=60)
+
+            with subtest("the collector scrapes the daemon directly"):
+                alpha.wait_for_unit("telemetry-collector.service")
+                metrics = "${nodes.alpha.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.store.metrics.nix-grpc-store.address}"
+                worker = q('^nix_grpc_build_info{.*worker="local-builder"')
+                alpha.wait_until_succeeds(inside(f"curl --silent --fail http://{metrics}/metrics | grep {worker}", "telemetry-collector"), timeout=30)
 
             def drv(args):
                 return beta.succeed(nix("eval", "--raw", "--impure", "-f", DERIVATIONS, args, "drvPath")).strip()

@@ -300,6 +300,47 @@ top: {
   # Authelia maps these aliases after IDR has evaluated the settings.
   traces = lib.any (path: at path cfg.settings == "trace") [["log" "level"] ["log_level"] ["logs_level"]];
   serverTLS = lib.any defined [["server" "tls"] ["tls_key"] ["tls_cert"]];
+  # Where a client in the workload's namespace reaches the metrics, when
+  # Authelia serves them over TCP: the address that it listens on, or
+  # loopback for a wildcard, with Authelia's defaults for what the address
+  # leaves out. A host name other than localhost is resolved only on the
+  # machine.
+  metricsEndpoint = let
+    given = at ["telemetry" "metrics" "address"] cfg.settings;
+    text =
+      if given == null
+      then "tcp://:9959/metrics"
+      else given;
+    parts = builtins.match "(([a-z0-9]+)://)?(\\[[^]]*]|[^[/:]*)(:([0-9]{0,5}))?(/.*)?" text;
+    scheme =
+      if lib.elemAt parts 1 != null
+      then lib.elemAt parts 1
+      else if lib.hasPrefix "/" text
+      then "unix"
+      else "tcp";
+    host = lib.removePrefix "[" (lib.removeSuffix "]" (lib.elemAt parts 2));
+    portText = lib.elemAt parts 4;
+    port =
+      if portText == null || portText == "" || lib.toIntBase10 portText == 0
+      then 9959
+      else lib.toIntBase10 portText;
+    address =
+      if lib.elem host ["" "localhost"]
+      then
+        if scheme == "tcp6"
+        then "::1"
+        else "127.0.0.1"
+      else top.idr-lib.listenerAddress host;
+  in
+    if at ["telemetry" "metrics" "enabled"] cfg.settings == true && lib.isString text && parts != null && lib.elem scheme ["tcp" "tcp4" "tcp6"] && address != null && port <= 65535
+    then {
+      inherit address port;
+      path =
+        if lib.elemAt parts 5 == null
+        then "/metrics"
+        else lib.elemAt parts 5;
+    }
+    else null;
 
   ingressIds = map (gateway: gateway.id) (lib.filter (gateway: gateway.ingress != null) (lib.attrValues config.idr.envoy.gateways));
   meshId = config.idr.mesh.id;
@@ -401,6 +442,7 @@ in {
   imports = [
     top.self.modules.service.mesh
     top.self.modules.service.envoy-gateways
+    top.self.modules.service.telemetry
     # Where an operator's idr.dataDir goes, with idr's systemd module.
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectory) {idr.stateDirectory = "/var/lib/private/${instance}";};})
   ];
@@ -615,6 +657,13 @@ in {
 
     configData."authelia.yml".source = file;
 
+    idr.telemetry.metrics = lib.mkIf (metricsEndpoint != null) {
+      authelia = {
+        format = "prometheus";
+        tcp = metricsEndpoint;
+      };
+    };
+
     # systemd gives ExecStartPre and ExecStart separate credential snapshots.
     # Validate privately and then replace the launcher in the same process,
     # so Authelia starts with the snapshot that was just validated.
@@ -639,7 +688,7 @@ in {
         UMask = "0077";
         LoadCredential = lib.mapAttrsToList (name: secret: "${name}:${toString secret.path}") loaded;
         # Started once Authelia answers; failed once it has gone.
-        ExecStartPost = "${pkgs.writers.writeNu "authelia-ready" (builtins.readFile ./ready.nu)} \$MAINPID http://127.0.0.1:${toString cfg.port}/api/health";
+        ExecStartPost = top.idr-lib.waitForHttp pkgs "Authelia" "http://127.0.0.1:${toString cfg.port}/api/health";
         Restart = "always";
         RestartSec = "5s";
         # Authelia ends its requests on SIGTERM.

@@ -54,6 +54,9 @@ data Outcome = Outcome
     -- The installed peers' weights, by mesh address; linked peers weigh 1.
     weights :: Map Text Int,
     readiness :: Map Text R.Readiness,
+    -- The installed peers whose registration, or this workload's own, is not
+    -- in etcd, by mesh address.
+    absent :: Set Text,
     -- DNS aliases declared for peer services and local links.
     named :: [(Text, ServiceId)],
     -- The linked workloads, and the installed peer services this workload
@@ -71,15 +74,24 @@ data Install = Install
   }
 
 -- Addresses for new work. Draining peers retain their tunnel and stay in the
--- full membership view. Linked workloads retain their direct addressing.
+-- full membership view. Linked workloads retain their direct addressing. A
+-- peer whose registration left etcd, as one on a machine that is cut off,
+-- keeps its tunnel, but gets new work only while no registered instance of
+-- its service is eligible: during an outage of etcd, or of this workload's
+-- own registration, every instance stays.
 serving :: Outcome -> Map ServiceId (Map Text Int)
-serving outcome =
-  Map.fromListWith
-    Map.union
-    [ (service, Map.singleton at (Map.findWithDefault 1 at (weights outcome)))
-    | (service, at, _) <- installed outcome,
-      R.eligible (Map.findWithDefault R.ready at (readiness outcome))
-    ]
+serving outcome = Map.map preferRegistered eligible
+  where
+    eligible =
+      Map.fromListWith
+        Map.union
+        [ (service, Map.singleton at (Map.findWithDefault 1 at (weights outcome)))
+        | (service, at, _) <- installed outcome,
+          R.eligible (Map.findWithDefault R.ready at (readiness outcome))
+        ]
+    preferRegistered addresses =
+      let registered = Map.withoutKeys addresses (absent outcome)
+       in if Map.null registered then addresses else registered
 
 -- Without a desired state only declarations, routes and key stores are
 -- applied. The previous desired state tells which endpoints moved.
@@ -95,7 +107,7 @@ apply unreadable ns paths previous desired = do
   let prefix = settingsPrefix configured
       declarations = settingsPeers configured
       declared = Map.keysSet declarations
-      -- Peers on this machine in other meshes, at their local instance.
+      -- Linked peers on this machine, at their local instance.
       linked = Map.toList (settingsLinks configured)
       linkAddress (service, link) = meshAddress (linkPrefix link) service localInstance
       linkPeers = [(service, linkAddress l, Nothing) | l@(service, _) <- linked]
@@ -111,17 +123,18 @@ apply unreadable ns paths previous desired = do
         (ident, label) <- desired >>= D.localName
         let service = settingsId configured
         pure (service, meshAddress prefix service ident, label)
-      outcome switch installed' weights' health' =
-        Outcome ownKey (WG.listenPort interface) (fmap PSK.advert stores) changed switch installed' local weights' health' names (forwarded configured)
+      outcome switch installed' weights' health' absent' =
+        Outcome ownKey (WG.listenPort interface) (fmap PSK.advert stores) changed switch installed' local weights' health' absent' names (forwarded configured)
   case desired of
-    Nothing -> pure (outcome Nothing linkPeers Map.empty Map.empty)
+    Nothing -> pure (outcome Nothing linkPeers Map.empty Map.empty Set.empty)
     Just d -> do
       peers <- installable prefix declared ownKey stores d
       later <- install ns paths current (maybe Set.empty (moved d) previous) peers
       let weights' = Map.fromList [(address i, fromMaybe 1 (D.weight (peer i))) | i <- peers]
           health i = fromMaybe R.ready (D.readiness (peer i))
           health' = Map.fromList [(address i, health i) | i <- peers]
-      pure (outcome later ([(D.service (peer i), address i, D.instanceName (peer i)) | i <- peers] ++ linkPeers) weights' health')
+          absent' = Set.fromList [address i | i <- peers, not (D.present (peer i))]
+      pure (outcome later ([(D.service (peer i), address i, D.instanceName (peer i)) | i <- peers] ++ linkPeers) weights' health' absent')
 
 -- The linked workloads that this one forwards peer services for, with those
 -- services.

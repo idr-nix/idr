@@ -1,6 +1,7 @@
 top: {
   config,
   lib,
+  options,
   ...
 }: let
   services = import ./qemu/guest-services.nix {
@@ -12,6 +13,10 @@ in {
   imports = [../../qemu-network/options.nix];
 
   config = lib.mkIf (config.idr.preset.base.enable && !config.boot.isContainer && config.systemd.network.enable) {
+    idr = lib.optionalAttrs (options ? idr.telemetry) {
+      telemetry.sources.network.units = ["idr-qemu-network.service"];
+      telemetry.sources.ssh = lib.mkIf config.services.openssh.enable {units = ["idr-qemu-ssh.service"];};
+    };
     boot.initrd.availableKernelModules = ["qemu_fw_cfg" "virtio_pci" "virtio_net"];
 
     systemd.services.idr-qemu-network = services.network;

@@ -64,6 +64,7 @@ top: {lib, ...}: {
         };
 
         nodes.server = {pkgs, ...}: {
+          imports = [top.self.modules.nixos.telemetry];
           idr.network.physical.enable = true;
           services.openssh = {
             enable = true;
@@ -172,7 +173,7 @@ top: {lib, ...}: {
           };
         };
 
-        testScript = ''
+        testScript = assert lib.elem "idr-disk-unlock@.service" nodes.server.idr.telemetry.sources.idr-disk-unlock.units; ''
           start_all()
           server.wait_for_unit("idr-disk-unlock.socket")
           server.wait_for_unit("sops-install-secrets.service")
@@ -186,8 +187,8 @@ top: {lib, ...}: {
               server.succeed("systemctl stop idr-disk-unlock.socket")
               client.shutdown()
               client.start()
-              client.wait_for_console_text("Please enter passphrase for disk cryptroot")
-              server.wait_until_succeeds("ip netns exec physical nc -z -w 2 client 2222")
+              # Kernel messages can split the passphrase prompt on the console.
+              server.wait_until_succeeds("ip netns exec physical nc -z -w 2 client 2222", timeout=90)
               server.fail("ip netns exec physical nc -z -w 2 client 22")
 
           with subtest("initrd retries and the server decrypts and sends the authorized disk key"):

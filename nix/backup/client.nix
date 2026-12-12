@@ -1,6 +1,7 @@
 top: {
   config,
   lib,
+  options,
   pkgs,
   ...
 }: let
@@ -31,43 +32,48 @@ in {
     };
   };
 
-  config = lib.mkIf cfg.enable {
-    users.groups.${user} = {};
-    users.users.${user} = {
-      isSystemUser = true;
-      group = user;
-      home = "/var/empty";
-      shell = pkgs.bash;
-      openssh.authorizedKeys.keys = map (member: "restrict ${member.sshPublicKey}") (lib.attrValues servers);
-    };
-    services.openssh = {
-      enable = true;
-      extraConfig = ''
-        Match User ${user}
-          SetEnv PATH=/run/booted-system/sw/bin:/run/current-system/sw/bin
-        Match all
-      '';
-    };
-
-    systemd.services.idr-backup-access = {
-      description = "Authorize read-only ZFS replication for backup servers";
-      wantedBy = ["multi-user.target" "sysinit-reactivation.target"];
-      after = ["zfs.target" "systemd-sysusers.service" "userborn.service"];
-      before = ["sanoid.service"];
-      partOf = ["sysinit-reactivation.target"];
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-        ExecStart = "${access} allow";
-        ExecStop = "${access} unallow";
+  config = lib.mkIf cfg.enable (lib.mkMerge [
+    {
+      users.groups.${user} = {};
+      users.users.${user} = {
+        isSystemUser = true;
+        group = user;
+        home = "/var/empty";
+        shell = pkgs.bash;
+        openssh.authorizedKeys.keys = map (member: "restrict ${member.sshPublicKey}") (lib.attrValues servers);
       };
-    };
+      services.openssh = {
+        enable = true;
+        extraConfig = ''
+          Match User ${user}
+            SetEnv PATH=/run/booted-system/sw/bin:/run/current-system/sw/bin
+          Match all
+        '';
+      };
 
-    system.build.idr.meta.backup = {
-      inherit user;
-      inherit (cfg) datasets;
-      port = builtins.head config.services.openssh.ports;
-      networkPrefix = config.idr.qemu.networkPrefix or null;
-    };
-  };
+      systemd.services.idr-backup-access = {
+        description = "Authorize read-only ZFS replication for backup servers";
+        wantedBy = ["multi-user.target" "sysinit-reactivation.target"];
+        after = ["zfs.target" "systemd-sysusers.service" "userborn.service"];
+        before = ["sanoid.service"];
+        partOf = ["sysinit-reactivation.target"];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          ExecStart = "${access} allow";
+          ExecStop = "${access} unallow";
+        };
+      };
+
+      system.build.idr.meta.backup = {
+        inherit user;
+        inherit (cfg) datasets;
+        port = builtins.head config.services.openssh.ports;
+        networkPrefix = config.idr.qemu.networkPrefix or null;
+      };
+    }
+    (lib.optionalAttrs (options ? idr.telemetry) {
+      idr.telemetry.sources.idr-backup.units = ["idr-backup-access.service"];
+    })
+  ]);
 }

@@ -1,16 +1,27 @@
 top: {
   config,
   lib,
+  systemdPackage,
   ...
 }: let
   inherit (lib) mkOption types;
   cfg = config.idr.mesh;
+  # Service modules receive no pkgs; the service manager's package tells the
+  # machine's system.
+  declarationPackage = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system}.callPackage ./declaration {};
   serviceIdPattern = "[0-9a-f]{12}";
   sharedName = types.strMatching "[a-z0-9][a-z0-9-]{0,62}";
   names = lib.concatMap (peer: peer.names) (lib.attrValues cfg.peers);
   inherit (import ../preset/network/ports.nix {inherit lib;}) ports proto publish;
-  # Where a unit of the workload runs, by the main unit's name.
-  workload = name: {
+  # The capabilities that the mesh takes from the units of a workload,
+  # which a unit can keep with keepCapabilities.
+  removedCapabilities = ["CAP_NET_ADMIN" "CAP_NET_RAW" "CAP_SYS_ADMIN"];
+  keptCapabilities = types.listOf (types.enum removedCapabilities);
+  # Where a unit of the workload runs, by the main unit's name, with the
+  # capabilities that it keeps.
+  workload = name: kept: let
+    removed = lib.subtractLists kept removedCapabilities;
+  in {
     # Wanted, not required: a start that fails for a required unit is never
     # repeated, while one that fails itself restarts. The start checks these.
     wants = ["idr-mesh-agent.service" "idr-mesh-apply@${name}.service" "idr-mesh-dns.service" "idr-mesh-netns@${name}.service" "idr-mesh-dns-link@${name}.service" "idr-mesh-publish@${name}.service" "idr-mesh-firewall@${name}.service"];
@@ -27,7 +38,7 @@ top: {
         InaccessiblePaths = ["/run/nscd"];
       }
       // lib.optionalAttrs cfg.confine {
-        CapabilityBoundingSet = lib.mkAfter ["~CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN"];
+        CapabilityBoundingSet = lib.mkAfter (lib.optional (removed != []) "~${lib.concatStringsSep " " removed}");
         NoNewPrivileges = true;
         RestrictNamespaces = true;
       };
@@ -42,6 +53,14 @@ in {
 
   options.idr.mesh = {
     healthChecks = import ./readiness/options.nix lib;
+
+    healthChecked = mkOption {
+      type = types.bool;
+      readOnly = true;
+      default = cfg.healthChecks != {} || cfg.rolling.enable;
+      defaultText = lib.literalExpression "config.idr.mesh.healthChecks != {} || config.idr.mesh.rolling.enable";
+      description = "Whether the instances report their readiness, as they do with health checks or rolling restarts. Peers then reach only those that are ready.";
+    };
 
     id = mkOption {
       type = types.strMatching serviceIdPattern;
@@ -99,6 +118,12 @@ in {
       description = "The machine's `idr.mesh.etcd` cluster that this service registers in; `idr.mesh.defaultEtcd` when null.";
     };
 
+    cluster = mkOption {
+      type = types.nullOr types.str;
+      readOnly = true;
+      description = "The machine's `idr.mesh.etcd` cluster that this service registers in, which its machine sets: `etcd`, or `idr.mesh.defaultEtcd` when that is null.";
+    };
+
     ipv6Prefix = mkOption {
       type = types.nullOr types.str;
       readOnly = true;
@@ -113,6 +138,11 @@ in {
           example = "other";
           description = "The machine's `idr.mesh.etcd` cluster that the peer service registers in; this service's when null. A peer in another cluster runs on the same machine, which links the two services directly.";
         };
+        options.link = mkOption {
+          type = types.bool;
+          default = false;
+          description = "Whether this workload reaches only the peer's instance on this machine, over a link, rather than its instances over WireGuard; always so for a peer in another cluster. That instance must be the only one of its service on the machine and declare this service as linked too.";
+        };
         options.routes = mkOption {
           type = types.listOf (types.strMatching serviceIdPattern);
           default = [];
@@ -122,7 +152,7 @@ in {
         options.psk = mkOption {
           type = types.nullOr top.idr-lib.types.secret;
           default = null;
-          description = "WireGuard preshared key shared by this pair of services, a secret of `idr.secrets` or one written here as a source. Required for a peer in this service's cluster.";
+          description = "WireGuard preshared key shared by this pair of services, a secret of `idr.secrets` or one written here as a source. Required for a peer in this service's cluster that is not linked.";
         };
         options.names = mkOption {
           type = types.listOf (types.strMatching "(\\*\\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?");
@@ -139,13 +169,13 @@ in {
           type = types.listOf sharedName;
           default = [];
           example = ["greeting"];
-          description = "For a peer in this service's cluster: names from the peer's `idr.mesh.shared` that this workload reads, as `/run/idr-mesh/shared/<peer id>/<name>.json`.";
+          description = "For a peer in this service's cluster that is not linked: names from the peer's `idr.mesh.shared` that this workload reads, as `/run/idr-mesh/shared/<peer id>/<name>.json`.";
         };
         options.trust = mkOption {
           type = types.listOf sharedName;
           default = [];
           example = ["ca"];
-          description = "For a peer in this service's cluster: names from the peer's `idr.mesh.shared`. This workload trusts the PEM certificates in each value's `certificates` list, in addition to the system's: they are added to its `/etc/ssl/certs`, without a restart.";
+          description = "For a peer in this service's cluster that is not linked: names from the peer's `idr.mesh.shared`. This workload trusts the PEM certificates in each value's `certificates` list, in addition to the system's: they are added to its `/etc/ssl/certs`, without a restart.";
         };
         options.inbound = mkOption {
           type = types.listOf (types.submodule {
@@ -168,7 +198,7 @@ in {
           readOnly = true;
           description = ''
             Module for the peer service to import, for a peer in this service's
-            cluster: it declares this service as its peer, with the same PSK,
+            cluster that is not linked: it declares this service as its peer, with the same PSK,
             and trusts the certificates of `idr.mesh.tls`,
             so that the PSK is given once. The PSK must then be a secret
             source, which both services' machines read.
@@ -358,16 +388,47 @@ in {
       '';
     };
 
-    metricsFile = mkOption {
-      type = types.nullOr (types.strMatching "/(run|var/lib|var/cache)/[^/]+/[^/]+");
-      default = null;
-      example = "/run/my-app/metrics.prom";
+    declarations = mkOption {
+      type = types.attrsOf (types.submodule ({name, ...} @ declaration: {
+        options = {
+          file = mkOption {
+            type = types.path;
+            description = "What the service's instances apply, without secrets: its content is the declaration.";
+          };
+          secrets = mkOption {
+            type = types.listOf top.idr-lib.types.secret;
+            default = [];
+            example = lib.literalExpression "[config.idr.secrets.users]";
+            description = ''
+              Secrets that the instances apply with the file, such as keys.
+              Their content is a part of the declaration, so a changed secret
+              makes a newer declaration. Root on each machine reads them; the
+              units that run `check` need not. The shared value holds an
+              Argon2id digest of them, which every instance reads, and the
+              peers that read the value.
+            '';
+          };
+          lease = mkOption {
+            type = types.nullOr sharedName;
+            default = null;
+            description = "Name of a mesh lease that only an instance following this declaration can hold. Its unit checks both the lease and the declaration before applying changes.";
+          };
+          check = mkOption {
+            type = types.listOf types.str;
+            readOnly = true;
+            default = [(lib.getExe declarationPackage) "check" "${declaration.config.file}" "/run/idr-mesh/shared/${cfg.id}/${name}.json" "/run/idr-mesh/declarations/${name}.json"];
+            defaultText = lib.literalMD "`idr-mesh-declaration check` with the file, the shared value and the instance's declaration";
+            description = "Command for a unit of the workload that tells whether the service follows this instance's declaration: it exits with 0 when it does, 1 when it follows another one or none yet, and 2 when that cannot be told, and prints which. With `--json` after it, it prints one JSON object instead, which also gives the generation of the stored declaration.";
+          };
+        };
+      }));
+      default = {};
+      example = lib.literalExpression ''{provisioning.file = pkgs.writeText "provisioning.json" "{}";}'';
       description = ''
-        A file of Prometheus metrics, in the text format, that the workload
-        keeps up to date on the host, directly in its runtime, state or
-        cache directory. When the machine has
-        `idr.mesh.metrics.textfileDirectory`, the mesh copies it there as
-        `idr-service-<name>.prom` with its own metrics.
+        Declarations that the service's instances apply to a state they share.
+        The service follows the one that an instance received last, kept as
+        the shared value of the same name: an instance whose declaration is
+        another applies nothing.
       '';
     };
 
@@ -413,6 +474,30 @@ in {
         `modules.service.nix-daemon`'s build sandbox. A unit that runs as
         root could then leave the namespace.
       '';
+    };
+
+    keepCapabilities = {
+      service = mkOption {
+        type = keptCapabilities;
+        default = [];
+        example = ["CAP_NET_RAW"];
+        description = ''
+          Capabilities that the service's main unit keeps of those that the
+          mesh takes from the units of a workload. Each widens what a
+          compromised unit can do to the workload's network namespace:
+          `CAP_NET_RAW` opens packet and raw sockets, whose traffic bypasses
+          the namespace's nftables rules; `CAP_NET_ADMIN` changes the
+          namespace's firewall and routes; `CAP_SYS_ADMIN` is broad, as it
+          mounts file systems, among much else. A unit keeps one only where
+          its own `CapabilityBoundingSet` allows it.
+        '';
+      };
+      services = mkOption {
+        type = types.attrsOf keptCapabilities;
+        default = {};
+        example = {worker = ["CAP_NET_RAW"];};
+        description = "Capabilities that a unit of `units`, by its name there, keeps of those that the mesh takes from the units of a workload, as `keepCapabilities.service` describes.";
+      };
     };
 
     firewall = {
@@ -490,6 +575,12 @@ in {
   };
 
   config.assertions = [
+    (let
+      unknown = lib.subtractLists cfg.units (lib.attrNames cfg.keepCapabilities.services);
+    in {
+      assertion = unknown == [];
+      message = "idr.mesh.keepCapabilities.services names units that idr.mesh.units does not list: ${lib.concatStringsSep ", " unknown}.";
+    })
     {
       assertion = lib.all (unit: lib.elem unit cfg.units) cfg.restartUnitsOnAddressChange;
       message = "idr.mesh.restartUnitsOnAddressChange must name units from idr.mesh.units.";
@@ -531,6 +622,14 @@ in {
       message = "Each name in idr.mesh.peers can lead to only one peer.";
     }
     {
+      assertion = lib.allUnique cfg.leases;
+      message = "Each mesh lease must be declared once, either in idr.mesh.leases or on one declaration.";
+    }
+    {
+      assertion = cfg.tls.caSecret == null || !(cfg.declarations ? ca);
+      message = "idr.mesh.declarations.ca would take the shared value ca of idr.mesh.tls.";
+    }
+    {
       assertion = cfg.tls.certificates == {} || cfg.tls.caSecret != null;
       message = "idr.mesh.tls.certificates are issued only with idr.mesh.tls.caSecret.";
     }
@@ -544,14 +643,18 @@ in {
     content = (import ./singleton-rules.nix {inherit lib;}).workload;
   };
 
-  # The instances share their authority as the value ca.
-  config.idr.mesh.shared = lib.optional (cfg.tls.caSecret != null) "ca" ++ lib.optional (cfg.initialInstance != null) cfg.initialInstance;
+  # The instances share their authority as the value ca, and each
+  # declaration as a value of its name.
+  config.idr.mesh.leases = lib.filter (lease: lease != null) (map (declared: declared.lease) (lib.attrValues cfg.declarations));
+  config.idr.mesh.shared = lib.optional (cfg.tls.caSecret != null) "ca" ++ lib.optional (cfg.initialInstance != null) cfg.initialInstance ++ lib.attrNames cfg.declarations;
 
   # The publish link's unit exists whether or not ports are published, so
   # publishing never changes this unit.
-  config.systemd.service = {name, ...}:
-    lib.recursiveUpdate (workload name) {
-      wants = (workload name).wants ++ map (unit: "${name}-${unit}.service") cfg.units;
+  config.systemd.service = {name, ...}: let
+    main = workload name cfg.keepCapabilities.service;
+  in
+    lib.recursiveUpdate main {
+      wants = main.wants ++ map (unit: "${name}-${unit}.service") cfg.units;
     };
 
   # Further units join the main unit's workload. The main unit wants them,
@@ -559,7 +662,7 @@ in {
   config.systemd.services = lib.genAttrs cfg.units (unit: {name, ...}: let
     main = lib.removeSuffix "-${unit}" name;
   in
-    lib.recursiveUpdate (workload main) {
+    lib.recursiveUpdate (workload main (cfg.keepCapabilities.services.${unit} or [])) {
       unitConfig.StopWhenUnneeded = true;
     });
 }

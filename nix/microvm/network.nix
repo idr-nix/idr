@@ -304,6 +304,9 @@ in {
           })
         vms;
     })
+    (lib.optionalAttrs (options ? idr.telemetry) (mkIf (vms != {}) {
+      idr.telemetry.sources.idr-microvm.units = ["dnsmasq.service"];
+    }))
     (mkIf (config.idr.microvm.vms != {} && cfg.firewall.enable) {
       networking.nftables = {
         enable = true;

@@ -202,9 +202,11 @@ system.services.ceph.idr.ceph.cluster.config.global.osd_pool_default_size = 3;
 
 Declare the running cluster's resources under `idr.ceph.cluster`. The
 cluster corrects manual changes to managed resources and retries operations
-that fail. If a deployment reaches only some machines, the declaration
-deployed last takes effect once it reaches the monitor machine that applies
-it. Meanwhile, a machine with an older declaration applies nothing.
+that fail. If a deployment reaches only some machines, the
+[declaration deployed last](../mesh/README.md#declarations) takes effect once
+it reaches a ready monitor machine. Only a monitor with that declaration
+can hold the lease to apply it. A changed key or dashboard certificate
+also makes a newer declaration.
 
 Use letters, digits and `._/:$-` for `cluster.config` section and option
 names. Start each name with a letter or digit. The same rules apply to
@@ -1225,16 +1227,9 @@ system.services.ceph = {
 
 Enable `prometheus` in `idr.ceph.cluster.mgr.modules`. The active manager
 serves metrics over HTTP on port 9283 by default. The cluster service
-opens this port to its own instances. On the cluster service, list the
-TCP port in `inbound` for the metrics scraper's mesh ID.
-
-```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.mesh.peers."f6f6f6f6f6f6" = {
-  psk = {sopsFile = ./metrics-psk.enc.json; key = "psk";};
-  inbound = [{proto = "tcp"; port = 9283;}];
-};
-```
+opens this port to its own instances. A
+[telemetry collector](../telemetry/README.md) on each machine with a manager
+reads them.
 
 Declare `cluster.auth."client.crash".key` to collect crash reports. Each
 storage machine posts its daemons' reports to the cluster. List them with

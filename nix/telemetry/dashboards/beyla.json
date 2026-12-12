@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 39,
+  "tags": ["Beyla"],
+  "time": {"from": "now-1h", "to": "now"},
+  "panels": [
+    {
+      "id": 1,
+      "title": "HTTP requests per second",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 0, "w": 8, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${metrics}"},
+      "fieldConfig": {"defaults": {"unit": "reqps"}},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (server_port) (rate(http_server_request_duration_seconds_count{source=\"$source\", endpoint=\"beyla\"}[5m]))",
+          "legendFormat": "{{server_port}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "HTTP 5xx responses per second",
+      "type": "timeseries",
+      "gridPos": {"x": 8, "y": 0, "w": 8, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${metrics}"},
+      "fieldConfig": {"defaults": {"unit": "reqps"}},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (server_port) (rate(http_server_request_duration_seconds_count{source=\"$source\", endpoint=\"beyla\", http_response_status_code=~\"5..\"}[5m])) or 0 * sum by (server_port) (rate(http_server_request_duration_seconds_count{source=\"$source\", endpoint=\"beyla\"}[5m]))",
+          "legendFormat": "{{server_port}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "HTTP request duration (p95)",
+      "type": "timeseries",
+      "gridPos": {"x": 16, "y": 0, "w": 8, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "${metrics}"},
+      "fieldConfig": {"defaults": {"unit": "s"}},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, server_port) (rate(http_server_request_duration_seconds_bucket{source=\"$source\", endpoint=\"beyla\"}[5m])))",
+          "legendFormat": "{{server_port}}"
+        }
+      ]
+    }
+  ]
+}

@@ -361,21 +361,20 @@ On the gateway machine, `/run/idr-coturn-<service>/status.json` shows the
 addresses, each generation's state and allocation count, and any problem
 applying the configuration. A `null` allocation count means unavailable.
 
-The same directory holds `metrics.prom`. Set the machine's
-`idr.mesh.metrics.textfileDirectory` to the directory watched by
-node_exporter's textfile collector. Every series has an `gateway` label with
-the service name. Coturn's own series also have `slot` and `state` labels.
+The same directory holds `metrics.prom`. On a machine with a
+[telemetry collector](../telemetry/README.md), these are metrics of the
+service's source. Every series has a `gateway` label with the service name.
+Coturn's own series also have `slot` and `state` labels.
 For relay capacity, sum `turn_total_allocations` across generations on each
 instance and compare it with the size of its relay range.
-See [mesh monitoring](../mesh/README.md#monitoring).
 
-| Metric | What it shows | Example alert condition |
-|---|---|---|
-| `idr_coturn_generations` | Generations by `state` (`current`, `draining`, `stopping`). | |
-| `idr_coturn_slots_free` | Slots available for new generations. | Fewer than 2. |
-| `idr_coturn_oldest_drain_seconds` | Age of the oldest drain, or 0. | More than 86400 seconds. |
-| `idr_coturn_forced_stops_total` | Draining generations stopped to free a slot. | `increase(idr_coturn_forced_stops_total[1h]) > 0` |
-| `idr_coturn_start_failures_total` | Failed attempts to start a replacement or switch traffic to it. | |
-| `idr_coturn_problem` | 1 while the gateway cannot apply the requested configuration. | 1 for ten minutes. |
-| `idr_coturn_database_applied_timestamp_seconds` | Unix time of the last database update, or 0. | |
-| `idr_coturn_status_timestamp_seconds` | Unix time when the metrics file was written. | `time() - idr_coturn_status_timestamp_seconds > 120` |
+| Metric | What it shows |
+|---|---|
+| `idr_coturn_generations` | Generations by `state` (`current`, `draining`, `stopping`). |
+| `idr_coturn_slots_free` | Slots available for new generations. |
+| `idr_coturn_oldest_drain_seconds` | Age of the oldest drain, or 0. |
+| `idr_coturn_forced_stops_total` | Draining generations stopped to free a slot. |
+| `idr_coturn_start_failures_total` | Failed attempts to start a replacement or switch traffic to it. |
+| `idr_coturn_problem` | 1 while the gateway cannot apply the requested configuration. |
+| `idr_coturn_database_applied_timestamp_seconds` | Unix time of the last database update, or 0. |
+| `idr_coturn_status_timestamp_seconds` | Unix time when the metrics file was written. |

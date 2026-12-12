@@ -28,10 +28,11 @@ import System.Environment (getArgs)
 import System.Timeout (timeout)
 
 main :: IO ()
-main = getArgs >>= \case
-  ["--lookup-cancellation"] -> checkLookupCancellation
-  [url, user, passwordFile] -> checkCalls url user passwordFile
-  _ -> fail "Expected --lookup-cancellation or URL USER PASSWORD_FILE."
+main =
+  getArgs >>= \case
+    ["--lookup-cancellation"] -> checkLookupCancellation
+    [url, user, passwordFile] -> checkCalls url user passwordFile
+    _ -> fail "Expected --lookup-cancellation or URL USER PASSWORD_FILE."
 
 checkCalls :: String -> String -> FilePath -> IO ()
 checkCalls url user passwordFile = do

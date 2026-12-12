@@ -694,6 +694,26 @@ in
   assert config.config.statsAddr == "unix:\${IDR_AGENTGATEWAY_PROCESS}/stats";
   assert failed (evaluated [{idr.agentgateway-server.backends = null;}]) == [];
   assert settings.stats == "[::]:9000";
+  # A collector reads the statistics where the supervisor serves them.
+  assert lib.mapAttrs (_: metrics: {
+    inherit (metrics) format;
+    inherit (metrics.tcp) address port;
+  })
+  service.idr.telemetry.metrics
+  == {
+    agentgateway = {
+      format = "prometheus";
+      address = "::1";
+      port = 9000;
+    };
+  };
+  assert (evaluated [{idr.agentgateway-server.config.statsAddr = "127.0.0.2:9100";}]).idr.telemetry.metrics.agentgateway.tcp.address == "127.0.0.2";
+  # The alert on the statistics names the service's source, and goes with them.
+  assert lib.hasInfix ''{source="gateway"}'' service.idr.telemetry.alerts.idr-agentgateway.rules.IdrAgentgatewayConfigRefused.expr;
+  assert let
+    off = (evaluated [{idr.agentgateway-server.config.statsAddr = "off";}]).idr.telemetry;
+  in
+    off.metrics == {} && off.alerts == {};
   assert config.config.storage.mode == "readOnly";
   assert config.config.connectionTerminationDeadline == "30s";
   # A secret is a file where agentgateway reads one, and text in the

@@ -9,22 +9,25 @@ top: {lib, ...}: {
       reloadTarget = "secrets.target";
       restartTarget = "secrets.target";
     };
-    evaluate = services:
+    evaluateWith = modules: services:
       (top.inputs.nixpkgs.lib.nixosSystem {
         inherit (pkgs.pkgsLinux.stdenv.hostPlatform) system;
         specialArgs = {inherit (top) inputs;};
-        modules = [
-          {
-            imports = builtins.attrValues {inherit (top.self.modules.nixos) mesh sops secrets systemd;};
-            idr.mesh.etcd.main = {
-              ipv6Prefix = "fd5a:1c3e:9b27";
-              endpoint = "http://localhost:2379";
-            };
-            system.services = services;
-          }
-        ];
+        modules =
+          [
+            {
+              imports = builtins.attrValues {inherit (top.self.modules.nixos) mesh sops secrets systemd;};
+              idr.mesh.etcd.main = {
+                ipv6Prefix = "fd5a:1c3e:9b27";
+                endpoint = "http://localhost:2379";
+              };
+              system.services = services;
+            }
+          ]
+          ++ modules;
       })
       .config;
+    evaluate = evaluateWith [];
     gateway = settings: {
       imports = [top.self.modules.service.coturn];
       idr.mesh.id = "444444444444";
@@ -130,6 +133,11 @@ top: {lib, ...}: {
           };
         };
       });
+    # A machine with a collector, which checks the gateway's alerts while it
+    # is built.
+    collecting = evaluateWith [(lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})] {
+      turn = gateway {settings.no-auth = true;};
+    };
     data = builtins.fromJSON (builtins.unsafeDiscardStringContext turn.configData."coturn.json".text);
     # A certificate that an application of the machine renews.
     withCertificate = path:
@@ -262,6 +270,8 @@ top: {lib, ...}: {
     assert lib.assertMsg (lib.any (lib.hasInfix "relays for anyone") open) "The module refuses a gateway without a credential mechanism: ${builtins.toJSON open}";
     assert lib.assertMsg (lib.all (fragment: lib.any (lib.hasInfix fragment) tokens) ["oauth needs lt-cred-mech" "prometheus-path"]) "The module refuses oauth without lt-cred-mech, and another Prometheus path: ${builtins.toJSON tokens}";
     assert lib.assertMsg (lib.all (fragment: lib.any (lib.hasInfix fragment) refusing) ["relay-ip, external-ip" "checks only TURN REST API credentials" "relayTo needs relay = \"mesh\"" "must be a peer"]) "The module refuses settings that it owns, users with use-auth-secret, and relayTo without mesh mode or peers: ${builtins.toJSON refusing}";
-      pkgs.runCommand "coturn-evaluation" {} "touch $out";
+      pkgs.runCommand "coturn-evaluation" {
+        alerts = lib.findFirst (check: check.name == "idr-telemetry-alerts-promql") (throw "A machine that collects must check the TURN gateway's alerts.") collecting.system.checks;
+      } "touch $out";
   };
 }

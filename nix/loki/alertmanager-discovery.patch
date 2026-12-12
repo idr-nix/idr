@@ -1,0 +1,93 @@
+--- a/pkg/ruler/base/notifier.go
++++ b/pkg/ruler/base/notifier.go
+@@ -5,6 +5,7 @@
+ 	"fmt"
+ 	"net/url"
+ 	"regexp"
++	"strconv"
+ 	"strings"
+ 	"sync"
+ 
+@@ -127,13 +128,6 @@
+ 			continue
+ 		}
+ 
+-		// Given we only support SRV lookups as part of service discovery, we need to ensure
+-		// hosts provided follow this specification: _service._proto.name
+-		// e.g. _http._tcp.alertmanager.com
+-		if amConfig.AlertmanagerDiscovery && !srvDNSregexp.MatchString(url.Host) {
+-			return nil, fmt.Errorf("when alertmanager-discovery is on, host name must be of the form _portname._tcp.service.fqdn (is %q)", url.Host)
+-		}
+-
+ 		validURLs = append(validURLs, url)
+ 	}
+ 
+@@ -148,7 +142,11 @@
+ 
+ 	amConfigs := make([]*config.AlertmanagerConfig, 0, len(validURLs))
+ 	for _, url := range validURLs {
+-		amConfigs = append(amConfigs, amConfigFromURL(amConfig, url, apiVersion))
++		cfg, err := amConfigFromURL(amConfig, url, apiVersion)
++		if err != nil {
++			return nil, err
++		}
++		amConfigs = append(amConfigs, cfg)
+ 	}
+ 
+ 	promConfig := &config.Config{
+@@ -167,9 +165,28 @@
+ 	return promConfig, nil
+ }
+ 
+-func amConfigFromURL(cfg *ruler_config.AlertManagerConfig, url *url.URL, apiVersion config.AlertmanagerAPIVersion) *config.AlertmanagerConfig {
++func amConfigFromURL(cfg *ruler_config.AlertManagerConfig, url *url.URL, apiVersion config.AlertmanagerAPIVersion) (*config.AlertmanagerConfig, error) {
+ 	var sdConfig discovery.Configs
+-	if cfg.AlertmanagerDiscovery {
++	scheme, discoverAddresses := strings.CutPrefix(url.Scheme, "dns+")
++	switch {
++	case discoverAddresses:
++		host := url.Hostname()
++		port, err := strconv.ParseUint(url.Port(), 10, 16)
++		if (scheme != "http" && scheme != "https") || host == "" || err != nil || port == 0 {
++			return nil, fmt.Errorf("dns+ Alertmanager URL needs an HTTP or HTTPS scheme, host, and port")
++		}
++		for _, recordType := range []string{"A", "AAAA"} {
++			sdConfig = append(sdConfig, &dns.SDConfig{
++				Names:           []string{host},
++				RefreshInterval: model.Duration(cfg.AlertmanagerRefreshInterval),
++				Type:            recordType,
++				Port:            int(port),
++			})
++		}
++	case cfg.AlertmanagerDiscovery:
++		if !srvDNSregexp.MatchString(url.Host) {
++			return nil, fmt.Errorf("when alertmanager-discovery is on, host name must be of the form _portname._tcp.service.fqdn (is %q)", url.Host)
++		}
+ 		sdConfig = discovery.Configs{
+ 			&dns.SDConfig{
+ 				Names:           []string{url.Host},
+@@ -179,7 +196,7 @@
+ 			},
+ 		}
+ 
+-	} else {
++	default:
+ 		sdConfig = discovery.Configs{
+ 			discovery.StaticConfig{
+ 				{
+@@ -191,7 +208,7 @@
+ 
+ 	amConfig := &config.AlertmanagerConfig{
+ 		APIVersion:              apiVersion,
+-		Scheme:                  url.Scheme,
++		Scheme:                  scheme,
+ 		PathPrefix:              url.Path,
+ 		Timeout:                 model.Duration(cfg.NotificationTimeout),
+ 		ServiceDiscoveryConfigs: sdConfig,
+@@ -240,5 +257,5 @@
+ 		}
+ 	}
+ 
+-	return amConfig
++	return amConfig, nil
+ }

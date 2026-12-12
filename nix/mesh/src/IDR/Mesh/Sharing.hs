@@ -15,6 +15,7 @@ module IDR.Mesh.Sharing
     unitDirectory,
     identityDirectory,
     valuesDirectory,
+    freshFile,
     certsDirectory,
     trustDirectory,
     proposalsDirectory,
@@ -32,6 +33,7 @@ import Data.Text qualified as T
 import GHC.Generics (Generic)
 import IDR.Mesh.Etcd.Types (Revision)
 import IDR.Mesh.Identity (MeshPrefix, ServiceId, meshPrefixText, serviceIdText)
+import IDR.Mesh.PublicKey (PublicKey)
 import System.FilePath ((</>))
 
 -- The values that the agent read from etcd for a workload of the service with
@@ -45,7 +47,11 @@ data Delivery = Delivery
     deliveryUnread :: [ServiceId],
     -- By name of each value of the service, the certificates in it that
     -- every reporting instance relies on, if known; see `reliedDirectory`.
-    deliveryRelied :: Map Text [Text]
+    deliveryRelied :: Map Text [Text],
+    -- The key of the workload's namespace when the values come from a read
+    -- of etcd by the agent's convergence for that namespace, rather than
+    -- from the snapshot it retained; see `freshFile`.
+    deliveryFresh :: Maybe PublicKey
   }
   deriving (Generic)
 
@@ -83,6 +89,15 @@ identityDirectory name mesh own =
 -- /run/idr-mesh/shared.
 valuesDirectory :: FilePath -> FilePath
 valuesDirectory identity = identity </> "values"
+
+-- Present while the values are as the agent read them from etcd since the
+-- workload's namespace came up: netd writes it after such values, and removes
+-- it when the namespace goes down or comes up, and before values that the
+-- agent took from its retained snapshot. A restart of the workload keeps the
+-- namespace, and so the values that the agent keeps current. Its name, which
+-- no service ID has, keeps it apart from the values.
+freshFile :: FilePath -> FilePath
+freshFile identity = valuesDirectory identity </> ".fresh.json"
 
 -- The trust bundle, which the workload sees as /etc/ssl/certs.
 certsDirectory :: FilePath -> FilePath

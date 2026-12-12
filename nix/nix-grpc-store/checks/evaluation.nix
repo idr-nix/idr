@@ -112,6 +112,7 @@ top: {lib, ...}: {
             ];
             idr.nix-grpc-store = {
               listen = "0.0.0.0:50051";
+              metricsListen = "[::]:9464";
               tls.mesh.enable = true;
               tls.clientCaFile = clientCa;
               accessRules = [
@@ -967,6 +968,10 @@ top: {lib, ...}: {
     refused;
 
     expectations = [
+      (let
+        endpoint = standalone.system.services.store.idr.telemetry.metrics.nix-grpc-store;
+      in
+        endpoint.format == "prometheus" && endpoint.tcp.address == "::1" && endpoint.tcp.port == 9464 && endpoint.file == null)
       (lib.assertMsg (failing standalone == []) "standalone: ${builtins.toJSON (failing standalone)}")
       (lib.assertMsg (let
         reader = machine (cacheReader {cacheUrl = "https://cache.example.test";});
