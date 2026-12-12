@@ -1,0 +1,442 @@
+# A member of a PostgreSQL cluster as a mesh workload. Patroni runs
+# PostgreSQL, elects the primary in the mesh's etcd and copies it to the
+# replicas; the members recognize each other, and the clients, by their mesh
+# addresses. A loop unit of the workload applies the declared dynamic
+# configuration, roles and databases.
+top: {
+  config,
+  lib,
+  systemdPackage,
+  ...
+}: let
+  inherit (lib) mkOption types;
+  cfg = config.idr.postgresql;
+  shared = import ./shared.nix {inherit top lib config systemdPackage;};
+  inherit (shared) pkgs unit instance state runtime pgdata json;
+  id = config.idr.mesh.id;
+  prefix = config.idr.mesh.ipv6Prefix;
+  members = top.idr-lib.meshRange {
+    ipv6Prefix = prefix;
+    inherit id;
+  };
+  apiPort = import ./api-port.nix;
+  major = lib.versions.major cfg.package.version;
+  etcdUser = "postgresql-${lib.replaceStrings [":"] ["-"] prefix}-${id}";
+  settingsValue = types.oneOf [types.bool types.int types.float types.str (types.listOf types.str)];
+  # The dynamic configuration as declared, with the parameters of every
+  # member. A deployment writes it to etcd; Patroni applies it.
+  dynamic = lib.recursiveUpdate cfg.patroni.dynamic {
+    postgresql.parameters = lib.mapAttrs (_: value:
+      if lib.isList value
+      then lib.concatStringsSep "," value
+      else value)
+    cfg.settings;
+  };
+  patroniConfig = config.idr.secrets.patroni;
+  template = pkgs.writeText "${instance}-patroni.json" (builtins.toJSON (shared.marked cfg.patroni.settings));
+  launch = pkgs.writers.writeNu "idr-postgresql-launch" {
+    makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.patroni])];
+  } (builtins.readFile ./scripts/launch.nu);
+  apply = pkgs.writers.writeNu "idr-postgresql-apply" (builtins.readFile ./scripts/apply.nu);
+  roleNames = lib.attrNames cfg.roles;
+  metrics = "${state}/metrics.prom";
+in {
+  _class = "service";
+  key = toString ./service-module.nix;
+  imports = [
+    top.self.modules.service.mesh
+    # Where an operator's idr.dataDir goes, with idr's systemd module.
+    #
+    # A replica that lost its data copies the leader again. The only member
+    # of a cluster that lost it waits for a leader while etcd knows the
+    # cluster: `idr-postgresql <service> patronictl remove <id>` lets it
+    # create the cluster anew, by initdb or the bootstrap method. After a
+    # loss of etcd's data, the running members elect a leader, which writes
+    # the cluster's identity and dynamic configuration back.
+    ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectory) {idr.stateDirectory = "/var/lib/private/${instance}";};})
+    (lib.modules.importApply ./forwards.nix top)
+    (lib.modules.importApply ./objects.nix top)
+    (lib.modules.importApply ./clients.nix top)
+    (lib.modules.importApply ./pgbackrest.nix top)
+    (lib.modules.importApply ./gateways.nix top)
+    # For the option reference; the clients' module imports it.
+    ./client-options.nix
+  ];
+
+  options.idr.postgresql = {
+    package = mkOption {
+      type = types.package;
+      example = lib.literalExpression "pkgs.postgresql_18.withPackages (ps: [ps.pgvector])";
+      apply = package:
+        if cfg.oauth.enable
+        then package.withPackages (ps: [(ps.callPackage ./validator {})])
+        else package;
+      description = ''
+        PostgreSQL, with the extensions that the databases use. Its major
+        version is that of the data: a member whose data has another major
+        does not start.
+      '';
+    };
+
+    port = mkOption {
+      type = types.port;
+      default = 5432;
+      description = "PostgreSQL's port on each member's mesh address.";
+    };
+
+    etcd = {
+      password = mkOption {
+        type = top.idr-lib.types.secret;
+        description = ''
+          Password of the cluster's etcd user, `postgresql-<ipv6Prefix with
+          dashes>-<id>`. Give it as a source: the RBAC machines provide it
+          too, through `etcd.rbac`. A new password applies by a reload.
+        '';
+      };
+      endpoints = mkOption {
+        type = types.listOf (types.submodule {
+          options = {
+            domain = mkOption {
+              type = types.strMatching "[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?";
+              description = "Host name of the etcd member, as its certificate names it.";
+            };
+            port = mkOption {
+              type = types.port;
+              default = 2379;
+              description = "Client port of the etcd member.";
+            };
+          };
+        });
+        default = [];
+        defaultText = lib.literalMD "the endpoints of the machine's `idr.etcd.proxy.<cluster>`, `<cluster>` being the service's mesh cluster";
+        description = "Client endpoints of the etcd cluster that Patroni keeps the cluster's state in, over HTTPS.";
+      };
+      caCert = mkOption {
+        type = types.nullOr types.path;
+        default = null;
+        defaultText = lib.literalMD "the `caCert` of that proxy";
+        description = "Authority of the endpoints' certificates; null trusts the system's authorities.";
+      };
+      rbac = mkOption {
+        type = types.raw;
+        readOnly = true;
+        description = ''
+          The cluster's etcd user and role, `{roles; users;}`, for
+          `idr.etcd.clusters.<name>.rbac` on the RBAC machines: read and write
+          on `/idr/postgresql/<ipv6Prefix>/<id>/`.
+        '';
+      };
+    };
+
+    settings = mkOption {
+      type = types.attrsOf settingsValue;
+      default = {};
+      example = {
+        max_connections = 200;
+        shared_preload_libraries = ["pg_stat_statements"];
+        work_mem = "16MB";
+      };
+      description = ''
+        PostgreSQL's parameters on every member, as Patroni's dynamic
+        `postgresql.parameters`; a list is joined with commas. They apply
+        without a restart; a parameter that PostgreSQL reads only at start
+        waits for a restart of the member, which Patroni reports as pending.
+      '';
+    };
+
+    patroni = {
+      settings = mkOption {
+        type = types.attrsOf (json [top.idr-lib.types.settingsSecret]);
+        default = {};
+        example = lib.literalExpression ''
+          {
+            tags.nofailover = true;
+            postgresql.parameters.shared_buffers = "8GB";
+            postgresql.pg_hba = ["hostssl all analyst all scram-sha-256"];
+          }
+        '';
+        description = ''
+          Patroni's configuration file, where a `settingsSecret` takes a
+          secret at any leaf. The module sets the cluster's identity, etcd,
+          the REST API's address and allowlist, PostgreSQL's address,
+          directories and users, and `bootstrap.dcs`; a different value for
+          one of them conflicts. `postgresql.parameters` are this member's
+          own, over `settings`. The lines of `postgresql.pg_hba` and
+          `pg_ident` follow the module's. A change applies by a reload.
+        '';
+      };
+      dynamic = mkOption {
+        type = types.attrsOf (json []);
+        default = {};
+        example = {
+          ttl = 20;
+          synchronous_node_count = 2;
+        };
+        description = ''
+          Patroni's dynamic configuration, which it keeps in etcd for every
+          member, without `settings`. The module writes it at bootstrap and
+          again at every deployment that changes it, keeping an operator's
+          `pause`. The primary also reapplies it on takeover and when its
+          apply unit restarts. Changes by `patronictl edit-config` last until
+          the next application.
+        '';
+      };
+    };
+
+    internal = mkOption {
+      type = types.lazyAttrsOf types.raw;
+      default = {};
+      internal = true;
+      description = "What the module's parts give its scripts in postgresql.json.";
+    };
+  };
+
+  config = {
+    assertions = [
+      {
+        assertion = config.idr.mesh.instanceName != null || cfg.patroni.settings ? name;
+        message = "PostgreSQL service ${unit} needs idr.mesh.instanceName or idr.postgresql.patroni.settings.name.";
+      }
+      {
+        assertion = cfg.port != apiPort;
+        message = "PostgreSQL and Patroni of service ${unit} cannot both listen on port ${toString apiPort}.";
+      }
+      {
+        assertion = !(lib.elem "postgres" roleNames || lib.elem "replicator" roleNames || lib.elem "rewind" roleNames);
+        message = "idr.postgresql.roles of service ${unit} declares postgres, replicator or rewind, which Patroni owns.";
+      }
+      {
+        assertion = cfg.etcd.endpoints != [];
+        message = "idr.postgresql.etcd.endpoints of service ${unit}: give the etcd cluster's endpoints, or an idr.etcd.proxy of the service's mesh cluster on the machine.";
+      }
+    ];
+
+    idr.postgresql.etcd.rbac = {
+      roles.${etcdUser}.permissions = [
+        {
+          target = "/idr/postgresql/${prefix}/${id}/";
+          prefix = true;
+          access = "readwrite";
+        }
+      ];
+      users.${etcdUser} = {
+        password = top.idr-lib.secretSourceOf cfg.etcd.password;
+        roles = [etcdUser];
+      };
+    };
+
+    idr.postgresql.patroni.dynamic = {
+      # A failover promotes the synchronous replica alone, which has every
+      # acknowledged commit; without a replica, the primary writes alone.
+      synchronous_mode = lib.mkDefault true;
+      # The primary keeps writing while etcd is out of reach, as long as it
+      # reaches every member; a cluster of one always does.
+      failsafe_mode = lib.mkDefault true;
+      postgresql.use_pg_rewind = lib.mkDefault true;
+    };
+
+    idr.postgresql.patroni.settings = {
+      scope = id;
+      namespace = "/idr/postgresql/${prefix}/";
+      log.format = lib.mkDefault "%(levelname)s: %(message)s";
+      etcd3 = {
+        hosts = map (endpoint: "${endpoint.domain}:${toString endpoint.port}") cfg.etcd.endpoints;
+        protocol = "https";
+        # The listed members only: Patroni would otherwise use the addresses
+        # that they announce, which the workload does not reach.
+        use_proxies = true;
+        # Python trusts its own bundle, not the system's.
+        cacert =
+          if cfg.etcd.caCert != null
+          then cfg.etcd.caCert
+          else "/etc/ssl/certs/ca-certificates.crt";
+        username = etcdUser;
+        inherit (cfg.etcd) password;
+      };
+      # GET requests answer anyone who reaches the port; the members and the
+      # loop units change the cluster.
+      restapi = {
+        listen = "[::]:${toString apiPort}";
+        allowlist = [members "::1"];
+      };
+      postgresql = {
+        listen = "*:${toString cfg.port}";
+        data_dir = pgdata;
+        # Patroni writes postgresql.conf, pg_hba.conf and pg_ident.conf here,
+        # outside the data and its backups. Its postgresql.conf includes the
+        # one that initdb wrote, which a copy of the data has too.
+        config_dir = runtime;
+        custom_conf = "${pgdata}/postgresql.conf";
+        pgpass = "${runtime}/pgpass";
+        use_unix_socket = true;
+        use_unix_socket_repl = true;
+        # Without passwords: the members recognize each other by their mesh
+        # addresses, and Patroni connects to its own over the socket.
+        authentication = {
+          superuser.username = "postgres";
+          replication.username = "replicator";
+          rewind.username = "rewind";
+        };
+        parameters = {
+          unix_socket_directories = runtime;
+          # An archive_command then applies by a reload, without a restart
+          # of every member.
+          archive_mode = lib.mkDefault "on";
+          archive_command = lib.mkDefault "true";
+        };
+        # The service's user is postgres over the socket. A WireGuard peer
+        # sends only from its own addresses, so a mesh range is the service
+        # that holds it, as the mesh's firewall relies on too.
+        pg_hba = lib.mkBefore [
+          "local all postgres peer map=idr"
+          "local replication replicator peer map=idr"
+          "host replication replicator ${members} trust"
+          "host postgres rewind ${members} trust"
+        ];
+        pg_ident = lib.mkBefore [
+          "idr ${instance} postgres"
+          "idr ${instance} replicator"
+        ];
+        # A former primary that pg_rewind cannot rewind copies the leader
+        # again: in synchronous mode it holds no acknowledged commit that
+        # the leader lacks.
+        remove_data_directory_on_rewind_failure = lib.mkDefault true;
+      };
+      bootstrap = {
+        dcs = dynamic;
+        # Without a locale in the unit's environment, initdb would make a
+        # SQL_ASCII cluster.
+        initdb = lib.mkDefault ["data-checksums" {encoding = "UTF8";} {locale = "C.UTF-8";}];
+      };
+      watchdog.mode = lib.mkDefault "off";
+    };
+
+    idr.secrets.patroni = shared.rendered "json" template cfg.patroni.settings;
+    idr.secrets-used = [cfg.etcd.password] ++ shared.secretsIn cfg.patroni.settings;
+    # Patroni rereads its file on a reload, the etcd credentials too.
+    idr.secrets-reloads = [patroniConfig.reloadTarget];
+
+    # The loops read it at each pass, so that a deployment needs not restart
+    # them.
+    configData."postgresql.json".text = builtins.toJSON ({
+        inherit dynamic metrics major;
+        api = "http://localhost:${toString apiPort}";
+        # For the wrapper, which runs programs as the service's user, and its
+        # upgrade, which reads them from the configuration that the machine
+        # boots next too.
+        inherit instance pgdata;
+        bin = "${cfg.package}/bin";
+        scope = id;
+        initdb = map (option:
+          if lib.isString option
+          then "--${option}"
+          else lib.concatStrings (lib.mapAttrsToList (name: value: "--${name}=${toString value}") option))
+        cfg.patroni.settings.bootstrap.initdb;
+        environment = {
+          PGHOST = runtime;
+          PGPORT = toString cfg.port;
+          PGUSER = "postgres";
+          PGDATABASE = "postgres";
+          PATRONICTL_CONFIG_FILE = patroniConfig.path;
+          PSQL_HISTORY = "/dev/null";
+        };
+      }
+      // cfg.internal);
+
+    process.argv =
+      [launch patroniConfig.path pgdata major (toString cfg.port) (toString apiPort)]
+      ++ lib.optional (!(cfg.patroni.settings ? name)) "--mesh-name";
+
+    systemd.service = {
+      description = "PostgreSQL member of ${unit}";
+      # The wrapper's programs too.
+      path = [cfg.package pkgs.patroni];
+      # Patroni keeps the programs that it started with: another package, as
+      # a minor update, restarts the member.
+      environment.PATRONI_POSTGRESQL_BIN_DIR = "${cfg.package}/bin";
+      serviceConfig = {
+        DynamicUser = true;
+        User = instance;
+        Group = instance;
+        SupplementaryGroups = [patroniConfig.group];
+        StateDirectory = instance;
+        StateDirectoryMode = "0700";
+        # A mode would apply to the mesh's readiness directory too, which the
+        # mesh agent reads. Patroni writes its files outside the data with the
+        # umask instead.
+        RuntimeDirectory = instance;
+        UMask = "0077";
+        Type = "exec";
+        # The start lasts until the member is ready, through Patroni's copy
+        # of the leader or a restore, which a timeout would cancel and
+        # begin anew.
+        TimeoutStartSec = "infinity";
+        ExecReload = "${lib.getExe' pkgs.coreutils "kill"} -HUP $MAINPID";
+        # Patroni stops PostgreSQL, and a primary hands over to the
+        # synchronous replica, as soon as it gets SIGTERM.
+        KillMode = "mixed";
+        TimeoutStopSec = 300;
+        # The data's major differs from the package's.
+        RestartPreventExitStatus = 78;
+      };
+    };
+
+    idr.mesh = {
+      restartOnAddressChange = lib.mkDefault true;
+      instanceName = lib.mkDefault {generate = true;};
+      # Replication, rewinds and Patroni's API among the members, with the
+      # PSK that the role gives them.
+      peers.${id} = {
+        inbound = [
+          {
+            proto = "tcp";
+            inherit (cfg) port;
+          }
+          {
+            proto = "tcp";
+            port = apiPort;
+          }
+        ];
+      };
+      # Ready once it leads, or replicates within the lag: peers resolve the
+      # service to the primary and the replicas that are close to it.
+      healthChecks.patroni.http = lib.mkDefault {
+        port = apiPort;
+        path = "/readiness?lag=16MB";
+      };
+      rolling = {
+        enable = true;
+        # A draining primary would leave the mesh's names while it is still
+        # the only one that writes; Patroni hands over when it stops.
+        drainSeconds = lib.mkDefault 0;
+      };
+      units = ["apply"];
+      metricsFile = metrics;
+    };
+
+    # The loop runs as the member's user, beside it in the workload, and
+    # reaches its socket and API.
+    systemd.services.apply = {
+      description = "Configuration, roles and databases of ${unit}";
+      environment = {
+        PGHOST = runtime;
+        PGPORT = toString cfg.port;
+        PGUSER = "postgres";
+        PGDATABASE = "postgres";
+      };
+      path = [cfg.package];
+      serviceConfig = {
+        ExecStart = "${apply} ${shared.configFile}";
+        # A stopped member reports nothing, rather than its last state.
+        ExecStopPost = "${lib.getExe' pkgs.coreutils "rm"} -f ${metrics}";
+        DynamicUser = true;
+        User = instance;
+        Group = instance;
+        StateDirectory = instance;
+        StateDirectoryMode = "0700";
+        Restart = "always";
+        RestartSec = 5;
+      };
+    };
+  };
+}

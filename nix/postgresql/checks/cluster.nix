@@ -1,0 +1,251 @@
+# The cluster `orders` with a member on alpha and on beta. alpha's shop
+# and billing connect with libpq's environment alone, through Envoy in
+# their workloads, billing's through PgBouncer in front of it, which follows
+# a failover too; beta's other reaches the port without being a client
+# and is refused. Settings apply without a restart, and those that need
+# one when restarted; a new
+# package restarts the members by turns; a crashed primary fails over
+# without losing an acknowledged commit and rejoins; a removed client
+# loses its login.
+top: {lib, ...}: {
+  perSystem = {pkgs, ...}: {
+    checks.postgresql-cluster = pkgs.testers.runNixOSTest ({
+      postgresqlFixture,
+      meshFixture,
+      nodes,
+      ...
+    }: let
+      inherit (postgresqlFixture) psk client orders;
+      dbId = "666666666666";
+      shopId = "777777777777";
+      billingId = "888888888888";
+      otherId = "999999999999";
+      member = {config, ...}: {
+        options.test.shopRemoved = lib.mkEnableOption "the removal of the client shop";
+        config = {
+          system.services.orders = {
+            imports = [orders];
+            idr.postgresql = {
+              clients.shop = lib.mkIf (!config.test.shopRemoved) {
+                meshId = shopId;
+                inherit psk;
+              };
+              clients.billing = {
+                meshId = billingId;
+                inherit psk;
+              };
+              roles.billing.memberOf = ["pg_read_all_data"];
+              databases = lib.mkIf (!config.test.shopRemoved) {
+                shop = {
+                  extensions = ["pgcrypto"];
+                  sql = "CREATE SCHEMA IF NOT EXISTS billing AUTHORIZATION billing;";
+                };
+              };
+            };
+            # A peer that reaches the port, but is no client.
+            idr.mesh.peers.${otherId} = {
+              inherit psk;
+              inbound = [
+                {
+                  proto = "tcp";
+                  port = 5432;
+                }
+              ];
+            };
+          };
+          specialisation = let
+            settings = {
+              work_mem = "16MB";
+              max_connections = 120;
+            };
+            upgrade = {config, ...}: {
+              system.services.orders.idr.postgresql = {
+                package = pkgs.postgresql_18.withPackages (ps: [ps.pgvector]);
+                databases = lib.mkIf (!config.test.shopRemoved) {shop.extensions = ["vector"];};
+                inherit settings;
+              };
+            };
+          in {
+            settings.configuration.system.services.orders.idr.postgresql.settings = settings;
+            upgrade.configuration = upgrade;
+            removed.configuration = {
+              imports = [upgrade];
+              test.shopRemoved = true;
+            };
+          };
+        };
+      };
+    in {
+      imports = [(lib.modules.importApply ./fixture.nix {inherit top;})];
+      name = "postgresql-cluster";
+
+      nodes = {
+        alpha = {config, ...}: {
+          imports = [member];
+          idr.etcd.clusters.main.rbac = config.system.services.orders.idr.postgresql.etcd.rbac;
+          system.services = {
+            shop = {
+              imports = [top.self.modules.service.mesh nodes.alpha.system.services.orders.idr.postgresql.clients.shop.module client];
+              idr.mesh.id = shopId;
+            };
+            billing = {
+              imports = [top.self.modules.service.mesh nodes.alpha.system.services.orders.idr.postgresql.clients.billing.module client];
+              idr.mesh.id = billingId;
+              idr.postgresql-client.billing.pgbouncer.enable = true;
+            };
+          };
+        };
+        beta = {
+          imports = [member];
+          system.services.other = {
+            imports = [top.self.modules.service.mesh client];
+            idr.mesh.id = otherId;
+            idr.mesh.peers.${dbId}.psk = psk;
+          };
+        };
+      };
+
+      testScript = ''
+        ${meshFixture.script}
+        ${postgresqlFixture.script}
+
+        def view():
+            for machine in members.values():
+                try:
+                    return patroni(machine)["members"]
+                except Exception:
+                    pass
+            return []
+
+        def leader():
+            return next(by_name[m["name"]] for m in view() if m["role"] == "leader")
+
+        def settled():
+            ms = view()
+            return sorted(m["role"] for m in ms) == ["leader", "sync_standby"] and all(m["state"] in ("running", "streaming") for m in ms)
+
+        def wait_settled(timeout=180):
+            with alpha.nested("waiting for a leader and a streaming synchronous replica"):
+                retry(lambda _: settled(), timeout)
+
+        def switch(name):
+            for machine in members.values():
+                machine.succeed(f"/run/booted-system/specialisation/{name}/bin/switch-to-configuration test")
+
+        def started():
+            return {name: query(machine, "SELECT pg_postmaster_start_time()") for name, machine in members.items()}
+
+        start_all()
+        alpha.wait_for_unit("idr-etcd-rbac-main.service")
+        for machine in members.values():
+            machine.wait_for_unit("orders.service")
+        wait_settled()
+
+        with subtest("the members form one cluster in etcd"):
+            names = {machine: json.loads(machine.succeed("cat /var/lib/idr-mesh-names/orders.json"))["state"] for machine in members.values()}
+            by_name = {name: machine for machine, name in names.items()}
+            assert len(by_name) == 2 and set(by_name) == {m["name"] for m in view()}
+            alpha.succeed(admin + "user get postgresql-fdb4-cb46-0ef1-${dbId}")
+            for machine in members.values():
+                machine.wait_until_succeeds("grep -q '^patroni_primary' /var/lib/postgresql-orders/metrics.prom", timeout=60)
+
+        with subtest("clients connect by their mesh identity, and nothing else does"):
+            for service in ("shop", "billing"):
+                alpha.succeed(f"systemctl start {service}.service")
+            alpha.wait_until_succeeds(client("shop", "CREATE TABLE entries (id int PRIMARY KEY)"), timeout=90)
+            alpha.succeed(client("shop", "INSERT INTO entries VALUES (0)"))
+            assert alpha.succeed(client("shop", "SELECT current_user, current_database(), count(*) FROM entries")).strip() == "shop|shop|1"
+            alpha.wait_until_succeeds(client("billing", "CREATE TABLE invoices (id int)"), timeout=60)
+            assert alpha.succeed(client("billing", "SELECT current_user, current_database()")).strip() == "billing|billing"
+            beta.succeed("systemctl start other.service")
+            refused = inside("env PGHOST=${dbId}.mesh PGUSER=shop PGDATABASE=shop PGCONNECT_TIMEOUT=5 psql -XAtq -c 'SELECT 1' 2>&1", "other")
+            beta.wait_until_succeeds(f"({refused} || true) | grep 'no pg_hba.conf entry'", timeout=60)
+            primary = leader()
+            assert query(primary, "SELECT extname FROM pg_extension WHERE extname = 'pgcrypto'", database="shop") == "pgcrypto"
+            assert query(primary, "SELECT nspowner::regrole FROM pg_namespace WHERE nspname = 'billing'", database="shop") == "billing"
+            assert query(primary, "SELECT pg_has_role('billing', 'pg_read_all_data', 'MEMBER')") == "t"
+            assert query(primary, "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'shop'") == "shop"
+
+        with subtest("settings apply without a restart, and wait for one where PostgreSQL needs it"):
+            before = started()
+            primary = leader()
+            query(primary, "COMMENT ON ROLE billing IS 'accounts'; GRANT pg_monitor TO billing")
+            switch("settings")
+            for machine in members.values():
+                machine.wait_until_succeeds("test \"$(idr-postgresql orders -XAtq -c 'SHOW work_mem')\" = 16MB", timeout=60)
+                machine.wait_until_succeeds("grep -q '^patroni_pending_restart.* 1$' /var/lib/postgresql-orders/metrics.prom", timeout=60)
+            assert started() == before
+            alpha.succeed("idr-postgresql orders patronictl restart ${dbId} --pending --force")
+            for machine in members.values():
+                machine.wait_until_succeeds("test \"$(idr-postgresql orders -XAtq -c 'SHOW max_connections')\" = 120", timeout=90)
+
+        with subtest("a new package restarts the members by turns while the shop writes"):
+            writer = "\n".join([
+                "i=2",
+                "while [ ! -e /tmp/stop ]; do",
+                f"  if {client('shop')} -c \"INSERT INTO entries VALUES ($i)\" >/dev/null 2>&1; then echo $i >> /tmp/acknowledged; fi",
+                "  i=$((i+1))",
+                "  sleep 0.2",
+                "done",
+            ])
+            alpha.succeed(f"cat > /tmp/writer.sh <<'EOF'\n{writer}\nEOF")
+            alpha.succeed("touch /tmp/acknowledged; (bash /tmp/writer.sh >/dev/null 2>&1 &)")
+            before = started()
+            switch("upgrade")
+            wait_settled()
+            after = started()
+            assert all(after[name] != before[name] for name in members), (before, after)
+            primary = leader()
+            primary.wait_until_succeeds("idr-postgresql orders -XAtq -d shop -c \"SELECT 1 FROM pg_extension WHERE extname = 'vector'\" | grep -q 1", timeout=60)
+            assert query(primary, "SELECT shobj_description('billing'::regrole, 'pg_authid')") == "accounts"
+            assert query(primary, "SELECT pg_has_role('billing', 'pg_monitor', 'MEMBER')") == "t"
+            count = int(alpha.succeed("wc -l < /tmp/acknowledged"))
+            alpha.wait_until_succeeds(f"test $(wc -l < /tmp/acknowledged) -gt {count + 5}", timeout=60)
+
+        with subtest("a crashed primary fails over without losing an acknowledged commit"):
+            alpha.succeed(f"idr-postgresql orders patronictl switchover ${dbId} --candidate {names[beta]} --force")
+            # Patroni promotes only the synchronous replica, which alpha
+            # becomes a moment after the switchover.
+            wait_settled()
+            assert leader() == beta
+            count = int(alpha.succeed("wc -l < /tmp/acknowledged"))
+            alpha.wait_until_succeeds(f"test $(wc -l < /tmp/acknowledged) -gt {count + 5}", timeout=60)
+            beta.crash()
+            with alpha.nested("waiting for alpha to lead"):
+                retry(lambda _: patroni(alpha, "/patroni")["role"] == "primary", 90)
+            count = int(alpha.succeed("wc -l < /tmp/acknowledged"))
+            alpha.wait_until_succeeds(f"test $(wc -l < /tmp/acknowledged) -gt {count + 5}", timeout=60)
+            alpha.wait_until_succeeds(client("billing", "INSERT INTO invoices VALUES (1)"), timeout=60)
+            alpha.succeed("touch /tmp/stop; sleep 1")
+            acknowledged = set(alpha.succeed("cat /tmp/acknowledged").split())
+            stored = set(alpha.succeed(client("shop", "SELECT id FROM entries")).split())
+            missing = acknowledged - stored
+            assert not missing, f"acknowledged commits lost: {sorted(missing)[:10]}"
+
+        with subtest("the crashed member rejoins as a replica"):
+            beta.start()
+            beta.wait_for_unit("orders.service")
+            wait_settled()
+            assert leader() == alpha
+            assert set(by_name) == {m["name"] for m in view()}
+
+        with subtest("the running standby advertises its replacement address under the same name"):
+            def standby_host():
+                return next((m.get("host") for m in view() if m["name"] == names[beta]), None)
+
+            old = standby_host()
+            assert old
+            beta.succeed("systemctl stop idr-mesh-agent", "rm /var/lib/idr-mesh-agent/orders/instance-id", "systemctl start idr-mesh-agent")
+            retry(lambda _: standby_host() not in (None, old) and settled(), 120)
+            assert leader() == alpha
+            assert query(beta, "SELECT pg_is_in_recovery()") == "t"
+
+        with subtest("a removed client loses its login, and its database stays"):
+            switch("removed")
+            alpha.wait_until_succeeds("test \"$(idr-postgresql orders -XAtq -c \"SELECT rolcanlogin FROM pg_roles WHERE rolname = 'shop'\")\" = f", timeout=60)
+            alpha.fail(client("shop", "SELECT 1"))
+            assert query(alpha, "SELECT count(*) FROM pg_database WHERE datname = 'shop'") == "1"
+      '';
+    });
+  };
+}
