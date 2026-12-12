@@ -1,0 +1,387 @@
+## RabbitMQ
+
+Run [RabbitMQ](https://www.rabbitmq.com/docs) as a service on the
+[service mesh](../mesh/README.md): one broker, or a cluster of members that
+share one mesh ID. Applications are its clients: mesh peers that connect to
+`<id>.mesh` over AMQP, each as a user of its own. The module declares users,
+vhosts, permissions and topology from the configuration, and passes every
+other setting to RabbitMQ in its own format. The [Nix examples](checks/examples.nix)
+below also run in the module's checks.
+
+### A broker
+
+The `rabbitmq` role runs one broker for the `orders` application. Its data
+lives on the `p1/rabbitmq` dataset. Generate the Erlang cookie with
+`openssl rand -hex 32` in a SOPS file of its own. Keep the client's PSK, from
+`wg genpsk`, and its password, from `openssl rand -hex 32`, in another file:
+the application's machines become its recipients.
+
+```nix
+# nix/role/rabbitmq/nixos-module.nix
+top: {config, lib, pkgs, ...}: let
+  inherit (lib.importJSON ./meta.json) id;
+  roleName = "rabbitmq-${id}";
+  cfg = config.idr.roles.${roleName};
+  ordersId = (lib.importJSON ../orders/meta.json).id;
+  secret = key: {
+    sopsFile = if key == "cookie" then ./cookie.enc.json else ./orders.enc.json;
+    inherit key;
+  };
+in {
+  key = toString ./nixos-module.nix;
+  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the RabbitMQ broker";
+
+  config = lib.mkIf cfg.enable {
+    disko.devices.zpool.p1.datasets.rabbitmq.type = "zfs_fs";
+    environment.systemPackages = [top.inputs.idr.packages.${pkgs.stdenv.hostPlatform.system}.idr-rabbitmq];
+
+    system.services.rabbitmq = {
+      imports = [top.inputs.idr.modules.service.rabbitmq];
+      idr.mesh.id = id;
+      idr.dataDir = "/p1/rabbitmq";
+      idr.dataDirMount = true;
+
+  {{#include checks/examples.nix:broker}}
+    };
+  };
+}
+```
+
+```nix
+# nix/machine/rabbitmq-1/configuration.nix
+idr.roles."rabbitmq-<id>".enable = true;
+```
+
+Use the ID from the role's `meta.json`. Each VM generates its own
+[instance name](../mesh/README.md#named-instances) on first start.
+The node is `rabbit@<instanceName>`. Its name and RabbitMQ data live in
+`idr.dataDir`, here `/p1/rabbitmq/instance-name.json` and
+`/p1/rabbitmq/data`. Keep them together when moving or restoring a disk.
+Without a persistent data directory a machine that resets its root at
+boot loses its data.
+[Service data directories](../systemd/README.md#data-directories-of-modular-services)
+
+RabbitMQ has only what is declared: no `guest` user and no `/` vhost. A
+client's `permissions` declare the vhosts that they name; `vhosts` declares
+further ones and gives a vhost attributes, such as `description`. A
+permission's fields default to `^$`, nothing. RabbitMQ creates a user with
+the client's name and `tags`. Further attributes, such as `limits`, go into
+the user's definition. The broker opens its AMQP listeners to
+each client, and its stream listeners with the `rabbitmq_stream` plugin; open
+other ports to a peer in its `idr.mesh.peers.<id>.inbound`.
+
+### Applications
+
+The application's service imports the client's module from the broker's
+configuration. It peers the service with the broker, gives it the password
+as its secret `rabbitmq-orders`, and sets `idr.rabbitmq-client.orders`: the
+broker's `host` and `port`, `tlsPort` with TLS, the `user` and the
+`password`.
+
+```nix
+# nix/role/orders/nixos-module.nix
+top: {config, lib, pkgs, ...}: let
+  inherit (lib.importJSON ./meta.json) id;
+  roleName = "orders-${id}";
+  cfg = config.idr.roles.${roleName};
+  broker = top.self.nixosConfigurations.rabbitmq-1.config.system.services.rabbitmq;
+in {
+  key = toString ./nixos-module.nix;
+  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the orders application";
+
+  config = lib.mkIf cfg.enable {
+    system.services.orders = {config, ...}: let
+      amqp = config.idr.rabbitmq-client.orders;
+    in {
+      imports = [
+        top.inputs.idr.modules.service.mesh
+        broker.idr.rabbitmq.clients.orders.module
+      ];
+      idr.mesh.id = id;
+
+      process.argv = [(lib.getExe pkgs.orders)];
+  {{#include checks/examples.nix:application}}
+    };
+  };
+}
+```
+
+The application reads `$CREDENTIALS_DIRECTORY/amqp-url`. Take the module
+from any machine that runs the broker. The service restarts
+when the password changes. The broker's name resolves to its members that
+accept connections. When a member stops or fails, the application reconnects
+and reaches another one. Use quorum queues and publisher confirms for
+messages that must outlive a member.
+
+### A cluster
+
+Enable clustering in the broker role and give the members a PSK of their
+own, from `wg genpsk`. Run the same machine configuration on each VM.
+Each needs its own persistent disk and a distinct network address.
+Start with three members so that one can stop while the others serve.
+
+```nix
+# In the broker role, alongside the broker's existing settings
+system.services.rabbitmq = let
+  meshId = id;
+  secret = key: {sopsFile = ./members.enc.json; inherit key;};
+in {
+{{#include checks/examples.nix:cluster}}
+};
+```
+
+Start the VMs together or separately. The mesh records which member can
+form the cluster in etcd. Keep that record for the life of the cluster.
+Fresh VMs join a running member. If all members are down, fresh VMs wait
+for one to return. Returning members recover their membership from disk.
+
+To grow the cluster, start another VM with an empty disk. Existing members
+keep running. Quorum queues grow back to three replicas. By default a
+fresh member adds a replica of every existing stream when it joins.
+Budget space for a copy of each stream on the new member. Returning
+members keep their previous assignments.
+
+For manual placement, set `idr.rabbitmq.cluster.growStreams = false;`
+in the broker role before adding members. To add replicas by hand, list
+the node names on any member and use the new node's name.
+
+```console
+# idr-rabbitmq rabbitmq rabbitmqctl cluster_status
+# idr-rabbitmq rabbitmq rabbitmq-streams grow rabbit@<new-instance-name> all
+```
+
+Stopping a VM leaves it in the cluster. To retire it, stop the VM permanently
+and run the following on a remaining member while the cluster has quorum.
+Use the retired node's name from `cluster_status`.
+
+```console
+# idr-rabbitmq rabbitmq rabbitmqctl forget_cluster_node rabbit@<retired-instance-name>
+```
+
+To replace a lost VM, retire the lost node and start a fresh VM.
+
+### Declarations
+
+`vhosts` and the clients are the common objects. Everything else is in
+`definitions`, in RabbitMQ's own format, as `rabbitmqctl export_definitions`
+writes it, by kind: `queues`, `exchanges`, `bindings`, `policies`,
+`parameters`, `global_parameters`, `topic_permissions`, and also `users`,
+`vhosts` and `permissions`.
+
+```nix
+# nix/role/rabbitmq/nixos-module.nix
+system.services.rabbitmq = {config, ...}: let
+  archiveId = (lib.importJSON ../archive/meta.json).id;
+  secret = key: {sopsFile = ./archive.enc.json; inherit key;};
+in {
+{{#include checks/examples.nix:declarations}}
+};
+```
+
+The shovel moves the messages of `orders.audit` to the broker of the
+`archive` role, which has this broker as its client `orders`, with the same
+PSK and password. The operator policy `limits` caps every queue of `orders`
+at 1 GiB, over the applications' own policies: of two limits, the lower
+applies. A broker outside the mesh is reached through an
+[egress](../envoy/README.md#gateways), as
+[Authelia's LDAP](../authelia/README.md#ldap) is.
+
+Entries merge by RabbitMQ's identity, such as a queue's vhost and name.
+Bindings stay separate unless they share an explicit `_id`, such as
+`"audit"` above. RabbitMQ receives the binding without `_id`. A secret can
+stand for any value, such as `dest-uri` or a user's `password`. Every member
+applies the declarations after it starts and whenever they change, without
+a restart. A declaration that RabbitMQ refuses fails the deployment and
+leaves the broker running. Imports can apply
+partially. A corrected deployment cleans up managed objects from the failed
+import.
+
+A user, permission, topic permission, policy, parameter or global parameter
+that leaves the configuration is removed; objects made by hand are left
+alone. Vhosts, exchanges, queues and bindings stay, as they hold or route
+messages. `idr-rabbitmq` removes a vhost, with all that it holds, or a queue,
+with its bindings, by `rabbitmqctl delete_vhost` or `delete_queue`. An
+exchange or a binding alone has no such command: an application removes it
+over AMQP, or the management plugin's UI or HTTP API does.
+
+RabbitMQ accepts one password per user. For uninterrupted rotation, give
+the client a second login ahead of time. Both logins inherit the client's
+permissions, tags and limits. The application always imports the same module.
+
+```nix
+# In the broker's idr.rabbitmq.clients.orders
+activeUser = "orders";
+password = secret "orders-password";
+otherPasswords.orders-next = secret "orders-next-password";
+```
+
+Set `activeUser = "orders-next";` and deploy. Either machine can deploy first.
+Once all applications have switched, replace the inactive user's password
+to prepare the next rotation. Switch back by setting `activeUser = "orders";`.
+After that deployment, you can remove the additional login. Changing an
+active password in place interrupts reconnects until both sides have the
+same value.
+
+To rotate the cluster cookie, deploy both values together on every member.
+
+```nix
+# In the broker's idr.rabbitmq
+cookie = {sopsFile = ./cookie.enc.json; key = "new";};
+previousCookie = {sopsFile = ./cookie.enc.json; key = "cookie";};
+```
+
+Members keep using the previous cookie, even across restarts, until all
+are online with the new one. After they switch, remove `previousCookie`
+in a later deployment.
+
+### Settings and plugins
+
+`settings` is `rabbitmq.conf`, by dotted key. `advancedConfig` is
+`advanced.config`, in Erlang terms, for what `rabbitmq.conf` cannot express.
+
+```nix
+# nix/role/rabbitmq/nixos-module.nix, in system.services.rabbitmq
+idr.rabbitmq = {
+  plugins = ["rabbitmq_prometheus"];
+  settings = {
+    "vm_memory_high_watermark.absolute" = "2GiB";
+    "log.console.level" = "warning";
+  };
+};
+# The monitoring service scrapes the Prometheus endpoint.
+idr.mesh.peers.${(lib.importJSON ../monitoring/meta.json).id} = {
+  psk = {sopsFile = ./monitoring.enc.json; key = "psk";};
+  inbound = [{proto = "tcp"; port = 15692;}];
+};
+```
+
+The module sets a few settings by default, which `null` removes: an empty
+definitions file at boot, which keeps RabbitMQ from creating `guest` and `/`;
+quorum queues that regain three replicas; stream replication over IPv6; and,
+with `rabbitmq_stream`, each member's mesh DNS name as the host that stream
+clients connect to. A secret in `settings` becomes its content, or its path
+under a key whose last part ends in `file`. Plugins that the package lacks
+come from `pluginDirs`. The management UI is the plugin
+`rabbitmq_management` on port 15672, for a peer such as an
+[Envoy ingress](../envoy/README.md).
+
+### TLS
+
+The mesh issues the broker's certificate, which the clients' modules trust.
+
+```nix
+# In the broker role
+system.services.rabbitmq = let
+  meshId = id;
+  secret = key: {sopsFile = ./ca.enc.json; inherit key;};
+in {
+{{#include checks/examples.nix:tls}}
+};
+```
+
+An application connects to `amqps://...@${amqp.host}:${toString amqp.tlsPort}/orders`
+and verifies the broker with its workload's certificates,
+`/etc/ssl/certs/ca-certificates.crt`. A renewed certificate applies to new
+connections when the members reload. With `"listeners.tcp" = "none"`, the
+broker accepts TLS only.
+
+### Team access
+
+People reach the broker through an [ingress](../envoy/README.md#gateways):
+AMQP with TLS, which the ingress ends, and the management UI. They log in
+with an access token of the [identity provider](../authelia/README.md),
+whose groups RabbitMQ maps to permissions; applications keep their users
+and passwords, which RabbitMQ checks first.
+
+```nix
+# nix/role/rabbitmq/nixos-module.nix, in system.services.rabbitmq
+idr.rabbitmq = {
+  plugins = ["rabbitmq_management" "rabbitmq_auth_backend_oauth2"];
+  settings = {
+    "auth_backends.1" = "rabbit_auth_backend_internal";
+    "auth_backends.2" = "rabbit_auth_backend_oauth2";
+    "auth_oauth2.resource_server_id" = "rabbitmq";
+    "auth_oauth2.issuer" = "https://auth.example.com";
+    "auth_oauth2.preferred_username_claims.1" = "preferred_username";
+    # A group is a scope, which an alias turns into permissions.
+    "auth_oauth2.additional_scopes_key" = "groups";
+    "auth_oauth2.scope_aliases.mq-readers" = "rabbitmq.tag:monitoring rabbitmq.read:orders/*";
+    "management.oauth_enabled" = true;
+    "management.oauth_client_id" = "rabbitmq";
+    "management.oauth_provider_url" = "https://auth.example.com";
+    "management.oauth_scopes" = "openid profile groups";
+  };
+  gateways.public.amqp = true;
+  gateways.public.management = ["mq.example.com"];
+};
+idr.envoy.gateways.public = {
+  id = "b2b2b2b2b2b2";
+  psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
+  # The role declares mq.example.com's certificate in its flake-module.nix.
+  ingress.certificates = [top.config.idr.certs."mq-${(lib.importJSON ./meta.json).id}"];
+};
+# The provider's keys, behind the same ingress.
+idr.mesh.peers."b2b2b2b2b2b2".names = ["auth.example.com"];
+```
+
+Enable either route independently. For AMQP, the ingress publishes port
+5671 and has a listener `amqps` with the TLS inspector and a server-name
+matcher, as its `https` listener in
+[Envoy's example](../envoy/README.md#example-an-ingress-for-a-public-status-page).
+Authelia's client `rabbitmq` is public, with the audience
+`rabbitmq`, JWT access tokens and a claims policy that puts `groups` and
+`preferred_username` in them; its redirect URIs are the UI's
+`https://mq.example.com/js/oidc-oauth/login-callback.html` and
+`http://127.0.0.1:18581/callback`, where `idr-oidc-login` takes a token for
+programs:
+
+```console
+$ TOKEN=$(idr-oidc-login --issuer https://auth.example.com --client-id rabbitmq --scope groups --json | jq -r .access_token)
+$ curl -H "Authorization: Bearer $TOKEN" https://mq.example.com/api/queues/orders
+```
+
+An AMQP client logs in with the token as its password, under any user
+name, at `amqps://mq.example.com/orders`. Once the token expires, the
+connection's operations fail until the client sends a new one with
+`update-secret`, or connects again.
+
+### Operation
+
+`idr-rabbitmq <service> <program> [arguments]` runs `rabbitmqctl`,
+`rabbitmq-diagnostics`, `rabbitmq-queues`, `rabbitmq-streams`,
+`rabbitmq-upgrade` or `rabbitmq-plugins` as root for the broker of a service
+on the machine:
+
+```console
+# idr-rabbitmq rabbitmq rabbitmqctl cluster_status
+# idr-rabbitmq rabbitmq rabbitmq-queues quorum_status orders.jobs --vhost orders
+```
+
+| Change | Effect |
+|---|---|
+| `settings`, `advancedConfig`, `plugins`, `pluginDirs`, `package`, a secret in `settings` | The members restart one at a time. |
+| Clients, `vhosts`, `definitions` and their secrets | Every member applies them; none restarts. |
+| New VM with the same cluster role | Joins a running member. Existing members keep running. |
+| `cookie`, `previousCookie` | The members switch together by reload. |
+
+A member [restarts](../mesh/README.md#health-checks-and-rolling-restarts)
+once the others are ready, takes no new connections, hands its queues'
+leaders to the others and stops. Before stopping, the mesh runs
+`rabbitmq-upgrade await_online_quorum_plus_one`. If stopping would cost
+quorum, the restart is canceled. Allow for every member's turn in
+`idr.mesh.rolling.admissionTimeoutSeconds`, 480 by default, and in the
+machines' `activationTimeout`. A member that is down and was never brought
+back still counts for the cluster's quorum, but not for these turns: bring it
+back, or replace it as above, before a deployment that restarts the others.
+
+A new version of RabbitMQ rolls through the members like any restart. Once
+the last member runs it, the members enable its feature flags, which the next
+version requires. Upgrade by the steps that
+[RabbitMQ supports](https://www.rabbitmq.com/docs/upgrade); downgrades are
+not supported.
+
+The declarations are in the configuration. On ZFS, the
+[backups](../backup/README.md) keep snapshots of the data directory, from
+which a single broker can be restored. A member of a cluster is not restored
+from a snapshot: replace it as above, and it receives the replicas of quorum
+queues and streams from the others.

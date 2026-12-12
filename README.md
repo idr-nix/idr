@@ -134,6 +134,7 @@ and run `nix run "git+https://github.com/idr-nix/idr" -- idr-mk-project .`
 - [Ceph](./nix/ceph/README.md)
 - [nix-grpc-store](./nix/nix-grpc-store/README.md)
 - [PostgreSQL](./nix/postgresql/README.md)
+- [RabbitMQ](./nix/rabbitmq/README.md)
 
 ## License
 

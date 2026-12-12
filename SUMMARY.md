@@ -45,6 +45,7 @@
 - [Ceph](./nix/ceph/README.md)
 - [nix-grpc-store](./nix/nix-grpc-store/README.md)
 - [PostgreSQL](./nix/postgresql/README.md)
+- [RabbitMQ](./nix/rabbitmq/README.md)
 
 # Module options
 - [nixos](docs/generated/nixos-options.md)

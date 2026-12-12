@@ -55,7 +55,7 @@
   digests = lib.mapAttrs (name: _: pkgs.writeText "idr-mesh-roll-${name}-generation" (generation name)) enabled;
   configFor = name: service:
     pkgs.writeText "idr-mesh-roll-${name}.json" (builtins.toJSON {
-      inherit (service.rolling) drainSeconds admissionTimeoutSeconds;
+      inherit (service.rolling) drainSeconds admissionTimeoutSeconds restartCheck;
       waitForRollout = service.rolling.wait;
       generation = generation name;
     });

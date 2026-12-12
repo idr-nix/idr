@@ -29,6 +29,7 @@ top: {lib, ...}: {
               rolling = {
                 enable = true;
                 drainSeconds = 5;
+                restartCheck = [command "!" "-e" "/run/refuse-restart"];
                 # alpha's is waited out when its restart is refused; the others
                 # wait for alpha's turn before their own.
                 admissionTimeoutSeconds =
@@ -159,6 +160,16 @@ top: {lib, ...}: {
               phase(alpha, "ready")
               assert inv(alpha) != before
 
+          with subtest("a failed application check cancels a restart after admission"):
+              before = inv(alpha)
+              alpha.succeed("touch /run/refuse-restart")
+              alpha.fail("systemctl restart rolling.service")
+              assert inv(alpha) == before
+              phase(alpha, "failed")
+              alpha.wait_for_unit("idr-mesh-drain@rolling.service")
+              alpha.succeed("rm /run/refuse-restart")
+              all_ready()
+
           with subtest("maintenance turns are operation specific"):
               beta.fail("ip route get 192.168.1.1")
               alpha.succeed("idr-mesh turn acquire rolling work-a", "idr-mesh turn confirm rolling work-a")
@@ -168,7 +179,7 @@ top: {lib, ...}: {
               beta.succeed("idr-mesh turn acquire rolling work-b", "idr-mesh turn release rolling work-b")
 
           with subtest("removing a replica requires no operator retirement"):
-              beta.succeed("systemctl stop rolling.service")
+              beta.succeed("touch /run/refuse-restart", "systemctl stop rolling.service", "rm /run/refuse-restart")
               alpha.succeed("systemctl stop rolling-2.service")
               alpha.wait_until_succeeds(f"{admin} get {prefix}instances/ --prefix -w json | jq -e '.count == 1'", timeout=40)
               alpha.wait_until_succeeds(f"test -z \"$({turn})\"", timeout=40)

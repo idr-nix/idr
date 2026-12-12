@@ -13,6 +13,15 @@ in {
       default = 480;
       description = "Maximum seconds to wait for permission to withdraw this instance. An unavailable turn cancels the waiting restart and leaves the workload serving; a stop goes ahead without one. A synchronous deployment of several replicas needs time for each of the turns before its own.";
     };
+    restartCheck = mkOption {
+      type = types.listOf types.nonEmptyStr;
+      default = [];
+      description = ''
+        Command and arguments to run as root on the host after draining,
+        before a coordinated restart. Failure or a timeout cancels the
+        restart. Ordinary stops skip this check.
+      '';
+    };
     wait = mkOption {
       type = types.bool;
       default = true;

@@ -450,6 +450,11 @@ changed secrets follows them with
 [`idr.secrets-restarts`](../secrets/README.md#connect-a-service), not as a
 part of their restart targets.
 
+For an application that must agree to a restart, set
+`idr.mesh.rolling.restartCheck = ["/path/to/check" "argument"];`. The host
+runs it as root after draining, within the remaining admission timeout.
+A failure cancels the restart. An explicit stop skips the check.
+
 The program must handle SIGTERM by finishing the work that it accepted and
 exiting, within its unit's `TimeoutStopSec`.
 
@@ -579,7 +584,7 @@ Programs that do not start without an IPv4 interface run with
 
 A role can run on any number of VMs with the same configuration.
 Generate a name on each VM when the instances must find one another
-individually.
+individually, as in [RabbitMQ](../rabbitmq/README.md#a-cluster).
 
 ```nix
 # In the role

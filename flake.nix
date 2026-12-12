@@ -87,7 +87,7 @@
         lib,
         ...
       }: {
-        idr.documentation.assets = ["LICENSE" "nix/ipsec/checks/failover.nix"];
+        idr.documentation.assets = ["LICENSE" "nix/ipsec/checks/failover.nix" "nix/rabbitmq/checks/examples.nix"];
         # Projects build their documentation with this mdBook by default.
         idr.packages.mdbook = {
           package = pkgs.callPackage ./nix/idr/documentation/mdbook.nix {};

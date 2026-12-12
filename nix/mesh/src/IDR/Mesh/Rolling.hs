@@ -64,12 +64,13 @@ data Settings = Settings
   { generation :: Text,
     drainSeconds :: Int,
     admissionTimeout :: Int,
+    restartCheck :: [String],
     synchronous :: Bool
   }
 
 instance FromJSON Settings where
   parseJSON = withObject "rollout settings" $ \o ->
-    Settings <$> o .: "generation" <*> o .: "drainSeconds" <*> o .: "admissionTimeoutSeconds" <*> o .: "waitForRollout"
+    Settings <$> o .: "generation" <*> o .: "drainSeconds" <*> o .: "admissionTimeoutSeconds" <*> o .:? "restartCheck" .!= [] <*> o .: "waitForRollout"
 
 profile :: NS.Workload -> IO Settings
 profile ns = readJson ("/etc/idr-mesh/rolling" </> NS.serviceName ns ++ ".json")
@@ -235,11 +236,19 @@ drain ns = do
       -- A stop goes ahead without a turn after a shorter wait: it holds up
       -- the deployment or shutdown that asked for it.
       let limit = if kind j == "stop" then min 60 (admissionTimeout settings) else admissionTimeout settings
+      began <- getMonotonicTime
       bounded limit (wait "") >>= \case
         Nothing -> saveResult ns start {phase = "starting", reason = unannounced}
         Just only -> do
           saveResult ns start {phase = "draining", reason = "Published withdrawal", single = only}
           unless only $ threadDelay (drainSeconds settings * 1000000)
+          case restartCheck settings of
+            commandPath : args | kind j /= "stop" -> do
+              now <- getMonotonicTime
+              let remaining = max 0 (limit - floor (now - began))
+              (code, out, err) <- bounded remaining (readProcessWithExitCode commandPath args "")
+              unless (code == ExitSuccess) $ fail ("Restart check failed: " ++ out ++ err)
+            _ -> pure ()
           -- Bind the permission to this actual job and this invocation.
           still <- pending ns
           old <- property ns "InvocationID"
