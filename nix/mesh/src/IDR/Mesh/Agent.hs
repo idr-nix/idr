@@ -244,7 +244,16 @@ reconcileWorkloads advertised (registrations, controllers) seen = do
   let services = fmap Inventory.services . decodeJson Inventory.inventoryFile
   selected <- liftIO (maybe (pure Map.empty) services inventory)
   up <- liftIO Netd.upWorkloads
-  let workloads = maybe Map.empty (const (wanted selected up)) advertised
+  active <-
+    liftIO $
+      Map.traverseWithKey
+        ( \name (ns, service, status) -> do
+            resolved <- Inventory.resolveName name service
+            pure (ns, resolved, status)
+        )
+        (wanted selected up)
+  let named (_, service, _) = not (Inventory.generated service) || Inventory.instanceName service /= Nothing
+      workloads = maybe Map.empty (const (Map.filter named active)) advertised
   registrations' <-
     reconcile registrations (registrationOf advertised <$> workloads) (start Instance.register) feed
   controllers' <- reconcile controllers (scopeOf <$> workloads) (start converge) feed
@@ -304,7 +313,7 @@ registrationOf ::
   (NS.Workload, Instance.Registration, Instance.Published)
 registrationOf advertised (ns, service, status) =
   ( ns,
-    Instance.Registration (Inventory.ipv6Prefix service) (declarations service) (Netd.publicKey status) (Inventory.singleton service) (Inventory.healthChecked service),
+    Instance.Registration (Inventory.ipv6Prefix service) (declarations service) (Netd.publicKey status) (Inventory.singleton service) (Inventory.healthChecked service) (Inventory.instanceName service) (Inventory.initialInstance service),
     Instance.Published (Netd.port status) grants (fromMaybe [] advertised) reports (Inventory.weight service)
   )
   where

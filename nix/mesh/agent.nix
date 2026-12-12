@@ -27,7 +27,7 @@ in {
             mode = "0700";
           })
           # And the keys of the certificate authorities that services hold.
-          (private ++ ["/var/lib/idr-mesh-ca"]);
+          (private ++ ["/var/lib/idr-mesh-ca" "/var/lib/idr-mesh-names"]);
       };
     })
     {

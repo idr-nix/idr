@@ -10,7 +10,7 @@ import Data.Map.Strict (Map)
 import Data.Text (Text)
 import GHC.Generics (Generic)
 import IDR.Mesh.Etcd.Types (Revision)
-import IDR.Mesh.Identity (InstanceId, ServiceId)
+import IDR.Mesh.Identity (InstanceId, InstanceName, ServiceId)
 import IDR.Mesh.PSK.Secret (PskHash)
 import IDR.Mesh.PeerData (Advert)
 import IDR.Mesh.PublicKey (PublicKey)
@@ -21,6 +21,8 @@ data Desired = Desired
     revision :: Revision,
     -- This workload's adverts as its registration last appeared in etcd.
     published :: Map ServiceId Advert,
+    -- The local name resolves even when no other member is ready.
+    localName :: Maybe (InstanceId, InstanceName),
     peers :: [Peer]
   }
   deriving (Eq, Generic)
@@ -33,6 +35,7 @@ instance FromJSON Desired
 data Peer = Peer
   { service :: ServiceId,
     instanceId :: InstanceId,
+    instanceName :: Maybe InstanceName,
     publicKey :: PublicKey,
     -- The peer's registration grants this workload's service.
     accepts :: Bool,

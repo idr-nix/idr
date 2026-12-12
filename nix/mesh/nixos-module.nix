@@ -46,7 +46,9 @@ top: {
   collect = name: service:
     lib.optionalAttrs ((service.idr or {}) ? mesh) {
       ${name} = {
-        inherit (service.idr.mesh) id etcd peers publish internet firewall nftables shared reloadOnShared ipv4Placeholder units weight leases metricsFile tls healthChecks rolling;
+        dataDir = service.idr.dataDir or null;
+        stateDirectory = service.idr.stateDirectory or null;
+        inherit (service.idr.mesh) id instanceName initialInstance restartOnAddressChange restartUnitsOnAddressChange etcd peers publish internet firewall nftables shared reloadOnShared ipv4Placeholder units weight leases metricsFile tls healthChecks rolling;
         singleton = service.idr.mesh.singleton or {enable = false;};
       };
     }
@@ -106,6 +108,14 @@ top: {
     declared
     // {
       inherit cluster peers links;
+      nameFile =
+        if !lib.isAttrs declared.instanceName
+        then null
+        else if declared.instanceName.path != null
+        then toString declared.instanceName.path
+        else if declared.dataDir != null
+        then "${declared.dataDir}/instance-name.json"
+        else "/var/lib/idr-mesh-names/${name}.json";
       singleton =
         declared.singleton
         // {
@@ -292,7 +302,13 @@ in {
     # The agent and netd read the enabled services from one generation.
     environment.etc."idr-mesh/services.json".text = builtins.toJSON {
       services = lib.mapAttrs (name: service: {
-        inherit (service) id ipv6Prefix;
+        inherit (service) id ipv6Prefix initialInstance;
+        restartOnAddressChange = lib.optional service.restartOnAddressChange name ++ map (unit: "${name}-${unit}") service.restartUnitsOnAddressChange;
+        instanceName =
+          if service.nameFile == null
+          then service.instanceName
+          else null;
+        generated = service.nameFile != null;
         peers = lib.attrNames service.peers;
         maxInstances = lib.mapAttrs (_: peer: peer.maxInstances) service.peers;
         inherit (service) shared;
@@ -317,7 +333,16 @@ in {
     assertions = let
       services = lib.attrValues meshServices;
       known = cluster: cluster != null && cfg.etcd ? ${cluster};
+      enabled = lib.filterAttrs (name: _: config.systemd.services.${name}.enable) meshServices;
     in [
+      {
+        assertion = lib.allUnique (lib.concatMap (service: lib.optional (lib.isString service.instanceName) [service.cluster service.id service.instanceName]) (lib.attrValues enabled));
+        message = "Mesh workloads of one service on a machine need distinct idr.mesh.instanceName values.";
+      }
+      {
+        assertion = lib.allUnique (lib.filter (path: path != null) (map (service: service.nameFile) (lib.attrValues enabled)));
+        message = "Each generated mesh instance name needs its own file.";
+      }
       {
         assertion = lib.allUnique (lib.mapAttrsToList (_: settings: settings.ipv6Prefix) cfg.etcd ++ [cfg.dns.ipv6Prefix cfg.published.ipv6Prefix]);
         message = "Each cluster in idr.mesh.etcd needs its own ipv6Prefix, which must also differ from idr.mesh.dns.ipv6Prefix and idr.mesh.published.ipv6Prefix.";

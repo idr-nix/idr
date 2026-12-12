@@ -221,6 +221,7 @@ desiredState scope inbound failing s =
   D.Desired
     { D.revision = snapRevision s,
       D.published = foldMap peerAdverts self,
+      D.localName = (,) <$> (peerInstanceId <$> self) <*> (self >>= peerInstanceName),
       D.peers = map peer (sortOn peerSlot (usedPeers scope s))
     }
   where
@@ -229,6 +230,7 @@ desiredState scope inbound failing s =
       D.Peer
         { D.service = peerServiceId p,
           D.instanceId = peerInstanceId p,
+          D.instanceName = peerInstanceName p,
           D.publicKey = peerPublicKey p,
           D.accepts = accepts scope p,
           D.agreed = agreed p,

@@ -5,6 +5,7 @@
   config,
   lib,
   pkgs,
+  utils,
   ...
 }: let
   cfg = config.idr.mesh;
@@ -44,12 +45,20 @@
     lib.nameValuePair "idr-mesh-netns@${name}" {
       overrideStrategy = "asDropin";
       enableDefaultPath = false;
+      unitConfig.RequiresMountsFor =
+        lib.mkIf (service.nameFile != null) (map (path: ''"${lib.escape ["\\" "\""] (lib.replaceStrings ["%"] ["%%"] (toString path))}"'')
+          ([service.nameFile] ++ lib.optional (service.dataDir != null && service.stateDirectory != null) service.stateDirectory));
+      serviceConfig = lib.mkIf (service.nameFile != null) {
+        RuntimeDirectory = "idr-mesh-names/${name}";
+        ExecStartPre = utils.escapeSystemdExecArgs [setupExe "instance-name" name service.nameFile];
+      };
       # A new service ID or mesh gives the workload a new namespace.
       environment = withoutStorePaths // {IDR_MESH_IDENTITY = "${service.id} ${toString service.ipv6Prefix}${lib.optionalString service.singleton.enable " singleton"}";};
     })
   meshServices;
 in {
   config = lib.mkIf cfg.enable {
+    systemd.tmpfiles.rules = ["d /var/lib/idr-mesh-names 0700 root root -"];
     boot.kernelModules = ["wireguard"];
     networking.firewall.allowedUDPPortRanges = lib.mkIf (!config.idr.network.physical.enable) [
       {

@@ -554,6 +554,56 @@ Programs that do not start without an IPv4 interface run with
 `idr.mesh.ipv4Placeholder = true`, which gives the workload the address
 `192.0.0.8` on an interface of its own. Nothing is reachable through it.
 
+### Named instances
+
+A role can run on any number of VMs with the same configuration.
+Generate a name on each VM when the instances must find one another
+individually.
+
+```nix
+# In the role
+system.services.orders = {
+  imports = [top.inputs.idr.modules.service.mesh];
+  idr.mesh = {
+    id = "333333333333";
+    instanceName.generate = true;
+    peers."333333333333".psk = {sopsFile = ./members.enc.json; key = "psk";};
+    # ... inbound ports for the other instances
+  };
+  # ... process and other settings
+};
+```
+
+The VM keeps its name in `instance-name.json` in `idr.dataDir`, or under
+`/var/lib/idr-mesh-names` otherwise. To choose a different location, set
+`instanceName.path` to a file in a private directory owned by root.
+Move the file with the instance's data. Each new VM needs its own empty
+storage. For an explicit name, set `instanceName = "orders-1";` instead.
+Names are unique within a service. A new instance waits for a name in use.
+
+The workload reads its own name in `/run/idr-mesh/host/instance.json`
+as `{"version":1,"state":"orders-1"}`. Peers in the same mesh see
+`name` in the [instances file](#workload-details). They also get a hosts
+file at `/run/idr-mesh/peers/333333333333.hosts` with the named members'
+current IPv6 addresses, including members still starting or draining.
+The local hosts file lists this instance at `::1`. In mesh DNS,
+`orders-1.333333333333.mesh` follows its current mesh IPv6 address,
+even during startup and draining. The service name `333333333333.mesh`
+still selects ready instances.
+
+The address can change in a running namespace. Store names for peer
+identities. If the program binds or advertises its own address at startup,
+set `idr.mesh.restartOnAddressChange = true;` in the service. The mesh
+then asks systemd to restart the running service on reassignment. List
+any additional units that also read the address at startup in
+`idr.mesh.restartUnitsOnAddressChange`. The first assignment and a renewal of the same
+address leave them running.
+
+For a cluster that needs one member to start first, set
+`idr.mesh.initialInstance = "founder";` in the same service. The mesh
+records the winning instance's name in the [shared value](#shared-values)
+`founder`. It stays there even when every instance stops.
+
 ### A single active instance
 
 Set `idr.mesh.singleton.enable = true` on each candidate. Use the same

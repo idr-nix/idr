@@ -10,6 +10,8 @@ module IDR.Mesh.Identity
     meshPrefixText,
     ServiceId,
     InstanceId,
+    InstanceName,
+    instanceNameText,
     parseServiceId,
     parseInstanceId,
     instanceIdFromWord32,
@@ -61,6 +63,18 @@ newtype ServiceId = ServiceId Text
 newtype InstanceId = InstanceId Text
   deriving stock (Eq, Ord, Show)
   deriving newtype (ToJSON)
+
+-- A single host label, safe to write in hosts(5) without quoting.
+newtype InstanceName = InstanceName {instanceNameText :: Text}
+  deriving stock (Eq, Ord, Show)
+  deriving newtype (ToJSON)
+
+instance FromJSON InstanceName where
+  parseJSON = withText "mesh instance name" $ \t ->
+    let allowed c = ('a' <= c && c <= 'z') || ('0' <= c && c <= '9') || c == '-'
+     in if not (T.null t) && T.length t <= 63 && T.all allowed t && T.head t /= '-' && T.last t /= '-'
+          then pure (InstanceName t)
+          else fail "Invalid mesh instance name"
 
 lowerHex :: Int -> Text -> Bool
 lowerHex width s = T.length s == width && T.all hexadecimal s

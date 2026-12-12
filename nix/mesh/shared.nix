@@ -85,6 +85,11 @@ in {
           };
         }))
       meshServices
+      // lib.mapAttrs' (name: _:
+        lib.nameValuePair "idr-mesh-prepare@${name}" {
+          overrideStrategy = "asDropin";
+          after = ["idr-mesh-netns@${name}.service"];
+        }) (lib.filterAttrs (_: service: service.nameFile != null) meshServices)
       // {
         # What the mesh writes for workloads is as short-lived as files in
         # /run, without taking memory: removed once at each boot, before

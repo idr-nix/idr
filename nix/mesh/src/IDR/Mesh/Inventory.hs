@@ -8,6 +8,8 @@ module IDR.Mesh.Inventory
     Singleton (..),
     inventoryFile,
     readInventory,
+    resolveName,
+    generateName,
     settingsFile,
   )
 where
@@ -20,10 +22,12 @@ import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.IO qualified as Text
 import GHC.Generics (Generic)
-import IDR.Mesh.Common (readJson)
+import IDR.Common.State (Held (..), readHeld)
+import IDR.Mesh.Common (atomicWriteWithMode, durableWrite, encodeState, readJson, readSaved)
 import IDR.Mesh.Namespace qualified as NS
-import IDR.Mesh.PeerData (MeshPrefix, ServiceId, lowerHex)
+import IDR.Mesh.PeerData (InstanceName, MeshPrefix, ServiceId, lowerHex)
 import System.FilePath ((<.>), (</>))
 
 newtype Inventory = Inventory {services :: Map FilePath Service}
@@ -46,7 +50,11 @@ data Service = Service
     weight :: Int,
     leases :: [Text],
     singleton :: Maybe Singleton,
-    healthChecked :: Bool
+    healthChecked :: Bool,
+    instanceName :: Maybe InstanceName,
+    generated :: Bool,
+    initialInstance :: Maybe Text,
+    restartOnAddressChange :: [String]
   }
   deriving (Generic)
 
@@ -65,6 +73,10 @@ instance FromJSON Service where
       <*> o .:? "leases" .!= []
       <*> o .:? "singleton"
       <*> o .:? "healthChecked" .!= False
+      <*> o .:? "instanceName"
+      <*> o .:? "generated" .!= False
+      <*> o .:? "initialInstance"
+      <*> o .:? "restartOnAddressChange" .!= []
 
 -- A single active replica, whose packet paths share a kernel-enforced
 -- deadline. Host IKE/ESP fencing is present only on tunnel gateways.
@@ -98,3 +110,30 @@ readInventory = readJson inventoryFile
 -- A workload's ID and declared peers, with the paths of their PSKs.
 settingsFile :: String -> FilePath
 settingsFile name = "/etc/idr-mesh/settings" </> name <.> "json"
+
+-- The namespace unit runs as root after the data mount. Its copy under
+-- /run lets the unprivileged agent read the name without access to the disk.
+nameFile :: String -> FilePath
+nameFile unit = "/run/idr-mesh-names" </> unit </> "name.json"
+
+generateName :: NS.Workload -> FilePath -> IO ()
+generateName ns path = do
+  stored <- readHeld 1 parseJSON path
+  label <- case stored of
+    Held n -> pure n
+    Unusable reason -> fail (path ++ ": " ++ reason)
+    Absent -> do
+      uuid <- T.strip <$> Text.readFile "/proc/sys/kernel/random/uuid"
+      n <- case fromJSON (String ("i-" <> uuid)) of
+        Error reason -> fail reason
+        Success n -> pure (n :: InstanceName)
+      durableWrite (Just 0o600) path (encodeState 1 n)
+      pure n
+  atomicWriteWithMode 0o644 (nameFile (NS.serviceName ns)) (encodeState 1 label)
+
+resolveName :: String -> Service -> IO Service
+resolveName unit service
+  | generated service = do
+      label <- readSaved 1 (nameFile unit)
+      pure service {instanceName = label}
+  | otherwise = pure service

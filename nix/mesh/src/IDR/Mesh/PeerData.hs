@@ -154,6 +154,7 @@ usableKeys a = Set.insert (wanted a) (held a)
 data Peer = Peer
   { peerServiceId :: ServiceId,
     peerInstanceId :: InstanceId,
+    peerInstanceName :: Maybe InstanceName,
     peerAddress :: Text,
     peerPublicKey :: PublicKey,
     peerAddresses :: [Text],
@@ -194,6 +195,7 @@ instance ToJSON Peer where
     object
       [ "serviceId" .= peerServiceId p,
         "instanceId" .= peerInstanceId p,
+        "instanceName" .= peerInstanceName p,
         "address" .= peerAddress p,
         "publicKey" .= peerPublicKey p,
         "publicAddresses" .= peerAddresses p,
@@ -287,7 +289,8 @@ parsePeer service ident address revision present o = do
         _ -> 1
   checked <- o .:? "healthChecked" .!= False
   status <- o .:? "readiness" .!= if checked then R.unknown else R.ready
-  pure (Peer service ident address key addresses port health (remoteAdverts o) revision present reports weight checked status)
+  label <- o .:? "instanceName"
+  pure (Peer service ident label address key addresses port health (remoteAdverts o) revision present reports weight checked status)
   where
     ipLiteral value = case parseIP (T.unpack value) of
       Just ip -> pure (T.pack (show ip))

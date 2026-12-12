@@ -53,7 +53,7 @@ import IDR.Mesh.Common qualified as Common
 import IDR.Mesh.Desired qualified as D
 import IDR.Mesh.Dns qualified as Dns
 import IDR.Mesh.Effects
-import IDR.Mesh.Identity (InstanceId, ServiceId, serviceIdText, singletonInstance)
+import IDR.Mesh.Identity (InstanceId, InstanceName, ServiceId, serviceIdText, singletonInstance)
 import IDR.Mesh.Inventory qualified as Inventory
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.Netd
@@ -375,7 +375,7 @@ down ns = do
   cleared <- trySync . liftIO $ do
     configured <- optionalFile (readJson (Apply.settings (paths ns)))
     dns <- readDns
-    forM_ configured $ \c -> writeRouted dns ns (Apply.forwarded c) Map.empty
+    forM_ configured $ \c -> writeRouted dns ns (Apply.forwarded c) Map.empty []
   either (logLine . ("Could not clear forwarded DNS zones: " ++) . describe) pure cleared
 
 -- Apply runs after the workload's secret targets, so an unreadable credential
@@ -402,8 +402,17 @@ desire n ns desired = do
 assign :: (Server es) => NS.Workload -> InstanceId -> Eff es ()
 assign ns ident = do
   configured <- liftIO (prepare ns >> readJson (Apply.settings (paths ns)))
+  previous <- liftIO (readSaved instanceVersion (instanceFile ns))
   address ns configured ident
-  liftIO (atomicWritePrivate (instanceFile ns) (encodeState instanceVersion (settingsId configured, ident)))
+  let current = (settingsId configured, ident)
+  when (previous /= Just current) $ do
+    service <- liftIO (inventoryEntry ns)
+    let units = Inventory.restartOnAddressChange service
+    -- The namespace may already have its old address from up. Queue
+    -- recovery without waiting for a service that needs this registration.
+    when (isJust previous && not (null units)) $
+      liftIO (callChild "systemctl" (["--no-block", "try-restart", "--"] ++ map (++ ".service") units))
+    liftIO (atomicWritePrivate (instanceFile ns) (encodeState instanceVersion current))
 
 address :: (Server es) => NS.Workload -> Settings -> InstanceId -> Eff es ()
 address ns configured ident =
@@ -536,9 +545,10 @@ finish ns outcome = do
   dns <- readDns
   let serving = Apply.serving outcome
   forM_ (Map.lookup (NS.serviceName ns) (views dns)) $ \z -> do
-    Dns.writeZone (serverAddress z) (zone z) serving
+    let own = [(owner, at, Just label) | Just (owner, at, label) <- [Apply.localName outcome]]
+    Dns.writeZone (serverAddress z) (zone z) serving (Apply.installed outcome ++ own)
     Dns.writeNames (serverAddress z) (namesZone z) (Apply.named outcome) serving
-  writeRouted dns ns (Apply.forwarding outcome) serving
+  writeRouted dns ns (Apply.forwarding outcome) serving (Apply.installed outcome)
 
 -- The workload's peer instances and the host's public addresses, for the
 -- workload to read. A workload not in the inventory, as one being removed,
@@ -555,8 +565,8 @@ describePeers ns outcome = do
 
 -- Each view only takes the zone of a routed service from the workload it
 -- reaches the service through.
-writeRouted :: Dns -> NS.Workload -> [(String, [ServiceId])] -> Map ServiceId (Map Text Int) -> IO ()
-writeRouted dns ns forwarding installed =
+writeRouted :: Dns -> NS.Workload -> [(String, [ServiceId])] -> Map ServiceId (Map Text Int) -> [(ServiceId, Text, Maybe InstanceName)] -> IO ()
+writeRouted dns ns forwarding installed members =
   forM_ forwarding $ \(client, services) -> forM_ services $ \service -> do
     let target = do
           z <- Map.lookup client (views dns)
@@ -564,7 +574,7 @@ writeRouted dns ns forwarding installed =
           guard (router r == Just (NS.serviceName ns))
           pure (serverAddress z, routedZone r)
     forM_ target $ \(server, path) ->
-      Dns.writeRouted server path service (Map.findWithDefault Map.empty service installed)
+      Dns.writeRouted server path service (Map.findWithDefault Map.empty service installed) members
 
 publish :: NS.Workload -> Apply.Outcome -> IO ()
 publish ns outcome = do

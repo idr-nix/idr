@@ -49,7 +49,8 @@ data Outcome = Outcome
     -- proceed, in seconds since the epoch.
     switchAt :: Maybe Integer,
     -- The installed and the linked peers, by service and mesh address.
-    installed :: [(ServiceId, Text)],
+    installed :: [(ServiceId, Text, Maybe InstanceName)],
+    localName :: Maybe (ServiceId, Text, InstanceName),
     -- The installed peers' weights, by mesh address; linked peers weigh 1.
     weights :: Map Text Int,
     readiness :: Map Text R.Readiness,
@@ -76,7 +77,7 @@ serving outcome =
   Map.fromListWith
     Map.union
     [ (service, Map.singleton at (Map.findWithDefault 1 at (weights outcome)))
-    | (service, at) <- installed outcome,
+    | (service, at, _) <- installed outcome,
       R.eligible (Map.findWithDefault R.ready at (readiness outcome))
     ]
 
@@ -97,7 +98,7 @@ apply unreadable ns paths previous desired = do
       -- Peers on this machine in other meshes, at their local instance.
       linked = Map.toList (settingsLinks configured)
       linkAddress (service, link) = meshAddress (linkPrefix link) service localInstance
-      linkPeers = [(service, linkAddress l) | l@(service, _) <- linked]
+      linkPeers = [(service, linkAddress l, Nothing) | l@(service, _) <- linked]
       names =
         [(name, service) | (service, aliases) <- Map.toList (settingsNames configured), name <- aliases]
           ++ [(name, service) | (service, link) <- linked, name <- linkNames link]
@@ -106,8 +107,12 @@ apply unreadable ns paths previous desired = do
   reconcileRoutes ns prefix declared
   (stores, changed) <- PSK.syncKeys unreadable (keyStore paths) declarations desired
   let ownKey = WG.ownKey interface
+      local = do
+        (ident, label) <- desired >>= D.localName
+        let service = settingsId configured
+        pure (service, meshAddress prefix service ident, label)
       outcome switch installed' weights' health' =
-        Outcome ownKey (WG.listenPort interface) (fmap PSK.advert stores) changed switch installed' weights' health' names (forwarded configured)
+        Outcome ownKey (WG.listenPort interface) (fmap PSK.advert stores) changed switch installed' local weights' health' names (forwarded configured)
   case desired of
     Nothing -> pure (outcome Nothing linkPeers Map.empty Map.empty)
     Just d -> do
@@ -116,7 +121,7 @@ apply unreadable ns paths previous desired = do
       let weights' = Map.fromList [(address i, fromMaybe 1 (D.weight (peer i))) | i <- peers]
           health i = fromMaybe R.ready (D.readiness (peer i))
           health' = Map.fromList [(address i, health i) | i <- peers]
-      pure (outcome later ([(D.service (peer i), address i) | i <- peers] ++ linkPeers) weights' health')
+      pure (outcome later ([(D.service (peer i), address i, D.instanceName (peer i)) | i <- peers] ++ linkPeers) weights' health')
 
 -- The linked workloads that this one forwards peer services for, with those
 -- services.

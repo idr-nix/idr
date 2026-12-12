@@ -46,6 +46,49 @@ in {
       description = "48-bit service ID as twelve lowercase hexadecimal digits. Replicas share this ID.";
     };
 
+    instanceName = mkOption {
+      type = types.nullOr (types.either (types.strMatching "[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?") (types.submodule {
+        options.generate = mkOption {
+          type = types.enum [true];
+          description = "Generate a unique name on first start and keep it across restarts.";
+        };
+        options.path = mkOption {
+          type = types.nullOr types.externalPath;
+          default = null;
+          description = "File for the generated name in an existing private directory owned by root. Defaults to instance-name.json in idr.dataDir or a file under /var/lib/idr-mesh-names.";
+        };
+      }));
+      default = null;
+      example = {generate = true;};
+      description = ''
+        Host label of this instance, unique within its service. Peers read
+        it with its current address in `/run/idr-mesh/peers/<id>.hosts`
+        even before it is ready. An instance waits for a name in use.
+      '';
+    };
+
+    restartOnAddressChange = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Restart the running service when registration replaces its mesh
+        IPv6 address. Enable for programs that bind or advertise the
+        address only at startup.
+      '';
+    };
+
+    restartUnitsOnAddressChange = mkOption {
+      type = types.listOf types.str;
+      default = [];
+      description = "Further units from `idr.mesh.units` to restart on a mesh IPv6 address change if running.";
+    };
+
+    initialInstance = mkOption {
+      type = types.nullOr sharedName;
+      default = null;
+      description = "Shared value in which to record the first registered instance's name. It outlives registrations, so a cluster can tell its first start from an outage.";
+    };
+
     etcd = mkOption {
       type = types.nullOr types.str;
       default = null;
@@ -406,6 +449,14 @@ in {
 
   config.assertions = [
     {
+      assertion = lib.all (unit: lib.elem unit cfg.units) cfg.restartUnitsOnAddressChange;
+      message = "idr.mesh.restartUnitsOnAddressChange must name units from idr.mesh.units.";
+    }
+    {
+      assertion = cfg.initialInstance == null || cfg.instanceName != null;
+      message = "idr.mesh.initialInstance needs a named instance.";
+    }
+    {
       assertion =
         !cfg.singleton.enable
         || cfg.singleton.outerAddresses == []
@@ -452,7 +503,7 @@ in {
   };
 
   # The instances share their authority as the value ca.
-  config.idr.mesh.shared = lib.mkIf (cfg.tls.caSecret != null) ["ca"];
+  config.idr.mesh.shared = lib.optional (cfg.tls.caSecret != null) "ca" ++ lib.optional (cfg.initialInstance != null) cfg.initialInstance;
 
   # The publish link's unit exists whether or not ports are published, so
   # publishing never changes this unit.

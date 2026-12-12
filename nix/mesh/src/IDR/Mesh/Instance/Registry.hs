@@ -65,11 +65,12 @@ claim ::
   FilePath ->
   FilePath ->
   Bool ->
+  Maybe Peer.InstanceName ->
   (Peer.InstanceId -> Attempt) ->
   ByteString ->
   IO () ->
   Eff es (Maybe Claim)
-claim leaseTTL journal idFile singleton identity value checkSelection = do
+claim leaseTTL journal idFile singleton label identity value checkSelection = do
   saved <- liftIO (savedInstanceId idFile)
   let ordinary ident = ident /= Peer.localInstance && ident /= Peer.singletonInstance
   ident <- if singleton then pure Peer.singletonInstance else maybe allocate pure (mfilter ordinary saved)
@@ -85,13 +86,23 @@ claim leaseTTL journal idFile singleton identity value checkSelection = do
       let attempt = identity ident
           file = attemptFile journal attempt
       liftIO (readIntent file) >>= mapM_ (publishPending subsume file)
-      (_, (current, retired)) <- readSnapshot (slots attempt)
+      -- A name belongs to one registration regardless of the random ID.
+      -- Check the range in the claim transaction too, so concurrent starts
+      -- cannot both take it. Retirement releases the name with the slot.
+      let prefix = Peer.servicePrefix (meshPrefix attempt) (serviceId attempt) <> "instances/"
+          registrations = maybe (pure []) (const (E.prefix prefix)) label
+          taken e = E.entryKey e /= registrationKey attempt && isJust label && registeredName e == label
+          registeredName e = decodeStrict' (E.entryValue e) >>= parseMaybe (withObject "mesh registration" (.: "instanceName"))
+      (revision, ((current, retired), others)) <- readSnapshot ((,) <$> slots attempt <*> registrations)
       ours <- ownedByUs attempt current
-      if not ours
-        then if singleton then pure Nothing else allocate >>= tryClaim (remaining - 1)
-        else do
-          result <- write attempt (ownership attempt current) retired
-          if singleton then pure result else maybe (tryClaim (remaining - 1) ident) (pure . Just) result
+      if any taken others
+        then pure Nothing
+        else
+          if not ours
+            then if singleton then pure Nothing else allocate >>= tryClaim (remaining - 1)
+            else do
+              result <- write attempt (ownership attempt current) retired [E.PrefixThrough prefix revision | isJust label]
+              if singleton then pure result else maybe (tryClaim (remaining - 1) ident) (pure . Just) result
 
     -- After a reboot the slot can still hold this registrar's previous key
     -- until that lease expires. Its journal entry proves the slot is ours.
@@ -102,7 +113,7 @@ claim leaseTTL journal idFile singleton identity value checkSelection = do
       _ -> pure True
     journaled attempt = isJust <$> readIntent (attemptFile journal attempt)
 
-    write attempt observed retired = do
+    write attempt observed retired checks = do
       let key = registrationKey attempt
           marker = markerKey attempt
           -- This separate lease key outlives early retirement of a discovery
@@ -118,7 +129,7 @@ claim leaseTTL journal idFile singleton identity value checkSelection = do
           membership = membershipKey (meshPrefix attempt) (serviceId attempt)
       result <-
         transaction
-          ([unchanged key observed, unchangedEntry marker retired] ++ [E.Missing owner | singleton])
+          ([unchanged key observed, unchangedEntry marker retired] ++ checks ++ [E.Missing owner | singleton])
           ( [E.Put key value (Just (E.leaseId lease')), E.Delete marker]
               ++ [E.Put owner (BL.toStrict (encode (publicKey attempt))) (Just (E.leaseId lease')) | singleton]
               ++ [E.Put membership "" (Just (E.leaseId lease')) | managed]

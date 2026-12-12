@@ -14,11 +14,11 @@ top: {lib, ...}: {
           inherit id peers;
           body = "alpha";
         };
-      replica = service {
+      replica = lib.recursiveUpdate (service {
         id = "333333333333";
         peers = ["222222222222" "333333333333"];
         body = "replica";
-      };
+      }) {idr.mesh.instanceName = "orders-1";};
       backend = clientId:
         service {
           id = "333333333333";
@@ -104,6 +104,7 @@ top: {lib, ...}: {
           app = {
             idr.mesh.peers."333333333333".psk = meshFixture.secret "psk";
             idr.mesh.weight = 700;
+            idr.mesh.restartOnAddressChange = true;
             systemd.service.wantedBy = ["multi-user.target"];
           };
           keeper = keeper "222222222222";
@@ -117,6 +118,7 @@ top: {lib, ...}: {
             system.services = lib.mkForce {};
             idr.mesh.enable = lib.mkForce false;
           };
+          replica-name.configuration.system.services.app.idr.mesh.instanceName = replica.idr.mesh.instanceName;
           # Never deployed; it only describes beta after that change.
           drops-client.configuration.system.services = {
             app.idr.mesh.peers = lib.mkForce {"333333333333".psk = meshFixture.secret "psk";};
@@ -130,7 +132,6 @@ top: {lib, ...}: {
         + ''
           import base64
           import ipaddress
-
 
           def live_records():
               records = []
@@ -221,6 +222,7 @@ top: {lib, ...}: {
               expect_dns(alpha, "333333333333", [record["address"] for record in replicas])
               local_replica = registration(alpha, "replica")
               remote_replica = registration(beta)
+              assert local_replica["instanceName"] == "orders-1"
               for name in ["333333333333.mesh", "replicas.example.test", "www.replicas.example.test"]:
                   expect_weighted(name, local_replica["address"], remote_replica["address"])
               expect_response(alpha, local_replica["address"], "replica")
@@ -276,6 +278,17 @@ top: {lib, ...}: {
               assert registration(beta) == before
               assert invocation(beta, "idr-mesh-netns@app") == namespace_invocation
               expect_response(alpha, before["address"], "beta")
+
+          with subtest("replace the address of a running workload in the same namespace"):
+              previous = invocation(beta, "app")
+              beta.succeed("systemctl stop idr-mesh-agent", "rm /var/lib/idr-mesh-agent/app/instance-id", "systemctl start idr-mesh-agent")
+              wait_registered(beta)
+              retry(lambda _: invocation(beta, "app") not in ("", previous), timeout_seconds=60)
+              assert invocation(beta, "idr-mesh-netns@app") == namespace_invocation
+              wait_records(4)
+              moved = registration(beta)["address"]
+              assert moved != before["address"]
+              expect_response(alpha, moved, "beta")
 
           with subtest("rewrite state of another release without retiring or recreating the workload"):
               before = registration(beta)
@@ -352,6 +365,27 @@ top: {lib, ...}: {
               assert started["publicKey"] != stopped["publicKey"]
               expect_dns(alpha, "333333333333", [replica, started["address"]])
               expect_response(alpha, started["address"], "beta")
+
+          with subtest("move a name to another address without moving the instance ID"):
+              def resolves(address):
+                  text = alpha.execute(inside("cat /run/idr-mesh/peers/333333333333.hosts"))[1]
+                  return [str(ipaddress.IPv6Address(line.split()[0])) for line in text.splitlines() if line.endswith(" orders-1")] == [address]
+
+              retry(lambda _: resolves(replica), timeout_seconds=30)
+              expect_dns(alpha, "orders-1.333333333333", [replica])
+              expect_dns(alpha, "orders-1.333333333333", [replica], "replica")
+              saved = registration(beta)
+              deploy(beta, "replica-name")
+              wait_records(3, {saved["publicKey"]})
+              assert resolves(replica)
+              alpha.succeed("systemctl stop replica.service")
+              retry(lambda _: resolves(saved["address"]), timeout_seconds=60)
+              assert registration(beta)["instanceName"] == "orders-1"
+              expect_dns(alpha, "orders-1.333333333333", [saved["address"]])
+              expect_response(alpha, saved["address"], "beta")
+              beta.succeed("/run/booted-system/bin/switch-to-configuration test", timeout=180)
+              alpha.succeed("systemctl start replica.service")
+              retry(lambda _: resolves(replica), timeout_seconds=60)
 
           with subtest("keep the peers of a service the agent may no longer read until access returns"):
               beta_etcd = etcd + "--user=mesh-beta:public-test-mesh-beta "

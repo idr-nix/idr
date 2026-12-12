@@ -11,7 +11,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import IDR.Mesh.Common
-import IDR.Mesh.Identity (ServiceId, lowerHex, serviceIdText)
+import IDR.Mesh.Identity (InstanceName, ServiceId, instanceNameText, lowerHex, serviceIdText)
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath (isAbsolute, takeDirectory)
 import System.Posix.Files (setFileMode)
@@ -96,9 +96,19 @@ writeZoneFile origin nameserver output records aliases = do
 meshName :: ServiceId -> Text
 meshName service = serviceIdText service <> ".mesh."
 
-writeZone :: Text -> FilePath -> Map ServiceId AddressWeights -> IO ()
-writeZone nameserver output peers =
-  writeZoneFile "mesh." nameserver output (Map.mapKeys meshName peers) Map.empty
+type Members = [(ServiceId, Text, Maybe InstanceName)]
+
+-- Cluster members must resolve one another before they can become ready.
+members :: Members -> Map Text AddressWeights
+members installed =
+  Map.fromList
+    [ (instanceNameText label <> "." <> meshName service, Map.singleton address 1)
+    | (service, address, Just label) <- installed
+    ]
+
+writeZone :: Text -> FilePath -> Map ServiceId AddressWeights -> Members -> IO ()
+writeZone nameserver output peers installed =
+  writeZoneFile "mesh." nameserver output (Map.mapKeys meshName peers <> members installed) Map.empty
 
 -- The names the workload resolves to its installed peers, each with a peer's
 -- mesh address.
@@ -116,8 +126,8 @@ writeNames nameserver output names peers =
 
 -- The instances of a peer service that a linked workload forwards, in the
 -- zone of the service's name in a view that reaches it through that workload.
-writeRouted :: Text -> FilePath -> ServiceId -> AddressWeights -> IO ()
-writeRouted nameserver output service addresses =
-  writeZoneFile origin nameserver output (Map.singleton origin addresses) Map.empty
+writeRouted :: Text -> FilePath -> ServiceId -> AddressWeights -> Members -> IO ()
+writeRouted nameserver output service addresses installed =
+  writeZoneFile origin nameserver output (Map.singleton origin addresses <> members (filter (\(owner, _, _) -> owner == service) installed)) Map.empty
   where
     origin = meshName service

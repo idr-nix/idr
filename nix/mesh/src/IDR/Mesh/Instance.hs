@@ -90,14 +90,16 @@ clusterOf prefix = do
   maybe (liftIO (fail ("No etcd cluster holds mesh prefix " ++ T.unpack (Peer.meshPrefixText prefix)))) pure found
 
 -- What identifies a registration: its mesh, the declared service and peer
--- services, and the workload's key. The agent registers again when any of it
--- changes.
+-- services, the workload's key, and how it takes part. The agent registers
+-- again when any of it changes.
 data Registration = Registration
   { mesh :: Peer.MeshPrefix,
     declared :: (Peer.ServiceId, Set Peer.ServiceId),
     workloadKey :: Peer.PublicKey,
     singleton :: Maybe Inventory.Singleton,
-    healthChecked :: Bool
+    healthChecked :: Bool,
+    instanceName :: Maybe Peer.InstanceName,
+    initialInstance :: Maybe Text
   }
   deriving (Eq)
 
@@ -167,10 +169,15 @@ registerOnce ns registration published = do
   markUnselected name identity
   withEtcd (E.withMeshEtcd server) $ do
     initial <- readTVarIO published
-    value <- payload mode key initial
+    value <- payload mode registration initial
     let selected = checkSelection name registration
-    owned <- exclusive name (claim leaseTTL (journalOf name) (idFileOf name) elected identity value selected)
+    owned <- exclusive name (claim leaseTTL (journalOf name) (idFileOf name) elected label identity value selected)
     forM_ owned $ \Claim {claimed, lease, written} -> do
+      -- Only the current registration can initialize the shared value.
+      -- No lease: even a complete outage must not elect another founder.
+      forM_ initialKey $ \k -> do
+        let target = Peer.sharedKey prefix service k
+        void (transaction [E.Modified (registrationKey claimed) written, E.Missing target] [E.Put target (BL.toStrict (encode label)) Nothing])
       epoch <- liftIO bootMicros
       let fence = Netd.Fence ns prefix service key epoch
           -- Deadlines come only from acknowledgments of this registration's
@@ -191,7 +198,7 @@ registerOnce ns registration published = do
             let running =
                   concurrently_ (Readiness.observe name claimed lease mode usable) $
                     concurrently_
-                      (republish mode key published claimed lease written initial)
+                      (republish mode registration published claimed lease written initial)
                       (concurrently_ (retireOthers name claimed) (campaign ns prefix service claimed lease leaseTTL (Readiness.permitsLease mode claimed usable)))
             if elected then concurrently_ (forever (threadDelay 1000000 >> pulse deadline)) running else running
           -- Netd acknowledges only after closing the packet gates and
@@ -204,7 +211,7 @@ registerOnce ns registration published = do
       if elected then keep `finally` yield else keep
   where
     name = NS.serviceName ns
-    Registration prefix (service, _) key single _ = registration
+    Registration prefix (service, _) key single _ label initialKey = registration
 
 -- Marks the saved instance ID's intent for retirement if its service is no
 -- longer selected.
@@ -219,13 +226,14 @@ markUnselected name identity = do
       when (unselected inventory name i) (markRetiring file)
 
 -- The registration value.
-payload :: (Reader Registrar :> es, IOE :> es) => Readiness.Mode -> Peer.PublicKey -> Published -> Eff es ByteString
-payload mode key p = do
+payload :: (Reader Registrar :> es, IOE :> es) => Readiness.Mode -> Registration -> Published -> Eff es ByteString
+payload mode registration p = do
   health <- asks healthPort
   when (port p == health) $ liftIO (fail "Mesh health and WireGuard ports must differ")
   pure . BL.toStrict . encode $
     object $
-      [ "publicKey" .= key,
+      [ "publicKey" .= workloadKey registration,
+        "instanceName" .= instanceName registration,
         "publicAddresses" .= addresses p,
         "peers" .= adverts p,
         "port" .= port p,
@@ -237,17 +245,20 @@ payload mode key p = do
 
 -- The workload still runs this service, with these peers, in this mesh.
 checkSelection :: String -> Registration -> IO ()
-checkSelection name (Registration prefix (service, peers) _ single checked) = do
+checkSelection name (Registration prefix (service, peers) _ single checked label initialKey) = do
   current <- readJson (Inventory.settingsFile name)
   inventory <- Inventory.readInventory
+  selected <- traverse (Inventory.resolveName name) (Map.lookup name (Inventory.services inventory))
   let sameScope = selectedScope name inventory == Just (prefix, service)
       sameDeclarations =
         Peer.settingsId current == service
           && Map.keysSet (Peer.settingsPeers current) == peers
-      sameMode = case Map.lookup name (Inventory.services inventory) of
+      sameMode = case selected of
         Just entry ->
           Inventory.singleton entry == single
             && Inventory.healthChecked entry == checked
+            && Inventory.initialInstance entry == initialKey
+            && Inventory.instanceName entry == label
         Nothing -> False
   unless (sameScope && sameDeclarations && sameMode) $
     fail "Mesh service declarations changed during registration"
@@ -256,19 +267,19 @@ checkSelection name (Registration prefix (service, peers) _ single checked) = do
 republish ::
   (Registering es, Etcd :> es) =>
   Readiness.Mode ->
-  Peer.PublicKey ->
+  Registration ->
   TVar Published ->
   Attempt ->
   E.Lease ->
   E.Revision ->
   Published ->
   Eff es a
-republish mode key published claimed lease = loop
+republish mode registration published claimed lease = loop
   where
     slot = registrationKey claimed
     loop written current = do
       next <- atomically (readTVar published >>= \p -> if p == current then retry else pure p)
-      value <- payload mode key next
+      value <- payload mode registration next
       rewritten <- transaction [E.Modified slot written] [E.Put slot value (Just (E.leaseId lease))]
       case rewritten of
         Just revision -> loop revision next

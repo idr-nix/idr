@@ -73,7 +73,7 @@ import IDR.Mesh.Inventory qualified as Inventory
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.Netd (Request (Prepare, Started), appliedDirectory, requestWithin)
 import IDR.Mesh.Netd qualified as Netd
-import IDR.Mesh.PeerData (MeshPrefix, ServiceId, serviceIdText)
+import IDR.Mesh.PeerData (InstanceName, MeshPrefix, ServiceId, instanceNameText, serviceIdText)
 import IDR.Mesh.Readiness qualified as R
 import IDR.Mesh.Sharing
 import System.Directory (createDirectory, doesDirectoryExist, doesFileExist, removePathForcibly)
@@ -459,6 +459,20 @@ trustedFingerprints name service = do
 peerFile :: ServiceId -> FilePath
 peerFile peer = T.unpack (serviceIdText peer) <.> "json"
 
+hostsFile :: ServiceId -> FilePath
+hostsFile peer = T.unpack (serviceIdText peer) <.> "hosts"
+
+-- Consumers of hosts(5) can need to reach other members
+-- before they are ready. An instance can always reach itself on loopback.
+writeHosts :: FilePath -> Inventory.Service -> ServiceId -> [(Text, InstanceName)] -> IO ()
+writeHosts directory service peer remote = do
+  let local = [("::1", n) | peer == Inventory.id service, Just n <- [Inventory.instanceName service]]
+      line (address, label) = address <> " " <> instanceNameText label <> "\n"
+  replace 0o644 (directory </> hostsFile peer) (T.encodeUtf8 (foldMap line (local ++ remote)))
+
+ownTable :: Inventory.Service -> [ServiceId]
+ownTable service = [Inventory.id service | Just _ <- [Inventory.instanceName service]]
+
 writeHost :: FilePath -> [Text] -> IO ()
 writeHost directory public =
   replace 0o644 (hostDirectory directory </> "addresses.json") (BL.toStrict (encode (object ["version" .= fileVersion, "publicAddresses" .= public])))
@@ -468,7 +482,8 @@ writeHost directory public =
 -- declared peer that netd has not described yet, and no lease held of those
 -- the agent has not reported on yet. Files of leases no longer declared go.
 describeAtStart :: String -> Inventory.Service -> IO ()
-describeAtStart name service = do
+describeAtStart name configured = do
+  service <- Inventory.resolveName name configured
   let directory = home name service
       leaseFile lease = T.unpack lease <.> "json"
   host <- readSaved Addresses.addressesVersion Addresses.addressesFile
@@ -477,6 +492,14 @@ describeAtStart name service = do
     let path = peersDirectory directory </> peerFile peer
     present <- doesFileExist path
     unless present $ replace 0o644 path (BL.toStrict (encode (object ["version" .= fileVersion, "instances" .= ([] :: [Value]), "members" .= ([] :: [Value])])))
+  let local = hostDirectory directory </> "instance.json"
+  case Inventory.instanceName service of
+    Just label -> replace 0o644 local (encodeState 1 label)
+    Nothing -> removeIfExists local
+  forM_ (ownTable service) $ \peer -> do
+    let peers = peersDirectory directory
+    present <- doesFileExist (peers </> hostsFile peer)
+    unless present $ writeHosts peers service peer []
   forM_ (Inventory.leases service) $ \lease -> do
     let path = leasesDirectory directory </> leaseFile lease
     present <- doesFileExist path
@@ -488,17 +511,18 @@ describeAtStart name service = do
 -- Writes where the workload reads them the instances of each peer service it
 -- declares, with their weights, and the host's public addresses. Files of
 -- peers it no longer declares go.
-describePeers :: String -> Inventory.Service -> [(ServiceId, Text)] -> Map Text Int -> Map Text R.Readiness -> [Text] -> IO ()
-describePeers name service installed weights readiness public = do
+describePeers :: String -> Inventory.Service -> [(ServiceId, Text, Maybe InstanceName)] -> Map Text Int -> Map Text R.Readiness -> [Text] -> IO ()
+describePeers name configured installed weights readiness public = do
+  service <- Inventory.resolveName name configured
   let directory = home name service
       peers = peersDirectory directory
       -- Peers in other clusters, reached over links, are installed but not
       -- in the inventory's peers.
-      declared = Set.toList (Set.union (Inventory.peers service) (Set.fromList (map fst installed)))
-      file = peerFile
-      entries peer =
-        [ (["address" .= address, "weight" .= Map.findWithDefault 1 address weights], Map.findWithDefault R.ready address readiness)
-        | (owner, address) <- installed,
+      declared = Set.toList (Set.union (Inventory.peers service) (Set.fromList [owner | (owner, _, _) <- installed]))
+      tables = Set.toList (Set.fromList (ownTable service ++ [owner | (owner, _, Just _) <- installed]))
+      peerEntries peer =
+        [ (["address" .= address, "weight" .= Map.findWithDefault 1 address weights] ++ ["name" .= n | Just n <- [label]], Map.findWithDefault R.ready address readiness)
+        | (owner, address, label) <- installed,
           owner == peer
         ]
   -- An apply can come before the workload's first preparation, and one
@@ -508,13 +532,16 @@ describePeers name service installed weights readiness public = do
   makeDirectory peers 0o755 0
   makeDirectory (hostDirectory directory) 0o755 0
   forM_ declared $ \peer -> do
-    let listed = entries peer
+    let listed = peerEntries peer
         instances = [object entry | (entry, h) <- listed, R.eligible h]
         members = [object (entry ++ ["state" .= R.state h, "checks" .= R.checks h]) | (entry, h) <- listed]
-    replace 0o644 (peers </> file peer) (BL.toStrict (encode (object ["version" .= fileVersion, "instances" .= instances, "members" .= members])))
+    replace 0o644 (peers </> peerFile peer) (BL.toStrict (encode (object ["version" .= fileVersion, "instances" .= instances, "members" .= members])))
+  forM_ tables $ \peer ->
+    writeHosts peers service peer [(address, label) | (owner, address, Just label) <- installed, owner == peer]
+  let keep = map peerFile declared ++ map hostsFile tables
   entries <- listIfPresent peers
   forM_ entries $ \entry ->
-    unless (entry `elem` map file declared) $ removeIfExists (peers </> entry)
+    unless (entry `elem` keep) $ removeIfExists (peers </> entry)
   writeHost directory public
 
 -- Writes whether the workload holds each of its service's leases, and until

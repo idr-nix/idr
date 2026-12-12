@@ -226,6 +226,12 @@ retain d cluster revision denied records malformed previous =
        in all ((`Set.notMember` malformed) . slot) [Nothing, Just (peerPublicKey p)]
     claims = Map.fromListWith (+) [(peerPublicKey p, 1 :: Int) | p <- fresh]
     freshAddresses = Set.fromList (map peerAddress fresh)
+    freshNames = Set.fromList [(peerServiceId p, n) | p <- fresh, Just n <- [peerInstanceName p]]
+    -- A replacement can have a new key and a new address. It supersedes
+    -- the cached mapping of the same name even after an unclean stop.
+    keepName p = case peerInstanceName p of
+      Just n | not (peerPresent p) && Set.member (peerServiceId p, n) freshNames -> p {peerInstanceName = Nothing}
+      _ -> p
     services = Set.fromList (declared d)
     stillDeclared p = Set.member (peerServiceId p) services
     -- A malformed slot also drops the cached peer it held.
@@ -239,7 +245,7 @@ retain d cluster revision denied records malformed previous =
     markAbsent p = observed (p {peerPresent = False})
     reconcile =
       Retention.reconcile () admissible stillDeclared keyUnclaimed addressUnclaimed markAbsent
-    peers = filter (not . peerRetired retirements) (reconcile fresh (foldMap snapPeers previous))
+    peers = map keepName $ filter (not . peerRetired retirements) (reconcile fresh (foldMap snapPeers previous))
     ownRegistration p = peerServiceId p == own d && peerPublicKey p == localKey d
     self = case find (\p -> ownRegistration p && valid p) fresh of
       Just p -> Just p

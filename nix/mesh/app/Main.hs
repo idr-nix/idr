@@ -9,6 +9,7 @@ import IDR.Mesh.Agent qualified as Agent
 import IDR.Mesh.Dns.Transport qualified as DnsTransport
 import IDR.Mesh.Firewall qualified as Firewall
 import IDR.Mesh.Health qualified as Health
+import IDR.Mesh.Inventory qualified as Inventory
 import IDR.Mesh.Link qualified as Link
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.Netd qualified as Netd
@@ -31,6 +32,8 @@ commands :: Parser (IO ())
 commands =
   subcommands
     [ subcommand "agent" agentHelp (Agent.run <$> agent),
+      subcommand "instance-name" "Prepare the persistent instance name" $
+        Inventory.generateName <$> readArg "SERVICE" NS.parseService <*> arg "FILE",
       subcommand "health" "Answer WireGuard UDP health probes" (pure Health.serve),
       subcommand "netd" "Serve privileged mesh requests on the activated socket" $
         Server.serve <$> netd,
