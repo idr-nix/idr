@@ -659,7 +659,7 @@ top: {lib, ...}: {
       sources
       impermanence
       dropRest
-      {system.services.alloy.idr.dataDir = "/data/alloy";}
+      {system.services.alloy.idr.dataDirs.default.path = "/data/alloy";}
     ];
     refused = machine "alloy-test" [
       collector

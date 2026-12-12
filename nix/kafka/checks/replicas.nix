@@ -49,9 +49,9 @@ top: {lib, ...}: {
           # These short-lived JVMs spend most of their time starting.
           heap = "-Xms128m -Xmx512m -XX:TieredStopAtLevel=1";
         in {
-          system.services.kafka = lib.recursiveUpdate broker {idr.dataDir = "/var/lib/kafka-test";};
+          system.services.kafka = lib.recursiveUpdate broker {idr.dataDirs.default.path = "/var/lib/kafka-test";};
           systemd.services.kafka.environment.KAFKA_HEAP_OPTS = heap;
-          system.services.extra = lib.mkIf (node == "beta") (lib.recursiveUpdate broker {idr.dataDir = "/var/lib/extra-test";});
+          system.services.extra = lib.mkIf (node == "beta") (lib.recursiveUpdate broker {idr.dataDirs.default.path = "/var/lib/extra-test";});
           systemd.services.extra.environment.KAFKA_HEAP_OPTS = lib.mkIf (node == "beta") heap;
           # Every machine runs Kafka's tools, so that checks run on several at once.
           environment.systemPackages = [pkgs.apacheKafka];

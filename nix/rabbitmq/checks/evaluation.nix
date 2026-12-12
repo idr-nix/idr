@@ -43,7 +43,7 @@
       changes
     ];
     idr.mesh.id = brokerId;
-    idr.dataDir = "/p1/rabbitmq";
+    idr.dataDirs.default.path = "/p1/rabbitmq";
   };
   # rabbitmq-1 runs a member and the orders application.
   first = changes:

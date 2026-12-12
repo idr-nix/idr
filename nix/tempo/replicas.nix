@@ -428,8 +428,8 @@ in {
           };
         };
       }
-      (lib.optionalAttrs (options ? idr.stateDirectory) {
-        idr.stateDirectory = "/var/lib/private/${backendInstance}";
+      (lib.optionalAttrs (options ? idr.stateDirectories) {
+        idr.stateDirectories.default = "/var/lib/private/${backendInstance}";
       })
     ];
   };

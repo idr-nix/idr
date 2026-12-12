@@ -243,7 +243,7 @@ top: {lib, ...}: {
         && lib.hasInfix "\"-config.file=/run/tempo-traces/config.json\"" (lib.head config.ExecStart)
         && lib.hasSuffix " /run/tempo-traces/config.json" (render plain)
         && lib.hasSuffix " Tempo http://127.0.0.1:3200/ready" config.ExecStartPost;
-      assert (service plain).idr.stateDirectory == "/var/lib/private/tempo-traces";
+      assert (service plain).idr.stateDirectories.default == "/var/lib/private/tempo-traces";
       assert (service plain).idr.mesh.healthChecks.ready.http.port == 3200 && (service plain).idr.mesh.healthChecks.ready.http.path == "/ready";
       # Its own telemetry, from the port that serves nothing else; no OTLP
       # endpoint, which would listen on Tempo's port.

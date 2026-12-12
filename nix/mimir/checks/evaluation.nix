@@ -337,7 +337,7 @@ top: {lib, ...}: {
     assert (unit plain).DynamicUser && (unit plain).StateDirectory == "mimir-metrics" && (unit plain).WorkingDirectory == "/var/lib/mimir-metrics";
     assert (unit plain).UMask == "0077" && (unit plain).LoadCredential == [];
     assert lib.hasSuffix ''"-config.file=/run/mimir-metrics/config.json"'' (lib.head (unit plain).ExecStart);
-    assert (service plain).idr.stateDirectory == "/var/lib/private/mimir-metrics";
+    assert (service plain).idr.stateDirectories.default == "/var/lib/private/mimir-metrics";
     # Nothing reaches Mimir until a module declares it.
     assert (service plain).idr.mesh.peers == {};
     assert !(service plain).idr.mesh.rolling.enable;

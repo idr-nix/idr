@@ -41,8 +41,10 @@ in {
         (services "grafana-1").grafana.idr.grafana.datasources.alerts.module
       ];
       idr.mesh.id = "a1e100000001";
-      idr.dataDir = "/p1/alertmanager";
-      idr.dataDirMount = true;
+      idr.dataDirs.default = {
+        path = "/p1/alertmanager";
+        mount = true;
+      };
       # The chat and the pager are on the internet.
       idr.mesh.internet = {
         enable = true;
@@ -129,7 +131,7 @@ describes.
 Each replica keeps snapshots of its silences and notification log in
 `/p1/alertmanager/data`, which IDR mounts as its state directory. If all
 replicas crash, changes since their last snapshots can be lost. Without
-`idr.dataDir`, the default machine loses this state at every boot, as
+`idr.dataDirs.default.path`, the default machine loses this state at every boot, as
 [Service data directories](../systemd/README.md#data-directories-of-modular-services)
 explains.
 

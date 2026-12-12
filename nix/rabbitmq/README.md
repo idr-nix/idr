@@ -38,8 +38,10 @@ in {
     system.services.rabbitmq = {
       imports = [top.inputs.idr.modules.service.rabbitmq];
       idr.mesh.id = id;
-      idr.dataDir = "/p1/rabbitmq";
-      idr.dataDirMount = true;
+      idr.dataDirs.default = {
+        path = "/p1/rabbitmq";
+        mount = true;
+      };
 
   {{#include checks/examples.nix:broker}}
     };
@@ -55,7 +57,7 @@ idr.roles."rabbitmq-<id>".enable = true;
 Use the ID from the role's `meta.json`. Each VM generates its own
 [instance name](../mesh/README.md#named-instances) on first start.
 The node is `rabbit@<instanceName>`. Its name and RabbitMQ data live in
-`idr.dataDir`, here `/p1/rabbitmq/instance-name.json` and
+`idr.dataDirs.default.path`, here `/p1/rabbitmq/instance-name.json` and
 `/p1/rabbitmq/data`. Keep them together when moving or restoring a disk.
 Without a persistent data directory a machine that resets its root at
 boot loses its data.

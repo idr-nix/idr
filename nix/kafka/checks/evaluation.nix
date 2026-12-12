@@ -41,7 +41,7 @@ top: {lib, ...}: {
       };
     };
     replica = node: {
-      idr.dataDir = "/persist/kafka";
+      idr.dataDirs.default.path = "/persist/kafka";
       idr.kafka.replicas = {
         enable = true;
         psk.exec = "printf replicas";
@@ -63,7 +63,7 @@ top: {lib, ...}: {
     single = machine "single" [(broker {})];
     auto = machine "auto" [
       (broker {
-        idr.dataDir = "/persist/kafka";
+        idr.dataDirs.default.path = "/persist/kafka";
         idr.kafka.replicas = {
           enable = true;
           psk.exec = "printf replicas";
@@ -131,7 +131,7 @@ top: {lib, ...}: {
     wrong = machine "wrong" [
       (broker {
         imports = [(replica "delta")];
-        idr.dataDir = lib.mkForce null;
+        idr.dataDirs = lib.mkForce {};
         idr.kafka = {
           port = 9093;
           settings."advertised.listeners" = "PLAINTEXT://localhost:9092";
@@ -224,7 +224,7 @@ top: {lib, ...}: {
     assert (settings alpha)."default.replication.factor" == 3 && (settings alpha)."min.insync.replicas" == 2;
     assert (settings alpha)."offsets.topic.replication.factor" == 3 && (settings alpha)."transaction.state.log.min.isr" == 2;
     assert (unit alpha).DynamicUser && (unit alpha).NetworkNamespacePath == "/run/idr-mesh-netns/kafka/namespace";
-    assert (service alpha).idr.stateDirectory == "/var/lib/private/kafka-kafka";
+    assert (service alpha).idr.stateDirectories.default == "/var/lib/private/kafka-kafka";
     assert lib.any (mount: mount.what == "/persist/kafka/data") alpha.systemd.mounts;
     assert (service alpha).idr.telemetry.metrics.kafka.tcp.address == "127.0.0.1";
     assert (service beta).idr.secrets-used == [rack];
@@ -233,7 +233,7 @@ top: {lib, ...}: {
     assert refuses wrong "needs at least three distinct Kafka node IDs";
     assert refuses wrong "must name this replica";
     assert refuses wrong "must name a replica";
-    assert refuses wrong "needs idr.dataDir";
+    assert refuses wrong "needs idr.dataDirs.default.path";
     assert refuses wrong "distinct broker and controller ports";
     assert refuses wrong "module-managed properties: advertised.listeners";
     assert refuses wrong "names that Kafka refuses or keeps for itself: __consumer_offsets";

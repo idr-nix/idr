@@ -444,7 +444,7 @@ top: {lib, ...}: {
       assert (unit plain).serviceConfig.LoadCredential == [] && (service plain).idr.secrets-restarts == [];
       assert lib.last (startStep plain) == "/run/loki-logs/config.json";
       assert (service plain).process.argv == [loki "-config.file=/run/loki-logs/config.json"];
-      assert (service plain).idr.stateDirectory == "/var/lib/private/loki-logs";
+      assert (service plain).idr.stateDirectories.default == "/var/lib/private/loki-logs";
       assert !((settings plain).limits_config ? reject_old_samples_max_age);
       assert failed plain == [];
       # The collectors of two machines: the largest buffer, and every label

@@ -60,8 +60,10 @@ in {
         ]
         ++ top.idr-lib.alloy.sinkModules {service = "alloy"; sink = "metrics"; id = mimirGatewayId;} machines;
       idr.mesh.id = meshId;
-      idr.dataDir = "/p1/mimir";
-      idr.dataDirMount = true;
+      idr.dataDirs.default = {
+        path = "/p1/mimir";
+        mount = true;
+      };
       idr.mimir = {
         gateway.id = mimirGatewayId;
         replicas = {

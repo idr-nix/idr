@@ -443,8 +443,7 @@ in {
     top.self.modules.service.mesh
     top.self.modules.service.envoy-gateways
     top.self.modules.service.telemetry
-    # Where an operator's idr.dataDir goes, with idr's systemd module.
-    ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectory) {idr.stateDirectory = "/var/lib/private/${instance}";};})
+    ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
   ];
 
   # Each selected ingress gets the portal in its own route table.

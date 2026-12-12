@@ -197,7 +197,7 @@ top: {lib, ...}: {
           retention_period = "14d";
         };
       };
-      assert (service single).idr.stateDirectory == "/var/lib/private/pyroscope-pyroscope";
+      assert (service single).idr.stateDirectories.default == "/var/lib/private/pyroscope-pyroscope";
       assert let
         unit = serviceConfig single;
       in

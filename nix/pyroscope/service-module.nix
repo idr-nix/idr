@@ -173,8 +173,7 @@ in {
   imports = [
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
-    # Where an operator's idr.dataDir goes, with idr's systemd module.
-    ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectory) {idr.stateDirectory = "/var/lib/private/${instance}";};})
+    ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
     (lib.modules.importApply ../grafana/query-gateway.nix {
       inherit top;
       kind = "pyroscope";

@@ -282,9 +282,9 @@ Set `config.statsAddr` to an address with a port, or to `"off"` to disable
 [Prometheus metrics](#monitoring). The default is `"[::]:15020"`.
 
 For SQLite, set `config.database.url` to a database file under the gateway's
-state directory, `/var/lib/idr-agentgateway-<service>`. Set `idr.dataDir` to a
+state directory, `/var/lib/idr-agentgateway-<service>`. Set `idr.dataDirs.default.path` to a
 dedicated directory on persistent storage. On the host, the database file
-is under `<idr.dataDir>/data`.
+is under `<idr.dataDirs.default.path>/data`.
 [Service data directories](../systemd/README.md#data-directories-of-modular-services)
 
 IDR sets `config.adminAddr` and `config.readinessAddr` to Unix sockets.

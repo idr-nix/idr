@@ -968,7 +968,7 @@ in
   assert misplaced.gateway.idr.mesh.peers == {};
   # A data directory goes onto the gateway's state directory.
   assert let
-    placed = machine {gateway = gateway [{idr.dataDir = "/p1/gateway";}];};
+    placed = machine {gateway = gateway [{idr.dataDirs.default.path = "/p1/gateway";}];};
   in
     placed.systemd.services.gateway.unitConfig.RequiresMountsFor
     == [''"/var/lib/private/idr-agentgateway-gateway"'' ''"/p1/gateway"'']

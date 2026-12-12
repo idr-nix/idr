@@ -686,7 +686,7 @@ system.services.orders = {
 };
 ```
 
-The VM keeps its name in `instance-name.json` in `idr.dataDir`, or under
+The VM keeps its name in `instance-name.json` in `idr.dataDirs.default.path`, or under
 `/var/lib/idr-mesh-names` otherwise. To choose a different location, set
 `instanceName.path` to a file in a private directory owned by root.
 Move the file with the instance's data. Each new VM needs its own empty

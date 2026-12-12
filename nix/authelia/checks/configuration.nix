@@ -254,14 +254,14 @@
       other = portal "cccccccccccc" {};
       outer = {
         process.argv = ["/run/current-system/sw/bin/sleep" "infinity"];
-        services.inner = portal "bbbbbbbbbbbb" {idr.dataDir = "/p1/inner";};
+        services.inner = portal "bbbbbbbbbbbb" {idr.dataDirs.default.path = "/p1/inner";};
       };
     };
   placed = placedWith {} {
-    idr.dataDir = "/p1/authelia";
-    idr.dataDirMount = true;
+    idr.dataDirs.default.path = "/p1/authelia";
+    idr.dataDirs.default.mount = true;
   };
-  dataFailures = config: lib.filter (lib.hasPrefix "idr.dataDir") (map (assertion: assertion.message) (lib.filter (assertion: !assertion.assertion) config.assertions));
+  dataFailures = config: lib.filter (lib.hasPrefix "idr.dataDirs") (map (assertion: assertion.message) (lib.filter (assertion: !assertion.assertion) config.assertions));
   refusesData = text: config: lib.any (lib.hasInfix text) (dataFailures config);
   mountUnits = config: lib.attrValues (lib.filterAttrs (name: _: lib.hasSuffix ".mount" name) config.systemd.units);
   binds = config: dataDir: where: lib.any (unit: lib.hasInfix "What=${dataDir}/data\n" unit.text && lib.hasInfix "Where=${where}\n" unit.text && lib.hasInfix "Options=bind\n" unit.text && lib.hasInfix "Requires=idr-data-directory@${lib.removePrefix "-" (lib.replaceStrings ["/"] ["-"] dataDir)}.service\n" unit.text) (mountUnits config);
@@ -276,7 +276,7 @@ in
   && lib.assertMsg (failed (evaluated {auth = portal "aaaaaaaaaaaa" {};} "auth") == []) "A file-backed instance must evaluate."
   # Isolation: users, state, credentials and configuration of each instance.
   && lib.assertMsg (first.serviceConfig.User == "authelia-auth" && second.serviceConfig.User == "authelia-outer-inner") "Each instance must run as a user of its own, named after its unit."
-  && lib.assertMsg (first.serviceConfig.StateDirectory == "authelia-auth" && second.serviceConfig.StateDirectory == "authelia-outer-inner" && secondService.idr.stateDirectory == "/var/lib/private/authelia-outer-inner") "Each instance must keep its state apart."
+  && lib.assertMsg (first.serviceConfig.StateDirectory == "authelia-auth" && second.serviceConfig.StateDirectory == "authelia-outer-inner" && secondService.idr.stateDirectories.default == "/var/lib/private/authelia-outer-inner") "Each instance must keep its state apart."
   && lib.assertMsg (lib.all (lib.hasInfix "/run/idr-secrets/svc-outer-inner--") second.serviceConfig.LoadCredential && lib.all (lib.hasInfix "/run/idr-secrets/svc-auth--") first.serviceConfig.LoadCredential) "A nested instance's secrets must be its own, named after its unit."
   && lib.assertMsg (second.environment.AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE == "/run/credentials/outer-inner.service/authelia-storage-encryption-key") "A nested instance must read its credentials from its own unit."
   && lib.assertMsg (lib.hasInfix "/var/lib/authelia-outer-inner/db.sqlite3" (configText secondService) && lib.hasInfix "/run/credentials/outer-inner.service/authelia-users" (configText secondService) && !(lib.hasInfix "authelia-auth" (configText secondService))) "A nested instance's configuration must name only its own files."
@@ -497,29 +497,29 @@ in
   && lib.assertMsg (dataFailures placed == [] && binds placed "/p1/authelia" "/var/lib/private/authelia-auth" && binds placed "/p1/inner" "/var/lib/private/authelia-outer-inner") "A data directory must be bind-mounted onto its instance's state directory, also below another service."
   && lib.assertMsg (requiredMounts placed "auth" == [''"/var/lib/private/authelia-auth"'' ''"/p1/authelia"''] && requiredMounts placed "outer-inner" == [''"/var/lib/private/authelia-outer-inner"'' ''"/p1/inner"'']) "An instance must start after its data directory's bind."
   && lib.assertMsg (placed.systemd.services."idr-data-directory@p1-authelia".unitConfig.AssertPathIsMountPoint == "/p1/authelia") "An instance that requires its data directory to be mounted must check it before preparing the directory."
-  && lib.assertMsg (refusesData "must be its idr.dataDir or an ancestor" (placedWith {} {
-    idr.dataDir = "/p1/authelia";
-    idr.dataDirMount = "/elsewhere";
+  && lib.assertMsg (refusesData "must be its path or an ancestor" (placedWith {} {
+    idr.dataDirs.default.path = "/p1/authelia";
+    idr.dataDirs.default.mount = "/elsewhere";
   })) "A data directory's mount point must contain the data directory."
   && lib.assertMsg (requiredMounts placed "outer" == [] && requiredMounts placed "other" == [] && !(binds placed "/p1/authelia" "/var/lib/private/authelia-other") && mountUnits both == mountUnits (machine {})) "Services without a data directory must stay as they are."
-  && lib.assertMsg (lib.all (path: throws (placedWith {} {idr.dataDir = path;}).system.services.auth.idr.dataDir) ["p1/authelia" "/p1/./authelia" "/p1//authelia" "/p1/authelia/" "/" builtins.storeDir "${builtins.storeDir}/authelia"]) "A data directory must be an absolute path in normal form outside the store."
-  && lib.assertMsg (lib.all (path: throws (placedWith {} {idr.dataDir = path;}).system.services.auth.idr.dataDir) ["/p1/$data" "/p1/données"]) "A data directory must use characters that the systemd mount unit can represent literally."
-  && lib.assertMsg (refusesData "must neither be shared" (placedWith {} {idr.dataDir = "/p1/inner";})) "Two services must not share a data directory."
-  && lib.assertMsg (refusesData "must neither be shared" (placedWith {} {idr.dataDir = "/p1/inner/auth";})) "A data directory must not lie inside another's."
-  && lib.assertMsg (refusesData "must neither be shared" (placedWith {} {idr.dataDir = "/var/lib";})) "A data directory must not hold a state directory."
+  && lib.assertMsg (lib.all (path: throws (placedWith {} {idr.dataDirs.default.path = path;}).system.services.auth.idr.dataDirs.default.path) ["p1/authelia" "/p1/./authelia" "/p1//authelia" "/p1/authelia/" "/" builtins.storeDir "${builtins.storeDir}/authelia"]) "A data directory must be an absolute path in normal form outside the store."
+  && lib.assertMsg (lib.all (path: throws (placedWith {} {idr.dataDirs.default.path = path;}).system.services.auth.idr.dataDirs.default.path) ["/p1/$data" "/p1/données"]) "A data directory must use characters that the systemd mount unit can represent literally."
+  && lib.assertMsg (refusesData "must neither be shared" (placedWith {} {idr.dataDirs.default.path = "/p1/inner";})) "Two services must not share a data directory."
+  && lib.assertMsg (refusesData "must neither be shared" (placedWith {} {idr.dataDirs.default.path = "/p1/inner/auth";})) "A data directory must not lie inside another's."
+  && lib.assertMsg (refusesData "must neither be shared" (placedWith {} {idr.dataDirs.default.path = "/var/lib";})) "A data directory must not hold a state directory."
   && lib.assertMsg (refusesData "names no state directory" (machine {
     outer = {
       process.argv = ["/run/current-system/sw/bin/sleep" "infinity"];
-      idr.dataDir = "/p1/outer";
+      idr.dataDirs.default.path = "/p1/outer";
     };
   })) "A data directory needs a module that names its state directory."
   && lib.assertMsg (refusesData "none of its units keeps its state" (placedWith {} {
-    idr.dataDir = "/p1/authelia";
-    idr.stateDirectory = lib.mkForce "/var/lib/private/elsewhere";
+    idr.dataDirs.default.path = "/p1/authelia";
+    idr.stateDirectories.default = lib.mkForce "/var/lib/private/elsewhere";
   })) "A state directory that no unit keeps its state in must be refused."
   && lib.assertMsg (refusesData "something else mounts" (placedWith {
     fileSystems."/var/lib/private/authelia-auth" = {
       device = "/dev/disk/by-label/authelia";
       fsType = "ext4";
     };
-  } {idr.dataDir = "/p1/authelia";})) "A state directory mounted otherwise must be refused."
+  } {idr.dataDirs.default.path = "/p1/authelia";})) "A state directory mounted otherwise must be refused."

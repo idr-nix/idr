@@ -172,7 +172,7 @@ the first tenant uses port 3200.
 For a local evaluation, enable the role on one machine. Omit `replicas`, the
 Kafka client, and the S3 peer and settings. Tempo then runs as one process
 and keeps its blocks in its state directory. Set
-[`idr.dataDir`](../systemd/README.md#data-directories-of-modular-services).
+[`idr.dataDirs.default.path`](../systemd/README.md#data-directories-of-modular-services).
 Without it, the default machine loses the traces at every boot. Instances that
 shared the service ID would each keep only the traces that reached them.
 

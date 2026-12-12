@@ -12,20 +12,30 @@ top: {lib, ...}: {
           process.argv = [
             "${pkgs.runtimeShell}"
             "-c"
-            "echo $INVOCATION_ID >> $STATE_DIRECTORY/started && exec ${lib.getExe' pkgs.coreutils "sleep"} infinity"
+            "IFS=:; for dir in $STATE_DIRECTORY; do echo $INVOCATION_ID >> $dir/started || exit 1; done; exec ${lib.getExe' pkgs.coreutils "sleep"} infinity"
           ];
-          idr.stateDirectory = stateDirectory;
+          idr.stateDirectories =
+            {default = stateDirectory;}
+            // lib.optionalAttrs dynamic {
+              archive = "/var/lib/private/keeper-archive";
+            };
           # The restart path, which mesh workloads take, for one of them.
           systemd.service.stopIfChanged = !dynamic;
           systemd.service.serviceConfig = {
             DynamicUser = dynamic;
-            StateDirectory = baseNameOf stateDirectory;
+            StateDirectory = [(baseNameOf stateDirectory)] ++ lib.optional dynamic "keeper-archive";
             StateDirectoryMode = "0700";
           };
         };
         placed = suffix: {
-          system.services.keeper.idr.dataDir = "/data/${suffix}${keeperSuffix}";
-          system.services.keeper-root.idr.dataDir = "/data/${suffix}-root";
+          system.services.keeper.idr.dataDirs = {
+            default.path = "/data/${suffix}${keeperSuffix}";
+            archive = {
+              path = "/archive/keeper";
+              mount = "/archive";
+            };
+          };
+          system.services.keeper-root.idr.dataDirs.default.path = "/data/${suffix}-root";
         };
       in {
         imports = with top.self.modules.nixos; [sops secrets systemd];
@@ -53,6 +63,10 @@ top: {lib, ...}: {
               ExecStart = "${lib.getExe' pkgs.coreutils "mv"} /run/probe-trigger /run/probe-marker";
             };
           };
+        };
+        virtualisation.fileSystems."/archive" = {
+          device = "tmpfs";
+          fsType = "tmpfs";
         };
         system.services.keeper = keeper "/var/lib/private/keeper" true;
         system.services.keeper-root = keeper "/var/lib/keeper-root" false;
@@ -105,6 +119,14 @@ top: {lib, ...}: {
                 machine.succeed(f"grep -qx {started} {directory}/started")
                 machine.succeed(f"test $(stat -c %a {directory}) = 700")
 
+            archive = "/var/lib/private/keeper-archive"
+            if place:
+                machine.succeed(f"findmnt --mountpoint {archive}")
+                archive = "/archive/keeper/data"
+            else:
+                machine.fail(f"findmnt --mountpoint {archive}")
+            machine.succeed(f"grep -qx {invocation('keeper')} {archive}/started")
+
         with subtest("a data directory takes a running service's state"):
             for unit in keepers:
                 machine.wait_for_unit(f"{unit}.service")
@@ -113,6 +135,7 @@ top: {lib, ...}: {
 
         with subtest("a changed data directory restarts the service on the new one"):
             switch("two")
+            machine.succeed("test $(wc -l < /archive/keeper/data/started) = 2")
             marker = shlex.quote(${builtins.toJSON "/data/one${keeperSuffix}/data/started"})
             machine.succeed(f"test $(wc -l < {marker}) = 1")
 

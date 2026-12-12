@@ -31,8 +31,10 @@ in {
     system.services.auth = {
       imports = [top.inputs.idr.modules.service.authelia];
       idr.mesh.id = "aaaaaaaaaaaa";
-      idr.dataDir = "/p1/authelia";
-      idr.dataDirMount = true;
+      idr.dataDirs.default = {
+        path = "/p1/authelia";
+        mount = true;
+      };
       idr.authelia = {
         secrets."storage.encryption_key" = {sopsFile = ./authelia.enc.json; key = "storage_key";};
         users.alice = {

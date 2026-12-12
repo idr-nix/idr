@@ -78,8 +78,10 @@ in {
         ++ top.idr-lib.alloy.sinkModules {service = "alloy"; sink = "logs"; id = lokiGatewayId;} top.self.nixosConfigurations;
       idr.mesh.id = lokiId;
       idr.mesh.peers.${rgw.mesh.id}.psk = top.idr-lib.secretSourceOf rgw.mesh.peers.${lokiId}.psk;
-      idr.dataDir = "/p1/loki";
-      idr.dataDirMount = true;
+      idr.dataDirs.default = {
+        path = "/p1/loki";
+        mount = true;
+      };
       idr.loki = {
         gateway.id = lokiGatewayId;
         replicas = {
@@ -144,7 +146,7 @@ Without `gateway.id`, the sinks name Loki itself. Loki's port then serves its
 whole API, without authentication, to every machine that runs the collector.
 
 IDR binds the dataset's `/p1/loki/data` to each replica's state directory,
-for its write-ahead log, active index and caches. Without `idr.dataDir`, the
+for its write-ahead log, active index and caches. Without `idr.dataDirs.default.path`, the
 default machine loses that state at boot, as
 [Service data directories](../systemd/README.md#data-directories-of-modular-services)
 explains. Loki refuses logs while the file system of its write-ahead log is

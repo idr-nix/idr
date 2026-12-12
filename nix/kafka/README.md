@@ -12,7 +12,7 @@ top: {config, lib, ...}: {
     system.services.kafka = {config, ...}: {
       imports = [top.inputs.idr.modules.service.kafka];
       idr.mesh.id = "4b61666b6101";
-      idr.dataDir = "/persist/kafka";
+      idr.dataDirs.default.path = "/persist/kafka";
       idr.secrets = {
         replicas = {sopsFile = ./replicas-psk.enc.json; key = "psk";};
       };
@@ -37,10 +37,10 @@ They wait for all three names before forming the KRaft quorum. Keep
 workload, check the voters with
 `kafka-metadata-quorum.sh --bootstrap-server 4b61666b6101.mesh:9092 describe --status`.
 
-Set `idr.dataDir` for every replica. Use a directory as above with
+Set `idr.dataDirs.default.path` for every replica. Use a directory as above with
 the [preset's persistent filesystem](../preset/README.md#persistent-data),
 or place it on a dedicated mounted filesystem using
-[`idr.dataDirMount`](../systemd/README.md#data-directories-of-modular-services).
+[`idr.dataDirs.default.mount`](../systemd/README.md#data-directories-of-modular-services).
 Keep the whole directory, including `instance-name.json`, with that VM.
 The mesh stores the assignments in the shared value `kafka-genesis`.
 A controller with its name and an empty data directory rejoins the
@@ -172,5 +172,5 @@ the workload's loopback. The machine's
 journal.
 
 Omit `replicas` for a single broker and controller with replication factor
-and minimum in-sync replicas of one. Without `idr.dataDir`, it keeps its
+and minimum in-sync replicas of one. Without `idr.dataDirs.default.path`, it keeps its
 data locally and loses it on an impermanent root after reboot.

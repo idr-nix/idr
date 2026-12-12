@@ -1,8 +1,7 @@
-# A modular service keeps its data in a directory that the operator chooses:
-# the `data` subdirectory of its `idr.dataDir` is bind-mounted onto the state
-# directory that its module names in `idr.stateDirectory`.
+# Bind each configured data directory's data subdirectory onto the
+# systemd state directory of the same logical name.
 #
-# idr.dataDir itself stays root's, mode 0700, as /var/lib/private is: systemd
+# The parent itself stays root's, mode 0700, as /var/lib/private is: systemd
 # hands a DynamicUser's state directory to `nobody` where file systems map IDs,
 # and to a UID that a later unit may get otherwise. A oneshot sets that before
 # the bind, which systemd orders after the mounts that hold its source and
@@ -13,8 +12,8 @@
 # replace fileSystems, and a failing bind fails only the services that need
 # it, not local-fs.target. systemd adds no dependency on
 # /var/lib/private/<name>, so the units that keep their state there require
-# the bind themselves; naming dataDir there too restarts them, after the bind,
-# when it changes. Removing dataDir stops the bind before activation, and with
+# the bind themselves; naming the source there too restarts them, after the bind,
+# when it changes. Removing a mapping stops the bind before activation, and with
 # it those units, which start again afterwards.
 top: {
   config,
@@ -47,35 +46,38 @@ top: {
   serviceModule = prefix: {name, ...}: {
     _class = "service";
     options.idr = {
-      dataDir = mkOption {
-        type = types.nullOr path;
-        default = null;
-        description = ''
-          A directory on the host for the service's data. It stays root's, mode
-          0700, and its `data` subdirectory, created when missing, is
-          bind-mounted onto the state directory that the service's module
-          names. Unset, the service keeps its data in its state directory.
-        '';
+      dataDirs = mkOption {
+        default = {};
+        description = "Host storage for the service's named state directories. Unmapped directories keep their ordinary systemd storage.";
+        type = types.attrsOf (types.submodule {
+          options = {
+            path = mkOption {
+              type = path;
+              description = ''
+                Dedicated host directory, owned by root with mode 0700. Its
+                data subdirectory is created if missing and bind-mounted
+                onto the corresponding state directory.
+              '';
+            };
+            mount = mkOption {
+              type = types.nullOr (types.either (types.enum [true]) path);
+              default = null;
+              description = ''
+                Require this filesystem before preparing the directory.
+                Use true for a mount at the directory itself or the absolute
+                mount point of a containing filesystem, including native ZFS.
+              '';
+            };
+          };
+        });
       };
-      dataDirMount = mkOption {
-        type = types.nullOr (types.either (types.enum [true]) path);
-        default = null;
+      stateDirectories = mkOption {
+        type = types.attrsOf path;
+        default = {};
         description = ''
-          Require a mounted filesystem before preparing `idr.dataDir`.
-          Set this to `true` when the data directory is itself the mount
-          point, or to the absolute mount point when it is a subdirectory.
-          Set this for native ZFS mounts and other backing filesystems
-          mounted outside a declared systemd mount unit.
-        '';
-      };
-      stateDirectory = mkOption {
-        type = types.nullOr path;
-        default = null;
-        description = ''
-          For the service's module: the host path of the systemd
-          `StateDirectory` that the service's units keep their data in,
-          `/var/lib/private/<name>` with `DynamicUser` and `/var/lib/<name>`
-          without.
+          Host paths of the service's systemd StateDirectory entries, keyed
+          by the names available in idr.dataDirs. Use /var/lib/private/<name>
+          with DynamicUser and /var/lib/<name> otherwise.
         '';
       };
     };
@@ -89,17 +91,20 @@ top: {
 
   # Services with a data directory, nested ones included, with their units.
   placed = top.idr-lib.concatMapServices (unit: service:
-    lib.optional (service.idr.dataDir != null || service.idr.dataDirMount != null) {
-      inherit unit;
-      inherit (service.idr) dataDir stateDirectory;
+    lib.mapAttrsToList (name: directory: {
+      inherit unit name;
+      dataDir = directory.path;
+      stateDirectory = service.idr.stateDirectories.${name} or null;
       expectedMount =
-        if service.idr.dataDirMount == true
-        then service.idr.dataDir
-        else service.idr.dataDirMount;
+        if directory.mount == true
+        then directory.path
+        else directory.mount;
       units = map (dash unit) (lib.attrNames service.systemd.services);
     })
+    service.idr.dataDirs)
   machine.system.services;
-  mounted = lib.filter (entry: entry.dataDir != null && entry.stateDirectory != null) placed;
+  mounted = lib.filter (entry: entry.stateDirectory != null) placed;
+  byUnit = lib.zipAttrs (map (entry: lib.genAttrs entry.units (_: entry)) mounted);
   guard = entry: "idr-data-directory@${utils.escapeSystemdPath entry.dataDir}";
   checkMount = entry: lib.mkIf (entry.expectedMount != null) (escapeSpecifiers entry.expectedMount);
 
@@ -179,49 +184,44 @@ in {
           unitConfig.AssertPathIsMountPoint = checkMount entry;
         })
       (lib.filter (entry: entry.expectedMount != null) mounted))
-      // lib.listToAttrs (lib.concatMap (entry:
-        map (unit:
-          lib.nameValuePair unit ({config, ...}: {
-            unitConfig = lib.mkIf (keeps entry config) {
-              RequiresMountsFor = map mountPath [entry.stateDirectory entry.dataDir];
-              AssertPathIsMountPoint = checkMount entry;
-            };
-          }))
-        entry.units)
-      mounted);
+      // lib.mapAttrs (_: entries: {config, ...}: let
+        used = lib.filter (entry: keeps entry config) entries;
+        mounts = lib.unique (lib.filter (point: point != null) (map (entry: entry.expectedMount) used));
+      in {
+        unitConfig = lib.mkIf (used != []) {
+          RequiresMountsFor = lib.concatMap (entry: map mountPath [entry.stateDirectory entry.dataDir]) used;
+          AssertPathIsMountPoint = lib.mkIf (mounts != []) (map escapeSpecifiers mounts);
+        };
+      })
+      byUnit;
 
     assertions =
       map (entry: {
-        assertion = entry.dataDir != null;
-        message = "idr.dataDirMount of service ${entry.unit} requires idr.dataDir.";
+        assertion = entry.stateDirectory != null;
+        message = "idr.dataDirs.${entry.name} of service ${entry.unit}: its module names no state directory to mount it on.";
       })
       placed
       ++ map (entry: {
-        assertion = entry.stateDirectory != null;
-        message = "idr.dataDir of service ${entry.unit}: its module names no state directory to mount it on.";
-      })
-      (lib.filter (entry: entry.dataDir != null) placed)
-      ++ map (entry: {
         assertion = entry.expectedMount == null || within entry.expectedMount entry.dataDir;
-        message = "idr.dataDirMount of service ${entry.unit} must be its idr.dataDir or an ancestor.";
+        message = "idr.dataDirs.${entry.name}.mount of service ${entry.unit} must be its path or an ancestor.";
       })
       mounted
       ++ map (entry: {
         assertion = lib.any (unit: machine.systemd.services ? ${unit} && keeps entry machine.systemd.services.${unit}) entry.units;
-        message = "idr.dataDir of service ${entry.unit}: none of its units keeps its state in ${entry.stateDirectory}, its idr.stateDirectory.";
+        message = "idr.dataDirs.${entry.name} of service ${entry.unit}: none of its units keeps its state in ${entry.stateDirectory}, its idr.stateDirectories.${entry.name}.";
       })
       mounted
       ++ map (entry: {
         assertion =
           !(lib.any (fileSystem: fileSystem.mountPoint == entry.stateDirectory) (lib.attrValues machine.fileSystems))
           && lib.length (lib.filter (mount: mount.where == entry.stateDirectory) machine.systemd.mounts) == 1;
-        message = "idr.dataDir of service ${entry.unit}: something else mounts ${entry.stateDirectory} too.";
+        message = "idr.dataDirs.${entry.name} of service ${entry.unit}: something else mounts ${entry.stateDirectory} too.";
       })
       mounted
       ++ [
         {
           assertion = overlaps == [];
-          message = "idr.dataDir: data and state directories must neither be shared nor lie inside one another: ${lib.concatStringsSep "; " overlaps}.";
+          message = "idr.dataDirs: data and state directories must neither be shared nor lie inside one another: ${lib.concatStringsSep "; " overlaps}.";
         }
       ];
   };

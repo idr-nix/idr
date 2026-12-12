@@ -30,7 +30,7 @@ top: {lib, ...}: {
               # What the replicas and the backend declare for the brokers.
               imports = [top.self.modules.service.kafka config.system.services.traces.idr.tempo.replicas.kafka.module];
               idr.mesh.id = kafkaId;
-              idr.dataDir = "/var/lib/kafka-test";
+              idr.dataDirs.default.path = "/var/lib/kafka-test";
               idr.kafka = {
                 clusterId = "kQMBc5tiRbisTBRjHmF4FQ";
                 replicas = {

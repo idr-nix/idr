@@ -25,8 +25,8 @@ top: {lib, ...}: {
         beta = {
           system.services.auth = {
             imports = [top.self.modules.service.authelia autheliaFixture.examples.file];
-            idr.dataDir = "/data/authelia";
-            idr.dataDirMount = "/data";
+            idr.dataDirs.default.path = "/data/authelia";
+            idr.dataDirs.default.mount = "/data";
             idr.mesh.id = autheliaId;
             # A peer whose connections it refuses.
             idr.mesh.peers."555555555555".psk = psk;

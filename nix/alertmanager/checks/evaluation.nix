@@ -209,7 +209,7 @@ top: {lib, ...}: {
         && serviceConfig.UMask == "0077"
         && lib.hasSuffix " Alertmanager http://127.0.0.1:9093/-/reload" serviceConfig.ExecReload
         && lib.hasSuffix " http://127.0.0.1:9093/-/ready" serviceConfig.ExecStartPost;
-      assert (service single).idr.stateDirectory == "/var/lib/private/alertmanager-alertmanager";
+      assert (service single).idr.stateDirectories.default == "/var/lib/private/alertmanager-alertmanager";
       assert (service single).idr.mesh.healthChecks.ready.http
       == {
         host = "::1";

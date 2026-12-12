@@ -46,7 +46,6 @@ in {
   imports = [
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
-    # Where an operator's idr.dataDir goes, with idr's systemd module.
     #
     # A replica that lost its data copies the leader again. The only member
     # of a cluster that lost it waits for a leader while etcd knows the
@@ -54,7 +53,7 @@ in {
     # create the cluster anew, by initdb or the bootstrap method. After a
     # loss of etcd's data, the running members elect a leader, which writes
     # the cluster's identity and dynamic configuration back.
-    ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectory) {idr.stateDirectory = "/var/lib/private/${instance}";};})
+    ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
     (lib.modules.importApply ./forwards.nix top)
     (lib.modules.importApply ./objects.nix top)
     (lib.modules.importApply ./clients.nix top)

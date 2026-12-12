@@ -75,7 +75,7 @@ Use a separate ZFS dataset when a workload needs its own snapshots or
 filesystem properties. ZFS mounts a child dataset under its parent's
 mountpoint by default. If a pool is used only for native ZFS mounts, list
 it in `boot.zfs.extraPools` so NixOS imports it at boot. A modular service
-that supports `idr.dataDir` can use the mounted dataset or a directory
+that supports `idr.dataDirs.default.path` can use the mounted dataset or a directory
 under `/persist`. [Service data directories](../systemd/README.md#data-directories-of-modular-services)
 
 The base preset enables `disko-zfs` for Disko ZFS pools. Deployments create

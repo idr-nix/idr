@@ -39,8 +39,10 @@ in {
           id = pyroscopeGatewayId;
         } top.self.nixosConfigurations;
 
-      idr.dataDir = "/p1/pyroscope";
-      idr.dataDirMount = true;
+      idr.dataDirs.default = {
+        path = "/p1/pyroscope";
+        mount = true;
+      };
       idr.mesh.id = meshId;
       idr.pyroscope = {
         gateway.id = pyroscopeGatewayId;
@@ -193,5 +195,5 @@ object store browser. With `admin_server.mode = "disabled"`, these endpoints
 move to the API port.
 
 For evaluation, omit `replicas` and `storage` to run a single instance on its
-local filesystem. Keep `idr.dataDir` to retain its metastore and profiles
+local filesystem. Keep `idr.dataDirs.default.path` to retain its metastore and profiles
 across reboots on an impermanent machine.

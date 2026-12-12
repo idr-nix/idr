@@ -38,8 +38,10 @@ in {
       idr.mesh.id = id;
       # The members' connections to each other: replication and Patroni.
       idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk";};
-      idr.dataDir = "/p1/shop-db";
-      idr.dataDirMount = true;
+      idr.dataDirs.default = {
+        path = "/p1/shop-db";
+        mount = true;
+      };
       idr.postgresql = {
         package = pkgs.postgresql_18;
         # The etcd RBAC machines read this file too.

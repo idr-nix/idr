@@ -22,7 +22,7 @@ top: {
     ++ lib.concatLists (lib.mapAttrsToList (collectors unit) service.services);
   found = lib.concatLists (lib.mapAttrsToList (collectors "") config.system.services);
   # Without a data directory, the state stays where the collector keeps it.
-  persisted = map (collector: collector.service.idr.stateDirectory) (lib.filter (collector: (collector.service.idr.dataDir or null) == null && (collector.service.idr.stateDirectory or null) != null) found);
+  persisted = map (collector: collector.service.idr.stateDirectories.default) (lib.filter (collector: (collector.service.idr.dataDirs.default.path or null) == null && (collector.service.idr.stateDirectories.default or null) != null) found);
   storage = config.services.journald.settings.Journal.Storage or null;
   profiling = lib.filter (collector: collector.service.idr.alloy.ebpf.active or false) found;
   kptrRestrict = toString (config.boot.kernel.sysctl."kernel.kptr_restrict" or "");

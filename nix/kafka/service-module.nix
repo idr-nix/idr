@@ -290,7 +290,7 @@ in {
       lease = "kafka-access";
       runtime = "/run/${instance}-access";
     })
-    ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectory) {idr.stateDirectory = "/var/lib/private/${instance}";};})
+    ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
   ];
 
   options.idr.kafka = {
@@ -445,8 +445,8 @@ in {
         message = "idr.kafka.replicas.bootstrapNode of service ${unit} must name a replica in idr.kafka.replicas.nodes.";
       }
       {
-        assertion = !cfg.replicas.enable || (config.idr.dataDir or null) != null;
-        message = "idr.kafka.replicas of service ${unit} needs idr.dataDir on persistent storage.";
+        assertion = !cfg.replicas.enable || (config.idr.dataDirs.default.path or null) != null;
+        message = "idr.kafka.replicas of service ${unit} needs idr.dataDirs.default.path on persistent storage.";
       }
       {
         assertion = !cfg.replicas.enable || !mesh.singleton.enable;

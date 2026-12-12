@@ -66,9 +66,10 @@ system.services.my-app = {
 
 ## Data directories of modular services
 
-For a modular service that supports `idr.dataDir`, set it to a dedicated
-directory on persistent storage. If the pool's root dataset has mountpoint
-`/p1`, ZFS automatically mounts its child `p1/my-app` at `/p1/my-app`.
+A role can choose storage independently for each state directory a service
+declares. Existing modules use the name `default`. This example places the
+main data on a ZFS dataset and an archive on a shared filesystem mounted
+at `/persist`.
 
 ```nix
 # In the role's NixOS module
@@ -76,38 +77,49 @@ config = lib.mkIf cfg.enable {
   disko.devices.zpool.p1.datasets.my-app.type = "zfs_fs";
   system.services.my-app = {
     imports = [top.inputs.application.modules.service.my-app];
-    idr.dataDir = "/p1/my-app";
-    idr.dataDirMount = true;
+    idr.dataDirs = {
+      default = {
+        path = "/p1/my-app";
+        mount = true;
+      };
+      archive = {
+        path = "/persist/my-app-archive";
+        mount = "/persist";
+      };
+    };
   };
 };
 ```
 
-Once ZFS has mounted the dataset, IDR creates `/p1/my-app/data` if needed
-and bind-mounts that subdirectory onto the service's systemd state directory.
-The service writes there as usual. On the host, its files are under
-`/p1/my-app/data`, and `/p1/my-app` is owned by root with mode `0700`.
+Set `mount = true` when the directory itself is a mount point, or give
+the mount point of the containing filesystem. IDR checks it before
+preparing the directory. Use this for native ZFS mounts. If the pool
+mounts at `/p1`, the child dataset above mounts at `/p1/my-app`. For a
+custom location, set the dataset's `options.mountpoint` and use that path.
 
-Set `idr.dataDirMount = true` when the data directory is itself a mount
-point. For a subdirectory of a mounted filesystem, set it to the mount
-point, for example `idr.dataDirMount = "/persist";` with
-`idr.dataDir = "/persist/my-app";`. IDR checks that the filesystem is
-mounted before preparing the directory. Use this check for native ZFS
-mounts, whose mount units may appear only once ZFS mounts them.
+Give each mapping a dedicated directory. IDR keeps it owned by root with
+mode `0700` and bind-mounts its `data` subdirectory onto the matching
+systemd state directory. Here the archive files live under
+`/persist/my-app-archive/data`. Omit a mapping to keep ordinary systemd
+storage for that directory. Migrate existing files before switching paths
+if you need them at the new location.
 
-For a custom ZFS path, set the dataset's `options.mountpoint` and give
-`idr.dataDir` the same path. Paths must be normalized, absolute and in
-printable ASCII outside the Nix store, with dollar signs omitted. Changing
-`idr.dataDir` makes the next start use the new `data` subdirectory. Migrate
-existing state before switching if you need it in the new location.
-
-To support `idr.dataDir` in a service module, set `idr.stateDirectory` to the
-host path of its systemd `StateDirectory`. With `DynamicUser`, use the
-private path shown here. For a static user, use `/var/lib/my-app`.
+In the service module, name each directory and configure the application
+to use it. With `DynamicUser`, declare the private host paths shown below.
+For a static user, use paths under `/var/lib` directly.
 
 ```nix
-idr.stateDirectory = "/var/lib/private/my-app";
+idr.stateDirectories = {
+  default = "/var/lib/private/my-app";
+  archive = "/var/lib/private/my-app-archive";
+};
 systemd.service.serviceConfig = {
   DynamicUser = true;
-  StateDirectory = "my-app";
+  StateDirectory = ["my-app" "my-app-archive"];
 };
 ```
+
+When adding a directory in a role, extend both declarations and the
+application settings together. Each unit depends only on the mounts for
+its own `StateDirectory` entries. With multiple entries, systemd passes
+`STATE_DIRECTORY` as a colon-separated list.

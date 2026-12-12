@@ -51,8 +51,8 @@ top: {
   collect = name: service:
     lib.optionalAttrs ((service.idr or {}) ? mesh) {
       ${name} = {
-        dataDir = service.idr.dataDir or null;
-        stateDirectory = service.idr.stateDirectory or null;
+        dataDir = service.idr.dataDirs.default.path or null;
+        stateDirectory = service.idr.stateDirectories.default or null;
         inherit (service.idr.mesh) id instanceName initialInstance restartOnAddressChange restartUnitsOnAddressChange etcd peers publish internet firewall nftables shared reloadOnShared ipv4Placeholder units weight leases tls declarations healthChecks healthChecked rolling;
         singleton = service.idr.mesh.singleton or {enable = false;};
       };

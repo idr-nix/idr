@@ -54,7 +54,7 @@ top: {lib, ...}: {
           system.services.rabbitmq = {
             imports = [top.self.modules.service.rabbitmq examples.broker (examples.tls brokerId)];
             idr.mesh.id = brokerId;
-            idr.dataDir = "/p1/rabbitmq";
+            idr.dataDirs.default.path = "/p1/rabbitmq";
             idr.rabbitmq = {
               settings.cluster_name = secret "cluster-name";
               # A user that is no client, without tags.

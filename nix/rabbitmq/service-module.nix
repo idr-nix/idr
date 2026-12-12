@@ -676,7 +676,7 @@ in {
         ]);
     };
 
-    idr.stateDirectory = "/var/lib/private/${unit}";
+    idr.stateDirectories.default = "/var/lib/private/${unit}";
 
     idr.secrets.cookies = {
       secrets = {CURRENT = cfg.cookie;} // lib.optionalAttrs (cfg.previousCookie != null) {PREVIOUS = cfg.previousCookie;};

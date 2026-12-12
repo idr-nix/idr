@@ -647,7 +647,7 @@ replayed its write-ahead logs and loaded the configuration.
 
 Alloy keeps the journal's positions, the write-ahead logs and the queues in
 `/var/lib/private/alloy`, which the default machine keeps over a reboot. Set
-`idr.dataDir` to keep them elsewhere. A start removes the state of components
+`idr.dataDirs.default.path` to keep them elsewhere. A start removes the state of components
 that the configuration no longer has, such as a removed sink's queue.
 
 The eBPF profiler keeps no state. Its configuration, in

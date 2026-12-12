@@ -77,7 +77,7 @@ in {
         options.path = mkOption {
           type = types.nullOr types.externalPath;
           default = null;
-          description = "File for the generated name in an existing private directory owned by root. Defaults to instance-name.json in idr.dataDir or a file under /var/lib/idr-mesh-names.";
+          description = "File for the generated name in an existing private directory owned by root. Defaults to instance-name.json in idr.dataDirs.default.path or a file under /var/lib/idr-mesh-names.";
         };
       }));
       default = null;

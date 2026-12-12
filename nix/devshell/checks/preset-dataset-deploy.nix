@@ -34,9 +34,9 @@ top: {lib, ...}: {
           datasets.workload.type = "zfs_fs";
         };
         system.services.workload = {
-          idr.dataDir = "/p1/workload";
-          idr.dataDirMount = true;
-          idr.stateDirectory = "/var/lib/private/workload";
+          idr.dataDirs.default.path = "/p1/workload";
+          idr.dataDirs.default.mount = true;
+          idr.stateDirectories.default = "/var/lib/private/workload";
           process.argv = [
             pkgs.runtimeShell
             "-c"
@@ -92,9 +92,9 @@ top: {lib, ...}: {
             type = "zfs_fs";
             options.mountpoint = "/p1/moved-data";
           };
-          system.services.workload.idr = {
-            dataDir = lib.mkForce "/p1/moved-data/app";
-            dataDirMount = lib.mkForce "/p1/moved-data";
+          system.services.workload.idr.dataDirs.default = {
+            path = lib.mkForce "/p1/moved-data/app";
+            mount = lib.mkForce "/p1/moved-data";
           };
           environment.persistence."/persist".directories = [
             {
