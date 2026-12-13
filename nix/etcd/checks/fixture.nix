@@ -30,69 +30,14 @@ in {
     config,
     pkgs,
     ...
-  }: let
-    useVirtiofs = config.virtualisation.host.pkgs.stdenv.hostPlatform.isLinux;
-  in {
+  }: {
     imports = with top.self.modules.nixos; [sops secrets etcd];
     _module.args.inputs = top.inputs;
     virtualisation = {
       cores = 1;
       memorySize = 1024;
-      # Retain the service module's real bind mounts instead of the VM defaults
-      # replacing the entire fileSystems option. The root and store below are
-      # ordinary test VM mounts; the etcd bind mounts come from the module.
-      fileSystems = lib.mkForce {};
       writableStore = lib.mkDefault false;
     };
-    fileSystems =
-      {
-        "/" = {
-          device = config.virtualisation.rootDevice;
-          fsType = "ext4";
-        };
-        "/nix/store" =
-          if config.virtualisation.writableStore
-          then {
-            overlay = {
-              lowerdir = ["/nix/.ro-store"];
-              upperdir = "/nix/.rw-store/upper";
-              workdir = "/nix/.rw-store/work";
-            };
-          }
-          else {
-            device = "/nix/.ro-store";
-            fsType = "none";
-            options = ["bind"];
-          };
-        "/nix/.ro-store" = lib.mkIf config.virtualisation.useNixStoreImage {
-          device = "/dev/disk/by-label/nix-store";
-          fsType = "erofs";
-          options = ["ro"];
-          neededForBoot = true;
-        };
-        "/nix/.rw-store" = lib.mkIf (config.virtualisation.writableStore && config.virtualisation.writableStoreUseTmpfs) {
-          fsType = "tmpfs";
-          options = ["mode=0755"];
-          neededForBoot = true;
-        };
-      }
-      // lib.mapAttrs' (tag: share:
-        lib.nameValuePair share.target {
-          device = tag;
-          fsType =
-            if useVirtiofs
-            then "virtiofs"
-            else "9p";
-          neededForBoot = true;
-          options = lib.mkIf (!useVirtiofs || !share.writable) (
-            lib.optionals (!useVirtiofs) (
-              ["trans=virtio" "version=9p2000.L" "msize=16384" "x-systemd.requires=modprobe@9pnet_virtio.service"]
-              ++ lib.optional (tag == "nix-store") "cache=loose"
-            )
-            ++ lib.optional (!share.writable) "ro"
-          );
-        })
-      config.virtualisation.sharedDirectories;
     # Only nodes that switch generations need Nix in the guest.
     nix.enable = config.virtualisation.writableStore;
     networking.useDHCP = false;
@@ -140,7 +85,7 @@ in {
         driveConfig.deviceExtraOpts.serial = "etcd-data";
       }
     ];
-    fileSystems."/p1/etcd-${name}" = {
+    virtualisation.fileSystems."/p1/etcd-${name}" = {
       device = "/dev/disk/by-id/virtio-etcd-data";
       fsType = "ext4";
       autoFormat = true;
@@ -164,7 +109,7 @@ in {
             };
             pubKey = publicKeys.${peer};
             psk = config.idr.secrets."${pair peer}-psk";
-            etcdPeers = lib.genAttrs (builtins.attrNames config.idr.etcd.clusters) (_: [peer]);
+            etcdPeers = lib.genAttrs (top.idr-lib.concatMapServices (_: service: lib.optional (service ? idr.etcd.cluster) service.idr.etcd.cluster) config.system.services) (_: [peer]);
           })
           others;
       };

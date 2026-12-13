@@ -49,6 +49,8 @@ in {
         in
           lib.nameValuePair name (physical.client {
             description = "Reconcile etcd users and roles";
+            # The restart phase itself may already need the new permissions.
+            stopIfChanged = false;
             wantedBy = ["multi-user.target"];
             wants = ["network-online.target"] ++ restartTargets;
             after = ["network-online.target"] ++ restartTargets;

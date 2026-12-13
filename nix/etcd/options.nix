@@ -5,9 +5,9 @@ top: {
   ...
 }: let
   inherit (lib) types mkOption;
+  host = import ./host.nix {inherit top lib pkgs;};
   cfg = config.idr.etcd;
   secret = top.idr-lib.types.secret;
-  memberAddress = clusterName: name: top.idr-lib.mkIPv6 cfg.privateNetwork.ipv6Prefix (builtins.toJSON [clusterName name]);
   package = mkOption {
     type = types.package;
     default = pkgs.etcd;
@@ -115,16 +115,6 @@ top: {
   };
 in {
   options.idr.etcd = {
-    enable = mkOption {
-      type = types.bool;
-      default =
-        lib.any (cluster:
-          lib.any (instance: instance.enable) (lib.attrValues cluster.instances)
-          || cluster.rbac != null) (lib.attrValues cfg.clusters)
-        || lib.any (proxy: proxy.enable) (lib.attrValues cfg.proxy);
-      defaultText = "Enabled when instances, proxies, or RBAC are configured.";
-      description = "Whether to enable the configured etcd services.";
-    };
     privateNetwork = {
       ipv6Prefix = mkOption {
         type = types.strMatching "[0-9a-fA-F]{4}(:[0-9a-fA-F]{4}){2}";
@@ -181,127 +171,15 @@ in {
             default = {};
             description = "Local etcd members, keyed by cluster-wide member name.";
             type = types.attrsOf (types.submodule ({name, ...}: {
-              options = {
-                inherit package;
-                enable = mkOption {
-                  type = types.bool;
-                  default = true;
-                  description = "Whether to run this member.";
+              options =
+                host.options cfg.privateNetwork.ipv6Prefix clusterName name
+                // {
+                  enable = mkOption {
+                    type = types.bool;
+                    default = true;
+                    description = "Whether to run this member.";
+                  };
                 };
-                dataDir = mkOption {
-                  type = types.path;
-                  description = "Existing persistent directory or mounted dataset for member data.";
-                };
-                autoCompactionRetention = mkOption {
-                  type = types.str;
-                  default = "24h";
-                  description = "Revision history retention; 0 disables automatic compaction.";
-                };
-                quotaBackendBytes = mkOption {
-                  type = types.ints.positive;
-                  default = 8 * 1024 * 1024 * 1024;
-                  defaultText = "8 GiB";
-                  description = "Size of the member's database, in bytes, at which etcd stops accepting writes. etcd recommends at most 8 GiB.";
-                };
-                settings = mkOption {
-                  type = types.attrsOf (types.oneOf [types.bool types.int types.str secret]);
-                  default = {};
-                  example = lib.literalExpression ''
-                    {
-                      heartbeat-interval = 250;
-                      election-timeout = 2500;
-                    }
-                  '';
-                  description = ''
-                    etcd's own options by their command-line names, without the
-                    leading `--`. A setting replaces the module's default for
-                    the same option. An option that takes a file also takes a
-                    secret, whose path etcd gets; a change of it restarts the
-                    member. `trusted-ca-file` and `client-cert-auth` make etcd
-                    require a client certificate, which the RBAC controller and
-                    the local proxies do not present. Evaluation checks matching
-                    endpoints on this machine only. Check clients on other
-                    machines before enabling either option.
-                  '';
-                };
-                ca = mkOption {
-                  type = types.nullOr types.raw;
-                  default = null;
-                  example = lib.literalExpression ''top.config.idr.certs."etcd-<id>"'';
-                  description = ''
-                    The cluster's certificate authority from `idr.certs`,
-                    declared with `ca = true`. The member issues its own
-                    certificate with it, for `publicHostname`, and issues it
-                    again each day. Set this or `cert` and `certKey`.
-                  '';
-                };
-                certDays = mkOption {
-                  type = top.idr-lib.types.atLeast 3;
-                  default = 7;
-                  description = "Days for which a certificate that the member issues with `ca` is valid.";
-                };
-                crossCertificates = mkOption {
-                  type = types.ints.positive;
-                  default = 4;
-                  description = ''
-                    How many replacements of `ca` back the member still serves
-                    clients that trust only an earlier authority.
-                  '';
-                };
-                cert = mkOption {
-                  type = types.nullOr secret;
-                  default = null;
-                  description = "Client endpoint TLS certificate chain in PEM format, without `ca`.";
-                };
-                certKey = mkOption {
-                  type = types.nullOr secret;
-                  default = null;
-                  description = "Client endpoint TLS private key in PEM format, without `ca`.";
-                };
-                clusterToken = mkOption {
-                  type = types.str;
-                  description = "Bootstrap token shared by all members of this cluster.";
-                };
-                initialClusterState = mkOption {
-                  type = types.enum ["new" "existing"];
-                  default = "new";
-                  description = "Whether an uninitialized member bootstraps a new cluster or joins an existing one.";
-                };
-                publicHostname = mkOption {
-                  type = types.str;
-                  description = "Advertised client hostname, matching the TLS certificate.";
-                };
-                publicPort = mkOption {
-                  type = types.port;
-                  default = 2379;
-                  description = "HTTPS client listening port; local instances need distinct ports.";
-                };
-                allowedIPs = mkOption {
-                  type = types.listOf types.str;
-                  default = [];
-                  description = "IPv4 or IPv6 client addresses or CIDR ranges allowed through the firewall.";
-                };
-                address = mkOption {
-                  internal = true;
-                  readOnly = true;
-                  type = types.str;
-                  default = memberAddress clusterName name;
-                  defaultText = "IPv6 address derived from the cluster and member names.";
-                };
-                peers = mkOption {
-                  default = {};
-                  type = types.attrsOf (types.submodule ({name, ...}: {
-                    options.address = mkOption {
-                      internal = true;
-                      readOnly = true;
-                      type = types.str;
-                      default = memberAddress clusterName name;
-                      defaultText = "IPv6 address derived from the cluster and peer names.";
-                    };
-                  }));
-                  description = "Other members in the initial cluster, keyed by member name.";
-                };
-              };
             }));
           };
           inherit rbac;

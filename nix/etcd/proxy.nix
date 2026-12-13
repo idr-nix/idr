@@ -57,6 +57,7 @@ in {
           lib.nameValuePair "idr-etcd-proxy-${name}" (physical.client {
             description = "etcd gRPC proxy ${name}";
             wantedBy = ["multi-user.target"];
+            stopIfChanged = false;
             requires = [deviceUnit] ++ lib.optional physical.enabled "idr-etcd-proxy-addresses.service";
             after = [deviceUnit "network.target"] ++ lib.optional physical.enabled "idr-etcd-proxy-addresses.service";
             path = [pkgs.coreutils];

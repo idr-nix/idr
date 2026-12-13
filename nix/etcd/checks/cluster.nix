@@ -14,19 +14,24 @@ top: {lib, ...}: {
             allowedIPs = lib.mkForce ["192.168.1.0/30" "2001:db8:1::/126"];
             autoCompactionRetention = "5s";
           };
-          idr.etcd.clusters.test.instances.${name} = {
-            dataDir = "/p1/etcd-test-${name}";
-            cert = config.idr.secrets."${name}-cert";
-            certKey = config.idr.secrets."${name}-cert-key";
-            clusterToken = "public-documentation-test";
-            publicHostname = "etcd-${name}.example.test";
-            publicPort = 2381;
-            allowedIPs = ["192.168.1.0/24"];
-            peers = lib.genAttrs (lib.filter (peer: peer != name) ["alpha" "beta" "gamma"]) (_: {});
-            settings = {
-              heartbeat-interval = 150;
-              # etcd reads no peer certificates on the members' private network.
-              peer-trusted-ca-file.path = ./fixtures/ca.pem;
+          system.services.second = {
+            imports = [top.self.modules.service.etcd-host];
+            idr.etcd = {
+              inherit name;
+              cluster = "test";
+              dataDir = "/p1/etcd-test-${name}/store";
+              cert = config.idr.secrets."${name}-cert";
+              certKey = config.idr.secrets."${name}-cert-key";
+              clusterToken = "public-documentation-test";
+              publicHostname = "etcd-${name}.example.test";
+              publicPort = 2381;
+              allowedIPs = ["192.168.1.0/24"];
+              peers = lib.genAttrs (lib.filter (peer: peer != name) ["alpha" "beta" "gamma"]) (_: {});
+              settings = {
+                heartbeat-interval = 150;
+                # etcd reads no peer certificates on the members' private network.
+                peer-trusted-ca-file.path = ./fixtures/ca.pem;
+              };
             };
           };
           virtualisation.emptyDiskImages = [
@@ -35,9 +40,11 @@ top: {lib, ...}: {
               driveConfig.deviceExtraOpts.serial = "etcd-test-data";
             }
           ];
-          fileSystems."/p1/etcd-test-${name}" = {
+          virtualisation.fileSystems."/p1/etcd-test-${name}" = {
             device = "/dev/disk/by-id/virtio-etcd-test-data";
             fsType = "ext4";
+            # Only the member's bind pulls in this parent filesystem.
+            options = ["noauto"];
             autoFormat = true;
           };
         }))
@@ -51,7 +58,7 @@ top: {lib, ...}: {
         };
       testScript = {nodes, ...}: let
         psk = machine: nodes.${machine}.idr.secrets.alpha-beta-psk;
-        peerCA = nodes.alpha.idr.etcd.clusters.test.instances.alpha.settings.peer-trusted-ca-file;
+        peerCA = nodes.alpha.system.services.second.idr.etcd.settings.peer-trusted-ca-file;
       in ''
         import json
         import urllib.parse
@@ -62,12 +69,12 @@ top: {lib, ...}: {
         test_client = "ETCDCTL_ENDPOINTS=https://etcd-alpha.example.test:2381 etcdctl "
         for name, machine in members.items():
             machine.wait_for_unit(f"idr-etcd-main@{name}.service")
-            machine.wait_for_unit(f"idr-etcd-test@{name}.service")
+            machine.wait_for_unit("second.service")
         alpha.wait_until_succeeds("etcdctl endpoint health --cluster")
         alpha.wait_until_succeeds(test_client + "endpoint health --cluster")
 
         with subtest("a member takes etcd's own options, and a file as the path of its secret"):
-            unit = "idr-etcd-test@alpha.service"
+            unit = "second.service"
             environment = alpha.succeed(f"systemctl show --property Environment {unit}")
             assert "ETCD_HEARTBEAT_INTERVAL=150" in environment, environment
             assert "ETCD_PEER_TRUSTED_CA_FILE=${toString peerCA.path}" in environment, environment
@@ -107,12 +114,21 @@ top: {lib, ...}: {
             for name, machine in members.items():
                 assert machine.succeed("wg show interfaces").strip() == "idr-etcd-wg"
                 machine.succeed(f"mountpoint /p1/etcd-test-{name}")
-                machine.succeed(f"mountpoint /var/lib/private/idr-etcd-test@{name}")
+                machine.succeed("mountpoint /var/lib/private/second")
+                machine.succeed(f"test /p1/etcd-test-{name}/store/member -ef /var/lib/private/second/member")
                 for port, expected in [(2379, "before-reboot"), (2381, "second-cluster")]:
                     assert machine.succeed(
                         f"ETCDCTL_ENDPOINTS=https://etcd-{name}.example.test:{port} etcdctl "
                         "get /application/persistent --print-value-only"
                     ).strip() == expected
+
+        with subtest("starting a member mounts the filesystem containing its data"):
+            alpha.succeed("systemctl stop /p1/etcd-test-alpha")
+            alpha.fail("systemctl is-active second.service")
+            alpha.fail("mountpoint /var/lib/private/second")
+            alpha.succeed("systemctl start second.service")
+            alpha.succeed("mountpoint /p1/etcd-test-alpha", "test /p1/etcd-test-alpha/store/member -ef /var/lib/private/second/member")
+            assert alpha.succeed(test_client + "get /application/persistent --print-value-only").strip() == "second-cluster"
 
         with subtest("automatically compact old revisions while retaining current values"):
             original = json.loads(alpha.succeed("etcdctl put /application/compaction old --write-out=json"))
@@ -172,7 +188,7 @@ top: {lib, ...}: {
             start_all()
             for name, machine in members.items():
                 machine.wait_for_unit(f"idr-etcd-main@{name}.service")
-                machine.wait_for_unit(f"idr-etcd-test@{name}.service")
+                machine.wait_for_unit("second.service")
             alpha.wait_until_succeeds("etcdctl endpoint health --cluster")
             alpha.wait_until_succeeds(test_client + "endpoint health --cluster")
             assert alpha.succeed("etcdctl get /application/persistent --print-value-only").strip() == "before-reboot"
@@ -195,8 +211,11 @@ top: {lib, ...}: {
             alpha.wait_until_succeeds(admin + "endpoint health")
             alpha.succeed(admin + f"member remove {removed['ID']:x}")
             gamma.succeed("rm -rf /p1/etcd-gamma/member")
-            added = json.loads(alpha.succeed(
-                admin + f"member add gamma --peer-urls='{removed['peerURLs'][0]}' --learner --write-out=json"
+            # After reboot, endpoint health can pass before the remaining
+            # voters have been connected for etcd's full HealthInterval.
+            added = json.loads(alpha.wait_until_succeeds(
+                admin + f"member add gamma --peer-urls='{removed['peerURLs'][0]}' --learner --write-out=json",
+                timeout=30,
             ))
             replacement_id = added["member"]["ID"]
             assert replacement_id != removed["ID"]

@@ -1,7 +1,9 @@
 ## etcd
 
-The etcd module provides cluster members connected through WireGuard, HTTPS
-client endpoints, local gRPC proxies, and declarative users and roles.
+Use `modules.service.etcd-host` for members that start independently of
+the mesh. The machine's `modules.nixos.etcd` provides WireGuard, local gRPC
+proxies and declarative users and roles. A separate cluster can run as
+[mesh workloads](#mesh-members) with `modules.service.etcd`.
 
 ### Cluster members
 
@@ -28,7 +30,13 @@ idr.etcd = {
       }
     ];
   };
-  clusters.main.instances.alpha = {
+};
+
+system.services.store = {
+  imports = [top.inputs.idr.modules.service.etcd-host];
+  idr.etcd = {
+    cluster = "main";
+    name = "alpha";
     dataDir = "/p1/etcd-alpha";
     cert = config.idr.secrets.etcd-cert;
     certKey = config.idr.secrets.etcd-cert-key;
@@ -42,6 +50,12 @@ idr.etcd = {
 };
 ```
 
+The service name determines the unit, here `store.service`. WireGuard uses
+`cluster` and `name` to derive the member's address. Existing declarations
+under `idr.etcd.clusters.main.instances.alpha` create the same service as
+`system.services."idr-etcd-main@alpha"`. To switch syntax, keep that unit
+name and the same `dataDir`, and move the member settings into the service.
+
 Configure the other hosts with their own member names, certificates, WireGuard
 keys, and peer lists. Use the same cluster name, `clusterToken`,
 `heartbeat-interval` and `election-timeout` within a cluster, and the same
@@ -50,12 +64,14 @@ long round trip between them, such as in different regions; without them, etcd
 uses 100 and 1000 milliseconds, as its
 [tuning guide](https://etcd.io/docs/v3.7/tuning/#time-parameters) describes.
 
-Create and mount the `dataDir` dataset in the machine configuration. The module
-bind-mounts it into the member's private state directory and runs etcd with
-`DynamicUser` and `StateDirectory`. See [persistent storage](../preset/README.md#persistent-data).
+Give each member a dedicated persistent `dataDir`. It can be a mount point
+or a directory on a mounted filesystem. Starting the member pulls in the
+systemd mounts covering `dataDir` and the bind mount at
+`/var/lib/private/<unit>`. For native ZFS datasets, the bind waits for
+`zfs-mount.service`. See [persistent storage](../preset/README.md#persistent-data).
 
 Members retain about 24 hours of revision history; current values remain.
-Configure `clusters.<cluster>.instances.<name>.autoCompactionRetention`
+Configure the service's `idr.etcd.autoCompactionRetention`
 (`"0"` disables compaction). A member stops accepting writes when its database
 reaches `quotaBackendBytes`, 8 GiB by default.
 
@@ -67,13 +83,15 @@ keys. `allowedIPs` controls access to the HTTPS client port. `settings` takes
 etcd's other options by their
 [command-line names](https://etcd.io/docs/v3.7/op-guide/configuration/)
 without the leading `--`, and a secret for an option that takes a file.
+The local proxies and RBAC controller cannot present client certificates.
+Check clients on every machine before setting `trusted-ca-file` or enabling
+`client-cert-auth`, which require them.
 
 ### Certificates from the cluster's own authority
 
 Declare a [certificate authority](../certs/README.md#certificate-authorities)
 in `idr.certs`. Set `ca = true` and list the members' endpoint names in
-`domains`. Set
-`idr.etcd.clusters.<cluster>.instances.<member>.ca` to
+`domains`. Set the service's `idr.etcd.ca` to
 `top.config.idr.certs.<name>`. Omit `cert` and `certKey`.
 
 ```nix
@@ -85,7 +103,7 @@ idr.certs."etcd-${(lib.importJSON ./meta.json).id}" = {
 };
 
 # nixos-module.nix
-idr.etcd.clusters.main.instances.alpha.ca = top.config.idr.certs."etcd-${(lib.importJSON ./meta.json).id}";
+system.services.store.idr.etcd.ca = top.config.idr.certs."etcd-${(lib.importJSON ./meta.json).id}";
 ```
 
 Each member issues its own certificate for `publicHostname` and renews it
@@ -112,7 +130,8 @@ alone.
 
 On a machine with a [telemetry collector](../telemetry/README.md), members that
 issue their certificates and proxies with `caCert` write metrics. They and the
-journal of the etcd units make up the source `idr-etcd`.
+journal of the host helpers make up the source `idr-etcd`. Each member's
+journal belongs to its modular service, here `store`.
 
 Start the configured members to bootstrap the cluster. Changing `peers` does
 not update membership in an existing database; use etcd's
@@ -124,6 +143,130 @@ NixOS 26.11 moves the default etcd package from 3.6 to 3.7. For an existing
 cluster, verify that every member runs at least 3.6.11, take a snapshot, then
 upgrade one member at a time and check cluster health between members.
 See the [etcd 3.7 upgrade guide](https://etcd.io/docs/v3.7/upgrades/upgrade_3_7/).
+
+### Mesh members
+
+Use an existing mesh for an application cluster. Keep the etcd members
+that provide the mesh itself on the [host network](#cluster-members).
+
+#### Identical VMs
+
+For a new cluster, enable the same role on three VMs with fresh persistent
+storage. The first three instances to enroll form the initial cluster.
+Use a fresh `clusterToken` and a separate mesh ID for each cluster.
+
+```nix
+# In the application store role
+system.services.app-store = {
+  imports = [top.inputs.idr.modules.service.etcd];
+  idr.dataDirs.default = {path = "/persist/app-store"; mount = "/persist";};
+  idr.mesh = {
+    id = "aaaaaaaaaaaa";
+    peers."aaaaaaaaaaaa".psk = {sopsFile = ./members.enc.json; key = "psk";};
+    peers."bbbbbbbbbbbb" = {
+      psk = {sopsFile = ./client.enc.json; key = "psk";};
+      inbound = [{proto = "tcp"; port = 2379;}];
+    };
+  };
+  idr.etcd = {
+    initialMembers = 3;
+    clusterToken = "app-store-1";
+  };
+};
+```
+
+Keep `initialMembers`, the token, peer URLs and the mesh's shared value
+`etcd-members` for the life of the cluster. Instances generate persistent
+names. Clients can use `http://aaaaaaaaaaaa.mesh:2379` to reach a ready
+member. With automatic membership, the members reach one another on both
+the peer and client ports. Without etcd authentication every service with
+access to the client port can administer the cluster.
+
+To expand, start more copies with fresh storage. Each joins a running
+cluster as a non-voting learner, then requests promotion until etcd
+confirms it has caught up. Reserve the key prefix `/idr/etcd/membership/`
+for the lock that serializes additions. Check `etcdctl member list` from
+an authorized client. An odd number of voters is usually preferable.
+
+If etcd authentication is enabled, give the role an account allowed to
+change membership. For HTTPS, use `membership.cacert` for a private CA
+and `membership.cert` and `membership.key` for client certificates.
+
+```nix
+# In the same role, when etcd requires a password
+system.services.app-store.idr.etcd.membership = {
+  user = "root";
+  password = {sopsFile = ./membership.enc.json; key = "password";};
+};
+```
+
+An outage needs no membership change. To relocate a member, stop the old
+VM and move its whole data directory, including `instance-name.json` and
+`etcd-member.json`. If you set `idr.mesh.instanceName.path`, move that
+file too. To retire a member permanently, stop it and run
+`etcdctl member remove <id>` while a quorum remains. To replace a lost
+member, fence the old VM, remove its membership and start a fresh copy.
+This also applies to an abandoned learner, which can block another join.
+
+#### Explicit membership
+
+To assign names yourself, give three machines the same role, with
+`memberName` set to `alpha`, `beta` and `gamma` respectively.
+
+```nix
+# In the role
+system.services.app-store = {
+  imports = [top.inputs.idr.modules.service.etcd];
+  idr.dataDirs.default.path = "/persist/app-store";
+  idr.mesh = {
+    id = "aaaaaaaaaaaa";
+    instanceName = memberName;
+    peers."aaaaaaaaaaaa".psk = {
+      sopsFile = ./members.enc.json;
+      key = "psk";
+    };
+    peers."bbbbbbbbbbbb" = {
+      psk = { sopsFile = ./client.enc.json; key = "psk"; };
+      inbound = [{ proto = "tcp"; port = 2379; }];
+    };
+  };
+  idr.etcd = {
+    members = [ "alpha" "beta" "gamma" ];
+    clusterToken = "app-store-1";
+    initialClusterState = "new";
+  };
+};
+```
+
+Use one service ID and a fresh cluster token per cluster. The members allow
+each other on `peerPort` (2380). The example also grants a client service
+access to `clientPort` (2379). Import the
+[peer module](../mesh/README.md) on the client and connect to
+`http://alpha.aaaaaaaaaaaa.mesh:2379` and the corresponding names for
+`beta` and `gamma`. The mesh encrypts the connections. By default every
+workload granted the client port has full control of this cluster.
+
+The mesh service accepts the same `settings`, `autoCompactionRetention`
+and `quotaBackendBytes` as machine members. For HTTPS, supply `cert-file`
+and `key-file` as secrets in `settings`. Use the `peer-` prefix for
+peer TLS. Certificates must cover the advertised member names.
+
+After formation, set `initialClusterState = "existing"` across the role.
+Clustered members use rolling restarts. When a member's own mesh address
+changes, it restarts to reconnect to its peers.
+Keep the name and [data directory](../systemd/README.md#data-directories-of-modular-services)
+together. To relocate a member, stop it, move its directory and start it
+under its original name. Keep its entry in `members` during an outage.
+
+Change live membership manually with
+[etcdctl](https://etcd.io/docs/v3.7/op-guide/runtime-configuration/)
+from an authorized workload. Add one member at a time with
+`etcdctl member add delta --learner --peer-urls=http://delta.aaaaaaaaaaaa.mesh:2380`,
+include `delta` in the role's `members`, start it with empty storage and
+promote it with `etcdctl member promote <id>` once caught up. To retire
+a member, remove it with `etcdctl member remove <id>`, disable its service
+and drop its name from the list. To replace a lost member, fence the old
+machine, retire the member and add a fresh one while a quorum remains.
 
 ### Users and roles
 

@@ -1,5 +1,12 @@
 top: {lib, ...}: {
-  imports = top.idr-lib.importApplyAll top [./checks/cluster.nix ./checks/proxy.nix ./checks/rbac.nix];
+  imports = top.idr-lib.importApplyAll top [
+    ./checks/cluster.nix
+    ./checks/mesh.nix
+    ./checks/proxy.nix
+    ./checks/rbac.nix
+  ];
+  flake.modules.service.etcd-host = lib.modules.importApply ./host-service.nix top;
+  flake.modules.service.etcd = lib.modules.importApply ./service-module.nix top;
   flake.modules.nixos.etcd = lib.modules.importApply ./nixos-module.nix top;
 
   idr.reminders.etcd-proxy-cache = {

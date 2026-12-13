@@ -13,7 +13,7 @@ in {
   key = toString ./nixos-module.nix;
 
   imports =
-    [../preset/network/physical.nix]
+    [../preset/network/physical.nix top.self.modules.nixos.systemd]
     ++ top.idr-lib.importApplyAll top [
       ./options.nix
       ./server.nix
@@ -41,16 +41,8 @@ in {
         {
           assertion =
             lib.all (name: builtins.match "[A-Za-z0-9_.-]+" name != null)
-            (lib.attrNames cfg.clusters
-              ++ lib.concatMap (cluster: lib.attrNames cluster.instances) (lib.attrValues cfg.clusters));
+            (lib.attrNames cfg.clusters);
           message = "idr.etcd: cluster and member names must be nonempty and contain only letters, digits, '_', '.', or '-'.";
-        }
-        {
-          assertion = lib.all (cluster:
-            lib.all (instance: (instance.ca != null) != (instance.cert != null && instance.certKey != null) && (instance.cert == null) == (instance.certKey == null))
-            (lib.filter (instance: instance.enable) (lib.attrValues cluster.instances)))
-          (lib.attrValues cfg.clusters);
-          message = "idr.etcd: each member has either ca, or cert and certKey.";
         }
       ]
       ++ lib.concatLists (lib.mapAttrsToList (name: cluster: let
