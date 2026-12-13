@@ -65,7 +65,7 @@ top: {lib, ...}: {
     };
     secondSiteAddresses = ["10.44.0.6" "fd42:44::6"];
     peerSource = {
-      sopsFile = ../../devshell/checks/fixtures/etcd/initial.enc.json;
+      sopsFile = ../../etcd/checks/fixtures/initial.enc.json;
       format = "json";
       key = "alpha-beta-psk";
     };
@@ -223,7 +223,7 @@ top: {lib, ...}: {
           permitted, restricted, media_port = ${toString permitted}, ${toString restricted}, ${toString mediaPort}
           old_psk = "${psk}"
           accepted_ca = "${certs}/ca.pem"
-          unrelated_ca = "${../../devshell/checks/fixtures/etcd/ca.pem}"
+          unrelated_ca = "${../../etcd/checks/fixtures/ca.pem}"
         ''
         + builtins.readFile ./gateway/test.py;
     });

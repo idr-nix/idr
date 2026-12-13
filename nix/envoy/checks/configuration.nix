@@ -419,7 +419,7 @@
       proxy = {config, ...}: {
         imports = [(envoy {})];
         idr.secrets.token = {
-          sopsFile = ../../devshell/checks/fixtures/runtime-secrets/initial.enc.json;
+          sopsFile = ../../testing/fixtures/runtime-secrets/initial.enc.json;
           format = "json";
           key = "api_token";
         };
@@ -1574,7 +1574,7 @@ in
   && lib.assertMsg (sopsReload
     == [
       (builtins.toJSON {
-        file = (lib.importJSON ../../devshell/checks/fixtures/runtime-secrets/initial.enc.json).api_token;
+        file = (lib.importJSON ../../testing/fixtures/runtime-secrets/initial.enc.json).api_token;
         key = "api_token";
         format = "json";
       })

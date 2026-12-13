@@ -16,7 +16,7 @@
   # etcd's member certificate comes from an authority that idr-update-certs
   # made, as it does on real machines: Patroni's Python client refuses the
   # mesh fixture's older authority, which lacks a key usage.
-  authority = ../../devshell/checks/fixtures/etcd/authority.enc.json;
+  authority = ../../etcd/checks/fixtures/authority.enc.json;
   trust = top.idr-lib.certificateAuthority "etcd-ca" authority;
   # A client workload that only waits, for commands run in it.
   client = {

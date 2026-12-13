@@ -468,7 +468,7 @@ top: {lib, ...}: {
               alpha.succeed(missing + f"[\"{beta_id}/ca\",\"{beta_id}/extra-ca\"]'")
               metrics = alpha.succeed("idr-mesh metrics /run/mesh-test.prom && cat /run/mesh-test.prom")
               assert f'idr_mesh_missing_trust{{workload="app",service="{instances["alpha"]["id"]}"}} 2' in metrics, metrics
-              certificate = beta.succeed("cat ${../../devshell/checks/fixtures/etcd/ca.pem}").strip()
+              certificate = beta.succeed("cat ${../../etcd/checks/fixtures/ca.pem}").strip()
               initial = json.loads(beta.succeed(f"cat {shared}.json"))
               propose(initial["revision"], {"certificates": [certificate]})
               beta.wait_until_succeeds(f"test $(jq '.value.certificates | length' {shared}.json) = 1", timeout=60)
@@ -513,7 +513,7 @@ top: {lib, ...}: {
               # Certificates of a value that the workload no longer trusts, as
               # after it was removed from its configuration while the workload
               # was stopped, are gone when it starts.
-              fixture = "${../../devshell/checks/fixtures/etcd/ca.pem}"
+              fixture = "${../../etcd/checks/fixtures/ca.pem}"
               alpha.succeed(
                   "systemctl stop app.service",
                   f"jq -c --rawfile pem {fixture} '.state.recordTrusted += [{{trustedOwner: \"333333333333\", trustedName: \"removed\", trustedCertificates: [$pem]}}]' {record} > /run/shared.json",

@@ -24,7 +24,7 @@ top: {lib, ...}: {
         imports =
           (with top.self.modules.nixosTest; [base operator ssh-git])
           ++ [
-            (lib.modules.importApply ./fixtures/operator-project.nix {
+            (lib.modules.importApply ../../testing/fixtures/operator-project.nix {
               inherit project machineId;
               extraSetup =
                 ''

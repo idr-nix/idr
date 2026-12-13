@@ -3,7 +3,7 @@ top: {
   flake-parts-lib,
   ...
 }: {
-  imports = [./network/check.nix];
+  imports = [./network/check.nix] ++ top.idr-lib.importModules ./checks top;
 
   flake.modules.nixos.preset = flake-parts-lib.importApply ./nixos-module.nix top;
 

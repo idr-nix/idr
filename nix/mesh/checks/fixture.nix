@@ -16,7 +16,7 @@
   # derived with meshRbac as on a real RBAC host. The passwords in
   # fixtures/etcd-passwords.enc.json are public-test-<user>. beta passes its
   # password as a runtime secret instead, so alpha sets that user's password.
-  etcdFixtures = ../../devshell/checks/fixtures/etcd;
+  etcdFixtures = ../../etcd/checks/fixtures;
   rbac = configs: let
     derived = top.idr-lib.meshRbac "main" (lib.mapAttrs (_: config: {inherit config;}) configs);
   in
@@ -177,7 +177,7 @@ in {
     environment.systemPackages = [pkgs.curl pkgs.etcd pkgs.jq pkgs.nftables pkgs.wireguard-tools];
     systemd.tmpfiles.rules = [
       "d /var/lib/sops-nix 0700 root root -"
-      "C /var/lib/sops-nix/key.txt 0400 root root - ${../../devshell/checks/fixtures/runtime-secrets/key.txt}"
+      "C /var/lib/sops-nix/key.txt 0400 root root - ${../../testing/fixtures/runtime-secrets/key.txt}"
       # Secret references follow idr's secrets: mode 0440, readable by their group.
       "d /run/mesh-test-secrets 0750 root root -"
       "C /run/mesh-test-secrets/psk 0400 root root - ${pkgs.writeText "mesh-test-psk" psk}"

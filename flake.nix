@@ -74,7 +74,7 @@
           end with the process's last line.
 
           Once it does, let the local-vm-serial check read 1,000 lines again
-          in nix/devshell/checks/local-vm-serial.nix, build it, and remove
+          in nix/idr/qemu/checks/local-vm-serial.nix, build it, and remove
           this reminder.
         '';
         lastReviewedAt = 1796632371; # 2026-12-07 UTC

@@ -91,7 +91,7 @@ top: {lib, ...}: {
           beta = {
             idr.network.physical.enable = true;
             idr.mesh.etcd.main.endpoint = lib.mkForce "https://etcd-alpha.example.test:2379";
-            security.pki.certificateFiles = [../../devshell/checks/fixtures/etcd/ca.pem];
+            security.pki.certificateFiles = [../../etcd/checks/fixtures/ca.pem];
           };
         };
       testScript =

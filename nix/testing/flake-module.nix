@@ -5,6 +5,21 @@ top: {lib, ...}: let
     imports = [(lib.modules.importApply path top)];
   };
 in {
+  # Projects import the IDR framework. Its checks belong only to IDR's own flake.
+  imports = lib.concatMap (directory: top.idr-lib.importModules directory top) [
+    ../certs/checks
+    ../idr/deploy/checks
+    ../idr/documentation/checks
+    ../idr/files/checks
+    ../idr/git-hooks/checks
+    ../idr/modules/checks
+    ../idr/packages/checks
+    ../idr/qemu/checks
+    ../idr/roles/checks
+    ../idr/search/checks
+    ../idr/sops/checks
+  ];
+
   flake.modules.nixosTest = {
     base = importTestModule ./base.nix;
     direnv = importTestModule ./direnv.nix;
