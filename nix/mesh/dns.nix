@@ -56,6 +56,7 @@
       }))
     service.links)
   meshServices;
+  prepareZones = "${setupExe} dns-transport prepare-zones";
   balance = zone: ''
     loadbalance weighted ${zone}.weights {
       reload 1s
@@ -287,19 +288,12 @@ in {
       meshServices);
 
     users.groups.${readerGroup} = {};
-    systemd.tmpfiles.rules =
-      [
-        "d /run/nscd 0755 - - -"
-        "d /run/idr-mesh-dns 0750 root ${readerGroup} -"
-        # netd writes each workload's zone below from the peers it installed.
-        "d /run/idr-mesh-dns/zones 0750 root ${readerGroup} -"
-        "d /run/idr-mesh-resolv 0755 root root -"
-      ]
-      ++ lib.concatLists (lib.mapAttrsToList (name: service:
-        # Empty weight files give equal odds until netd publishes the view.
-          map (zone: "f ${zone}.weights 0644 root root -")
-          ([service.zone service.namesZone] ++ map (r: r.zone) (lib.attrValues routed.${name})))
-      services);
+    systemd.tmpfiles.rules = [
+      "d /run/nscd 0755 - - -"
+      "d /run/idr-mesh-dns 0750 root ${readerGroup} -"
+      "d /run/idr-mesh-dns/zones 0750 root ${readerGroup} -"
+      "d /run/idr-mesh-resolv 0755 root root -"
+    ];
     environment.etc =
       {
         "idr-mesh/dns.json".text = builtins.toJSON {
@@ -321,7 +315,7 @@ in {
         idr-mesh-dns-netns = {
           description = "Mesh DNS network namespace";
           after = ["systemd-tmpfiles-setup.service"];
-          restartTriggers = [firewall.server];
+          restartTriggers = [firewall.server corefile];
           # Every workload's DNS link is part of it: a change reconfigures the
           # namespace in place.
           reloadIfChanged = true;
@@ -330,7 +324,11 @@ in {
             Type = "oneshot";
             RemainAfterExit = true;
             ExecStart = "${setupExe} dns-transport create-dns /etc/idr-mesh/dns-server.nft";
-            ExecReload = "${setupExe} dns-transport configure-dns /etc/idr-mesh/dns-server.nft";
+            ExecStartPost = prepareZones;
+            ExecReload = [
+              prepareZones
+              "${setupExe} dns-transport configure-dns /etc/idr-mesh/dns-server.nft"
+            ];
             ExecStopPost = "${setupExe} dns-transport remove-dns";
             RuntimeDirectory = "idr-mesh-dns-netns";
             RuntimeDirectoryMode = "0700";

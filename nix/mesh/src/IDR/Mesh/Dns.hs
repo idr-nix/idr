@@ -2,9 +2,10 @@
 
 -- Each workload's DNS view lists the peers WireGuard has installed for it, by
 -- service ID below mesh, and the names it resolves to them.
-module IDR.Mesh.Dns (writeZone, writeNames, writeRouted, validDnsAddress) where
+module IDR.Mesh.Dns (prepareView, writeZone, writeNames, writeRouted, validDnsAddress) where
 
-import Control.Monad (unless, when)
+import Control.Exception (finally)
+import Control.Monad (forM_, unless, when)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
@@ -12,9 +13,10 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import IDR.Mesh.Common
 import IDR.Mesh.Identity (InstanceName, ServiceId, instanceNameText, lowerHex, serviceIdText)
-import System.Directory (createDirectoryIfMissing)
+import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.FilePath (isAbsolute, takeDirectory)
-import System.Posix.Files (setFileMode)
+import System.IO.Error (catchIOError, isAlreadyExistsError)
+import System.Posix.Files (createLink, setFileMode)
 import Text.Read (readMaybe)
 
 validDnsAddress :: Text -> Bool
@@ -72,19 +74,45 @@ zoneSerial origin content =
       digits <- T.stripSuffix soaSuffix body
       if T.null digits || T.any (\c -> c < '0' || c > '9') digits then Nothing else Just digits
 
+-- Reserve this serial for the empty view. If netd reads a missing file
+-- just before setup creates it, CoreDNS must still see the serial change.
+initialSerial :: Integer
+initialSerial = 1
+
+-- CoreDNS loads every view, even before its workload or router starts.
+-- Link the finished file into place only if netd hasn't published one.
+prepareView :: Text -> FilePath -> FilePath -> [(ServiceId, FilePath)] -> IO ()
+prepareView nameserver zone names routes =
+  forM_ (("mesh.", zone) : (".", names) : [(meshName service, path) | (service, path) <- routes]) $ \(origin, path) -> do
+    prepareDirectory nameserver path
+    seed (path ++ ".weights") ""
+    seed path (TE.encodeUtf8 (renderZone origin nameserver Map.empty Map.empty initialSerial))
+  where
+    seed path contents = do
+      exists <- doesFileExist path
+      unless exists $ do
+        let initial = path ++ ".initial"
+        atomicWriteWithMode 0o644 initial contents
+        (createLink initial path `catchIOError` \e -> unless (isAlreadyExistsError e) (ioError e))
+          `finally` removeIfExists initial
+
 -- Only the DNS readers group can enter the parent of the zone directories, so
 -- the zone itself can be readable by everyone who gets there.
-writeZoneFile :: Text -> Text -> FilePath -> Map Text AddressWeights -> Map Text Text -> IO ()
-writeZoneFile origin nameserver output records aliases = do
+prepareDirectory :: Text -> FilePath -> IO ()
+prepareDirectory nameserver output = do
   unless (validDnsAddress nameserver) $ fail "Mesh DNS nameserver must be a full lowercase IPv6 ULA"
   unless (isAbsolute output) $ fail "Mesh DNS zone path must be absolute"
   createDirectoryIfMissing False (takeDirectory output)
   setFileMode (takeDirectory output) 0o755
+
+writeZoneFile :: Text -> Text -> FilePath -> Map Text AddressWeights -> Map Text Text -> IO ()
+writeZoneFile origin nameserver output records aliases = do
+  prepareDirectory nameserver output
   previous <- readOptionalFile output >>= traverse (either (fail . show) pure . TE.decodeUtf8')
-  serial <- either fail pure $ maybe (Right 1) (zoneSerial origin) previous
+  serial <- either fail pure $ maybe (Right initialSerial) (zoneSerial origin) previous
   let render = renderZone origin nameserver records aliases
       next
-        | previous == Nothing || serial == 4294967295 = 1
+        | serial == 4294967295 = 1
         | otherwise = serial + 1
       weightFile = output ++ ".weights"
       weights = TE.encodeUtf8 (renderWeights records)

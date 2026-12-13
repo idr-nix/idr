@@ -102,7 +102,8 @@ ctl =
 dnsTransport :: Parser (IO ())
 dnsTransport =
   subcommands
-    [ subcommand "create-dns" "Create the shared DNS namespace" $
+    [ subcommand "prepare-zones" "Create missing zone files before CoreDNS reads its views" (pure Server.prepareDns),
+      subcommand "create-dns" "Create the shared DNS namespace" $
         DnsTransport.createDns <$> arg "RULES",
       subcommand "configure-dns" "Configure the DNS namespace and apply its firewall" $
         DnsTransport.configureDns <$> arg "RULES",

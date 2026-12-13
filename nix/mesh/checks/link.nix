@@ -192,6 +192,15 @@ top: {lib, ...}: {
                 assert {ipaddress.ip_address(line.split()[0]) for line in resolved.splitlines()} == {ipaddress.ip_address(backend_address)}, resolved
 
         setup_mesh()
+        with subtest("CoreDNS loads the views of stopped workloads and routes before the gateway starts"):
+            alpha.wait_for_unit("idr-mesh-dns.service")
+            dns = json.loads(alpha.succeed("cat /etc/idr-mesh/dns.json"))
+            gateway = dns["services"]["gateway"]
+            routed = dns["routed"]["app"]["777777777777"]["zone"]
+            for zone in [gateway["zone"], gateway["namesZone"], routed]:
+                alpha.succeed(f"grep -q ' IN SOA ' {zone}", f"test -f {zone}.weights")
+            alpha.fail("journalctl -b -u idr-mesh-dns -o cat | grep 'plugin/file: Failed to open'")
+
         alpha.succeed("systemctl start gateway.service relay.service front.service backend.service")
         beta.succeed("systemctl start edge.service")
         for service in ["gateway", "relay", "front", "backend"]:
@@ -211,6 +220,10 @@ top: {lib, ...}: {
 
         with subtest("linked services reach each other at their local addresses"):
             linked("gateway", "relay")
+            published = alpha.succeed(f"cat {routed}")
+            assert "777777777777.mesh. IN AAAA " in published
+            alpha.succeed("systemctl reload idr-mesh-dns-netns idr-mesh-dns")
+            assert alpha.succeed(f"cat {routed}") == published
             route = alpha.succeed(inside(f"ip -6 route get {gateway_address}", "app")).split()
             assert ipaddress.ip_address(route[route.index("src") + 1]) == ipaddress.ip_address(app_address), route
             # The link carries nothing from other addresses.

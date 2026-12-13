@@ -8,7 +8,7 @@
 -- work on one workload. systemd starts it on demand through its socket, and it
 -- exits once idle or stopped. It never tears anything down on exit, so a
 -- restart is free.
-module IDR.Mesh.Netd.Server (Config (..), serve) where
+module IDR.Mesh.Netd.Server (Config (..), serve, prepareDns) where
 
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Concurrent.STM (TVar, check, modifyTVar', orElse, readTVar, registerDelay, stateTVar)
@@ -617,6 +617,13 @@ instance FromJSON Routed where
 -- Each workload's view, and the zones of the services it reaches through
 -- linked workloads.
 data Dns = Dns {views :: Map String Zone, routed :: Map String (Map ServiceId Routed)}
+
+prepareDns :: IO ()
+prepareDns = do
+  dns <- readDns
+  forM_ (Map.toList (views dns)) $ \(name, z) -> do
+    let routes = Map.findWithDefault Map.empty name (routed dns)
+    Dns.prepareView (serverAddress z) (zone z) (namesZone z) (Map.toList (fmap routedZone routes))
 
 readDns :: IO Dns
 readDns = do
