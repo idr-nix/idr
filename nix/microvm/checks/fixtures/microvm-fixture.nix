@@ -13,7 +13,8 @@
   activation = scenario == "activation";
   offlineDeployment = management || activation;
   pathStorage = builtins.elem scenario ["storage-raw" "storage-qcow2" "storage-block"];
-  suppliedStorage = pathStorage || activation;
+  rbd = scenario == "storage-rbd";
+  suppliedStorage = pathStorage || activation || rbd;
   unusualShare = "/srv/shared space%id";
   mixedStorage = scenario == "storage-mixed";
   blockStorage = scenario == "storage-block" || mixedStorage;
@@ -206,7 +207,7 @@
     activation = top.inputs.deploy-rs.lib.${system}.activate.nixos guest;
   };
 in {
-  imports = with top.self.modules.nixosTest; [nix-store kvm-clock];
+  imports = with top.self.modules.nixosTest; [nix-store kvm-clock] ++ lib.optional rbd (lib.modules.importApply ./rbd.nix top);
   name = "microvm-${scenario}";
   globalTimeout = 15 * 60;
   requiredFeatures.kvm = true;
@@ -238,11 +239,12 @@ in {
     boot.zfs.forceImportRoot = lib.mkIf (!suppliedStorage) false;
     microvm.stateDir = lib.mkIf (scenario == "recreation") "/srv/idr-test-microvms";
     virtualisation = {
-      cores = 16;
-      memorySize =
+      cores = lib.mkForce 16;
+      memorySize = lib.mkForce (
         if scenario == "memory"
         then 4096
-        else 8192;
+        else 8192
+      );
       diskSize = 16 * 1024;
       useNixStoreImage = true;
       emptyDiskImages =
@@ -272,7 +274,7 @@ in {
           {
             system = {
               pool = lib.mkIf (!suppliedStorage) "testpool";
-              path = lib.mkIf suppliedStorage diskPath;
+              path = lib.mkIf (suppliedStorage && !rbd) diskPath;
               format = lib.mkIf suppliedStorage diskFormat;
             };
           }
@@ -451,14 +453,29 @@ in {
       } " + shlex.quote(command)
 
       vm = "microvm@idr-worker.service"
+    ''
+    + lib.optionalString rbd ''
+      start_all()
+      alpha.wait_for_unit("idr-etcd-rbac-main.service")
+      host.wait_until_succeeds("systemctl list-jobs | grep idr-microvm-worker-install")
+      for machine in [alpha, beta]:
+          machine.succeed("systemctl start --no-block ceph.service")
+    ''
+    + lib.optionalString (!rbd) ''
       host.start(allow_reboot=${
         if scenario == "lifecycle" || activation
         then "True"
         else "False"
       })
+    ''
+    + ''
       host.wait_for_unit(vm)
       host.wait_until_succeeds(ssh("systemctl is-active multi-user.target"))
+    ''
+    + lib.optionalString (!rbd) ''
       assert host.succeed("stat -Lc %a ${config.nodes.host.idr.microvm.vms.worker.disks.system.path}").strip() == "600"
+    ''
+    + ''
       assert host.succeed("stat -c %a /run/idr-microvm-worker/private").strip() == "700"
       if "${scenario}" == "deployment":
           host.succeed("test -x /run/wrappers/bin/qemu-bridge-helper && test ! -u /run/wrappers/bin/qemu-bridge-helper")
@@ -470,6 +487,22 @@ in {
     ''
     + lib.optionalString (!offlineDeployment) ''
       host.succeed(ssh("ip -n physical -4 -o addr show | grep -q 10.1.0.2/32"))
+    ''
+    + lib.optionalString rbd ''
+      with subtest("only the mapped device is passed to the hypervisor"):
+          disk = "${config.nodes.host.idr.microvm.vms.worker.disks.system.path}"
+          key = "${config.nodes.host.system.services.idr-microvm-worker-disks.idr.ceph-client.app.keyring.path}"
+          host.succeed(f"test -b {disk}", f"runuser -u microvm -- test -w {disk}")
+          host.fail(f"runuser -u microvm -- test -r {key}")
+          host.succeed(ssh("cat /proc/sys/kernel/random/boot_id > /var/lib/app/value"))
+
+      with subtest("stopping releases the mapping and starting recovers the installed system"):
+          host.succeed(f"systemctl stop {vm}")
+          host.wait_until_succeeds(f"test ! -e {disk} && rbd device list --format json | jq -e 'length == 0'")
+          host.succeed(f"systemctl start {vm}")
+          host.wait_until_succeeds(ssh("systemctl is-active multi-user.target"))
+          assert host.succeed(ssh("cat /var/lib/app/value")).strip() == boot_id
+          host.succeed("journalctl -b -u idr-microvm-worker-install | grep -F 'Preserving existing disk'")
     ''
     + lib.optionalString pathStorage ''
       import json

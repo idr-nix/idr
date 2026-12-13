@@ -28,6 +28,48 @@ top: {
   cfgs = lib.filterAttrs (_: vm: vm.enable) config.idr.microvm.vms;
   allDisks = lib.concatMap (vm: builtins.attrValues vm.disks) (builtins.attrValues cfgs);
   managedZvols = builtins.filter (disk: disk.provisioning == "zvol") allDisks;
+  storageName = name: "idr-microvm-${name}-disks";
+  rbdDisks = vm: lib.filterAttrs (_: disk: disk.rbd != null) vm.disks;
+  rbdVMs = lib.filterAttrs (_: vm: rbdDisks vm != {}) cfgs;
+  storageService = name: vm: let
+    client = vm.cephClient;
+    disks = rbdDisks vm;
+    maps = lib.mapAttrs' (diskName: disk:
+      lib.nameValuePair disk.rbd {
+        perInstanceSize =
+          if disk.sizeMiB != null
+          then "${toString disk.sizeMiB}M"
+          else vm.machine.config.disko.devices.disk.${diskName}.imageSize or (throw "idr.microvm.vms.${name}.disks.${diskName}: set sizeMiB for an RBD disk without a Disko image.");
+      })
+    disks;
+  in
+    lib.nameValuePair (storageName name) {
+      imports = [top.self.modules.service.mesh client.module];
+      idr.mesh.id = client.meshId;
+      idr.ceph-client.${client.name}.rbd = {inherit maps;};
+      # The client checks every mapping in ExecStartPre. Only the devices,
+      # never the client's keyring, are accessible to the VMM.
+      systemd.mainExecStart =
+        "+"
+        + utils.escapeSystemdExecArgs (
+          [(lib.getExe' pkgs.acl "setfacl") "-m" "user:microvm:rw"] ++ map (disk: disk.path) (lib.attrValues disks)
+        );
+      systemd.service = {
+        wantedBy = lib.mkOverride 900 [];
+        unitConfig = {
+          ConditionCredential = "!idr.workspace-id";
+          StopWhenUnneeded = true;
+        };
+        serviceConfig = {
+          DynamicUser = true;
+          Type = "oneshot";
+          RemainAfterExit = true;
+          Restart = "on-failure";
+          # Keep the installer and VM waiting through a failed attachment.
+          RestartMode = "direct";
+        };
+      };
+    };
   storageDatasets = map (disk: disk.dataset) managedZvols;
   storagePaths = map (disk: disk.path) allDisks;
   networkVMs = lib.filterAttrs (_: vm: vm.network.enable) cfgs;
@@ -142,7 +184,8 @@ top: {
   servicesFor = name: vm: let
     inherit (instances.${name}) unitName instanceName serviceName vmUnits provision deployment needsHostKey runtime disks hasManagedZvol;
     unit = "${serviceName}.service";
-    storageDevices = map (disk: "${utils.escapeSystemdPath disk.path}.device") (builtins.filter (disk: disk.provisioning != "zvol" && lib.hasPrefix "/dev/" disk.path) (builtins.attrValues disks));
+    storageServices = optional (rbdVMs ? ${name}) "${storageName name}.service";
+    storageDevices = storageServices ++ map (disk: "${utils.escapeSystemdPath disk.path}.device") (builtins.filter (disk: disk.provisioning != "zvol" && lib.hasPrefix "/dev/" disk.path) (builtins.attrValues disks));
     storageMounts = map (disk: systemdPath disk.path) (builtins.attrValues disks);
     installationDependencies = optional (provision != null) "${unitName}-install.service";
     booted = "${config.microvm.stateDir}/${instanceName}/booted";
@@ -217,7 +260,7 @@ top: {
           after = storageDevices ++ optional hasManagedZvol "zfs.target" ++ optional needsHostKey "sshd-keygen.service";
           requires = storageDevices ++ optional hasManagedZvol "zfs.target" ++ optional needsHostKey "sshd-keygen.service";
           before = [unit];
-          partOf = [unit];
+          partOf = [unit] ++ storageServices;
           restartIfChanged = false;
           unitConfig = {
             ConditionCredential = "!idr.workspace-id";
@@ -239,6 +282,7 @@ top: {
         ${serviceName} = {
           requires = ["install-microvm-${instanceName}.service"] ++ installationDependencies ++ storageDevices;
           after = ["install-microvm-${instanceName}.service"] ++ installationDependencies ++ storageDevices;
+          partOf = storageServices;
           restartIfChanged = vm.deployment.restartOnHypervisorChange;
           unitConfig.RequiresMountsFor = storageMounts;
           serviceConfig = {
@@ -298,7 +342,7 @@ in {
     vms = lib.mkOption {
       description = "Named Cloud Hypervisor VMs with persistent guest-owned boot and storage.";
       type = lib.types.attrsOf (lib.types.submodule (lib.modules.importApply ./options.nix {
-        inherit lib pkgs;
+        inherit lib pkgs storageName;
         hostConfig = config;
       }));
       default = {};
@@ -308,6 +352,7 @@ in {
 
   config = lib.mkMerge [
     {microvm.host.enable = lib.mkDefault (config.microvm.vms != {});}
+    {system.services = lib.mapAttrs' storageService rbdVMs;}
     (lib.optionalAttrs (options.environment ? persistence) {
       environment.persistence = mkIf (config.idr.preset.impermanence.enable or false) {
         ${config.idr.preset.impermanence.persistDir or "/persist"}.directories =
@@ -353,6 +398,10 @@ in {
           inherit (instances.${name}) unitName machine runtime disks guestDisks needsHostKey needsInstallation;
         in
           [
+            {
+              assertion = !(rbdVMs ? ${name}) || (config.idr.mesh.enable or false);
+              message = "${unitName}: RBD disks require the host mesh.";
+            }
             {
               assertion = validName name;
               message = "${unitName}: VM names must use at most 40 letters, digits, underscores or hyphens, starting with a letter or digit.";
@@ -478,8 +527,12 @@ in {
                 message = "${description}: image provisioning requires a file path outside /dev.";
               }
               {
-                assertion = disk.provisioning != "block" || lib.hasPrefix "/dev/" disk.path;
-                message = "${description}: block provisioning requires a block device path under /dev.";
+                assertion = disk.provisioning != "block" || disk.rbd != null || lib.hasPrefix "/dev/" disk.path;
+                message = "${description}: block provisioning requires an RBD map or a block device path under /dev.";
+              }
+              {
+                assertion = disk.rbd == null || (disk.format == "raw" && lib.elem disk.provisioning ["block" "none"]);
+                message = "${description}: RBD requires raw format and block or none provisioning.";
               }
               {
                 assertion = !lib.hasPrefix "/dev/" disk.path || disk.format == "raw";

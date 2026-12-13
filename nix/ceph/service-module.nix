@@ -1786,6 +1786,13 @@ in {
     clients = mkOption {
       type = types.attrsOf (types.submodule ({name, ...}: {
         options = {
+          name = mkOption {
+            type = types.str;
+            readOnly = true;
+            internal = true;
+            default = name;
+            description = "The attribute name under which the client module declares its options.";
+          };
           entity = mkOption {
             type = common.entity;
             default = "client.${name}";

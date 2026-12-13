@@ -150,17 +150,67 @@ services.udev.extraRules = ''
 
 The guest's partition table is written *inside* the selected host partition.
 
-Provisioning defaults to `"zvol"` for the generated ZFS path, `"block"` for other
-`/dev/…` paths, and `"image"` otherwise. Set a disk's `provisioning = "none"` to
-attach it without initialization.
+Provisioning defaults to `"zvol"` for the generated ZFS path, `"block"` for RBD
+and other `/dev/…` paths, and `"image"` otherwise. Set a disk's
+`provisioning = "none"` to attach it without initialization.
 
 For a zvol managed elsewhere, set its `path` and `provisioning = "block"`.
 
-A disk's `sizeMiB` overrides the initial image or managed-zvol size; by default it
-follows that disk's Disko image size. Existing disks keep their capacity.
+For a new image file, RBD image or managed zvol, `sizeMiB` overrides the
+disk's Disko image size. Existing disks keep their capacity.
 
 To replace a disk with a fresh installation, see
 [Recreate a disk](microvm-recovery.md#recreate-a-disk).
+
+#### Boot from Ceph RBD
+
+The host needs the mesh and a kernel that supports
+[Ceph clients](../nix/ceph/README.md#clients). The mesh registry and Ceph
+must be available independently of this guest. In the storage role, give
+the host a client with access to the guest images in an existing RBD pool.
+
+```nix
+system.services.ceph.idr.ceph = {
+  cluster.rbd.rbd.namespaces.guests = {};
+  clients.vms = {
+    meshId = "a1a1a1a1a1a1";
+    psk = {sopsFile = ./vms-psk.enc.json; key = "psk";};
+    key = {sopsFile = ./vms.enc.json; key = "key";};
+    caps = {
+      mon = "profile rbd";
+      osd = "profile rbd pool=rbd namespace=guests, allow rw pool=rbd object_prefix rbd_info";
+    };
+  };
+};
+```
+
+On the host, reference that client and set `rbd` on each disk it supplies.
+
+```nix
+top: {...}: {
+  idr.microvm.vms.worker = {
+    machine = top.self.nixosConfigurations.worker;
+    cephClient =
+      top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph.clients.vms;
+    disks.system.rbd = "rbd/guests/system";
+  };
+}
+```
+
+Each VM's storage service on the host gets a persistent mesh instance name.
+Hosts with the same configuration and fresh state create separate images.
+Guest SSH host keys still come from the guest machine configuration.
+
+The installer and VM wait for exclusive mappings. The guest sees its usual
+virtio disks and needs no Ceph credentials. Stopping the VM detaches the
+images and leaves their data in Ceph. Changes that require remapping disks,
+including rotating the Ceph client key, restart the running VM.
+
+To move `worker`, stop it first and transfer
+`/var/lib/idr-mesh-names/idr-microvm-worker-disks.json` and its adjacent
+`.rbd-*.json` records to the new host before starting it. See
+[one RBD image per instance](../nix/ceph/README.md#one-rbd-image-per-instance)
+for image names and manual retirement.
 
 ### Networking and SSH
 

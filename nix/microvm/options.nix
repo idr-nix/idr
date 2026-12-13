@@ -2,6 +2,7 @@
   lib,
   pkgs,
   hostConfig,
+  storageName,
 }: {
   name,
   config,
@@ -9,6 +10,7 @@
 }: let
   inherit (lib) mkOption types;
   vmName = name;
+  vm = config;
   hex = builtins.hashString "sha256" "idr/microvm/${name}";
   positiveOrHost = types.either types.ints.positive (types.enum ["host"]);
   positiveOrAuto = types.either types.ints.positive (types.enum ["auto"]);
@@ -93,6 +95,15 @@ in {
         description = "Initial guest memory budget; null starts with an empty balloon. Host backing still grows on demand.";
       };
     };
+    cephClient = mkOption {
+      type = types.nullOr (types.addCheck types.raw (client: client ? module && client ? meshId && client ? name));
+      default = null;
+      apply = client:
+        if client == null && lib.any (disk: disk.rbd != null) (lib.attrValues vm.disks)
+        then throw "idr.microvm.vms.${vmName}: RBD disks require cephClient."
+        else client;
+      description = "The storage cluster's idr.ceph.clients.<name> declaration for this VM's RBD disks. The host runs the client on the mesh.";
+    };
     disks = mkOption {
       type = types.attrsOf (types.submodule ({
         name,
@@ -101,8 +112,20 @@ in {
       }: let
         diskName = name;
         disk = config;
+        client = vm.cephClient;
       in {
+        config.path = lib.mkIf (disk.rbd != null) "${hostConfig.system.services.${storageName vmName}.idr.ceph-client.${client.name}.rbd.directory}/${disk.rbd}";
         options = {
+          rbd = mkOption {
+            type = types.nullOr types.nonEmptyStr;
+            default = null;
+            example = "rbd/guests/system";
+            description = ''
+              Per-instance RBD volume as pool/volume or pool/namespace/volume.
+              The host creates it at sizeMiB or the guest Disko image size,
+              maps it exclusively and supplies path.
+            '';
+          };
           path = mkOption {
             type = absolutePath;
             default = "/dev/zvol/${disk.dataset}";
@@ -153,12 +176,14 @@ in {
           provisioning = mkOption {
             type = types.enum ["zvol" "image" "block" "none"];
             default =
-              if disk.path == "/dev/zvol/${disk.dataset}"
+              if disk.rbd != null
+              then "block"
+              else if disk.path == "/dev/zvol/${disk.dataset}"
               then "zvol"
               else if lib.hasPrefix "/dev/" disk.path
               then "block"
               else "image";
-            defaultText = "zvol for the default ZFS path, block for other /dev paths, image otherwise";
+            defaultText = "zvol for the default ZFS path, block for RBD and other /dev paths, image otherwise";
             description = ''
               How to install the corresponding named guest Disko disk. zvol
               manages the configured ZFS volume; image creates or initializes

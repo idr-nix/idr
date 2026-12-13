@@ -67,13 +67,19 @@ guest if the rollback changes its kernel.
 ### Recreate a disk
 
 Choose the disk from `idr.microvm.vms.worker.disks`. **Recreating it erases all
-data on that disk.** Other disks and shared host directories are kept.
+data on that disk unless you select a new volume.** Other disks and shared
+host directories are kept.
 
 Stop the VM and its installation service first:
 
 ```sh
 sudo systemctl stop microvm@idr-worker.service idr-microvm-worker-install.service
 ```
+
+For [Ceph RBD](microvm.md#boot-from-ceph-rbd), choose a fresh volume name,
+for example `idr.microvm.vms.worker.disks.system.rbd = "rbd/guests/system2";`.
+Keep the VM's mesh name and reservation files. The old image stays in Ceph
+until you retire it manually.
 
 For an image file, remove its `path`. For the `data` disk in the
 [storage example](microvm.md#choose-storage):

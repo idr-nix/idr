@@ -8,13 +8,16 @@
   ...
 }: let
   cfg = config.idr.mesh;
-  applyServices = name: service: {
+  applyServices = name: service: let
+    onDemand = config.systemd.services.${name}.unitConfig.StopWhenUnneeded or false;
+  in {
     "idr-mesh-apply@${name}" = {
       overrideStrategy = "asDropin";
       # In a shared namespace any member can start the network. Binding
       # apply to the owner would also start its process and stop key
-      # updates when that process stops.
-      bindsTo = lib.optional (service.joined == {}) "${name}.service";
+      # updates when that process stops. It would also keep an on-demand
+      # owner alive after its last consumer stops.
+      bindsTo = lib.optional (service.joined == {} && !lib.elem onDemand [true "yes" "true" "1" "on"]) "${name}.service";
       wants = service.pskTargets;
       after = service.pskTargets;
       restartTriggers = [service.settingsFile];
