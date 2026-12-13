@@ -88,6 +88,35 @@ change that.
 A workload restarts whenever it stops other than by `systemctl stop`, also when
 a step that its start needs, such as setting up its namespace, failed.
 
+### Network placement for modular services
+
+Set the network namespace for the main unit of an existing service.
+For `join`, use the local mesh workload's systemd unit name without `.service`.
+
+```nix
+system.services = {
+  local.idr.network.placement = "root";
+  uplink.idr.network.placement = "physical";
+  metrics.idr.network.join = "orders";
+};
+```
+
+`physical` selects the namespace with the uplinks. If
+`idr.network.physical.enable = false`, both placements use the root namespace.
+
+Only join services you trust to share ports, DNS and all access granted to
+the mesh address. Configure credentials separately. Sharing changes the
+workload's OTLP and Pyroscope addresses. Use each service's
+[generated telemetry endpoints](../telemetry/README.md#what-the-collector-reaches).
+
+Services restart independently. Restarting the namespace restarts all
+running services in it. To take a workload offline, stop every service
+in its namespace. For [singletons](#a-single-active-instance), follow the
+maintenance procedure on the candidate instead.
+
+Each joined service controls its own [confinement](#workload-details) and
+response to [resolver changes](#internet-access) and [address changes](#named-instances).
+
 ### Names
 
 Resolve domain names to a peer's instances in this workload:
@@ -430,9 +459,13 @@ The connections leave with the host's address; others fail at once. Without
 `destinations`, any address is allowed. The workload resolves names outside the
 mesh with the machine's `idr.mesh.internet.nameservers`, by default
 `networking.nameservers`. Changing the access does not restart the workload. Like
-published ports, it uses a veth to the uplink namespace. For a program that
-reads its resolvers only at start, set `idr.mesh.onResolversChange = "restart";`:
-a deployment that changes them restarts the workload.
+published ports, it uses a veth to the uplink namespace.
+
+Use `idr.mesh.onResolversChange` for the workload or
+`idr.network.onResolversChange` for a joined service.
+Use `"reload"` if the program reads its resolver configuration on reload.
+Use `"restart"` if it reads the file only at startup.
+Keep the default `"none"` if it reads the file on each lookup.
 
 ### Firewall
 
@@ -642,10 +675,10 @@ systemd.services.worker.serviceConfig.ExecStart = "...";
 idr.mesh.keepCapabilities.services.worker = ["CAP_NET_RAW"];
 ```
 
-A workload's units cannot change or leave its network namespace. A program
-that needs namespaces of its own, such as a build sandbox, runs with
-`idr.mesh.confine = false`. The workload's units that run as root can then
-leave the namespace.
+By default, IDR prevents services from creating or changing namespaces.
+If a program needs its own namespaces, set `idr.mesh.confine = false` for
+the workload or `idr.network.confine = false` for a joined service.
+Privileged processes in that service can then leave the network namespace.
 
 With confinement enabled, the mesh takes `CAP_NET_ADMIN`, `CAP_NET_RAW` and
 `CAP_SYS_ADMIN` from every unit of the workload. Use
@@ -707,8 +740,9 @@ still selects ready instances.
 
 The address can change in a running namespace. Store names for peer
 identities. If the program binds or advertises its own address at startup,
-set `idr.mesh.restartOnAddressChange = true;` in the service. The mesh
-then asks systemd to restart the running service on reassignment. List
+set `idr.mesh.restartOnAddressChange = true` for the workload or
+`idr.network.restartOnAddressChange = true` for a joined service.
+The mesh asks systemd to restart the running service on reassignment. List
 any additional units that also read the address at startup in
 `idr.mesh.restartUnitsOnAddressChange`. The first assignment and a renewal of the same
 address leave them running.
@@ -722,7 +756,8 @@ records the winning instance's name in the [shared value](#shared-values)
 
 Set `idr.mesh.singleton.enable = true` on each candidate. Use the same
 cluster, service ID and peers on every machine. The elected machine holds
-an etcd lease and starts the main service and its `idr.mesh.units`. Peers
+an etcd lease and starts the main service, its `idr.mesh.units` and any
+services that [join its namespace](#network-placement-for-modular-services). Peers
 use one IPv6 address ending in `ffff:ffff`. On takeover they learn the new
 owner's endpoint and WireGuard key. Nix modules can read the address from
 `idr.mesh.singleton.address`.

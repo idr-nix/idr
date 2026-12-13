@@ -13,36 +13,8 @@ top: {
   sharedName = types.strMatching "[a-z0-9][a-z0-9-]{0,62}";
   names = lib.concatMap (peer: peer.names) (lib.attrValues cfg.peers);
   inherit (import ../preset/network/ports.nix {inherit lib;}) ports proto publish;
-  # The capabilities that the mesh takes from the units of a workload,
-  # which a unit can keep with keepCapabilities.
-  removedCapabilities = ["CAP_NET_ADMIN" "CAP_NET_RAW" "CAP_SYS_ADMIN"];
+  inherit (import ./workload.nix {inherit lib;}) workload removedCapabilities;
   keptCapabilities = types.listOf (types.enum removedCapabilities);
-  # Where a unit of the workload runs, by the main unit's name, with the
-  # capabilities that it keeps.
-  workload = name: kept: let
-    removed = lib.subtractLists kept removedCapabilities;
-  in {
-    # Wanted, not required: a start that fails for a required unit is never
-    # repeated, while one that fails itself restarts. The start checks these.
-    wants = ["idr-mesh-agent.service" "idr-mesh-apply@${name}.service" "idr-mesh-dns.service" "idr-mesh-netns@${name}.service" "idr-mesh-dns-link@${name}.service" "idr-mesh-publish@${name}.service" "idr-mesh-firewall@${name}.service"];
-    requires = ["systemd-tmpfiles-setup.service"];
-    # A stop or restart of its namespace, as by hand, stops or restarts the
-    # workload too.
-    partOf = ["idr-mesh-netns@${name}.service"];
-    # After the deployment's rules too, when it restarts the workload: only
-    # ordered, as the workload's own firewall unit applies them otherwise.
-    after = ["idr-mesh-netns@${name}.service" "idr-mesh-dns-link@${name}.service" "idr-mesh-publish@${name}.service" "idr-mesh-firewall@${name}.service" "idr-mesh-firewall-refresh.service" "idr-mesh-dns.service" "systemd-tmpfiles-setup.service"];
-    serviceConfig =
-      {
-        NetworkNamespacePath = "/run/idr-mesh-netns/${name}/namespace";
-        InaccessiblePaths = ["/run/nscd"];
-      }
-      // lib.optionalAttrs cfg.confine {
-        CapabilityBoundingSet = lib.mkAfter (lib.optional (removed != []) "~${lib.concatStringsSep " " removed}");
-        NoNewPrivileges = true;
-        RestrictNamespaces = true;
-      };
-  };
 in {
   _class = "service";
   key = toString ./service-module.nix;
@@ -664,7 +636,7 @@ in {
   # The publish link's unit exists whether or not ports are published, so
   # publishing never changes this unit.
   config.systemd.service = {name, ...}: let
-    main = workload name cfg.keepCapabilities.service;
+    main = workload name cfg.confine cfg.keepCapabilities.service;
   in
     lib.recursiveUpdate main {
       wants = main.wants ++ map (unit: "${name}-${unit}.service") cfg.units;
@@ -675,7 +647,7 @@ in {
   config.systemd.services = lib.genAttrs cfg.units (unit: {name, ...}: let
     main = lib.removeSuffix "-${unit}" name;
   in
-    lib.recursiveUpdate (workload main (cfg.keepCapabilities.services.${unit} or [])) {
+    lib.recursiveUpdate (workload main cfg.confine (cfg.keepCapabilities.services.${unit} or [])) {
       unitConfig.StopWhenUnneeded = true;
     });
 }

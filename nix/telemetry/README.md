@@ -78,8 +78,8 @@ the `endpoint` label of its metrics.
 
 - **Pushed** (`format = "otlp"`, the default of logs, metrics and traces): the
   program sends to `otlp.grpc` or `otlp.http`. The machine sets these as
-  `host:port` once the service declares such a signal. In a namespace of the
-  service's own, as a mesh workload's, they are `localhost:4317` and
+  `host:port` once the service declares such a signal. In a private
+  namespace, they are `localhost:4317` and
   `localhost:4318`. Set `otlp.grpcPort` and `otlp.httpPort` where the program
   itself listens on these ports.
 - **Pushed profiles** (`format = "pyroscope"`): the program sends profiles with
@@ -336,8 +336,8 @@ systemctl list-units 'idr-telemetry-*'
   `mutex` and `profile?seconds=14` under `/debug/pprof/`.
 - Programs in the collector's own namespace can connect to each other
   directly. Keep services that need this isolation in separate namespaces.
-- In a namespace that several services share, the root namespace and
-  `physical`, any process there can push as the source. A source there sends
+- In the root namespace, `physical` or a [shared mesh namespace](../mesh/README.md#network-placement-for-modular-services),
+  any process can push as any source in that namespace. Each source sends
   to an address of its own, on ports 1017 and 1018 for OTLP and 1019 for
   profiles, which only root binds. Any process there can also send profiles
   of any size, which the collector holds in memory.

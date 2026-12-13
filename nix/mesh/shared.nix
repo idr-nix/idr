@@ -30,7 +30,11 @@
   # drains while a link is down. Its namespace needs no file: the workload
   # already joins it.
   steps = "/run/idr-mesh-steps";
-  stepFiles = service: ["prepared" "dns-link" "publish" "firewall"] ++ lib.optional service.ipv4Placeholder "ipv4" ++ lib.optional (service.tls.caSecret != null) "tls";
+  stepFiles = service: owner:
+    lib.optional owner "prepared"
+    ++ ["dns-link" "publish" "firewall"]
+    ++ lib.optional service.ipv4Placeholder "ipv4"
+    ++ lib.optional (owner && service.tls.caSecret != null) "tls";
   marked = step: "${pkgs.coreutils}/bin/install -D --mode=0644 /dev/null ${steps}/%i/${step}";
   unmarked = step: "${pkgs.coreutils}/bin/rm --force ${steps}/%i/${step}";
 in {
@@ -49,15 +53,19 @@ in {
       ++ map (name: "d ${steps}/${name} 0755 root root -") (lib.attrNames meshServices);
     systemd.services =
       lib.concatMapAttrs (name: service:
-        lib.genAttrs ([name] ++ map (unit: "${name}-${unit}") service.units) (_: {
-          environment = lib.genAttrs ["SSL_CERT_FILE" "NIX_SSL_CERT_FILE" "REQUESTS_CA_BUNDLE" "NODE_EXTRA_CA_CERTS"] (_: lib.mkDefault bundle);
+        lib.genAttrs service.networkUnits (unit: let
+          # Sharing the network gives no access to the owner's files.
+          owner = !(service.joined ? ${unit});
+          prepare = lib.optional owner "idr-mesh-prepare@${name}.service";
+        in {
+          environment = lib.optionalAttrs owner (lib.genAttrs ["SSL_CERT_FILE" "NIX_SSL_CERT_FILE" "REQUESTS_CA_BUNDLE" "NODE_EXTRA_CA_CERTS"] (_: lib.mkDefault bundle));
           # Each start, also a restart, prepares the files first. A workload
           # stops only when someone stops it: it restarts after every exit, as
           # modular services do, also when a step that it needs failed, and
           # with no limit. It wants those steps: a start that fails for a
           # required unit is never repeated.
-          wants = ["idr-mesh-prepare@${name}.service"];
-          after = ["idr-mesh-prepare@${name}.service"];
+          wants = prepare;
+          after = prepare;
           # A deployment that changes the workload restarts it in one job, so
           # that its namespace stays, with its key, which the peers accept, and
           # its links. Stopped first, the workload would leave the namespace
@@ -67,21 +75,24 @@ in {
           unitConfig.StartLimitIntervalSec = 0;
           serviceConfig = {
             Restart = lib.mkDefault "always";
-            ExecStartPre = lib.mkBefore ["${pkgs.coreutils}/bin/cat ${lib.concatMapStringsSep " " (step: "/run/idr-mesh/steps/${step}") (stepFiles service)}"];
-            BindReadOnlyPaths = [
-              "${directory name service}/values:/run/idr-mesh/shared"
-              # Optional: a reload of a workload started before these existed
-              # must not fail.
-              "-${directory name service}/peers:/run/idr-mesh/peers"
-              "-${directory name service}/host:/run/idr-mesh/host"
-              # Required with leases: a workload that would miss them fails to
-              # start, until netd creates the directory.
-              "${lib.optionalString (service.leases == []) "-"}${directory name service}/leases:/run/idr-mesh/leases"
-              "${directory name service}/certs:/etc/ssl/certs"
-              "${directory name service}/certs:/etc/pki/tls/certs"
-              "-${directory name service}/trust:/run/idr-mesh/trust"
-              "${steps}/${name}:/run/idr-mesh/steps"
-            ];
+            ExecStartPre = lib.mkBefore ["${pkgs.coreutils}/bin/cat ${lib.concatMapStringsSep " " (step: "/run/idr-mesh/steps/${step}") (stepFiles service owner)}"];
+            BindReadOnlyPaths =
+              lib.optionals owner [
+                "${directory name service}/values:/run/idr-mesh/shared"
+                # Optional: a reload of a workload started before these existed
+                # must not fail.
+                "-${directory name service}/peers:/run/idr-mesh/peers"
+                "-${directory name service}/host:/run/idr-mesh/host"
+                # Required with leases: a workload that would miss them fails to
+                # start, until netd creates the directory.
+                "${lib.optionalString (service.leases == []) "-"}${directory name service}/leases:/run/idr-mesh/leases"
+                "${directory name service}/certs:/etc/ssl/certs"
+                "${directory name service}/certs:/etc/pki/tls/certs"
+                "-${directory name service}/trust:/run/idr-mesh/trust"
+              ]
+              ++ [
+                "${steps}/${name}:/run/idr-mesh/steps"
+              ];
           };
         }))
       meshServices

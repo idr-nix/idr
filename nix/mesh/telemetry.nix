@@ -117,15 +117,14 @@ in {
           };
         };
         helperUnits = lib.mapAttrs (name: _: workloadUnits name) meshServices;
-        # A workload's namespace is its own.
-        namespaces = lib.mapAttrs' (name: _:
+        namespaces = lib.mapAttrs' (name: service:
           lib.nameValuePair (namespace name) {
             unit = "idr-mesh-netns@${name}.service";
-            private = true;
+            private = service.joined == {};
           })
         meshServices;
         unitNamespaces = lib.concatMapAttrs (name: service:
-          lib.genAttrs (map (unit: "${unit}.service") ([name] ++ map (unit: "${name}-${unit}") service.units)) (_: namespace name))
+          lib.genAttrs (map (unit: "${unit}.service") service.networkUnits) (_: namespace name))
         meshServices;
       };
 

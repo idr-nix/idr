@@ -40,7 +40,7 @@
   # Workloads with the placeholder address, which a unit of their own adds
   # before any of their units start, apart from their environments.
   placeholders = lib.filterAttrs (_: service: service.ipv4Placeholder) meshServices;
-  units = name: [name] ++ map (unit: "${name}-${unit}") meshServices.${name}.units;
+  units = name: meshServices.${name}.networkUnits;
   namespaceServices = lib.mapAttrs' (name: service:
     lib.nameValuePair "idr-mesh-netns@${name}" {
       overrideStrategy = "asDropin";

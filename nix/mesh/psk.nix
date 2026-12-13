@@ -11,6 +11,10 @@
   applyServices = name: service: {
     "idr-mesh-apply@${name}" = {
       overrideStrategy = "asDropin";
+      # In a shared namespace any member can start the network. Binding
+      # apply to the owner would also start its process and stop key
+      # updates when that process stops.
+      bindsTo = lib.optional (service.joined == {}) "${name}.service";
       wants = service.pskTargets;
       after = service.pskTargets;
       restartTriggers = [service.settingsFile];
@@ -50,7 +54,6 @@ in {
         // {
           "idr-mesh-apply@" = {
             description = "Apply mesh secrets and declarations for %i";
-            bindsTo = ["%i.service"];
             requires = ["idr-mesh-netns@%i.service"];
             after = ["idr-mesh-netns@%i.service"];
             unitConfig = {

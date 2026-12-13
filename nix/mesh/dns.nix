@@ -11,8 +11,8 @@
 }: let
   cfg = config.idr.mesh;
   readerGroup = "idr-mesh-dns-readers";
-  # A workload's units: its main unit and further ones.
-  units = name: [name] ++ map (unit: "${name}-${unit}") meshServices.${name}.units;
+  units = name: meshServices.${name}.networkUnits;
+  resolverAction = name: unit: meshServices.${name}.joined.${unit}.onResolversChange or meshServices.${name}.onResolversChange;
   userNss = pkgs.linkFarm "idr-mesh-user-nss" [
     {
       name = "libnss_systemd.so.2";
@@ -196,7 +196,6 @@
     };
   };
   dnsServices = name: service: let
-    onChange = meshServices.${name}.onResolversChange;
     namespace = "idr-mesh-netns@${name}.service";
     state = "/run/idr-mesh-dns-link/${name}/state.json";
     createLink = utils.escapeSystemdExecArgs [setupExe "dns-transport" "create-link" "--" name inventory state];
@@ -206,7 +205,9 @@
       services.${name} = profiles.${name};
     });
   in
-    lib.genAttrs (units name) (_: {
+    lib.genAttrs (units name) (unit: let
+      onChange = resolverAction name unit;
+    in {
       environment.LD_LIBRARY_PATH = lib.mkDefault "${userNss}";
       wants = ["idr-mesh-resolv@${name}.service"];
       after = ["idr-mesh-resolv@${name}.service"];
@@ -277,11 +278,11 @@ in {
           serviceConfig = config.systemd.services.${unit}.serviceConfig;
         in {
           assertion =
-            service.onResolversChange
+            resolverAction name unit
             != "reload"
             || toString (serviceConfig.ExecReload or "") != ""
             || (serviceConfig.Type or "") == "notify-reload";
-          message = "idr.mesh.onResolversChange of ${name} is reload, but its unit ${unit} has no reload command: give it one, or set onResolversChange to restart.";
+          message = "Resolver changes should reload ${unit}, but it has no reload command: give it one, or set onResolversChange to restart.";
         }) (units name))
       meshServices);
 

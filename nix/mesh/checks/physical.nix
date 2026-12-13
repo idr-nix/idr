@@ -74,6 +74,11 @@ top: {lib, ...}: {
         };
         idr.network.physical.enable = true;
         services.openssh.enable = true;
+        system.services.probe = {
+          idr.network = lib.mkDefault {join = "app";};
+          process.argv = ["${pkgs.coreutils}/bin/sleep" "infinity"];
+          systemd.service.serviceConfig.DynamicUser = true;
+        };
         system.services.app.idr.mesh.publish = [
           {
             proto = "tcp";
@@ -110,6 +115,7 @@ top: {lib, ...}: {
           ];
         };
         specialisation.drainLast.configuration = {
+          system.services.probe.idr.network.placement = "root";
           system.services.app.idr.mesh.publish = lib.mkForce [];
           idr.network.physical.rootLink = {
             enable = true;
@@ -126,6 +132,7 @@ top: {lib, ...}: {
           };
         };
         specialisation.migration.configuration = {
+          system.services.probe.idr.network.placement = "physical";
           systemd.network.networks."90-unused".matchConfig.Name = "unused";
           idr.network.physical.rootLink = {
             enable = true;
@@ -184,6 +191,12 @@ top: {lib, ...}: {
         meshFixture.script
         + ''
           setup_mesh()
+
+          def check_probe(namespace):
+              beta.wait_for_unit("probe.service")
+              beta.succeed(f'test /proc/$(systemctl show -p MainPID --value probe)/ns/net -ef {namespace}')
+
+          check_probe("/run/idr-mesh-netns/app/namespace")
           beta.succeed("test -e /run/initrd-uplink-ready", "ip -n physical addr show uplink0 | grep 192.168.1.2")
           assert beta.succeed("stat -c '%a:%U' /run/idr-physical").strip() == "700:root"
           beta.fail("ip link show eth1", "ip -4 route get 1.1.1.1", "ip -6 route get 2606:4700:4700::1111")
@@ -282,6 +295,8 @@ top: {lib, ...}: {
               beta.succeed(f"echo {port} | ${pkgs.socat}/bin/socat -u - UNIX-SENDTO:/run/test-udp-{sender}")
               return int(alpha.wait_until_succeeds(f"cat /run/peer-{port}-source", timeout=10))
           beta.succeed("/run/booted-system/specialisation/migration/bin/switch-to-configuration test")
+          check_probe("/run/netns/physical")
+          beta.wait_until_succeeds(inside("getent ahostsv4 physical.test | grep 192.168.1.1", "probe"))
           assert alpha.wait_until_succeeds(fetch(8083)).strip() == "root"
           assert public_source("root", 60006) == 8086
           assert public_source("mesh", 60007) != 8086
@@ -315,6 +330,11 @@ top: {lib, ...}: {
           ''}")
           alpha.wait_until_succeeds("test -e /run/draining")
           beta.succeed("/run/booted-system/specialisation/ingressOnly/bin/switch-to-configuration test")
+          check_probe("/run/idr-mesh-netns/app/namespace")
+          beta.wait_until_succeeds(request("alpha", "probe"))
+          beta.succeed(inside("curl -gfsS http://[::1]:8080/", "probe"))
+          beta.succeed("systemctl restart probe")
+          beta.succeed(request("alpha", "probe"))
           beta.fail("ip route get 192.168.1.1 ipproto tcp", "ping -c1 -W1 192.168.1.1")
           beta.succeed('test -z "$(ip -4 route show default)"')
           assert udp(60006) == "mesh-packet"
@@ -331,6 +351,8 @@ top: {lib, ...}: {
           # The TCP echo stream must keep its veth until it drains.
           beta.succeed("systemd-run --unit=root-destination ${lib.getExe pkgs.busybox} httpd -f -p [::]:8080 -h ${pkgs.writeTextDir "index.html" "root"}")
           beta.succeed("/run/booted-system/specialisation/drainLast/bin/switch-to-configuration test")
+          check_probe("/proc/1/ns/net")
+          beta.fail(inside("ip link show idr-mesh", "probe"))
           assert alpha.succeed(fetch(8080)).strip() == "root"
           assert udp() == "root-packet"
           alpha.succeed("touch /run/end-continuity")
@@ -344,6 +366,16 @@ top: {lib, ...}: {
           alpha.fail(fetch(8083))
           alpha.succeed(fetch(8080), request("beta"))
           assert beta.succeed("systemctl show -p InvocationID --value app") == pid
+
+          # The network stays up while another service still uses it.
+          check_probe("/run/idr-mesh-netns/app/namespace")
+          beta.succeed("systemctl stop app", request("alpha", "probe"))
+          beta.succeed("systemctl stop probe")
+          beta.wait_until_fails("test -e /run/idr-mesh-netns/app/namespace")
+          beta.succeed("systemctl start probe")
+          check_probe("/run/idr-mesh-netns/app/namespace")
+          beta.wait_until_succeeds(request("alpha", "probe"))
+          beta.fail("systemctl is-active app")
         '';
     });
   };

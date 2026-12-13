@@ -48,7 +48,12 @@ top: {
   };
   # Modular services can own subservices. Use their systemd unit names as
   # inventory keys, including when a subservice has the empty name.
-  collect = name: service:
+  collect = select: name: service:
+    select name service
+    // lib.concatMapAttrs (child: collect select (top.idr-lib.serviceUnitName name child)) service.services;
+  collectAll = select: lib.concatMapAttrs (collect select) config.system.services;
+  network = import ./network.nix {inherit lib config collectAll declaredServices;};
+  declaredServices = collectAll (name: service:
     lib.optionalAttrs ((service.idr or {}) ? mesh) {
       ${name} = {
         dataDir = service.idr.dataDirs.default.path or null;
@@ -56,13 +61,11 @@ top: {
         inherit (service.idr.mesh) id instanceName initialInstance restartOnAddressChange restartUnitsOnAddressChange etcd peers publish internet onResolversChange firewall nftables shared reloadOnShared ipv4Placeholder units weight leases tls declarations healthChecks healthChecked rolling;
         singleton = service.idr.mesh.singleton or {enable = false;};
       };
-    }
-    // lib.concatMapAttrs (child: collect (lib.concatStringsSep "-" (lib.filter (part: part != "") [name child]))) service.services;
+    });
   prefixOf = cluster:
     if cluster != null && cfg.etcd ? ${cluster}
     then cfg.etcd.${cluster}.ipv6Prefix
     else null;
-  declaredServices = lib.concatMapAttrs collect config.system.services;
   clusterOf = service:
     if service.etcd != null
     then service.etcd
@@ -81,6 +84,7 @@ top: {
     options,
     ...
   }: {
+    options.idr.network = network.option;
     options.services = mkOption {
       type = types.attrsOf (types.submoduleWith {
         class = "service";
@@ -97,6 +101,8 @@ top: {
   # this machine, `links`.
   meshServices = lib.mapAttrs (name: declared: let
     cluster = clusterOf declared;
+    joined = network.joined.${name} or {};
+    networkUnits = [name] ++ map (unit: "${name}-${unit}") declared.units ++ lib.attrNames joined;
     peerCluster = peer:
       if peer.etcd != null
       then peer.etcd
@@ -116,7 +122,7 @@ top: {
   in
     declared
     // {
-      inherit cluster peers links;
+      inherit cluster peers links joined networkUnits;
       nameFile =
         if !lib.isAttrs declared.instanceName
         then null
@@ -124,7 +130,7 @@ top: {
       singleton =
         declared.singleton
         // {
-          units = lib.unique ([name] ++ map (unit: "${name}-${unit}") declared.units ++ (declared.singleton.units or []));
+          units = lib.unique (networkUnits ++ (declared.singleton.units or []));
         };
       ipv6Prefix = prefixOf cluster;
       settingsFile = pkgs.writeText "idr-mesh-settings.json" (builtins.toJSON {
@@ -151,6 +157,7 @@ in {
 
   imports = with lib.modules; [
     ../preset/network/physical.nix
+    network.module
     (importApply ./singleton.nix {inherit setupExe meshServices;})
     (importApply ./health.nix {inherit meshExe;})
     (importApply ./netd.nix {inherit meshExe;})
@@ -313,7 +320,7 @@ in {
     environment.etc."idr-mesh/services.json".text = builtins.toJSON {
       services = lib.mapAttrs (name: service: {
         inherit (service) id ipv6Prefix initialInstance;
-        restartOnAddressChange = lib.optional service.restartOnAddressChange name ++ map (unit: "${name}-${unit}") service.restartUnitsOnAddressChange;
+        restartOnAddressChange = lib.optional service.restartOnAddressChange name ++ map (unit: "${name}-${unit}") service.restartUnitsOnAddressChange ++ lib.attrNames (lib.filterAttrs (_: member: member.restartOnAddressChange) service.joined);
         instanceName =
           if service.nameFile == null
           then service.instanceName
