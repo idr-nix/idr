@@ -17,9 +17,8 @@
     initial-cluster-token = instance.clusterToken;
     initial-cluster-state = instance.initialClusterState;
   };
-in {
-  inherit render;
   options = {
+    package = lib.mkPackageOption pkgs "etcd" {};
     autoCompactionRetention = mkOption {
       type = types.str;
       default = "24h";
@@ -57,6 +56,18 @@ in {
       default = "new";
       description = "Whether an uninitialized member bootstraps a new cluster or joins an existing one.";
     };
+  };
+in {
+  inherit render options;
+  # The service option reference loads both kinds of member together.
+  serviceOptions = {
+    key = toString ./member.nix;
+    options.idr.etcd =
+      options
+      // {
+        # Explicit mesh membership needs an explicit bootstrap decision.
+        initialClusterState = removeAttrs options.initialClusterState ["default"];
+      };
   };
 
   service = {

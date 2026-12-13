@@ -106,7 +106,7 @@ top: {lib, ...}: {
             }
           ];
           idr.mesh.publicAddresses = lib.mkForce ["192.168.1.1" "2001:db8:1::1"];
-          idr.mesh.internet.nameservers = ["192.168.1.3"];
+          idr.network.dns.nameservers = ["192.168.1.3"];
           system.services = lib.mapAttrs' (name: site:
             lib.nameValuePair site.work {
               imports =
@@ -121,10 +121,7 @@ top: {lib, ...}: {
               };
               # Give the application a working default route and an allowed
               # public port so tunnel-down checks exercise a real fallback.
-              idr.mesh.internet = {
-                enable = true;
-                allow = rule permitted;
-              };
+              idr.network.links.physical.routes = top.idr-lib.uplinkRoutes (rule permitted);
             })
           sites;
         };
@@ -169,6 +166,7 @@ top: {lib, ...}: {
                   {
                     ${site.workId} = {
                       filterPorts = name == "site4";
+                      remoteSubnets = lib.mkIf (name == "site4") ["10.45.0.5/32" "fd42:45::5/128"];
                       addresses = site.workload;
                       inbound = rule permitted;
                       outbound = rule permitted;

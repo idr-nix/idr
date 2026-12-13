@@ -64,8 +64,8 @@ top: {lib, ...}: {
           }
         ];
         cacheAccess = extra: {
-          enable = true;
-          allow =
+          dns.upstream = "physical";
+          links.physical.routes = top.idr-lib.uplinkRoutes (
             grpcFixture.cache.access
             ++ [
               {
@@ -74,7 +74,8 @@ top: {lib, ...}: {
                 destinations = [hosts.alpha];
               }
             ]
-            ++ extra;
+            ++ extra
+          );
         };
         # A gateway of the farm, on alpha and on delta, each with clients of
         # its own kind at a listener of the farm's own; clients with tokens
@@ -112,20 +113,20 @@ top: {lib, ...}: {
         # A tunnelled builder of gamma.
         tunnelled = id: certificate: {config, ...}: {
           imports = [top.self.modules.service.nix-grpc-store];
+          idr.network = cacheAccess [
+            {
+              proto = "tcp";
+              port = 9443;
+              destinations = [hosts.alpha hosts.delta];
+            }
+            {
+              proto = "tcp";
+              port = 50053;
+              destinations = [hosts.alpha hosts.delta];
+            }
+          ];
           idr.mesh = {
             inherit id;
-            internet = cacheAccess [
-              {
-                proto = "tcp";
-                port = 9443;
-                destinations = [hosts.alpha hosts.delta];
-              }
-              {
-                proto = "tcp";
-                port = 50053;
-                destinations = [hosts.alpha hosts.delta];
-              }
-            ];
           };
           idr.nix-grpc-store = {
             roles = ["builder"];
@@ -149,14 +150,14 @@ top: {lib, ...}: {
       in {
         imports = [(lib.modules.importApply ./fixture.nix {inherit top;})];
         name = "nix-grpc-store-tunnel";
-        # The nodes and builders reach the cache through idr.mesh.internet, by
+        # The nodes and builders reach the cache through the uplink, by
         # the addresses of /etc/hosts, which a workload reads first. The node
         # on beta could not reach the fixture's name server there: the check
         # names alpha, where none answers, so that other names fail at once.
         defaults = {
           networking.hosts.${hosts.alpha} = ["niks3.test" "cache.test" "s3.test"];
           networking.nameservers = lib.mkForce [];
-          idr.mesh.internet.nameservers = lib.mkForce [hosts.alpha];
+          idr.network.dns.nameservers = lib.mkForce [hosts.alpha];
         };
 
         nodes.alpha = {
@@ -184,10 +185,10 @@ top: {lib, ...}: {
           system.services.node = {config, ...}: {
             imports = [top.self.modules.service.nix-grpc-store];
             idr.secrets.node-ca = secret "public-test-node-ca-passphrase";
+            idr.network = cacheAccess [];
             idr.mesh = {
               id = nodeId;
               tls.caSecret = config.idr.secrets.node-ca;
-              internet = cacheAccess [];
             };
             idr.envoy.gateways.farm = {
               id = gatewayId;
@@ -229,9 +230,9 @@ top: {lib, ...}: {
             };
             named-builds = {
               imports = [top.self.modules.service.nix-daemon];
+              idr.network = cacheAccess [];
               idr.mesh = {
                 id = "eeeeeeeeeeee";
-                internet = cacheAccess [];
               };
               idr.nix-daemon.root = "/srv/named-builds";
               idr.nix-daemon.settings.system-features = ["named"];

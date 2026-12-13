@@ -892,9 +892,9 @@ in {
       })
     ];
 
+    idr.network.restartOnAddressChange = lib.mkDefault replicated;
+    idr.network.restartUnitsOnAddressChange = lib.optional (sentinel && !arbiter) "sentinel";
     idr.mesh = {
-      restartOnAddressChange = lib.mkDefault replicated;
-      restartUnitsOnAddressChange = lib.optional (sentinel && !arbiter) "sentinel";
       shared = lib.optional automatic placement;
       leases = lib.optional rebalance "valkey-rebalance";
       # A new shard changes no running member's assignment.

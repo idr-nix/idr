@@ -712,35 +712,36 @@ in {
     };
 
     idr.mesh = {
-      nftables.tables.coturn_private = lib.mkIf (cfg.privateAddresses != []) {content = privateFirewall;};
       # Every peer may use the gateway over the mesh, as a client.
       firewall.input = lib.concatMapStrings (entry: "meta l4proto ${entry.proto} ct original proto-dst ${toString entry.port} accept\n") listenerEntries;
       # Those that relays reach also send to the relay ports.
       peers = lib.genAttrs cfg.relayTo (_: {inbound = relayEntries;});
-      publish =
+    };
+    idr.network = {
+      nftables.tables.coturn_private = lib.mkIf (cfg.privateAddresses != []) {content = privateFirewall;};
+      links.physical.publish =
         lib.optionals cfg.public.enable (map (entry: entry // {inherit (cfg.public) sources;}) listenerEntries)
         ++ lib.optionals (cfg.relay == "internet") relayEntries;
       # Relays send to any port that peers use, from 1024 up. A mesh-mode gateway
       # with public listeners sends UDP to its clients' ports, when it sends
       # first after a silence that outlasted the flow; its relays are on the
       # mesh.
-      internet = lib.mkIf (cfg.relay == "internet" || cfg.public.enable) {
-        enable = true;
-        allow =
-          map (entry:
-            entry
-            // {
-              port = {
-                from = 1024;
-                to = 65535;
-              };
-            })
-          (
-            if cfg.relay == "internet"
-            then lib.unique (map (entry: {inherit (entry) proto;}) relayEntries ++ lib.optional (cfg.public.enable && (listeners.udp != null || listeners.dtls != null)) {proto = "udp";})
-            else [{proto = "udp";}]
-          );
-      };
+      dns.upstream = lib.mkIf (cfg.relay == "internet" || cfg.public.enable) "physical";
+      links.physical.routes = lib.mkIf (cfg.relay == "internet" || cfg.public.enable) (top.idr-lib.uplinkRoutes (
+        map (entry:
+          entry
+          // {
+            port = {
+              from = 1024;
+              to = 65535;
+            };
+          })
+        (
+          if cfg.relay == "internet"
+          then lib.unique (map (entry: {inherit (entry) proto;}) relayEntries ++ lib.optional (cfg.public.enable && (listeners.udp != null || listeners.dtls != null)) {proto = "udp";})
+          else [{proto = "udp";}]
+        )
+      ));
     };
 
     idr.telemetry.metrics.coturn = {

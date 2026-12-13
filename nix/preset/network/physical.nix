@@ -42,7 +42,7 @@
     pkgs.writeText "idr-physical-netdevs.json" (builtins.toJSON
       (lib.mapAttrsToList (unit: _: {inherit (networkd.netdevs.${unit}.netdevConfig) Name Kind;}) moved));
   # A .network with a broad match (including DHCP defaults) must leave the
-  # mesh and root publish links to their owners.
+  # IDR links to the namespace manager.
   unmanaged = {
     matchConfig.Name = "idrp* idr-root idr-physical";
     linkConfig.Unmanaged = true;
@@ -50,7 +50,6 @@
   ip = lib.getExe' pkgs.iproute2 "ip";
   firewallUnit = "idr-physical-firewall.service";
   ssh = config.services.openssh;
-  rootGateway4 = "10.202.0.0";
   wireless = config.networking.wireless;
   autoSupplicant = wireless.enable && wireless.interfaces == [] && wireless.autoDetectInterfaces;
   moveUplink = pkgs.writeShellScript "idr-physical-uplink" ''
@@ -112,12 +111,12 @@
     done
   '';
 in {
-  imports = [./exporters.nix ./firewall.nix (lib.modules.importApply ./root-link.nix {inherit rootGateway4;})];
+  imports = [./exporters.nix ./firewall.nix];
   options.idr.network.physical = {
     enable = lib.mkOption {
       type = lib.types.bool;
-      default = !config.boot.isContainer && ((config.idr.preset.base.enable or false) || (config.idr.mesh.enable or false));
-      defaultText = lib.literalMD "enabled on machines using the base preset or mesh";
+      default = (config.idr.network.enable or true) && !config.boot.isContainer && ((config.idr.preset.base.enable or false) || (config.idr.mesh.enable or false));
+      defaultText = lib.literalMD "enabled with IDR networking on machines using the base preset or mesh";
       description = "Move hardware network interfaces into the physical namespace after initrd.";
     };
     liveMigration = lib.mkEnableOption "a one-time live handoff of existing hardware uplinks and running mesh tunnels into physical";
@@ -253,6 +252,10 @@ in {
           ENV{.IDR_IFNAME}="$name"
           ENV{.IDR_IFNAME}==${builtins.toJSON (lib.concatStringsSep "|" cfg.excludedInterfaces)}, GOTO="idr_physical_end"
         ''}
+        ${lib.concatMapStrings (d:
+          lib.optionalString (d.match.macAddress != null) ''
+            ATTR{address}=="${lib.toLower d.match.macAddress}", GOTO="idr_physical_end"
+          '') (lib.attrValues (config.idr.network.interfaces or {}))}
         TEST!="device", ENV{DEVTYPE}!="wlan", GOTO="idr_physical_end"
         ENV{ID_NET_MANAGED_BY}="io.idr.Physical", TAG+="systemd", ENV{SYSTEMD_WANTS}+="idr-physical-uplink@$name.service"
         LABEL="idr_physical_end"
@@ -270,14 +273,15 @@ in {
       systemd.services.wpa_supplicant = lib.mkIf autoSupplicant (units.service {});
       # The second resolver reads DNS learned by physical networkd (including
       # DHCP and RA) and exposes its own NSS socket and loopback stub.
-      systemd.services.idr-physical-resolved = lib.mkIf config.services.resolved.enable (units.service {
+      systemd.services.idr-physical-resolved = lib.mkIf config.services.resolved.enable (units.withHosts {
         description = "DNS for the physical network";
         wantedBy = ["multi-user.target"];
         wants = ["idr-physical-networkd.service"];
         after = ["idr-physical-networkd.service"];
+        # Keep the physical resolver off the host's system bus.
         environment.DBUS_SYSTEM_BUS_ADDRESS = "unix:path=/run/systemd/resolve/bus";
         serviceConfig = {
-          Type = "notify";
+          Type = "notify-reload";
           User = "systemd-resolve";
           ExecStart = "${config.systemd.package}/lib/systemd/systemd-resolved";
           AmbientCapabilities = ["CAP_NET_RAW" "CAP_NET_BIND_SERVICE" "CAP_SETPCAP"];
@@ -286,7 +290,6 @@ in {
           BindPaths = ["/run/idr-physical/resolve:/run/systemd/resolve"];
           BindReadOnlyPaths = [
             "/run/idr-physical/netif:/run/systemd/netif"
-            "${pkgs.writeText "physical-resolved.conf" (config.environment.etc."systemd/resolved.conf".text + "\n[Resolve]\nDNSStubListenerExtra=${rootGateway4}\n")}:/etc/systemd/resolved.conf"
           ];
           Restart = "on-failure";
         };

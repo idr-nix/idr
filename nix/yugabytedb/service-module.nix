@@ -667,9 +667,9 @@ in {
     idr.secrets-restarts = map (secret: secret.restartTarget) flagSecrets;
     idr.secrets-restarts-units.reconcile = lib.mapAttrsToList (_: role: role.password.restartTarget) passwordRoles;
 
+    idr.network.restartOnAddressChange = lib.mkDefault true;
     idr.mesh = {
       instanceName = lib.mkDefault {generate = true;};
-      restartOnAddressChange = lib.mkDefault true;
       shared = ["yb-masters"];
       rolling.enable = lib.mkDefault true;
       units = ["master" "reconcile"] ++ lib.optional collecting "metrics" ++ lib.optional backups "backup";

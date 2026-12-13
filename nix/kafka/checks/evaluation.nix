@@ -201,7 +201,7 @@ top: {lib, ...}: {
     assert refuses mixed "assigns node IDs automatically";
     assert failed beta == [];
     assert failed (client clientId 19092) == [];
-    assert (mesh single).peers == {} && (mesh single).publish == [];
+    assert (mesh single).peers == {} && (service single).idr.network.published == [];
     assert !(mesh single).rolling.enable;
     assert (settings single)."default.replication.factor" == 1 && (settings single)."min.insync.replicas" == 1;
     assert (mesh alpha).rolling.enable;

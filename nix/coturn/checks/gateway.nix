@@ -69,7 +69,7 @@ top: {lib, ...}: {
           networking.firewall.filterForward = true;
           # Internet access from the mesh needs a name server, which nothing
           # asks here.
-          idr.mesh.internet.nameservers = ["192.168.1.1"];
+          idr.network.dns.nameservers = ["192.168.1.1"];
           system.services.turn = {config, ...}: {
             imports = [top.self.modules.service.coturn];
             idr.secrets.turn-dh.path = "/run/turn-dh/parameters.pem";

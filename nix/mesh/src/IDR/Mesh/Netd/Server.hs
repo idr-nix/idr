@@ -417,7 +417,10 @@ assign ns ident = do
     -- recovery without waiting for a service that needs this registration.
     when (isJust previous && not (null units)) $
       liftIO (callChild "systemctl" (["--no-block", "try-restart", "--"] ++ map (++ ".service") units))
-    liftIO (atomicWritePrivate (instanceFile ns) (encodeState instanceVersion current))
+    liftIO $ do
+      atomicWritePrivate (instanceFile ns) (encodeState instanceVersion current)
+      live <- readStatus (NS.serviceName ns)
+      forM_ live $ \status -> writeStatus ns status {addressed = Just current}
 
 address :: (Server es) => NS.Workload -> Settings -> InstanceId -> Eff es ()
 address ns configured ident =
@@ -588,6 +591,7 @@ writeRouted dns ns forwarding installed members =
 publish :: NS.Workload -> Apply.Outcome -> IO ()
 publish ns outcome = do
   reports <- readReports ns
+  assigned <- readSaved instanceVersion (instanceFile ns)
   writeStatus ns $
     Status
       (Apply.publicKey outcome)
@@ -595,6 +599,7 @@ publish ns outcome = do
       (Apply.adverts outcome)
       (Apply.switchAt outcome)
       (Just reports)
+      assigned
 
 -- An unreadable status is replaced.
 writeStatus :: NS.Workload -> Status -> IO ()

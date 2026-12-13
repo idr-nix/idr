@@ -277,10 +277,10 @@ desiredState scope inbound failing s =
 defaultMaxInstances :: Int
 defaultMaxInstances = 4096
 
--- Prefer instances accepting new work, retaining the old stable ordering
--- among equals. An instance that loses its place while draining keeps its
--- tunnel, so that work it accepted can still reach it. Bound the total
--- transport peers to twice the limit.
+-- A registration that does not declare us cannot carry any traffic.
+-- Prefer mutual peers and then those accepting new work. Keep an extra
+-- tunnel for an instance that loses its place while draining, up to
+-- twice the configured limit.
 usedPeers :: Scope -> Snapshot -> [Peer]
 usedPeers scope s = concatMap keep (Map.toList (Map.fromListWith (++) [(peerServiceId p, [p]) | p <- snapPeers s]))
   where
@@ -290,10 +290,10 @@ usedPeers scope s = concatMap keep (Map.toList (Map.fromListWith (++) [(peerServ
         -- Only one instance per ID, even across a machine restore.
         instances = Map.elems (Map.fromListWith better [(peerInstanceId p, p) | p <- ps])
         better a b = if order a <= order b then a else b
-        order p = (not (serving p), not (peerPresent p), older p)
+        order p = (not (accepts scope p), not (serving p), not (peerPresent p), older p)
         older p = (peerRevision p, peerSlot p)
         serving = R.eligible . peerReadiness
-        (chosen, rest) = splitAt limit (sortOn (\p -> (not (serving p), older p)) instances)
+        (chosen, rest) = splitAt limit (sortOn order instances)
         extra = take limit [p | p <- rest, R.state (peerReadiness p) == "draining"]
 
 -- The addresses of an instance that are probed and tried, at most four of those

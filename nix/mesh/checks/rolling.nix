@@ -40,6 +40,8 @@ top: {lib, ...}: {
               peers."333333333333".psk = meshFixture.secret "psk";
               rolling = {
                 enable = true;
+                minReady = lib.mkIf (body == "alpha-2") "33%";
+                maxUnavailable = lib.mkIf (body == "beta") "67%";
                 drainSeconds = 5;
                 restartCheck = [command "!" "-e" "/run/refuse-restart"];
                 # alpha's is waited out when its restart is refused; the others
@@ -218,9 +220,28 @@ top: {lib, ...}: {
               alpha.succeed("idr-mesh turn confirm rolling work-a", "idr-mesh turn release rolling work-a")
               beta.succeed("idr-mesh turn acquire rolling work-b", "idr-mesh turn release rolling work-b")
 
-          with subtest("removing a replica requires no operator retirement"):
+          with subtest("a stopped replica keeps its registration and releases the turn"):
               beta.succeed("touch /run/refuse-restart", "systemctl stop rolling.service", "rm /run/refuse-restart")
-              alpha.succeed("systemctl stop rolling-2.service")
+              alpha.wait_until_succeeds(f"{admin} get {prefix}health/ --prefix --print-value-only | jq -es 'length == 3 and any(.state == \"unready\")'")
+              alpha.wait_until_succeeds(f"test -z \"$({turn})\"", timeout=40)
+              # A third of three still leaves one ready during the restart.
+              second = inv(alpha, "rolling-2")
+              alpha.succeed("systemctl restart rolling-2.service")
+              phase(alpha, "ready", "rolling-2")
+              assert inv(alpha, "rolling-2") != second
+              beta.succeed("systemctl start rolling")
+              all_ready()
+              alpha.succeed("systemctl stop rolling-2")
+              alpha.wait_until_succeeds(f"{admin} get {prefix}health/ --prefix --print-value-only | jq -es 'length == 3 and any(.state == \"unready\")'")
+              # Two of three may be unavailable, including beta itself.
+              before = inv(beta)
+              beta.succeed("systemctl restart rolling")
+              phase(beta, "ready")
+              assert inv(beta) != before
+
+          with subtest("removing a replica requires no operator retirement"):
+              beta.succeed("systemctl stop idr-mesh-netns@rolling.service")
+              alpha.succeed("systemctl stop idr-mesh-netns@rolling-2.service")
               alpha.wait_until_succeeds(f"{admin} get {prefix}instances/ --prefix -w json | jq -e '.count == 1'", timeout=40)
               alpha.wait_until_succeeds(f"test -z \"$({turn})\"", timeout=40)
               alpha.succeed("systemctl restart rolling.service")
@@ -240,7 +261,7 @@ top: {lib, ...}: {
               applied = f"jq -e --rawfile running /run/credentials/rolling.service/idr-mesh-roll '.state == $running' {directory}/desired"
               alpha.fail(applied)
               alpha.succeed("idr-mesh status | jq -e '.workloads.rolling.rollout.current == false'")
-              alpha.succeed("systemctl start idr-mesh-roll-worker-rolling.service")
+              alpha.succeed("systemctl start rolling-2.service", "systemctl start idr-mesh-roll-worker-rolling.service")
               alpha.wait_until_succeeds(applied, timeout=60)
               alpha.wait_until_succeeds("idr-mesh status | jq -e '.workloads.rolling.rollout.current'", timeout=30)
               assert inv(alpha) != before

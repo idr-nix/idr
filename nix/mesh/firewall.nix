@@ -53,7 +53,9 @@
   # own: WireGuard and the links' firewalls take no other source from it. What
   # a link forwards is the link's firewall's to decide. The workload sends
   # what its own rules do not refuse.
-  mesh = service:
+  mesh = service: let
+    local = range service.ipv6Prefix service.id;
+  in
     chain "mesh_input" (
       lines service.firewall.input
       ++ lib.concatMap allowed (sources service)
@@ -62,7 +64,9 @@
     )
     ++ chain "input" [
       "type filter hook input priority filter; policy accept;"
-      ''iifname != "idr-mesh" iifname != "idrl*" accept''
+      ''iifname != "idr-mesh" iifname != "idrn*" accept''
+      ''iifname "idrn*" meta nfproto != ipv6 accept''
+      ''iifname "idrn*" ip6 daddr != ${local} accept''
       "ct state established,related accept"
       # Not answered: a reset for a late segment would end its connection.
       "ct state invalid drop"
@@ -70,18 +74,19 @@
     ]
     ++ chain "output" ([
         "type filter hook output priority filter; policy accept;"
-        ''oifname != "idr-mesh" oifname != "idrl*" accept''
+        ''oifname != "idr-mesh" oifname != "idrn*" accept''
+        ''oifname "idrn*" meta nfproto != ipv6 accept''
+        ''oifname "idrn*" ip6 saddr != ${local} accept''
       ]
       ++ lines service.firewall.output);
   profiles =
     lib.mapAttrs (name: service: let
       alias = "idr-mesh-firewall-${builtins.substring 0 32 (builtins.hashString "sha256" name)}";
-      own =
-        lib.mapAttrsToList (table: settings: {
-          inherit (settings) family content;
-          name = table;
-        })
-        service.nftables.tables;
+      own = lib.optional service.singleton.enable {
+        family = "inet";
+        name = "idr_singleton";
+        content = (import ./singleton-rules.nix {inherit lib;}).workload;
+      };
       # Each table's comment tells whose it is and of which rules, so that tables
       # of the same rules stay as they are.
       text = mark:
@@ -124,11 +129,8 @@ in {
       }
     ];
     systemd.services = {
-      # Before a workload starts, in its new namespace. The unit never
-      # changes, so no deployment touches its instances: one that also stops
-      # a workload would find that workload's instance gone. The tables go
-      # with the namespace: a stop leaves them, as removing them would open
-      # the workload.
+      # The transport can restart while the namespace stays. Its
+      # firewall remains in force throughout the restart.
       "idr-mesh-firewall@" = {
         description = "Mesh firewall for %i";
         bindsTo = ["idr-mesh-netns@%i.service"];

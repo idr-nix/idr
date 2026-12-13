@@ -454,7 +454,7 @@ in {
       path = "/ready";
     };
 
-    idr.mesh.restartOnAddressChange = lib.mkDefault cfg.replicas.enable;
+    idr.network.restartOnAddressChange = lib.mkDefault cfg.replicas.enable;
     idr.mesh.instanceName = lib.mkIf cfg.replicas.enable (lib.mkDefault {generate = true;});
     idr.mesh.rolling.enable = lib.mkIf cfg.replicas.enable (mkDefault true);
     idr.mesh.peers = lib.mkIf cfg.replicas.enable {

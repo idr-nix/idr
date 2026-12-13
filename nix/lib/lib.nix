@@ -203,6 +203,35 @@ in
       else {};
 
     /**
+    Route selected traffic through an uplink and use its source address.
+    A grant without destinations applies to both IP families.
+
+    # Example
+
+    ```nix
+    uplinkRoutes [{proto = "tcp"; port = 443;}]
+    ```
+
+    # Type
+
+    ```
+    uplinkRoutes :: [ AttrSet ] -> [ AttrSet ]
+    ```
+
+    # Arguments
+
+    grants
+    : Traffic selectors for the uplink.
+    */
+    uplinkRoutes = grants:
+      map (grant:
+        {
+          destinations = ["0.0.0.0/0" "::/0"];
+        }
+        // grant // {masquerade = true;})
+      grants;
+
+    /**
     Generate a deterministic IPv6 address using a prefix and some entropy text.
 
     # Example

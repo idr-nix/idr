@@ -33,12 +33,14 @@ top: {lib, ...}: {
 
             with subtest("register authenticated instances with 129 declared peers on alpha"):
                 alpha.wait_until_succeeds(
-                    admin + f"get {scope} --prefix --write-out=json | jq -e '.count == 2'"
+                    admin + f"get {scope} --prefix --write-out=json | jq -e '[.kvs[] | select(.key | @base64d | contains(\"/instances/\"))] | length == 2'"
                 )
                 public_keys = {}
                 mesh_addresses = {}
                 expected_hash = hashlib.sha256(base64.b64decode(initial_psk)).hexdigest()
-                for entry in registrations()["kvs"]:
+                def registered():
+                    return [e for e in registrations().get("kvs", []) if b"/instances/" in base64.b64decode(e["key"])]
+                for entry in registered():
                     key = base64.b64decode(entry["key"]).decode()
                     value = json.loads(base64.b64decode(entry["value"]))
                     service_id, instance_id = key.removeprefix(scope).split("/instances/")
@@ -60,7 +62,7 @@ top: {lib, ...}: {
             with subtest("limit each agent's etcd user to its services and their peers"):
                 alpha_service = scope + instances["alpha"]["id"] + "/"
                 alpha_entry = next(
-                    entry for entry in registrations()["kvs"] if base64.b64decode(entry["key"]).decode().startswith(alpha_service)
+                    entry for entry in registered() if base64.b64decode(entry["key"]).decode().startswith(alpha_service)
                 )
                 alpha_key = base64.b64decode(alpha_entry["key"]).decode()
                 alpha_instance = alpha_key.rsplit("/", 1)[1]
@@ -95,11 +97,11 @@ top: {lib, ...}: {
                     assert machine.succeed(f"stat -Lc %i /proc/{pid}/ns/net").strip() == machine.succeed(
                         "stat -Lc %i /run/netns/idr-mesh-app"
                     ).strip()
-                    assert machine.succeed("stat -Lc %i /run/netns/idr-dns").strip() != machine.succeed(
+                    assert machine.succeed("stat -Lc %i /run/netns/idr-@dns").strip() != machine.succeed(
                         "stat -Lc %i /run/netns/idr-mesh-app"
                     ).strip()
                     interfaces = json.loads(machine.succeed("ip -n idr-mesh-app -j link show"))
-                    assert {interface["ifname"] for interface in interfaces} == {"lo", "idr-mesh", "idr-dns"}
+                    assert {interface["ifname"] for interface in interfaces} == {"lo", "idr-mesh", "idr-dns", "idr-local"}
                     peer = instances[name]["peer"]
                     machine.wait_until_succeeds(request(peer), timeout=90)
                     assert machine.succeed(request(peer)).strip() == peer
@@ -124,7 +126,7 @@ top: {lib, ...}: {
                     for name, machine in members.items():
                         assert machine.succeed(request(instances[name]["peer"])).strip() == instances[name]["peer"]
                         assert machine.succeed("systemctl show app.service --property=MainPID --value").strip() == application_pids[name]
-                    remaining = registrations().get("kvs", [])
+                    remaining = registered()
                     assert len(remaining) in (1, 2)
                     if len(remaining) == 2:
                         return False
@@ -166,13 +168,22 @@ top: {lib, ...}: {
                     assert peer_handshake(name) > previous_handshakes[name]
                 beta.succeed("nft delete table inet mesh_test_outage")
                 alpha.wait_until_succeeds(
-                    admin + f"get {scope} --prefix --write-out=json | jq -e '.count == 2'",
+                    admin + f"get {scope} --prefix --write-out=json | jq -e '[.kvs[] | select(.key | @base64d | contains(\"/instances/\"))] | length == 2'",
                     timeout=90,
                 )
                 alpha.wait_until_succeeds(
                     "jq -e '.state.peers | length == 1 and .[0].registrationPresent == true' "
                     "/run/idr-mesh-agent/peers/app.json"
                 )
+                # A still-serving instance returns with a fresh report in
+                # the same revision, so DNS cannot observe a gap.
+                snapshot = {base64.b64decode(e["key"]).decode(): e for e in registrations()["kvs"]}
+                service = scope + instances["beta"]["id"] + "/"
+                slot = next(k for k in snapshot if k.startswith(service + "instances/"))
+                health = snapshot[slot.replace("/instances/", "/health/")]
+                assert health["lease"] == snapshot[slot]["lease"]
+                assert health["mod_revision"] == snapshot[slot]["mod_revision"]
+                assert json.loads(base64.b64decode(health["value"]))["state"] == "ready"
                 for name, machine in members.items():
                     assert machine.succeed(request(instances[name]["peer"])).strip() == instances[name]["peer"]
                     wait_mesh_idle(machine)

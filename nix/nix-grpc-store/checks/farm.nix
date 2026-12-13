@@ -29,7 +29,7 @@ top: {lib, ...}: {
         ciId = "dddddddddddd";
         authId = "eeeeeeeeeeee";
         egressId = "ffffffffffff";
-        bridgeId = "abababababab";
+        hostId = "abababababab";
         buildsId = "bcbcbcbcbcbc";
         # A public origin on alpha, which only the forward proxy reaches.
         public4 = "93.184.216.34";
@@ -176,10 +176,10 @@ top: {lib, ...}: {
               site-cert = lib.mkForce (authFile "wildcard.pem");
               site-key = lib.mkForce (authFile "wildcard.pem");
             };
-            # The nodes reach the issuer here, by its name, and delta's bridge
-            # the issuer and the farm; `ci` is a mesh service that uses the farm.
+            # The nodes reach the issuer here. Delta's host and CI access
+            # the farm with separate mesh identities.
             idr.mesh.peers = lib.mkMerge [
-              (lib.genAttrs [nodeId bridgeId] (_: {
+              (lib.genAttrs [nodeId hostId] (_: {
                 inbound = [
                   {
                     proto = "tcp";
@@ -189,7 +189,7 @@ top: {lib, ...}: {
               }))
               {
                 ${ciId}.psk = secret "Ju9LWIXXFv+NqeYQSeqy88vS/0sz0zQi3+jXbJQuugc=";
-                ${bridgeId}.psk = secret "uY5c0b2bT3W2bq7v3q9bQ8b7xkK7nO2V3mQ4cP0aZ1E=";
+                ${hostId}.psk = secret "uY5c0b2bT3W2bq7v3q9bQ8b7xkK7nO2V3mQ4cP0aZ1E=";
               }
             ];
             idr.nix-grpc-store-farm.main = {
@@ -299,15 +299,17 @@ top: {lib, ...}: {
         };
 
         nodes.delta = {config, ...}: {
-          imports = [(meshMachine "delta") top.self.modules.nixos.oidc-tokens top.self.modules.nixos.bridge];
+          imports = [(meshMachine "delta") top.self.modules.nixos.oidc-tokens];
           system.services.ci = grpcFixture.meshClient ciId nodes.alpha.system.services.farm-gateway.idr.mesh.peers.${ciId}.module;
-          # The machine's programs reach the issuer and the farm, behind the
-          # ingress, through a bridge.
-          idr.bridges.host = {
-            id = bridgeId;
-            network = "127.0.2";
-            hosts = map (name: "${name}:443") ["auth.example.test" farm];
+          # The machine's programs reach the issuer and the farm by name.
+          system.services.host = {
+            imports = [top.self.modules.service.mesh];
+            idr.mesh.id = hostId;
           };
+          idr.network.namespaces.root.links.host.proxies = lib.genAttrs ["auth.example.test" farm] (host: {
+            inherit host;
+            port = 443;
+          });
           system.services.host.idr.mesh.peers.${gatewayId} = {
             psk = secret "uY5c0b2bT3W2bq7v3q9bQ8b7xkK7nO2V3mQ4cP0aZ1E=";
             names = ["auth.example.test" farm];
@@ -320,10 +322,9 @@ top: {lib, ...}: {
               nodes.beta.system.services.node.idr.envoy.gateways.outbound.module
               nodes.gamma.system.services.farm-builds.idr.envoy.gateways.outbound.module
             ];
-            idr.mesh = {
-              id = egressId;
-              internet.enable = true;
-            };
+            idr.mesh.id = egressId;
+            idr.network.dns.upstream = "physical";
+            idr.network.links.physical.routes = top.idr-lib.uplinkRoutes (grpcFixture.issuerRoutes ++ grpcFixture.cache.access);
             idr.forwardProxy.enable = true;
           };
           networking.interfaces.eth1.ipv4.routes = [

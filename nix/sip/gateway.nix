@@ -9,6 +9,7 @@ top: {
   inherit (lib) mkOption types;
   cfg = config.idr.sip.gateway;
   private = cfg.privateAddresses != [];
+  publicBindings = lib.optional (!private) (builtins.toJSON config.idr.network.localAddresses);
   ipv6 = lib.hasInfix ":";
   ipsecTypes = import ../ipsec/options.nix {inherit lib;};
   inherit (systemdPackage.stdenv.hostPlatform) system;
@@ -1571,9 +1572,6 @@ in {
     ];
 
     idr.mesh = {
-      # Both Kamailio and rtpengine bind the workload's mesh address.
-      restartOnAddressChange = lib.mkDefault true;
-      restartUnitsOnAddressChange = ["rtpengine"];
       # The gateway's instances on other machines, which share registrations.
       peers = lib.mkMerge [
         (lib.mkIf (cfg.replicas.psk != null) {
@@ -1588,7 +1586,14 @@ in {
             signalling ++ [mediaRule];
         }))
       ];
-      publish = lib.optionals (!private) (publicPorts ++ [mediaRule]);
+      units = ["rtpengine" "valkey" "recording"];
+      leases = lib.attrNames registrations;
+    };
+    idr.network = {
+      # Both Kamailio and rtpengine bind the workload's mesh address.
+      restartOnAddressChange = lib.mkDefault true;
+      restartUnitsOnAddressChange = ["rtpengine"];
+      links.physical.publish = lib.optionals (!private) (publicPorts ++ [mediaRule]);
       nftables.tables.sip_private = lib.mkIf private {
         family = "inet";
         content =
@@ -1608,37 +1613,33 @@ in {
       };
       # Media goes to any address and port that a party offers, and the gateway
       # reaches trunks and resolves their names.
-      internet = lib.mkIf (!private) {
-        enable = true;
-        allow =
-          [
-            {
-              proto = "udp";
-              port = {
-                from = 1024;
-                to = 65535;
-              };
-            }
-          ]
-          # Trunks on lower ports.
-          ++ lib.mapAttrsToList (_: trunk: {
-            proto = "udp";
-            inherit (trunk) port;
-          }) (lib.filterAttrs (_: trunk: trunk.transport == "udp" && trunk.port != null && trunk.port < 1024) trunks)
-          # Trunks that DNS names by SRV records, on any port.
-          ++ lib.optional (lib.any (trunk: trunk.transport == "udp" && trunk.port == null) (lib.attrValues trunks)) {
+      dns.upstream = lib.mkIf (!private) "physical";
+      links.physical.routes = lib.mkIf (!private) (top.idr-lib.uplinkRoutes (
+        [
+          {
             proto = "udp";
             port = {
-              from = 1;
-              to = 1023;
+              from = 1024;
+              to = 65535;
             };
           }
-          ++ map trunkDestination (lib.filter (trunk: trunk.transport != "udp") (lib.attrValues trunks))
-          ++ clientDestinations;
-      };
-      # The recording daemon takes rtpengine's packets in the workload.
-      units = ["rtpengine" "valkey" "recording"];
-      leases = lib.attrNames registrations;
+        ]
+        # Trunks on lower ports.
+        ++ lib.mapAttrsToList (_: trunk: {
+          proto = "udp";
+          inherit (trunk) port;
+        }) (lib.filterAttrs (_: trunk: trunk.transport == "udp" && trunk.port != null && trunk.port < 1024) trunks)
+        # Trunks that DNS names by SRV records, on any port.
+        ++ lib.optional (lib.any (trunk: trunk.transport == "udp" && trunk.port == null) (lib.attrValues trunks)) {
+          proto = "udp";
+          port = {
+            from = 1;
+            to = 1023;
+          };
+        }
+        ++ map trunkDestination (lib.filter (trunk: trunk.transport != "udp") (lib.attrValues trunks))
+        ++ clientDestinations
+      ));
     };
 
     # Written with the status.
@@ -1673,7 +1674,7 @@ in {
     in {
       # Every change reloads: the supervisor applies it to the running gateway.
       reloadIfChanged = true;
-      restartTriggers = [config.configData."gateway.json".text config.configData."gateway.cfg".text config.configData.secrets.text (builtins.hashFile "sha256" ./kamailio.cfg)];
+      restartTriggers = publicBindings ++ [config.configData."gateway.json".text config.configData."gateway.cfg".text config.configData.secrets.text (builtins.hashFile "sha256" ./kamailio.cfg)];
       wants = targets ++ ["${unit}-switch.service"] ++ lib.optional (cfg.captures.enable && cfg.captures.media) "${unit}-capture.service";
       after = targets ++ ["${unit}-rtpengine.service"];
       unitConfig.ReloadPropagatedFrom = targets;
@@ -1728,7 +1729,7 @@ in {
       description = "rtpengine of the SIP gateway ${unit}";
       # A change starts a new rtpengine, which takes the calls over; a
       # restarted one takes them back from Valkey, with their ports.
-      restartTriggers = [(builtins.toJSON cfg.mediaPorts) rtpengineConfig] ++ lib.optional private (builtins.toJSON cfg.privateAddresses);
+      restartTriggers = publicBindings ++ [(builtins.toJSON cfg.mediaPorts) rtpengineConfig] ++ lib.optional private (builtins.toJSON cfg.privateAddresses);
       reloadIfChanged = true;
       stopIfChanged = false;
       wants = ["${unit}-valkey.service"];

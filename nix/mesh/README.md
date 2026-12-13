@@ -85,37 +85,33 @@ to this service. Mesh DNS records have a 5-second TTL. A workload uses at most
 4096 instances of each peer service; set `idr.mesh.peers.<id>.maxInstances` to
 change that.
 
-A workload restarts whenever it stops other than by `systemctl stop`, also when
-a step that its start needs, such as setting up its namespace, failed.
-
 ### Network placement for modular services
 
-Set the network namespace for the main unit of an existing service.
-For `join`, use the local mesh workload's systemd unit name without `.service`.
+Each mesh workload owns a [network namespace](../network/README.md) named
+after its full systemd unit without `.service`. Join it to share its mesh
+identity, DNS and network access. Give the joining service its own credentials.
 
 ```nix
-system.services = {
-  local.idr.network.placement = "root";
-  uplink.idr.network.placement = "physical";
-  metrics.idr.network.join = "orders";
-};
+{
+  system.services = {
+    orders = {
+      imports = [inputs.idr.modules.service.mesh];
+      idr.mesh.id = "222222222222";
+    };
+    worker.idr.network.join = "orders";
+  };
+}
 ```
 
-`physical` selects the namespace with the uplinks. If
-`idr.network.physical.enable = false`, both placements use the root namespace.
+Without a program, `orders` provides the network for other services.
+Joining changes the OTLP and Pyroscope addresses. Use each service's
+[generated endpoints](../telemetry/README.md#what-the-collector-reaches).
 
-Only join services you trust to share ports, DNS and all access granted to
-the mesh address. Configure credentials separately. Sharing changes the
-workload's OTLP and Pyroscope addresses. Use each service's
-[generated telemetry endpoints](../telemetry/README.md#what-the-collector-reaches).
-
-Services restart independently. Restarting the namespace restarts all
-running services in it. To take a workload offline, stop every service
-in its namespace. For [singletons](#a-single-active-instance), follow the
-maintenance procedure on the candidate instead.
-
-Each joined service controls its own [confinement](#workload-details) and
-response to [resolver changes](#internet-access) and [address changes](#named-instances).
+Stopping the main unit keeps the namespace, registration and mesh address.
+Peers can still use the address. Service DNS omits the stopped instance,
+and it releases its application leases. Joined services run independently.
+Disable or remove the workload to retire it. For
+[singletons](#a-single-active-instance), use the candidate maintenance procedure.
 
 ### Names
 
@@ -133,13 +129,8 @@ name can belong to only one peer. Exact names return IPv6 addresses directly.
 For a wildcard, an AAAA answer includes a CNAME to the peer's mesh name and
 its IPv6 addresses. Changing the names does not restart the workload.
 
-A workload without `internet` access gets an `/etc/hosts` of `localhost` and
-the machine's `networking.hosts` in `127.0.0.0/24` and `::1`, such as its
-host name. These names mean the workload itself. A workload with `internet`
-access gets the machine's `/etc/hosts` without its entries in `127.0.0.0/8`
-outside `127.0.0.0/24`, such as a [bridge](../bridge/README.md)'s hosts.
-Enabling or disabling internet access updates `/etc/hosts` and
-`/etc/resolv.conf` while the workload runs.
+Configure [other DNS names and upstream resolvers](../network/README.md#resolve-names)
+in `idr.network.dns`.
 
 ### Shared values
 
@@ -406,33 +397,15 @@ link. Connections to `444444444444.mesh` go through the linked peer.
 to that peer to accept them. Adding or removing a link does not
 restart the workloads.
 
-### Published ports
+For a local connection independent of mesh identity and peer permissions,
+[connect the namespaces](../network/README.md#connect-two-namespaces)
+by name. Local placement alone does not change how a mesh peer connects.
 
-Forward ports of the host's addresses to a workload:
+### Gateway traffic
 
-```nix
-idr.mesh.publish = [
-  {proto = "tcp"; port = 443;}
-  {proto = "udp"; port = 443;}
-  {proto = "udp"; port = {from = 50000; to = 60000;};}
-  {proto = "udp"; port = 5060; sources = ["203.0.113.0/24"];}
-];
-```
-
-Connections from other machines keep the client's address. A port with
-`sources` accepts them from those addresses or networks only. The workload still
-cannot open connections other than to its peers. Changing the ports does not
-restart the workload. Mesh manages the forwarding rules in `physical`.
-With `idr.network.physical.enable = false`,
-enable the nftables firewall and `networking.firewall.filterForward`. Each port and protocol belongs to one workload per machine, so ports
-and ranges must not overlap. When a port moves between running receivers in
-`physical`, new TCP connections go to the new receiver and established
-connections can drain on the old one. UDP datagrams switch receivers even
-when the sender keeps using the same source port.
-
-If the link addresses overlap a local network, change
-`idr.mesh.published.ipv4Prefix` (default `10.201`, a /16) or
-`idr.mesh.published.ipv6Prefix`.
+Use the gateway's `idr.network.links.physical` to
+[publish ports](../network/README.md#publish-ports) or
+[route traffic](../network/README.md#route-traffic) through the uplink.
 
 The workload reads the host's public addresses, configured or discovered, as
 `/run/idr-mesh/host/addresses.json`:
@@ -440,32 +413,6 @@ The workload reads the host's public addresses, configured or discovered, as
 ```json
 {"version": 1, "publicAddresses": ["2001:db8::10", "203.0.113.10"]}
 ```
-
-### Internet access
-
-Allow a workload to open connections to the internet:
-
-```nix
-idr.mesh.internet = {
-  enable = true;
-  allow = [
-    {proto = "tcp"; port = 443;}
-    {proto = "udp"; port = {from = 10000; to = 20000;}; destinations = ["203.0.113.0/24"];}
-  ];
-};
-```
-
-The connections leave with the host's address; others fail at once. Without
-`destinations`, any address is allowed. The workload resolves names outside the
-mesh with the machine's `idr.mesh.internet.nameservers`, by default
-`networking.nameservers`. Changing the access does not restart the workload. Like
-published ports, it uses a veth to the uplink namespace.
-
-Use `idr.mesh.onResolversChange` for the workload or
-`idr.network.onResolversChange` for a joined service.
-Use `"reload"` if the program reads its resolver configuration on reload.
-Use `"restart"` if it reads the file only at startup.
-Keep the default `"none"` if it reads the file on each lookup.
 
 ### Firewall
 
@@ -498,31 +445,14 @@ idr.mesh.firewall.input = ''
 Use `idr.mesh.firewall.output` to restrict what the workload sends over the
 mesh. Outgoing traffic is allowed by default.
 
-Add whole nftables tables in the workload's network namespace under names
-that do not start with `idr_mesh`.
-
-```nix
-idr.mesh.nftables.tables.limits = {
-  family = "inet"; # the default
-  content = ''
-    chain input {
-      type filter hook input priority filter; policy accept;
-      tcp dport 443 ct state new limit rate over 100/second drop
-    }
-  '';
-};
-```
-
-These tables cover published ports and internet access. Accepted mesh packets
-still require a matching peer port or workload allow rule. Build checks lack
-workload interfaces. Use `iifname "idr-mesh"` instead of `iif`. Changes apply live.
+For rules that cover every interface, use a
+[namespace table](../network/README.md#filter-traffic-and-confine-services).
 
 ### Health checks and rolling restarts
 
-Health checks tell peers which instances of a service take new work. With
-rolling restarts, the replicas of a service restart one at a time. This
-example and the next show a [role](../../docs/mk-role.md) file; a `# ...`
-comment marks settings left out.
+Every instance reports readiness. With no health checks, a running unit
+is ready. A workload that only supplies a network is ready when its setup
+completes. To test the application itself, add health checks in the role.
 
 ```nix
 # nix/role/orders/nixos-module.nix
@@ -540,7 +470,10 @@ in {
         port = 8080;
         path = "/ready";
       };
-      idr.mesh.rolling.enable = true;
+      idr.mesh.rolling = {
+        enable = true;
+        maxUnavailable = 1;
+      };
     };
   };
 }
@@ -552,16 +485,29 @@ network ones against `::1` unless `host` names another address. Peers resolve
 the service's names to, and read under [`instances`](#workload-details), only
 the instances whose checks pass.
 
-With `idr.mesh.rolling.enable`, a restart of the unit, by a deployment or by
-`systemctl restart`, waits until every other replica of the service is ready.
-The instance then takes no new work for `drainSeconds` (10 by default) and
-restarts; the next replica follows once this one is ready again. Use the same
-checks and setting on every replica. The deployment that enables rolling
-restarts restarts running instances once without waiting for a turn; restart
-an instance that it only reloads yourself. A service that restarts for its
-changed secrets follows them with
-[`idr.secrets-restarts`](../secrets/README.md#connect-a-service), not as a
-part of their restart targets.
+With `idr.mesh.rolling.enable`, deployments and `systemctl restart` restart
+one replica at a time. The default `maxUnavailable = 1` counts the restarting
+instance and every other registered instance that is not ready, including
+stopped units. Alternatively, set `minReady` to the number of other replicas
+that must stay ready. Use the same policy on all replicas.
+
+Both limits accept a count or a percentage of registrations. For three
+replicas, `minReady = "50%"` requires two ready replicas and
+`maxUnavailable = "50%"` allows one unavailable replica. A limit can
+prevent any restart. An instance already reporting `unready` can restart
+to recover. With the default limit, a sole replica must remain alone for
+one mesh lease interval before it can restart.
+
+If the policy requires more than 62 other ready replicas, increase
+`settings.max-txn-ops` on each [mesh etcd server](../etcd/README.md#cluster-members).
+For `N` required ready replicas, use at least `2 * N + 4`. The default is 128.
+
+Once admitted, the instance stops taking new work and drains for
+`drainSeconds` (10 by default). A sole replica skips the drain. The next
+turn waits for the replacement to become ready. The first deployment that
+enables rolling restarts cannot coordinate an existing instance's restart.
+If that deployment only reloads it, restart it once. Register secret changes
+with [`idr.secrets-restarts`](../secrets/README.md#connect-a-service).
 
 For an application that must agree to a restart, set
 `idr.mesh.rolling.restartCheck = ["/path/to/check" "argument"];`. The host
@@ -667,23 +613,21 @@ While another instance is registered, it leaves out an instance whose
 registration expired, as on a machine that is cut off from etcd.
 Clients that cache answers or reuse connections can see a different traffic split.
 
-Further units of the service run in its workload when listed:
+List additional units that run with the main unit in `idr.mesh.units`.
+For a helper that needs only the workload's network and DNS, use
+`idr.network.units`. This keeps the workload's shared files private.
+Set their [network capabilities](../network/README.md#filter-traffic-and-confine-services)
+in the same service.
 
 ```nix
-idr.mesh.units = ["worker"];
-systemd.services.worker.serviceConfig.ExecStart = "...";
-idr.mesh.keepCapabilities.services.worker = ["CAP_NET_RAW"];
+{
+  system.services.orders = {
+    idr.mesh.units = ["worker"];
+    systemd.services.worker.serviceConfig.ExecStart = "/path/to/worker";
+    idr.network.keepCapabilities.services.worker = ["CAP_NET_RAW"];
+  };
+}
 ```
-
-By default, IDR prevents services from creating or changing namespaces.
-If a program needs its own namespaces, set `idr.mesh.confine = false` for
-the workload or `idr.network.confine = false` for a joined service.
-Privileged processes in that service can then leave the network namespace.
-
-With confinement enabled, the mesh takes `CAP_NET_ADMIN`, `CAP_NET_RAW` and
-`CAP_SYS_ADMIN` from every unit of the workload. Use
-`keepCapabilities.service` for the main unit or
-`keepCapabilities.services.<name>` for another unit to keep a capability.
 
 A lease is held by one instance of a service at a time:
 
@@ -740,11 +684,10 @@ still selects ready instances.
 
 The address can change in a running namespace. Store names for peer
 identities. If the program binds or advertises its own address at startup,
-set `idr.mesh.restartOnAddressChange = true` for the workload or
-`idr.network.restartOnAddressChange = true` for a joined service.
+set `idr.network.restartOnAddressChange = true` on that service.
 The mesh asks systemd to restart the running service on reassignment. List
 any additional units that also read the address at startup in
-`idr.mesh.restartUnitsOnAddressChange`. The first assignment and a renewal of the same
+`idr.network.restartUnitsOnAddressChange`. The first assignment and a renewal of the same
 address leave them running.
 
 For a cluster that needs one member to start first, set
@@ -756,7 +699,8 @@ records the winning instance's name in the [shared value](#shared-values)
 
 Set `idr.mesh.singleton.enable = true` on each candidate. Use the same
 cluster, service ID and peers on every machine. The elected machine holds
-an etcd lease and starts the main service, its `idr.mesh.units` and any
+an etcd lease and starts the main service, its `idr.mesh.units` and
+`idr.network.units`, and any
 services that [join its namespace](#network-placement-for-modular-services). Peers
 use one IPv6 address ending in `ffff:ffff`. On takeover they learn the new
 owner's endpoint and WireGuard key. Nix modules can read the address from

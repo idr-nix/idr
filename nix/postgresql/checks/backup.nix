@@ -121,17 +121,15 @@ top: {lib, ...}: {
               top.self.modules.service.envoy
               config.system.services.orders.idr.envoy.gateways.s3.module
             ];
+            idr.network.dns.upstream = "physical";
+            idr.network.links.physical.routes = top.idr-lib.uplinkRoutes [
+              {
+                proto = "tcp";
+                port = 443;
+              }
+            ];
             idr.mesh = {
               id = egressId;
-              internet = {
-                enable = true;
-                allow = [
-                  {
-                    proto = "tcp";
-                    port = 443;
-                  }
-                ];
-              };
             };
             idr.envoy.resources.listeners = [
               {

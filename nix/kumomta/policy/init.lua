@@ -4,7 +4,6 @@
 -- module writes; a new epoch loads them anew.
 local kumo = require 'kumo'
 local mesh = require 'idr.mesh'
-local resolver = require 'idr.resolver'
 
 local config = kumo.json_load(os.getenv 'IDR_KUMOMTA_CONFIG')
 config.received = kumo.domain_map.new(config.received)
@@ -73,9 +72,6 @@ local function copy(table)
 end
 
 register('init', function()
-  if not _VALIDATING_CONFIG then
-    resolver.configure()
-  end
   for _, name in ipairs { 'data', 'meta' } do
     local spool = copy(config.spool)
     spool.name = name

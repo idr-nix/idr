@@ -1,0 +1,272 @@
+{-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE NoFieldSelectors #-}
+
+-- Linux netlink dumps. One socket per inspection, with no multicast
+-- subscriptions. A partial dump must never be mistaken for absent devices.
+module IDR.Netlink (
+  inNamespace,
+  subscribe,
+  withRoute,
+  decode,
+  dump,
+  exchange,
+  attributes,
+  attributeList,
+  readAttr,
+  number,
+  string,
+  address,
+  AddressInfo (..),
+  addresses,
+  addressesOn,
+  linkRows,
+  Route (..),
+  routes,
+  ipv4,
+  ipv6,
+) where
+
+#include <sys/socket.h>
+#include <linux/rtnetlink.h>
+#include <linux/if_link.h>
+#include <linux/if.h>
+#include <linux/if_addr.h>
+#include <linux/neighbour.h>
+
+import Control.Concurrent.Async (wait, withAsyncBound)
+import Control.Exception (bracket, bracketOnError)
+import Control.Monad (unless, when)
+import Data.Binary.Get
+import Data.Binary.Put
+import Data.Bits ((.&.), (.|.))
+import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as B
+import Data.ByteString.Lazy qualified as BL
+import Data.IP (IP (IPv4, IPv6), toIPv4, toIPv6b)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as M
+import Data.Maybe (catMaybes, fromMaybe)
+import Data.Word (Word16, Word32, Word8)
+import Foreign.C.Error (throwErrnoIfMinus1_)
+import Foreign.C.Types (CInt (..))
+import Foreign.Storable (peekByteOff, pokeByteOff)
+import Network.Socket (Socket, SocketType (Raw), close, socket)
+import Network.Socket qualified as Socket
+import Network.Socket.Address (SocketAddress (..), bind, recvFrom, sendTo)
+import System.Posix.IO (OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
+import System.Posix.Types (Fd (..))
+import System.Timeout (timeout)
+
+foreign import ccall unsafe "setns" enterNetwork :: CInt -> CInt -> IO CInt
+
+-- Only a fresh bound OS thread enters the namespace. It exits there.
+inNamespace :: FilePath -> IO a -> IO a
+inNamespace path action = withAsyncBound run wait
+ where
+  run = bracket (openFd path ReadOnly defaultFileFlags) closeFd $ \(Fd fd) -> do
+    throwErrnoIfMinus1_ "setns(network)" (enterNetwork fd 0x40000000)
+    action
+
+data Endpoint = Endpoint Word32 Word32
+
+instance SocketAddress Endpoint where
+  sizeOfSocketAddress _ = #{size struct sockaddr_nl}
+  peekSocketAddress p = Endpoint <$> peekByteOff p #{offset struct sockaddr_nl, nl_pid} <*> peekByteOff p #{offset struct sockaddr_nl, nl_groups}
+  pokeSocketAddress p (Endpoint port groups) = do
+    pokeByteOff p 0 (#{const AF_NETLINK} :: Word16)
+    pokeByteOff p 2 (0 :: Word16)
+    pokeByteOff p #{offset struct sockaddr_nl, nl_pid} port
+    pokeByteOff p #{offset struct sockaddr_nl, nl_groups} groups
+
+subscribe :: CInt -> Word32 -> IO Socket
+subscribe protocol groups = bracketOnError (socket Socket.AF_ROUTE Raw protocol) close $ \s ->
+  s <$ bind s (Endpoint 0 groups)
+
+withRoute :: (Socket -> IO a) -> IO a
+withRoute = bracket (subscribe 0 0) close
+
+decode :: (MonadFail m) => Get a -> BS.ByteString -> m a
+decode parser bytes = case runGetOrFail parser (BL.fromStrict bytes) of
+  Left (_, _, err) -> fail ("netlink: " ++ err)
+  Right (_, _, result) -> pure result
+
+align :: Int -> Get ()
+align n = skip (mod (-n) 4)
+
+dump :: Socket -> Word16 -> Word16 -> Word8 -> Get a -> IO [a]
+dump s request reply af = exchange s request reply True (BS.pack [af, 0, 0, 0])
+
+exchange :: Socket -> Word16 -> Word16 -> Bool -> BS.ByteString -> Get a -> IO [a]
+exchange s request reply multipart payload parse = do
+  let packet = BL.toStrict . runPut $ do
+        putWord32host (fromIntegral (16 + BS.length payload))
+        putWord16host request
+        putWord16host (#{const NLM_F_REQUEST} .|. if multipart then #{const NLM_F_DUMP} else 0)
+        putWord32host 1
+        putWord32host 0
+        putByteString payload
+  sent <- sendTo s packet (Endpoint 0 0)
+  unless (sent == BS.length packet) (fail "Short netlink request")
+  timeout 5000000 (receive []) >>= maybe (fail "Timed out reading netlink dump") pure
+ where
+  receive chunks = do
+    (bytes, Endpoint sender groups) <- recvFrom s 65536
+    unless
+      (sender == 0 && groups == 0 && not (BS.null bytes) && BS.length bytes < 65536)
+      (fail "Invalid netlink sender or datagram size")
+    (rows, done) <- decode messages bytes
+    if done || not multipart then pure (concat (reverse (rows : chunks))) else receive (rows : chunks)
+  messages = do
+    n <- fromIntegral <$> getWord32host
+    kind <- getWord16host
+    flags <- getWord16host
+    seqno <- getWord32host
+    skip 4
+    unless
+      (n >= 16 && n <= 65536 && seqno == 1 && flags .&. #{const NLM_F_DUMP_INTR} == 0)
+      (fail "Interrupted or malformed dump")
+    if kind == #{const NLMSG_DONE}
+      then do
+        status <- getInt32host
+        unless (status == 0) (fail ("Dump failed: " ++ show status))
+        pure ([], True)
+      else do
+        unless (kind == reply) (fail ("Unexpected reply " ++ show kind))
+        row <- isolate (n - 16) parse
+        align n
+        end <- isEmpty
+        (rest, done) <- if end then pure ([], False) else messages
+        pure (row : rest, done)
+
+type Attributes = Map Word16 BS.ByteString
+
+attributes :: Get Attributes
+attributes = M.fromList <$> attributeList
+
+-- Nested arrays such as WireGuard peers repeat the same attribute ID.
+attributeList :: Get [(Word16, BS.ByteString)]
+attributeList = go []
+ where
+  go acc = do
+    end <- isEmpty
+    if end
+      then pure (reverse acc)
+      else do
+        n <- fromIntegral <$> getWord16host
+        key <- getWord16host
+        when (n < 4) (fail "Invalid attribute length")
+        bytes <- getByteString (n - 4)
+        align n
+        go ((key .&. 0x3fff, bytes) : acc)
+
+readAttr :: Get a -> Word16 -> Attributes -> Get (Maybe a)
+readAttr parser key attrs = traverse parse (M.lookup key attrs)
+ where
+  parse bytes = case runGetOrFail parser (BL.fromStrict bytes) of
+    Right (rest, _, v) | BL.null rest -> pure v
+    _ -> fail ("Invalid attribute " ++ show key)
+
+number :: Word16 -> Attributes -> Get (Maybe Int)
+number = readAttr (fromIntegral <$> getWord32host)
+
+string :: Word16 -> Attributes -> String
+string key = maybe "" (B.unpack . B.takeWhile (/= '\0')) . M.lookup key
+
+address :: Word8 -> Get IP
+address af
+  | af == #{const AF_INET} = IPv4 . toIPv4 . map fromIntegral . BS.unpack <$> getByteString 4
+  | af == #{const AF_INET6} = IPv6 . toIPv6b . map fromIntegral . BS.unpack <$> getByteString 16
+  | otherwise = fail "Unsupported address family"
+
+ipv4, ipv6 :: Word8
+ipv4 = #{const AF_INET}
+ipv6 = #{const AF_INET6}
+
+data AddressInfo = AddressInfo
+  { interface :: Int,
+    local :: IP,
+    prefixLength :: Int,
+    global :: Bool,
+    tentative :: Bool,
+    dadFailed :: Bool,
+    protocol :: Maybe Word8
+  }
+
+addresses :: Socket -> IO [AddressInfo]
+addresses s = catMaybes <$> dump s #{const RTM_GETADDR} #{const RTM_NEWADDR} 0 entry
+ where
+  entry = do
+    af <- getWord8
+    bits <- fromIntegral <$> getWord8
+    flags <- getWord8
+    scope <- getWord8
+    index <- fromIntegral <$> getWord32host
+    attrs <- attributes
+    if af /= ipv4 && af /= ipv6
+      then pure Nothing
+      else do
+        ext <- fromMaybe (fromIntegral flags) <$> number #{const IFA_FLAGS} attrs
+        proto <- readAttr getWord8 #{const IFA_PROTO} attrs
+        let key = if M.member #{const IFA_LOCAL} attrs then #{const IFA_LOCAL} else #{const IFA_ADDRESS}
+        ip <- readAttr (address af) key attrs
+        pure $
+          ( \a ->
+              AddressInfo
+                index
+                a
+                bits
+                (scope == #{const RT_SCOPE_UNIVERSE})
+                (ext .&. #{const IFA_F_TENTATIVE} /= 0)
+                (ext .&. #{const IFA_F_DADFAILED} /= 0)
+                proto
+          )
+            <$> ip
+
+addressesOn :: String -> IO [AddressInfo]
+addressesOn name =
+  Socket.ifNameToIndex name >>= \case
+    Nothing -> pure []
+    Just index -> filter (\a -> a.interface == index) <$> withRoute addresses
+
+linkRows :: Socket -> (Int -> Bool -> Attributes -> Get a) -> IO [a]
+linkRows s parse = dump s #{const RTM_GETLINK} #{const RTM_NEWLINK} 0 $ do
+  skip 4
+  index <- fromIntegral <$> getWord32host
+  flags <- getWord32host
+  skip 4
+  attributes >>= parse index (flags .&. #{const IFF_UP} /= 0)
+
+data Route = Route
+  { table :: Int,
+    output :: Maybe Int,
+    destination :: Maybe IP,
+    prefixLength :: Int,
+    preferredSource :: Maybe IP,
+    gateway :: Maybe IP,
+    metric :: Maybe Int,
+    unicast :: Bool
+  }
+
+routes :: Socket -> Word8 -> Int -> IO [Route]
+routes s familyNumber protocolTag = catMaybes <$> dump s #{const RTM_GETROUTE} #{const RTM_NEWROUTE} familyNumber route
+ where
+  route = do
+    af <- getWord8
+    bits <- fromIntegral <$> getWord8
+    skip 2
+    table <- getWord8
+    proto <- getWord8
+    skip 1
+    kind <- getWord8
+    flags <- getWord32host
+    attrs <- attributes
+    if af /= familyNumber || fromIntegral proto /= protocolTag || flags .&. #{const RTM_F_CLONED} /= 0
+      then pure Nothing
+      else do
+        via <- number #{const RTA_OIF} attrs
+        tid <- fromMaybe (fromIntegral table) <$> number #{const RTA_TABLE} attrs
+        dst <- readAttr (address af) #{const RTA_DST} attrs
+        src <- readAttr (address af) #{const RTA_PREFSRC} attrs
+        gw <- readAttr (address af) #{const RTA_GATEWAY} attrs
+        metric <- number #{const RTA_PRIORITY} attrs
+        pure (Just (Route tid via dst bits src gw metric (kind == #{const RTN_UNICAST})))

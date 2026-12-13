@@ -22,17 +22,13 @@
   cfg = config.idr.mesh;
   systemctl = lib.getExe' config.systemd.package "systemctl";
   bundle = "/etc/ssl/certs/ca-certificates.crt";
-  # Steps that a workload's start needs leave a file here while they have
-  # succeeded: its preparation, its DNS link, its publish link, its firewall
-  # and its IPv4 placeholder, if it has one. The workload's start reads them first, so
-  # that without one it fails and, as any failure of its own, repeats.
-  # Reloads and stops read none, so that a running workload reloads and
-  # drains while a link is down. Its namespace needs no file: the workload
-  # already joins it.
+  # The main unit checks these results on every start. A failure
+  # there lets systemd retry the prerequisites with the application.
+  # Reloading or draining an existing process needs no new setup.
   steps = "/run/idr-mesh-steps";
   stepFiles = service: owner:
     lib.optional owner "prepared"
-    ++ ["dns-link" "publish" "firewall"]
+    ++ ["firewall"]
     ++ lib.optional service.ipv4Placeholder "ipv4"
     ++ lib.optional (owner && service.tls.caSecret != null) "tls";
   marked = step: "${pkgs.coreutils}/bin/install -D --mode=0644 /dev/null ${steps}/%i/${step}";
@@ -66,11 +62,8 @@ in {
           # required unit is never repeated.
           wants = prepare;
           after = prepare;
-          # A deployment that changes the workload restarts it in one job, so
-          # that its namespace stays, with its key, which the peers accept, and
-          # its links. Stopped first, the workload would leave the namespace
-          # unneeded, and peers would refuse the new one's key until they learn
-          # it.
+          # Rolling admission needs the stop and the replacement to
+          # belong to a single restart job.
           stopIfChanged = lib.mkDefault false;
           unitConfig.StartLimitIntervalSec = 0;
           serviceConfig = {

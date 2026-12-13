@@ -24,18 +24,18 @@ top: {lib, ...}: {
       };
       gateway = name: {
         imports = [top.self.modules.service.kumomta];
+        idr.network.links.physical.publish = lib.mkIf (name == "mail") [
+          {
+            proto = "tcp";
+            port = 25;
+          }
+        ];
         idr.mesh = {
           id = gatewayId;
           rolling = {
             enable = true;
             drainSeconds = 5;
           };
-          publish = lib.mkIf (name == "mail") [
-            {
-              proto = "tcp";
-              port = 25;
-            }
-          ];
         };
         idr.dataDirs.default.path = "/data/${name}";
         idr.kumomta = {
@@ -92,13 +92,13 @@ top: {lib, ...}: {
         };
 
         gamma = {
-          idr.mesh.internet.nameservers = ["192.168.1.1"];
+          idr.network.dns.nameservers = ["192.168.1.1"];
           system.services.mail = gateway "mail";
         };
 
         beta = {config, ...}: {
           environment.systemPackages = [top.self.packages.${pkgsLinux.stdenv.hostPlatform.system}.idr-kumomta];
-          idr.mesh.internet.nameservers = ["192.168.1.1"];
+          idr.network.dns.nameservers = ["192.168.1.1"];
           system.services = {
             mail = gateway "mail";
             mail-2 = gateway "mail-2";
@@ -143,7 +143,10 @@ top: {lib, ...}: {
           def queued(unit):
               return beta.succeed(f"idr-kumomta {unit} queue-summary")
 
-          start_all()
+          # A declared but stopped gateway already consumes one place
+          # in the restart budget. The third machine joins later.
+          alpha.start()
+          beta.start()
           alpha.wait_for_unit("idr-etcd-rbac-main.service")
           alpha.wait_for_unit("mx.service")
           alpha.wait_for_unit("dnsmasq.service")
@@ -204,6 +207,7 @@ top: {lib, ...}: {
               beta.wait_until_succeeds("grep -l support@billing.example.com /var/lib/private/billing/mail/*.json", timeout=90)
 
           with subtest("another VM joins with the same gateway configuration"):
+              gamma.start()
               gamma.succeed("systemctl start mail.service")
               wait_registered(gamma, "mail")
               name = json.loads(gamma.succeed("cat /data/mail/instance-name.json"))["state"]

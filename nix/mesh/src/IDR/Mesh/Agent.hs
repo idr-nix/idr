@@ -313,8 +313,8 @@ registrationOf ::
   (NS.Workload, Instance.Registration, Instance.Published)
 registrationOf advertised (ns, service, status) =
   ( ns,
-    Instance.Registration (Inventory.ipv6Prefix service) (declarations service) (Netd.publicKey status) (Inventory.singleton service) (Inventory.healthChecked service) (Inventory.instanceName service) (Inventory.initialInstance service),
-    Instance.Published (Netd.port status) grants (fromMaybe [] advertised) reports (Inventory.weight service)
+    Instance.Registration (Inventory.ipv6Prefix service) (Inventory.id service) (Netd.publicKey status) (Inventory.singleton service) (Inventory.healthChecked service) (Inventory.instanceName service) (Inventory.initialInstance service),
+    Instance.Published (Netd.port status) (Inventory.peers service) grants (fromMaybe [] advertised) reports (Inventory.weight service)
   )
   where
     -- A value that the workload trusts but did not load at its start, as one
@@ -325,7 +325,7 @@ registrationOf advertised (ns, service, status) =
         (Map.fromList [(serviceIdText peer <> "/" <> value, []) | (peer, values) <- Map.toList (Inventory.trust service), value <- values])
     -- netd's status can trail a declaration change, so a revoked grant is
     -- never published again.
-    grants = Map.restrictKeys (Netd.adverts status) (snd (declarations service))
+    grants = Map.restrictKeys (Netd.adverts status) (Inventory.peers service)
 
 scopeOf ::
   (NS.Workload, Inventory.Service, Netd.Status) ->

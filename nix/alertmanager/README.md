@@ -36,6 +36,7 @@ in {
     system.services.alertmanager = {
       imports = [
         top.inputs.idr.modules.service.alertmanager
+        top.inputs.idr.modules.service.envoy-gateways
         (services "metrics-1").mimir.idr.mimir.alertmanager.module
         (services "logs-1").loki.idr.loki.alertmanager.module
         (services "grafana-1").grafana.idr.grafana.datasources.alerts.module
@@ -45,10 +46,10 @@ in {
         path = "/p1/alertmanager";
         mount = true;
       };
-      # The chat and the pager are on the internet.
-      idr.mesh.internet = {
-        enable = true;
-        allow = [{proto = "tcp"; port = 443;}];
+      idr.envoy.gateways.outbound = {
+        id = "c3c3c3c3c3c3";
+        psk = {sopsFile = ./alerting-psk.enc.json; key = "egress";};
+        egress.hosts = ["chat.example.com:443" "pager.example.com:443"];
       };
       idr.alertmanager = {
         replicas = {
@@ -83,8 +84,12 @@ in {
 }
 ```
 
-The rulers' and Grafana's roles name the Alertmanager, each with a PSK of its
-own:
+Use the hostname in the chat webhook URL for the first entry in `egress.hosts`.
+Import `alertmanager.idr.envoy.gateways.outbound.module` on the
+[Envoy egress](../envoy/README.md#gateways) and give the gateway a
+[route](../network/README.md#route-traffic) to both hosts on TCP port 443.
+
+The rulers and Grafana each have a PSK for Alertmanager.
 
 ```nix
 # nix/role/metrics/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }

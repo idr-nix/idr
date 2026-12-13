@@ -40,6 +40,8 @@ top: {lib, ...}: {
         nodes.alpha = {
           system.services.owner = {
             imports = [top.self.modules.service.mesh];
+            idr.network.units = ["helper"];
+            systemd.services.helper.serviceConfig.ExecStart = "${lib.getExe' pkgs.pkgsLinux.coreutils "sleep"} infinity";
             idr.mesh = {
               inherit id;
               singleton = {
@@ -92,11 +94,17 @@ top: {lib, ...}: {
                     "systemctl is-active --quiet host-resource.service && test -e /run/idr-mesh-apply/owner/active"
                 )
                 held = lease()
+                alpha.wait_for_unit("owner.service")
+                alpha.wait_for_unit("owner-helper.service")
+                shared = "mountpoint /run/idr-mesh/shared"
+                alpha.succeed(inside(shared, "owner"))
+                alpha.fail(inside(shared, "owner-helper"))
                 assert held is not None
                 return held
 
             def yielding():
                 alpha.succeed("rm /run/ready-for-election")
+                alpha.wait_until_fails("systemctl is-active --quiet owner-helper.service")
                 alpha.wait_until_succeeds(
                     "test -e /run/releasing-host-resource && "
                     "jq -e '.state.deadline == null' /run/idr-mesh-apply/owner/singleton.json && "

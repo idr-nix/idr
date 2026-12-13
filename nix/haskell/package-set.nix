@@ -2,6 +2,7 @@
   haskell,
   haskellPackages,
   protobuf,
+  nftables,
 }:
 # The GHC package set of idr's Haskell programs, with idr's own libraries.
 haskellPackages.extend (final: previous: {
@@ -12,6 +13,7 @@ haskellPackages.extend (final: previous: {
   });
   idr-agda-setup = final.callPackage ./idr-agda-setup {};
   idr-common = final.callPackage ./idr-common {};
+  idr-netlink = final.callPackage ./idr-netlink {inherit nftables;};
   idr-sip-common = final.callPackage ../sip/common {};
   idr-envoy-sds-api = final.callPackage ../envoy/sds-api {inherit protobuf;};
 })

@@ -223,6 +223,11 @@ guests. Existing IPv4 assignments are kept in their guest configurations.
 IPv6 addresses combine the ULA prefix (default `fd54:0fb7:359f`), host ID and
 guest ID.
 
+With a separate physical namespace, guest NAT follows the host's
+`idr.network.namespaces.root.links.physical.routes`. Only traffic allowed by
+those routes can use that uplink. Set `idr.microvm.network.nat = false`
+to manage address translation yourself.
+
 The host filters guest traffic to its assigned MAC and IP addresses. Guests can
 use host DHCP and DNS, but otherwise cannot initiate connections to the host or
 other guests. The host can initiate SSH connections to guests.

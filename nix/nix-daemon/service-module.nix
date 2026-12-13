@@ -294,7 +294,7 @@ in {
         (check (!(lib.hasPrefix "/nix/var/nix/" "${cfg.root}/")) "root is inside /nix/var/nix, the machine's nix-daemon's state.")
       ];
 
-      idr.mesh = {
+      idr.network = {
         # The build sandbox makes namespaces, and newuidmap and newgidmap
         # are wrappers with file capabilities, which NoNewPrivileges would
         # disarm. The daemon's user cannot leave the workload's network

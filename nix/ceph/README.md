@@ -1193,7 +1193,7 @@ It restarts when `idr.ceph-nfs.settings` changes or when its `global`,
 `client` or entity section in `idr.ceph.settings` changes.
 In this example the peer mounts `d4d4d4d4d4d4.mesh:/shared` over NFSv4.
 To serve other hosts,
-[publish the port](../mesh/README.md#published-ports).
+[publish the port](../network/README.md#publish-ports).
 
 The server keeps its clients' recovery records in
 `/var/lib/idr-ceph-nfs-<service>`. Keep this directory across reboots so

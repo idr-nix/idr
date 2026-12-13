@@ -29,8 +29,12 @@ in {
         apply = service:
           service
           // {
-            ExecStart = assert lib.assertMsg (builtins.elem (service.Type or "simple") ["simple" "exec" "notify" "notify-reload" "dbus" "idle"]) "The readiness checks of ${name} require a foreground service.";
-              map (wrap name) (lib.toList service.ExecStart);
+            ExecStart = assert lib.assertMsg (builtins.elem (service.Type or "simple") ["simple" "exec" "notify" "notify-reload" "dbus" "idle"]) "The readiness checks of ${name} require a foreground service."; let
+              commands = lib.toList service.ExecStart;
+            in
+              if lib.all (c: c == "") commands
+              then ["${run} watch ${settings} /run/idr-network/ready/${name}"]
+              else map (wrap name) commands;
           };
       };
       config.serviceConfig = lib.mkMerge [

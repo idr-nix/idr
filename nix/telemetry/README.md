@@ -336,7 +336,7 @@ systemctl list-units 'idr-telemetry-*'
   `mutex` and `profile?seconds=14` under `/debug/pprof/`.
 - Programs in the collector's own namespace can connect to each other
   directly. Keep services that need this isolation in separate namespaces.
-- In the root namespace, `physical` or a [shared mesh namespace](../mesh/README.md#network-placement-for-modular-services),
+- In root, `physical` or a [shared namespace](../network/README.md#place-a-service),
   any process can push as any source in that namespace. Each source sends
   to an address of its own, on ports 1017 and 1018 for OTLP and 1019 for
   profiles, which only root binds. Any process there can also send profiles

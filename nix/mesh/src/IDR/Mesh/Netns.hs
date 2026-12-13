@@ -30,7 +30,8 @@ import Text.Read (readMaybe)
 
 create :: NS.Workload -> FilePath -> IO ()
 create ns privateKey = do
-  NS.create handle
+  present <- NS.available handle
+  unless present $ fail "The network namespace is not ready"
   links <- NS.json handle ["ip", "-json", "link", "show"] :: IO [Object]
   names <- either fail pure $ traverse (parseEither (.: "ifname")) links
   -- netd runs in the uplink namespace. WireGuard keeps its UDP socket there.
@@ -48,7 +49,6 @@ remove ns = do
     devices <- NS.output handle ["wg", "show", "interfaces"]
     when ("idr-mesh" `elem` words devices) $
       NS.run handle ["ip", "link", "delete", "dev", "idr-mesh"]
-  NS.remove handle
   where
     handle = NS.Pinned ns
 

@@ -207,7 +207,7 @@ top: {lib, ...}: {
           then entry.port
           else entry.port.from
         )}/${lib.concatStrings entry.sources}")
-        internet.idr.mesh.publish)
+        internet.idr.network.links.physical.publish)
       == [
         "tcp/3478/203.0.113.0/24"
         "tcp/50000/"
@@ -215,11 +215,11 @@ top: {lib, ...}: {
         "udp/3478/203.0.113.0/24"
         "udp/50000/"
       ]) "An internet gateway publishes its listeners, TLS without DTLS, to their sources, and its relay ports to any.";
-    assert lib.assertMsg (internet.idr.mesh.internet.enable && lib.all (entry: entry.port.from == 1024) internet.idr.mesh.internet.allow) "An internet gateway's relays reach the internet from port 1024 up.";
+    assert lib.assertMsg (internet.idr.network.dns.upstream == "physical" && lib.all (entry: entry.port.from == 1024) internet.idr.network.links.physical.routes) "An internet gateway's relays reach the internet from port 1024 up.";
     assert lib.assertMsg (lib.elem "192.168.0.0-192.168.255.255" internet.idr.coturn.settings.denied-peer-ip) "An internet gateway denies private peers by default.";
     assert lib.assertMsg (!(lib.any (lib.hasInfix "distinct on the same transport") (overlap true)) && lib.any (lib.hasInfix "distinct on the same transport") (overlap false)) "A TCP listener overlaps only a TCP relay.";
-    assert lib.assertMsg (turn.idr.mesh.publish == [] && !turn.idr.mesh.internet.enable) "A mesh gateway without public listeners publishes nothing and has no internet.";
-    assert lib.assertMsg (private.idr.coturn.relay == "private" && private.idr.mesh.publish == [] && !private.idr.mesh.internet.enable) "The private gateway binds its attachment without publishing on the host.";
+    assert lib.assertMsg (turn.idr.network.links.physical.publish == [] && (turn.idr.network.links.physical.routes or []) == []) "A mesh gateway without public listeners publishes nothing and has no internet.";
+    assert lib.assertMsg (private.idr.coturn.relay == "private" && private.idr.network.links.physical.publish == [] && (private.idr.network.links.physical.routes or []) == []) "The private gateway binds its attachment without publishing on the host.";
     assert lib.assertMsg (private.idr.coturn.settings.allowed-peer-ip == ["10.81.2.0-10.81.2.255" "fdad:41:0:0:0:0:0:42-fdad:41:0:0:0:0:0:42"]) "Private peers include the entire IPv4 CIDR and the single permitted IPv6 endpoint.";
     assert lib.assertMsg (map (entry: entry.port) onlyListener.idr.coturn.ipsecRules.inbound == [3478 3478]) "A private listener with mesh relays opens only listener ports on its attachment.";
     assert lib.assertMsg (lib.all (entry:

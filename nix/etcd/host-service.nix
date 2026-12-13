@@ -46,6 +46,7 @@ in {
   _class = "service";
   key = toString ./host-service.nix;
   imports = [
+    member.serviceOptions
     (member.service {
       inherit owned;
       groups = lib.optional issuing (tlsGroup name) ++ map (secret: secret.group) files;
@@ -70,6 +71,7 @@ in {
       };
     };
   config = {
+    idr.etcd.initialClusterState = lib.mkOptionDefault member.options.initialClusterState.default;
     assertions = [
       {
         assertion =

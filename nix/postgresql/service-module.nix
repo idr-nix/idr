@@ -381,8 +381,8 @@ in {
       };
     };
 
+    idr.network.restartOnAddressChange = lib.mkDefault true;
     idr.mesh = {
-      restartOnAddressChange = lib.mkDefault true;
       instanceName = lib.mkDefault {generate = true;};
       # Replication, rewinds and Patroni's API among the members, with the
       # PSK that the role gives them.

@@ -61,9 +61,9 @@ top: {lib, ...}: {
           system.services = {
             store = {
               imports = [top.self.modules.service.nix-grpc-store];
+              idr.network.links.physical.publish = publish 50051;
               idr.mesh = {
                 id = "111111111111";
-                publish = publish 50051;
               };
               idr.nix-grpc-store = {
                 inherit tls;
@@ -89,9 +89,9 @@ top: {lib, ...}: {
             # own.
             external = {
               imports = [top.self.modules.service.nix-grpc-store];
+              idr.network.links.physical.publish = publish 50053;
               idr.mesh = {
                 id = "333333333333";
-                publish = publish 50053;
               };
               idr.nix-grpc-store = {
                 inherit tls;
@@ -139,9 +139,9 @@ top: {lib, ...}: {
             # that the machine's does not.
             isolated = {
               imports = [top.self.modules.service.nix-grpc-store];
+              idr.network.links.physical.publish = publish 50052;
               idr.mesh = {
                 id = "222222222222";
-                publish = publish 50052;
               };
               idr.nix-grpc-store = {
                 inherit tls;

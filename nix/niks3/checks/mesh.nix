@@ -153,14 +153,14 @@ top: {lib, ...}: {
         ];
         system.services.objects = {
           imports = [top.self.modules.service.mesh];
+          idr.network.links.physical.publish = [
+            {
+              proto = "tcp";
+              port = storePort;
+            }
+          ];
           idr.mesh = {
             id = storeId;
-            publish = [
-              {
-                proto = "tcp";
-                port = storePort;
-              }
-            ];
             peers.${cacheId} = {
               psk = meshFixture.secret "psk";
               inbound = [

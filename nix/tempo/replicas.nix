@@ -394,7 +394,6 @@ in {
   service = group unit instance frontend replicaComponents;
   meshConfig = {
     instanceName = mkDefault {generate = true;};
-    restartOnAddressChange = mkDefault true;
     rolling.enable = mkDefault true;
     peers = {
       ${mesh.id} = {

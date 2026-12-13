@@ -1,11 +1,6 @@
-{
-  setupExe,
-  meshServices,
-}: {
+{meshServices, ...}: {
   config,
   lib,
-  options,
-  pkgs,
   ...
 }: let
   cfg = config.idr.mesh;
@@ -40,84 +35,51 @@
   routedInCluster = lib.filter (entry: entry.link.routes != [] && entry.link.cluster == meshServices.${entry.name}.cluster) declarations;
   reachedTwice = lib.filterAttrs (_: service: !(lib.allUnique (lib.concatMap (link: link.reaches) (lib.attrValues service.links)))) meshServices;
   routing = lib.any (entry: entry.link.routes != []) declarations;
-  pairs = lib.unique (map (entry: lib.sort lib.lessThan [entry.name entry.link.workload]) (lib.filter valid declarations));
-  links = lib.listToAttrs (map (pair: let
-    hash = builtins.hashString "sha256" (builtins.toJSON pair);
-    end = name: other: {
-      service = name;
-      inherit (meshServices.${name}) id ipv6Prefix;
-      # The routes this end reaches through the other.
-      inherit (meshServices.${name}.links.${meshServices.${other}.id}) reaches;
-    };
-  in
-    lib.nameValuePair (builtins.substring 0 16 hash) {
-      inherit pair;
-      profile = pkgs.writeText "idr-mesh-link-${hash}.json" (builtins.toJSON {
-        alias = "idr-mesh-link-${hash}";
-        ends = [(end (lib.elemAt pair 0) (lib.elemAt pair 1)) (end (lib.elemAt pair 1) (lib.elemAt pair 0))];
-      });
+
+  range = prefix: id: "${prefix}:${lib.concatMapStringsSep ":" (offset: builtins.substring offset 4 id) [0 4 8]}::";
+  address = name: let s = meshServices.${name}; in range s.ipv6Prefix s.id;
+  channels =
+    lib.mapAttrs (name: s: {
+      links = lib.mapAttrs' (_: link:
+        lib.nameValuePair link.workload {
+          channel = {
+            local = address name;
+            remote = address link.workload;
+            forwardDevice = "idr-mesh";
+            reaches = map (id: "${range meshServices.${link.workload}.ipv6Prefix id}/96") link.reaches;
+          };
+        }) (lib.filterAttrs (_: link: link.workload != null) s.links);
     })
-  pairs);
-  # Either workload's namespace starts the link, which waits for the other's.
-  # A workload does not depend on its links, so adding or changing one leaves
-  # it running.
-  linkServices = lib.mapAttrs' (short: link: let
-    namespaces = map (name: "idr-mesh-netns@${name}.service") link.pair;
-    command = action: "${setupExe} link ${action} ${link.profile}";
-  in
-    lib.nameValuePair "idr-mesh-link-${short}" {
-      description = "Mesh link between ${lib.concatStringsSep " and " link.pair}";
-      wantedBy = ["multi-user.target"] ++ namespaces;
-      after = namespaces;
-      partOf = namespaces;
-      before = lib.concatMap (name: map (unit: "${unit}.service") meshServices.${name}.networkUnits) link.pair;
-      unitConfig.ConditionPathExists = map (name: "/run/idr-mesh-netns/${name}/namespace") link.pair;
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-        ExecStart = command "create";
-        ExecStopPost = command "remove";
-        CapabilityBoundingSet = ["CAP_NET_ADMIN" "CAP_SYS_ADMIN" "CAP_DAC_OVERRIDE"];
-        NoNewPrivileges = true;
-        UMask = "0077";
-      };
-    })
-  links;
+    meshServices;
 in {
-  config = lib.mkIf cfg.enable (lib.mkMerge [
-    {
-      assertions = [
-        {
-          assertion = invalid == [];
-          message =
-            "A linked mesh peer must be the only service of this machine with that ID in its cluster, and declare the service back as linked: "
-            + lib.concatMapStringsSep ", " (entry: "${entry.name} declares ${entry.peer} in ${entry.link.cluster}") invalid
-            + ".";
-        }
-        {
-          assertion = misrouted == [] && reachedTwice == {};
-          message =
-            "Both services of a link must list the same routes, each a peer of exactly one of them in its cluster and reached by the other through no other peer or link: "
-            + lib.concatStringsSep ", " (map (entry: "${entry.name} and ${entry.link.workload}") misrouted ++ lib.attrNames reachedTwice)
-            + ".";
-        }
-        {
-          assertion = routedInCluster == [];
-          message =
-            "Only a mesh peer in another cluster can have routes: "
-            + lib.concatMapStringsSep ", " (entry: "${entry.name} declares routes for ${entry.peer}") routedInCluster
-            + ".";
-        }
-        {
-          assertion = !routing || lib.versionAtLeast config.boot.kernelPackages.kernel.version "6.17";
-          message = "Routes through linked mesh peers need Linux 6.17 or later, for per-interface IPv6 forwarding.";
-        }
-      ];
-      systemd.services = linkServices;
-    }
-    # A link works for two workloads, so its journal is the mesh's own.
-    (lib.optionalAttrs (options ? idr.telemetry) {
-      idr.telemetry.sources.idr-mesh.units = map (name: "${name}.service") (lib.attrNames linkServices);
-    })
-  ]);
+  config = lib.mkIf cfg.enable {
+    idr.network.namespaces = channels;
+    assertions = [
+      {
+        assertion = invalid == [];
+        message =
+          "A linked mesh peer must be the only service of this machine with that ID in its cluster, and declare the service back as linked: "
+          + lib.concatMapStringsSep ", " (entry: "${entry.name} declares ${entry.peer} in ${entry.link.cluster}") invalid
+          + ".";
+      }
+      {
+        assertion = misrouted == [] && reachedTwice == {};
+        message =
+          "Both services of a link must list the same routes, each a peer of exactly one of them in its cluster and reached by the other through no other peer or link: "
+          + lib.concatStringsSep ", " (map (entry: "${entry.name} and ${entry.link.workload}") misrouted ++ lib.attrNames reachedTwice)
+          + ".";
+      }
+      {
+        assertion = routedInCluster == [];
+        message =
+          "Only a mesh peer in another cluster can have routes: "
+          + lib.concatMapStringsSep ", " (entry: "${entry.name} declares routes for ${entry.peer}") routedInCluster
+          + ".";
+      }
+      {
+        assertion = !routing || lib.versionAtLeast config.boot.kernelPackages.kernel.version "6.17";
+        message = "Routes through linked mesh peers need Linux 6.17 or later, for per-interface IPv6 forwarding.";
+      }
+    ];
+  };
 }

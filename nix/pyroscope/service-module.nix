@@ -443,6 +443,7 @@ in {
       };
     };
 
+    idr.network.restartOnAddressChange = lib.mkIf cfg.replicas.enable (mkDefault true);
     idr.mesh = lib.mkMerge [
       {
         healthChecks.ready.http = {
@@ -455,7 +456,6 @@ in {
         shared = lib.optional discoversMetastore voters;
         rolling.enable = mkDefault true;
         instanceName = mkDefault {generate = true;};
-        restartOnAddressChange = mkDefault true;
         peers.${mesh.id} = {
           inherit (cfg.replicas) psk;
           inbound = map (port: {

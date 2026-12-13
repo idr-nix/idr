@@ -3,6 +3,8 @@
 packages:
   haskell/idr-agda-setup
   haskell/idr-common
+  haskell/idr-netlink
+  network
   mesh
   mesh/ca
   mesh/declaration

@@ -62,10 +62,9 @@ in {
         type = types.nullOr top.idr-lib.types.secret;
         default = null;
         description = ''
-          A forward proxy's environment, a file of `https_proxy` and the
-          like, as a bridge's `proxies` give it: the service reaches the
-          issuer through the proxy. A deployment that changes
-          it restarts the service.
+          Environment file with the forward proxy to use for the issuer.
+          Use the environment secret of an Envoy grant exposed to root.
+          A change to the file restarts the service.
         '';
       };
     };

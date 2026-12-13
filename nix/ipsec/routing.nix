@@ -272,7 +272,8 @@ in {
         iifname "idr-mesh" ip6 saddr ${range id} meta l4proto { 4, 41 } accept
       '')
       specs);
-    idr.mesh.nftables.tables.idr_ipsec_routing.content =
+    idr.network.mainTablePrefixes = allRoutes;
+    idr.network.nftables.tables.idr_ipsec_routing.content =
       chains
       + (
         if ipsecGateway

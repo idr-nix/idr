@@ -266,9 +266,11 @@ object store:
 # nix/role/traces/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
 system.services.tempo = {
   # ...
-  idr.mesh.internet = {
-    enable = true;
-    allow = [{proto = "tcp"; port = 443; destinations = ["2001:db8::30"];}];
+  imports = [top.inputs.idr.modules.service.envoy-gateways];
+  idr.envoy.gateways.outbound = {
+    id = "c3c3c3c3c3c3";
+    psk = {sopsFile = ./tempo-psk.enc.json; key = "egress";};
+    egress.hosts = ["s3.example.com:443"];
   };
   idr.tempo.settings.storage.trace = {
     backend = "s3";
@@ -283,8 +285,10 @@ system.services.tempo = {
 };
 ```
 
-Tempo reads the secret, without trailing newlines, when it starts. The
-connections to the object store leave with the address of Tempo's host.
+Tempo reads the secret, without trailing newlines, when it starts.
+Import `tempo.idr.envoy.gateways.outbound.module` on the
+[Envoy egress](../envoy/README.md#gateways). Give the gateway a
+[route](../network/README.md#route-traffic) to the store on TCP port 443.
 
 ### Deployments
 

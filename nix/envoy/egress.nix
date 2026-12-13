@@ -3,6 +3,8 @@
   top,
   lib,
   mesh,
+  network,
+  exposure,
 }: path: id: egress: let
   inherit (lib) mkOption types;
   meshId = mesh.id;
@@ -15,6 +17,10 @@
   # The gateway imports this service's declaration independently of whether
   # the client's system is built, so both systems check the grant.
   proxyPolicyAssertions = path: proxy: required: [
+    {
+      assertion = proxy.exposeTo == [] || (hasProxyPolicy proxy && proxy.passwords != [] && lib.allUnique proxy.exposeTo);
+      message = "${path}.exposeTo needs distinct namespaces, a forward proxy policy and at least one password.";
+    }
     {
       assertion = !(proxy.allowPublic && proxy.hostnames != []);
       message = "Choose one of ${path}.allowPublic and ${path}.hostnames.";
@@ -47,13 +53,23 @@
         message = "A forward proxy client needs its own mesh ID and a different gateway mesh ID for ${path}.";
       }
       {
-        assertion = proxies == [] || !mesh.internet.enable;
-        message = "A forward proxy client must have idr.mesh.internet.enable disabled.";
+        assertion = proxies == [] || network.effectiveUplinkRoutes == [];
+        message = "A forward proxy client must have no direct routes through physical.";
       }
     ]
     ++ proxyPolicyAssertions "${path}.forwardProxy" forwardProxy false
     ++ lib.concatLists (lib.mapAttrsToList (name: proxy: proxyPolicyAssertions "${path}.forwardProxies.${name}" proxy true) namedProxies);
   proxyOptions = {
+    exposeTo = mkOption {
+      type = types.listOf types.nonEmptyStr;
+      default = [];
+      description = "Local namespaces whose programs may connect to this grant with a password.";
+    };
+    exposed = mkOption {
+      type = types.attrsOf types.raw;
+      readOnly = true;
+      description = "The loopback address and runtime url and environment secrets per namespace in exposeTo.";
+    };
     allowPublic = lib.mkEnableOption "forward proxy access to arbitrary public destinations from this workload";
     hostnames = mkOption {
       type = types.listOf (types.strMatching "${dnsLabel}([.]${dnsLabel})*[.]?");
@@ -113,7 +129,7 @@
       description = ''
         Passwords that the gateway asks of this grant's callers, besides
         their mesh address, in `Proxy-Authorization`. They are for a workload
-        whose callers are programs that it cannot distinguish, as a bridge's. The
+        shared by callers the gateway cannot distinguish by address. The
         callers use the first, under the user name `idr-` and the first 16
         hexadecimal digits of its SHA-256. To rotate one without a pause,
         list the new one second, then first, then omit the old one, each
@@ -226,7 +242,7 @@ in {
         TLS included: this service verifies the host itself. The egress
         distinguishes hosts that share a port by the TLS server name. The egress listens on
         each port, which no other listener of it may take, and may connect
-        to it outside the mesh where `idr.mesh.internet` is enabled.
+        to it outside the mesh where its network routes permit.
       '';
     };
     tls = mkOption {
@@ -270,6 +286,7 @@ in {
       type = types.attrsOf (types.submodule ({config, ...}: {
         options = proxyOptions;
         config.url = proxyUrl config.port;
+        config.exposed = exposure.endpoints id config;
       }));
       default = {};
       description = ''
@@ -278,6 +295,7 @@ in {
       '';
     };
   };
+  config.forwardProxy.exposed = exposure.endpoints id forwardProxy;
   config.forwardProxy.url =
     if usesForwardProxy
     then proxyUrl forwardProxy.port
@@ -365,10 +383,6 @@ in {
       }
     ];
     idr.mesh.peers.${meshId}.inbound = inbound ++ map proxyInbound proxies;
-    idr.mesh.internet.allow = map (port: {
-      proto = "tcp";
-      port = lib.toInt port;
-    }) (lib.attrNames byPort);
     idr.forwardProxy.clients = lib.mkIf (proxies != []) {
       ${meshId} = lib.listToAttrs (map (proxy:
         lib.nameValuePair (toString proxy.port) (proxyGrant proxy

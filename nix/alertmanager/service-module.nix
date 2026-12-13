@@ -241,7 +241,7 @@ in {
         }) ["tcp" "udp"];
       };
     };
-    idr.mesh.restartOnAddressChange = lib.mkDefault cfg.replicas.enable;
+    idr.network.restartOnAddressChange = lib.mkDefault cfg.replicas.enable;
     idr.mesh.rolling.enable = lib.mkIf cfg.replicas.enable (lib.mkDefault true);
 
     # Peers send alerts to ready instances only.

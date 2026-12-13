@@ -24,7 +24,7 @@ import IDR.Common.Log (logLine, trySync)
 import IDR.Common.Process (limitDescriptors)
 import IDR.Common.Readiness qualified as Report
 import IDR.Common.State (readJson)
-import System.Directory (createDirectory, createDirectoryIfMissing, makeAbsolute, removePathForcibly)
+import System.Directory (createDirectory, createDirectoryIfMissing, doesFileExist, makeAbsolute, removePathForcibly)
 import System.Environment (getArgs, getEnv, getExecutablePath, lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (ExitSuccess), die)
 import System.FilePath (takeDirectory)
@@ -136,8 +136,12 @@ monitor config = do
   limitDescriptors
   threadWaitRead 4
   closeFd 4
-  let report = Fd 5
-  setFdOption report CloseOnExec True
+  setFdOption (Fd 5) CloseOnExec True
+  race_ (threadWaitRead 3) (watch (pure True) config (Fd 5))
+
+-- In a network-only workload the probes are the foreground program.
+watch :: IO Bool -> FilePath -> Fd -> IO ()
+watch networkReady config report = do
   checks <- readJson config
   invocation <- invocationId
   -- Read once: a credential that systemd refreshes is not what this runs.
@@ -145,13 +149,14 @@ monitor config = do
   samples <- newTVarIO Map.empty
   let publish = forever $ do
         now <- Report.bootSeconds
+        connected <- networkReady
         observed <- readTVarIO samples
         let results = Map.mapWithKey (\name _ -> effective now (Map.lookup name observed)) checks
-            ready = all (== Passing) (Map.elems (Map.intersection results (Map.filter required checks)))
+            ready = connected && all (== Passing) (Map.elems (Map.intersection results (Map.filter required checks)))
             report' = Report.Readiness invocation (now + Report.freshSeconds) ready (Map.map label results) definition
         Report.writeReport report report'
         threadDelay 1000000
-  race_ (threadWaitRead 3) (concurrently_ publish (mapConcurrently_ (probe samples) (Map.toList checks)))
+  concurrently_ publish (mapConcurrently_ (probe samples) (Map.toList checks))
 
 -- The name of the report's descriptor, which OpenFile= gives.
 reportName :: Text
@@ -237,6 +242,7 @@ main =
   getArgs >>= \case
     "launch" : config : "--" : program : args -> launch config program args
     ["monitor", config] -> monitor config
+    ["watch", config, marker] -> takeReport >>= watch (doesFileExist marker) config
     ["prepare", report] -> prepare report
     ["wait", report] -> waitReady report
-    _ -> die "usage: idr-mesh-readiness launch CHECKS -- PROGRAM [ARG...] | prepare REPORT | wait REPORT"
+    _ -> die "usage: idr-mesh-readiness launch CHECKS -- PROGRAM [ARG...] | watch CHECKS NETWORK_READY | prepare REPORT | wait REPORT"

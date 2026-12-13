@@ -654,7 +654,7 @@ top: {lib, ...}: {
           };
           # The gateway, which finds the carrier by DNS.
           beta = {nodes, ...}: {
-            idr.mesh.internet.nameservers = ["192.168.1.1"];
+            idr.network.dns.nameservers = ["192.168.1.1"];
             # The gateway's state on a small filesystem of its own, of which one
             # record is a share that counts.
             virtualisation.fileSystems."/var/lib/private/idr-sip-gateway" = {

@@ -75,8 +75,8 @@ top: {lib, ...}: {
                 }
               ];
               firewall.input = lib.mkForce "";
-              nftables.tables = lib.mkForce {};
             };
+            firewall.configuration.system.services.app.idr.network.nftables.tables = lib.mkForce {};
             # A deployment that changes a workload's rules and restarts it:
             # its start finds the new rules.
             firewall.configuration.system.services.tlsd = {
@@ -150,8 +150,8 @@ top: {lib, ...}: {
             # beta's app opens a port to every peer by a rule of its own, and
             # has a table of its own.
             (lib.mkIf (name == "beta") {
-              app.idr.mesh = {
-                firewall.input = "tcp dport 8083 accept";
+              app.idr.mesh.firewall.input = "tcp dport 8083 accept";
+              app.idr.network = {
                 nftables.tables.custom.content = ''
                   chain input {
                     type filter hook input priority filter; policy accept;
@@ -192,11 +192,11 @@ top: {lib, ...}: {
             })
           ];
           systemd.services.mesh-isolation-dns-probe = lib.mkIf (name == "alpha") {
-            requires = ["idr-mesh-dns-netns.service"];
-            after = ["idr-mesh-dns-netns.service"];
+            requires = ["idr-network-prepare.service"];
+            after = ["idr-network-prepare.service"];
             serviceConfig = {
               ExecStart = httpd probeRoot 8080;
-              NetworkNamespacePath = "/run/netns/idr-dns";
+              NetworkNamespacePath = "/run/netns/idr-@dns";
               DynamicUser = true;
             };
           };
@@ -244,7 +244,7 @@ top: {lib, ...}: {
           alpha.wait_for_unit("caller.service", timeout=120)
           alpha.wait_for_unit("mesh-isolation-dns-probe.service")
           profiles = json.loads(alpha.succeed("cat /etc/idr-mesh/dns.json"))["services"]
-          mesh_units = ["app.service", "idr-mesh-dns.service"]
+          mesh_units = ["app.service", "idr-network-dns.service"]
 
           def mesh_pids():
               return {
@@ -253,7 +253,7 @@ top: {lib, ...}: {
               }
 
           original_pids = mesh_pids()
-          dns_pid = original_pids["idr-mesh-dns.service"]
+          dns_pid = original_pids["idr-network-dns.service"]
 
           def http(address, port=8080):
               return (
@@ -268,10 +268,16 @@ top: {lib, ...}: {
               status, output = machine.execute(command)
               assert status == 28, f"expected a firewall timeout, got {status}: {output}"
 
+          # Remove both layers on one end so only the opposite end can
+          # enforce isolation. Pause reconciliation until we restore them.
+          def remove_dns_firewalls(name):
+              alpha.succeed("systemctl stop idr-networkd")
+              for table in ("idr_network_dns", "idr_network"):
+                  alpha.succeed(namespace(name, "nft delete table inet " + table))
+
           def restore_dns_firewalls():
-              alpha.succeed("systemctl reload idr-mesh-dns-netns.service")
-              for service, profile in profiles.items():
-                  alpha.succeed(namespace(f"idr-mesh-{service}", f"nft -f {profile['clientFirewall']}"))
+              alpha.succeed("systemctl start idr-networkd")
+              alpha.wait_until_succeeds("idr-network status | jq -e '.observed.errors == {}'", timeout=30)
 
           def check_nscd_isolation():
               result = json.loads(beta.succeed(inside(
@@ -337,21 +343,21 @@ top: {lib, ...}: {
           with subtest("each end of the DNS link independently rejects non-DNS connections"):
               client = profiles["isolated"]
               to_dns = namespace("idr-mesh-isolated", http(client["serverAddress"]))
-              from_dns = namespace("idr-dns", http(client["clientAddress"]) + " --local-port 53")
+              from_dns = namespace("idr-@dns", http(client["clientAddress"]) + " --local-port 53")
               assert alpha.succeed(namespace("idr-mesh-isolated", http(client["clientAddress"]))).strip() == "isolated"
-              alpha.succeed("systemctl stop idr-mesh-dns.service")
+              alpha.succeed("systemctl stop idr-network-dns.service")
               try:
-                  alpha.succeed(namespace("idr-dns", "nft delete table inet idr_mesh_dns"))
-                  assert alpha.succeed(namespace("idr-dns", http(client["serverAddress"]))).strip() == "reachable"
+                  remove_dns_firewalls("idr-@dns")
+                  assert alpha.succeed(namespace("idr-@dns", http(client["serverAddress"]))).strip() == "reachable"
                   blocked(alpha, to_dns)
                   blocked(alpha, from_dns)
                   restore_dns_firewalls()
-                  alpha.succeed(namespace("idr-mesh-isolated", "nft delete table inet idr_mesh_dns"))
+                  remove_dns_firewalls("idr-mesh-isolated")
                   blocked(alpha, to_dns)
                   blocked(alpha, from_dns)
               finally:
                   restore_dns_firewalls()
-                  alpha.succeed("systemctl start idr-mesh-dns.service")
+                  alpha.succeed("systemctl start idr-network-dns.service")
               alpha.wait_until_succeeds(request("beta"))
 
           with subtest("the DNS namespace cannot forward traffic between services"):
@@ -359,13 +365,13 @@ top: {lib, ...}: {
                   alpha.succeed(
                       f"ip -n idr-mesh-{source} -6 route add {profiles[target]['clientAddress']}/128 "
                       + f"via {profiles[source]['serverAddress']} dev idr-dns",
-                      namespace(f"idr-mesh-{source}", "nft delete table inet idr_mesh_dns"),
                   )
-              alpha.succeed(namespace("idr-dns", "sysctl -w net.ipv6.conf.all.forwarding=1"))
+                  remove_dns_firewalls(f"idr-mesh-{source}")
+              alpha.succeed(namespace("idr-@dns", "sysctl -w net.ipv6.conf.all.forwarding=1"))
               cross_service = namespace("idr-mesh-app", http(profiles["isolated"]["clientAddress"]))
               try:
                   blocked(alpha, cross_service)
-                  alpha.succeed(namespace("idr-dns", "nft delete table inet idr_mesh_dns"))
+                  remove_dns_firewalls("idr-@dns")
                   assert alpha.succeed(cross_service).strip() == "isolated"
               finally:
                   restore_dns_firewalls()
@@ -424,7 +430,7 @@ top: {lib, ...}: {
               alpha.succeed("systemctl restart idr-etcd-rbac-main.service")
               # Retiring the stopped workload and registering it again need logins
               # with the new password.
-              beta.succeed("systemctl stop app.service")
+              beta.succeed("systemctl stop idr-mesh-netns@app.service")
               beta.wait_until_fails("test -e /run/idr-mesh-agent/registered/app", timeout=60)
               beta.succeed("systemctl start app.service")
               wait_registered(beta)
@@ -453,6 +459,16 @@ top: {lib, ...}: {
               assert used == [real], used
               status = json.loads(alpha.succeed("idr-mesh status"))["workloads"]["app"]
               assert status["ignoredInstances"] == 1, status
+              alpha.wait_until_succeeds(request("beta"))
+              # An unrelated registration that lists no peers cannot
+              # displace a mutual peer even while its program is stopped.
+              beta.succeed("systemctl stop app.service")
+              alpha.wait_until_succeeds(
+                  f"jq -e '.state.peers[] | select(.instanceId == \"{real}\") | .readiness.state == \"unready\"' /run/idr-mesh-agent/peers/app.json"
+              )
+              wait_mesh_idle(alpha)
+              assert alpha.succeed("jq -r '.state.peers[0].instanceId' /run/idr-mesh-apply/app/desired.json").strip() == real
+              beta.succeed("systemctl start app.service")
               alpha.wait_until_succeeds(request("beta"))
 
           with subtest("a workload trusts the certificates that a peer shares, updated in place"):
@@ -633,12 +649,30 @@ top: {lib, ...}: {
               assert "DNS:tls.example.test" in limits and "IP:0.0.0.0/0.0.0.0" in limits, limits
               assert json.loads(beta.succeed(f"jq -c .value.limits {value}")) == [["tls.example.test"]]
 
+              # A second issuance can run between the first one and
+              # the application's check of its startup prerequisites.
+              override = "/run/systemd/system/idr-mesh-tls@tlsd.service.d"
+              marker = "/run/idr-mesh-steps/tlsd/tls"
+              beta.succeed(
+                  f"mkdir -p {override}",
+                  "printf '[Service]\\nExecStartPre=${pkgsLinux.coreutils}/bin/touch /run/refreshing\\n"
+                  "ExecStartPre=${pkgsLinux.coreutils}/bin/sleep 3\\nExecStartPre=${pkgsLinux.coreutils}/bin/false\\n'"
+                  f" > {override}/delay.conf",
+                  "systemctl daemon-reload",
+                  "systemctl start --no-block idr-mesh-tls@tlsd.service",
+              )
+              beta.wait_until_succeeds("test -e /run/refreshing", timeout=15)
+              beta.succeed(f"test -r {marker}")
+              beta.wait_until_succeeds("systemctl is-failed idr-mesh-tls@tlsd.service", timeout=15)
+              beta.fail(f"test -e {marker}")
+              alpha.succeed(fetch.format("tls.example.test"))
+              beta.succeed(f"rm {override}/delay.conf", "systemctl daemon-reload")
               # A run within a day of the last one issues nothing, and the
               # workload goes on.
               served = "openssl s_client -connect [::1]:8443 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint"
               tlsd = beta.succeed("systemctl show tlsd.service --property=MainPID --value").strip()
               first_served = beta.succeed(inside(served, "tlsd"))
-              beta.succeed("systemctl start idr-mesh-tls@tlsd.service")
+              beta.succeed("systemctl start idr-mesh-tls@tlsd.service", f"test -r {marker}")
               assert beta.succeed("systemctl show tlsd.service --property=MainPID --value").strip() == tlsd
               # Without the certificate on record, as a day later, it issues
               # another, and the workload restarts to serve it.

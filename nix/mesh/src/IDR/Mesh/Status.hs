@@ -207,10 +207,7 @@ workload now name declared = do
       withdrawing = case (result, unit >>= unitInvocation) of
         (Just operation, Just ident) -> rollPhase operation `elem` ["draining", "starting"] && rollInvocation operation == ident
         _ -> False
-      readiness =
-        if Inventory.healthChecked declared
-          then Just (not withdrawing && maybe False unitRunning unit && maybe False Health.ready health)
-          else Nothing
+      readiness = Just (not withdrawing && maybe False (\u -> unitRunning u && unitNetworkReady u) unit && (not (Inventory.healthChecked declared) || maybe False Health.ready health))
   -- Also while a replacement waits for its checks, to tell which one that is.
   let started = maybe False (\u -> unitRunning u || unitActive u == "activating") unit
   let progress = rolloutOf (if started then health >>= Health.definition else Nothing) readiness <$> rolling

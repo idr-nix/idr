@@ -122,7 +122,7 @@ and run `nix run "git+https://github.com/idr-nix/idr" -- idr-mk-project .`
 - [Service mesh](./nix/mesh/README.md)
   - [Mesh operations](./docs/mesh-operations.md)
 - [Envoy](./nix/envoy/README.md)
-- [Bridges](./nix/bridge/README.md)
+- [Network namespaces](./nix/network/README.md)
 - [Nix daemons of services](./nix/nix-daemon/README.md)
 - [agentgateway](./nix/agentgateway/README.md)
 - [Authelia](./nix/authelia/README.md)

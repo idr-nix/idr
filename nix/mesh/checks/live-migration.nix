@@ -3,7 +3,6 @@ top: {lib, ...}: {
     checks.mesh-live-migration = pkgs.testers.runNixOSTest ({meshFixture, ...}: let
       keys = import "${top.inputs.nixpkgs}/nixos/tests/ssh-keys.nix" pkgs;
       rootLink = {
-        enable = true;
         publish = [
           {
             proto = "tcp";
@@ -15,31 +14,45 @@ top: {lib, ...}: {
       imports = [(lib.modules.importApply ./fixture.nix {inherit top;})];
       name = "mesh-live-migration";
       nodes.beta = {
+        virtualisation.vlans = [1 2];
+        idr.network.physical.excludedInterfaces = ["eth2"];
         virtualisation.writableStore = true;
         networking.useNetworkd = true;
+        services.resolved.enable = false;
         networking.firewall.filterForward = true;
         services.openssh.enable = true;
         users.users.root.openssh.authorizedKeys.keys = [keys.snakeOilEd25519PublicKey];
         networking.firewall.allowedTCPPorts = [8081];
         environment.systemPackages = [pkgs.tmux];
+        system.services.app.idr.network.links.root.names = ["host.test"];
         systemd.services.host-http = {
           wantedBy = ["multi-user.target"];
           serviceConfig.ExecStart = "${lib.getExe pkgs.busybox} httpd -f -p [::]:8081 -h ${pkgs.writeTextDir "index.html" "host"}";
         };
-        system.services.app.idr.mesh.publish = [
+        system.services.app.idr.network.links.physical.publish = [
           {
             proto = "tcp";
             port = 8080;
           }
         ];
-        specialisation.live.configuration.idr.network.physical = {
-          enable = true;
-          liveMigration = true;
-          inherit rootLink;
+        specialisation.live.configuration.idr.network = {
+          physical.enable = true;
+          physical.liveMigration = true;
+          interfaces.private = {
+            namespace = "app";
+            match.macAddress = "52:54:00:12:02:02";
+          };
+          namespaces.root.links.physical = rootLink;
         };
-        specialisation.normal.configuration.idr.network.physical = {
-          enable = true;
-          inherit rootLink;
+        specialisation.normal.configuration.idr.network = {
+          physical.enable = true;
+          namespaces.root.links.physical = rootLink;
+          namespaces.physical.links.app.names = ["private.test"];
+        };
+        specialisation.normal.configuration.system.services.lookup = {
+          idr.network.placement = "physical";
+          process.argv = ["${pkgs.coreutils}/bin/sleep" "infinity"];
+          systemd.service.serviceConfig.DynamicUser = true;
         };
       };
       testScript =
@@ -57,6 +70,8 @@ top: {lib, ...}: {
           wg = "ip netns exec idr-mesh-app wg show idr-mesh"
           device = "ip -n idr-mesh-app -j link show dev idr-mesh"
           index = json.loads(beta.succeed(device))[0]["ifindex"]
+          root_link = "ip -n idr-mesh-app -j link show dev idr-publish"
+          root_index = json.loads(beta.succeed(root_link))[0]["ifindex"]
           beta.succeed("ip -n idr-mesh-app -6 address add fd00:42::1/128 dev idr-mesh",
                        "ip -n idr-mesh-app -6 route add fd00:43::/64 dev idr-mesh metric 77")
           key = beta.succeed(wg + " public-key").strip()
@@ -69,7 +84,7 @@ top: {lib, ...}: {
           # Start the switch over the uplink it will move. tmux keeps it on
           # the guest while sshd changes to socket activation in physical.
           alpha.succeed("install -m 0600 ${keys.snakeOilEd25519PrivateKey} /tmp/test-key")
-          ssh = "ssh -i /tmp/test-key -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=accept-new root@192.168.1.2 "
+          ssh = "ssh -n -i /tmp/test-key -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=accept-new root@192.168.1.2 "
           run_switch = "${pkgs.writers.writeNu "switch-live" ''
             let result = (^nixos-rebuild switch --store-path /run/booted-system/specialisation/live --no-reexec out+err>| complete)
             $result.stdout | save /run/live-switch.log
@@ -85,6 +100,9 @@ top: {lib, ...}: {
           beta.succeed("systemctl is-active --quiet idr-physical-live-migration", "ip -n physical link show eth1", "ip netns exec physical " + socket)
           beta.fail("ip link show eth1", socket)
           assert json.loads(beta.succeed(device))[0]["ifindex"] == index
+          assert json.loads(beta.succeed(root_link))[0]["ifindex"] == root_index
+          beta.succeed("ip -n idr-mesh-app link show idr-uplink")
+          beta.fail("ip -n idr-mesh-app -o link show | grep ' idrn'")
           beta.succeed("ip -n idr-mesh-app -6 address show dev idr-mesh | grep fd00:42::1/128",
                        "ip -n idr-mesh-app -6 route show fd00:43::/64 | grep 'dev idr-mesh.*metric 77'")
           assert beta.succeed(wg + " public-key").strip() == key
@@ -96,9 +114,18 @@ top: {lib, ...}: {
 
           beta.succeed("systemctl restart systemd-networkd")
           assert alpha.succeed("curl -fsS --max-time 3 http://192.168.1.2:8081/").strip() == "host"
+          # The SSH probe's user manager can exit while the next switch
+          # lists its units. Wait for logout to finish.
+          beta.wait_until_succeeds("systemctl show user@0.service -p ActiveState --value | grep -Fx inactive", timeout=60)
           switch("live")
           assert invocation("idr-physical-live-migration") == migration
+          beta.succeed("ip -n idr-mesh-app link show private | grep -i 52:54:00:12:02:02")
           switch("normal")
+          beta.succeed("ip -o link show eth2 | grep 'group default'")
+          beta.fail("ip -n physical link show eth2", "systemctl is-active systemd-resolved")
+          beta.wait_for_unit("lookup.service")
+          for host in ("private.test", "app.link.idr"):
+              beta.succeed(inside(f"getent hosts {host} | grep ^fd", "lookup"))
           beta.fail("systemctl cat idr-physical-live-migration.service")
           beta.succeed("ip netns exec physical " + socket)
           alpha.succeed(request("beta"))

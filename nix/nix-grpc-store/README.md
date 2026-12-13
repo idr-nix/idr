@@ -138,17 +138,18 @@ the cache's key. Give niks3 an audience of its own.
 
 A client machine's nix-daemon sends its builds to the store, with a
 [token of its own](../oidc-tokens/README.md#a-machines-token). The client
-machine reaches the store and the issuer, behind the ingress, through a
-[bridge](../bridge/README.md):
+machine uses [transparent proxies](../network/README.md#proxy-individual-sockets)
+to reach the store and the issuer through the ingress.
 
 ```nix
-# nix/role/ci/nixos-module.nix, with the oidc-tokens and bridge modules of top.inputs.idr.modules.nixos among its imports
+# In the CI role, which imports top.inputs.idr.modules.nixos.oidc-tokens
 config = lib.mkIf cfg.enable {
-  idr.bridges.host = {
-    id = "c1c1c1c1c1c1";
-    network = "127.0.2";
-    hosts = ["builder.example.com:443" "auth.example.com:443"];
+  system.services.host = {
+    imports = [top.inputs.idr.modules.service.mesh];
+    idr.mesh.id = "c1c1c1c1c1c1";
   };
+  idr.network.namespaces.root.links.host.proxies =
+    lib.genAttrs ["builder.example.com" "auth.example.com"] (host: {inherit host; port = 443;});
   system.services.host.idr.mesh.peers."e1e1e1e1e1e1" = {
     psk = {sopsFile = ./ci-psk.enc.json; key = "psk";};
     names = ["builder.example.com" "auth.example.com"];
@@ -176,7 +177,7 @@ config = lib.mkIf cfg.enable {
 };
 ```
 
-The ingress role declares the bridge as its peer, with the same PSK and
+The ingress role declares `c1c1c1c1c1c1` as its peer, with the same PSK and
 `inbound = [{proto = "tcp"; port = 443;}];`. The issuer signs the client's
 access tokens and gives them the store's audience, as the
 [token's guide](../oidc-tokens/README.md#a-machines-token) shows. The
@@ -360,10 +361,9 @@ needs trust, as a builder does, makes that nix-daemon trust every client
 that it has. Give such a workload a nix-daemon of its own. Other users join
 that nix-daemon only if they may be trusted.
 
-On a machine with IDR's preset, the machine's own nix-daemon has internet
-access only with `idr.network.physical.rootLink.internet.enable`. Without
-it, give the nix-daemon a [bridge](../bridge/README.md) for caches and
-downloads.
+With IDR's preset the machine's nix-daemon runs in root. Configure
+[proxies for the cache](#clients) and a
+[forward proxy for downloads](../envoy/README.md#share-a-grant-with-local-programs).
 
 ### Operations
 

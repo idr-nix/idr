@@ -27,6 +27,11 @@ top: {lib, ...}: {
             prefixLength = 64;
           }
         ];
+        # Apply the fallback after the etcd proxy's own network file.
+        systemd.network.networks."zz-catch-all" = {
+          matchConfig.Name = "idr-*";
+          address = ["192.0.2.87/32"];
+        };
         # Only the uplink manager learns this DNS address.
         systemd.network.netdevs.test-bridge.netdevConfig = {
           Kind = "bridge";
@@ -41,7 +46,6 @@ top: {lib, ...}: {
           address = ["192.168.1.2/24" "2001:db8:1::2/64"];
           dns = ["192.168.1.1"];
         };
-        idr.mesh.internet.nameservers = ["192.168.1.1"];
         boot.initrd = {
           systemd.network.enable = true;
           availableKernelModules = ["virtio_net"];
@@ -73,13 +77,29 @@ top: {lib, ...}: {
           };
         };
         idr.network.physical.enable = true;
+        networking.firewall.filterForward = true;
+        idr.network.physical.extraForwardRules = ''
+          iifname "hotspot" oifname "uplink0" ip saddr 198.18.1.2 ip protocol icmp accept
+          iifname "uplink0" oifname "hotspot" ct state established,related accept
+        '';
+        idr.network.namespaces.physical.nftables.tables.hotspot.content = ''
+          chain translate {
+            type nat hook postrouting priority srcnat; policy accept;
+            iifname "hotspot" oifname "uplink0" ip saddr 198.18.1.2 masquerade
+          }
+        '';
         services.openssh.enable = true;
+        networking.hosts."127.0.0.1" = ["root-http.test"];
+        idr.network.namespaces.physical.links.root.proxies.web = {
+          host = "root-http.test";
+          port = 8084;
+        };
         system.services.probe = {
           idr.network = lib.mkDefault {join = "app";};
           process.argv = ["${pkgs.coreutils}/bin/sleep" "infinity"];
           systemd.service.serviceConfig.DynamicUser = true;
         };
-        system.services.app.idr.mesh.publish = [
+        system.services.app.idr.network.links.physical.publish = [
           {
             proto = "tcp";
             port = {
@@ -90,8 +110,7 @@ top: {lib, ...}: {
           }
         ];
         specialisation.ingressOnly.configuration = {
-          idr.network.physical.rootLink = {
-            enable = true;
+          idr.network.namespaces.root.links.physical = {
             publish = [
               {
                 proto = "tcp";
@@ -103,7 +122,7 @@ top: {lib, ...}: {
               }
             ];
           };
-          system.services.app.idr.mesh.publish = [
+          system.services.app.idr.network.links.physical.publish = [
             {
               proto = "tcp";
               port = 8083;
@@ -116,9 +135,8 @@ top: {lib, ...}: {
         };
         specialisation.drainLast.configuration = {
           system.services.probe.idr.network.placement = "root";
-          system.services.app.idr.mesh.publish = lib.mkForce [];
-          idr.network.physical.rootLink = {
-            enable = true;
+          system.services.app.idr.network.links.physical.publish = lib.mkForce [];
+          idr.network.namespaces.root.links.physical = {
             publish = [
               {
                 proto = "tcp";
@@ -133,10 +151,28 @@ top: {lib, ...}: {
         };
         specialisation.migration.configuration = {
           system.services.probe.idr.network.placement = "physical";
+          networking.hosts."127.0.0.1" = ["second-http.test"];
+          idr.network.namespaces.physical.links.root.proxies.second = {
+            host = "second-http.test";
+            port = 8084;
+          };
           systemd.network.networks."90-unused".matchConfig.Name = "unused";
-          idr.network.physical.rootLink = {
-            enable = true;
-            internet.enable = true;
+          idr.network.namespaces.root.dns.upstream = "physical";
+          idr.network.namespaces.physical.dns.zones."split.physical.test".nameservers = ["192.168.1.1"];
+          idr.network.namespaces.root.mainTablePrefixes = ["198.18.0.0/24"];
+          idr.network.namespaces.root.links.physical.natSources = [
+            {
+              interface = "guests";
+              sources = ["198.18.0.2"];
+            }
+          ];
+          idr.network.namespaces.root.links.physical = {
+            routes = [
+              {
+                destinations = ["0.0.0.0/0" "::/0"];
+                masquerade = true;
+              }
+            ];
             publish = [
               {
                 proto = "tcp";
@@ -152,30 +188,31 @@ top: {lib, ...}: {
               }
             ];
           };
-          system.services.app.idr.mesh = {
+          system.services.app.idr.network.dns.upstream = "physical";
+          system.services.app.idr.network.links.physical = {
             publish = [
               {
                 proto = "tcp";
                 port = 8082;
               }
             ];
-            internet = {
-              enable = true;
-              allow = [
-                {
-                  proto = "tcp";
-                  port = 2379;
-                }
-                {
-                  proto = "udp";
-                  port = {
-                    from = 60006;
-                    to = 60008;
-                  };
-                  destinations = ["192.168.1.1"];
-                }
-              ];
-            };
+            routes = [
+              {
+                masquerade = true;
+                destinations = ["0.0.0.0/0" "::/0"];
+                proto = "tcp";
+                port = 2379;
+              }
+              {
+                proto = "udp";
+                port = {
+                  from = 60006;
+                  to = 60008;
+                };
+                destinations = ["192.168.1.1"];
+                masquerade = true;
+              }
+            ];
           };
         };
         systemd.services.root-keepalive = {
@@ -209,7 +246,7 @@ top: {lib, ...}: {
           alpha.succeed(fetch(8080), "curl -gfsS --max-time 3 http://[2001:db8:1::2]:8080/")
           alpha.succeed("ip address add 192.168.1.42/24 dev eth1")
           alpha.fail("curl --interface 192.168.1.42 -fsS --max-time 2 http://192.168.1.2:8080/")
-          publish_ip = beta.succeed("jq -r .state.workloadAddress4 /run/idr-mesh-publish/app/state.json").strip()
+          publish_ip = beta.succeed("jq -r .namespaces.app.ipv4 /etc/idr-network/config.json").strip()
           beta.fail(f"ip netns exec physical curl -fsS --max-time 2 http://{publish_ip}:8080/")
           alpha.fail(fetch(8083))
           # Send exchanges on one TCP session across both switches. Also
@@ -294,9 +331,41 @@ top: {lib, ...}: {
               alpha.wait_until_succeeds(f"test -f /run/peer-{port}-ready")
               beta.succeed(f"echo {port} | ${pkgs.socat}/bin/socat -u - UNIX-SENDTO:/run/test-udp-{sender}")
               return int(alpha.wait_until_succeeds(f"cat /run/peer-{port}-source", timeout=10))
+          # Reproduce the running physical.rootLink configuration.
+          beta.succeed(
+              "systemctl stop idr-networkd",
+              "ip link add idr-physical address 02:69:64:72:00:01 type veth peer name idr-root address 02:69:64:72:00:02 netns physical",
+              "ip link set idr-physical group 4271 up",
+              "ip -n physical link set idr-root up",
+          )
+          for flag, src, gateway, bits in [("-4", "10.202.0.1", "10.202.0.0", 31), ("-6", "fd1d:7068:7973::2", "fd1d:7068:7973::1", 126)]:
+              beta.succeed(
+                  f"ip addr add {src}/{bits} dev idr-physical",
+                  f"ip -n physical addr add {gateway}/{bits} dev idr-root",
+                  f"ip {flag} route add default via {gateway} dev idr-physical table 4271",
+                  f"ip {flag} rule add pref 4271 from {src} table 4271",
+                  f"ip {flag} rule add pref 32768 ipproto udp table 4271",
+              )
+          agent = beta.succeed("systemctl show -p InvocationID --value idr-mesh-agent")
+          resolvers = "systemctl show -p InvocationID --value systemd-resolved idr-physical-resolved"
+          resolver_ids = beta.succeed(resolvers)
           beta.succeed("/run/booted-system/specialisation/migration/bin/switch-to-configuration test")
+          assert beta.succeed("systemctl show -p InvocationID --value idr-mesh-agent") == agent
+          for flag in ("-4", "-6"):
+              beta.fail(f"ip {flag} rule show | grep 'lookup 4271'")
+          beta.succeed("ip link show idr-physical | grep idr-network-")
           check_probe("/run/netns/physical")
-          beta.wait_until_succeeds(inside("getent ahostsv4 physical.test | grep 192.168.1.1", "probe"))
+          beta.succeed("getent ahostsv4 root-http.test | grep -F 127.0.0.1")
+          for host in ("root-http.test", "second-http.test"):
+              assert beta.succeed(inside(f"curl --noproxy '*' -fsS --max-time 3 http://{host}:8084/", "probe")).strip() == "root"
+          with subtest("reload separate DNS delegates for root and physical"):
+              assert beta.succeed(resolvers) == resolver_ids
+              root_domains = beta.succeed("resolvectl domain")
+              physical_domains = beta.succeed(inside("resolvectl domain", "probe"))
+              assert "~." in root_domains and "~split.physical.test" not in root_domains, root_domains
+              assert "~." not in physical_domains and "~split.physical.test" in physical_domains, physical_domains
+              beta.wait_until_succeeds(inside("getent ahostsv4 split.physical.test | grep 192.168.1.1", "probe"))
+              beta.wait_until_succeeds(inside("getent ahostsv4 physical.test | grep 192.168.1.1", "probe"))
           assert alpha.wait_until_succeeds(fetch(8083)).strip() == "root"
           assert public_source("root", 60006) == 8086
           assert public_source("mesh", 60007) != 8086
@@ -304,7 +373,29 @@ top: {lib, ...}: {
           assert alpha.succeed("curl -gfsS --max-time 3 http://[2001:db8:1::2]:8083/").strip() == "root"
           beta.succeed("ping -6 -c1 2001:db8:1::1")
           beta.succeed("ip route get 1.1.1.1 | grep idr-physical", "ping -c1 192.168.1.1")
+          with subtest("attached clients use only their granted forwarding path"):
+              for net, link, subnet in [("", "guests", "198.18.0"), ("-n physical", "hotspot", "198.18.1")]:
+                  beta.succeed(
+                      f"ip netns add {link}",
+                      f"ip {net} link add {link} type veth peer name client netns {link}",
+                      f"ip {net} addr add {subnet}.1/24 dev {link}",
+                      f"ip {net} link set {link} up",
+                      f"ip -n {link} addr add {subnet}.2/24 dev client",
+                      f"ip -n {link} link set client up",
+                      f"ip -n {link} route add default via {subnet}.1",
+                      f"ip netns exec {link} ping -c1 -W2 192.168.1.1",
+                      f"ip -n {link} addr add {subnet}.3/24 dev client",
+                  )
+                  beta.fail(f"ip netns exec {link} ping -I {subnet}.3 -c1 -W1 192.168.1.1")
           beta.wait_until_succeeds("getent ahostsv4 physical.test | grep 192.168.1.1")
+          beta.fail("ip address show idr-dns | grep 192.0.2.87", "ip -n physical address show idr-dns | grep 192.0.2.87")
+          with subtest("DNS delegates survive replacement of both DNS links"):
+              beta.succeed("ip link delete idr-dns", "ip -n physical link delete idr-dns")
+              beta.wait_until_succeeds("ip link show idr-dns", timeout=30)
+              beta.wait_until_succeeds("ip -n physical link show idr-dns", timeout=30)
+              beta.wait_until_succeeds("getent ahostsv4 repaired.physical.test | grep 192.168.1.1")
+              beta.wait_until_succeeds(inside("getent ahostsv4 repaired.split.physical.test | grep 192.168.1.1", "probe"))
+              assert beta.succeed(resolvers) == resolver_ids
           beta.succeed(inside("getent ahostsv4 physical.test | grep 192.168.1.1"))
           assert beta.succeed("systemctl show -p InvocationID --value app") == pid
           # Move one published port to a ready workload. Keep an HTTP/1.1
@@ -330,6 +421,8 @@ top: {lib, ...}: {
           ''}")
           alpha.wait_until_succeeds("test -e /run/draining")
           beta.succeed("/run/booted-system/specialisation/ingressOnly/bin/switch-to-configuration test")
+          assert "~split.physical.test" not in beta.succeed(inside("resolvectl domain", "idr-physical-resolved"))
+          assert "~." not in beta.succeed("resolvectl domain")
           check_probe("/run/idr-mesh-netns/app/namespace")
           beta.wait_until_succeeds(request("alpha", "probe"))
           beta.succeed(inside("curl -gfsS http://[::1]:8080/", "probe"))
@@ -360,22 +453,28 @@ top: {lib, ...}: {
           alpha.succeed("test $(systemctl show continuity --property=Result --value) = success")
           # Expire closed HTTP connections without waiting for TCP TIME_WAIT.
           beta.succeed("ip netns exec physical ${pkgs.conntrack-tools}/bin/conntrack -D -p tcp --state TIME_WAIT || true")
-          beta.wait_until_fails("ip -n idr-mesh-app link show idr-publish", timeout=150)
+          beta.wait_until_fails("ip -n idr-mesh-app link show idr-uplink", timeout=150)
           beta.succeed("/run/booted-system/bin/switch-to-configuration test")
           beta.fail("ip link show idr-physical", "ip route get 1.1.1.1")
           alpha.fail(fetch(8083))
           alpha.succeed(fetch(8080), request("beta"))
           assert beta.succeed("systemctl show -p InvocationID --value app") == pid
 
-          # The network stays up while another service still uses it.
+          # Registration follows the declaration even while no service uses it.
           check_probe("/run/idr-mesh-netns/app/namespace")
           beta.succeed("systemctl stop app", request("alpha", "probe"))
           beta.succeed("systemctl stop probe")
-          beta.wait_until_fails("test -e /run/idr-mesh-netns/app/namespace")
+          beta.succeed("systemctl is-active idr-mesh-netns@app", "test -e /run/idr-mesh-agent/registered/app")
           beta.succeed("systemctl start probe")
           check_probe("/run/idr-mesh-netns/app/namespace")
           beta.wait_until_succeeds(request("alpha", "probe"))
           beta.fail("systemctl is-active app")
+          with subtest("rollback releases the old root link names and policy"):
+              beta.succeed("/run/booted-system/specialisation/migration/bin/switch-to-configuration test")
+              beta.succeed("systemctl stop idr-networkd", "ping -c1 192.168.1.1")
+              beta.succeed("systemctl stop idr-network-hosts")
+              beta.fail("ip route get 192.168.1.1", "ip netns exec physical nft list table inet idr_network")
+              beta.succeed("ip link add idr-physical address 02:69:64:72:00:01 type veth peer name idr-root address 02:69:64:72:00:02 netns physical")
         '';
     });
   };

@@ -129,18 +129,25 @@ top: {
       else lib.toIntBase10 port;
   }) (lib.filterAttrs (_: sink: sink.url != null) cfg.sinks);
   inherit (import ../preset/network/ports.nix {inherit lib;}) overlap;
-  # Those that the collector reaches directly, though the mesh does not let
-  # it.
-  unreachable = lib.attrNames (lib.filterAttrs (_: target:
-    target.egressGateway
-    == null
-    && !(config.idr.mesh.internet.enable
-      && lib.any (overlap {
-        proto = "tcp";
-        inherit (target) port;
-      })
-      config.idr.mesh.internet.allow))
-  targets);
+  ip = import ../ipsec/addresses.nix {inherit lib;};
+  normalize = host:
+    if top.idr-lib.isIPv6 host
+    then ip.normalized host
+    else lib.toLower host;
+  reachable = target: let
+    host = normalize (lib.removeSuffix "]" (lib.removePrefix "[" target.host));
+    numeric = top.idr-lib.isIPv4 host || top.idr-lib.isIPv6 host;
+    matches = overlap {
+      proto = "tcp";
+      inherit (target) port;
+    };
+    local = dest: normalize dest.host == host && lib.any matches dest.ports;
+    direct = entry:
+      (entry.proto == null || (entry.proto == "tcp" && (entry.port == null || matches entry)))
+      && (!numeric || lib.any (network: ip.contains network host) entry.destinations);
+  in
+    target.egressGateway != null || lib.any local config.idr.network.localDestinations || lib.any direct config.idr.network.effectiveUplinkRoutes;
+  unreachable = lib.attrNames (lib.filterAttrs (_: target: !reachable target) targets);
   exposed = lib.attrNames (lib.filterAttrs (name: target: target.scheme == "http" && (cfg.sinks.${name}.auth.basic != null || cfg.sinks.${name}.auth.bearer != null)) targets);
   unknownGateways = lib.attrNames (lib.filterAttrs (_: sink: sink.egressGateway != null && !(config.idr.envoy.gateways ? ${sink.egressGateway})) cfg.sinks);
   # Sinks with options for the other place of their backend.
@@ -529,7 +536,7 @@ in {
     idr.mesh.units = lib.optional cfg.ebpf.active "ebpf" ++ lib.optional cfg.beyla.active "beyla";
     # Beyla's socket filter needs a packet socket. Its other capabilities
     # already reach every process of the machine.
-    idr.mesh.keepCapabilities.services = lib.mkIf cfg.beyla.active {beyla = ["CAP_NET_RAW"];};
+    idr.network.keepCapabilities.services = lib.mkIf cfg.beyla.active {beyla = ["CAP_NET_RAW"];};
     systemd.services = lib.mkMerge [
       (lib.mkIf cfg.ebpf.active {ebpf = profiler.service;})
       (lib.mkIf cfg.beyla.active {beyla = beyla.service;})
@@ -559,8 +566,6 @@ in {
             (peersOf shared)
           ];
         };
-        # Its network namespace forwards; the process only keeps it.
-        process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
         systemd.service = {
           description = "Link of the telemetry collector ${unit} to the mesh cluster ${cluster}";
           serviceConfig = {
@@ -622,7 +627,7 @@ in {
       }
       {
         assertion = unreachable == [];
-        message = "idr.alloy.sinks of service ${unit}: ${lib.concatMapStringsSep "; " (name: "${name} reaches its url directly, which needs idr.mesh.internet.enable and an allow entry for TCP port ${toString targets.${name}.port}") unreachable}. Or send it through an egress gateway, with egressGateway.";
+        message = "idr.alloy.sinks of service ${unit}: ${lib.concatMapStringsSep "; " (name: "${name} reaches its url directly, which needs a route in idr.network.links.physical.routes for TCP port ${toString targets.${name}.port}") unreachable}. Or send it through an egress gateway, with egressGateway.";
       }
       {
         assertion = routes.unrouted == [];

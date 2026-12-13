@@ -104,7 +104,7 @@ top: {lib, ...}: {
           {
             idr.mesh.id = "111111111111";
             idr.mesh.tls.caSecret = secret "ca";
-            idr.mesh.publish = [
+            idr.network.links.physical.publish = [
               {
                 proto = "tcp";
                 port = 50051;
@@ -554,7 +554,7 @@ top: {lib, ...}: {
           system.services.s = store [
             {
               idr.mesh.id = "555555555555";
-              idr.mesh.publish = [
+              idr.network.links.physical.publish = [
                 {
                   proto = "tcp";
                   port = 50051;
@@ -787,6 +787,24 @@ top: {lib, ...}: {
               tls.mesh.enable = lib.mkForce false;
               oidc = tokens;
               anonymousRole = "read-only";
+            };
+          };
+        }
+      ];
+      "Local inbound grants from jobs bypass its gateway" = [
+        {
+          idr.network.namespaces.jobs = {};
+          idr.network.namespaces.s.links.jobs.inbound = [
+            {
+              proto = "tcp";
+              port = 50051;
+            }
+          ];
+          system.services.s = memberOf "aaaaaaaaaaaa" ["builder" "scheduler"] {
+            idr.mesh.tls.caSecret = lib.mkForce null;
+            idr.nix-grpc-store = {
+              tls.mesh.enable = lib.mkForce false;
+              oidc = tokens;
             };
           };
         }

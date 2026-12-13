@@ -71,15 +71,10 @@ top: {lib, ...}: {
           # The mesh's units that workloads require change, as an update of
           # nixpkgs changes their store paths. The namespace's unit holds none.
           updated-units.configuration.systemd.services = {
-            "idr-mesh-publish@".environment.IDR_MESH_TEST = "updated";
-            "idr-mesh-dns-link@app".environment.IDR_MESH_TEST = "updated";
-            idr-mesh-dns-netns.environment.IDR_MESH_TEST = "updated";
+            idr-network-dns.reloadTriggers = [(pkgs.writeText "dns-revision" "updated")];
           };
           updated-units.configuration.system.services.replica.idr.mesh.weight = lib.mkForce 70;
-          revoke.configuration.system.services = lib.mkForce {
-            app = client "222222222222" ["333333333333"];
-            inherit replica;
-          };
+          revoke.configuration.system.services.app = lib.mkForce (client "222222222222" ["333333333333"]);
           disable-replica.configuration = {
             system.services.replica.systemd.service.enable = false;
             # Changes netd in the same switch, as a package update does.
@@ -88,9 +83,8 @@ top: {lib, ...}: {
           # alpha is also the RBAC host, so the rename deploys the roles derived
           # from both machines' renamed configurations.
           rename-client.configuration = {
-            system.services = lib.mkForce {
-              app = client "555555555555" ["333333333333" "444444444444"];
-            };
+            system.services.app = lib.mkForce (client "555555555555" ["333333333333" "444444444444"]);
+            system.services.replica.systemd.service.enable = false;
             idr.etcd.clusters.main.rbac = let
               derived = meshFixture.rbac renamed;
             in {
@@ -105,15 +99,15 @@ top: {lib, ...}: {
           app = {
             idr.mesh.peers."333333333333".psk = meshFixture.secret "psk";
             idr.mesh.weight = 700;
-            idr.mesh.restartOnAddressChange = true;
+            idr.network.restartOnAddressChange = true;
             systemd.service.wantedBy = ["multi-user.target"];
           };
           keeper = keeper "222222222222";
         };
         specialisation = {
-          rename-client.configuration.system.services = lib.mkForce {
-            app = backend "555555555555";
-            keeper = keeper "555555555555";
+          rename-client.configuration.system.services = {
+            app = lib.mkForce (backend "555555555555");
+            keeper = lib.mkForce (keeper "555555555555");
           };
           no-mesh.configuration = {
             system.services = lib.mkForce {};
@@ -146,6 +140,7 @@ top: {lib, ...}: {
                       **json.loads(base64.b64decode(item["value"])),
                       "service_id": service_id,
                       "instance_id": instance_id,
+                      "lease": item["lease"],
                       "address": str(ipaddress.IPv6Address(
                           mesh_prefix + ":" + ":".join(suffix[index:index + 4] for index in range(0, 20, 4))
                       )),
@@ -156,7 +151,9 @@ top: {lib, ...}: {
               key = machine.succeed(f"cat /run/idr-mesh-keys/{service}/public-key").strip()
               matches = [record for record in live_records() if record["publicKey"] == key]
               assert len(matches) == 1, matches
-              return matches[0]
+              record = matches[0]
+              del record["lease"]
+              return record
 
           def wait_records(count, absent=frozenset(), timeout=60):
               def ready(_):
@@ -341,7 +338,7 @@ top: {lib, ...}: {
               expect_clean_state(beta, ["app", "keeper"])
 
           with subtest("a changed unit that workloads require reloads, and the workloads keep running"):
-              units = ["app", "replica", "idr-mesh-netns@app", "idr-mesh-netns@replica", "idr-mesh-dns-link@app", "idr-mesh-publish@app", "idr-mesh-dns-netns"]
+              units = ["app", "replica", "idr-mesh-netns@app", "idr-mesh-netns@replica", "idr-network-dns", "idr-networkd"]
               invocations = {unit: invocation(alpha, unit) for unit in units}
               deploy(alpha, "updated-units")
               for unit in units:
@@ -350,25 +347,24 @@ top: {lib, ...}: {
               expect_weighted("333333333333.mesh", current_beta["address"], local_replica["address"])
               # Either instance of the service answers.
               assert alpha.succeed(request("beta")).strip() in ["beta", "replica"]
-              # The links were applied again in place.
-              alpha.succeed("journalctl -u idr-mesh-dns-link@app.service --grep Reload")
+              alpha.succeed("journalctl -u idr-network-dns.service --grep Reload")
 
-          with subtest("drop a stopped instance from its peers and give it its address back when it starts"):
+          with subtest("withdraw a stopped application from service DNS without losing its identity"):
               stopped = registration(beta)
               replica = registration(alpha, "replica")["address"]
               beta.succeed("systemctl stop app.service")
               def down(_):
                   app = json.loads(beta.succeed("idr-mesh status"))["workloads"]["app"]
-                  return not app["up"] and app["pskMismatches"] is None
+                  return app["up"] and not app["ready"] and not app["active"]
               retry(down, timeout_seconds=30)
-              # Its service stays configured, yet peers stop resolving and routing to it.
+              # The tunnel remains available to other units in the namespace.
               expect_dns(alpha, "333333333333", [replica])
-              retry(lambda _: stopped["publicKey"] not in peer_keys(alpha), timeout_seconds=60)
+              assert stopped["publicKey"] in peer_keys(alpha)
               beta.succeed("systemctl start app.service")
               wait_registered(beta)
               started = registration(beta)
               assert started["address"] == stopped["address"]
-              assert started["publicKey"] != stopped["publicKey"]
+              assert started["publicKey"] == stopped["publicKey"]
               expect_dns(alpha, "333333333333", [replica, started["address"]])
               expect_response(alpha, started["address"], "beta")
 
@@ -384,7 +380,7 @@ top: {lib, ...}: {
               deploy(beta, "replica-name")
               wait_records(3, {saved["publicKey"]})
               assert resolves(replica)
-              alpha.succeed("systemctl stop replica.service")
+              alpha.succeed("systemctl stop idr-mesh-netns@replica.service")
               retry(lambda _: resolves(saved["address"]), timeout_seconds=60)
               assert registration(beta)["instanceName"] == "orders-1"
               expect_dns(alpha, "orders-1.333333333333", [saved["address"]])
@@ -421,6 +417,9 @@ top: {lib, ...}: {
               keeper_record = registration(beta, "keeper")
               invocations = {(machine.name, unit): invocation(machine, unit) for machine in [alpha, beta] for unit in ["app"]}
               replica_invocation = invocation(alpha, "replica")
+              def app_lease():
+                  return next(r["lease"] for r in live_records() if r["service_id"] == "222222222222")
+              previous_lease = app_lease()
               deploy(alpha, "revoke")
               expect_dns(alpha, "444444444444", [])
               expect_dns(beta, "222222222222", [], "keeper")
@@ -432,6 +431,7 @@ top: {lib, ...}: {
                   for unit in ["app"]:
                       assert invocation(machine, unit) == invocations[(machine.name, unit)]
               assert invocation(alpha, "replica") == replica_invocation
+              assert app_lease() == previous_lease
               expect_clean_state(alpha, ["app", "replica"])
               expect_clean_state(beta, ["app", "keeper"])
 
@@ -458,15 +458,17 @@ top: {lib, ...}: {
                   for unit in ["app"]:
                       assert invocation(machine, unit) == invocations[(machine.name, unit)]
 
-          with subtest("recreate only the changed service namespace when its service ID changes"):
+          with subtest("a service ID change replaces its transport in the same namespace"):
               old_record = registration(alpha)
-              old_namespace = invocation(alpha, "idr-mesh-netns@app")
+              namespace = "stat -Lc %i /run/netns/idr-mesh-app"
+              original = alpha.succeed(namespace)
+              old_transport = invocation(alpha, "idr-mesh-netns@app")
               beta_keeper = invocation(beta, "keeper")
               deploy(beta, "rename-client")
               deploy(alpha, "rename-client")
               alpha.wait_for_unit("app.service")
-              # The agent re-registers when it sees the new declaration, and again
-              # with the new port once netd has recreated the namespace.
+              # The declaration can reach the agent before netd has
+              # assigned the port of the new transport.
               def renamed(_):
                   records = live_records()
                   return all(r["service_id"] != "222222222222" for r in records) and any(
@@ -477,7 +479,8 @@ top: {lib, ...}: {
               assert changed["service_id"] == "555555555555"
               assert changed["address"] != old_record["address"]
               assert changed["port"] == 30001
-              assert invocation(alpha, "idr-mesh-netns@app") != old_namespace
+              assert invocation(alpha, "idr-mesh-netns@app") != old_transport
+              assert alpha.succeed(namespace) == original
               assert invocation(alpha, "app") != invocations[("alpha", "app")]
               assert invocation(beta, "app") == invocations[("beta", "app")]
               assert invocation(beta, "keeper") == beta_keeper

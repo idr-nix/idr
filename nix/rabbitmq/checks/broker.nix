@@ -117,14 +117,14 @@ top: {lib, ...}: {
           networking.firewall.filterForward = true;
           system.services.gateway = {
             imports = [top.self.modules.service.envoy nixos.system.services.rabbitmq.idr.envoy.gateways.public.module];
+            idr.network.links.physical.publish = [
+              {
+                proto = "tcp";
+                port = 5671;
+              }
+            ];
             idr.mesh = {
               id = gatewayId;
-              publish = [
-                {
-                  proto = "tcp";
-                  port = 5671;
-                }
-              ];
             };
             idr.envoy.resources.listeners = [
               {

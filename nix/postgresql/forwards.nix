@@ -5,29 +5,22 @@
 # encrypted, to the member: Patroni checks the member's certificate for its
 # real name. Other names resolve through the mesh's DNS, not the host's
 # /etc/hosts.
-top: {
+_: {
   config,
   lib,
   systemdPackage,
   ...
 }: let
-  shared = import ./shared.nix {inherit top lib config systemdPackage;};
-  inherit (shared) pkgs unit instance;
+  unit = config.systemd.unitName;
   namespace = "idr-mesh-netns@${unit}.service";
   endpoints = lib.imap0 (index: endpoint: endpoint // {inherit index;}) (lib.unique config.idr.postgresql.etcd.endpoints);
   names = lib.unique (map (endpoint: endpoint.domain) endpoints);
   addresses = lib.listToAttrs (lib.imap0 (index: name: lib.nameValuePair name "127.0.0.${toString (index + 2)}") names);
-  hosts = pkgs.writeText "${instance}-hosts" (''
-      127.0.0.1 localhost
-      ::1 localhost
-    ''
-    + lib.concatMapStrings (name: "${addresses.${name}} ${name}\n") names);
   socketName = endpoint: "etcd-${toString endpoint.index}";
   sockets = map (endpoint: "${unit}-${socketName endpoint}.socket") endpoints;
   resolved = {
     wants = sockets;
     after = sockets;
-    serviceConfig.BindReadOnlyPaths = ["${hosts}:/etc/hosts"];
   };
 in {
   config = {
@@ -38,6 +31,9 @@ in {
       }
     ];
 
+    # A bind on /etc/hosts follows the current generation's symlinks and
+    # disappears from view when a switch changes their target.
+    idr.network.proxyHosts = lib.mapAttrs' (name: address: lib.nameValuePair address [name]) addresses;
     systemd.service = resolved;
     systemd.services =
       lib.genAttrs config.idr.mesh.units (_: resolved)

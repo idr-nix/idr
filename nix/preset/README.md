@@ -17,8 +17,9 @@ The defaults include systemd-networkd with DHCP, nftables, key-based SSH access,
 declarative users, Fail2ban, ZFS scrubbing, and Podman. The initrd configures
 the uplink in the root namespace for SSH disk unlock on port `2222`. After
 unlock, the uplink and management SSH socket use the `physical` namespace.
-SSH sessions run in root. The optional `idr.network.physical.rootLink`
-provides published ports and internet access for services in root.
+SSH sessions run in root. Use
+[`idr.network.namespaces.root.links.physical`](../network/README.md#route-traffic)
+to route traffic or publish gateway ports from root.
 Root SSH access is controlled through the [team configuration](../../docs/team-input.md#ssh-access).
 A [telemetry collector](../telemetry/README.md) receives these journals:
 

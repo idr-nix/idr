@@ -558,7 +558,7 @@ in {
       port = telemetryPort;
       path = "/ready";
     };
-    idr.mesh.restartOnAddressChange = lib.mkDefault replicas;
+    idr.network.restartOnAddressChange = lib.mkDefault replicas;
     idr.mesh.instanceName = lib.mkIf replicas (lib.mkDefault {generate = true;});
     idr.mesh.rolling.enable = lib.mkIf replicas (lib.mkDefault true);
     idr.mesh.peers = lib.mkIf replicas {

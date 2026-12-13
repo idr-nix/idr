@@ -6,17 +6,14 @@ import Data.Text qualified as T
 import IDR.Common.Certificate (parseFingerprint)
 import IDR.Mesh.Addresses qualified as Addresses
 import IDR.Mesh.Agent qualified as Agent
-import IDR.Mesh.Dns.Transport qualified as DnsTransport
 import IDR.Mesh.Firewall qualified as Firewall
 import IDR.Mesh.Health qualified as Health
 import IDR.Mesh.Inventory qualified as Inventory
-import IDR.Mesh.Link qualified as Link
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.Netd qualified as Netd
 import IDR.Mesh.Netd.Server qualified as Server
 import IDR.Mesh.Netd.Shared qualified as Shared
 import IDR.Mesh.Port (parsePort)
-import IDR.Mesh.Publish qualified as Publish
 import IDR.Mesh.Rolling qualified as Rolling
 import IDR.Mesh.Singleton qualified as Singleton
 import IDR.Mesh.Status qualified as Status
@@ -44,9 +41,7 @@ commands =
       subcommand "status" "Print each workload's mesh state as JSON; needs root" (pure Status.printStatus),
       subcommand "metrics" "Write mesh metrics in the Prometheus text format; needs root" $
         Status.writeMetrics <$> arg "FILE",
-      subcommand "dns-transport" "Manage the isolated mesh DNS namespace and links" dnsTransport,
-      subcommand "publish" "Manage the links that carry a workload's published ports" publish,
-      subcommand "link" "Manage the links to peers on this machine in other meshes" link,
+      subcommand "prepare-zones" "Prepare DNS zone files for the namespace resolver" (pure Server.prepareDns),
       subcommand "firewall" "Manage workloads' firewalls and nftables tables in their namespaces" firewall
     ]
   where
@@ -74,9 +69,9 @@ netd =
 ctl :: Parser (IO ())
 ctl =
   subcommands
-    [ subcommand "up" "Create a workload's namespace, keys, port and declarations" $
+    [ subcommand "up" "Configure a workload's WireGuard transport" $
         send Netd.Up,
-      subcommand "down" "Remove a workload's namespace" $
+      subcommand "down" "Remove its WireGuard transport" $
         Netd.requestDown <$> service,
       subcommand "migrate-transport" "Recreate a running workload's WireGuard transport in physical" $
         send Netd.MigrateTransport,
@@ -98,39 +93,6 @@ ctl =
   where
     service = readArg "SERVICE" NS.parseService
     send request = Netd.request . request <$> service
-
-dnsTransport :: Parser (IO ())
-dnsTransport =
-  subcommands
-    [ subcommand "prepare-zones" "Create missing zone files before CoreDNS reads its views" (pure Server.prepareDns),
-      subcommand "create-dns" "Create the shared DNS namespace" $
-        DnsTransport.createDns <$> arg "RULES",
-      subcommand "configure-dns" "Configure the DNS namespace and apply its firewall" $
-        DnsTransport.configureDns <$> arg "RULES",
-      subcommand "remove-dns" "Remove the shared DNS namespace" (pure DnsTransport.removeDns),
-      subcommand "create-link" "Connect a service to its DNS interface" $
-        DnsTransport.createLink <$> arg "SERVICE" <*> arg "INVENTORY" <*> arg "STATE",
-      subcommand "remove-link" "Remove a service's DNS link and firewall" $
-        DnsTransport.removeLink <$> arg "SERVICE" <*> arg "INVENTORY" <*> arg "STATE"
-    ]
-
-publish :: Parser (IO ())
-publish =
-  subcommands
-    [ subcommand "create-link" "Connect a workload to the host for its published ports" $
-        Publish.createLink <$> arg "SERVICE" <*> arg "INVENTORY" <*> arg "STATE",
-      subcommand "remove-link" "Remove a workload's publish link and firewall" $
-        Publish.removeLink <$> arg "SERVICE" <*> arg "INVENTORY" <*> arg "STATE"
-    ]
-
-link :: Parser (IO ())
-link =
-  subcommands
-    [ subcommand "create" "Create or update the link between two workloads" $
-        Link.createLink <$> arg "PROFILE",
-      subcommand "remove" "Remove the link between two workloads" $
-        Link.removeLink <$> arg "PROFILE"
-    ]
 
 firewall :: Parser (IO ())
 firewall =

@@ -97,14 +97,14 @@
   };
   ingress = authorizeByDefault: port: modules: {config, ...}: {
     imports = [top.self.modules.service.envoy] ++ modules;
+    idr.network.links.physical.publish = [
+      {
+        proto = "tcp";
+        inherit port;
+      }
+    ];
     idr.mesh = {
       id = ingressId;
-      publish = [
-        {
-          proto = "tcp";
-          inherit port;
-        }
-      ];
     };
     idr.envoy.httpRedirect.enable = false;
     idr.secrets.wildcard = file "wildcard.pem";

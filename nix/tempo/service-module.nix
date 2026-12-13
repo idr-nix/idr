@@ -328,6 +328,7 @@ in {
       {
         inherit (replicas) assertions;
         idr.tempo.settings = replicas.defaults;
+        idr.network.restartOnAddressChange = lib.mkDefault true;
         idr.mesh = replicas.meshConfig;
         idr.secrets-used = [cfg.replicas.psk];
         services.backend = replicas.backend;

@@ -37,6 +37,7 @@ import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.Netd qualified as Netd
 import IDR.Mesh.PublicKey
 import IDR.Mesh.Readiness qualified as H
+import MAlonzo.Code.IDR.Mesh.Foreign qualified as Proof
 import Network.Socket
 import Network.Socket.ByteString qualified as S
 import System.FilePath ((</>))
@@ -173,18 +174,34 @@ membersOf prefix = traverse parse
       unless (isJust (E.entryLease e)) (fail "Unleased mesh registration")
       pure (Member ident r e)
 
--- Returns the exact evidence that this replica can take new work.
-readyEvidence :: (Text -> Maybe E.Entry) -> MeshPrefix -> ServiceId -> Member -> Maybe ([E.Entry], Text)
-readyEvidence get prefix service member = do
+-- Never round the minimum down or the maximum up.
+required :: I.Availability -> Integer -> Integer
+required policy total = case policy of
+  I.AtLeast (I.Count n) -> n
+  I.AtLeast (I.Percentage p) -> (total * p + 99) `div` 100
+  I.AtMostUnavailable (I.Count n) -> max 0 (total - n)
+  I.AtMostUnavailable (I.Percentage p) -> total - total * p `div` 100
+
+-- Only an explicit report for this registration and invocation can
+-- establish that a restart removes no capacity.
+observation :: (Text -> Maybe E.Entry) -> MeshPrefix -> ServiceId -> Member -> Maybe (E.Entry, H.Report)
+observation get prefix service member = do
   guard (managed reg)
   evidence <- get (H.healthKey prefix service ident)
   report <- decodeStrict' (E.entryValue evidence)
-  guard (E.entryLease evidence == E.entryLease (record member) && H.owner report == key reg && H.eligible (H.readiness report))
-  inv <- H.invocation report
-  pure ([record member, evidence], inv)
+  guard (E.entryLease evidence == E.entryLease (record member) && H.owner report == key reg)
+  pure (evidence, report)
   where
     reg = registration member
     ident = memberId member
+
+-- Returns the exact evidence that this replica can take new work.
+readyEvidence :: (Text -> Maybe E.Entry) -> MeshPrefix -> ServiceId -> Member -> Maybe ([E.Entry], Text)
+readyEvidence get prefix service member = do
+  (evidence, report) <- observation get prefix service member
+  guard (H.eligible (H.readiness report))
+  inv <- H.invocation report
+  pure ([record member, evidence], inv)
 
 perform :: E.Client -> Request -> I.Service -> InstanceId -> PublicKey -> Integer -> IO Reply
 perform client req local self own ttl = do
@@ -224,9 +241,8 @@ perform client req local self own ttl = do
             newTicket kind single = Ticket self own (operation req) (invocation req) kind single
             newMaintenance = newTicket "maintenance" False
             checkedPrefixes = map (`E.PrefixThrough` rev) [instances, healths]
-            -- Restrict the number of point comparisons to one complete spare.
-            -- The range checks fence new/changed data, the point checks fence
-            -- deletion of the ready spare or one of the documents it needs.
+            -- Range checks fence additions and changes. Exact comparisons
+            -- also fence deletions of the reports we relied on.
             restart single conditions =
               store (newTicket "restart" single) (conditions ++ checkedPrefixes)
             -- A missing stamp can occur when the last claimant left. Establish
@@ -247,12 +263,18 @@ perform client req local self own ttl = do
             -- replacement never became ready, passes to its next restart: a
             -- fix or rollback must not wait for itself.
             ownRestart t = oldInstance t == self && oldKey t == own && mode t == "restart"
+            recovery = do
+              (e, report) <- observation (`Map.lookup` records) prefix service ours
+              guard (H.invocation report == Just (invocation req) && H.state (H.readiness report) == "unready")
+              pure e
+            needed = required (I.availability local) (toInteger (length members))
             admission
               | not (holderOK || maybe False ownRestart ticket) = pure heldByOther
-              | null others = singletonProof True
-              | otherwise = case traverse available others of
-                  Just ((evidence, _) : _) -> restart False (map sameEntry evidence)
-                  _ -> pure (Waiting "Another registered replica is not ready" Nothing)
+              | Just e <- recovery = restart False [sameEntry e]
+              | null others && needed == 0 = singletonProof True
+              | Just evidence <- Proof.witnesses () needed (map (fmap fst . available) others) =
+                  restart False (map sameEntry (concat evidence))
+              | otherwise = pure (Waiting ("Restart needs " ++ show needed ++ " other ready replicas") Nothing)
         case action req of
           ObserveSingleton | null others -> singletonProof False
           ObserveSingleton -> pure (Granted False)
@@ -271,4 +293,3 @@ perform client req local self own ttl = do
                   _ | not hasTurn -> pure (Granted False)
                   _ -> pure (Waiting "The requested invocation has not been replaced" Nothing)
               _ -> pure (Waiting "Waiting for the replacement's published readiness" Nothing)
-          Release -> pure (Granted False)

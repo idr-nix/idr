@@ -18,21 +18,6 @@ top: {
   # A package-only switch must not tear down resources held by active oneshots.
   setupTarget = "idr-mesh/bin/idr-mesh";
   setupExe = "/etc/${setupTarget}";
-  # Reloads a link: its step file goes first and comes back once the link
-  # works. A reload that fails restarts the link, which then repeats until it
-  # works, as after any failure of its start.
-  reloadStep = pkgs.writers.writeNu "idr-mesh-reload-step" ''
-    def --wrapped main [unit: string, file: string, ...command: string] {
-      ^${lib.getExe' pkgs.coreutils "rm"} --force $file
-      try {
-        run-external ($command | first) ...($command | skip 1)
-        ^${lib.getExe' pkgs.coreutils "install"} -D --mode=0644 /dev/null $file
-      } catch {
-        ^${lib.getExe' config.systemd.package "systemctl"} --no-block restart $unit
-        exit 1
-      }
-    }
-  '';
   # The agent reads a cluster's password at each login, so a new password
   # needs no restart.
   passwords = lib.mapAttrs (_: settings: settings.password) cfg.etcd;
@@ -52,13 +37,25 @@ top: {
     select name service
     // lib.concatMapAttrs (child: collect select (top.idr-lib.serviceUnitName name child)) service.services;
   collectAll = select: lib.concatMapAttrs (collect select) config.system.services;
-  network = import ./network.nix {inherit lib config collectAll declaredServices;};
+  attached = collectAll (name: service: let
+    n = service.idr.network;
+  in
+    lib.optionalAttrs (n.join != null) (
+      {${name} = {inherit (n) join restartOnAddressChange;};}
+      // lib.genAttrs (map (u: "${name}-${u}") n.units) (unit: {
+        inherit (n) join;
+        restartOnAddressChange = lib.elem (lib.removePrefix "${name}-" unit) n.restartUnitsOnAddressChange;
+      })
+    ));
+  joinedBy = lib.groupBy (unit: attached.${unit}.join) (lib.attrNames attached);
   declaredServices = collectAll (name: service:
     lib.optionalAttrs ((service.idr or {}) ? mesh) {
       ${name} = {
+        networkHelpers = lib.subtractLists service.idr.mesh.units service.idr.network.units;
         dataDir = service.idr.dataDirs.default.path or null;
         stateDirectory = service.idr.stateDirectories.default or null;
-        inherit (service.idr.mesh) id instanceName initialInstance restartOnAddressChange restartUnitsOnAddressChange etcd peers publish internet onResolversChange firewall nftables shared reloadOnShared ipv4Placeholder units weight leases tls declarations healthChecks healthChecked rolling;
+        inherit (service.idr.network) restartOnAddressChange restartUnitsOnAddressChange;
+        inherit (service.idr.mesh) id instanceName initialInstance etcd peers firewall shared reloadOnShared ipv4Placeholder units weight leases tls declarations healthChecks healthChecked rolling;
         singleton = service.idr.mesh.singleton or {enable = false;};
       };
     });
@@ -84,7 +81,6 @@ top: {
     options,
     ...
   }: {
-    options.idr.network = network.option;
     options.services = mkOption {
       type = types.attrsOf (types.submoduleWith {
         class = "service";
@@ -101,7 +97,12 @@ top: {
   # this machine, `links`.
   meshServices = lib.mapAttrs (name: declared: let
     cluster = clusterOf declared;
-    joined = network.joined.${name} or {};
+    joined =
+      lib.genAttrs (joinedBy.${name} or []) (unit: attached.${unit})
+      // lib.genAttrs (map (unit: "${name}-${unit}") declared.networkHelpers) (_: {
+        # The provider already lists its helpers in restartUnitsOnAddressChange.
+        restartOnAddressChange = false;
+      });
     networkUnits = [name] ++ map (unit: "${name}-${unit}") declared.units ++ lib.attrNames joined;
     peerCluster = peer:
       if peer.etcd != null
@@ -157,13 +158,12 @@ in {
 
   imports = with lib.modules; [
     ../preset/network/physical.nix
-    network.module
+    top.self.modules.nixos.network
     (importApply ./singleton.nix {inherit setupExe meshServices;})
     (importApply ./health.nix {inherit meshExe;})
     (importApply ./netd.nix {inherit meshExe;})
     (importApply ./netns.nix {inherit setupExe meshServices;})
-    (importApply ./dns.nix {inherit setupExe reloadStep meshServices;})
-    (importApply ./publish.nix {inherit setupExe reloadStep meshServices;})
+    (importApply ./dns.nix {inherit setupExe meshServices;})
     (importApply ./firewall.nix {inherit setupExe meshServices;})
     (importApply ./link.nix {inherit setupExe meshServices;})
     (importApply ./shared.nix {
@@ -187,33 +187,6 @@ in {
 
   options.idr.mesh = {
     enable = lib.mkEnableOption "the service WireGuard mesh";
-
-    dns.ipv6Prefix = mkOption {
-      type = ipv6Prefix;
-      default = "fd63:51c5:a6f0";
-      description = "Local IPv6 /48 prefix for isolated mesh DNS links, as three full lowercase hexadecimal groups.";
-    };
-
-    internet.nameservers = mkOption {
-      type = types.listOf types.nonEmptyStr;
-      default = config.networking.nameservers;
-      defaultText = lib.literalExpression "config.networking.nameservers";
-      description = "DNS resolvers on the internet that workloads with internet access use for names outside the mesh; the first two count.";
-    };
-
-    published = {
-      ipv6Prefix = mkOption {
-        type = ipv6Prefix;
-        default = "fd2e:9c41:57b3";
-        description = "Local IPv6 /48 prefix for the links that carry published ports, as three full lowercase hexadecimal groups.";
-      };
-      ipv4Prefix = mkOption {
-        type = types.strMatching "(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])";
-        default = "10.201";
-        example = "172.30";
-        description = "Local IPv4 /16 prefix for the links that carry published ports, as its first two octets.";
-      };
-    };
 
     publicAddresses = mkOption {
       type = types.listOf types.nonEmptyStr;
@@ -307,6 +280,13 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
+    idr.network.reservedPorts = [
+      {
+        proto = "udp";
+        port = cfg.portRange;
+      }
+    ];
+    systemd.services = lib.concatMapAttrs (name: service: lib.mapAttrs (_: _: import ./workload.nix name) service.joined) meshServices;
     environment.etc.${setupTarget}.source = meshExe;
     # `idr-mesh status` for operators.
     environment.systemPackages = [meshPackage];
@@ -356,6 +336,7 @@ in {
           }
           else null;
         inherit (service) healthChecked;
+        availability = lib.filterAttrs (_: value: value != null) {inherit (service.rolling) minReady maxUnavailable;};
       }) (lib.filterAttrs (name: _: config.systemd.services.${name}.enable) meshServices);
     };
     assertions = let
@@ -372,8 +353,8 @@ in {
         message = "Each generated mesh instance name needs its own file.";
       }
       {
-        assertion = lib.allUnique (lib.mapAttrsToList (_: settings: settings.ipv6Prefix) cfg.etcd ++ [cfg.dns.ipv6Prefix cfg.published.ipv6Prefix]);
-        message = "Each cluster in idr.mesh.etcd needs its own ipv6Prefix, which must also differ from idr.mesh.dns.ipv6Prefix and idr.mesh.published.ipv6Prefix.";
+        assertion = lib.allUnique (lib.mapAttrsToList (_: settings: settings.ipv6Prefix) cfg.etcd ++ [config.idr.network.dns.ipv6Prefix]);
+        message = "Each cluster in idr.mesh.etcd needs its own ipv6Prefix, which must also differ from idr.network.dns.ipv6Prefix.";
       }
       {
         # The agent reports a held lease every two seconds, for half the TTL.

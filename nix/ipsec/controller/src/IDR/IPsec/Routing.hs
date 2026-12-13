@@ -108,8 +108,10 @@ peerAddress directory peer expected = do
     parsePeer = withObject "mesh peer file" $ \o -> do
       version <- o .: "version"
       unless (version == (1 :: Int)) (fail "Unknown mesh peer file version")
-      -- Choosing one of two replicas could hand it the other's private routes.
-      o .: "instances" >>= \case
+      -- The tunnel belongs to the peer's address. Removing it while a
+      -- replacement starts would send unreachable errors to live sessions.
+      -- Choosing one of two members could hand it the other's private routes.
+      o .: "members" >>= \case
         [entry] -> withObject "mesh instance" (\instance' -> instance' .: "address" >>= maybe (fail "Invalid IPv6 peer address") pure . readMaybe) entry
         _ -> fail "Expected exactly one peer instance"
 

@@ -180,9 +180,13 @@ top: {
       then entry.port == listening.port
       else entry.port.from <= listening.port && listening.port <= entry.port.to
     ));
-  # Whether the mesh publishes the listener's port on the machine's addresses.
-  published = covers config.idr.mesh.publish;
+  # Check the receiving port, including remapped publications.
+  published = covers config.idr.network.published;
   # Peers besides a farm's gateway that may reach the listener's port.
+  localGrants = lib.attrNames (lib.filterAttrs (_: covers) config.idr.network.localInbound);
+  proxyGrants = lib.filter (proxy:
+    proxy.proto == "tcp" && lib.hasSuffix ":${toString listening.port}" proxy.target)
+  config.idr.network.proxyTargets;
   opened = lib.attrNames (lib.filterAttrs (_: peer: covers peer.inbound) (removeAttrs config.idr.mesh.peers (lib.optional (cfg.farm != null) gatewayId)));
 
   # A farm's member knows its balancer and the other members by their mesh
@@ -513,6 +517,8 @@ in {
           (check (cfg.farm == null || scheduler || (cfg.farm.domains == [] && cfg.farm.systems == null && cfg.farm.meshClients.port == null && cfg.farm.meshClients.services == [])) "farm.domains, farm.systems and farm.meshClients describe the farm to its gateway, which takes them from the service with the scheduler role.")
           (check (!plain || (cfg.accessRules == [] && cfg.anonymousRole == null)) "a farm's member without tls.mesh.enable sees no certificate, and takes a caller without a token for the farm's own, trusted: accessRules and anonymousRole have no place there. Tell clients by oidc, or set tls.mesh.enable.")
           (check (!plain || cfg.oidc != null || cfg.trustClients) "a farm's member without tls.mesh.enable and oidc tells no callers apart, and its builders need trusted: set networkTrust and trustClients to give every caller of the farm that role, without farm.domains, or tell clients by oidc.")
+          (check (!plain || proxyGrants == []) "a farm member without tls.mesh.enable trusts tokenless callers. A socket proxy targeting its port can bypass its gateway.")
+          (check (!plain || localGrants == []) "a farm member without tls.mesh.enable trusts tokenless callers. Local inbound grants from ${lib.concatStringsSep ", " localGrants} bypass its gateway.")
           (check (!plain || opened == []) "a farm's member without tls.mesh.enable takes a caller without a token for one of the farm's own, trusted, so only its gateway may reach its port; idr.mesh.peers ${lib.concatStringsSep ", " opened} open it to others. Let mesh services use the farm through farm.meshClients, or set tls.mesh.enable.")
           (check (cfg.farm == null || cfg.niks3 != null) "a farm's member needs niks3, through which the farm shares outputs and picks its scheduler.")
           (check (refused == []) "extraFlags sets ${lib.concatStringsSep ", " refused}, which idr's options set; --idle-timeout has no option, as a mesh workload stays registered while it runs.")
@@ -591,8 +597,8 @@ in {
           connectionManager.http2_protocol_options = import ./windows.nix;
         };
       };
+      idr.network.restartOnAddressChange = lib.mkDefault advertiseMesh;
       idr.mesh = {
-        restartOnAddressChange = lib.mkDefault advertiseMesh;
         instanceName = lib.mkIf (cfg.workerName == null) (lib.mkDefault {generate = true;});
         # The daemon follows its certificate's file by itself.
         tls.onRenew = lib.mkIf cfg.tls.mesh.enable (lib.mkDefault "none");

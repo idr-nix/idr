@@ -362,7 +362,7 @@ top: {lib, ...}: {
               # registered with.
               system.services.gateway = gateway nodes;
               idr.mesh.publicAddresses = [hosts.alpha.address "192.168.1.1"];
-              idr.mesh.internet.nameservers = [hosts.alpha.address];
+              idr.network.dns.nameservers = [hosts.alpha.address];
               security.pki.certificateFiles = ["${oidc}/ca.pem"];
               system.services.voice = {
                 imports = [top.self.modules.service.sip];
@@ -517,7 +517,7 @@ top: {lib, ...}: {
               idr.mesh.publicAddresses = lib.mkForce [hosts.beta.address "192.168.1.2"];
               imports = [(lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})];
               security.pki.certificateFiles = ["${oidc}/ca.pem"];
-              idr.mesh.internet.nameservers = [hosts.alpha.address];
+              idr.network.dns.nameservers = [hosts.alpha.address];
               system.services.gateway = {
                 imports = [(gateway nodes)];
                 idr.telemetry.alerts.idr-sip.tests = alertTests;

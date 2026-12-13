@@ -81,6 +81,14 @@
     public = "farm-test-1:RkClDwvfixdOwourBI4UD9hudE3xfU5EBQcMFUVuRV8=";
   };
 
+  issuerRoutes = [
+    {
+      proto = "tcp";
+      port = 8443;
+      destinations = [hosts.beta];
+    }
+  ];
+
   # A niks3 cache on alpha, on PostgreSQL and Garage, whose API is at port
   # 5751 and whose reads need a password, at port 5752.
   cache = rec {
@@ -95,7 +103,7 @@
     netrc = "machine cache.test login ${reader.user} password \"${reader.password}\"";
     s3Key = "GK0123456789abcdef01234567";
     s3Secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    # What a client of the cache reaches, as `idr.mesh.internet.allow`
+    # What a client of the cache reaches, as `idr.network.links.physical.routes`
     # rules: the API, the reads, and Garage on 9000, where uploads go. Not
     # through a forward proxy, as the guide's are: it refuses these private
     # addresses.
@@ -259,14 +267,14 @@
     typed = type: {"@type" = "type.googleapis.com/envoy.extensions.${type}";};
   in {
     imports = [top.self.modules.service.envoy] ++ modules;
+    idr.network.links.physical.publish = [
+      {
+        proto = "tcp";
+        port = 443;
+      }
+    ];
     idr.mesh = {
       inherit id;
-      publish = [
-        {
-          proto = "tcp";
-          port = 443;
-        }
-      ];
     };
     idr.secrets = {
       site-cert = file "farm.pem";
@@ -456,7 +464,7 @@
   };
 in {
   imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
-  _module.args.grpcFixture = {inherit pki file signing cacheSigning idp idpAt hosts issuer meshMachine meshClient ingress script cache;};
+  _module.args.grpcFixture = {inherit pki file signing cacheSigning idp idpAt hosts issuer issuerRoutes meshMachine meshClient ingress script cache;};
 
   # On beta, apart from the egresses on alpha and delta: a workload reaches
   # no address of its own machine.
@@ -492,7 +500,7 @@ in {
     # reaches them through its egress by the names that the mesh gives it.
     # Root's clients call the stores by the names of /etc/hosts.
     networking.nameservers = [hosts.beta];
-    idr.mesh.internet.nameservers = [hosts.beta];
+    idr.network.dns.nameservers = [hosts.beta];
     networking.hosts.${hosts.alpha} = ["store.test" "farm.test"];
     # With the machines' coreutils, which every builder has.
     environment.etc."nix-grpc-store-test/derivations.nix".text = ''

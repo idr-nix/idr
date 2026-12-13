@@ -41,7 +41,7 @@ in {
       Address that nix-grpc-daemon listens on in the workload's namespace,
       as `host:port`, with an IPv6 address in brackets. A peer reaches the
       port at `<mesh id>.mesh` when its entry in `idr.mesh.peers` lists it in
-      `inbound`. Other machines reach it when `idr.mesh.publish` lists it.
+      `inbound`. Other machines reach it when `idr.network.links.physical.publish` lists it.
       Peers, a farm's balancer and the ingress gateways connect to the
       workload's mesh IPv6 address, which the default includes.
     '';

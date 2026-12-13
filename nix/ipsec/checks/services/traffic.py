@@ -187,11 +187,17 @@ with subtest("the standby gateway carries both media sessions after the active g
     owners = [m for m in [east, west] if m.execute(ready)[0] == 0]
     assert len(owners) == 1
     standby = west if owners[0] == east else east
+    def tunnel_index():
+        route = json.loads(beta.succeed(f"ip -n idr-mesh-turnin -j route get {phone_ip}"))[0]
+        return json.loads(beta.succeed(f"ip -n idr-mesh-turnin -j link show dev {route['dev']}"))[0]["ifindex"]
+
+    previous_tunnel = tunnel_index()
     owners[0].crash()
     standby.wait_until_succeeds(ready, timeout=50)
     wait_media(legs)
     wait_echoes()
     assert relay_addresses() == allocations
+    assert tunnel_index() == previous_tunnel
     customer.succeed("systemctl stop turn-client")
 
 with subtest("the second SIP machine restores the established call on both negotiated addresses and ports"):

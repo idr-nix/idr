@@ -7,8 +7,14 @@ open import Agda.Builtin.List using (List)
 open import Agda.Builtin.Maybe using (Maybe)
 import IDR.Mesh.Agreement as Agreement
 import IDR.Mesh.Retention as Retention
+import IDR.Mesh.Availability as Availability
+open import Agda.Builtin.Nat using (Nat)
 
 -- Give the checked functions stable Haskell names.
+witnesses : {A : Set} → Nat → List (Maybe A) → Maybe (List A)
+witnesses = Availability.witnesses
+{-# COMPILE GHC witnesses as witnesses #-}
+
 reconcile : {Peer : Set} → (Peer → Bool) → (Peer → Bool) → (Peer → Bool) → (Peer → Bool) →
             (Peer → Peer) → List Peer → List Peer → List Peer
 reconcile = Retention.reconcile

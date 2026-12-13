@@ -2067,8 +2067,8 @@ in {
 
     idr.ceph.cluster.osds = lib.listToAttrs (map (name: lib.nameValuePair (lib.removePrefix "osd." name) {}) (lib.filter (lib.hasPrefix "osd.") (lib.attrNames cfg.cluster.auth)));
 
+    idr.network.restartUnitsOnAddressChange = map (daemon: daemon.unit) local;
     idr.mesh = {
-      restartUnitsOnAddressChange = map (daemon: daemon.unit) local;
       instanceName = lib.mkIf (autoControl || automatic != []) (lib.mkDefault {generate = true;});
       peers = lib.mkMerge (
         [

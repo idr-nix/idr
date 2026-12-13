@@ -89,7 +89,7 @@ machine reads it too; list machines of other projects in its
 `recipientMachines`.
 
 The gateway reaches the internet on ports 25 and 443, for MTA-STS policies;
-setting `idr.mesh.internet.allow` replaces both. Its spool and logs live on
+setting `idr.network.links.physical.routes` replaces both. Its spool and logs live on
 the `p1/mail` dataset, in `/p1/mail/data`. Without `idr.dataDirs.default`, IDR keeps
 `/var/lib/private/kumomta-mail` across root resets with Impermanence.
 The gateway keeps the logs' completed segments for `logRetentionDays`, 30 by
@@ -145,7 +145,7 @@ The gateway takes the mail of whole domains for a client:
 
 ```nix
 # nix/role/mail/nixos-module.nix, in system.services.mail
-idr.mesh.publish = [{proto = "tcp"; port = 25;}];
+idr.network.links.physical.publish = [{proto = "tcp"; port = 25;}];
 idr.kumomta = {
   clients.billing.receive = {
     domains = ["billing.example.com" "*.billing.example.com"];
@@ -204,7 +204,7 @@ To deliver through a provider, and to post delivery events to billing:
 
 ```nix
 # nix/role/mail/nixos-module.nix, in system.services.mail
-idr.mesh.internet.allow = [{proto = "tcp"; port = 587;}];
+idr.network.links.physical.routes = top.idr-lib.uplinkRoutes [{proto = "tcp"; port = 587;}];
 idr.kumomta = {
   queues.queue.default.routing_domain = "smtp.provider.example";
   shaping."smtp.provider.example" = {
@@ -253,9 +253,8 @@ handler, the hook would take the records of all the gateway's mail.
 
 `policy` is Lua in the terms of KumoMTA's documentation, with `kumo` at hand;
 the option's description tells how its handlers and IDR's follow each other.
-kumod's mail routing and `kumo.dns` resolve names on the internet only, so
-give a smart host on the mesh by its address; Lua's HTTP clients, as the log
-hook's, also resolve names on the mesh.
+kumod, `kumo.dns` and Lua's HTTP clients share the workload's
+[resolver](../network/README.md#resolve-names).
 
 With `tsa.enable`, KumoMTA's
 [traffic shaping automation](https://docs.kumomta.com/userguide/trafficshaping/automation/)

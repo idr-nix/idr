@@ -92,7 +92,7 @@ top: {lib, ...}: {
         # captures by the short form, recordings through rclone's own options.
         beta = {nodes, ...}: {
           # The gateway resolves no names of the internet.
-          idr.mesh.internet.nameservers = ["192.168.1.1"];
+          idr.network.dns.nameservers = ["192.168.1.1"];
           system.services.gateway = {
             imports = [
               top.self.modules.service.sip-gateway

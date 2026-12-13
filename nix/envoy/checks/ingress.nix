@@ -200,18 +200,18 @@ top: {lib, ...}: {
                 top.self.modules.service.envoy
                 nodes.beta.system.services.vaultwarden.idr.envoy.gateways.public.module
               ];
+              idr.network.links.physical.publish = [
+                {
+                  proto = "tcp";
+                  port = 443;
+                }
+                {
+                  proto = "udp";
+                  port = 443;
+                }
+              ];
               idr.mesh = {
                 id = ingressId;
-                publish = [
-                  {
-                    proto = "tcp";
-                    port = 443;
-                  }
-                  {
-                    proto = "udp";
-                    port = 443;
-                  }
-                ];
               };
               idr.envoy.resources = {
                 listeners = [

@@ -111,7 +111,7 @@ top: {
       ipv4_compat = true;
     };
   };
-  # A chain of a listener that the mesh does not publish, for the services
+  # A chain of a private listener, for the services
   # that may reach it: an Envoy that serves other services too picks a
   # chain by the connection's source.
   chainOf = name: ids: {
@@ -1199,12 +1199,12 @@ top: {
         port = mkOption {
           type = types.nullOr port;
           default = null;
-          description = "Port, which the mesh publishes, for builders that the balancer cannot reach, which connect to it with `tunnel.balancers` and receive their builds through it. One farm of the gateway at most has tunnels.";
+          description = "Published port for builders that connect with `tunnel.balancers` and receive builds through the tunnel. Only one farm on the gateway can have tunnels.";
         };
         nodesPort = mkOption {
           type = port;
           default = 50053;
-          description = "Port, which the mesh publishes, at which tunnelled builders reach the scheduler, as their `scheduler`.";
+          description = "Published port for tunnelled builders to reach their `scheduler`.";
         };
         names = mkOption {
           type = types.listOf tunnelName;
@@ -1339,8 +1339,8 @@ in {
     idr.mesh = {
       # A peer may be a member and a client too: its ports add up.
       peers = lib.mkMerge (gather "peers");
-      publish = gather "publish";
     };
+    idr.network.links.physical.publish = gather "publish";
 
     idr.envoy = {
       # The nodes know the gateway by its mesh certificate.

@@ -115,20 +115,20 @@ top: {lib, ...}: {
           ];
           security.pki.certificateFiles = ["${keys}/ca.pem"];
           environment.systemPackages = [top.self.packages.${pkgsLinux.stdenv.hostPlatform.system}.idr-kumomta pkgsLinux.zstd];
-          idr.mesh.internet.nameservers = ["192.168.1.1"];
+          idr.network.dns.nameservers = ["192.168.1.1"];
           system.services = {
             mail = {config, ...}: {
               imports = [top.self.modules.service.kumomta application];
               idr.mesh.id = gatewayId;
               idr.dataDirs.default.path = "/data/mail";
               idr.dataDirs.tsa.path = "/data/tsa";
-              idr.mesh.publish = [
+              idr.network.links.physical.publish = [
                 {
                   proto = "tcp";
                   port = 25;
                 }
               ];
-              idr.mesh.internet.allow = [
+              idr.network.links.physical.routes = top.idr-lib.uplinkRoutes [
                 {
                   proto = "tcp";
                   port = 25;

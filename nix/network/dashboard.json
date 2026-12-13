@@ -1,0 +1,508 @@
+{
+  "title": "Network namespaces",
+  "description": "Network reconciliation and local traffic on IDR machines.",
+  "schemaVersion": 41,
+  "editable": false,
+  "refresh": "1m",
+  "tags": [
+    "idr"
+  ],
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "type": "query",
+        "name": "machine",
+        "label": "Machine",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${metrics}"
+        },
+        "definition": "label_values(idr_network_converged{source=\"network\"}, machine)",
+        "query": {
+          "query": "label_values(idr_network_converged{source=\"network\"}, machine)",
+          "refId": "machine"
+        },
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "refresh": 2,
+        "sort": 1
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Convergence",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "idr_network_converged{source=\"network\", machine=~\"$machine\"}",
+          "legendFormat": "{{machine}} converged",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          }
+        },
+        {
+          "expr": "idr_network_blocked{source=\"network\", machine=~\"$machine\"}",
+          "legendFormat": "{{machine}} pending requirements",
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          }
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Time to reconcile",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "idr_network_reconcile_seconds{source=\"network\", machine=~\"$machine\"}",
+          "legendFormat": "{{machine}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          }
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Time spent reconciling",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "rate(idr_network_reconcile_busy_seconds_total{source=\"network\", machine=~\"$machine\"}[5m])",
+          "legendFormat": "{{machine}} busy fraction",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          }
+        },
+        {
+          "expr": "rate(idr_network_cpu_seconds_total{source=\"network\", machine=~\"$machine\"}[5m])",
+          "legendFormat": "{{machine}} CPU cores",
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          }
+        }
+      ],
+      "description": "Busy fraction approaches 1 when scans run continuously. CPU includes child processes."
+    },
+    {
+      "id": 8,
+      "title": "Reconciliation phases",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "idr_network_phase_seconds{source=\"network\", machine=~\"$machine\"}",
+          "legendFormat": "{{machine}} {{phase}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          }
+        }
+      ],
+      "description": "Elapsed time at each barrier of the latest pass. Search Tempo for network.reconcile to inspect individual passes."
+    },
+    {
+      "id": 9,
+      "title": "Reconciliations by trigger",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "rpm",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "increase(idr_network_passes_total{source=\"network\", machine=~\"$machine\"}[5m]) / 5",
+          "legendFormat": "{{machine}} {{trigger}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          }
+        }
+      ],
+      "description": "Requests include prepare and commit. Notifications coalesce during a pass."
+    },
+    {
+      "id": 10,
+      "title": "Reconciliations by scope",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "rpm",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "increase(idr_network_scans_total{source=\"network\", machine=~\"$machine\"}[5m]) / 5",
+          "legendFormat": "{{machine}} {{scope}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          }
+        }
+      ],
+      "description": "Unchanged requests can complete without checking any namespaces."
+    },
+    {
+      "id": 11,
+      "title": "Network notifications",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 24
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "rate(idr_network_notifications_total{source=\"network\", machine=~\"$machine\"}[5m])",
+          "legendFormat": "{{machine}} {{kind}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          }
+        }
+      ],
+      "description": "OtherTable updates are ignored. Resync requires a full scan."
+    },
+    {
+      "id": 12,
+      "title": "Latest deployment wait",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 24
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "idr_network_last_wait_seconds{source=\"network\", machine=~\"$machine\"}",
+          "legendFormat": "{{machine}} {{action}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          }
+        }
+      ],
+      "description": "Time waiting for a fresh network acknowledgement, including any pass already running."
+    },
+    {
+      "id": 3,
+      "title": "Resources",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 32
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "idr_network_namespaces{source=\"network\", machine=~\"$machine\"}",
+          "legendFormat": "{{machine}} namespaces",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          }
+        },
+        {
+          "expr": "idr_network_links{source=\"network\", machine=~\"$machine\"}",
+          "legendFormat": "{{machine}} links",
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          }
+        },
+        {
+          "expr": "idr_network_devices{source=\"network\", machine=~\"$machine\"}",
+          "legendFormat": "{{machine}} devices",
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          }
+        },
+        {
+          "expr": "idr_network_pending_devices{source=\"network\", machine=~\"$machine\"}",
+          "legendFormat": "{{machine}} pending devices",
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          }
+        },
+        {
+          "expr": "idr_network_draining_links{source=\"network\", machine=~\"$machine\"}",
+          "legendFormat": "{{machine}} draining links",
+          "refId": "E",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          }
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Failed attempts per minute",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 32
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "increase(idr_network_failures_total{source=\"network\", machine=~\"$machine\"}[5m]) / 5",
+          "legendFormat": "{{machine}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          }
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Link traffic",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 40
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "sum by (machine, namespace, direction) (rate(idr_network_bytes_total{source=\"network\", machine=~\"$machine\"}[$__rate_interval]))",
+          "legendFormat": "{{machine}} / {{namespace}} {{direction}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          }
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Active proxies and UDP sessions",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 40
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "sum by (machine) (idr_network_proxy_active{source=\"network\", machine=~\"$machine\"})",
+          "legendFormat": "{{machine}} active proxies",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          }
+        },
+        {
+          "expr": "sum by (machine) (idr_network_proxy_sessions{source=\"network\", machine=~\"$machine\"})",
+          "legendFormat": "{{machine}} UDP sessions",
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          }
+        }
+      ]
+    }
+  ]
+}

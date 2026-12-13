@@ -91,12 +91,11 @@ clusterOf prefix = do
   found <- asks (Map.lookup prefix . clusters)
   maybe (liftIO (fail ("No etcd cluster holds mesh prefix " ++ T.unpack (Peer.meshPrefixText prefix)))) pure found
 
--- What identifies a registration: its mesh, the declared service and peer
--- services, the workload's key, and how it takes part. The agent registers
--- again when any of it changes.
+-- Only identity or participation changes need a new lease. Replacing
+-- the lease on a peer edit would invalidate a running unit's report.
 data Registration = Registration
   { mesh :: Peer.MeshPrefix,
-    declared :: (Peer.ServiceId, Set Peer.ServiceId),
+    declared :: Peer.ServiceId,
     workloadKey :: Peer.PublicKey,
     singleton :: Maybe Inventory.Singleton,
     healthChecked :: Bool,
@@ -109,6 +108,7 @@ data Registration = Registration
 -- registration in place, on its lease.
 data Published = Published
   { port :: Int,
+    declaredPeers :: Set Peer.ServiceId,
     adverts :: Map Peer.ServiceId Peer.Advert,
     addresses :: [Text],
     -- What the instance relies on of shared values; see `Peer.peerReports`.
@@ -171,8 +171,17 @@ registerOnce ns registration published = do
   markUnselected name identity
   withEtcd (E.withMeshEtcd server) $ do
     initial <- readTVarIO published
-    value <- payload mode registration initial
-    let selected = checkSelection name registration
+    value <- payload registration initial
+    -- Reclaiming a live instance after an outage must not withdraw it
+    -- from DNS between the claim and its first readiness report. Only the
+    -- namespace that already has this address may report with the claim.
+    let selected attempt = do
+          checkSelection name registration (declaredPeers initial)
+          status <- Netd.readStatus name
+          let addressed s = Netd.publicKey s == key && Netd.addressed s == Just (service, instanceId attempt)
+          if not elected && any addressed status
+            then Just . fst <$> Readiness.localReport mode name key
+            else pure Nothing
     owned <- exclusive name (claim leaseTTL (journalOf name) (idFileOf name) elected label identity value selected)
     forM_ owned $ \Claim {claimed, lease, written} -> do
       -- Only the current registration can initialize the shared value.
@@ -200,8 +209,8 @@ registerOnce ns registration published = do
             let running =
                   concurrently_ (Readiness.observe name claimed lease mode usable) $
                     concurrently_
-                      (republish mode registration published claimed lease written initial)
-                      (concurrently_ (retireOthers name claimed) (campaign ns prefix service claimed lease leaseTTL (Readiness.permitsLease mode claimed usable)))
+                      (republish registration published claimed lease written initial)
+                      (concurrently_ (retireOthers name claimed) (campaign ns prefix service claimed lease leaseTTL (Readiness.permitsLease claimed usable)))
             if elected then concurrently_ (forever (threadDelay 1000000 >> pulse deadline)) running else running
           -- Netd acknowledges only after closing the packet gates and
           -- confirming that the member units have stopped. Otherwise the
@@ -213,7 +222,7 @@ registerOnce ns registration published = do
       if elected then keep `finally` yield else keep
   where
     name = NS.serviceName ns
-    Registration prefix (service, _) key single _ label initialKey = registration
+    Registration prefix service key single _ label initialKey = registration
 
 -- Marks the saved instance ID's intent for retirement if its service is no
 -- longer selected.
@@ -228,8 +237,8 @@ markUnselected name identity = do
       when (unselected inventory name i) (markRetiring file)
 
 -- The registration value.
-payload :: (Reader Registrar :> es, IOE :> es) => Readiness.Mode -> Registration -> Published -> Eff es ByteString
-payload mode registration p = do
+payload :: (Reader Registrar :> es, IOE :> es) => Registration -> Published -> Eff es ByteString
+payload registration p = do
   health <- asks healthPort
   when (port p == health) $ liftIO (fail "Mesh health and WireGuard ports must differ")
   pure . BL.toStrict . encode $
@@ -241,13 +250,13 @@ payload mode registration p = do
         "port" .= port p,
         "healthPort" .= health,
         "reports" .= reports p,
-        "weight" .= weight p
+        "weight" .= weight p,
+        "healthChecked" .= True
       ]
-        ++ Readiness.metadata mode
 
 -- The workload still runs this service, with these peers, in this mesh.
-checkSelection :: String -> Registration -> IO ()
-checkSelection name (Registration prefix (service, peers) _ single checked label initialKey) = do
+checkSelection :: String -> Registration -> Set Peer.ServiceId -> IO ()
+checkSelection name (Registration prefix service _ single checked label initialKey) peers = do
   current <- readJson (Inventory.settingsFile name)
   inventory <- Inventory.readInventory
   selected <- traverse (Inventory.resolveName name) (Map.lookup name (Inventory.services inventory))
@@ -268,7 +277,6 @@ checkSelection name (Registration prefix (service, peers) _ single checked label
 -- Republishes a changed value, only over the registration this agent wrote.
 republish ::
   (Registering es, Etcd :> es) =>
-  Readiness.Mode ->
   Registration ->
   TVar Published ->
   Attempt ->
@@ -276,13 +284,15 @@ republish ::
   E.Revision ->
   Published ->
   Eff es a
-republish mode registration published claimed lease = loop
+republish registration published claimed lease = loop
   where
     slot = registrationKey claimed
     loop written current = do
       next <- atomically (readTVar published >>= \p -> if p == current then retry else pure p)
-      value <- payload mode registration next
-      rewritten <- transaction [E.Modified slot written] [E.Put slot value (Just (E.leaseId lease))]
+      value <- payload registration next
+      -- Lease renewal uses a different socket. The original connection
+      -- can have timed out during a long interval between changes.
+      rewritten <- sameCluster $ transaction [E.Modified slot written] [E.Put slot value (Just (E.leaseId lease))]
       case rewritten of
         Just revision -> loop revision next
         Nothing -> liftIO (fail "Mesh registration changed outside this agent")

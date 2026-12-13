@@ -4,6 +4,8 @@ cradle:
       component: "lib:idr-agda-setup"
     - path: "haskell/idr-common"
       component: "lib:idr-common"
+    - path: "network"
+      component: "exe:idr-network"
     - path: "mesh"
       component: "exe:idr-mesh"
     - path: "mesh/ca"

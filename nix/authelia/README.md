@@ -441,7 +441,7 @@ in {
 
 The egress role defines the listener and lets the egress connect to the
 directory, which resolves `ldap.example.com` for it with the machine's
-`idr.mesh.internet.nameservers`. The connections leave with the address of
+`idr.network.dns.nameservers`. The connections leave with the address of
 the egress's host, which `allowedIPs` lists above.
 
 ```nix
@@ -451,12 +451,10 @@ system.services.egress = {
     top.inputs.idr.modules.service.envoy
     top.self.nixosConfigurations.auth-1.config.system.services.auth.idr.envoy.gateways.outbound.module
   ];
-  idr.mesh = {
-    id = "c3c3c3c3c3c3";
-    internet = {
-      enable = true;
-      allow = [{proto = "tcp"; port = 636; destinations = ["2001:db8::10"];}];
-    };
+  idr.mesh.id = "c3c3c3c3c3c3";
+  idr.network = {
+    dns.upstream = "physical";
+    links.physical.routes = top.idr-lib.uplinkRoutes [{proto = "tcp"; port = 636; destinations = ["2001:db8::10"];}];
   };
   idr.envoy.resources.listeners = [{
     name = "ldaps";

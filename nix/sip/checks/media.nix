@@ -119,7 +119,7 @@ top: {lib, ...}: {
             idr.network.physical.enable = true;
             # Internet access from the mesh needs a name server, which nothing
             # asks here: the provider has an address.
-            idr.mesh.internet.nameservers = ["192.168.1.1"];
+            idr.network.dns.nameservers = ["192.168.1.1"];
             system.services.gateway = {
               imports = [
                 top.self.modules.service.sip-gateway
@@ -224,7 +224,7 @@ top: {lib, ...}: {
           wait_registered(beta, "gateway")
           for application in ["${voiceId}", "${faxId}"]:
               beta.wait_until_succeeds(f"grep -q '^idr_sip_instances_healthy{{gateway=\"gateway\",application=\"{application}\"}} 1' {metrics}", timeout=90)
-          fax_address = alpha.succeed(faxed + "ip -6 -o address show scope global | awk '{print $4}' | cut -d/ -f1 | head -1").strip()
+          fax_address = alpha.succeed(faxed + "ip -6 -o address show dev idr-mesh scope global | awk '{print $4}' | cut -d/ -f1 | head -1").strip()
           assert ":" in fax_address, fax_address
           # Kamailio's shared memory, which an alert watches.
           beta.wait_until_succeeds(f"grep -q '^idr_sip_kamailio_up{{gateway=\"gateway\",slot=\"0\",state=\"current\"}} 1' {metrics} && grep -q '^idr_sip_kamailio_shared_memory_used_bytes{{gateway=\"gateway\",slot=\"0\",' {metrics}", timeout=30)

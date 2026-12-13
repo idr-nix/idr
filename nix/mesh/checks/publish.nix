@@ -40,6 +40,9 @@ top: {lib, ...}: {
       nodes =
         lib.mapAttrs (name: host: {
           networking.hosts."192.168.1.2" = ["gateway-only.test"];
+          idr.network.namespaces = lib.optionalAttrs (name == "alpha") {
+            jobs.links.front.names = ["front.test"];
+          };
           networking.interfaces.eth1.ipv6.addresses = [
             {
               inherit (host) address;
@@ -48,24 +51,28 @@ top: {lib, ...}: {
           ];
           system.services.front = lib.mkIf (name == "alpha") {
             imports = [top.self.modules.service.mesh];
+            idr.network.links.physical.publish = [
+              {
+                proto = "tcp";
+                port = 8445;
+              }
+              {
+                proto = "tcp";
+                port = 8443;
+              }
+              {
+                proto = "udp";
+                port = 8443;
+              }
+              # Only for beta's IPv4 address.
+              {
+                proto = "udp";
+                port = 8444;
+                sources = ["192.168.1.2/32"];
+              }
+            ];
             idr.mesh = {
               id = "555555555555";
-              publish = [
-                {
-                  proto = "tcp";
-                  port = 8443;
-                }
-                {
-                  proto = "udp";
-                  port = 8443;
-                }
-                # Only for beta's IPv4 address.
-                {
-                  proto = "udp";
-                  port = 8444;
-                  sources = ["192.168.1.2/32"];
-                }
-              ];
               ipv4Placeholder = true;
               units = ["helper"];
             };
@@ -101,24 +108,22 @@ top: {lib, ...}: {
           system.services.app.idr.mesh.weight = lib.mkIf (name == "beta") 3;
           # A workload with internet access, which beta stands in for, also
           # for names.
-          idr.mesh.internet.nameservers = ["2001:db8:1::2"];
+          idr.network.dns.nameservers = ["2001:db8:1::2"];
           system.services.outbound = lib.mkIf (name == "alpha") {
+            idr.network.onResolversChange = "restart";
             imports = [top.self.modules.service.mesh];
+            idr.network.dns.upstream = "physical";
+            idr.network.links.physical.routes = top.idr-lib.uplinkRoutes [
+              {
+                proto = "tcp";
+                port = {
+                  from = 8080;
+                  to = 8081;
+                };
+              }
+            ];
             idr.mesh = {
               id = "777777777777";
-              onResolversChange = "restart";
-              internet = {
-                enable = true;
-                allow = [
-                  {
-                    proto = "tcp";
-                    port = {
-                      from = 8080;
-                      to = 8081;
-                    };
-                  }
-                ];
-              };
             };
             process.argv = [(lib.getExe' guestPkgs.coreutils "sleep") "infinity"];
             systemd.service = {
@@ -143,9 +148,21 @@ top: {lib, ...}: {
           # Changes front's ports to a range, gives app its first one and
           # internet access, and adds a resolver.
           specialisation = lib.mkIf (name == "alpha") {
-            ports.configuration.idr.mesh.internet.nameservers = lib.mkForce ["2001:db8:1::2" "192.168.1.2"];
+            ipv6.configuration.system.services.jobs = {
+              imports = [top.self.modules.service.mesh];
+              idr.mesh.id = "888888888888";
+              systemd.service.wantedBy = lib.mkOverride 900 [];
+            };
+            ipv6.configuration.system.services.front.idr.network.links.physical.publish = lib.mkForce [
+              {
+                proto = "tcp";
+                port = 8445;
+                address = "2001:db8:1::1";
+              }
+            ];
+            ports.configuration.idr.network.dns.nameservers = lib.mkForce ["2001:db8:1::2" "192.168.1.2"];
             ports.configuration.system.services = {
-              front.idr.mesh.publish = lib.mkForce [
+              front.idr.network.links.physical.publish = lib.mkForce [
                 {
                   proto = "tcp";
                   port = {
@@ -154,22 +171,20 @@ top: {lib, ...}: {
                   };
                 }
               ];
-              app.idr.mesh = {
-                publish = [
+              app.idr.network = {
+                dns.upstream = "physical";
+                links.physical.publish = [
                   {
                     proto = "tcp";
                     port = 8080;
                   }
                 ];
-                internet = {
-                  enable = true;
-                  allow = [
-                    {
-                      proto = "tcp";
-                      port = 8081;
-                    }
-                  ];
-                };
+                links.physical.routes = top.idr-lib.uplinkRoutes [
+                  {
+                    proto = "tcp";
+                    port = 8081;
+                  }
+                ];
               };
             };
           };
@@ -184,18 +199,19 @@ top: {lib, ...}: {
           setup_mesh()
           alpha.succeed("systemctl start front.service")
           alpha.wait_for_unit("front.service")
-          alpha.wait_for_unit("idr-mesh-publish@front.service")
+
 
           def target(address):
               return f"[{address}]" if ":" in address else address
 
           def echo(transport, address, port=8443):
-              timeout = ",connect-timeout=2" if transport == "TCP" else ""
-              return f"echo ping | socat -T 3 - {transport}:{target(address)}:{port}{timeout} | grep ."
+              # By default socat sends a second, empty datagram at EOF.
+              option = ",connect-timeout=2" if transport == "TCP" else ",shut-none"
+              return f"echo ping | socat -T 3 - {transport}:{target(address)}:{port}{option} | grep ."
 
           def link_address(family, service="front"):
               return alpha.succeed(
-                  f"ip netns exec idr-mesh-{service} ip -json {family} address show dev idr-publish"
+                  f"ip netns exec idr-mesh-{service} ip -json {family} address show dev idr-local"
                   + " | jq -r '.[0].addr_info[0].local'"
               ).strip()
 
@@ -218,7 +234,8 @@ top: {lib, ...}: {
                   beta.fail(echo("TCP", address, 8444))
               for family in ["-6", "-4"]:
                   address = link_address(family)
-                  assert alpha.succeed(echo("TCP", address)).strip() != ""
+                  # Publishing permits only external traffic.
+                  alpha.fail(echo("TCP", address))
                   alpha.fail(echo("TCP", address, 8444))
 
           with subtest("a port open to some sources reaches the workload from them only"):
@@ -290,24 +307,19 @@ top: {lib, ...}: {
 
           with subtest("the workload cannot connect out through the link"):
               alpha.succeed("curl --fail --silent --max-time 4 'http://[2001:db8:1::2]:8081/'")
-              host_end = alpha.succeed(
-                  "ip -json -details link show"
-                  + " | jq -r '.[] | select((.ifalias // \"\") | startswith(\"idr-mesh-publish-\")) | .ifname'"
-              ).strip()
+              host_end = alpha.succeed("jq -r .namespaces.root.links.front.device /etc/idr-network/config.json").strip()
               assert host_end.startswith("idrp"), host_end
               for address in ["2001:db8:1::2", "192.168.1.2", "2001:db8:1::1", "192.168.1.1"]:
                   alpha.fail(inside(
                       f"curl --fail --silent --max-time 4 'http://{target(address)}:8081/'", "front"
                   ))
               for family in ["-6", "-4"]:
-                  gateway = alpha.succeed(
-                      f"ip netns exec idr-mesh-front ip -json {family} route show default | jq -r '.[0].gateway'"
-                  ).strip()
+                  gateway = alpha.succeed("jq -r .namespaces.root." + ("ipv6" if family == "-6" else "ipv4") + " /etc/idr-network/config.json").strip()
                   alpha.fail(inside(f"curl --fail --silent --max-time 4 'http://{target(gateway)}:8081/'", "front"))
 
           with subtest("internet access reaches the allowed ports, also by name, and nothing else"):
               alpha.succeed("systemctl start outbound.service")
-              alpha.wait_for_unit("idr-mesh-publish@outbound.service")
+
               for host in ["internet.test", "[2001:db8:1::2]", "192.168.1.2"]:
                   reply = alpha.wait_until_succeeds(inside(
                       f"curl --fail --silent --max-time 4 'http://{host}:8081/'", "outbound"
@@ -317,24 +329,19 @@ top: {lib, ...}: {
               alpha.succeed("curl --fail --silent --max-time 4 'http://[2001:db8:1::2]:8090/'")
               alpha.fail(inside("curl --fail --silent --max-time 4 'http://[2001:db8:1::2]:8090/'", "outbound"))
 
-          with subtest("the link follows the workload"):
-              alpha.succeed("systemctl stop front.service")
-              alpha.wait_until_fails(f"ip link show dev {host_end}")
-              # Its further unit and placeholder go with it.
+          with subtest("the link remains while the application stops"):
+              alpha.succeed("systemctl stop front.service", f"ip link show dev {host_end}")
               alpha.wait_until_fails("systemctl is-active front-helper.service")
               alpha.wait_until_fails("systemctl is-active idr-mesh-ipv4-front.service")
-              state = alpha.succeed("systemctl show idr-mesh-publish@front.service --property=ActiveState --value")
-              assert state.strip() == "inactive", state
               beta.fail(echo("TCP", "2001:db8:1::1"))
               alpha.succeed("systemctl start front.service")
-              alpha.wait_for_unit("idr-mesh-publish@front.service")
               published_works()
-              alpha.succeed("systemctl restart idr-mesh-publish@front.service")
+              alpha.succeed("systemctl restart idr-networkd.service")
               alpha.wait_for_unit("front.service")
               published_works()
 
           with subtest("changing published ports restarts nothing"):
-              units = ["front", "app", "idr-mesh-publish@front", "idr-mesh-publish@app"]
+              units = ["front", "app", "idr-networkd"]
 
               def invocations():
                   return {
@@ -354,15 +361,32 @@ top: {lib, ...}: {
 
               before = invocations()
               outbound = main_pid("outbound")
+              def check_jobs(current, previous):
+                  alpha.fail(f"test -L /run/netns/{previous}")
+                  dns = alpha.succeed("jq -r '.namespaces[\"@dns\"].ipv6' /etc/idr-network/config.json").strip()
+                  answer = alpha.wait_until_succeeds(
+                      f"ip netns exec {current} ${guestPkgs.dig}/bin/dig +short +time=1 +tries=1 @{dns} front.test AAAA | grep ^fd",
+                      timeout=20,
+                  ).strip()
+                  alpha.succeed(f"ip -n {current} -6 route get {answer} | grep 'dev idrn'")
+
+              check_jobs("idr-jobs", "idr-mesh-jobs")
+              with subtest("an active IPv6 session does not retain the withdrawn IPv4 path"):
+                  alpha.succeed("systemd-run --unit=echo6 ip netns exec idr-mesh-front ${socat} TCP6-LISTEN:8445,reuseaddr EXEC:${guestPkgs.coreutils}/bin/cat")
+                  alpha.wait_until_succeeds("ip netns exec idr-mesh-front ss -lnt | grep :8445", timeout=15)
+                  beta.succeed("systemd-run --unit=client6 ${socat} TCP6:[2001:db8:1::1]:8445 'EXEC:${guestPkgs.coreutils}/bin/sleep 120'")
+                  connected = "ss -6nt state established 'dport = :8445' | grep 8445"
+                  beta.wait_until_succeeds(connected, timeout=15)
+                  alpha.succeed("/run/booted-system/specialisation/ipv6/bin/switch-to-configuration test", timeout=180)
+                  check_jobs("idr-mesh-jobs", "idr-jobs")
+                  alpha.wait_until_succeeds("test -z \"$(ip -n idr-mesh-front -4 -o addr show dev idr-local)\"", timeout=30)
+                  beta.succeed(connected, "systemctl stop client6")
               alpha.succeed("/run/booted-system/specialisation/ports/bin/switch-to-configuration test", timeout=180)
+              check_jobs("idr-jobs", "idr-mesh-jobs")
               assert invocations() == before
-              # outbound restarts for its new resolver, after the copy, and app
-              # keeps running.
-              assert main_pid("outbound") != outbound
-              assert "192.168.1.2" in alpha.succeed(inside("cat /etc/resolv.conf", "outbound"))
-              copied = int(alpha.succeed("stat -c %Y /run/idr-mesh-resolv/outbound.conf"))
-              started = int(alpha.succeed('date -d "$(systemctl show outbound.service --property=ExecMainStartTimestamp --value)" +%s'))
-              assert copied <= started, (copied, started)
+              # CoreDNS picks up the upstream change. Its address stays stable.
+              assert main_pid("outbound") == outbound
+              alpha.succeed("grep -F '192.168.1.2:53' /etc/systemd/system/idr-network-resolver-*.service")
               assert "gateway-only.test" in app_hosts()
               for address in ["2001:db8:1::1", "192.168.1.1"]:
                   for port in [8443, 8444]:
@@ -405,32 +429,20 @@ top: {lib, ...}: {
               alpha.wait_for_unit("front.service", timeout=60)
               published_works()
 
-          with subtest("a link that fails while the workload runs comes back by itself"):
-              link = "/run/systemd/system/idr-mesh-publish@front.service.d"
-              alpha.succeed(f"mkdir -p {link} && printf '[Service]\\nExecStartPre=/run/current-system/sw/bin/false\\n' > {link}/fail.conf && systemctl daemon-reload")
-              alpha.fail("systemctl restart idr-mesh-publish@front.service")
-              # Only a start needs the steps: the running workload reloads.
-              alpha.succeed("systemctl reload front.service")
-              alpha.succeed(f"rm -r {link} && systemctl daemon-reload")
-              alpha.wait_until_succeeds("systemctl is-active --quiet idr-mesh-publish@front.service", timeout=60)
+          with subtest("a missing link recovers without stopping the workload"):
+              alpha.succeed(f"ip link delete dev {host_end}", "systemctl reload front.service")
+              alpha.wait_until_succeeds(f"ip link show dev {host_end}", timeout=25)
               alpha.succeed("systemctl is-active --quiet front.service")
               published_works()
 
-          with subtest("a link whose reload fails comes back by itself"):
-              # The link cannot read its ports while the bind mount lasts.
-              alpha.succeed("printf broken > /tmp/front.json && mount --bind /tmp/front.json /etc/idr-mesh/publish/front.json")
-              alpha.fail("systemctl reload idr-mesh-publish@front.service")
-              alpha.fail("test -e /run/idr-mesh-steps/front/publish")
-              alpha.succeed("umount /etc/idr-mesh/publish/front.json")
-              alpha.wait_until_succeeds("systemctl is-active --quiet idr-mesh-publish@front.service && test -e /run/idr-mesh-steps/front/publish", timeout=60)
+          with subtest("an unreadable generation preserves connectivity and retries"):
+              file = "/etc/idr-network/config.json"
+              alpha.succeed(f"printf broken > /tmp/network.json && mount --bind /tmp/network.json {file}", "systemctl kill -s HUP idr-networkd")
+              alpha.wait_until_succeeds("jq -e .state.errors.daemon /run/idr-network/status.json", timeout=20)
               published_works()
-
-          with subtest("a workload stopped by hand stays stopped"):
-              break_preparation()
-              alpha.succeed("systemctl stop front.service")
-              repair_preparation()
-              alpha.sleep(15)
-              alpha.fail("systemctl is-active --quiet front.service")
+              alpha.succeed(f"umount {file}")
+              alpha.wait_until_succeeds("idr-network status | jq -e '.observed.errors == {}'", timeout=30)
+              published_works()
         '';
     });
   };

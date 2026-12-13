@@ -1,0 +1,31 @@
+cabal-version: 3.0
+name:          idr-netlink
+version:       0.1.0.0
+build-type:    Simple
+license:       MIT
+synopsis:
+  Read Linux network state in the current or a pinned namespace
+
+library
+  default-language:   GHC2021
+  default-extensions:
+    DuplicateRecordFields
+    NoFieldSelectors
+    OverloadedRecordDot
+
+  ghc-options:        -Wall -Werror=incomplete-patterns
+  hs-source-dirs:     src
+  exposed-modules:
+    IDR.Netlink
+    IDR.Netlink.Nft
+
+  pkgconfig-depends:  libnftables
+  build-depends:
+    , async
+    , base
+    , binary
+    , bytestring
+    , containers
+    , iproute
+    , network
+    , unix

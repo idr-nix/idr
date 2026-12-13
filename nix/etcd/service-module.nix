@@ -76,72 +76,68 @@ in {
   key = toString ./service-module.nix;
   imports = [
     top.self.modules.service.mesh
+    member.serviceOptions
     (member.service {
       inherit owned;
       launcher = lib.optionals automatic [node "run" parameters];
     })
   ];
 
-  options.idr.etcd =
-    member.options
-    // {
-      # Explicit membership also needs an explicit bootstrap decision.
-      initialClusterState = removeAttrs member.options.initialClusterState ["default"];
-      package = lib.mkPackageOption pkgs "etcd" {};
-      members = mkOption {
-        type = types.listOf (types.strMatching "[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?");
-        default = [];
-        description = "Mesh instance names of the initial etcd membership, including this member. Changing the list does not change live membership.";
+  options.idr.etcd = {
+    members = mkOption {
+      type = types.listOf (types.strMatching "[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?");
+      default = [];
+      description = "Mesh instance names of the initial etcd membership, including this member. Changing the list does not change live membership.";
+    };
+    initialMembers = mkOption {
+      type = types.nullOr types.ints.positive;
+      default = null;
+      example = 3;
+      description = ''
+        Number of named instances that bootstrap the cluster together.
+        Additional instances join as learners and request promotion once
+        started. Keep this count fixed. With null, set `members`,
+        `initialClusterState` and the mesh instance name explicitly.
+      '';
+    };
+    membership = {
+      user = mkOption {
+        type = types.nonEmptyStr;
+        default = "root";
+        description = "User for automatic etcd membership changes when a password is supplied.";
       };
-      initialMembers = mkOption {
-        type = types.nullOr types.ints.positive;
+      password = mkOption {
+        type = types.nullOr top.idr-lib.types.secret;
         default = null;
-        example = 3;
-        description = ''
-          Number of named instances that bootstrap the cluster together.
-          Additional instances join as learners and request promotion once
-          started. Keep this count fixed. With null, set `members`,
-          `initialClusterState` and the mesh instance name explicitly.
-        '';
+        description = "Password for etcdctl when the application cluster requires authentication.";
       };
-      membership = {
-        user = mkOption {
-          type = types.nonEmptyStr;
-          default = "root";
-          description = "User for automatic etcd membership changes when a password is supplied.";
-        };
-        password = mkOption {
-          type = types.nullOr top.idr-lib.types.secret;
-          default = null;
-          description = "Password for etcdctl when the application cluster requires authentication.";
-        };
-        cacert = mkOption {
-          type = types.nullOr (types.either types.path top.idr-lib.types.secret);
-          default = null;
-          description = "CA certificate for etcdctl to verify members' HTTPS client endpoints.";
-        };
-        cert = mkOption {
-          type = types.nullOr (types.either types.path top.idr-lib.types.secret);
-          default = null;
-          description = "Client certificate for automatic membership changes over mutual TLS.";
-        };
-        key = mkOption {
-          type = types.nullOr top.idr-lib.types.secret;
-          default = null;
-          description = "Private key of the etcdctl client certificate.";
-        };
+      cacert = mkOption {
+        type = types.nullOr (types.either types.path top.idr-lib.types.secret);
+        default = null;
+        description = "CA certificate for etcdctl to verify members' HTTPS client endpoints.";
       };
-      peerPort = mkOption {
-        type = types.port;
-        default = 2380;
-        description = "Peer port shared by the members.";
+      cert = mkOption {
+        type = types.nullOr (types.either types.path top.idr-lib.types.secret);
+        default = null;
+        description = "Client certificate for automatic membership changes over mutual TLS.";
       };
-      clientPort = mkOption {
-        type = types.port;
-        default = 2379;
-        description = "Client port inside the workload.";
+      key = mkOption {
+        type = types.nullOr top.idr-lib.types.secret;
+        default = null;
+        description = "Private key of the etcdctl client certificate.";
       };
     };
+    peerPort = mkOption {
+      type = types.port;
+      default = 2380;
+      description = "Peer port shared by the members.";
+    };
+    clientPort = mkOption {
+      type = types.port;
+      default = 2379;
+      description = "Client port inside the workload.";
+    };
+  };
 
   config = {
     assertions = [
@@ -168,13 +164,13 @@ in {
     ];
     idr.etcd.initialClusterState = lib.mkIf automatic "existing";
     idr.secrets-used = lib.mkIf automatic secrets;
+    # Raft streams can remain attached to the old local address long
+    # after DNS has changed. Only the member that moved must reconnect.
+    idr.network.restartOnAddressChange = lib.mkDefault clustered;
     idr.mesh = {
       instanceName = lib.mkIf automatic (lib.mkDefault {generate = true;});
       shared = lib.optional automatic enrollment;
       reloadOnShared = lib.mkIf automatic (lib.mkDefault false);
-      # Raft streams can remain attached to the old local address long
-      # after DNS has changed. Only the member that moved must reconnect.
-      restartOnAddressChange = lib.mkDefault clustered;
       peers.${mesh.id} = lib.mkIf clustered {
         inbound =
           [

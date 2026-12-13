@@ -1,6 +1,7 @@
 # The Envoy gateways a workload connects to and the module each imports.
 top: {
   config,
+  systemdPackage,
   lib,
   ...
 }: let
@@ -135,7 +136,20 @@ top: {
       };
     };
   ingressConfig = import ./ingress.nix {inherit top lib meshId coraza sopsFileOf;};
-  egressFor = import ./egress.nix {inherit top lib mesh;};
+  exposure = import ./exposure.nix {
+    inherit lib;
+    service = config;
+    pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
+  };
+  egressFor = import ./egress.nix {
+    inherit top lib mesh exposure;
+    network = config.idr.network;
+  };
+  grants = lib.concatMap (g:
+    lib.optionals (g.egress != null) (map (proxy: {
+      inherit (g) id;
+      inherit proxy;
+    }) ([g.egress.forwardProxy] ++ lib.attrValues g.egress.forwardProxies))) (lib.attrValues gateways);
 
   connection = name: {
     id,
@@ -265,9 +279,12 @@ in {
     default = {};
     description = "Envoy gateways used by this workload, by local name. Each gateway serves ingress, egress, or both over one mesh peer.";
   };
-  config = {
-    assertions = lib.concatMap (gateway: gateway.assertions) connections;
-    idr.mesh.peers = lib.mkMerge (map (gateway: {${gateway.id} = gateway.peer;}) connections);
-    idr.secrets-recipients = lib.concatMap (gateway: gateway.recipients) connections;
-  };
+  config = lib.mkMerge [
+    (exposure.config grants)
+    {
+      assertions = lib.concatMap (gateway: gateway.assertions) connections;
+      idr.mesh.peers = lib.mkMerge (map (gateway: {${gateway.id} = gateway.peer;}) connections);
+      idr.secrets-recipients = lib.concatMap (gateway: gateway.recipients) connections;
+    }
+  ];
 }

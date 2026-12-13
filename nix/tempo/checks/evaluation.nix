@@ -258,7 +258,7 @@ top: {lib, ...}: {
         && telemetry.traces == {}
         && telemetry.otlp.grpc == null;
       # Nothing is reachable until a sink or datasource module says so.
-      assert (service plain).idr.mesh.peers == {} && (service plain).idr.mesh.publish == [];
+      assert (service plain).idr.mesh.peers == {} && (service plain).idr.network.published == [];
       # Two machines' sink modules: one collector, which reaches the OTLP
       # port, and the larger buffer and a half hour.
       assert failed fed == [];

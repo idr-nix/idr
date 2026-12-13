@@ -45,12 +45,11 @@ A file is its `template`, in which `$ACCESS_TOKEN` is the token, or the
 output of its `exec`. That program finds the token in the variable
 `ACCESS_TOKEN` of its environment, and with it `EXPIRES_AT`, in seconds since
 1970, `CLIENT_ID` and `ISSUER`. `parameters` adds fields to the request for
-the tokens, such as `audience`, where the issuer takes them. On a machine
-whose own programs reach no network, as with IDR's preset, the service
-reaches the issuer through a [bridge](../bridge/README.md). It reaches the
-issuer by the issuer's name among the bridge's hosts, or through the
-bridge's forward proxy. `proxy` takes the environment of that forward
-proxy.
+the tokens, such as `audience`, where the issuer takes them.
+
+With IDR's preset, use a [transparent proxy](../network/README.md#proxy-individual-sockets)
+in root for the issuer's name, or give `proxy` the environment secret from an
+[Envoy grant](../envoy/README.md#share-a-grant-with-local-programs).
 
 `config.idr.oidc-tokens.<name>.files.<file>` is a
 [secret](../secrets/README.md#use-a-secret): give it to an option that takes

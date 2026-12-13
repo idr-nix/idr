@@ -116,7 +116,7 @@ in {
         `/api/prom/push`. Such a sink has no `module`: its backend learns
         nothing of the collectors and gets no alert groups. The collector
         reaches it through `egressGateway`, or else directly, which needs
-        `idr.mesh.internet` on the collector's service with an `allow` entry
+        a direct route in `idr.network.links.physical.routes`
         for the URL's port.
       '';
     };
@@ -132,7 +132,7 @@ in {
         scheme's own, so the entry needs only `id` and `psk`. The forward
         proxy reaches only the hosts that it lists. It decrypts HTTPS with
         the gateway's CA, which the collector trusts. A collector whose
-        sinks use a gateway must not have `idr.mesh.internet`.
+        sinks use a gateway must not have direct routes through physical.
       '';
     };
     auth = {

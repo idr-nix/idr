@@ -44,6 +44,9 @@
   namespaceServices = lib.mapAttrs' (name: service:
     lib.nameValuePair "idr-mesh-netns@${name}" {
       overrideStrategy = "asDropin";
+      enable = config.systemd.services.${name}.enable;
+      wantedBy = lib.optional config.systemd.services.${name}.enable "multi-user.target";
+      wants = ["idr-mesh-apply@${name}.service" "idr-mesh-firewall@${name}.service"];
       enableDefaultPath = false;
       unitConfig.RequiresMountsFor =
         lib.mkIf (service.nameFile != null) (map (path: ''"${lib.escape ["\\" "\""] (lib.replaceStrings ["%"] ["%%"] (toString path))}"'')
@@ -52,13 +55,18 @@
         RuntimeDirectory = "idr-mesh-names/${name}";
         ExecStartPre = utils.escapeSystemdExecArgs [setupExe "instance-name" name service.nameFile];
       };
-      # A new service ID or mesh gives the workload a new namespace.
+      # Recreate the transport when the service changes identity or mesh.
       environment = withoutStorePaths // {IDR_MESH_IDENTITY = "${service.id} ${toString service.ipv6Prefix}${lib.optionalString service.singleton.enable " singleton"}";};
     })
   meshServices;
 in {
   config = lib.mkIf cfg.enable {
     systemd.tmpfiles.rules = ["d /var/lib/idr-mesh-names 0700 root root -"];
+    # When a drop-in disappears, systemd can start the bare template
+    # while the switch still retains the old namespace for drainage.
+    environment.etc."idr-mesh/enabled".source =
+      pkgs.linkFarm "idr-mesh-enabled"
+      (lib.mapAttrs (_: service: service.settingsFile) (lib.filterAttrs (name: _: config.systemd.services.${name}.enable) meshServices));
     boot.kernelModules = ["wireguard"];
     networking.firewall.allowedUDPPortRanges = lib.mkIf (!config.idr.network.physical.enable) [
       {
@@ -90,8 +98,7 @@ in {
             after = [netns];
             partOf = [netns];
             before = map (unit: "${unit}.service") (units name);
-            # Gone with the workload, which then lets its namespace go. A new
-            # version applies at the next start, not by restarting the workload.
+            # Leave the placeholder in place across package updates.
             unitConfig = {
               StopWhenUnneeded = true;
               StartLimitIntervalSec = 0;
@@ -125,16 +132,17 @@ in {
           # Ordering after the socket keeps netd reachable until the namespace is
           # down. Not after netd itself: systemd would hold netd's activation
           # until this unit has stopped, while its ctl down waits for netd.
-          wants = ["idr-mesh-netd.socket"];
-          after = ["idr-mesh-netd.socket"];
+          wants = ["idr-mesh-netd.socket" "idr-network-prepare.service"];
+          after = ["idr-mesh-netd.socket" "idr-network-prepare.service"];
           stopIfChanged = false;
           enableDefaultPath = false;
           environment = withoutStorePaths;
+          unitConfig.ConditionPathExists = "/etc/idr-mesh/enabled/%i";
           unitConfig.StopWhenUnneeded = true;
           serviceConfig = {
             Type = "oneshot";
             RemainAfterExit = true;
-            # netd creates the keys, namespace, WireGuard link, port and declarations.
+            # netd owns the WireGuard transport inside the prepared namespace.
             ExecStart = "${setupExe} ctl up %i";
             ExecStopPost = "${setupExe} ctl down %i";
             CapabilityBoundingSet = "";

@@ -35,7 +35,7 @@ top: {
         if lib.isInt entry.port
         then port == entry.port
         else entry.port.from <= port && port <= entry.port.to))
-    config.idr.mesh.publish;
+    config.idr.network.published;
   typed = type: {"@type" = "type.googleapis.com/envoy.extensions.${type}";};
   settings = client: group: lib.filterAttrs (_: value: value != null && value != []) ((client.envoy or {}).${group} or {});
   addressFilter = import ./forward-proxy-addresses.nix {
@@ -615,7 +615,7 @@ in {
       }
       {
         assertion = !(lib.any published grants);
-        message = "idr.forwardProxy listener ports must stay off idr.mesh.publish.";
+        message = "idr.forwardProxy listener ports must stay off idr.network.links.physical.publish.";
       }
       {
         assertion = tlsGrants == [] || config.idr.envoy.caSecret != null;
@@ -623,29 +623,28 @@ in {
       }
     ];
 
-    idr.mesh.internet = {
-      enable = true;
-      allow =
-        lib.optional (grants != []) {
-          proto = "tcp";
-          port = 443;
-        }
-        ++ lib.optional (lib.any (grant: grant.client.allowHttp) grants) {
-          proto = "tcp";
-          port = 80;
-        }
-        ++ lib.optional (lib.any (grant: grant.client.allPorts) grants) {
-          proto = "tcp";
-          port = {
-            from = 1;
-            to = 65535;
-          };
-        }
-        ++ map (port: {
-          proto = "tcp";
-          inherit port;
-        }) (lib.unique (lib.concatMap (grant: grant.client.ports) grants));
-    };
+    idr.network.dns.upstream = lib.mkDefault "physical";
+    idr.network.links.physical.routes = top.idr-lib.uplinkRoutes (
+      lib.optional (grants != []) {
+        proto = "tcp";
+        port = 443;
+      }
+      ++ lib.optional (lib.any (grant: grant.client.allowHttp) grants) {
+        proto = "tcp";
+        port = 80;
+      }
+      ++ lib.optional (lib.any (grant: grant.client.allPorts) grants) {
+        proto = "tcp";
+        port = {
+          from = 1;
+          to = 65535;
+        };
+      }
+      ++ map (port: {
+        proto = "tcp";
+        inherit port;
+      }) (lib.unique (lib.concatMap (grant: grant.client.ports) grants))
+    );
 
     idr.envoy = _: {
       # Both stay while the proxy is on: adding them later to the bootstrap

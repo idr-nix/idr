@@ -29,6 +29,19 @@ top: {lib, ...}: {
         };
         boot.loader.systemd-boot.enable = true;
         boot.loader.timeout = 0;
+        specialisation.impermanent.configuration = {
+          environment.persistence."/persist".directories = ["/var/lib/private/keeper"];
+          systemd.services.keeper = {
+            wantedBy = ["multi-user.target"];
+            serviceConfig = {
+              Type = "oneshot";
+              RemainAfterExit = true;
+              DynamicUser = true;
+              StateDirectory = "keeper";
+              ExecStart = "${pkgs.pkgsLinux.coreutils}/bin/touch /var/lib/keeper/started";
+            };
+          };
+        };
       };
 
       nodes.zfs = {config, ...}: {
@@ -150,6 +163,18 @@ top: {lib, ...}: {
                 else:
                     machine.succeed('test "$(cat /nix/marker)" = keep-nix')
 
+            with subtest(f"{machine.name}: DynamicUser state survives activation and permission repair"):
+                private = "/persist/var/lib/private /var/lib/private"
+                def check_private():
+                    machine.wait_for_unit("keeper.service")
+                    assert machine.succeed(f"stat -c %u:%g:%a {private}").split() == ["0:0:700"] * 2
+                    machine.succeed("test -f /persist/var/lib/private/keeper/started")
+                check_private()
+                machine.succeed("touch /var/lib/private/keeper/preserved", f"chmod 0755 {private}")
+                for _ in range(2):
+                    machine.succeed(f"{system}/bin/switch-to-configuration test", "systemctl restart keeper")
+                    check_private()
+
             with subtest(f"{machine.name}: later boots reset root while preserving state"):
                 machine.succeed("touch /discard-on-reboot /.hidden-on-reboot")
                 if machine is btrfs:
@@ -160,6 +185,8 @@ top: {lib, ...}: {
                 machine.succeed("touch /nested/child/marker", "sync")
                 machine.reboot()
                 machine.wait_for_unit("multi-user.target")
+                check_private()
+                machine.succeed("test -f /var/lib/private/keeper/preserved")
                 machine.succeed(
                     "test ! -e /discard-on-reboot",
                     "test ! -e /.hidden-on-reboot",

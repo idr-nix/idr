@@ -91,6 +91,11 @@ in {
     }
 
     (lib.optionalAttrs (options ? disko && options ? environment.persistence) {
+      # Impermanence copies existing parent permissions from persistent
+      # storage. DynamicUser requires this boundary on every activation.
+      system.activationScripts.createPersistentStorageDirs.text = lib.mkBefore ''
+        ${pkgs.coreutils}/bin/install -d -o root -g root -m 0700 ${lib.escapeShellArg "${cfg.impermanence.persistDir}/var/lib/private"} /var/lib/private
+      '';
       environment.persistence.${cfg.impermanence.persistDir} = {
         hideMounts = true;
         directories = [

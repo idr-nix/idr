@@ -126,9 +126,9 @@ The following options are relative to `idr.envoy.gateways.<name>`.
 | `module` | The gateway imports this module from the workload to configure the mesh peer and serve the selected directions. |
 
 The application can use plain HTTP to reach the egress even when the egress
-uses HTTPS to reach the upstream host. The egress role gives Envoy
-[internet access](../mesh/README.md#internet-access) and defines the listeners,
-without publishing them. The egress opens the listener ports listed in the
+uses HTTPS to reach the upstream host. In the egress role, give Envoy
+[routes](../network/README.md#route-traffic) to each upstream port, including
+those in `egress.hosts`. Keep the listeners private. The egress opens the listener ports listed in the
 workload's `egress.listeners` for that gateway. A listener also carries
 other TCP protocols, with a chain of Envoy's `tcp_proxy`, as for
 [Authelia's LDAP](../authelia/README.md#ldap). `egress.hosts` makes such
@@ -160,14 +160,14 @@ settings omitted from an excerpt.
 #### Forward proxy for runtime destinations
 
 The project's `webhook-worker` service on `worker-1` sends webhooks to URLs
-that customers register at runtime. Leave `idr.mesh.internet.enable` disabled
-on the worker. In this example, both grants use the same gateway ID and PSK.
+that customers register at runtime. Give the worker no direct uplink routes.
+Both grants use the same gateway ID and PSK.
 
 For each grant, choose `allowPublic` for any public destination or `hostnames`
 for exact, case-insensitive DNS names. Each grant for the same workload on the same gateway needs a
 different listener port. The default is 3128. A grant with `passwords` also
 asks for one of them in `Proxy-Authorization`, under the user name that the
-option names. A [bridge](../bridge/README.md) adds them for its programs.
+option names.
 
 ```nix
 # nix/role/webhook-worker/nixos-module.nix
@@ -244,15 +244,15 @@ in {
 ```
 
 Enable each role on its machine using the ID in its `meta.json`. Configure
-reachable DNS resolvers on the gateway machine. [Mesh internet access](../mesh/README.md#internet-access)
+reachable [DNS resolvers](../network/README.md#resolve-names) on the gateway
+machine. `idr.forwardProxy` sets up the routes for the grants' ports.
 
 Envoy filters IPv4 and IPv6 addresses before admitting them to the
 forward-proxy DNS cache. The filter covers IP literals and refreshed DNS
 answers. It blocks mesh, private, loopback, link-local, and reserved
 addresses, including known metadata endpoints. The filter applies to the
 forward proxy's upstream clusters. The proxy also does not reach its own
-machine or the ports that the machine publishes. No workload connects to its
-host.
+machine or the ports that the machine publishes.
 
 Set `idr.forwardProxy.blockedDestinations` for protected IPs or networks
 that use public addresses. Include public addresses that destination NAT
@@ -312,6 +312,47 @@ the egress CA issues for the requested hostname.
 For a single grant, `idr.envoy.gateways.outbound.egress.forwardProxy` accepts the same settings and
 provides `idr.envoy.gateways.outbound.egress.forwardProxy.url`. Its `port` must match
 `idr.forwardProxy.port` on the gateway.
+
+#### Share a grant with local programs
+
+Use `exposeTo` on a client to give programs in other
+[network namespaces](../network/README.md#place-a-service) a loopback
+listener. For example, a machine that requests [OIDC tokens](../oidc-tokens/README.md)
+can use a mesh client without a program of its own.
+
+```nix
+top: {config, ...}: let
+  grant = config.system.services.host.idr.envoy.gateways.outbound.egress.forwardProxy;
+in {
+  imports = [top.inputs.idr.modules.nixos.oidc-tokens];
+  system.services.host = {
+    imports = [top.inputs.idr.modules.service.envoy-gateways];
+    idr.mesh.id = "dddddddddddd";
+    idr.envoy.gateways.outbound = {
+      id = "cccccccccccc";
+      psk = {sopsFile = ./host-psk.enc.json; key = "psk";};
+      egress.listeners = [];
+      egress.forwardProxy = {
+        hostnames = ["auth.example.com"];
+        tls = false;
+        exposeTo = ["root"];
+        passwords = [{sopsFile = ./proxy.enc.json; key = "password";}];
+      };
+    };
+  };
+  idr.oidc-tokens.ci.proxy = grant.exposed.root.environment;
+}
+```
+
+Import `host.idr.envoy.gateways.outbound.module` on the gateway. Both
+machines need the password source. Give clients the `environment` or
+`url` [secret](../secrets/README.md#use-a-secret). The environment
+excludes [transparent proxy names](../network/README.md#proxy-individual-sockets)
+from the forward proxy. With TLS inspection, clients also need to trust
+the gateway CA.
+
+Clients use the first password. To rotate it, deploy with the new password
+second, deploy with it first, then remove the old password.
 
 #### Add an API key at the egress
 
@@ -611,10 +652,11 @@ in {
         top.inputs.idr.modules.service.envoy
         top.self.nixosConfigurations.monitor-1.config.system.services.public-status.idr.envoy.gateways.public.module
       ];
-      idr.mesh = {
-        id = "b2b2b2b2b2b2";
-        publish = [{proto = "tcp"; port = 443;} {proto = "udp"; port = 443;}];
-      };
+      idr.mesh.id = "b2b2b2b2b2b2";
+      idr.network.links.physical.publish = [
+        {proto = "tcp"; port = 443;}
+        {proto = "udp"; port = 443;}
+      ];
       idr.secrets.wildcard-tls = {sopsFile = ./tls.enc.json; key = "wildcard_pem";};
 
       idr.envoy.resources = {
@@ -701,7 +743,7 @@ client sends no server name or the name matches no filter chain, the TLS
 handshake fails.
 
 For connections from other machines, the ingress sees the client's address on
-its [published ports](../mesh/README.md#published-ports). The shared `https`
+its [published ports](../network/README.md#publish-ports). The shared `https`
 route table sets `X-Real-IP` to that address on requests to applications,
 overwriting any value the client supplied.
 
@@ -958,12 +1000,10 @@ in {
         top.inputs.idr.modules.service.envoy
         top.self.nixosConfigurations.monitor-1.config.system.services.public-status.idr.envoy.gateways.outbound.module
       ];
-      idr.mesh = {
-        id = "c3c3c3c3c3c3";
-        internet = {
-          enable = true;
-          allow = [{proto = "tcp"; port = 443;}];
-        };
+      idr.mesh.id = "c3c3c3c3c3c3";
+      idr.network = {
+        dns.upstream = "physical";
+        links.physical.routes = top.idr-lib.uplinkRoutes [{proto = "tcp"; port = 443;}];
       };
       idr.secrets.egress-ca = {sopsFile = ./egress-ca.enc.json; key = "passphrase";};
       idr.envoy = {

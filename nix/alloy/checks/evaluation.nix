@@ -1410,7 +1410,7 @@ top: {lib, ...}: {
       && unit.serviceConfig.NetworkNamespacePath == "/run/idr-mesh-netns/alloy/namespace"
       && unit.serviceConfig.User == "root"
       # The mesh's bound leaves it CAP_NET_RAW.
-      && instrumented.idr.mesh.keepCapabilities.services == {beyla = ["CAP_NET_RAW"];}
+      && instrumented.idr.network.keepCapabilities.services == {beyla = ["CAP_NET_RAW"];}
       && unit.serviceConfig.CapabilityBoundingSet
       == [
         "CAP_BPF"
@@ -1719,8 +1719,8 @@ top: {lib, ...}: {
       && link.idr.mesh.etcd == "shop"
       && link.idr.mesh.cluster == "shop"
       && link.idr.mesh.ipv6Prefix == shopPrefix
-      && lib.hasSuffix "/bin/sleep" (lib.head link.process.argv)
-      && lib.tail link.process.argv == ["infinity"]
+      && link.process.argv == []
+      && collecting.systemd.services.alloy-link-shop.serviceConfig.Type == "oneshot"
       && collecting.systemd.services.alloy-link-shop.serviceConfig.DynamicUser
       && lib.attrNames link.idr.mesh.peers == lib.sort lib.lessThan ([alloyId] ++ routes)
       && ends link.idr.mesh.peers.${alloyId}
@@ -1736,7 +1736,7 @@ top: {lib, ...}: {
         inherit routes;
         psk = null;
       }
-      && lib.any (lib.hasPrefix "idr-mesh-link-") (lib.attrNames collecting.systemd.services)
+      && collecting.idr.network.namespaces.alloy.links.alloy-link-shop.channel != null
       && components."loki.write".k_shop_logs.endpoint.body.url == "http://${shopIds.logs}.mesh:3100/loki/api/v1/push"
       && components."prometheus.remote_write".${shopMetricsLabel}.endpoint.body.url == "http://${shopIds.metrics}.mesh:8080/api/v1/push"
       # The link is a source of its own.
@@ -2053,7 +2053,7 @@ top: {lib, ...}: {
     assert refuses refused "a sink with id needs psk and tenant, and takes no egressGateway or auth, which are for a sink with url; one with url takes no psk or cluster: both, tunneled.";
     assert refuses refused "auth takes basic or bearer, not both: creds.";
     assert refuses refused "egressGateway must name an entry of the service's idr.envoy.gateways: creds names nowhere, tunneled names outbound.";
-    assert refuses refused "both reaches its url directly, which needs idr.mesh.internet.enable and an allow entry for TCP port 443; direct reaches its url directly, which needs idr.mesh.internet.enable and an allow entry for TCP port 8443; exposed reaches its url directly, which needs idr.mesh.internet.enable and an allow entry for TCP port 80. Or send it through an egress gateway, with egressGateway.";
+    assert refuses refused "both reaches its url directly, which needs a route in idr.network.links.physical.routes for TCP port 443; direct reaches its url directly, which needs a route in idr.network.links.physical.routes for TCP port 8443; exposed reaches its url directly, which needs a route in idr.network.links.physical.routes for TCP port 80. Or send it through an egress gateway, with egressGateway.";
     assert refuses refused "auth needs a url with https, as over http the credentials cross the internet unencrypted: exposed.";
       pkgs.runCommand "alloy-evaluation" {
         inherit configuration;

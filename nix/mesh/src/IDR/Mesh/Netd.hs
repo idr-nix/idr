@@ -185,7 +185,8 @@ data Status = Status
     switchAt :: Maybe Integer,
     -- What the workload relies on of shared values, which the agent
     -- publishes; see `Peer.peerReports`.
-    reports :: Maybe (Map Text [Text])
+    reports :: Maybe (Map Text [Text]),
+    addressed :: Maybe (ServiceId, InstanceId)
   }
   deriving (Eq, Generic)
 

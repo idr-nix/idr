@@ -154,23 +154,21 @@ top: {lib, ...}: {
               top.self.modules.service.envoy
               config.system.services.orders.idr.envoy.gateways.team.module
             ];
+            idr.network.links.physical.publish = [
+              {
+                proto = "tcp";
+                port = 5432;
+              }
+            ];
+            idr.network.dns.upstream = "physical";
+            idr.network.links.physical.routes = top.idr-lib.uplinkRoutes [
+              {
+                proto = "tcp";
+                port = 8443;
+              }
+            ];
             idr.mesh = {
               id = gatewayId;
-              publish = [
-                {
-                  proto = "tcp";
-                  port = 5432;
-                }
-              ];
-              internet = {
-                enable = true;
-                allow = [
-                  {
-                    proto = "tcp";
-                    port = 8443;
-                  }
-                ];
-              };
             };
             idr.envoy.resources.listeners = [
               {

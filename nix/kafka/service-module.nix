@@ -512,13 +512,13 @@ in {
     idr.secrets-used = secrets;
     idr.secrets-restarts = lib.unique (map (secret: secret.restartTarget) secrets);
 
+    idr.network.restartOnAddressChange = mkDefault true;
     idr.mesh = {
       instanceName = lib.mkIf cfg.replicas.enable (mkDefault (
         if automatic
         then {generate = true;}
         else "kafka-${toString nodeId}"
       ));
-      restartOnAddressChange = mkDefault true;
       shared = lib.optional cfg.replicas.enable genesis;
       declarations.kafka-access.file = checkedDeclaration;
       declarations.kafka-access.lease = "kafka-access";

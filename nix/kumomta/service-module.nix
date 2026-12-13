@@ -377,8 +377,7 @@ in {
     queues = data ''
       Data of KumoMTA's queue helper, as in its `queues.toml`. The client's
       name is a message's tenant, unless `default_tenant` or `tenant_header`
-      give another. kumod resolves names on the internet only, not those
-      below `mesh`. A change reloads kumod.
+      give another. A change reloads kumod.
     '';
     shaping = data ''
       Data of KumoMTA's shaping helper, as in a `shaping.toml`, which applies
@@ -501,26 +500,26 @@ in {
           };
         })
         cfg.clients);
-      # Deliveries to MX hosts, and MTA-STS policies over HTTPS.
-      internet = {
-        enable = lib.mkDefault true;
-        allow = lib.mkDefault [
-          {
-            proto = "tcp";
-            port = 25;
-          }
-          {
-            proto = "tcp";
-            port = 443;
-          }
-        ];
-      };
       # Fails too while the spool or the logs lack space.
       healthChecks.kumod.http = {
         port = adminPort;
         path = "/api/check-liveness/v1";
       };
       units = lib.optional cfg.tsa.enable "tsa";
+    };
+    idr.network = {
+      # Deliveries to MX hosts, and MTA-STS policies over HTTPS.
+      dns.upstream = lib.mkDefault "physical";
+      links.physical.routes = lib.mkDefault (top.idr-lib.uplinkRoutes [
+        {
+          proto = "tcp";
+          port = 25;
+        }
+        {
+          proto = "tcp";
+          port = 443;
+        }
+      ]);
       onResolversChange = "restart";
     };
 

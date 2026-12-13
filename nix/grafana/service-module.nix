@@ -940,7 +940,7 @@ in {
       ingressIds
     );
 
-    idr.mesh.restartOnAddressChange = mkDefault needsMeshAddress;
+    idr.network.restartOnAddressChange = mkDefault needsMeshAddress;
     idr.mesh.rolling.enable = lib.mkIf cfg.replicas.enable (mkDefault true);
     idr.mesh.healthChecks.ready.http = {
       inherit (cfg) port;

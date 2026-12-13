@@ -23,21 +23,13 @@ in {
         unitConfig.ConditionPathExists = marker name;
       })
     services;
-    systemd.services = lib.mkMerge (lib.mapAttrsToList (name: service: let
-      boot = lib.optional config.systemd.services.${name}.enable "multi-user.target";
-    in
+    systemd.services = lib.mkMerge (lib.mapAttrsToList (name: service:
       (lib.genAttrs service.singleton.units (_: {
         wantedBy = lib.mkForce [];
         partOf = ["${target name}.target"];
         unitConfig.ConditionPathExists = marker name;
       }))
       // {
-        # A standby needs its namespace and firewall in order to campaign.
-        "idr-mesh-netns@${name}".wantedBy = boot;
-        "idr-mesh-firewall@${name}" = {
-          overrideStrategy = "asDropin";
-          wantedBy = ["idr-mesh-netns@${name}.service"];
-        };
         "idr-mesh-fence@${name}" = {
           description = "Stop ${name} when its mesh lease expires";
           partOf = ["${target name}.target"];

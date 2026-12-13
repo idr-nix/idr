@@ -34,7 +34,7 @@ import System.Process (CreateProcess (..), StdStream (..), cleanupProcess, creat
 
 meshDevice, publishDevice :: String
 meshDevice = "idr-mesh"
-publishDevice = "idr-publish"
+publishDevice = "idr-local"
 
 -- Global addresses of a device in the workload's namespace.
 deviceAddresses :: String -> IO [Text]

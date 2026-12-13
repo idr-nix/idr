@@ -484,9 +484,8 @@ in {
 - `url` takes the place of `http://<id>.mesh:<port>`. For `mimir`, it is the
   whole remote-write URL, such as Grafana Cloud's, which ends in
   `/api/prom/push`.
-- Without `egressGateway`, the collector connects directly. That needs
-  `idr.mesh.internet` on its service, with an `allow` entry for the URL's
-  port. The collector can then reach every address that the entry allows.
+- Without `egressGateway`, the collector connects directly. Use this for
+  sinks in the mesh or on a [local link](../network/README.md#connect-two-namespaces).
 
 An `otlp` sink gets the journal as OTLP logs. Their resource is the source's
 identity, as for the logs that programs push: `machine`, `source`, the labels,

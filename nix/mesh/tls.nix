@@ -18,6 +18,11 @@
   cfg = config.idr.mesh;
   systemctl = lib.getExe' config.systemd.package "systemctl";
   ca = lib.getExe (pkgs.callPackage ./ca {});
+  invalidate = pkgs.writers.writeNu "idr-mesh-tls-result" ''
+    def main [marker: path] {
+      if $env.SERVICE_RESULT != "success" { rm --force $marker }
+    }
+  '';
   issuers = lib.filterAttrs (_: service: service.tls.caSecret != null) meshServices;
   issuedDirectory = name: "/var/lib/idr-mesh/tls/issued/${name}";
   # A group's name has at most 31 characters.
@@ -149,13 +154,13 @@ in {
           unitConfig.StartLimitIntervalSec = 0;
           serviceConfig = {
             Type = "oneshot";
-            ExecStartPre = [
-              "${pkgs.coreutils}/bin/rm --force /run/idr-mesh-steps/%i/tls"
-              "/etc/idr-mesh/bin/idr-mesh ctl ensure %i"
-            ];
+            # The shared CA can trigger a second run while a workload
+            # starts. Only a failed run invalidates the previous success.
+            ExecStartPre = "/etc/idr-mesh/bin/idr-mesh ctl ensure %i";
+            ExecStopPost = "${invalidate} /run/idr-mesh-steps/%i/tls";
             ExecStart = "${ca} certificates /etc/idr-mesh/tls/%i";
             ExecStartPost = [
-              "${pkgs.coreutils}/bin/install -D --mode=0644 /dev/null /run/idr-mesh-steps/%i/tls"
+              "${pkgs.coreutils}/bin/touch /run/idr-mesh-steps/%i/tls"
               # Tells the mesh which CA the instance issues with.
               "${ca} report /etc/idr-mesh/tls/%i"
             ];

@@ -52,7 +52,7 @@ in {
     # Only the elected gateway may write to these databases, including on
     # established connections. Other instances of its mesh ID have their
     # own authenticated WireGuard addresses.
-    idr.mesh.nftables.tables.sip_call_store.content = ''
+    idr.network.nftables.tables.sip_call_store.content = ''
       chain input {
         type filter hook input priority filter - 10; policy accept;
         iifname "lo" return

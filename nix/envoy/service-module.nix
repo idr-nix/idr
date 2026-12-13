@@ -171,7 +171,7 @@ top: {
   usedByEgress = listener:
     lib.elem (listener.name or null) egressListeners
     || lib.any (chain: owners ? ${chainKey listener chain}) (listener.filter_chains or []);
-  # A listener can serve ingress as soon as the mesh publishes any of its
+  # A listener can serve ingress as soon as IDR publishes any of its
   # sockets. Match port ranges and both of Envoy's socket protocols.
   published = listener: let
     additional = listener.additional_addresses or null;
@@ -201,7 +201,7 @@ top: {
           then port == entry.port
           else port >= entry.port.from && port <= entry.port.to
         ))
-      config.idr.mesh.publish;
+      config.idr.network.published;
   in
     lib.any isPublished sockets;
   publishedEgress = lib.filter (listener: usedByEgress listener && published listener) cfg.resources.listeners;
@@ -791,7 +791,8 @@ top: {
         inspected.resources.listeners;
       }
     else inspected.resources;
-  resources = served // {listeners = map withOwnChains served.listeners;};
+  addOwnChains = input: input // {listeners = map withOwnChains input.listeners;};
+  resources = addOwnChains served;
   # What evaluation refuses on an egress, by the listeners as written.
   unshared = lib.concatMap (listener: let
     chains = map (withSources listener) (listener.filter_chains or []);
@@ -928,7 +929,9 @@ top: {
   staticReferences = lib.unique (collect bootstrap);
   # The signer's intermediate is renewed each day while Envoy runs, which no
   # resource follows: the signer reads the file under its plain name.
-  references = lib.unique (staticReferences ++ collect resources ++ lib.optional cfg.signer.issue signerCa);
+  # Source matching changes no credentials. Its publication check needs
+  # the enabled units, whose names depend on secret subscriptions.
+  references = lib.unique (staticReferences ++ collect (addOwnChains inspected.resources) ++ lib.optional cfg.signer.issue signerCa);
   inherit (config.idr.telemetry) collecting;
   # Only the supervisor can read the default private admin socket. A TCP
   # listener with a known address can be scraped directly in the namespace.
@@ -1305,7 +1308,7 @@ in {
           port = mkOption {
             type = types.port;
             default = 80;
-            description = "Port of the `http` listener, which the mesh publishes.";
+            description = "Published port of the `http` listener.";
           };
         };
         meshClusters = mkOption {
@@ -1737,7 +1740,7 @@ in {
           ];
         }
       ];
-      idr.mesh.publish = lib.mkIf cfg.httpRedirect.enable [
+      idr.network.links.physical.publish = lib.mkIf cfg.httpRedirect.enable [
         {
           proto = "tcp";
           port = cfg.httpRedirect.port;

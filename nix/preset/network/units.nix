@@ -9,8 +9,17 @@
   };
   service = dependencies // lib.optionalAttrs enabled {serviceConfig.NetworkNamespacePath = path;};
   path = "/run/netns/physical";
+  separateHosts = enabled && (config.idr.network.enable or false);
+  withHosts = unit:
+    lib.mkMerge [
+      service
+      unit
+      {
+        serviceConfig.BindReadOnlyPaths = lib.mkIf separateHosts ["/etc/idr-network/views/physical:/etc/idr-network/views/root"];
+      }
+    ];
 in {
-  inherit enabled dependencies path;
+  inherit enabled dependencies path separateHosts withHosts;
   uplinkRules = direction: rule: let
     logical = config.idr.network.physical.uplinks;
   in
@@ -20,8 +29,8 @@ in {
   service = unit: lib.mkMerge [service unit];
   client = unit:
     lib.mkMerge [
-      unit
-      service
+      (withHosts unit)
+      {serviceConfig.InaccessiblePaths = lib.mkIf (separateHosts && !config.services.resolved.enable) ["-/run/nscd"];}
       (lib.optionalAttrs (enabled && config.services.resolved.enable) {
         wants = ["idr-physical-resolved.service"];
         after = ["idr-physical-resolved.service"];

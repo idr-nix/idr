@@ -5,6 +5,7 @@ top: {
   ...
 }: let
   inherit (lib) types mkOption;
+  member = import ./member.nix {inherit top lib pkgs;};
   host = import ./host.nix {inherit top lib pkgs;};
   cfg = config.idr.etcd;
   secret = top.idr-lib.types.secret;
@@ -172,7 +173,8 @@ in {
             description = "Local etcd members, keyed by cluster-wide member name.";
             type = types.attrsOf (types.submodule ({name, ...}: {
               options =
-                host.options cfg.privateNetwork.ipv6Prefix clusterName name
+                member.options
+                // host.options cfg.privateNetwork.ipv6Prefix clusterName name
                 // {
                   enable = mkOption {
                     type = types.bool;

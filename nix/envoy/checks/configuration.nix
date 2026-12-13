@@ -567,11 +567,13 @@
   withFilters = chain: {filters = [direct];} // chain;
   # A machine with a mesh, whose services have a prefix.
   meshMachine = meshMachineWithPrefix "fdb4:cb46:0ef1";
-  meshMachineWithPrefix = ipv6Prefix: services:
+  meshMachineWithPrefix = meshMachineWith {};
+  meshMachineWith = extra: ipv6Prefix: services:
     (top.inputs.nixpkgs.lib.nixosSystem {
       inherit system;
       specialArgs = {inherit (top) inputs;};
       modules = [
+        extra
         {
           imports = builtins.attrValues {inherit (top.self.modules.nixos) mesh sops secrets systemd;};
           idr.mesh.etcd.main = {
@@ -583,17 +585,35 @@
       ];
     })
     .config;
-  forwardWorker = name: egress:
-    (meshMachine {
-      ${name} = {
-        imports = [top.self.modules.service.envoy-gateways];
-        idr.mesh.id = "333333333333";
-        process.argv = ["true"];
-        idr.envoy.gateways.outbound = proxyPeer // {egress = {listeners = [];} // egress;};
+  forwardWorker = name: egress: (meshMachine {${name} = proxyClient egress;}).system.services.${name};
+  proxyClient = egress: {
+    imports = [top.self.modules.service.envoy-gateways];
+    idr.mesh.id = "333333333333";
+    process.argv = ["true"];
+    idr.envoy.gateways.outbound = proxyPeer // {egress = {listeners = [];} // egress;};
+  };
+  bypass = fromService: let
+    routes = [{destinations = ["0.0.0.0/0"];}];
+    host =
+      meshMachineWith {
+        idr.mesh.enable = true;
+        idr.mesh.etcd.main.password = {
+          path = "/run/test-secrets/mesh";
+          group = "root";
+          restartTarget = "mesh-password.target";
+          reloadTarget = "mesh-password.target";
+        };
+        idr.network.physical.enable = false;
+        idr.network.namespaces.worker.links.root.routes = lib.mkIf (!fromService) routes;
+      } "fdb4:cb46:0ef1" {
+        worker = proxyClient {forwardProxy.allowPublic = true;};
+        helper.idr.network = {
+          join = "worker";
+          links.physical.routes = lib.mkIf fromService routes;
+        };
       };
-    }).system.services.${
-      name
-    };
+  in
+    lib.any (lib.hasInfix "no direct routes") (failed host.system.services.worker);
   proxyPeer = {
     id = "222222222222";
     psk.exec = "printf %s public-test-psk";
@@ -735,7 +755,7 @@
         }
       ];
     };
-    idr.mesh.publish = [
+    idr.network.links.physical.publish = [
       {
         proto = "tcp";
         port = {
@@ -756,7 +776,7 @@
     clients = [multiWorker.idr.envoy.gateways.outbound.module (staticClient false)];
     gateway = {
       imports = [sharedGateway];
-      idr.mesh.publish = [
+      idr.network.links.physical.publish = [
         {
           proto = "tcp";
           port = {
@@ -808,7 +828,7 @@
     (lib.filter (header: header.name == ":authority") route.match.headers);
   connectAuthorities = gateway: lib.concatMap authorityValues (lib.filter (route: route.match ? connect_matcher) (destinationRoutes gateway));
   httpAuthorities = gateway: lib.concatMap authorityValues (lib.filter (route: route.match ? prefix) (destinationRoutes gateway));
-  internetPorts = gateway: map (entry: entry.port) gateway.idr.mesh.internet.allow;
+  internetPorts = gateway: map (entry: entry.port) gateway.idr.network.links.physical.routes;
   customPortGrant = forwardClient "worker" {
     allowPublic = true;
     ports = [8443 9443];
@@ -1420,6 +1440,7 @@ in
   ]) "Egress listeners whose chains a matcher by source cannot pick must fail evaluation."
   && lib.assertMsg (!(lib.any (listener: lib.hasInfix "listener ${listener}:" sharingFailures) ["https" "nulled"]) && !(lib.any (chain: lib.hasInfix "filter chain ${chain} matches no source" sharingFailures) ["plain" "333333333333-api" "empty" "null" "object" "nullmatch" "own" "shared" "pieces" "mixed" "egress" "external" "any"])) "The chains that applications define, or that name sources, must not fail evaluation for their sources."
   && lib.assertMsg (lib.any (lib.hasInfix "imports the idr.envoy.gateways.public.module of service 333333333333") (failed wrongIngress)) "An ingress must import only the modules of the services that chose it."
+  && lib.assertMsg (bypass true && bypass false) "A forward proxy client must refuse uplink routes from joined services and namespace declarations."
   && lib.assertMsg (lib.any (lib.hasInfix "Choose one of idr.envoy.gateways.outbound.egress.forwardProxy") (failed (forwardGateway [conflictingModes]))) "A gateway built on its own must refuse conflicting proxy modes."
   && lib.assertMsg (map (cluster: cluster.name) (forwardGateway [grant forwardReplica]).idr.envoy.resources.clusters == map (suffix: "idr-forward-proxy-333333333333${suffix}") ["" "-tls" "-https" "-https1"]) "Equivalent grants for replicas must merge into one proxy policy and use TLS inspection by default."
   && lib.assertMsg (!(builtins.tryEval (builtins.deepSeq (forwardGateway [grant differentGrant]).idr.forwardProxy.clients true)).success) "Replicas of one mesh identity must agree on their proxy grant."
@@ -1466,7 +1487,7 @@ in
     && combinedListeners.${staticEgress} ? filter_chain_matcher
     && combinedListeners.${partnerListenerName} ? filter_chain_matcher) "A shared Envoy must keep native published ingress and source-scope only its mesh egress listeners."
   && lib.assertMsg (lib.any (lib.hasInfix "egress listeners must be mesh-only") (failed publishedProxies)
-    && lib.any (lib.hasInfix "listener ports must stay off idr.mesh.publish") (failed publishedProxies)) "Both static and forward proxy listeners must refuse publication through the mesh."
+    && lib.any (lib.hasInfix "listener ports must stay off idr.network.links.physical.publish") (failed publishedProxies)) "Both static and forward proxy listeners must refuse publication through the mesh."
   && lib.assertMsg (lib.any (lib.hasInfix "imports the idr.envoy.gateways.outbound.module") (failed wrongProxyGateway)
     && wrongProxyGateway.idr.forwardProxy.clients == {}) "A gateway must only import grants addressed to it."
   && lib.assertMsg (lib.any (lib.hasInfix "must set idr.forwardProxy.port to 3128") (failed wrongProxyPort)) "The legacy grant's listener port must match the gateway's port."

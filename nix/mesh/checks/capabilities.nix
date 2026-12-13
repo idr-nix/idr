@@ -13,17 +13,20 @@
       modules = [
         {
           imports = builtins.attrValues {inherit (top.self.modules.nixos) mesh sops secrets systemd;};
+          idr.mesh.enable = true;
           idr.mesh.etcd.main = {
             ipv6Prefix = "fd5a:1c3e:9b27";
             endpoint = "http://localhost:2379";
+            username = "mesh";
+            password.exec = "printf password";
           };
           system.services.app = {
             imports = [top.self.modules.service.mesh];
             idr.mesh = {
               id = "222222222222";
               units = ["worker" "helper"];
-              keepCapabilities = keep;
             };
+            idr.network.keepCapabilities = keep;
             process.argv = ["/bin/app"];
             systemd.services.worker.serviceConfig.ExecStart = "/bin/worker";
             systemd.services.helper.serviceConfig.ExecStart = "/bin/helper";
@@ -44,4 +47,4 @@
 in
   lib.assertMsg (lib.all (unit: bound plain unit == everything) ["app" "app-worker" "app-helper"] && failed plain == []) "By default, the mesh must take all three capabilities from every unit of the workload."
   && lib.assertMsg (bound keeping "app" == [] && bound keeping "app-worker" == ["~CAP_NET_ADMIN CAP_SYS_ADMIN"] && bound keeping "app-helper" == everything && failed keeping == []) "A unit must keep exactly the capabilities that it names, and the others none."
-  && lib.assertMsg (lib.any (lib.hasInfix "idr.mesh.keepCapabilities.services names units that idr.mesh.units does not list: ghost.") (failed stray)) "The mesh must refuse to let a unit outside the workload keep capabilities."
+  && lib.assertMsg (lib.any (lib.hasInfix "idr.network.units does not list: ghost.") (failed stray)) "The mesh must refuse to let a unit outside the workload keep capabilities."

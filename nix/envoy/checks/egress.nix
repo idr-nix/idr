@@ -123,8 +123,8 @@ top: {lib, ...}: {
         };
       };
       internet = {
-        enable = true;
-        allow = [
+        dns.upstream = "physical";
+        links.physical.routes = top.idr-lib.uplinkRoutes [
           {
             proto = "tcp";
             port = 443;
@@ -342,8 +342,8 @@ top: {lib, ...}: {
                     }
                   ];
                 };
-                inherit internet;
               };
+              idr.network = internet;
               idr.envoy.resources.listeners = [
                 httpListener
                 {
@@ -367,13 +367,13 @@ top: {lib, ...}: {
               imports = [nodes.alpha.system.services.chat.idr.envoy.gateways.partner.module];
               idr.mesh = {
                 id = partnerId;
-                inherit internet;
               };
+              idr.network = internet;
               idr.envoy.resources.listeners = [httpListener];
               systemd.service.wantedBy = lib.mkOverride 900 [];
             };
             # The API's address is fixed in the cluster; these resolve nothing.
-            idr.mesh.internet.nameservers = [hosts.alpha.address];
+            idr.network.dns.nameservers = [hosts.alpha.address];
             systemd.tmpfiles.rules = ["C /run/mesh-test-secrets/egress-ca 0400 root root - ${guestPkgs.writeText "egress-ca" caSecret}"];
           };
         }

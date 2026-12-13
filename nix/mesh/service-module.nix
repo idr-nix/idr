@@ -8,13 +8,13 @@ top: {
   cfg = config.idr.mesh;
   # Service modules receive no pkgs; the service manager's package tells the
   # machine's system.
-  declarationPackage = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system}.callPackage ./declaration {};
+  pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
+  declarationPackage = pkgs.callPackage ./declaration {};
   serviceIdPattern = "[0-9a-f]{12}";
   sharedName = types.strMatching "[a-z0-9][a-z0-9-]{0,62}";
   names = lib.concatMap (peer: peer.names) (lib.attrValues cfg.peers);
-  inherit (import ../preset/network/ports.nix {inherit lib;}) ports proto publish;
-  inherit (import ./workload.nix {inherit lib;}) workload removedCapabilities;
-  keptCapabilities = types.listOf (types.enum removedCapabilities);
+  inherit (import ../preset/network/ports.nix {inherit lib;}) ports proto;
+  workload = import ./workload.nix;
 in {
   _class = "service";
   key = toString ./service-module.nix;
@@ -31,7 +31,7 @@ in {
       readOnly = true;
       default = cfg.healthChecks != {} || cfg.rolling.enable;
       defaultText = lib.literalExpression "config.idr.mesh.healthChecks != {} || config.idr.mesh.rolling.enable";
-      description = "Whether the instances report their readiness, as they do with health checks or rolling restarts. Peers then reach only those that are ready.";
+      description = "Whether readiness needs a probe report in addition to the running systemd unit.";
     };
 
     id = mkOption {
@@ -59,22 +59,6 @@ in {
         it with its current address in `/run/idr-mesh/peers/<id>.hosts`
         even before it is ready. An instance waits for a name in use.
       '';
-    };
-
-    restartOnAddressChange = mkOption {
-      type = types.bool;
-      default = false;
-      description = ''
-        Restart the running service when registration replaces its mesh
-        IPv6 address. Enable for programs that bind or advertise the
-        address only at startup.
-      '';
-    };
-
-    restartUnitsOnAddressChange = mkOption {
-      type = types.listOf types.str;
-      default = [];
-      description = "Further units from `idr.mesh.units` to restart on a mesh IPv6 address change if running.";
     };
 
     initialInstance = mkOption {
@@ -300,8 +284,6 @@ in {
       description = "Whether to reload the workload when a shared value that it reads changes: one of its own service, or one listed in `peers.<id>.shared`. Only a unit that defines a reload command is reloaded; no unit is restarted.";
     };
 
-    inherit publish;
-
     singleton = {
       enable = lib.mkEnableOption "running a single active instance with a stable mesh address";
       address = mkOption {
@@ -435,43 +417,6 @@ in {
       '';
     };
 
-    confine = mkOption {
-      type = types.bool;
-      default = true;
-      description = ''
-        Keep the workload's units in its network namespace. They run without
-        the capabilities that change or leave it, CAP_NET_ADMIN, CAP_NET_RAW
-        and CAP_SYS_ADMIN, without new privileges and without namespaces of
-        their own. Disable it for a program that needs them, such as
-        `modules.service.nix-daemon`'s build sandbox. A unit that runs as
-        root could then leave the namespace.
-      '';
-    };
-
-    keepCapabilities = {
-      service = mkOption {
-        type = keptCapabilities;
-        default = [];
-        example = ["CAP_NET_RAW"];
-        description = ''
-          Capabilities that the service's main unit keeps of those that the
-          mesh takes from the units of a workload. Each widens what a
-          compromised unit can do to the workload's network namespace:
-          `CAP_NET_RAW` opens packet and raw sockets, whose traffic bypasses
-          the namespace's nftables rules; `CAP_NET_ADMIN` changes the
-          namespace's firewall and routes; `CAP_SYS_ADMIN` is broad, as it
-          mounts file systems, among much else. A unit keeps one only where
-          its own `CapabilityBoundingSet` allows it.
-        '';
-      };
-      services = mkOption {
-        type = types.attrsOf keptCapabilities;
-        default = {};
-        example = {worker = ["CAP_NET_RAW"];};
-        description = "Capabilities that a unit of `units`, by its name there, keeps of those that the mesh takes from the units of a workload, as `keepCapabilities.service` describes.";
-      };
-    };
-
     firewall = {
       input = mkOption {
         type = types.lines;
@@ -490,86 +435,8 @@ in {
         description = "nftables rules for what this workload sends over the mesh, which is allowed unless a rule decides otherwise.";
       };
     };
-
-    nftables.tables = mkOption {
-      type = types.attrsOf (types.submodule {
-        options = {
-          family = mkOption {
-            type = types.enum ["ip" "ip6" "inet" "arp" "bridge"];
-            default = "inet";
-            description = "Address family of the table.";
-          };
-          content = mkOption {
-            type = types.lines;
-            description = "The table's chains, sets and other content, in the nftables language.";
-          };
-        };
-      });
-      default = {};
-      example = lib.literalExpression ''
-        {
-          limits.content = '''
-            chain input {
-              type filter hook input priority filter; policy accept;
-              tcp dport 443 ct state new limit rate over 100/second drop
-            }
-          ''';
-        }
-      '';
-      description = "nftables tables of this workload's network namespace, by name, beside the mesh's own. They see all of the workload's traffic. What a table accepts, the mesh's tables can still drop. The rules are checked when built, without the workload's interfaces: match them by name, as `iifname \"idr-mesh\"`.";
-    };
-
-    internet = {
-      enable = lib.mkEnableOption "connections from this workload to the internet, through the host and only as `allow` permits";
-      allow = mkOption {
-        type = types.listOf (types.submodule {
-          options = {
-            proto = proto "Transport protocol of the allowed connections.";
-            port = ports "Port, or range of ports, that the connections may go to.";
-            destinations = mkOption {
-              type = types.listOf types.nonEmptyStr;
-              default = [];
-              example = ["203.0.113.0/24" "2001:db8::/32"];
-              description = "Addresses or networks that the connections may go to; any when empty.";
-            };
-          };
-        });
-        default = [];
-        example = [
-          {
-            proto = "tcp";
-            port = 443;
-          }
-        ];
-        description = "Connections that the workload may open to the internet. Their source becomes the host's address.";
-      };
-    };
-
-    onResolversChange = mkOption {
-      type = types.enum ["none" "reload" "restart"];
-      default = "none";
-      description = ''
-        What happens to the workload's running units when a deployment
-        changes the resolvers in their `/etc/resolv.conf`, as the machine's
-        `idr.mesh.internet.nameservers` and `internet.enable` do: `none` for
-        programs that read the file for each lookup, `reload` for units whose
-        reload command makes them read it again, or `restart` for programs
-        that read it only at start. Rolling restarts restart by turns.
-      '';
-    };
   };
-
   config.assertions = [
-    (let
-      unknown = lib.subtractLists cfg.units (lib.attrNames cfg.keepCapabilities.services);
-    in {
-      assertion = unknown == [];
-      message = "idr.mesh.keepCapabilities.services names units that idr.mesh.units does not list: ${lib.concatStringsSep ", " unknown}.";
-    })
-    {
-      assertion = lib.all (unit: lib.elem unit cfg.units) cfg.restartUnitsOnAddressChange;
-      message = "idr.mesh.restartUnitsOnAddressChange must name units from idr.mesh.units.";
-    }
     {
       assertion = cfg.initialInstance == null || cfg.instanceName != null;
       message = "idr.mesh.initialInstance needs a named instance.";
@@ -591,12 +458,8 @@ in {
       message = "idr.mesh.peers keys must be twelve lowercase hexadecimal digits.";
     }
     {
-      assertion = lib.all (entry: lib.isInt entry.port || entry.port.from <= entry.port.to) (cfg.publish ++ cfg.internet.allow ++ lib.concatMap (peer: peer.inbound) (lib.attrValues cfg.peers));
-      message = "Port ranges of idr.mesh.publish, idr.mesh.internet.allow and idr.mesh.peers.<id>.inbound must not end before they start.";
-    }
-    {
-      assertion = lib.all (name: builtins.match "[A-Za-z_][A-Za-z0-9_]{0,63}" name != null && !(lib.hasPrefix "idr_mesh" name)) (lib.attrNames cfg.nftables.tables);
-      message = "Names of idr.mesh.nftables.tables may contain only letters, digits and _, and must not start with a digit or with idr_mesh, which names the mesh's own tables.";
+      assertion = lib.all (entry: lib.isInt entry.port || entry.port.from <= entry.port.to) (lib.concatMap (peer: peer.inbound) (lib.attrValues cfg.peers));
+      message = "Port ranges of idr.mesh.peers.<id>.inbound must not end before they start.";
     }
     {
       assertion = !(lib.any (name: lib.hasSuffix ".mesh" name) names);
@@ -624,21 +487,33 @@ in {
     }
   ];
 
-  config.idr.mesh.nftables.tables.idr_singleton = lib.mkIf cfg.singleton.enable {
-    content = (import ./singleton-rules.nix {inherit lib;}).workload;
-  };
+  config.idr.network.units = cfg.units;
 
   # The instances share their authority as the value ca, and each
   # declaration as a value of its name.
   config.idr.mesh.leases = lib.filter (lease: lease != null) (map (declared: declared.lease) (lib.attrValues cfg.declarations));
   config.idr.mesh.shared = lib.optional (cfg.tls.caSecret != null) "ca" ++ lib.optional (cfg.initialInstance != null) cfg.initialInstance ++ lib.attrNames cfg.declarations;
 
-  # The publish link's unit exists whether or not ports are published, so
-  # publishing never changes this unit.
+  # A network provider has no daemon. Its active oneshot reports completion
+  # of the same network setup as an application.
+  config.process.argv = lib.mkDefault [];
+
   config.systemd.service = {name, ...}: let
-    main = workload name cfg.confine cfg.keepCapabilities.service;
+    main = workload name;
   in
-    lib.recursiveUpdate main {
+    main
+    // {
+      serviceConfig = lib.mkMerge [
+        (lib.mkIf (config.systemd.mainExecStart == "") {
+          DynamicUser = lib.mkDefault true;
+        })
+        (lib.mkIf (config.systemd.mainExecStart == "" && !cfg.healthChecked) {
+          Type = lib.mkOverride 999 "oneshot";
+          RemainAfterExit = true;
+          Restart = lib.mkOverride 999 "on-failure";
+          ExecStart = lib.mkAfter ["${pkgs.coreutils}/bin/test -r /run/idr-mesh/steps/firewall"];
+        })
+      ];
       wants = main.wants ++ map (unit: "${name}-${unit}.service") cfg.units;
     };
 
@@ -647,7 +522,7 @@ in {
   config.systemd.services = lib.genAttrs cfg.units (unit: {name, ...}: let
     main = lib.removeSuffix "-${unit}" name;
   in
-    lib.recursiveUpdate (workload main cfg.confine (cfg.keepCapabilities.services.${unit} or [])) {
+    lib.recursiveUpdate (workload main) {
       unitConfig.StopWhenUnneeded = true;
     });
 }

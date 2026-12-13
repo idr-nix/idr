@@ -5,6 +5,8 @@
 module IDR.Mesh.Inventory
   ( Inventory (..),
     Service (..),
+    Availability (..),
+    Limit (..),
     Singleton (..),
     inventoryFile,
     readInventory,
@@ -29,6 +31,31 @@ import IDR.Mesh.Common (atomicWriteWithMode, durableWrite, encodeState, readJson
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.PeerData (InstanceName, MeshPrefix, ServiceId, lowerHex)
 import System.FilePath ((<.>), (</>))
+import Text.Read (readMaybe)
+
+data Limit = Count Integer | Percentage Integer deriving (Eq, Show)
+
+data Availability = AtLeast Limit | AtMostUnavailable Limit deriving (Eq, Show)
+
+instance FromJSON Limit where
+  parseJSON (String text)
+    | Just digits <- T.stripSuffix "%" text,
+      Just n <- readMaybe (T.unpack digits),
+      n >= 0 && n <= 100 =
+        pure (Percentage n)
+    | otherwise = fail "Expected a percentage from 0% to 100%"
+  parseJSON value = do
+    n <- parseJSON value
+    unless (n >= 0) (fail "Expected a non-negative replica count")
+    pure (Count n)
+
+instance FromJSON Availability where
+  parseJSON = withObject "restart budget" $ \o -> do
+    limits <- (,) <$> o .:? "minReady" <*> o .:? "maxUnavailable"
+    case limits of
+      (Just n, Nothing) -> pure (AtLeast n)
+      (Nothing, Just n) -> pure (AtMostUnavailable n)
+      _ -> fail "Expected exactly one restart limit"
 
 newtype Inventory = Inventory {services :: Map FilePath Service}
   deriving (Generic)
@@ -52,6 +79,7 @@ data Service = Service
     leaseChecks :: Map Text [String],
     singleton :: Maybe Singleton,
     healthChecked :: Bool,
+    availability :: Availability,
     instanceName :: Maybe InstanceName,
     generated :: Bool,
     initialInstance :: Maybe Text,
@@ -75,6 +103,7 @@ instance FromJSON Service where
       <*> o .:? "leaseChecks" .!= Map.empty
       <*> o .:? "singleton"
       <*> o .:? "healthChecked" .!= False
+      <*> o .:? "availability" .!= AtMostUnavailable (Count 1)
       <*> o .:? "instanceName"
       <*> o .:? "generated" .!= False
       <*> o .:? "initialInstance"

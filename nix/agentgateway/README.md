@@ -16,8 +16,8 @@ and [schema reference](https://agentgateway.dev/docs/standalone/latest/reference
 
 The `llm-gateway` role runs a service named `gateway`. It accepts requests
 for `gpt-5.5` from application `aaaaaaaaaaaa` and uses its provider key to
-forward them to OpenAI. Give the gateway [internet access](../mesh/README.md#internet-access)
-on TCP port 443 to reach the provider.
+forward them to OpenAI. Give the gateway a [route](../network/README.md#route-traffic)
+to the provider on TCP port 443.
 
 ```nix
 # nix/role/llm-gateway/nixos-module.nix
@@ -41,10 +41,10 @@ in {
           psk = config.idr.secrets.app-psk;
           inbound = [{proto = "tcp"; port = 80;}];
         };
-        internet = {
-          enable = true;
-          allow = [{proto = "tcp"; port = 443;}];
-        };
+      };
+      idr.network = {
+        dns.upstream = "physical";
+        links.physical.routes = top.idr-lib.uplinkRoutes [{proto = "tcp"; port = 443;}];
       };
       idr.agentgateway-server = {
         gateways.llm.port = 80;
@@ -350,8 +350,7 @@ idr.agentgateway-server = {
 
 agentgateway fetches the issuer's discovery document unless
 `authorizationEndpoint`, `tokenEndpoint` and `jwks` are given. Without them,
-give the gateway [internet access](../mesh/README.md#internet-access) to the
-issuer in `idr.mesh.internet`.
+give the gateway a [route to the issuer](../network/README.md#route-traffic).
 
 `config.storage.mode` defaults to `"readOnly"`: the UI shows the
 configuration and cannot change it. It shows all of it to its users,

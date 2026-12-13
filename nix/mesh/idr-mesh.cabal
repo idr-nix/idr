@@ -18,6 +18,8 @@ executable idr-mesh
   main-is:          Main.hs
   autogen-modules:
     MAlonzo.Code.IDR.Mesh.Agreement
+    MAlonzo.Code.IDR.Mesh.Availability
+    MAlonzo.Code.Agda.Builtin.Nat
     MAlonzo.Code.IDR.Mesh.Foreign
     MAlonzo.Code.IDR.Mesh.Retention
     MAlonzo.Code.Agda.Builtin.Bool
@@ -35,7 +37,6 @@ executable idr-mesh
     IDR.Mesh.Converge
     IDR.Mesh.Desired
     IDR.Mesh.Dns
-    IDR.Mesh.Dns.Transport
     IDR.Mesh.Duration
     IDR.Mesh.Effects
     IDR.Mesh.Etcd
@@ -52,7 +53,6 @@ executable idr-mesh
     IDR.Mesh.Instance.Registry
     IDR.Mesh.Inventory
     IDR.Mesh.IP
-    IDR.Mesh.Link
     IDR.Mesh.Namespace
     IDR.Mesh.Netd
     IDR.Mesh.Netd.Server
@@ -67,7 +67,6 @@ executable idr-mesh
     IDR.Mesh.PSK.Keys
     IDR.Mesh.PSK.Secret
     IDR.Mesh.PublicKey
-    IDR.Mesh.Publish
     IDR.Mesh.Readiness
     IDR.Mesh.Rolling
     IDR.Mesh.Rolling.Turn
@@ -81,8 +80,10 @@ executable idr-mesh
     MAlonzo.Code.Agda.Builtin.Equality
     MAlonzo.Code.Agda.Builtin.List
     MAlonzo.Code.Agda.Builtin.Maybe
+    MAlonzo.Code.Agda.Builtin.Nat
     MAlonzo.Code.Agda.Primitive
     MAlonzo.Code.IDR.Mesh.Agreement
+    MAlonzo.Code.IDR.Mesh.Availability
     MAlonzo.Code.IDR.Mesh.Foreign
     MAlonzo.Code.IDR.Mesh.Retention
     MAlonzo.RTE

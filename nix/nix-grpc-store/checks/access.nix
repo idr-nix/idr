@@ -17,7 +17,7 @@ top: {lib, ...}: {
         meshFixture,
         ...
       }: let
-        inherit (grpcFixture) pki file issuer hosts;
+        inherit (grpcFixture) pki file issuer;
         ingressId = "666666666666";
         egressId = "777777777777";
         # The provider's keys, through the egress on alpha, which its name
@@ -101,21 +101,20 @@ top: {lib, ...}: {
               config.system.services.behind.idr.envoy.gateways.outbound.module
               config.system.services.store.idr.envoy.gateways.outbound.module
             ];
-            idr.mesh = {
-              id = egressId;
-              internet.enable = true;
-            };
+            idr.mesh.id = egressId;
+            idr.network.dns.upstream = "physical";
+            idr.network.links.physical.routes = top.idr-lib.uplinkRoutes grpcFixture.issuerRoutes;
           };
           system.services.store = {
             imports = [top.self.modules.service.nix-grpc-store egress];
+            idr.network.links.physical.publish = [
+              {
+                proto = "tcp";
+                port = 50051;
+              }
+            ];
             idr.mesh = {
               id = "111111111111";
-              publish = [
-                {
-                  proto = "tcp";
-                  port = 50051;
-                }
-              ];
             };
             idr.nix-grpc-store = {
               tls = {

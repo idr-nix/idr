@@ -549,7 +549,7 @@ top: {lib, ...}: {
       labels.environment = "test";
     };
     assert inventory.collector == "telemetry-collector";
-    assert lib.attrNames inventory.sources == ["audit" "exporter" "host" "idr-mesh" "idr-secrets" "kernel" "network" "plain" "shop" "telemetry-collector" "unattributed"];
+    assert lib.attrNames inventory.sources == ["audit" "exporter" "host" "idr-mesh" "idr-networkd" "idr-secrets" "kernel" "network" "plain" "shop" "telemetry-collector" "unattributed"];
     # A mesh workload: its legs cross into its own namespace.
     assert inventory.sources.shop
     == {
@@ -730,7 +730,8 @@ top: {lib, ...}: {
     assert lib.sort lib.lessThan inventory.sources.telemetry-collector.units
     == lib.sort lib.lessThan (["telemetry-collector.service" "idr-telemetry-files.service" "idr-telemetry-scrape.service"] ++ collecting.idr.telemetry.helperUnits.telemetry-collector or [] ++ map (leg: "${leg}.socket") legs ++ map (leg: "${leg}.service") legs);
     # The preset's source network adds the legs of physical and root.
-    assert lib.length legs == 15;
+    assert lib.length legs == 17;
+    assert collecting.systemd.services.idr-networkd.environment.IDR_NETWORK_OTLP_HTTP == "http://${shared "idr-networkd"}:1018/v1/traces";
     assert lib.allUnique [(pull "shop") (push "shop") (pull "plain") (push "plain") (shared "plain") (pull "exporter") (push "exporter") (shared "exporter")];
     assert lib.all (address: builtins.match "127\\.([1-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])\\.[0-9]+\\.[0-9]+" address != null) [(pull "shop") (push "plain") (shared "exporter")];
     # Where each program sends OTLP, and what the machine hands down.
@@ -875,7 +876,7 @@ top: {lib, ...}: {
     assert refuses refused "have no entry in idr.telemetry.namespaces: /run/netns/ghost";
     assert refuses refused "rogue.service runs in /run/netns/physical, but is listed in the root namespace";
     assert refuses refused "must share one network namespace: split";
-    assert refuses refused "bind the ports 1017, 1018 and 1019 that the sources in the root namespace push to: split, wrong.";
+    assert refuses refused "bind the ports 1017, 1018 and 1019 that the sources in the root namespace push to: idr-networkd, split, wrong.";
     assert refuses refused "need distinct ports: twice";
     assert refuses refused "a private namespace holds the push endpoints of one source at most: /run/idr-mesh-netns/shop/namespace holds those of helper and shop";
     assert refuses refused "no modular service or host source is named nobody";

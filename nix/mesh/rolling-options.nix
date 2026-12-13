@@ -1,7 +1,35 @@
-{lib, ...}: let
+{
+  config,
+  lib,
+  ...
+}: let
+  cfg = config.idr.mesh.rolling;
+  limit = types.nullOr (types.either types.ints.unsigned (types.strMatching "(0|[1-9][0-9]?|100)%"));
   inherit (lib) mkOption types;
 in {
+  config.assertions = [
+    {
+      assertion = (cfg.minReady == null) != (cfg.maxUnavailable == null);
+      message = "Set exactly one of idr.mesh.rolling.minReady and idr.mesh.rolling.maxUnavailable.";
+    }
+  ];
   options.idr.mesh.rolling = {
+    minReady = mkOption {
+      type = limit;
+      default = null;
+      example = "60%";
+      description = "Minimum number of other ready replicas for a restart. A percentage of registered replicas rounds up. Mutually exclusive with maxUnavailable.";
+    };
+    maxUnavailable = mkOption {
+      type = limit;
+      default =
+        if cfg.minReady == null
+        then 1
+        else null;
+      defaultText = lib.literalExpression "if minReady == null then 1 else null";
+      example = "30%";
+      description = "Maximum unavailable replicas, including the restarting replica. A percentage of registered replicas rounds down. Restarts still run one at a time.";
+    };
     enable = lib.mkEnableOption "coordinated restarts of this mesh workload's main unit";
     drainSeconds = mkOption {
       type = types.ints.unsigned;

@@ -120,9 +120,9 @@ top: {lib, ...}: {
         assertions = [
           {
             assertion =
-              gateway.idr.mesh.publish
+              gateway.idr.network.links.physical.publish
               == []
-              && !gateway.idr.mesh.internet.enable
+              && (gateway.idr.network.links.physical.routes or []) == []
               && gateway.idr.sip.gateway.ipsecRules
               == {
                 inbound = [sip media];

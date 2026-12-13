@@ -55,8 +55,9 @@ These rules apply to every kind of module. The kinds below add their own.
 - A workload exchanges traffic with the outside world, in either direction,
   through a gateway: a module made for that traffic, such as Envoy's
   gateways for HTTP and other TCP, or the SIP gateway for calls.
-  `idr.mesh.internet` and `idr.mesh.publish` are for gateways. A default or
-  a guide's example gives them to another workload only for traffic that no
+  `idr.network.links.physical.routes` and
+  `idr.network.links.physical.publish` are for gateways. A default or a
+  guide's example gives them to another workload only for traffic that no
   gateway can carry, and says why: that the workload must reach an address
   is not a reason.
 - Refuse a configuration that cannot work before it is deployed: with a

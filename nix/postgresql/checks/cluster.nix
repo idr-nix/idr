@@ -67,7 +67,10 @@ top: {lib, ...}: {
               };
             };
           in {
-            settings.configuration.system.services.orders.idr.postgresql.settings = settings;
+            settings.configuration = {
+              system.services.orders.idr.postgresql.settings = settings;
+              networking.hosts."127.0.0.99" = ["new-host.example.test"];
+            };
             upgrade.configuration = upgrade;
             removed.configuration = {
               imports = [upgrade];
@@ -179,6 +182,8 @@ top: {lib, ...}: {
             query(primary, "COMMENT ON ROLE billing IS 'accounts'; GRANT pg_monitor TO billing")
             switch("settings")
             for machine in members.values():
+                machine.succeed("grep new-host.example.test /etc/hosts")
+                machine.succeed(inside("getent --no-addrconfig ahostsv4 etcd-alpha.example.test | grep -F '127.0.0.2 '", "orders"))
                 machine.wait_until_succeeds("test \"$(idr-postgresql orders -XAtq -c 'SHOW work_mem')\" = 16MB", timeout=60)
                 machine.wait_until_succeeds(scrape("^patroni_pending_restart.* 1$"), timeout=60)
             assert started() == before

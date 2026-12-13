@@ -11,7 +11,7 @@ top: {lib, ...}: {
       # the package set.
       devshells.default = let
         haskellPackages = pkgs.callPackage ./package-set.nix {};
-        local = [haskellPackages.idr-agda-setup haskellPackages.idr-common config.packages.idr-mesh config.packages.idr-mesh-ca config.packages.idr-mesh-declaration config.packages.idr-mesh-readiness config.packages.idr-ipsec-controller config.packages.idr-envoy-supervisor config.packages.idr-agentgateway-supervisor config.packages.idr-sip-common config.packages.idr-sip-supervisor config.packages.idr-sip-rtpengine config.packages.idr-sip-records config.packages.idr-sip-valkey-loaded config.packages.idr-ceph config.packages.idr-coturn config.packages.idr-oidc-login config.packages.idr-telemetry-follow config.packages.idr-valkey];
+        local = [haskellPackages.idr-agda-setup haskellPackages.idr-common haskellPackages.idr-netlink config.packages.idr-mesh config.packages.idr-network config.packages.idr-mesh-ca config.packages.idr-mesh-declaration config.packages.idr-mesh-readiness config.packages.idr-ipsec-controller config.packages.idr-envoy-supervisor config.packages.idr-agentgateway-supervisor config.packages.idr-sip-common config.packages.idr-sip-supervisor config.packages.idr-sip-rtpengine config.packages.idr-sip-records config.packages.idr-sip-valkey-loaded config.packages.idr-ceph config.packages.idr-coturn config.packages.idr-oidc-login config.packages.idr-telemetry-follow config.packages.idr-valkey];
         names = map (package: package.pname) local;
         dependencies = kind: lib.concatMap (package: package.getCabalDeps.${kind} or []) local;
         external =
@@ -23,9 +23,14 @@ top: {lib, ...}: {
           pkgs.haskellPackages.haskell-language-server
           # HLS loads the packages with cabal, whose custom setups run agda.
           pkgs.cabal-install
+          pkgs.pkg-config
           (lib.getBin pkgs.haskellPackages.Agda)
         ];
         env = [
+          {
+            name = "PKG_CONFIG_PATH";
+            prefix = lib.makeSearchPathOutput "dev" "lib/pkgconfig" (lib.unique (dependencies "libraryPkgconfigDepends" ++ dependencies "executablePkgconfigDepends"));
+          }
           {
             name = "LIBRARY_PATH";
             prefix = lib.makeLibraryPath (lib.unique (dependencies "librarySystemDepends" ++ dependencies "executableSystemDepends"));

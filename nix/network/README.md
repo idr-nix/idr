@@ -1,0 +1,394 @@
+## Network namespaces
+
+The [base preset](../preset/README.md) and the [mesh](../mesh/README.md)
+include the network module. On other machines, import
+`top.inputs.idr.modules.nixos.network`. The module needs IPv6 for local
+addresses and DNS. It defaults to off when IPv6 is disabled or in a NixOS
+container. In a container with IPv6, set `idr.network.enable = true`.
+
+### Place a service
+
+Set the placement of an existing modular service in its role.
+
+```nix
+{
+  idr.network.namespaces.jobs = {};
+  system.services = {
+    local.idr.network.placement = "root";
+    uplink.idr.network.placement = "physical";
+    worker.idr.network.join = "jobs";
+    monitor.idr.network.join = "jobs";
+  };
+}
+```
+
+`root` is the machine's initial namespace. `physical` contains the uplinks.
+When `idr.network.physical.enable = false`, both names select root.
+
+A mesh workload already owns a namespace. To join it, use its full systemd
+unit name without `.service`. Joining shares the network, including the mesh
+address, ports, DNS and all access. Credentials stay separate. Use each
+service's [telemetry endpoints](../telemetry/README.md#what-the-collector-reaches).
+
+Declare network settings on the namespace or in a service's `idr.network`.
+IDR combines the settings of all enabled members. A service can read its
+namespace name from `idr.network.namespace`.
+
+### Connect two namespaces
+
+On the receiver, give the other namespace the ports it may reach. One end
+can declare the link for both. This example lets workers connect to storage.
+Storage can reply. It needs a grant on `jobs` to start a connection there.
+
+```nix
+{
+  idr.network.namespaces.storage.links.jobs.inbound = [
+    {proto = "tcp"; port = 9080; localAddresses = ["192.0.2.8"];}
+    {proto = "udp"; port = {from = 8100; to = 8109;};}
+  ];
+  system.services.worker.idr.network = {
+    join = "jobs";
+    links.storage = {
+      names = ["assets.example.com"];
+      ipv4.enable = true;
+    };
+  };
+}
+```
+
+The worker can use `assets.example.com` or `storage.link.idr`. A namespace
+name that fits in one DNS label gets this second name automatically.
+The key after `links` always names a namespace. A local link and a
+[mesh peer](../mesh/README.md#links) grant access independently.
+
+With `localAddresses`, a process in `jobs` can also use the same port at
+`192.0.2.8`, for example when that address belongs to a separate uplink.
+The client needs a route to the address. IDR redirects only local connections
+and storage sees the client's namespace address. Use a [socket proxy](#proxy-individual-sockets)
+for IPv6 loopback (`::1`).
+
+Each namespace has a stable local IPv6 address. Request IPv4 at either
+end, or on the namespace for all its links. An IPv4 route or publication
+also enables IPv4. Read the peer address in a service with
+`config.idr.network.links.storage.ipv6.peerAddress` or
+`ipv4.peerAddress`. The IPv4 value is `null` on an IPv6-only link, even if
+the peer uses IPv4 on another link. On the machine, read the namespace
+addresses from `config.idr.network.addresses.storage.ipv6` and `.ipv4`.
+
+If a local prefix overlaps an existing network, choose another on that
+machine. An explicit address takes precedence over the generated address.
+
+```nix
+{
+  idr.network = {
+    addressing.ipv6Prefix = "fdcd:4075:971a::/64";
+    addressing.ipv4Prefix = "10.204.0.0/16";
+    namespaces.storage.ipv4.address = "10.204.2.7";
+  };
+}
+```
+
+### Route traffic
+
+Give the consumer a route through another namespace. Use a gateway for
+traffic outside the machine. For example, let an HTTPS gateway reach its
+upstreams through the uplink.
+
+```nix
+top: {...}: {
+  system.services.egress.idr.network = {
+    dns.upstream = "physical";
+    links.physical.routes = top.idr-lib.uplinkRoutes [
+      {proto = "tcp"; port = 443;}
+      {proto = "tcp"; port = 8443; destinations = ["192.0.2.0/24"]; interface = "eth1";}
+    ];
+  };
+}
+```
+
+`uplinkRoutes` sets `masquerade = true` to use the outgoing interface's
+address. Without `destinations` it selects both IP families. For a routed
+network with a return path, give `routes` directly.
+
+```nix
+{
+  idr.network.namespaces.jobs.links.router.routes = [
+    {destinations = ["10.17.0.0/16"]; priority = 500;}
+  ];
+}
+```
+
+Routes and publications through `root` need the nftables firewall with
+`networking.firewall.filterForward = true`. This includes `physical` when
+it shares the root namespace. Withdrawing a route can interrupt connections
+that use it. Keep forward filtering enabled while published TCP connections
+drain. IDR restores the forwarding settings it changed once the last route
+and publication through root are gone and published connections finish.
+
+The lowest priority number wins. Ties go to the longest prefix, then
+a matching protocol and then the narrowest port range. The selected
+route must work for the connection to succeed. An `interface` restricts
+the outgoing interface in the peer namespace.
+
+### Route an attached network
+
+A host acting as a gateway for guests on a bridge can share its uplink
+routes. Declare the bridge's return path and the sources allowed to use it.
+
+```nix
+top: {...}: {
+  networking.firewall.filterForward = true;
+  idr.network.namespaces.root = {
+    mainTablePrefixes = ["10.128.0.0/12"];
+    links.physical = {
+      routes = top.idr-lib.uplinkRoutes [{}];
+      natSources = [{interface = "guests"; sources = ["10.128.0.0/12"];}];
+    };
+  };
+}
+```
+
+`mainTablePrefixes` checks the main routing table for a non-default route
+before selecting a gateway. `natSources` translates the listed sources to
+the namespace address for traffic allowed through the peer. IDR MicroVM
+hosts declare both for their private bridge when guest NAT is enabled.
+
+### Publish ports
+
+On the receiver, select where clients connect. In this example, the
+gateway receives TCP on port 443 when a client from `198.51.100.0/24`
+connects to `192.0.2.10:8443` on `eth1` in `physical`. It receives UDP
+on the original ports.
+
+```nix
+{
+  system.services.ingress.idr.network.links.physical.publish = [
+    {
+      proto = "tcp";
+      address = "192.0.2.10";
+      interface = "eth1";
+      sources = ["198.51.100.0/24"];
+      port = 8443;
+      targetPort = 443;
+    }
+    {proto = "udp"; port = {from = 50000; to = 50100;};}
+  ];
+}
+```
+
+By default a publication accepts any client on the uplinks. It preserves
+the client address. Replies use the same link unless you set
+`symmetric = false`. A process in the publishing namespace needs
+[`inbound`](#connect-two-namespaces) to reach the receiver locally.
+
+To publish a gateway in root, set `idr.network.namespaces.root.links.physical.publish`.
+To move a port between publications, transfer its declaration in one
+deployment. New TCP connections and UDP datagrams go to the new receiver.
+Keep the old receiver and its publishing interface active until the TCP
+connections finish.
+
+To change a receiver's local address, first withdraw publications that
+use it. Wait for `idr-network status` to show zero draining links before
+deploying the new address.
+
+When you first publish a port that already receives UDP traffic locally,
+existing flows can keep reaching the local listener until they go idle
+and expire. Clients can switch immediately by using a new source port.
+
+### Resolve names
+
+Local names work without an external resolver. Select an upstream for other
+names, or a resolver for a single DNS suffix.
+
+```nix
+{
+  idr.network.namespaces.jobs.dns = {
+    upstream = "physical";
+    zones."internal.example.com" = {
+      upstream = "router";
+      nameservers = ["10.17.0.53"];
+    };
+  };
+  system.services.worker.idr.network.onResolversChange = "reload";
+}
+```
+
+An upstream uses that namespace's resolver. Explicit `nameservers` send
+queries to those addresses from the upstream namespace, by default
+`physical`. For root and physical, IDR uses `idr.network.dns.nameservers`
+(default `networking.nameservers`) or the local systemd-resolved when the
+list is empty. DNS access grants no route to the resolved addresses.
+
+Private namespaces get localhost and the machine's loopback names in
+`127.0.0.0/24` and `::1`. A default upstream also makes the machine's
+non-loopback hosts available. IDR updates each namespace's `/etc/hosts`
+during deployment, including for running services.
+If a program reads its resolver file only
+on startup, choose `"restart"`. Use `"reload"` if a reload reads the file.
+The default is `"none"`. Changing upstream servers updates CoreDNS.
+Changing the DNS prefix also changes the systemd address allowlist and
+can restart private services.
+
+### Proxy individual sockets
+
+A proxy listens in one namespace and connects from the other. The target
+sees the proxy as its client. A proxy alone gives neither side an IP route
+to the other. The following listeners are in `jobs`.
+
+```nix
+{
+  idr.network.namespaces.jobs.links.storage.proxies = {
+    admin = {listen = "127.0.0.1:9999"; target = "[::1]:9080";};
+    events = {proto = "udp"; listen = "127.0.0.1:9053"; target = "127.0.0.1:9054";};
+    socket = {listen = "/run/jobs/storage.sock"; listenGroup = "workers"; target = "127.0.0.1:9080";};
+    files = {host = "files.example.com"; port = 443;};
+  };
+}
+```
+
+Use `listenOnPeer = true` to reverse the direction. A stream endpoint
+can be a Unix socket. Network namespaces share socket paths. Only root
+can use a Unix listener unless you set `listenGroup`. Give the proxy
+`targetGroup` for a protected Unix destination.
+
+With `host` and `port`, applications use the original name, port and TLS
+settings. IDR maps the name to loopback in the caller and resolves it
+again in the destination namespace. Each UDP client has a session until
+`idleSeconds` elapse without traffic. `maxConnections` limits concurrent
+clients per proxy.
+
+### Assign interfaces
+
+Assign a dedicated NIC by MAC address in the machine configuration.
+For a virtual interface, name its parent on the uplink side.
+
+```nix
+{
+  idr.network.interfaces = {
+    data = {
+      namespace = "storage";
+      match.macAddress = "02:00:00:00:00:01";
+      addresses = ["10.17.0.4/24"];
+    };
+    backup = {
+      namespace = "storage";
+      kind = "macvlan";
+      parent = "eth1";
+      required = false;
+    };
+  };
+  idr.network.namespaces.storage.firewall.uplinkInput = ''iifname "data" tcp dport 9080 accept'';
+  idr.network.namespaces.storage.networkd.networks."20-backup" = {
+    matchConfig.Name = "backup";
+    networkConfig.DHCP = "yes";
+  };
+  system.services.archive.idr.network = {
+    join = "storage";
+    interfaces.backup.required = true;
+  };
+}
+```
+
+A dedicated device moves into the namespace. When you release it, IDR
+returns it to root if its original name is in `physical.excludedInterfaces`
+or physical networking is disabled. Other devices return to `physical`
+as uplinks. `macvlan` and `ipvlan`
+leave the parent in place. The default modes are `bridge` and `l2`
+respectively. Use `networkd.networks` and `networkd.netdevs` as you
+would use `systemd.network` on the machine. The first matching network
+file wins. The `addresses` shorthand supplies a `90-idr-<name>.network`
+file.
+
+On assigned interfaces and networkd devices, allow incoming connections
+with `firewall.uplinkInput`. IDR permits replies, DHCP responses and IPv6
+neighbor discovery by default.
+
+### Filter traffic and confine services
+
+Use link rules to refine access. Use a table for rules that apply across
+the namespace. Select devices by name so the rules can load before the
+devices exist.
+
+```nix
+{
+  idr.network.physical.extraForwardRules = ''
+    iifname "hotspot" oifname "wan" ip saddr 192.168.10.0/24 accept
+    iifname "wan" oifname "hotspot" ct state established,related accept
+  '';
+  idr.network.namespaces.storage = {
+    links.jobs.firewall.input = "tcp dport 9080 ct state new limit rate over 50/second drop";
+    nftables.tables.limits.content = ''
+      chain input {
+        type filter hook input priority filter; policy accept;
+        tcp dport 9080 ct state new limit rate over 100/second drop
+      }
+    '';
+  };
+  system.services.archive.idr.network = {
+    join = "storage";
+    units = ["helper"];
+    keepCapabilities.services.helper = ["CAP_NET_RAW"];
+  };
+}
+```
+
+`firewall.input` runs before `inbound`. `firewall.output` filters traffic
+to the peer. A table can further restrict access. The peer still checks
+the source and its own grants.
+
+Use `physical.extraForwardRules` for forwarding between interfaces inside
+the physical namespace, such as a hotspot and its uplink. For translation,
+add a NAT table under `idr.network.namespaces.physical.nftables.tables`.
+
+In a private namespace IDR removes `CAP_NET_ADMIN`, `CAP_NET_RAW` and
+`CAP_SYS_ADMIN`. Keep a capability for the main unit with
+`keepCapabilities.service`. Set `confine = false` only for programs that
+need to manage namespaces. Privileged processes can then leave the namespace.
+
+### Startup and changes
+
+A namespace stays in place while declared. Run `idr-network status` to
+see addresses, devices, pending resources and errors. Use the namespace
+path with `nsenter --net=<path>`.
+
+Starting a service also starts the proxy sockets in its namespace.
+Services wait for required links and interfaces, including addresses set
+with `addresses`. They can start without carrier, DHCP, remote peers or
+internet access. A requirement on a namespace applies to every member. A service
+requirement holds up only that service. In the interface example, only
+`archive` waits for `backup`. If a peer can be disabled, set `required = false`
+on the link.
+
+Use the usual NixOS deployment. Link rules, routes and publications change
+while applications run. A publisher switches its ports together once all
+units in the receiving namespaces have their network prerequisites.
+Losing a link does not stop running applications. IDR retries
+failed changes and reports them. A switch fails if required resources
+stay unavailable past `activationTimeoutSeconds`. The deployment tool
+controls rollback.
+
+A running process keeps its namespace across a reload. When changing
+`join` or `placement`, let NixOS restart the unit. For a unit with
+`reloadIfChanged = true`, disable that setting for the move.
+
+A network change triggers a check of the affected namespaces and their
+direct peers. IDR ignores changes to unrelated nftables tables. A switch
+with the same network configuration can reuse a successful check. A full
+scan still runs after `reconcileSeconds` (30 by default), even during a
+stream of changes. In `idr-network status`, `observed.scanned` lists the
+namespaces checked in the latest pass.
+
+Use `journalctl -u idr-networkd` for changes. With a
+[telemetry collector](../telemetry/README.md), the `network` source supplies
+link and proxy metrics, alerts and the **Network namespaces** dashboard.
+Compare CPU cores with the fraction of time spent reconciling. The
+dashboard also shows notifications, scan triggers, phase timings and the
+last prepare and commit waits. The counters include passes that finish
+between scrapes. In Tempo, search for service `idr-networkd` and operation
+`network.reconcile` to see the phases of a pass, or `network.prepare` and
+`network.commit` for the waits during a switch.
+
+The default rules flag scans of at least 10 seconds, failed waits or waits
+over 10 seconds, and sustained use of more than half a core or 65% of
+wall time. Adjust them under
+`idr.telemetry.sources.network.alerts.idr-network.rules`.

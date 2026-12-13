@@ -80,7 +80,7 @@ in
         file = (source "password").sopsFile;
       }
     ]) "An application must list its gateways' secret files with their machines of other projects."
-  && lib.assertMsg (lib.any (entry: entry.proto == "udp" && entry.port == 506) config.system.services.gateway.idr.mesh.internet.allow) "A gateway must reach a UDP trunk on a port below 1024."
+  && lib.assertMsg (lib.any (entry: entry.proto == "udp" && entry.port == 506) config.system.services.gateway.idr.network.links.physical.routes) "A gateway must reach a UDP trunk on a port below 1024."
   && lib.assertMsg
   (gateway.idr.mesh.singleton.enable
     && calls.idr.mesh.id == "555555555555"

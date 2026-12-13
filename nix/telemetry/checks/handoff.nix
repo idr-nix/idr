@@ -51,7 +51,22 @@ top: {lib, ...}: {
         ];
         # A workload with a declared port and an undeclared one, pushing
         # traces and writing a metrics file.
-        specialisation.updated.configuration.system.services.shop.idr.telemetry.metrics.app.tcp.path = "/updated";
+        specialisation.retired.configuration.system.services.shop.systemd.service.enable = false;
+        specialisation.updated.configuration.system.services = {
+          shop.idr.telemetry.metrics.app.tcp.path = "/updated";
+          helper = {
+            idr.network.join = "shop";
+            process.argv = [busybox "httpd" "-f" "-p" "127.0.0.1:9105" "-h" (page "metrics" "helper_total 7\n")];
+            systemd.service.serviceConfig.DynamicUser = true;
+            idr.telemetry = {
+              metrics.app = {
+                format = "prometheus";
+                tcp.port = 9105;
+              };
+              traces.spans = {};
+            };
+          };
+        };
         system.services.shop = {
           imports = [top.self.modules.service.mesh];
           idr.mesh = {
@@ -124,6 +139,15 @@ top: {lib, ...}: {
         boot = lib.all (name: alpha.systemd.services.${name}.wantedBy == ["multi-user.target"]) ["telemetry-collector" "shop" "plain"];
         values = {
           inherit inventory;
+          shared = let
+            services = alpha.specialisation.updated.configuration.system.services;
+            sources = services.telemetry-collector.idr.telemetry.collector.inventory.sources;
+          in
+            lib.genAttrs ["shop" "helper"] (name: {
+              push = services.${name}.idr.telemetry.otlp.grpc;
+              receiver = sources.${name}.otlp.grpc;
+              pull = sources.${name}.metrics.app.address;
+            });
           shopSocket = lib.head alpha.systemd.sockets.${lib.findFirst (lib.hasPrefix "idr-telemetry-pull-shop-") null (lib.attrNames alpha.systemd.sockets)}.listenStreams;
           sockets = lib.filter (lib.hasPrefix "idr-telemetry-") (lib.attrNames alpha.systemd.sockets);
           otlp = lib.genAttrs ["shop" "plain"] (name: {inherit (alpha.system.services.${name}.idr.telemetry.otlp) grpc http;});
@@ -252,10 +276,12 @@ top: {lib, ...}: {
             with subtest("the legs work again after the workload's namespace is recreated"):
                 before = invocation("idr-mesh-netns@shop.service")
                 alpha.succeed("systemctl stop shop.service")
+                alpha.succeed("test -e /run/idr-mesh-netns/shop/namespace")
+                alpha.succeed("/run/booted-system/specialisation/retired/bin/switch-to-configuration test", timeout=120)
                 alpha.wait_until_succeeds("test ! -e /run/idr-mesh-netns/shop/namespace", timeout=30)
                 for socket in sockets("shop"):
                     alpha.wait_until_succeeds(f"! systemctl is-active --quiet {socket}", timeout=30)
-                alpha.succeed("systemctl start shop.service")
+                alpha.succeed("/run/booted-system/bin/switch-to-configuration test", timeout=120)
                 alpha.wait_for_unit("shop.service")
                 assert invocation("idr-mesh-netns@shop.service") != before
                 for socket in sockets("shop"):
@@ -263,11 +289,11 @@ top: {lib, ...}: {
                 alpha.wait_until_succeeds(within("collector", curl + f"http://{sources['shop']['metrics']['app']['address']}/metrics"), timeout=30)
                 legs_work()
 
-            with subtest("the legs work again after the collector's namespace is recreated"):
+            with subtest("the collector can restart its transport in the same namespace"):
                 before = alpha.succeed("stat -Lc %i /run/netns/idr-mesh-telemetry-collector").strip()
                 alpha.succeed("systemctl restart idr-mesh-netns@telemetry-collector.service")
                 alpha.wait_for_unit("telemetry-collector.service")
-                assert alpha.succeed("stat -Lc %i /run/netns/idr-mesh-telemetry-collector").strip() != before
+                assert alpha.succeed("stat -Lc %i /run/netns/idr-mesh-telemetry-collector").strip() == before
                 for socket in sockets():
                     alpha.wait_for_unit(socket)
                 receive()
@@ -299,6 +325,18 @@ top: {lib, ...}: {
                 alpha.wait_until_succeeds(within("collector", curl + url + "/updated"), timeout=30)
                 alpha.fail(within("collector", curl + url + "/metrics"))
                 assert before == [invocation(unit) for unit in units]
+
+            with subtest("sources in a shared namespace have distinct push and pull endpoints"):
+                shared = telemetry["shared"]
+                assert shared["shop"]["push"] != shared["helper"]["push"]
+                assert shared["shop"]["push"] != otlp["shop"]["grpc"]
+                alpha.wait_for_unit("helper.service")
+                assert alpha.wait_until_succeeds(within("collector", curl + f"http://{shared['helper']['pull']}/metrics")).strip() == "helper_total 7"
+                address = shared["helper"]["receiver"]
+                alpha.succeed("mkdir /tmp/receiver-helper && echo helper > /tmp/receiver-helper/marker")
+                alpha.succeed(within("collector", f"{busybox} httpd -p {address} -h /tmp/receiver-helper") + " < /dev/null > /dev/null 2>&1")
+                for source in ("shop", "helper"):
+                    assert pushed("shop", "grpc", shared[source]["push"]) == source
           '';
     });
   };

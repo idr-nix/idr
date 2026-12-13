@@ -220,6 +220,14 @@ top: {lib, ...}: {
             system.services.gateway = {config, ...}: {
               imports = [nodes.alpha.system.services.chat.idr.agentgateway.module];
               idr.mesh.tls.caSecret = meshFixture.secret "gateway-ca";
+              idr.network.dns.upstream = "physical";
+              idr.network.links.physical.routes = top.idr-lib.uplinkRoutes [
+                {
+                  proto = "tcp";
+                  port = 443;
+                  destinations = [hosts.alpha.address];
+                }
+              ];
               idr.mesh = {
                 id = gatewayId;
                 peers = let
@@ -238,16 +246,6 @@ top: {lib, ...}: {
                   # chat stands in for the users of the UI and for a scraper
                   # of the statistics; its module opens the gateways it uses.
                   ${chatId}.inbound = [(tcp 8081) (tcp 15020)];
-                };
-                internet = {
-                  enable = true;
-                  allow = [
-                    {
-                      proto = "tcp";
-                      port = 443;
-                      destinations = [hosts.alpha.address];
-                    }
-                  ];
                 };
               };
               idr.agentgateway-server = {
@@ -310,7 +308,7 @@ top: {lib, ...}: {
               systemd.service.wantedBy = lib.mkOverride 900 [];
             };
             # The provider's address is fixed in the model; these resolve nothing.
-            idr.mesh.internet.nameservers = [hosts.alpha.address];
+            idr.network.dns.nameservers = [hosts.alpha.address];
             systemd.tmpfiles.rules = [
               "C /run/mesh-test-secrets/gateway-ca 0400 root root - ${pkgsLinux.writeText "gateway-ca" "public-test-gateway-ca"}"
               "C /run/mesh-test-secrets/provider-key 0400 root root - ${pkgsLinux.writeText "provider-key" providerKey}"

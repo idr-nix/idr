@@ -231,7 +231,7 @@ Public listeners and internet relays need a public host address and a
 workload publish-link address of the same family. Internet relays advertise
 the first address of each family in `idr.mesh.publicAddresses`, or the first
 the mesh discovers. Use the address the host sends from in each family.
-See [published ports](../mesh/README.md#published-ports).
+See [published ports](../network/README.md#publish-ports).
 
 An internet relay sends to each call's peer, which may be at any address
 and port. The gateway can therefore send UDP to ports 1024–65535 anywhere,

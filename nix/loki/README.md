@@ -261,8 +261,9 @@ To rotate the example's S3 credential:
 2. Deploy Loki with the new access key.
 3. Remove the old key after all replicas use the new one.
 
-For an external object store, allow egress to its endpoint, as
-[mesh internet access](../mesh/README.md#internet-access) describes.
+For an external object store, give the [egress](../envoy/README.md#gateways)
+the endpoint in `egress.hosts` and a [route](../network/README.md#route-traffic)
+to its port.
 
 ### Deployments
 

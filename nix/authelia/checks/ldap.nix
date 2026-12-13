@@ -83,7 +83,7 @@ top: {lib, ...}: {
           environment.variables.LDAPTLS_CACERT = "${fixtures}/ca.pem";
           # The deployment's DNS, also for the workload's resolvers.
           networking.nameservers = [hosts.alpha];
-          idr.mesh.internet.nameservers = [hosts.alpha];
+          idr.network.dns.nameservers = [hosts.alpha];
           system.services.auth = {
             imports = [top.self.modules.service.authelia autheliaFixture.examples.ldap];
             idr.mesh.id = autheliaId;
@@ -151,18 +151,16 @@ top: {lib, ...}: {
               top.self.modules.service.envoy
               config.system.services.auth.idr.envoy.gateways.outbound.module
             ];
+            idr.network.dns.upstream = "physical";
+            idr.network.links.physical.routes = top.idr-lib.uplinkRoutes [
+              {
+                proto = "tcp";
+                port = 636;
+                destinations = [hosts.alpha];
+              }
+            ];
             idr.mesh = {
               id = egressId;
-              internet = {
-                enable = true;
-                allow = [
-                  {
-                    proto = "tcp";
-                    port = 636;
-                    destinations = [hosts.alpha];
-                  }
-                ];
-              };
             };
             idr.envoy.resources.listeners = [
               {

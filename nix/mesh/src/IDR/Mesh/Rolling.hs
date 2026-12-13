@@ -224,6 +224,7 @@ drain ns = do
       let wait lastReason = do
             tryBegin ns start Turn.BeginDrain >>= \case
               Right only -> pure (Just only)
+              Left _ | kind j == "stop" -> pure Nothing
               Left why -> do
                 when (lastReason /= why) $ do
                   saveResult ns start {reason = why}

@@ -153,7 +153,7 @@ top: {lib, ...}: {
             )
 
         def links(service):
-            return inside("ip -json link show type veth | jq -c '[.[].ifname | select(startswith(\"idrl\"))]'", service)
+            return inside("ip -json link show type veth | jq -c '[.[].ifname | select(startswith(\"idrn\"))]'", service)
 
         def invocations():
             return {
@@ -193,13 +193,13 @@ top: {lib, ...}: {
 
         setup_mesh()
         with subtest("CoreDNS loads the views of stopped workloads and routes before the gateway starts"):
-            alpha.wait_for_unit("idr-mesh-dns.service")
+            alpha.wait_for_unit("idr-network-dns.service")
             dns = json.loads(alpha.succeed("cat /etc/idr-mesh/dns.json"))
             gateway = dns["services"]["gateway"]
             routed = dns["routed"]["app"]["777777777777"]["zone"]
             for zone in [gateway["zone"], gateway["namesZone"], routed]:
                 alpha.succeed(f"grep -q ' IN SOA ' {zone}", f"test -f {zone}.weights")
-            alpha.fail("journalctl -b -u idr-mesh-dns -o cat | grep 'plugin/file: Failed to open'")
+            alpha.fail("journalctl -b -u idr-network-dns -o cat | grep 'plugin/file: Failed to open'")
 
         alpha.succeed("systemctl start gateway.service relay.service front.service backend.service")
         beta.succeed("systemctl start edge.service")
@@ -222,7 +222,7 @@ top: {lib, ...}: {
             linked("gateway", "relay")
             published = alpha.succeed(f"cat {routed}")
             assert "777777777777.mesh. IN AAAA " in published
-            alpha.succeed("systemctl reload idr-mesh-dns-netns idr-mesh-dns")
+            alpha.succeed("systemctl reload idr-network-dns")
             assert alpha.succeed(f"cat {routed}") == published
             route = alpha.succeed(inside(f"ip -6 route get {gateway_address}", "app")).split()
             assert ipaddress.ip_address(route[route.index("src") + 1]) == ipaddress.ip_address(app_address), route
@@ -240,17 +240,18 @@ top: {lib, ...}: {
             # rather than dropped.
             alpha.succeed(inside(f"curl --noproxy '*' --silent --connect-timeout 2 http://[{front_address}]:8080/", "backend") + " && false || test $? -eq 7")
 
-        with subtest("a link follows its workloads"):
+        with subtest("a declared link and transit survive application stops"):
             app = alpha.succeed("systemctl show app.service --property=InvocationID --value")
             alpha.succeed("systemctl stop relay.service")
-            alpha.wait_until_succeeds(links("app") + " | jq -e 'length == 1'", timeout=30)
+            alpha.succeed(links("app") + " | jq -e 'length == 2'")
+            alpha.fail(get("888888888888.mesh", "app"))
             # app keeps its local address on the remaining link.
             linked("gateway")
             alpha.succeed("systemctl start relay.service")
             linked("gateway", "relay")
             alpha.succeed("systemctl stop gateway.service")
-            # app no longer resolves what gateway forwarded.
-            alpha.wait_until_fails(inside("getent ahostsv6 777777777777.mesh", "app"), timeout=30)
+            # Transit belongs to the namespace, independent of the local HTTP server.
+            assert alpha.succeed(get("777777777777.mesh", "app")).strip() == "edge"
             alpha.succeed("systemctl start gateway.service")
             linked("gateway", "relay")
             assert alpha.succeed("systemctl show app.service --property=InvocationID --value") == app

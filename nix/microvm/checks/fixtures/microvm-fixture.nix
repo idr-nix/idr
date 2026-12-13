@@ -233,6 +233,11 @@ in {
       ssh_host_ed25519_key_age_pub_unencrypted = "age1rqz9lhprtuea2rglxfuuvgkccyzar25ta66gsea2mg86kuspcqdshcehps";
       ssh_host_ed25519_key_pub_unencrypted = keys.snakeOilEd25519PublicKey;
     });
+    idr.network = lib.mkIf (scenario == "storage-raw") {
+      physical.enable = true;
+      namespaces.root.links.physical.routes = top.idr-lib.uplinkRoutes [{}];
+      namespaces.physical.links.root.firewall.input = "ip protocol icmp accept";
+    };
     networking.hostId = "c0decafe";
     networking.useNetworkd = true;
     networking.useDHCP = false;
@@ -487,6 +492,24 @@ in {
     ''
     + lib.optionalString (!offlineDeployment) ''
       host.succeed(ssh("ip -n physical -4 -o addr show | grep -q 10.1.0.2/32"))
+    ''
+    + lib.optionalString (scenario == "storage-raw") ''
+      with subtest("the guest reaches both address families through the host's physical namespace"):
+          host.succeed(
+              "ip netns add outside",
+              "ip -n physical link add wan type veth peer name peer netns outside",
+              "ip -n physical link set wan group 4271 up",
+              "ip -n outside link set peer up",
+              "ip -n physical addr add 192.0.2.1/24 dev wan",
+              "ip -n outside addr add 192.0.2.2/24 dev peer",
+              "ip -n physical addr add 2001:db8::1/64 dev wan nodad",
+              "ip -n outside addr add 2001:db8::2/64 dev peer nodad",
+          )
+          for destination in ["192.0.2.2", "2001:db8::2"]:
+              host.wait_until_succeeds(ssh(f"ip netns exec physical ping -c1 -W1 {destination}"), timeout=40)
+          peer = "${config.nodes.host.idr.network.addresses.physical.ipv4}"
+          host.succeed(f"ping -c1 -W1 {peer}")
+          host.fail(ssh(f"ip netns exec physical ping -c1 -W1 {peer}"))
     ''
     + lib.optionalString rbd ''
       with subtest("only the mapped device is passed to the hypervisor"):

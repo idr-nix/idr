@@ -11,7 +11,7 @@ import Data.Either (lefts, rights)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (find, sortOn, (\\))
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust, mapMaybe)
+import Data.Maybe (mapMaybe)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -64,7 +64,7 @@ watchedServices :: Discovery -> [ServiceId]
 watchedServices d = Set.toList (Set.fromList (own d : declared d))
 
 data Observation
-  = Registered Peer
+  = Registered E.LeaseId Peer
   | Retired Retirement
   | Shared ServiceId T.Text SharedValue
   | Health ServiceId InstanceId E.LeaseId R.Report
@@ -83,10 +83,10 @@ decodeEntry mesh service entry = do
       -- Links on a machine use the local instance, which no registration claims.
       i <- mfilter (/= localInstance) (hush (parseInstanceId rawId))
       let registration = do
-            unless (isJust (E.entryLease entry)) (Left "Mesh registration without a lease")
+            lease <- maybe (Left "Mesh registration without a lease") Right (E.entryLease entry)
             value <- eitherDecodeStrict' bytes
-            parseEither (parseRegistration mesh service i rev) value
-      pure (either (const (Left (service, i, Nothing))) (Right . Registered) registration)
+            Registered lease <$> parseEither (parseRegistration mesh service i rev) value
+      pure (either (const (Left (service, i, Nothing))) Right registration)
     ["health", rawId] -> do
       i <- hush (parseInstanceId rawId)
       lease <- E.entryLease entry
@@ -201,24 +201,19 @@ retain ::
 retain d cluster revision denied records malformed previous =
   Snapshot cluster revision self peers retirements shared (Set.fromList denied) relied holdouts unlisted
   where
-    fresh = [observed p | Registered p <- records]
-    health = Map.fromList [((s, i), h) | Health s i _ h <- records]
+    fresh = [observed lease p | Registered lease p <- records]
+    health = Map.fromList [((s, i), (l, h)) | Health s i l h <- records]
     drains = Map.fromList [((s, R.instanceId turn), turn) | Draining s turn <- records]
-    -- A lost registration keeps its last known state during a control-plane
-    -- outage.
-    observed p =
+    observed lease p =
       p
         { peerReadiness =
-            if not (peerPresent p)
-              then peerReadiness p
-              else
-                let report = do
-                      h <- Map.lookup (peerSlot p) health
-                      guard (R.owner h == peerPublicKey p)
-                      pure h
-                    status = if peerHealthChecked p then maybe R.unknown R.readiness report else R.ready
-                    isDraining t = R.publicKey t == peerPublicKey p && maybe True (== R.oldInvocation t) (report >>= R.invocation)
-                 in if any isDraining (Map.lookup (peerSlot p) drains) then status {R.state = "draining"} else status
+            let report = do
+                  (l, h) <- Map.lookup (peerSlot p) health
+                  guard (l == lease && R.owner h == peerPublicKey p)
+                  pure h
+                status = if peerHealthChecked p then maybe R.unknown R.readiness report else R.ready
+                isDraining t = R.publicKey t == peerPublicKey p && maybe True (== R.oldInvocation t) (report >>= R.invocation)
+             in if any isDraining (Map.lookup (peerSlot p) drains) then status {R.state = "draining"} else status
         }
     valid p =
       let (service, i) = peerSlot p
@@ -242,7 +237,8 @@ retain d cluster revision denied records malformed previous =
         && Map.findWithDefault 0 (peerPublicKey p) claims <= 1
     keyUnclaimed p = Map.notMember (peerPublicKey p) claims
     addressUnclaimed p = Set.notMember (peerAddress p) freshAddresses
-    markAbsent p = observed (p {peerPresent = False})
+    -- A lost registration keeps its last known readiness during an outage.
+    markAbsent p = p {peerPresent = False}
     reconcile =
       Retention.reconcile () admissible stillDeclared keyUnclaimed addressUnclaimed markAbsent
     peers = map keepName $ filter (not . peerRetired retirements) (reconcile fresh (foldMap snapPeers previous))

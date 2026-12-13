@@ -13,7 +13,7 @@
   # Alloy's default pyroscope.scrape profiles, with one second of its 15 s
   # interval left for transfer. Route path matching alone ignores the query.
   profilePaths = map (profile: "/debug/pprof/${profile}") ["allocs" "block" "goroutine" "mutex" "profile?seconds=14"];
-  resources = leg: let
+  resources = validate: leg: let
     inherit (lib.head leg.requests) tls;
     host =
       if tls != null
@@ -120,6 +120,9 @@
                   normalize_path = false;
                   request_headers_timeout = "5s";
                   route_config = {
+                    # Validate the whole graph at build time. The filesystem
+                    # watch can deliver a new listener before its cluster.
+                    validate_clusters = validate;
                     response_headers_to_remove = ["location"];
                     virtual_hosts = [
                       {
@@ -149,19 +152,23 @@
       ];
     };
   };
-  targets = map resources pullLegs;
-  clusters = map (target: target.cluster) targets;
-  listeners = map (target: target.listener) targets;
+  clusters = map (leg: (resources true leg).cluster) pullLegs;
+  listeners = validate: map (leg: (resources validate leg).listener) pullLegs;
   response = kind: entries:
     pkgs.writeText "${kind}.json" (builtins.toJSON {
       resources = map (entry: type "config.${kind}" // entry) entries;
     });
-  validation = pkgs.writeText "scrape-validation.json" (builtins.toJSON {static_resources = {inherit clusters listeners;};});
+  validation = pkgs.writeText "scrape-validation.json" (builtins.toJSON {
+    static_resources = {
+      inherit clusters;
+      listeners = listeners true;
+    };
+  });
   generation = pkgs.runCommand "telemetry-scrapes" {} ''
     ${lib.getExe' pkgs.buildPackages.envoy-bin "envoy"} --mode validate --disable-hot-restart --concurrency 1 -c ${validation}
     mkdir "$out"
     ln -s ${response "cluster.v3.Cluster" clusters} "$out/clusters.json"
-    ln -s ${response "listener.v3.Listener" listeners} "$out/listeners.json"
+    ln -s ${response "listener.v3.Listener" (listeners false)} "$out/listeners.json"
   '';
   source = name: {
     resource_api_version = "V3";

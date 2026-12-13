@@ -18,8 +18,8 @@ top: {lib, ...}: {
     inspectedPort = 3131;
     decryptedPort = 3132;
     unverifiedPort = 3133;
-    bridgePort = 3134;
-    bridgeId = "444444444444";
+    edgePort = 3134;
+    edgeId = "444444444444";
     ingressPort = 8081;
     staticPort = 8082;
     ingress = "fixture-ingress";
@@ -108,7 +108,63 @@ top: {lib, ...}: {
       nodes,
       ...
     }: let
-      bridgeProxy = nodes.alpha.idr.bridges.bridge.proxies.outbound.forwardProxies.machine.url.path;
+      gateway = edge: {
+        imports = [
+          top.self.modules.service.envoy
+          nodes.alpha.system.services.app.idr.envoy.gateways.public.module
+          nodes.alpha.system.services.worker.idr.envoy.gateways.outbound.module
+          nodes.alpha.system.services.named.idr.envoy.gateways.outbound.module
+          edge.idr.envoy.gateways.outbound.module
+        ];
+        idr.forwardProxy = {
+          enable = true;
+          # The test origin's CA, for the requests that the gateway decrypts.
+          caBundle = "${pki}/ca.pem";
+        };
+        idr.envoy = {
+          caSecret = meshFixture.secret "egress-ca";
+          httpRedirect.enable = false;
+          resources.listeners = [
+            {
+              name = ingress;
+              address.socket_address = {
+                address = "::";
+                port_value = ingressPort;
+              };
+              filter_chains = [(appChain ingress)];
+            }
+            {
+              name = staticEgress;
+              address.socket_address = {
+                address = "::";
+                port_value = staticPort;
+              };
+            }
+          ];
+        };
+        idr.network.links.physical.publish = [
+          {
+            proto = "tcp";
+            port = ingressPort;
+          }
+        ];
+        idr.mesh = {
+          id = gatewayId;
+          peers.${outsiderId} = {
+            psk = meshFixture.secret "psk";
+            # Admit the outsider to the port to exercise Envoy's source check.
+            inbound = [
+              {
+                proto = "tcp";
+                inherit port;
+              }
+            ];
+          };
+        };
+        systemd.service.wantedBy = lib.mkOverride 900 [];
+      };
+      nextPassword = {exec = "printf %s changed-test-password";};
+      localGrant = nodes.alpha.system.services.edge.idr.envoy.gateways.outbound.egress.forwardProxies.machine.exposed.root;
       alpha4 = meshFixture.instances.alpha.address;
       appAddress = "${meshFixture.instances.alpha.id}.mesh";
       psk.exec = "printf %s ${meshFixture.psk}";
@@ -118,14 +174,11 @@ top: {lib, ...}: {
       defaults.environment.systemPackages = [pkgs.dig];
 
       nodes.alpha = {
-        imports = [top.self.modules.nixos.bridge];
-        idr.bridges.bridge = {
-          id = bridgeId;
-          network = "127.0.2";
-          # A public origin, through the gateway's static egress.
-          hosts = ["${runtime4}:8443"];
-          egress = "outbound";
-          ingress."9000" = "127.0.0.1:9080";
+        specialisation.rotated.configuration.system.services.edge.idr.envoy.gateways.outbound.egress.forwardProxies.machine.passwords = lib.mkForce [nextPassword];
+        # Transparent forwarding must coexist with a wildcard listener.
+        idr.network.namespaces.root.links.edge.proxies.origin = {
+          host = runtime4;
+          port = 8443;
         };
         networking = {
           interfaces.eth1 = {
@@ -183,7 +236,7 @@ top: {lib, ...}: {
             sslCertificateKey = "${pki}/origin.key";
             locations."= /hook".return = ''200 "$scheme:$host:$origin_address$client_address_header"'';
           };
-          # A program of the machine, which the bridge gives mesh peers.
+          # A program in root that accepts a mesh peer's requests.
           virtualHosts.machine = {
             listen = [
               {
@@ -195,7 +248,7 @@ top: {lib, ...}: {
           };
           virtualHosts.origin-ports = {
             addSSL = true;
-            # At every address, beside the bridge's host at 8443.
+            # At every address, beside the transparent proxy at 8443.
             listen = [
               {
                 addr = "0.0.0.0";
@@ -277,7 +330,7 @@ top: {lib, ...}: {
           worker = {config, ...}: {
             imports = [top.self.modules.service.envoy-gateways idle];
             idr.mesh.id = workerId;
-            idr.mesh.peers.${bridgeId}.psk = psk;
+            idr.mesh.peers.${edgeId}.psk = psk;
             idr.envoy.gateways.outbound = {
               id = gatewayId;
               inherit psk;
@@ -359,17 +412,25 @@ top: {lib, ...}: {
               http_proxy = config.idr.envoy.gateways.outbound.egress.forwardProxy.url;
             };
           };
-          # The bridge's workload: its gateway, with a forward proxy for the
+          # The gateway's client, with a forward proxy for the
           # machine's programs, and the worker, which reaches the machine.
-          bridge = {
+          edge = {
+            imports = [top.self.modules.service.envoy-gateways];
+            idr.mesh.id = edgeId;
+            idr.network.links.root.proxies.ingress = {
+              listen = "[::]:9000";
+              target = "127.0.0.1:9080";
+            };
             idr.envoy.gateways.outbound = {
               id = gatewayId;
               inherit psk;
+              egress.hosts = ["${runtime4}:8443"];
               egress.forwardProxies.machine = {
-                port = bridgePort;
+                exposeTo = ["root"];
+                port = edgePort;
                 allowPublic = true;
                 tls = false;
-                passwords = [{exec = "printf %s bridge-test-password";}];
+                passwords = [{exec = "printf %s test-proxy-password";} nextPassword];
               };
             };
             idr.mesh.peers.${workerId} = {
@@ -383,7 +444,13 @@ top: {lib, ...}: {
             };
           };
           outsider = {
-            imports = [top.self.modules.service.mesh idle];
+            imports = [top.self.modules.service.mesh];
+            systemd.service.wantedBy = lib.mkOverride 900 [];
+            idr.mesh.healthChecks.access = {
+              exec = [(lib.getExe' pkgs.coreutils "test") "-e" "/run/outsider-ready"];
+              intervalSeconds = 1;
+              successThreshold = 1;
+            };
             idr.mesh = {
               id = outsiderId;
               peers.${gatewayId}.psk = meshFixture.secret "psk";
@@ -419,62 +486,9 @@ top: {lib, ...}: {
           };
           firewall.filterForward = true;
         };
-        idr.mesh.internet.nameservers = [alpha4];
-        system.services.gateway = {
-          imports = [
-            top.self.modules.service.envoy
-            nodes.alpha.system.services.app.idr.envoy.gateways.public.module
-            nodes.alpha.system.services.worker.idr.envoy.gateways.outbound.module
-            nodes.alpha.system.services.named.idr.envoy.gateways.outbound.module
-            nodes.alpha.system.services.bridge.idr.envoy.gateways.outbound.module
-          ];
-          idr.forwardProxy = {
-            enable = true;
-            # The test origin's CA, for the requests that the gateway decrypts.
-            caBundle = "${pki}/ca.pem";
-          };
-          idr.envoy = {
-            caSecret = meshFixture.secret "egress-ca";
-            httpRedirect.enable = false;
-            resources.listeners = [
-              {
-                name = ingress;
-                address.socket_address = {
-                  address = "::";
-                  port_value = ingressPort;
-                };
-                filter_chains = [(appChain ingress)];
-              }
-              {
-                name = staticEgress;
-                address.socket_address = {
-                  address = "::";
-                  port_value = staticPort;
-                };
-              }
-            ];
-          };
-          idr.mesh = {
-            id = gatewayId;
-            publish = [
-              {
-                proto = "tcp";
-                port = ingressPort;
-              }
-            ];
-            peers.${outsiderId} = {
-              psk = meshFixture.secret "psk";
-              # Admit the outsider to the port to exercise Envoy's source check.
-              inbound = [
-                {
-                  proto = "tcp";
-                  inherit port;
-                }
-              ];
-            };
-          };
-          systemd.service.wantedBy = lib.mkOverride 900 [];
-        };
+        idr.network.dns.nameservers = [alpha4];
+        system.services.gateway = gateway nodes.alpha.system.services.edge;
+        specialisation.rotated.configuration.system.services.gateway = lib.mkForce (gateway nodes.alpha.specialisation.rotated.configuration.system.services.edge);
         systemd.tmpfiles.rules = ["C /run/mesh-test-secrets/egress-ca 0400 root root - ${pkgs.writeText "egress-ca" "public-test-forward-proxy-ca"}"];
       };
 
@@ -509,7 +523,7 @@ top: {lib, ...}: {
               alpha.succeed(f"printf %s {shlex.quote(hosts)} > ${records}", "systemctl reload dnsmasq.service")
               for name, record, address in [("${runtime4}", "A", ipv4), ("${runtime6}", "AAAA", ipv6)]:
                   beta.wait_until_succeeds(
-                      inside(f"dig +short +time=1 +tries=1 @${alpha4} {name} {record}", "gateway")
+                      inside(f"dig +short +time=1 +tries=1 {name} {record}", "gateway")
                       + f" | grep -Fx {address}",
                       timeout=30,
                   )
@@ -527,6 +541,11 @@ top: {lib, ...}: {
           alpha.succeed("systemctl start worker.service named.service outsider.service")
           for service in ["worker", "named", "outsider"]:
               wait_registered(alpha, service)
+
+          with subtest("a namespace with probes needs no application"):
+              alpha.wait_until_succeeds("idr-mesh status | jq -e '.workloads.outsider.checks.access == \"fail\"'")
+              alpha.succeed("touch /run/outsider-ready")
+              alpha.wait_until_succeeds("idr-mesh status | jq -e '.workloads.outsider.ready'")
 
           with subtest("route ingress and static egress on the forward proxy gateway to a mesh app"):
               assert alpha.wait_until_succeeds(gateway_ingress, timeout=60).strip() == "alpha"
@@ -546,17 +565,19 @@ top: {lib, ...}: {
               status, output = connect_result("named", "https://${named}:8443/hook")
               assert status != 0 and "CONNECT 403" in output, (status, output)
 
-          with subtest("a bridge gives the machine a host through the egress, a forward proxy with a password, and its port to a peer"):
-              alpha.succeed("systemctl start bridge.service")
-              wait_registered(alpha, "bridge")
+          with subtest("namespace proxies carry transparent, authenticated and inbound connections"):
+              alpha.wait_for_unit("edge.service")
+              wait_registered(alpha, "edge")
+              alpha.succeed("test $(systemctl show -p MainPID --value edge) = 0",
+                            "grep -Fxq no_proxy=${runtime4} ${localGrant.environment.path}")
               origin = "--fail --silent --show-error --cacert ${pki}/ca.pem"
               host = alpha.wait_until_succeeds(f"curl {origin} https://${runtime4}:8443/hook", timeout=60)
               assert host.strip() == "https:${runtime4}:public", host
-              proxied = alpha.wait_until_succeeds(f"curl {origin} --proxy \"$(cat ${bridgeProxy})\" https://${named}/hook", timeout=60)
+              proxied = alpha.wait_until_succeeds(f"curl {origin} --proxy \"$(cat ${localGrant.url.path})\" https://${named}/hook", timeout=60)
               assert proxied.strip() == "https:${named}:public", proxied
-              alpha.fail(f"curl {origin} --proxy http://127.0.2.1:${toString bridgePort} https://${named}/hook")
-              alpha.fail(f"curl {origin} --proxy http://idr-0:wrong@127.0.2.1:${toString bridgePort} https://${named}/hook")
-              machine = alpha.wait_until_succeeds(inside("curl --fail --silent http://${bridgeId}.mesh:9000/", "worker"), timeout=60)
+              alpha.fail(f"curl {origin} --proxy http://${localGrant.address}:${toString edgePort} https://${named}/hook")
+              alpha.fail(f"curl {origin} --proxy http://idr-0:wrong@${localGrant.address}:${toString edgePort} https://${named}/hook")
+              machine = alpha.wait_until_succeeds(inside("curl --fail --silent http://${edgeId}.mesh:9000/", "worker"), timeout=60)
               assert machine.strip() == "machine", machine
 
           with subtest("one worker selects between proxy listeners with independent policies"):
@@ -690,6 +711,18 @@ top: {lib, ...}: {
               assert alpha.succeed(static_request).strip() == "alpha"
               assert alpha.succeed(proxy_request("named", "https://${named}/hook")).strip() == "https:${named}:public"
               assert alpha.succeed(tls_request(${toString decryptedPort}, webhook)).strip() == "https:${runtime4}:public"
+
+          with subtest("rotate the exposed password while the gateway accepts both"):
+              check = f"curl {origin} --proxy \"$(cat ${localGrant.url.path})\" https://${named}/hook"
+              old = check.replace("${localGrant.url.path}", "/run/previous-proxy-url")
+              alpha.succeed("cp ${localGrant.url.path} /run/previous-proxy-url", old)
+              alpha.succeed("/run/booted-system/specialisation/rotated/bin/switch-to-configuration test")
+              alpha.fail("cmp ${localGrant.url.path} /run/previous-proxy-url")
+              alpha.wait_until_succeeds(check, timeout=30)
+              alpha.succeed(old)
+              beta.succeed("/run/booted-system/specialisation/rotated/bin/switch-to-configuration test")
+              alpha.wait_until_fails(old, timeout=30)
+              alpha.succeed(check)
         '';
     });
   };
