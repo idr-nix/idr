@@ -57,12 +57,17 @@ in {
     };
   };
 
-  # Users and groups from IDR LDAP on another machine.
-  ldap = {
+  # Users and groups from IDR LDAP over the mesh.
+  ldap = {config, ...}: let
+    directory = config.idr.ldap-client.authelia;
+  in {
     idr.authelia = {
+      settings.password_policy.standard = {
+        enabled = true;
+        min_length = 15;
+      };
       secrets = {
         "storage.encryption_key" = secret "storage-key";
-        "authentication_backend.ldap.password" = secret "ldap-password";
       };
       settings = {
         session.cookies = [
@@ -83,15 +88,16 @@ in {
         };
         authentication_backend = {
           password_reset.disable = true;
-          password_change.disable = true;
+          password_change.disable = false;
           ldap = {
             implementation = "custom";
-            address = "ldaps://ldap.example.test:636";
-            base_dn = "dc=example,dc=test";
+            inherit (directory) address;
+            base_dn = directory.baseDN;
             additional_users_dn = "ou=users";
             additional_groups_dn = "ou=groups";
-            user = "uid=authelia,ou=users,dc=example,dc=test";
-            users_filter = "(&({username_attribute}={input})(objectClass=inetOrgPerson)(!(uid=authelia)))";
+            user = directory.bindDN;
+            password = directory.password;
+            users_filter = "(&({username_attribute}={input})(objectClass=inetOrgPerson))";
             groups_filter = "(&(uniqueMember={dn})(objectClass=groupOfUniqueNames))";
             group_search_mode = "filter";
             attributes = {

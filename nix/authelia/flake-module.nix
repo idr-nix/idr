@@ -8,5 +8,15 @@ top: {lib, ...}: {
     ./checks/replicas.nix
   ];
 
+  perSystem = {pkgs, ...}: {
+    idr.packages.authelia-ldap = {
+      package = pkgs.callPackage ./package.nix {};
+      update = pkgs.writers.writeNu "update-authelia-ldap" ''
+        ^nix flake update nixpkgs
+        ^nix build .#authelia-ldap
+      '';
+    };
+  };
+
   flake.modules.service.authelia = lib.modules.importApply ./service-module.nix top;
 }

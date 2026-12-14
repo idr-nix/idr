@@ -1,84 +1,198 @@
 ## LDAP
 
-The LDAP module publishes team members in a directory served by OpenLDAP.
+Run OpenLDAP on the [service mesh](../mesh/README.md). The directory
+publishes team members and groups. Each application has its own reader
+account. Users can change their own password when given an initial
+password. All other changes come from the team input or role by deployment.
 
-The following example uses three [runtime secrets](../secrets/README.md):
-
-- `ldap-cert` - the PEM certificate chain
-- `ldap-cert-key` - the PEM private key
-- `ldap-admin-password` - an OpenLDAP password hash, such as one produced by
-  `slappasswd`
-
-Add the instance to a role's NixOS configuration. For example:
+### A directory
 
 ```nix
-idr.ldap.main = {
-  secondLevelDomain = "example";
-  topLevelDomain = "com";
-  cert = config.idr.secrets.ldap-cert;
-  certKey = config.idr.secrets.ldap-cert-key;
-  rootPassword = config.idr.secrets.ldap-admin-password;
-  allowedIPs = ["192.0.2.10" "2001:db8::/64"];
-};
+# nix/role/directory/nixos-module.nix
+top: {config, lib, ...}: let
+  inherit (lib.importJSON ./meta.json) id;
+  roleName = "directory-${id}";
+  cfg = config.idr.roles.${roleName};
+in {
+  key = toString ./nixos-module.nix;
+  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the team directory";
+
+  config = lib.mkIf cfg.enable {
+    system.services.directory = {
+      imports = [top.inputs.idr.modules.service.ldap];
+      idr.mesh.id = id;
+      idr.ldap = {
+        domain = "example.com";
+        clients.authelia = {
+          meshId = (lib.importJSON ../auth/meta.json).id;
+          psk = {sopsFile = ./auth.enc.json; key = "psk";};
+          passwords = [{sopsFile = ./auth.enc.json; key = "bind";}];
+        };
+      };
+    };
+  };
+}
 ```
 
-This instance runs in the `ldap-main` NixOS container and listens on LDAPS port
-636. Set `port` to use another port; instances on the same machine need distinct
-ports. Use `allowedIPs` to allow client addresses or CIDR ranges through the host
-firewall. Both IPv4 and IPv6 are supported.
+Enable the role on each directory machine. The example listens on port
+389 inside the workload namespace. Set `idr.ldap.port` to change it.
+Only Authelia's mesh service can reach the port. WireGuard encrypts the
+connection. For clients outside the mesh use an
+[Envoy ingress](../envoy/README.md#gateways) with TLS.
 
-The default domain for this example is `ldap.example.com`. It resolves to
-loopback on the server for local access. Configure external DNS and certificates
-separately.
+Keep each application's preshared key and bind password in a separate
+[SOPS file](../secrets/README.md). Both the directory machines and the
+application's machines can decrypt that file.
 
-### Directory users
+### Users and groups
 
-The example creates the directory suffix `dc=example,dc=com` with administrator
-DN `cn=admin,dc=example,dc=com`. Users appear under `ou=users`, and groups under
-`ou=groups`.
-
-Users come from the [team input](../../docs/team-input.md), excluding members with
-`system = true`. Each needs `firstName`, `lastName`, and `mail`. By default, the
-team member name becomes its LDAP `uid`.
-
-Optional fields are `uid`, `uidNumber`, `gidNumber`, `hashedPassword`,
-`sshPublicKey`, `agePublicKey`, and `groups`. Bare crypt password hashes receive
-the `{CRYPT}` prefix; existing LDAP hash prefixes are preserved.
-
-Choose `uidNumber` and `gidNumber` using the
-[UID/GID conventions](../../docs/mk-module.md#uidgid-selection).
-
-To override a field for a team member, set it under `users`:
+Each [team member](../../docs/team-input.md) without `system = true` needs
+`firstName`, `lastName` and `mail`. By default the member name becomes the
+LDAP `uid`. Override fields or add users in the role. Use `lib.mkForce` on
+`users` to replace the complete set.
 
 ```nix
-idr.ldap.main.users.some-user.mail = "some-user@example.com";
-```
-
-You can also define additional users there with the same fields. To replace the
-complete set of users, use `lib.mkForce { ... }`.
-
-Deploy changes to update the directory; its contents are read-only through LDAP.
-Updates to the referenced secrets restart the container.
-
-### Client authentication
-
-For a user bind, use `uid=<uid>,ou=users,dc=example,dc=com` with that user's
-password. Anonymous binds are disabled. Ordinary users can read their own
-entries; the directory administrator can read the full directory.
-
-An application that looks up users and groups binds as a directory user of
-its own. List its `uid` in `readers`: it can read every entry except password
-hashes.
-
-```nix
-idr.ldap.main = {
-  # ...
-  readers = ["portal"];
-  users.portal = {
-    firstName = "Portal";
-    lastName = "Service";
-    mail = "portal@example.com";
-    hashedPassword = "$6$...";
+# In the directory role's configuration
+system.services.directory.idr.ldap.users = {
+  John = {
+    mail = "john@example.com";
+    initialPasswordHash = "{ARGON2}$argon2id$v=19$m=65536,t=2,p=1$wvYVBW6Svr7GwpwF1mz7Ig$figcLNMi1umqcHhUw9nbmKEYhH7JyXfID2vWGWLINhg";
+  };
+  guest = {
+    firstName = "Guest";
+    lastName = "Reader";
+    mail = "guest@example.com";
+    groups = ["visitors"];
+    passwordHashes = [{sopsFile = ./users.enc.json; key = "guest";}];
   };
 };
 ```
+
+John binds as `uid=John,ou=users,dc=example,dc=com` and can read his own
+entry. Each group has a `groupOfUniqueNames` entry under `ou=groups`,
+with a `uniqueMember` for each user. The user's `memberOf` lists the group
+DNs. Users can publish `sshPublicKey` and `agePublicKey`. For a POSIX account
+give a [uidNumber](../../docs/mk-module.md#uidgid-selection) and optionally
+a different `gidNumber`.
+
+### Passwords
+
+Give each user one of the following in `idr.ldap.users`.
+
+- `initialPasswordHash` is a literal hash of a temporary password and
+  enters the Nix store. Use a strong, unique temporary password. The user must change it
+  before signing in. A new hash resets the password and requires another
+  change. Redeploying the same hash preserves the user's choice. The role
+  can override the [team input](../../docs/team-input.md) as for John above.
+- A nonempty `passwordHashes` list takes precedence. Each
+  [runtime secret](../secrets/README.md) file holds one hash. Any listed password
+  works and the user cannot change it. To rotate, add the new hash and
+  deploy, switch passwords, then remove the old hash and deploy again.
+- With neither, the entry remains searchable without password login.
+
+For initial passwords configure a [shared volume](#replicas) and
+[Authelia's password change flow](../authelia/README.md#ldap). Only the
+user can change a password over LDAP. No reader or administrator can reset
+it. OpenLDAP accepts a temporary password for a restricted bind. A client
+that checks only whether the bind succeeded can mistakenly grant access.
+Use only clients that enforce the change for these users.
+
+Prefer [Argon2id](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#argon2id).
+The following command prompts for a password and generates a salted
+`{ARGON2}` hash. Check the output for `$argon2id$`. With the bundled
+OpenLDAP, `m=65536,t=2,p=1` uses 64 MiB and two passes per guess.
+
+```sh
+nix shell nixpkgs#openldap -c slappasswd -o module-load=argon2 -h '{ARGON2}'
+```
+
+For a [yescrypt](https://manpages.debian.org/unstable/libcrypt-dev/crypt.5.en.html#yescrypt)
+hash, use the following command. Copy its entire `$y$` value. LDAP accepts
+existing `{CRYPT}` hashes, including SHA-512 crypt (`{CRYPT}$6$...`), and
+adds `{CRYPT}` to bare crypt hashes.
+
+```sh
+nix shell nixpkgs#mkpasswd -c mkpasswd --method=yescrypt --rounds=7
+```
+
+Both algorithms make each guess cost memory and CPU time. Choose the
+highest cost that keeps login latency and memory use acceptable at peak
+load.
+
+### Applications
+
+In the application's role, import `idr.ldap.clients.<name>.module` from
+the directory service on any replica. See the [Authelia example](../authelia/README.md#ldap).
+
+The module configures mesh peering and exposes the following fields under
+`config.idr.ldap-client.<name>` in the application.
+
+| Field | Value |
+|---|---|
+| `host`, `port`, `address` | Mesh DNS name, port and complete LDAP URL |
+| `baseDN` | Search base, here `dc=example,dc=com` |
+| `bindDN` | Reader DN, here `cn=authelia,ou=services,dc=example,dc=com` |
+| `passwordChanges` | Whether the client must enforce an initial password change |
+| `password` | First entry of `passwords` as a local runtime secret |
+
+The application's main unit can read `password.path` and restarts when it
+changes. The reader can read the directory except for password hashes.
+Anonymous binds are disabled.
+
+To rotate a reader's password, append the new secret to `passwords` and
+deploy. Move it to the front and deploy, then remove the old one and deploy.
+Complete each deployment across all machines before starting the next.
+
+### Replicas
+
+For fixed passwords only, run the same role on several machines. Each
+instance builds a read-only directory at startup. Mesh DNS selects ready
+replicas and deployments restart them in turn. No directory state needs a
+backup. A revocation takes full effect for new binds after all replicas
+have updated. Applications can retain existing sessions.
+
+For user-managed passwords, use a [mesh singleton](../mesh/README.md#a-single-active-instance)
+with a dedicated, exclusively mounted block volume. Configure all candidates
+with the same mesh ID, volume and service UID. For example, declare a
+[Ceph RBD image and client](../ceph/README.md#clients) for the directory,
+then extend the role above.
+
+```nix
+# In the directory role's config = lib.mkIf cfg.enable { ... }
+users.groups.directory.gid = 15100;
+users.users.directory = {
+  isSystemUser = true;
+  group = "directory";
+  uid = 15100;
+};
+system.services.directory = {config, ...}: {
+  imports = [
+    top.inputs.idr.modules.service.ldap
+    top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph.clients.directory.module
+  ];
+  idr.mesh.id = id;
+  # ... domain, users and applications
+  idr.ceph-client.directory.rbd.maps."rbd/directory".mount = {
+    path = config.idr.ldap.passwordVolume.mount;
+    fsType = "ext4";
+  };
+  idr.ldap.passwordVolume = {
+    mount = "/srv/directory";
+    user = "directory";
+  };
+};
+```
+
+Keep the same set of password secrets and declarations on every
+candidate. A candidate with an older declaration waits for the current
+deployment before it can serve. Only the elected machine serves LDAP. During takeover, new binds wait for
+the previous owner to release the image and the new owner to start.
+Clients should retry by name. Keep the volume configured even when the
+last user-managed password is removed. Back up the image and keep the
+team input and role secrets. Restoring an older image can restore older
+passwords.
+
+To add or replace a candidate, enable the role with the same storage
+and verify registration with `idr-mesh status`. To retire the active
+candidate, stop `idr-mesh-netns@directory.service`, check that another
+machine serves the directory, then disable the role on the old one.

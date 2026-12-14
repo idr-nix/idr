@@ -14,6 +14,13 @@ top: {
   inherit (systemdPackage.stdenv.hostPlatform) system;
   pkgs = top.inputs.nixpkgs.legacyPackages.${system};
   authelia = lib.getExe cfg.package;
+  # A restricted bind can succeed. Check it even in a fixed-password
+  # deployment, since LDAP may gain initial passwords before this portal
+  # receives the same deployment. The LDAP URL has several valid spellings.
+  directories = lib.attrValues (config.idr.ldap-client or {});
+  idrLDAP = directories != [] && defined ["authentication_backend" "ldap"];
+  userPasswords = idrLDAP && lib.any (client: client.passwordChanges) directories;
+  patched = pkgs.callPackage ./package.nix {};
 
   # idr's systemd module names the unit; without it, the directory of the
   # configuration data has its name.
@@ -460,9 +467,12 @@ in {
   options.idr.authelia = {
     package = mkOption {
       type = types.package;
-      default = pkgs.authelia;
-      defaultText = lib.literalExpression "pkgs.authelia";
-      description = "Authelia package to run, by default the one of idr's nixpkgs.";
+      default =
+        if idrLDAP
+        then patched
+        else pkgs.authelia;
+      defaultText = lib.literalMD "IDR Authelia for an IDR LDAP client, otherwise `pkgs.authelia`";
+      description = "Authelia package to run.";
     };
     port = mkOption {
       type = types.port;
@@ -552,7 +562,15 @@ in {
 
   config = {
     assertions =
-      [
+      lib.optional idrLDAP {
+        assertion = cfg.package.outPath == patched.outPath;
+        message = "Authelia service ${unit} needs the IDR package to enforce restricted LDAP binds.";
+      }
+      ++ lib.optional userPasswords {
+        assertion = at ["authentication_backend" "password_change" "disable"] cfg.settings != true && at ["authentication_backend" "password_reset" "disable"] cfg.settings == true && at ["webauthn" "enable_passkey_login"] cfg.settings != true;
+        message = "IDR LDAP with user-managed passwords requires password changes enabled, password reset disabled and passkey login disabled.";
+      }
+      ++ [
         {
           assertion = scalarSecrets ? "storage.encryption_key";
           message = "idr.authelia.storage.encryption_key of service ${unit} is required: Authelia encrypts its database with it. Supply it in secrets or as a runtime secret reference in settings.";

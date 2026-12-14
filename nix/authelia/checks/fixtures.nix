@@ -1,5 +1,5 @@
 # Synthetic credentials for Authelia's checks, made while building: a test
-# CA with certificates for *.example.test and ldap.example.test, users and
+# CA with certificates for *.example.test, users and
 # their passwords, and OpenID Connect keys and client secrets. They protect
 # nothing but test data.
 {pkgs}:
@@ -16,7 +16,6 @@ pkgs.runCommand "authelia-test-fixtures" {nativeBuildInputs = [pkgs.openssl pkgs
     rm "$1.csr"
   }
   issue wildcard example.test 'DNS:*.example.test,DNS:example.test'
-  issue ldap ldap.example.test 'DNS:ldap.example.test'
   rm ca.key
 
   digest() {

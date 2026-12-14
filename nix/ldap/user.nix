@@ -1,4 +1,4 @@
-{
+top: {
   name,
   config,
   lib,
@@ -44,13 +44,15 @@
       defaultText = lib.literalExpression "config.uidNumber";
       description = "POSIX primary group ID.";
     };
-    hashedPassword = lib.mkOption {
+    initialPasswordHash = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = ''
-        Password hash, for example from `openssl passwd -6`. Bare crypt hashes
-        receive the LDAP {CRYPT} prefix; existing LDAP scheme prefixes are preserved.
-      '';
+      description = "Literal initial password hash. A new value requires a password change at the next login. Ignored while passwordHashes is nonempty.";
+    };
+    passwordHashes = lib.mkOption {
+      type = lib.types.listOf top.idr-lib.types.secret;
+      default = [];
+      description = "Fixed password hashes accepted for binds. Any nonempty list disables user password changes and overrides initialPasswordHash.";
     };
     groups = lib.mkOption {
       type = lib.types.listOf lib.types.str;

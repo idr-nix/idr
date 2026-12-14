@@ -134,13 +134,8 @@ declaration. For an ACME certificate, `top.config.idr.certs.<name>` has three
 | `certPem` | Combined private key and certificate chain |
 | `domains` | The certificate's domains |
 
-Give them to the options that take secrets. For example, configure an existing
-LDAP instance with:
-
-```nix
-idr.ldap.main.cert = top.config.idr.certs."tls-${(lib.importJSON ./meta.json).id}".cert;
-idr.ldap.main.certKey = top.config.idr.certs."tls-${(lib.importJSON ./meta.json).id}".certKey;
-```
+Give them to the options that take secrets, as in
+[Valkey's TLS settings](../valkey/README.md#team-access).
 
 The machine that uses a certificate becomes a recipient of its SOPS file.
 Services receive paths, access groups, and reload/restart targets through these

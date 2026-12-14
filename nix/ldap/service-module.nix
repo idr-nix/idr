@@ -1,0 +1,188 @@
+top: {
+  config,
+  lib,
+  systemdPackage,
+  ...
+}: let
+  inherit (lib) mkOption types;
+  inherit (top.idr-lib.types) secret;
+  pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
+  cfg = config.idr.ldap;
+  unit = config.systemd.unitName;
+  runtime = "ldap-${unit}";
+  directory = import ./directory.nix {
+    inherit lib;
+    instance = cfg;
+  };
+  inherit (directory) suffix secrets;
+  userType = types.submodule (import ./user.nix top);
+  fields = removeAttrs (userType.getSubOptions []) ["_module" "passwordHashes"];
+  defaults = _: member:
+    lib.mapAttrs (_: lib.mkDefault) (lib.intersectAttrs fields member);
+  volume = cfg.passwordVolume;
+  persistent = volume != null;
+  check = lib.init config.idr.mesh.declarations.directory.check ++ ["/run/${runtime}/loaded.json"];
+  team = lib.filterAttrs (_: member: !(member.system or false)) top.idr-lib.team;
+  server = pkgs.replaceVars ./slapd.conf {
+    inherit suffix;
+    readOnly =
+      if persistent
+      then "off"
+      else "on";
+    inherit (pkgs) openldap;
+  };
+  generate = pkgs.writers.writeNu "ldap-directory" (builtins.readFile ./password.nu + builtins.readFile ./directory.nu);
+  load = pkgs.writers.writeNu "ldap-load" {
+    makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.openldap pkgs.coreutils])];
+  } (builtins.readFile ./password.nu + builtins.readFile ./load.nu);
+  # Credential names stand in for the secret values during schema validation.
+  contents = pkgs.runCommand "directory.ldif" {} ''
+    mkdir data
+    ${generate} ${pkgs.writers.writeJSON "entries.json" directory.entries} > "$out"
+    ${pkgs.openldap}/bin/slapadd -f ${server} -b ${suffix} -l "$out"
+    ${pkgs.openldap}/bin/slaptest -f ${server}
+  '';
+  label = "[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?";
+in {
+  _class = "service";
+  key = toString ./service-module.nix;
+  imports = [top.self.modules.service.mesh];
+  options.idr.ldap = {
+    passwordVolume = mkOption {
+      default = null;
+      description = "Exclusive shared volume for user-managed passwords. Enables active/passive mesh failover. Keep it configured on every candidate.";
+      type = types.nullOr (types.submodule {
+        options = {
+          mount = mkOption {
+            type = types.strMatching "(/[A-Za-z0-9_-][A-Za-z0-9._-]*)+";
+            description = "Dedicated mount point of the same exclusive block volume on each candidate.";
+          };
+          user = mkOption {
+            type = types.addCheck (types.strMatching "[a-z_][a-z0-9_-]*") (user: user != "root");
+            description = "Dedicated non-root system account with the same UID on each candidate.";
+          };
+        };
+      });
+    };
+    domain = mkOption {
+      type = types.strMatching "${label}([.]${label})*";
+      description = "Domain whose components form the directory suffix.";
+      example = "example.com";
+    };
+    port = mkOption {
+      type = types.port;
+      default = 389;
+      description = "LDAP port in the workload's network namespace.";
+    };
+    users = mkOption {
+      type = types.attrsOf userType;
+      default = {};
+      description = "Directory users. Non-system team members supply defaults for each field.";
+    };
+    clients = mkOption {
+      default = {};
+      description = "Applications that can search the directory, each with its own reader account.";
+      type = types.attrsOf (types.submodule ({name, ...}: {
+        options = {
+          meshId = mkOption {
+            type = types.strMatching "[0-9a-f]{12}";
+            description = "Mesh service ID of the application.";
+          };
+          psk = mkOption {
+            type = secret;
+            description = "Mesh preshared key shared with the application.";
+          };
+          passwords = mkOption {
+            type = types.nonEmptyListOf secret;
+            description = "Accepted bind passwords. The application receives the first. Trailing newlines are removed.";
+          };
+          module = mkOption {
+            type = types.deferredModule;
+            readOnly = true;
+            description = "Import in the client service to peer with LDAP and set idr.ldap-client.${name}.";
+          };
+        };
+        config.module = let
+          client = cfg.clients.${name};
+        in
+          lib.modules.importApply ./client.nix {
+            inherit top name client;
+            passwordChanges = persistent;
+            inherit (cfg) port;
+            inherit (config.idr.mesh) id;
+            baseDN = suffix;
+            bindDN = directory.bindDN name;
+            peer = config.idr.mesh.peers.${client.meshId}.module;
+          };
+      }));
+    };
+  };
+
+  config = {
+    assertions = [
+      {
+        assertion = !directory.mutable || persistent;
+        message = "LDAP service ${unit} needs idr.ldap.passwordVolume for user-managed passwords.";
+      }
+      {
+        assertion = lib.all (name: builtins.match "[a-zA-Z0-9_.-]+" name != null) (lib.attrNames cfg.clients);
+        message = "idr.ldap.clients of service ${unit}: use letters, digits, dots, hyphens and underscores for reader names, which name the applications' secrets.";
+      }
+    ];
+    idr.ldap.users = lib.mapAttrs defaults team;
+    idr.mesh = {
+      peers = lib.mkMerge (lib.mapAttrsToList (_: client: {
+          ${client.meshId} = {
+            inherit (client) psk;
+            inbound = [
+              {
+                proto = "tcp";
+                inherit (cfg) port;
+              }
+            ];
+          };
+        })
+        cfg.clients);
+      singleton.enable = lib.mkIf persistent true;
+      declarations.directory = lib.mkIf persistent {
+        file = contents;
+        secrets = lib.attrValues secrets;
+      };
+      healthChecks.ready.tcp.port = cfg.port;
+      rolling.enable = lib.mkDefault (!persistent);
+    };
+    idr.secrets-used = lib.attrValues secrets;
+    idr.secrets-restarts = lib.unique (map (s: s.restartTarget) (lib.attrValues secrets));
+
+    process.argv = [load contents server suffix "${pkgs.openldap}/libexec/slapd" "ldap://[::]:${toString cfg.port}"] ++ lib.optionals persistent (["${volume.mount}/ldap"] ++ check);
+    notificationProtocol.systemd = !persistent;
+    systemd.service = {
+      description = "OpenLDAP directory ${cfg.domain}";
+      serviceConfig = {
+        DynamicUser = !persistent;
+        User = lib.mkIf persistent volume.user;
+        RuntimeDirectory = runtime;
+        RuntimeDirectoryMode = "0700";
+        WorkingDirectory = "/run/${runtime}";
+        UMask = "0077";
+        LoadCredential = lib.mapAttrsToList (name: s: "${name}:${toString s.path}") secrets;
+        ExecStartPre = lib.mkAfter (lib.optionals persistent [
+          "+${pkgs.util-linux}/bin/mountpoint -q ${volume.mount}"
+          "+${pkgs.coreutils}/bin/install -d -m 0700 -o ${volume.user} ${volume.mount}/ldap"
+        ]);
+        # A proposal started by the namespace can have checked for this
+        # unit before it was active. Queue a fresh one after activation.
+        ExecStartPost = lib.optional persistent "+${systemdPackage}/bin/systemctl --no-block restart idr-mesh-declare@${unit}.service";
+        Type =
+          if persistent
+          then "exec"
+          else "notify";
+        NotifyAccess = lib.mkIf (!persistent) "all";
+        AmbientCapabilities = lib.optional (cfg.port < 1024) "CAP_NET_BIND_SERVICE";
+        CapabilityBoundingSet = lib.optional (cfg.port < 1024) "CAP_NET_BIND_SERVICE";
+        Restart = "on-failure";
+        RestartSec = "5s";
+      };
+    };
+  };
+}

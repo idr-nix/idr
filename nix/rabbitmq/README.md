@@ -185,8 +185,7 @@ The shovel moves the messages of `orders.audit` to the broker of the
 PSK and password. The operator policy `limits` caps every queue of `orders`
 at 1 GiB, over the applications' own policies: of two limits, the lower
 applies. A broker outside the mesh is reached through an
-[egress](../envoy/README.md#gateways), as
-[Authelia's LDAP](../authelia/README.md#ldap) is.
+[egress](../envoy/README.md#gateways).
 
 Entries merge by RabbitMQ's identity, such as a queue's vhost and name.
 Bindings stay separate unless they share an explicit `_id`, such as

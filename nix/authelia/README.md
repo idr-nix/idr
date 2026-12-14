@@ -347,126 +347,63 @@ Protect agentgateway with its OIDC policy instead.
 
 ### LDAP
 
-Authelia can take its users and groups from [IDR LDAP](../ldap/README.md)
-on another machine. Authelia binds as a directory user that may read entries
-of others, listed in the directory's `readers`. LDAP is read-only, so turn
-off password resets and changes.
-
-```nix
-# nix/role/directory/nixos-module.nix
-top: {config, lib, ...}: let
-  roleName = "directory-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
-in {
-  # ... generated role declarations
-
-  config = lib.mkIf cfg.enable {
-    idr.ldap.main = {
-      # ... domain components, certificate and root password
-      allowedIPs = ["2001:db8::30"];  # the address of egress-1, Authelia's egress
-      readers = ["authelia"];
-      users.authelia = {
-        firstName = "Authelia";
-        lastName = "Service";
-        mail = "authelia@example.com";
-        hashedPassword = "$6$...";  # of the password that Authelia binds with
-      };
-    };
-  };
-}
-```
-
-Authelia reaches the directory through an [egress](../envoy/README.md#gateways),
-which passes its LDAPS connections on as they are:
+Declare Authelia as a [directory client](../ldap/README.md#a-directory)
+and import its module from a directory machine. In the single instance
+example, omit `users` and use the following backend. The reader account
+is outside `ou=users`, so it cannot sign in at the portal.
 
 ```nix
 # nix/role/auth/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
 system.services.auth = {config, ...}: let
-  ldaps = "${config.idr.mesh.id}-ldaps";
+  directory = top.self.nixosConfigurations.db1.config.system.services.directory;
+  ldap = config.idr.ldap-client.authelia;
 in {
-  # ...
-  idr.envoy.gateways.outbound = {
-    id = "c3c3c3c3c3c3";
-    psk = {sopsFile = ./egress-psk.enc.json; key = "psk";};
-    egress = {
-      domains = ["ldap.example.com"];
-      listeners = ["ldaps"];
-      envoy.resources = {
-        listeners = [{
-          name = "ldaps";
-          filter_chains = [{
-            name = ldaps;
-            filters = [{
-              name = "envoy.filters.network.tcp_proxy";
-              typed_config = {
-                "@type" = "type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy";
-                stat_prefix = ldaps;
-                cluster = ldaps;
-              };
-            }];
-          }];
-        }];
-        clusters = [{
-          name = ldaps;
-          type = "LOGICAL_DNS";
-          load_assignment = {
-            cluster_name = ldaps;
-            endpoints = [{lb_endpoints = [{endpoint.address.socket_address = {address = "ldap.example.com"; port_value = 636;};}];}];
-          };
-        }];
-      };
-    };
-  };
-  idr.authelia = {
-    secrets."authentication_backend.ldap.password" = {sopsFile = ./authelia.enc.json; key = "ldap_bind";};
-    settings.authentication_backend = {
-      password_reset.disable = true;
-      password_change.disable = true;
-      ldap = {
-        implementation = "custom";
-        address = "ldaps://ldap.example.com:636";
-        base_dn = "dc=example,dc=com";
-        additional_users_dn = "ou=users";
-        additional_groups_dn = "ou=groups";
-        user = "uid=authelia,ou=users,dc=example,dc=com";
-        users_filter = "(&({username_attribute}={input})(objectClass=inetOrgPerson)(!(uid=authelia)))";
-        groups_filter = "(&(uniqueMember={dn})(objectClass=groupOfUniqueNames))";
-        group_search_mode = "filter";
-        attributes = {username = "uid"; display_name = "cn"; mail = "mail"; member_of = "memberOf"; group_name = "cn";};
-      };
-    };
-  };
-};
-```
-
-The egress role defines the listener and lets the egress connect to the
-directory, which resolves `ldap.example.com` for it with the machine's
-`idr.network.dns.nameservers`. The connections leave with the address of
-the egress's host, which `allowedIPs` lists above.
-
-```nix
-# nix/role/egress/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.egress = {
   imports = [
-    top.inputs.idr.modules.service.envoy
-    top.self.nixosConfigurations.auth-1.config.system.services.auth.idr.envoy.gateways.outbound.module
+    top.inputs.idr.modules.service.authelia
+    directory.idr.ldap.clients.authelia.module
   ];
-  idr.mesh.id = "c3c3c3c3c3c3";
-  idr.network = {
-    dns.upstream = "physical";
-    links.physical.routes = top.idr-lib.uplinkRoutes [{proto = "tcp"; port = 636; destinations = ["2001:db8::10"];}];
+  idr.mesh.id = (lib.importJSON ./meta.json).id;
+  # ... storage, session cookies, access rules and ingress
+  idr.authelia.settings.password_policy.standard = {enabled = true; min_length = 15;};
+  idr.authelia.settings.authentication_backend = {
+    password_reset.disable = true;
+    password_change.disable = false;
+    ldap = {
+      implementation = "custom";
+      inherit (ldap) address;
+      base_dn = ldap.baseDN;
+      additional_users_dn = "ou=users";
+      additional_groups_dn = "ou=groups";
+      user = ldap.bindDN;
+      password = ldap.password;
+      users_filter = "(&({username_attribute}={input})(objectClass=inetOrgPerson))";
+      groups_filter = "(&(uniqueMember={dn})(objectClass=groupOfUniqueNames))";
+      group_search_mode = "filter";
+      attributes = {
+        username = "uid";
+        display_name = "cn";
+        mail = "mail";
+        member_of = "memberOf";
+        group_name = "cn";
+      };
+    };
   };
-  idr.envoy.resources.listeners = [{
-    name = "ldaps";
-    address.socket_address = {address = "::"; port_value = 636;};
-  }];
 };
 ```
 
-Authelia trusts the system's certificates; for a private CA, set
-`settings.certificates_directory` to a directory holding only its PEM
-certificate. Authelia does not start while LDAP is unreachable, and keeps
-retrying.
+Importing an IDR LDAP client for the LDAP backend selects the patched
+Authelia. It checks for restricted binds even during a rolling deployment.
+With a [password volume](../ldap/README.md#replicas), the portal prompts
+for a new password before granting a session. Changes use the user's LDAP connection. Keep password reset and
+passkey login disabled. Fixed passwords stay read-only. For a directory
+without a password volume, set
+`password_change.disable = true`. Authelia retries startup while the
+directory is unreachable.
+
+For an external LDAPS directory use an [egress](../envoy/README.md#gateways)
+with the server and port in `egress.hosts`. Authelia trusts the system's
+certificates. For a private CA, set `settings.certificates_directory` to a
+directory holding only its PEM certificate.
 
 A deployment-supplied LDAP directory can support password changes and resets
 when Authelia's bind account can update passwords. For resets, configure the
@@ -595,7 +532,7 @@ system.services.auth = {
 
 The database and Redis services list Authelia's ports in their own `inbound`
 for Authelia's service ID. Reach a server outside the mesh through an
-egress instead, as for [LDAP](#ldap); so too for SMTP. Authelia checks its clock
+egress instead, as for [external LDAP](#ldap); so too for SMTP. Authelia checks its clock
 against `ntp.address` at start, and only logs a warning when it cannot reach
 it; keep the host's clock synchronized, as TOTP codes depend on it.
 

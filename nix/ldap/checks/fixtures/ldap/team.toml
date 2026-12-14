@@ -5,8 +5,7 @@ lastName = "Reader"
 mail = "old-address@example.com"
 uidNumber = 1100
 gidNumber = 1101
-# Public test password: directory-password. Exercise bare crypt hash handling.
-hashedPassword = "$6$ldaptest$UnmXTeiIn7Cs3zsAKvpDQR0fzl.fEDA2lzxrsGkDVOvhoC29.YjIuP1px.wLNvjpCrdBDsHgJyEaJ1Qqj9dsq."
+initialPasswordHash = "{ARGON2}$argon2id$v=19$m=65536,t=2,p=1$wvYVBW6Svr7GwpwF1mz7Ig$figcLNMi1umqcHhUw9nbmKEYhH7JyXfID2vWGWLINhg"
 groups = ["developers", "operators"]
 sshPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEZgLm29PGClJ3v07vyK6EeDRzscn+QibApNMiXwopSH ldap-test"
 agePublicKey = "age1k3ke9s9wfd5wrrwvg7r7fzfxgjljzr4t8wmq3xr45rm0kcunhefs46ah7s"

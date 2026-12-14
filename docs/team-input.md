@@ -32,11 +32,17 @@ gidNumber = 5000
 mail = "john@gmail.com"
 sshPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEjuIF2uXOUQyThLB6O5jmHCcz11uokg9XCAot+XHzM3"
 agePublicKey = "age1qe5lxzzeppw5k79vxn3872272sgy224g2nzqlzy3uljs84say3yqgvd0sw"
-hashedPassword = "$6$shbkxskXPgRS7lji$pHjw2sQLGTWvOPcfZLsr68as4L620Il0uD/Ku3nLnxT7IMYq9C5.Cu1UDXhLwFdgz1z9rX9OeXpSjo7dvt/ix0"
+initialPasswordHash = "{ARGON2}$argon2id$v=19$m=65536,t=2,p=1$wvYVBW6Svr7GwpwF1mz7Ig$figcLNMi1umqcHhUw9nbmKEYhH7JyXfID2vWGWLINhg"
 groups = [
   "concourse_users",
 ]
 ```
+
+For [LDAP](../nix/ldap/README.md#passwords), set `initialPasswordHash` to
+the literal hash of a temporary password. The hash is public and enters
+the Nix store. Generate a strong, unique temporary password for each
+user. Omit the field for accounts managed by the role or without
+password login.
 
 Then update `flake.nix` to use that repository:
 

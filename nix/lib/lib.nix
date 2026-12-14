@@ -1316,7 +1316,7 @@ in
     # Example
 
     ```nix
-    idr.ldap.main.cert = (idr-lib.certificate {name = "tls-directory"; sopsFile = ./certs.enc.json;}).cert;
+    system.services.orders.idr.valkey.settings.tls-cert-file = (idr-lib.certificate {name = "tls-orders"; sopsFile = ./certs.enc.json;}).cert;
     ```
 
     # Type

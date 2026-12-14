@@ -130,8 +130,7 @@ uses HTTPS to reach the upstream host. In the egress role, give Envoy
 [routes](../network/README.md#route-traffic) to each upstream port, including
 those in `egress.hosts`. Keep the listeners private. The egress opens the listener ports listed in the
 workload's `egress.listeners` for that gateway. A listener also carries
-other TCP protocols, with a chain of Envoy's `tcp_proxy`, as for
-[Authelia's LDAP](../authelia/README.md#ldap). `egress.hosts` makes such
+other TCP protocols with a chain of Envoy's `tcp_proxy`. `egress.hosts` makes such
 chains, and their listeners, for hosts that the application names.
 
 Applications sharing a listener can each declare several chains, matched by
