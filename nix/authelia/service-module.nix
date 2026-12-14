@@ -447,6 +447,7 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.envoy-gateways
     top.self.modules.service.telemetry
@@ -694,7 +695,6 @@ in {
       serviceConfig = {
         # Started once its credentials are in place.
         Type = "exec";
-        DynamicUser = true;
         User = instance;
         StateDirectory = instance;
         StateDirectoryMode = "0700";
@@ -702,7 +702,6 @@ in {
         RuntimeDirectory = instance;
         RuntimeDirectoryMode = "0700";
         RuntimeDirectoryPreserve = "restart";
-        UMask = "0077";
         LoadCredential = lib.mapAttrsToList (name: secret: "${name}:${toString secret.path}") loaded;
         # Started once Authelia answers; failed once it has gone.
         ExecStartPost = top.idr-lib.waitForHttp pkgs "Authelia" "http://127.0.0.1:${toString cfg.port}/api/health";
@@ -710,24 +709,6 @@ in {
         RestartSec = "5s";
         # Authelia ends its requests on SIGTERM.
         TimeoutStopSec = "30s";
-        PrivateTmp = true;
-        PrivateDevices = true;
-        ProtectClock = true;
-        ProtectControlGroups = true;
-        ProtectHome = true;
-        ProtectHostname = true;
-        ProtectKernelLogs = true;
-        ProtectKernelModules = true;
-        ProtectKernelTunables = true;
-        ProtectProc = "invisible";
-        LockPersonality = true;
-        MemoryDenyWriteExecute = true;
-        RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_UNIX"];
-        RestrictRealtime = true;
-        RestrictSUIDSGID = true;
-        SystemCallArchitectures = "native";
-        SystemCallErrorNumber = "EPERM";
-        SystemCallFilter = ["@system-service" "~@cpu-emulation" "~@debug" "~@keyring" "~@memlock" "~@obsolete" "~@privileged" "~@setuid"];
       };
     };
 

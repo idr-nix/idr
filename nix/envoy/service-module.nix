@@ -1215,7 +1215,7 @@ top: {
 in {
   _class = "service";
   key = toString ./service-module.nix;
-  imports = [top.self.modules.service.envoy-gateways top.self.modules.service.coraza top.self.modules.service.telemetry (lib.modules.importApply ./forward-proxy.nix top) (lib.modules.importApply ./mesh-tls.nix top)];
+  imports = [top.self.modules.service.preset top.self.modules.service.envoy-gateways top.self.modules.service.coraza top.self.modules.service.telemetry (lib.modules.importApply ./forward-proxy.nix top) (lib.modules.importApply ./mesh-tls.nix top)];
 
   options.idr.envoy = mkOption {
     description = ''
@@ -1752,6 +1752,9 @@ in {
         }
       ];
 
+      # These helpers control the host service manager or enter the workload namespace.
+      idr.preset.units.certificates.enable = false;
+      idr.preset.units.metrics.enable = false;
       # Certificates are renewed daily by a reload. The mesh reloads Envoy when
       # the shared CA changes, to issue them again. Units are lazy attributes,
       # which mkIf cannot remove.
@@ -1854,7 +1857,6 @@ in {
             90
             + 4 * lib.max 0 (cfg.applyTimeoutSeconds - defaultApplyTimeout)
             + lib.max 0 (cfg.startupTimeoutSeconds - defaultStartupTimeout);
-          DynamicUser = true;
           RuntimeDirectory = runtimeDirectory;
           RuntimeDirectoryMode = "0700";
           ExecStartPre =
@@ -1869,8 +1871,9 @@ in {
           ExecStop = lib.mkIf (cfg.drainOnStop > 0) "${supervisor} stop ${toString cfg.drainOnStop}";
           ExecStopPost = "-+${lib.getExe' pkgs.coreutils "rm"} --force ${startDirectory}";
           TimeoutStopSec = lib.max 90 (cfg.drainOnStop + 30);
+          MemoryDenyWriteExecute = false;
+          RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
           AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
-          CapabilityBoundingSet = ["CAP_NET_BIND_SERVICE"];
         };
       };
     }

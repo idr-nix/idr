@@ -95,7 +95,6 @@ in {
   config = lib.mkIf cfg.enable {
     system.services.media = {
       imports = [
-        top.inputs.idr.modules.service.mesh
         top.self.nixosConfigurations.turn-1.config.system.services.turn.idr.mesh.peers.${id}.module
       ];
       idr.mesh.id = id;

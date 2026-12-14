@@ -171,6 +171,7 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
@@ -412,34 +413,15 @@ in {
         # The wait ends when Pyroscope answers or has gone; a limit would
         # stop a start that restores a large metastore, and start it over.
         TimeoutStartSec = "infinity";
-        DynamicUser = true;
         User = instance;
         StateDirectory = instance;
         StateDirectoryMode = "0700";
         WorkingDirectory = state;
         RuntimeDirectory = instance;
-        UMask = "0077";
         LoadCredential = rendered.credentials;
-        PrivateTmp = true;
-        PrivateDevices = true;
-        ProtectClock = true;
-        ProtectControlGroups = true;
-        ProtectHome = true;
-        ProtectHostname = true;
-        ProtectKernelLogs = true;
-        ProtectKernelModules = true;
-        ProtectKernelTunables = true;
-        ProtectProc = "invisible";
-        LockPersonality = true;
-        MemoryDenyWriteExecute = true;
         # Pyroscope lists the namespace's interfaces, and logs a warning for
         # each of its components that cannot.
         RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_NETLINK" "AF_UNIX"];
-        RestrictRealtime = true;
-        RestrictSUIDSGID = true;
-        SystemCallArchitectures = "native";
-        SystemCallErrorNumber = "EPERM";
-        SystemCallFilter = ["@system-service" "~@cpu-emulation" "~@debug" "~@keyring" "~@memlock" "~@obsolete" "~@privileged" "~@setuid"];
       };
     };
 

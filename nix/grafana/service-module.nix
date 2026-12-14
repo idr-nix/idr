@@ -516,6 +516,7 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.envoy-gateways
     top.self.modules.service.telemetry
@@ -796,14 +797,12 @@ in {
       serviceConfig = {
         # Started once its credentials are in place.
         Type = "exec";
-        DynamicUser = true;
         User = instance;
         StateDirectory = instance;
         StateDirectoryMode = "0700";
         RuntimeDirectory = instance;
         RuntimeDirectoryMode = "0700";
         WorkingDirectory = state;
-        UMask = "0077";
         LoadCredential = map (secret: "${credentialOf secret}:${toString secret.path}") secrets;
         ExecStartPre =
           ["${provision} start ${runtime}"]
@@ -817,24 +816,9 @@ in {
         Restart = "always";
         RestartSec = "5s";
         TimeoutStopSec = "30s";
-        PrivateTmp = true;
-        PrivateDevices = true;
-        ProtectClock = true;
-        ProtectControlGroups = true;
-        ProtectHome = true;
-        ProtectHostname = true;
-        ProtectKernelLogs = true;
-        ProtectKernelModules = true;
-        ProtectKernelTunables = true;
-        ProtectProc = "invisible";
-        LockPersonality = true;
-        RemoveIPC = true;
         RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_UNIX"] ++ lib.optional needsMeshAddress "AF_NETLINK";
-        RestrictRealtime = true;
-        RestrictSUIDSGID = true;
-        SystemCallArchitectures = "native";
         # Plugins are programs of their own, which Grafana starts.
-        SystemCallErrorNumber = "EPERM";
+        MemoryDenyWriteExecute = false;
         SystemCallFilter = ["@system-service" "~@privileged"];
       };
     };
@@ -888,30 +872,10 @@ in {
         Restart = "on-failure";
         RestartSec = "30s";
         TimeoutStartSec = "15min";
-        DynamicUser = true;
         # Grafana's user, which reads the key in Grafana's runtime directory.
         User = instance;
         ReadWritePaths = [runtime];
-        UMask = "0077";
         LoadCredential = map (secret: "${provisionCredential secret}:${toString secret.path}") provisionSecrets;
-        PrivateTmp = true;
-        PrivateDevices = true;
-        ProtectClock = true;
-        ProtectControlGroups = true;
-        ProtectHome = true;
-        ProtectHostname = true;
-        ProtectKernelLogs = true;
-        ProtectKernelModules = true;
-        ProtectKernelTunables = true;
-        ProtectProc = "invisible";
-        LockPersonality = true;
-        MemoryDenyWriteExecute = true;
-        RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_UNIX"];
-        RestrictNamespaces = true;
-        RestrictRealtime = true;
-        RestrictSUIDSGID = true;
-        SystemCallArchitectures = "native";
-        SystemCallErrorNumber = "EPERM";
         SystemCallFilter = ["@system-service" "~@privileged"];
         CapabilityBoundingSet = "";
       };

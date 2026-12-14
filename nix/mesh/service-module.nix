@@ -1,6 +1,7 @@
 top: {
   config,
   lib,
+  options,
   systemdPackage,
   ...
 }: let
@@ -24,6 +25,12 @@ in {
   ];
 
   options.idr.mesh = {
+    enable = mkOption {
+      type = types.bool;
+      default = options.idr.mesh.id.isDefined;
+      defaultText = lib.literalMD "Enabled when `idr.mesh.id` is set.";
+      description = "Run the service as a mesh workload.";
+    };
     healthChecks = import ./readiness/options.nix lib;
 
     healthChecked = mkOption {
@@ -436,93 +443,98 @@ in {
       };
     };
   };
-  config.assertions = [
+  config = lib.mkIf cfg.enable (lib.mkMerge [
+    (lib.optionalAttrs (options ? idr.preset.enable) {idr.preset.enable = lib.mkDefault true;})
     {
-      assertion = cfg.initialInstance == null || cfg.instanceName != null;
-      message = "idr.mesh.initialInstance needs a named instance.";
-    }
-    {
-      assertion =
-        !cfg.singleton.enable
-        || cfg.singleton.outerAddresses == []
-        || lib.all (peer: lib.any (local: (lib.hasInfix ":" local) == (lib.hasInfix ":" peer)) cfg.singleton.outerAddresses) cfg.singleton.outerPeers;
-      message = "idr.mesh.singleton.outerAddresses must include an address of each family in outerPeers or be empty.";
-    }
-    {
-      # The election starts and stops a singleton.
-      assertion = !cfg.singleton.enable || (!cfg.rolling.enable && (cfg.healthChecks == {} || cfg.singleton.readyFile == null));
-      message = "A singleton mesh service is started and stopped by its election, so it cannot use rolling restarts. Its readiness comes from either idr.mesh.healthChecks or idr.mesh.singleton.readyFile, not both.";
-    }
-    {
-      assertion = lib.all (id: builtins.match serviceIdPattern id != null) (lib.attrNames cfg.peers);
-      message = "idr.mesh.peers keys must be twelve lowercase hexadecimal digits.";
-    }
-    {
-      assertion = lib.all (entry: lib.isInt entry.port || entry.port.from <= entry.port.to) (lib.concatMap (peer: peer.inbound) (lib.attrValues cfg.peers));
-      message = "Port ranges of idr.mesh.peers.<id>.inbound must not end before they start.";
-    }
-    {
-      assertion = !(lib.any (name: lib.hasSuffix ".mesh" name) names);
-      message = "idr.mesh.peers names must not be below mesh, which the mesh names itself.";
-    }
-    {
-      assertion = lib.allUnique names;
-      message = "Each name in idr.mesh.peers can lead to only one peer.";
-    }
-    {
-      assertion = lib.allUnique cfg.leases;
-      message = "Each mesh lease must be declared once, either in idr.mesh.leases or on one declaration.";
-    }
-    {
-      assertion = cfg.tls.caSecret == null || !(cfg.declarations ? ca);
-      message = "idr.mesh.declarations.ca would take the shared value ca of idr.mesh.tls.";
-    }
-    {
-      assertion = cfg.tls.certificates == {} || cfg.tls.caSecret != null;
-      message = "idr.mesh.tls.certificates are issued only with idr.mesh.tls.caSecret.";
-    }
-    {
-      assertion = lib.all (name: builtins.match "[a-z0-9][a-z0-9-]{0,62}" name != null) (lib.attrNames cfg.tls.certificates);
-      message = "idr.mesh.tls.certificates are named with lowercase letters, digits and dashes.";
-    }
-  ];
-
-  config.idr.network.units = cfg.units;
-
-  # The instances share their authority as the value ca, and each
-  # declaration as a value of its name.
-  config.idr.mesh.leases = lib.filter (lease: lease != null) (map (declared: declared.lease) (lib.attrValues cfg.declarations));
-  config.idr.mesh.shared = lib.optional (cfg.tls.caSecret != null) "ca" ++ lib.optional (cfg.initialInstance != null) cfg.initialInstance ++ lib.attrNames cfg.declarations;
-
-  # A network provider has no daemon. Its active oneshot reports completion
-  # of the same network setup as an application.
-  config.process.argv = lib.mkDefault [];
-
-  config.systemd.service = {name, ...}: let
-    main = workload name;
-  in
-    main
-    // {
-      serviceConfig = lib.mkMerge [
-        (lib.mkIf (config.systemd.mainExecStart == "") {
-          DynamicUser = lib.mkDefault true;
-        })
-        (lib.mkIf (config.systemd.mainExecStart == "" && !cfg.healthChecked) {
-          Type = lib.mkOverride 999 "oneshot";
-          RemainAfterExit = true;
-          Restart = lib.mkOverride 999 "on-failure";
-          ExecStart = lib.mkAfter ["${pkgs.coreutils}/bin/test -r /run/idr-mesh/steps/firewall"];
-        })
+      assertions = [
+        {
+          assertion = cfg.initialInstance == null || cfg.instanceName != null;
+          message = "idr.mesh.initialInstance needs a named instance.";
+        }
+        {
+          assertion =
+            !cfg.singleton.enable
+            || cfg.singleton.outerAddresses == []
+            || lib.all (peer: lib.any (local: (lib.hasInfix ":" local) == (lib.hasInfix ":" peer)) cfg.singleton.outerAddresses) cfg.singleton.outerPeers;
+          message = "idr.mesh.singleton.outerAddresses must include an address of each family in outerPeers or be empty.";
+        }
+        {
+          # The election starts and stops a singleton.
+          assertion = !cfg.singleton.enable || (!cfg.rolling.enable && (cfg.healthChecks == {} || cfg.singleton.readyFile == null));
+          message = "A singleton mesh service is started and stopped by its election, so it cannot use rolling restarts. Its readiness comes from either idr.mesh.healthChecks or idr.mesh.singleton.readyFile, not both.";
+        }
+        {
+          assertion = lib.all (id: builtins.match serviceIdPattern id != null) (lib.attrNames cfg.peers);
+          message = "idr.mesh.peers keys must be twelve lowercase hexadecimal digits.";
+        }
+        {
+          assertion = lib.all (entry: lib.isInt entry.port || entry.port.from <= entry.port.to) (lib.concatMap (peer: peer.inbound) (lib.attrValues cfg.peers));
+          message = "Port ranges of idr.mesh.peers.<id>.inbound must not end before they start.";
+        }
+        {
+          assertion = !(lib.any (name: lib.hasSuffix ".mesh" name) names);
+          message = "idr.mesh.peers names must not be below mesh, which the mesh names itself.";
+        }
+        {
+          assertion = lib.allUnique names;
+          message = "Each name in idr.mesh.peers can lead to only one peer.";
+        }
+        {
+          assertion = lib.allUnique cfg.leases;
+          message = "Each mesh lease must be declared once, either in idr.mesh.leases or on one declaration.";
+        }
+        {
+          assertion = cfg.tls.caSecret == null || !(cfg.declarations ? ca);
+          message = "idr.mesh.declarations.ca would take the shared value ca of idr.mesh.tls.";
+        }
+        {
+          assertion = cfg.tls.certificates == {} || cfg.tls.caSecret != null;
+          message = "idr.mesh.tls.certificates are issued only with idr.mesh.tls.caSecret.";
+        }
+        {
+          assertion = lib.all (name: builtins.match "[a-z0-9][a-z0-9-]{0,62}" name != null) (lib.attrNames cfg.tls.certificates);
+          message = "idr.mesh.tls.certificates are named with lowercase letters, digits and dashes.";
+        }
       ];
-      wants = main.wants ++ map (unit: "${name}-${unit}.service") cfg.units;
-    };
 
-  # Further units join the main unit's workload. The main unit wants them,
-  # and they stop once it no longer runs, but its restarts leave them running.
-  config.systemd.services = lib.genAttrs cfg.units (unit: {name, ...}: let
-    main = lib.removeSuffix "-${unit}" name;
-  in
-    lib.recursiveUpdate (workload main) {
-      unitConfig.StopWhenUnneeded = true;
-    });
+      idr.network.units = cfg.units;
+
+      # The instances share their authority as the value ca, and each
+      # declaration as a value of its name.
+      idr.mesh.leases = lib.filter (lease: lease != null) (map (declared: declared.lease) (lib.attrValues cfg.declarations));
+      idr.mesh.shared = lib.optional (cfg.tls.caSecret != null) "ca" ++ lib.optional (cfg.initialInstance != null) cfg.initialInstance ++ lib.attrNames cfg.declarations;
+
+      # A network provider has no daemon. Its active oneshot reports completion
+      # of the same network setup as an application.
+      process.argv = lib.mkDefault [];
+
+      systemd.service = {name, ...}: let
+        main = workload name;
+      in
+        main
+        // {
+          serviceConfig = lib.mkMerge [
+            (lib.mkIf (config.systemd.mainExecStart == "") {
+              DynamicUser = lib.mkDefault true;
+            })
+            (lib.mkIf (config.systemd.mainExecStart == "" && !cfg.healthChecked) {
+              Type = lib.mkOverride 999 "oneshot";
+              RemainAfterExit = true;
+              Restart = lib.mkOverride 999 "on-failure";
+              ExecStart = lib.mkAfter ["${pkgs.coreutils}/bin/test -r /run/idr-mesh/steps/firewall"];
+            })
+          ];
+          wants = main.wants ++ map (unit: "${name}-${unit}.service") cfg.units;
+        };
+
+      # Further units join the main unit's workload. The main unit wants them,
+      # and they stop once it no longer runs, but its restarts leave them running.
+      systemd.services = lib.genAttrs cfg.units (unit: {name, ...}: let
+        main = lib.removeSuffix "-${unit}" name;
+      in
+        lib.recursiveUpdate (workload main) {
+          unitConfig.StopWhenUnneeded = true;
+        });
+    }
+  ]);
 }

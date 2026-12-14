@@ -56,7 +56,9 @@ must survive reboots.
 
 Prefer `DynamicUser = true;` in `systemd.services.<name>.serviceConfig`.
 Set `StateDirectory = "<name>";` for files the service keeps across restarts.
-In a modular service, declare `idr.stateDirectories.default = "/var/lib/private/<name>";`
+In a modular service, enable the [service preset](../nix/systemd/README.md#modular-service-preset)
+with `idr.preset.enable = lib.mkDefault true;`. Declare
+`idr.stateDirectories.default = "/var/lib/private/<name>";`
 so the role can select persistent storage with `idr.dataDirs.default.path`. For a regular
 systemd service, provide persistent storage at the private path.
 [Service data directories](../nix/systemd/README.md#data-directories-of-modular-services)

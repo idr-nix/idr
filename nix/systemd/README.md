@@ -28,6 +28,80 @@ idr.systemd.services.my-app.reloadOnEnvironmentChange = false;
 The module is imported into [NixOS containers](../preset/README.md#nixos-containers)
 with the other IDR modules.
 
+## Modular service preset
+
+The IDR NixOS module `systemd` makes the preset available to every
+modular service. IDR application modules and mesh workloads enable it
+by default. Other services keep their existing settings unless you enable
+the preset on the service or set `idr.systemd.preset.enable = true` on
+the machine. A service's own setting takes precedence.
+
+```nix
+{inputs, ...}: {
+  imports = [inputs.idr.modules.nixos.systemd];
+  system.services.orders = {
+    idr.preset.enable = true;
+    process.argv = ["/path/to/server"];
+    systemd.service.serviceConfig = {
+      AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
+      MemoryDenyWriteExecute = false; # The server uses a JIT compiler.
+    };
+    systemd.services.backup.serviceConfig.ExecStart = "/path/to/backup";
+    idr.slice.settings = {
+      MemoryMax = "4G";
+      CPUWeight = 200;
+    };
+  };
+}
+```
+
+The main service and its helpers each get a dynamic user, a private
+`/dev`, temporary directories, IPC and shared memory. The preset restricts
+system calls, namespace creation, device access, executable memory and
+writes to the host. Declare writable directories with systemd, for example
+`StateDirectory`. The default capability set follows `AmbientCapabilities`.
+The default socket families are Unix, IPv4 and IPv6. Include `AF_NETLINK`
+in `RestrictAddressFamilies` for applications that enumerate interfaces.
+
+Override individual settings in `serviceConfig`. Set `idr.preset.enable = false`
+to omit the preset or `idr.preset.units.backup.enable = false` to exempt
+one helper, including its automatic slice placement. Nested modular
+services choose their own preset.
+
+## Service slices
+
+The preset groups `orders.service` and `orders-backup.service` in
+`system-orders.slice`. A nested service `orders.services.database` gets
+`system-orders-database.slice`. A dash inside a service name is escaped.
+Set `idr.slice.enable` independently of the preset to enable or disable
+grouping. Children inherit this setting. Disabled slices ignore their
+settings. A unit's explicit `serviceConfig.Slice` takes precedence.
+
+To share a slice, set the same full name without the `.slice` suffix.
+The settings of participants merge with the machine's `systemd.slices`
+using normal Nix priorities.
+
+```nix
+{config, ...}: {
+  system.services = {
+    orders.idr.slice = {
+      enable = true;
+      name = "system-shop";
+      settings.MemoryMax = "4G";
+    };
+    indexer.idr.slice = {
+      enable = true;
+      name = config.system.services.orders.idr.slice.name;
+    };
+  };
+}
+```
+
+Limits on a slice cover all its descendants. Weights divide resources
+between siblings. A live switch applies slice limits in place and
+restarts services that move to another slice. Drain surviving workers
+before a move.
+
 ## Timers and path units of modular services
 
 Besides `systemd.services` and `systemd.sockets`, a
@@ -233,7 +307,7 @@ mounts change. Mount events within the tree need no service action.
 A delegated service with `KillMode=process` or `KillMode=none` can leave
 workers running after its main process exits. IDR checks its cgroup,
 including subgroups, before a live switch removes or disables the unit,
-moves it to another network namespace, or changes its storage. Drain
+moves it to another slice or network namespace, or changes its storage. Drain
 the workers first. With `KillMode=none`, stop the main process too.
 An ordinary daemon restart can keep the workers running.
 

@@ -286,6 +286,7 @@ in {
       after = [routing];
       serviceConfig.ExecStartPre = lib.mkBefore [check];
     };
+    idr.preset.units.ipsec-routing.enable = false;
     systemd.services =
       lib.genAttrs mesh.units (_: {
         wants = [routing];

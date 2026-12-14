@@ -145,7 +145,6 @@ to reach the store and the issuer through the ingress.
 # In the CI role, which imports top.inputs.idr.modules.nixos.oidc-tokens
 config = lib.mkIf cfg.enable {
   system.services.host = {
-    imports = [top.inputs.idr.modules.service.mesh];
     idr.mesh.id = "c1c1c1c1c1c1";
   };
   idr.network.namespaces.root.links.host.proxies =

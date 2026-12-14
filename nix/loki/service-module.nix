@@ -192,6 +192,7 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
     (lib.modules.importApply ../mimir/ruler.nix {
@@ -508,14 +509,12 @@ in {
       serviceConfig = {
         # Started once its settings are written.
         Type = "exec";
-        DynamicUser = true;
         User = instance;
         StateDirectory = instance;
         StateDirectoryMode = "0700";
         WorkingDirectory = state;
         RuntimeDirectory = instance;
         # The written settings hold the secrets.
-        UMask = "0077";
         LoadCredential = rendered.credentials;
         ExecStartPre = rendered.render configFile;
         # Started once Loki is ready, which it is after it has replayed its
@@ -529,26 +528,9 @@ in {
         # With deletion off, Loki logs an error and a warning for each part
         # of a query, which asks for the generation of the results cache.
         LogFilterPatterns = "~deletion is not available for this tenant";
-        PrivateTmp = true;
-        PrivateDevices = true;
-        ProtectClock = true;
-        ProtectControlGroups = true;
-        ProtectHome = true;
-        ProtectHostname = true;
-        ProtectKernelLogs = true;
-        ProtectKernelModules = true;
-        ProtectKernelTunables = true;
-        ProtectProc = "invisible";
-        LockPersonality = true;
-        MemoryDenyWriteExecute = true;
         # Loki lists the namespace's interfaces, and logs a warning for each
         # of its components that cannot. A replica finds its mesh address there.
         RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_NETLINK" "AF_UNIX"];
-        RestrictRealtime = true;
-        RestrictSUIDSGID = true;
-        SystemCallArchitectures = "native";
-        SystemCallErrorNumber = "EPERM";
-        SystemCallFilter = ["@system-service" "~@cpu-emulation" "~@debug" "~@keyring" "~@memlock" "~@obsolete" "~@privileged" "~@setuid"];
       };
     };
 

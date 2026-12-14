@@ -330,7 +330,7 @@ top: {
 in {
   _class = "service";
   key = toString ./gateway.nix;
-  imports = [top.self.modules.service.mesh top.self.modules.service.telemetry];
+  imports = [top.self.modules.service.preset top.self.modules.service.mesh top.self.modules.service.telemetry];
 
   options.idr.coturn = {
     package = mkOption {
@@ -799,7 +799,6 @@ in {
       restartTriggers = [config.configData."coturn.json".text config.configData.secrets.text];
       wants = ["${unit}-switch.service"];
       serviceConfig = {
-        DynamicUser = true;
         RuntimeDirectory = runtimeDirectory;
         RuntimeDirectoryMode = "0700";
         # The generations and their files stay while the supervisor restarts:
@@ -816,7 +815,6 @@ in {
         # Also what a reload waits for: a new generation and the switch.
         TimeoutStartSec = 120;
         AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
-        CapabilityBoundingSet = ["CAP_NET_BIND_SERVICE"];
         RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
         LimitNOFILE = 1048576;
         Restart = "always";
@@ -826,6 +824,8 @@ in {
 
     # Root in the gateway's network namespace, outside the workload: sends new
     # traffic to the generation that the supervisor names.
+    idr.preset.units.switch.enable = false;
+    idr.preset.units.${renewal}.enable = false;
     systemd.services.switch = {
       description = "coturn generation switch of the gateway ${unit}";
       requires = ["idr-mesh-netns@${unit}.service"];

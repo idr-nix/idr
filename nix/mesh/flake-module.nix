@@ -30,7 +30,11 @@ top: {lib, ...}: {
 
   flake.modules = {
     nixos.mesh = lib.modules.importApply ./nixos-module.nix top;
-    service.mesh = lib.modules.importApply ./service-module.nix top;
+    service.mesh = {
+      _class = "service";
+      imports = [(lib.modules.importApply ./service-module.nix top)];
+      idr.mesh.enable = lib.mkDefault true;
+    };
   };
 
   perSystem = {

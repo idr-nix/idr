@@ -120,7 +120,6 @@ in {
   config = lib.mkIf cfg.enable {
     system.services.shop = {
       imports = [
-        top.inputs.idr.modules.service.mesh
         ordersDb.idr.yugabytedb.clients.shop.module
       ];
       idr.mesh.id = id;

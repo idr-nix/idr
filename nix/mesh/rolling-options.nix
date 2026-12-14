@@ -7,7 +7,7 @@
   limit = types.nullOr (types.either types.ints.unsigned (types.strMatching "(0|[1-9][0-9]?|100)%"));
   inherit (lib) mkOption types;
 in {
-  config.assertions = [
+  config.assertions = lib.mkIf config.idr.mesh.enable [
     {
       assertion = (cfg.minReady == null) != (cfg.maxUnavailable == null);
       message = "Set exactly one of idr.mesh.rolling.minReady and idr.mesh.rolling.maxUnavailable.";

@@ -118,7 +118,6 @@ in {
         RestartSec = "5s";
         TimeoutStartSec = "300s";
         LimitNOFILE = lib.mkDefault 40000;
-        DynamicUser = true;
         StateDirectory = unit;
         StateDirectoryMode = "0700";
         IOSchedulingClass = "best-effort";

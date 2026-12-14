@@ -39,19 +39,6 @@ top: {
   readProxy = builtins.elem (cfg.settings.enable-read-proxy or false) [true "true"];
   asksReaders = oidc.grantsRead || given "mtls-bound-subject-read";
   rulesKnown = oidc.enabled || !given "oidc-config";
-  hardening = {
-    UMask = "0077";
-    NoNewPrivileges = true;
-    PrivateTmp = true;
-    PrivateDevices = true;
-    ProtectSystem = "strict";
-    ProtectHome = true;
-    ProtectKernelModules = true;
-    ProtectKernelTunables = true;
-    ProtectControlGroups = true;
-    RestrictNamespaces = true;
-    RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_UNIX"];
-  };
   assertion = condition: message: {
     assertion = condition;
     message = "idr.niks3 (${unit}): ${message}";
@@ -59,7 +46,7 @@ top: {
 in {
   _class = "service";
   key = toString ./service-module.nix;
-  imports = [top.self.modules.service.mesh top.self.modules.service.telemetry (lib.modules.importApply ./ingress.nix top)];
+  imports = [top.self.modules.service.preset top.self.modules.service.mesh top.self.modules.service.telemetry (lib.modules.importApply ./ingress.nix top)];
   options.idr.niks3 = import ./options.nix {
     inherit flags lib oidc pkgs;
     inherit (top) idr-lib;
@@ -145,22 +132,19 @@ in {
     systemd.service = {
       description = "niks3 binary cache ${unit}";
       environment.PGPASSFILE = lib.mkIf (passfile != []) "/run/credentials/${unit}.service/database-passfile";
-      serviceConfig =
-        hardening
-        // {
-          DynamicUser = lib.mkDefault true;
-          LoadCredential =
-            server.credentials
-            ++ lib.mapAttrsToList (name: secret: "${name}:${toString secret.path}") oidc.secrets
-            ++ map (secret: "database-passfile:${toString secret.path}") passfile;
-          Restart = "always";
-          RestartSec = "10s";
-          # The server migrates its database before it reports ready, and
-          # bounds its other startup steps itself. A migration that systemd
-          # ended would start over at every restart, so the limit is far above
-          # what one takes.
-          TimeoutStartSec = lib.mkDefault "24h";
-        };
+      serviceConfig = {
+        LoadCredential =
+          server.credentials
+          ++ lib.mapAttrsToList (name: secret: "${name}:${toString secret.path}") oidc.secrets
+          ++ map (secret: "database-passfile:${toString secret.path}") passfile;
+        Restart = "always";
+        RestartSec = "10s";
+        # The server migrates its database before it reports ready, and
+        # bounds its other startup steps itself. A migration that systemd
+        # ended would start over at every restart, so the limit is far above
+        # what one takes.
+        TimeoutStartSec = lib.mkDefault "24h";
+      };
     };
 
     systemd.services = lib.mkIf cfg.gc.enable {
@@ -171,18 +155,15 @@ in {
         requisite = ["${unit}.service"];
         after = ["${unit}.service"] ++ gc.restarts;
         wants = gc.restarts;
-        serviceConfig =
-          hardening
-          // {
-            Type = "oneshot";
-            DynamicUser = true;
-            NetworkNamespacePath = "/run/idr-mesh-netns/${unit}/namespace";
-            InaccessiblePaths = ["/run/nscd"];
-            BindReadOnlyPaths = ["-${shared unit config.idr.mesh}/leases:/run/idr-mesh/leases"];
-            ExecCondition = "${holdsLease}";
-            LoadCredential = gc.credentials;
-            ExecStart = config.systemd.lib.escapeSystemdExecArgs ([(lib.getExe' cfg.package "niks3") "gc"] ++ gc.args);
-          };
+        serviceConfig = {
+          Type = "oneshot";
+          NetworkNamespacePath = "/run/idr-mesh-netns/${unit}/namespace";
+          InaccessiblePaths = ["/run/nscd"];
+          BindReadOnlyPaths = ["-${shared unit config.idr.mesh}/leases:/run/idr-mesh/leases"];
+          ExecCondition = "${holdsLease}";
+          LoadCredential = gc.credentials;
+          ExecStart = config.systemd.lib.escapeSystemdExecArgs ([(lib.getExe' cfg.package "niks3") "gc"] ++ gc.args);
+        };
       };
     };
     systemd.timers = lib.mkIf cfg.gc.enable {

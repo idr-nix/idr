@@ -50,7 +50,7 @@ top: {lib, ...}: {
             imports = [(common.machine name)];
             system.services.ceph = lib.mkIf (config.specialisation ? reduced) (common.service declaration local);
             system.services.replica = lib.mkIf (config.specialisation ? reduced) {
-              imports = [top.self.modules.service.mesh config.system.services.ceph.idr.ceph.clients.app.module common.manual];
+              imports = [config.system.services.ceph.idr.ceph.clients.app.module common.manual];
               idr.mesh.id = declaration.idr.ceph.clients.app.meshId;
               idr.ceph-client.app.rbd.maps."rbd/replicas/data" = {
                 perInstanceSize = "128M";
@@ -77,8 +77,15 @@ top: {lib, ...}: {
 
             # A service that uses the cluster as the client `app`.
             system.services.store = lib.mkIf (config.specialisation ? reduced) {
-              imports = [top.self.modules.service.mesh config.system.services.ceph.idr.ceph.clients.app.module common.manual];
+              imports = [config.system.services.ceph.idr.ceph.clients.app.module common.manual];
               idr.mesh.id = "a1a1a1a1a1a1";
+              systemd.service.serviceConfig.ExecStartPost = let
+                dir = store.idr.ceph-client.app.rbd.directory;
+              in [
+                "${pkgs.coreutils}/bin/dd if=/dev/zero of=${dir}/rbd/raw bs=512 count=1 conv=notrunc"
+                "${pkgs.coreutils}/bin/dd if=${dir}/rbd/raw@base of=/dev/null bs=512 count=1"
+                "${pkgs.coreutils}/bin/test ! -b ${dir}/rbd/disk"
+              ];
               idr.ceph-client.app = {
                 rbd.maps."rbd/disk".mount.path = "/mnt/disk";
                 rbd.maps."rbd/raw" = {};

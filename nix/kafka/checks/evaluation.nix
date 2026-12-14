@@ -69,7 +69,10 @@ top: {lib, ...}: {
           psk.exec = "printf replicas";
           controllers = 3;
         };
-        idr.kafka.topics.expanded.replicationFactor = 4;
+        idr.kafka.topics.expanded = {
+          partitions = 1;
+          replicationFactor = 4;
+        };
       })
     ];
     mixed = machine "mixed" [

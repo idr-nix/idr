@@ -34,6 +34,7 @@
   '';
 in {
   config = lib.mkIf enabled {
+    idr.preset.units.expanded.enable = false;
     systemd.paths.expanded = {
       wantedBy = ["${unit}.service"];
       partOf = ["${unit}.service"];

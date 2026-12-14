@@ -33,7 +33,7 @@ import MAlonzo.Code.IDR.Ceph.Foreign (decideSlot)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getSymbolicLinkTarget, listDirectory, removeFile)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
-import System.FilePath (takeDirectory, (</>))
+import System.FilePath (takeDirectory, takeFileName, (</>))
 import System.IO (IOMode (..), withBinaryFile)
 import System.IO.Error (catchIOError)
 import System.Posix.Files (createSymbolicLink)
@@ -226,6 +226,17 @@ probe device = do
 lookups :: Attached -> FilePath
 lookups attached = hostRuntime attached </> "subvolume"
 
+-- DeviceAllow accepts device paths under /dev. Keep the symlinks in
+-- the client's runtime directory and expose one stable alias for systemd.
+deviceAlias :: Bool -> Attached -> IO ()
+deviceAlias install attached = when (any (null . filesystem) (maps attached)) $ do
+  let target = hostRuntime attached </> "rbd"
+      alias = "/dev" </> takeFileName (hostRuntime attached)
+  current <- (Just <$> getSymbolicLinkTarget alias) `catchIOError` const (pure Nothing)
+  if install
+    then unless (current == Just target) (createSymbolicLink target alias)
+    else when (current == Just target) (removeFile alias)
+
 attach :: FilePath -> IO ()
 attach settings = do
   -- All of it within the time that the unit has to start.
@@ -301,6 +312,7 @@ attach settings = do
       unless (BC.strip held == BC.pack (show wanted)) $ do
         callChild "setfattr" ["--name", attribute, "--value", show wanted, path mount]
         logLine ("Set " ++ attribute ++ " of " ++ path mount ++ " to " ++ show wanted)
+  deviceAlias True attached
   BS.writeFile (marker attached) BS.empty
   where
     optionArguments [] = []
@@ -357,6 +369,7 @@ detach :: FilePath -> IO ()
 detach settings = do
   limitDescriptors
   attached <- readAttached settings
+  deviceAlias False attached
   endOthers
   start <- floor <$> getPOSIXTime
   let unmount = unmountSince start

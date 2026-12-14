@@ -21,7 +21,6 @@
             password.exec = "printf password";
           };
           system.services.app = {
-            imports = [top.self.modules.service.mesh];
             idr.mesh = {
               id = "222222222222";
               units = ["worker" "helper"];
@@ -37,7 +36,7 @@
     .config;
   bound = config: unit: config.systemd.services.${unit}.serviceConfig.CapabilityBoundingSet;
   failed = config: map (assertion: assertion.message) (lib.filter (assertion: !assertion.assertion) config.system.services.app.assertions);
-  everything = ["~CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN"];
+  everything = ["" "~CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN"];
   plain = machine {};
   keeping = machine {
     service = ["CAP_SYS_ADMIN" "CAP_NET_RAW" "CAP_NET_ADMIN"];
@@ -46,5 +45,5 @@
   stray = machine {services.ghost = ["CAP_NET_RAW"];};
 in
   lib.assertMsg (lib.all (unit: bound plain unit == everything) ["app" "app-worker" "app-helper"] && failed plain == []) "By default, the mesh must take all three capabilities from every unit of the workload."
-  && lib.assertMsg (bound keeping "app" == [] && bound keeping "app-worker" == ["~CAP_NET_ADMIN CAP_SYS_ADMIN"] && bound keeping "app-helper" == everything && failed keeping == []) "A unit must keep exactly the capabilities that it names, and the others none."
+  && lib.assertMsg (bound keeping "app" == [""] && bound keeping "app-worker" == ["" "~CAP_NET_ADMIN CAP_SYS_ADMIN"] && bound keeping "app-helper" == everything && failed keeping == []) "A unit must keep exactly the capabilities that it names, and the others none."
   && lib.assertMsg (lib.any (lib.hasInfix "idr.network.units does not list: ghost.") (failed stray)) "The mesh must refuse to let a unit outside the workload keep capabilities."

@@ -20,7 +20,7 @@ top: {
     else assert lib.assertMsg (builtins.match "[@|].*" command == null) "The readiness checks of ${name} need a foreground executable. Use a wrapper for an ExecStart that requests a shell or a custom argv[0]."; "${flags}${run} launch ${settings} -- ${command}";
 in {
   _class = "service";
-  config = lib.mkIf cfg.healthChecked {
+  config = lib.mkIf (cfg.enable && cfg.healthChecked) {
     # Wrap the final command including a direct ExecStart override. Preserve
     # service-manager execution flags and substitutions, and leave start
     # pre/post steps, signals and the main PID under systemd's control.

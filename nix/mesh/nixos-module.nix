@@ -49,7 +49,7 @@ top: {
     ));
   joinedBy = lib.groupBy (unit: attached.${unit}.join) (lib.attrNames attached);
   declaredServices = collectAll (name: service:
-    lib.optionalAttrs ((service.idr or {}) ? mesh) {
+    lib.optionalAttrs service.idr.mesh.enable {
       ${name} = {
         networkHelpers = lib.subtractLists service.idr.mesh.units service.idr.network.units;
         dataDir = service.idr.dataDirs.default.path or null;
@@ -76,18 +76,15 @@ top: {
     else null;
   # Gives each mesh service, sub-services too, its cluster and the cluster's
   # prefix.
-  prefixModule = {
-    config,
-    options,
-    ...
-  }: {
+  prefixModule = {config, ...}: {
+    imports = [(lib.modules.importApply ./service-module.nix top)];
     options.services = mkOption {
       type = types.attrsOf (types.submoduleWith {
         class = "service";
         modules = [prefixModule];
       });
     };
-    config = lib.optionalAttrs (options ? idr.mesh.ipv6Prefix) {
+    config = lib.mkIf config.idr.mesh.enable {
       idr.mesh.cluster = clusterOf config.idr.mesh;
       idr.mesh.ipv6Prefix = prefixOf (clusterOf config.idr.mesh);
     };
@@ -159,6 +156,14 @@ in {
   imports = with lib.modules; [
     ../preset/network/physical.nix
     top.self.modules.nixos.network
+    {
+      assertions = [
+        {
+          assertion = cfg.enable || lib.all (name: !config.systemd.services.${name}.enable) (lib.attrNames declaredServices);
+          message = "Mesh workloads require idr.mesh.enable on the machine.";
+        }
+      ];
+    }
     (importApply ./singleton.nix {inherit setupExe meshServices;})
     (importApply ./health.nix {inherit meshExe;})
     (importApply ./netd.nix {inherit meshExe;})

@@ -50,7 +50,25 @@ top: {lib, ...}: {
       }).config;
     errors = map (a: a.message) (lib.filter (a: !a.assertion) invalid.assertions);
     has = fragment: lib.any (lib.hasInfix fragment) errors;
-    checked = assert has "dependency cycle involving a";
+    defaults =
+      (top.inputs.nixpkgs.lib.nixosSystem {
+        inherit (pkgs.pkgsLinux.stdenv.hostPlatform) system;
+        modules =
+          (with top.self.modules.nixos; [systemd sops secrets mesh])
+          ++ [
+            {
+              idr.systemd.preset.enable = true;
+              system.services.parent = {
+                process.argv = ["/bin/true"];
+                idr.preset.enable = false;
+                services.child.process.argv = ["/bin/true"];
+              };
+            }
+          ];
+      }).config.systemd.services;
+    checked = assert !(defaults.parent.serviceConfig.DynamicUser or false);
+    assert defaults.parent-child.serviceConfig.DynamicUser;
+    assert has "dependency cycle involving a";
     assert has "no declared mount at /srv/masked";
     assert has "Mount provider off.service for disabled";
     assert has "Mount provider off.service for nested";
@@ -92,7 +110,7 @@ top: {lib, ...}: {
           system.services.keeper-root.idr.dataDirs.default.path = "/data/${suffix}-root";
         };
       in {
-        imports = with top.self.modules.nixos; [sops secrets systemd];
+        imports = with top.self.modules.nixos; [sops secrets systemd mesh];
         system.services.backend = {
           process.argv = ["${pkgs.coreutils}/bin/sleep" "infinity"];
           idr.mountProviders."/srv/volume".unit = "attach";
@@ -134,6 +152,14 @@ top: {lib, ...}: {
           }
         ];
         system.services.probe = {
+          idr.preset.enable = lib.mkDefault true;
+          idr.slice.settings.MemoryMax = lib.mkDefault "128M";
+          idr.preset.units.tick.enable = false;
+          systemd.services.reader = {
+            wantedBy = ["multi-user.target"];
+            restartIfChanged = false;
+            serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
+          };
           process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
           systemd.timers.tick = {
             wantedBy = ["timers.target"];
@@ -158,14 +184,26 @@ top: {lib, ...}: {
             };
           };
         };
+        system.services.shared-test = {
+          idr.preset.enable = true;
+          process.argv = ["${pkgs.coreutils}/bin/sleep" "infinity"];
+          idr.slice.name = "system-probe";
+          idr.slice.settings.MemoryMax = "256M";
+        };
         virtualisation.fileSystems."/archive" = {
           device = "tmpfs";
           fsType = "tmpfs";
         };
         system.services.keeper = keeper "/var/lib/private/keeper" true;
         system.services.keeper-root = keeper "/var/lib/keeper-root" false;
-        specialisation.one.configuration = placed "one";
-        specialisation.two.configuration = placed "two";
+        specialisation.one.configuration = {
+          imports = [(placed "one")];
+          system.services.probe.idr.slice.name = "system-new";
+        };
+        specialisation.two.configuration = {
+          imports = [(placed "two")];
+          system.services.probe.idr.preset.enable = false;
+        };
       };
 
       testScript = ''
@@ -176,6 +214,23 @@ top: {lib, ...}: {
 
         def invocation(unit):
             return machine.succeed(f"systemctl show {unit}.service --property=InvocationID --value").strip()
+
+        def prop(unit, key):
+            return machine.succeed(f"systemctl show {unit} -p {key} --value").strip()
+
+        with subtest("the preset isolates helpers and groups services in nested and shared slices"):
+            for unit in ["probe", "probe-reader", "shared-test", "probe-child"]:
+                machine.wait_for_unit(unit + ".service")
+            assert prop("probe-reader.service", "Slice") == "system-probe.slice"
+            assert prop("probe-child.service", "Slice") == "system-probe-child.slice"
+            assert prop("probe-child.service", "DynamicUser") == "no"
+            assert prop("shared-test.service", "Slice") == "system-probe.slice"
+            assert prop("system-probe.slice", "MemoryMax") == str(256 * 1024**2)
+            assert prop("probe.service", "User") != prop("probe-reader.service", "User")
+            pid = prop("probe.service", "MainPID")
+            machine.succeed(f"grep -q '^CapBnd:.*0000000000000000' /proc/{pid}/status")
+            machine.succeed("touch /dev/shm/host")
+            machine.fail(f"test -e /proc/{pid}/root/dev/shm/host")
 
         with subtest("a storage provider can recover without a deployment"):
             machine.fail("systemctl start attached.service")
@@ -247,11 +302,19 @@ top: {lib, ...}: {
         with subtest("a data directory takes a running service's state"):
             for unit in keepers:
                 machine.wait_for_unit(f"{unit}.service")
+            before = invocation("probe")
             switch("one")
+            machine.wait_for_unit("probe.service")
+            assert before != invocation("probe")
+            assert prop("probe.service", "Slice") == "system-new.slice"
+            assert "/system-new.slice/" in prop("probe-reader.service", "ControlGroup")
             machine.succeed(f"test $(stat -c %U {shlex.quote(${builtins.toJSON "/data/one${keeperSuffix}/data"})}) != root")
 
         with subtest("a changed data directory restarts the service on the new one"):
             switch("two")
+            machine.wait_for_unit("probe.service")
+            assert prop("probe.service", "Slice") == "system.slice"
+            assert prop("probe-child.service", "Slice") == "system.slice"
             machine.succeed("test $(wc -l < /archive/keeper/data/started) = 2")
             marker = shlex.quote(${builtins.toJSON "/data/one${keeperSuffix}/data/started"})
             machine.succeed(f"test $(wc -l < {marker}) = 1")

@@ -52,7 +52,7 @@ top: {
 in {
   _class = "service";
   key = toString ./nfs.nix;
-  imports = [(lib.modules.importApply ./client-options.nix top)];
+  imports = [top.self.modules.service.preset (lib.modules.importApply ./client-options.nix top)];
 
   options.idr.ceph-nfs = {
     client = mkOption {
@@ -121,6 +121,8 @@ in {
 
     process.argv = [node "await" client.static client.conf (lib.getExe' cfg.package "ganesha.nfsd") "-F" "-x" "-L" "STDERR" "-f" "${directory}/ganesha.conf" "-p" "/run/${state}/ganesha.pid"];
 
+    # Ganesha changes credentials to serve requests as the NFS client.
+    idr.preset.enable = lib.mkOverride 900 false;
     systemd.service = {
       description = "NFS server of ${unit} for Ceph";
       # Ganesha reads its configuration when it starts.

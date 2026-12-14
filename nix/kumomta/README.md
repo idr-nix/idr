@@ -115,7 +115,6 @@ in {
   config = lib.mkIf cfg.enable {
     system.services.billing = {config, ...}: {
       imports = [
-        top.inputs.idr.modules.service.mesh
         mail.module
       ];
       idr.mesh.id = id;

@@ -148,7 +148,7 @@ top: {
 in {
   _class = "service";
   key = toString ./service-module.nix;
-  imports = [top.self.modules.service.envoy-gateways];
+  imports = [top.self.modules.service.preset top.self.modules.service.envoy-gateways];
 
   options.idr.nix-daemon = {
     settings = mkOption {
@@ -335,6 +335,8 @@ in {
         };
       };
 
+      # The build sandbox needs user namespaces and privileged ID mapping wrappers.
+      idr.preset.enable = lib.mkOverride 900 false;
       systemd.service = {
         description = "Nix daemon ${unit}";
         requires = ["${unit}.socket"];

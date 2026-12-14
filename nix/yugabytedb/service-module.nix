@@ -69,14 +69,15 @@ top: {
   endpoints = "/run/${name}-endpoints.json";
   # The units of the node share one user and its state directory.
   common = {
-    DynamicUser = true;
+    MemoryDenyWriteExecute = false;
     User = user;
     StateDirectory = name;
     StateDirectoryMode = "0700";
-    UMask = "0077";
     LimitNOFILE = 1048576;
   };
   daemonService = {
+    # The preparation command uses sys net to verify the mesh address.
+    RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
     Type = "exec";
     SupplementaryGroups = lib.unique (map (secret: secret.group) flagSecrets);
     TimeoutStartSec = "15min";
@@ -221,6 +222,7 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
     top.self.modules.service.envoy-gateways
@@ -782,7 +784,6 @@ in {
           description = "YugabyteDB metrics of ${unit}";
           after = ["${unit}.service"];
           serviceConfig = {
-            DynamicUser = true;
             User = "yb-metrics-${builtins.substring 0 16 (digest unit)}";
             RuntimeDirectory = "${name}-metrics";
             ExecStart = "${node} metrics ${endpoints} ${metricsFile}";

@@ -86,6 +86,7 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
@@ -204,31 +205,12 @@ in {
         # Started once Alertmanager answers; failed once it has gone.
         Type = "exec";
         ExecStartPost = top.idr-lib.waitForHttp pkgs "Alertmanager" "${http}/-/ready";
-        DynamicUser = true;
         User = instance;
         StateDirectory = instance;
         StateDirectoryMode = "0700";
         WorkingDirectory = state;
-        UMask = "0077";
         SupplementaryGroups = lib.unique (map (secret: secret.group) secrets);
-        PrivateTmp = true;
-        PrivateDevices = true;
-        ProtectClock = true;
-        ProtectControlGroups = true;
-        ProtectHome = true;
-        ProtectHostname = true;
-        ProtectKernelLogs = true;
-        ProtectKernelModules = true;
-        ProtectKernelTunables = true;
-        ProtectProc = "invisible";
-        LockPersonality = true;
-        MemoryDenyWriteExecute = true;
         RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_UNIX"] ++ lib.optional cfg.replicas.enable "AF_NETLINK";
-        RestrictRealtime = true;
-        RestrictSUIDSGID = true;
-        SystemCallArchitectures = "native";
-        SystemCallErrorNumber = "EPERM";
-        SystemCallFilter = ["@system-service" "~@cpu-emulation" "~@debug" "~@keyring" "~@memlock" "~@obsolete" "~@privileged" "~@setuid"];
       };
     };
 

@@ -13,18 +13,33 @@
       modules = [
         ({config, ...}: {
           imports = builtins.attrValues {inherit (top.self.modules.nixos) mesh sops secrets systemd;};
+          system.stateVersion = "26.11";
           idr.mesh.etcd.main = {
             ipv6Prefix = "fd5a:1c3e:9b27";
             endpoint = "http://localhost:2379";
           };
+          system.services.plain = {
+            process.argv = ["/bin/true"];
+            services.nested = {
+              idr.mesh.id = "444444444444";
+              idr.preset.enable = false;
+            };
+          };
+          system.services.off = {
+            process.argv = ["/bin/true"];
+            idr.mesh = {
+              id = "555555555555";
+              enable = false;
+              units = ["worker"];
+            };
+          };
           system.services.first = {
-            imports = [top.self.modules.service.mesh];
             idr.mesh.id = "222222222222";
             idr.mesh.peers."333333333333" = {inherit psk;};
             process.argv = ["/bin/true"];
           };
           system.services.second = {
-            imports = [top.self.modules.service.mesh config.system.services.first.idr.mesh.peers."333333333333".module];
+            imports = [config.system.services.first.idr.mesh.peers."333333333333".module];
             idr.mesh.id = "333333333333";
             process.argv = ["/bin/true"];
           };
@@ -38,6 +53,7 @@
     key = "password";
   };
   given = machine source;
+  services = given.system.services;
   reverse = given.system.services.second.idr.mesh.peers;
   # A secret without its source is a file of the first service's machine alone.
   reference = machine {
@@ -47,6 +63,10 @@
     restartTarget = "psk.target";
   };
 in
-  lib.assertMsg (lib.attrNames reverse == ["222222222222"]) "The peer's module must declare the service as the peer's peer."
+  lib.assertMsg (lib.any (a: !a.assertion && lib.hasInfix "Mesh workloads require idr.mesh.enable" a.message) given.assertions) "A machine with mesh disabled must refuse active workloads."
+  && lib.assertMsg (!services.plain.idr.mesh.enable && !services.plain.idr.preset.enable && !(given.systemd.services.plain.serviceConfig ? Slice)) "An ordinary service must retain its defaults."
+  && lib.assertMsg (services.first.idr.preset.enable && services.plain.services.nested.idr.mesh.enable && !services.plain.services.nested.idr.preset.enable) "Mesh IDs activate nested workloads and permit preset overrides."
+  && lib.assertMsg (!services.off.idr.preset.enable && services.off.idr.network.units == [] && !(given.systemd.services ? off-worker)) "A disabled mesh must not change service placement or add helpers."
+  && lib.assertMsg (lib.attrNames reverse == ["222222222222"]) "The peer's module must declare the service as the peer's peer."
   && lib.assertMsg (reverse."222222222222".psk.source.key == "password" && failed given == []) "The peer's module must pass the service's PSK on."
   && lib.assertMsg (failed reference != []) "The peer's module must refuse a PSK that carries no source."

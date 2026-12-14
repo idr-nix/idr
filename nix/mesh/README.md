@@ -47,12 +47,15 @@ checks; WireGuard instances use the remaining ports.
 Give each cluster its own `ipv6Prefix`: `fd` and ten random hexadecimal digits, as
 three groups. Use the same prefix on all machines in the cluster.
 
-Add mesh settings to an existing modular service:
+Set `idr.mesh.id` on a modular service to give it a mesh workload. The
+machine's mesh module provides these options to nested services too.
+Set `idr.mesh.enable = false` on a service to keep its ID configured
+while running it outside the mesh.
+Mesh workloads enable the [service preset](../systemd/README.md#modular-service-preset)
+by default. Set `idr.preset.enable = false` on the service to opt out.
 
 ```nix
-system.services."222222222222" = {...}: {
-  imports = [inputs.idr.modules.service.mesh];
-
+system.services."222222222222" = {
   idr.mesh.id = "222222222222";
   idr.mesh.peers."333333333333".psk =
     config.idr.secrets."222222222222-333333333333-psk";
@@ -66,7 +69,6 @@ that this service has for it:
 ```nix
 system.services."333333333333" = {
   imports = [
-    inputs.idr.modules.service.mesh
     config.system.services."222222222222".idr.mesh.peers."333333333333".module
   ];
   idr.mesh.id = "333333333333";
@@ -94,10 +96,7 @@ identity, DNS and network access. Give the joining service its own credentials.
 ```nix
 {
   system.services = {
-    orders = {
-      imports = [inputs.idr.modules.service.mesh];
-      idr.mesh.id = "222222222222";
-    };
+    orders.idr.mesh.id = "222222222222";
     worker.idr.network.join = "orders";
   };
 }
@@ -464,7 +463,6 @@ in {
 
   config = lib.mkIf cfg.enable {
     system.services.orders = {
-      imports = [top.inputs.idr.modules.service.mesh];
       # ... process, mesh ID and peers
       idr.mesh.healthChecks.ready.http = {
         port = 8080;
@@ -548,7 +546,6 @@ top: {config, lib, ...}: let
   roleName = "orders-${(lib.importJSON ./meta.json).id}";
   cfg = config.idr.roles.${roleName};
   orders = {
-    imports = [top.inputs.idr.modules.service.mesh];
     # ... process, mesh ID, peers and health checks
     idr.mesh.rolling.enable = true;
   };
@@ -654,7 +651,6 @@ individually, as in [RabbitMQ](../rabbitmq/README.md#a-cluster).
 ```nix
 # In the role
 system.services.orders = {
-  imports = [top.inputs.idr.modules.service.mesh];
   idr.mesh = {
     id = "333333333333";
     instanceName.generate = true;

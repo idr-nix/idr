@@ -280,27 +280,11 @@ top: {
   declarationPath = config.configData."valkey.json".path;
 
   sandbox = {
-    DynamicUser = true;
     User = user;
     Group = user;
     SupplementaryGroups = groups;
     StateDirectory = stateDirectory;
     StateDirectoryMode = "0700";
-    PrivateTmp = true;
-    PrivateDevices = true;
-    ProtectClock = true;
-    ProtectControlGroups = true;
-    ProtectHome = true;
-    ProtectHostname = true;
-    ProtectKernelLogs = true;
-    ProtectKernelModules = true;
-    ProtectKernelTunables = true;
-    ProtectProc = "invisible";
-    LockPersonality = true;
-    RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_UNIX"];
-    RestrictRealtime = true;
-    SystemCallArchitectures = "native";
-    UMask = "0077";
     # Clients count against it.
     LimitNOFILE = lib.mkDefault 65536;
     Restart = "always";
@@ -324,6 +308,7 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
     top.self.modules.service.envoy-gateways

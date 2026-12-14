@@ -458,7 +458,7 @@ top: {
 in {
   _class = "service";
   key = toString ./service-module.nix;
-  imports = [top.self.modules.service.mesh top.self.modules.service.telemetry (lib.modules.importApply ./ingress.nix top) (lib.modules.importApply ./egress.nix top)];
+  imports = [top.self.modules.service.preset top.self.modules.service.mesh top.self.modules.service.telemetry (lib.modules.importApply ./ingress.nix top) (lib.modules.importApply ./egress.nix top)];
 
   options.idr.nix-grpc-store = import ./options.nix {
     inherit top lib packages;
@@ -661,6 +661,10 @@ in {
       process.argv = [launch config.configData."nix-grpc-store.json".source];
       notificationProtocol.systemd = true;
 
+      idr.slice.settings = {
+        CPUWeight = lib.mkDefault 1000;
+        MemoryMax = lib.mkDefault "2G";
+      };
       systemd.service = {
         description = "nix-grpc-daemon ${unit}";
         # The secrets are in place before any service starts, and the daemon
@@ -699,12 +703,10 @@ in {
           };
         serviceConfig =
           {
-            DynamicUser = true;
             User = instance;
             SupplementaryGroups = lib.unique (map (secret: secret.group) (lib.attrValues secrets)) ++ lib.optional (isolated && managed) nixDaemon.group;
             CacheDirectory = instance;
             CacheDirectoryMode = "0700";
-            UMask = "0077";
             WatchdogSec = 30;
             # Told to stop, the daemon takes no new builds and ends once those
             # that clients came for are published; niks3's client lives on
@@ -718,31 +720,10 @@ in {
             } $MAINPID";
             TimeoutStopSec = cfg.stopTimeout + 60;
             LimitNOFILE = lib.mkDefault 65536;
-            # Calls stay answered beside the builds, which the nix-daemon
-            # runs. The limit holds the daemon and what it starts, not them.
-            CPUWeight = lib.mkDefault 1000;
-            MemoryMax = lib.mkDefault "2G";
             ReadWritePaths = map toString cfg.sandbox.writePaths;
-            ProtectSystem = "strict";
-            ProtectHome = true;
-            PrivateTmp = true;
-            PrivateDevices = true;
-            ProtectClock = true;
-            ProtectControlGroups = true;
-            ProtectHostname = true;
-            ProtectKernelLogs = true;
-            ProtectKernelModules = true;
-            ProtectKernelTunables = true;
-            ProtectProc = "invisible";
-            LockPersonality = true;
-            RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_UNIX"];
-            RestrictRealtime = true;
-            RestrictSUIDSGID = true;
-            SystemCallArchitectures = "native";
           }
           // lib.optionalAttrs (listening.port < 1024 || (metrics != null && metrics.port < 1024)) {
             AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
-            CapabilityBoundingSet = ["CAP_NET_BIND_SERVICE"];
           };
       };
 

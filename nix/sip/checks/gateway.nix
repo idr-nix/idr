@@ -354,7 +354,7 @@ top: {lib, ...}: {
             alpha = {nodes, ...}: {
               virtualisation.memorySize = lib.mkForce 2048;
               virtualisation.cores = lib.mkForce 4;
-              networking.firewall.enable = false;
+              networking.firewall.trustedInterfaces = ["eth1"];
               # For phones that check the gateway's certificate; LiveKit, on the same
               # host, finds the client domains on the mesh.
               networking.hosts.${hosts.beta.address} = ["vault.example.test"];

@@ -281,6 +281,7 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
     (import ../mesh/complete-expansion.nix {
@@ -567,6 +568,9 @@ in {
     process.argv = [broker "start" (lib.getExe' cfg.package "kafka-server-start.sh") configFile runtime agent logging];
     systemd.service.serviceConfig = {
       Type = "exec";
+      # The preparation command reads the mesh address with iproute2.
+      RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
+      MemoryDenyWriteExecute = false;
       ExecStartPre =
         lib.optionals (bootstrap != null) [
           "${broker} reserve ${parameters}"
@@ -574,16 +578,12 @@ in {
         ]
         ++ ["${broker} prepare ${parameters} ${verified}"];
       LoadCredential = map (secret: "${credentialName secret}:${toString secret.path}") secrets;
-      DynamicUser = true;
-      PrivateTmp = true;
-      ProtectHome = true;
       StateDirectory = instance;
       StateDirectoryMode = "0700";
       # The mode applies to the mesh's readiness directory as well, which its
       # agent must read. UMask keeps Kafka's own runtime files private.
       RuntimeDirectory = [instance];
       WorkingDirectory = state;
-      UMask = "0077";
       TimeoutStartSec = "infinity";
       TimeoutStopSec = "2min";
     };
@@ -594,12 +594,9 @@ in {
       after = ["${unit}.service"];
       serviceConfig = {
         Type = "exec";
+        MemoryDenyWriteExecute = false;
         ExecStart = lib.escapeShellArgs [java "-Xmx96m" "-Dlog4j2.configurationFile=${accessLogging}" "-cp" "${jar}:${cfg.package}/libs/*" "idr.kafka.Access" "run" accessParameters];
-        DynamicUser = true;
-        PrivateTmp = true;
-        ProtectHome = true;
         RuntimeDirectory = "${instance}-access";
-        UMask = "0077";
       };
     };
   };

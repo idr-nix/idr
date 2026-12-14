@@ -30,32 +30,15 @@ in {
   argv = [tempo "-config.file=${configFile}"];
   serviceConfig = {
     Type = "exec";
-    DynamicUser = true;
     User = instance;
     StateDirectory = instance;
     StateDirectoryMode = "0700";
     WorkingDirectory = "/var/lib/${instance}";
     RuntimeDirectory = runtimeName;
-    UMask = "0077";
     LoadCredential = settingsFile.credentials;
     ExecStartPre = [(settingsFile.render configFile)] ++ lib.optional meshAddress "${configureAddress} ${ip} ${configFile}";
-    PrivateTmp = true;
-    PrivateDevices = true;
-    ProtectClock = true;
-    ProtectControlGroups = true;
-    ProtectHome = true;
-    ProtectHostname = true;
-    ProtectKernelLogs = true;
-    ProtectKernelModules = true;
-    ProtectKernelTunables = true;
-    ProtectProc = "invisible";
-    LockPersonality = true;
     # Tempo's JSON library generates executable code on CPUs with AVX2.
+    MemoryDenyWriteExecute = false;
     RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_NETLINK" "AF_UNIX"];
-    RestrictRealtime = true;
-    RestrictSUIDSGID = true;
-    SystemCallArchitectures = "native";
-    SystemCallErrorNumber = "EPERM";
-    SystemCallFilter = ["@system-service" "~@cpu-emulation" "~@debug" "~@keyring" "~@memlock" "~@obsolete" "~@privileged" "~@setuid"];
   };
 }

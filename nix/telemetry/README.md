@@ -28,7 +28,6 @@ in {
 
   config = lib.mkIf cfg.enable {
     system.services.orders = {config, ...}: {
-      imports = [top.inputs.idr.modules.service.mesh];
       # ... process, mesh ID and peers
       idr.telemetry = {
         labels.team = "shop";

@@ -83,7 +83,6 @@ in {
       valkey = config.idr.valkey-client.shop;
     in {
       imports = [
-        top.inputs.idr.modules.service.mesh
         orders.idr.valkey.clients.shop.module
       ];
       idr.mesh.id = id;

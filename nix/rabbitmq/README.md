@@ -96,7 +96,6 @@ in {
       amqp = config.idr.rabbitmq-client.orders;
     in {
       imports = [
-        top.inputs.idr.modules.service.mesh
         broker.idr.rabbitmq.clients.orders.module
       ];
       idr.mesh.id = id;

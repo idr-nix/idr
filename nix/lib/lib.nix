@@ -1216,7 +1216,7 @@ in
     # Example
 
     ```nix
-    idr-lib.concatMapServices (unit: service: lib.optional (service.idr or {} ? mesh) unit) config.system.services
+    idr-lib.concatMapServices (unit: service: lib.optional service.idr.mesh.enable unit) config.system.services
     ```
     */
     concatMapServices = f: let

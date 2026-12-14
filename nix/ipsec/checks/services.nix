@@ -240,11 +240,8 @@ top: {lib, ...}: {
                   serviceConfig = {
                     DynamicUser = true;
                     WorkingDirectory = "/tmp";
-                    ExecStartPre = guestPkgs.writeShellScript "wait-for-voice-address" ''
-                      until ${guestPkgs.iproute2}/bin/ip -6 -o addr show dev idr-mesh scope global | ${guestPkgs.gnugrep}/bin/grep -q ' inet6 '; do
-                        ${guestPkgs.coreutils}/bin/sleep 0.25
-                      done
-                    '';
+                    RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
+                    ExecStartPre = import ../../sip/checks/mesh-address.nix {pkgs = guestPkgs;};
                   };
                 };
               };

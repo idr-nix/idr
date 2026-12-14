@@ -322,6 +322,7 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
     top.self.modules.service.envoy-gateways
@@ -526,6 +527,9 @@ in {
       prometheus_export.exemplar_filter = "always_off";
     };
 
+    # Both profilers need host process and kernel visibility.
+    idr.preset.units.ebpf.enable = false;
+    idr.preset.units.beyla.enable = false;
     idr.telemetry.collector.enable = true;
     idr.telemetry.alerts.idr-alloy.rules = lib.mapAttrsRecursive (_: lib.mkDefault) alerts;
 
@@ -552,7 +556,7 @@ in {
 
     services = lib.mapAttrs' (cluster: shared:
       lib.nameValuePair "link-${cluster}" {
-        imports = [top.self.modules.service.mesh];
+        imports = [top.self.modules.service.preset top.self.modules.service.mesh];
         idr.mesh = {
           id = linkId cluster;
           etcd = cluster;
@@ -569,23 +573,8 @@ in {
         systemd.service = {
           description = "Link of the telemetry collector ${unit} to the mesh cluster ${cluster}";
           serviceConfig = {
-            DynamicUser = true;
-            PrivateDevices = true;
-            ProtectHome = true;
-            ProtectProc = "invisible";
             ProcSubset = "pid";
-            ProtectClock = true;
-            ProtectControlGroups = true;
-            ProtectHostname = true;
-            ProtectKernelLogs = true;
-            ProtectKernelModules = true;
-            ProtectKernelTunables = true;
-            LockPersonality = true;
-            MemoryDenyWriteExecute = true;
             RestrictAddressFamilies = "none";
-            RestrictRealtime = true;
-            SystemCallArchitectures = "native";
-            SystemCallErrorNumber = "EPERM";
             SystemCallFilter = ["@system-service" "~@privileged" "~@resources"];
           };
         };
@@ -718,11 +707,9 @@ in {
       restartTriggers = lib.attrNames (lib.filterAttrs (_: peer: peer.trust != []) config.idr.mesh.peers) ++ lib.optional typed "honor_metadata";
       serviceConfig = {
         Type = "exec";
-        DynamicUser = true;
         User = instance;
         StateDirectory = instance;
         StateDirectoryMode = "0700";
-        UMask = "0077";
         SupplementaryGroups = lib.unique (["systemd-journal"] ++ lib.optional config.idr.telemetry.collecting "idr-telemetry" ++ map (secret: secret.group) secrets);
         ExecStartPre =
           ["${pkgs.writers.writeNu "idr-alloy-prune" (builtins.readFile ./prune.nu)} ${storage} ${config.configData."components.json".path}"]
@@ -739,26 +726,13 @@ in {
         # The write-ahead log of metrics takes up to 60 s to give up on a
         # sink that is down.
         TimeoutStopSec = "90s";
-        # No ProtectProc or ProtectHome: the machine's node metrics read the
+        # The machine's node metrics read the
         # mount table of PID 1 (Alloy's own lists every filesystem as
         # read-only) and measure each mount point from here, /home through
         # the read-only view that DynamicUser implies.
-        PrivateTmp = true;
-        PrivateDevices = true;
-        ProtectClock = true;
+        ProtectHome = "read-only";
+        ProtectProc = "default";
         ProtectControlGroups = true;
-        ProtectHostname = true;
-        ProtectKernelLogs = true;
-        ProtectKernelModules = true;
-        ProtectKernelTunables = true;
-        LockPersonality = true;
-        MemoryDenyWriteExecute = true;
-        RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_UNIX"];
-        RestrictRealtime = true;
-        RestrictSUIDSGID = true;
-        SystemCallArchitectures = "native";
-        SystemCallErrorNumber = "EPERM";
-        SystemCallFilter = ["@system-service" "~@cpu-emulation" "~@debug" "~@keyring" "~@memlock" "~@obsolete" "~@privileged" "~@setuid"];
       };
     };
   };

@@ -46,6 +46,7 @@ in {
   _class = "service";
   key = toString ./host-service.nix;
   imports = [
+    top.self.modules.service.preset
     member.serviceOptions
     (member.service {
       inherit owned;
@@ -96,7 +97,6 @@ in {
       ];
       serviceConfig = {
         AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
-        CapabilityBoundingSet = ["CAP_NET_BIND_SERVICE"];
       };
     };
   };

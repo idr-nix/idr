@@ -97,22 +97,24 @@
         ++ map (d: storage.dataSource d.dataDir) directories
         ++ lib.concatMap (dir: [dir.host dir.public]) (storage.stateDirectories definition)
         ++ storage.runtimeDirectories definition;
-      identity = {
-        inherit (cfg) triggers;
-        inherit processes;
-        checked = cfg.check != [];
-        network = network unit;
-        state = settings.StateDirectory or [];
-        runtime = settings.RuntimeDirectory or [];
-        data =
-          map (d: {
-            inherit (d) dataDir stateDirectory;
-            inherit (d.deps) units mounts;
-          })
-          directories;
-        filesystems = lib.filterAttrs (path: _: lib.any (storage.within path) paths) storage.backing;
-        views = lib.mapAttrs (_: m: removeAttrs m ["working" "onChange"]) mounts;
-      };
+      identity =
+        lib.optionalAttrs (settings ? Slice) {inherit (settings) Slice;}
+        // {
+          inherit (cfg) triggers;
+          inherit processes;
+          checked = cfg.check != [];
+          network = network unit;
+          state = settings.StateDirectory or [];
+          runtime = settings.RuntimeDirectory or [];
+          data =
+            map (d: {
+              inherit (d) dataDir stateDirectory;
+              inherit (d.deps) units mounts;
+            })
+            directories;
+          filesystems = lib.filterAttrs (path: _: lib.any (storage.within path) paths) storage.backing;
+          views = lib.mapAttrs (_: m: removeAttrs m ["working" "onChange"]) mounts;
+        };
     in {
       inherit unit processes;
       exists = lib.elem helper helpers;

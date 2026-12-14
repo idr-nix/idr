@@ -737,7 +737,6 @@ top: {
     serviceConfig =
       {
         ExecStart = "${node} daemon ${directory}/node.json ${daemon.kind} ${daemon.id} ${generation daemon} ${lib.getExe' cfg.package exe}";
-        DynamicUser = true;
         User = runtime;
         StateDirectory = runtime;
         StateDirectoryMode = "0750";
@@ -746,6 +745,8 @@ top: {
         SupplementaryGroups = map (key: key.group) keyrings ++ lib.optional (daemon.kind == "osd") "disk" ++ lib.optionals (reaches daemon) (map (site: config.idr.secrets."peer-${site}".group) (lib.attrNames cfg.peers));
         LimitNOFILE = 1048576;
         LimitNPROC = 1048576;
+        UMask = "0022";
+        SystemCallFilter = ["@system-service"];
         TasksMax = "infinity";
         RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
         Restart = "always";
@@ -759,10 +760,10 @@ top: {
       // lib.optionalAttrs (daemon.kind == "osd") {
         # BlueStore asks for the device's properties.
         PrivateDevices = false;
+        ProtectKernelTunables = false;
         # Of the machine's devices, the OSD reaches its own alone. A sealed
         # OSD's volume is a device of the device mapper, which root makes
         # when the unit starts.
-        DevicePolicy = "closed";
         DeviceAllow =
           map (path: "${path} rw") (lib.filter (path: path != null) [daemon.options.device daemon.options.db daemon.options.wal])
           ++ lib.optionals (sealed daemon) ["/dev/mapper/control rw" "block-device-mapper rw"];
@@ -785,6 +786,7 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${runtime}";};})
@@ -2193,10 +2195,10 @@ in {
         StateDirectory = lib.mkIf autoControl runtime;
         StateDirectoryMode = lib.mkIf autoControl "0750";
         ExecStartPre = lib.optional autoControl "+${node} place ${directory}/node.json ${unit}";
-        DynamicUser = true;
         User = runtime;
         RuntimeDirectory = runtime;
         RuntimeDirectoryMode = "0755";
+        UMask = "0022";
         RestrictAddressFamilies = ["AF_UNIX" "AF_NETLINK"];
         Restart = "always";
         RestartSec = 2;
@@ -2209,6 +2211,7 @@ in {
       # whose key was replaced waits for the cluster to take it.
       // lib.optionalAttrs hasMons {apply = map (secret: secret.restartTarget) applied;};
 
+    idr.preset.units.roll.enable = false;
     systemd.services =
       lib.listToAttrs (map (daemon: lib.nameValuePair daemon.unit (daemonUnit daemon)) local)
       // lib.mapAttrs' (site: _:
@@ -2216,10 +2219,10 @@ in {
           description = "ceph.conf of the Ceph cluster ${site} for ${unit}";
           serviceConfig = {
             ExecStart = "${node} run ${directory}/peer-${site}.json";
-            DynamicUser = true;
             User = runtime;
             RuntimeDirectory = peerRuntime site;
             RuntimeDirectoryMode = "0755";
+            UMask = "0022";
             RestrictAddressFamilies = ["AF_UNIX" "AF_NETLINK"];
             Restart = "always";
             RestartSec = 2;
@@ -2258,7 +2261,6 @@ in {
           environment.CEPH_ARGS = "-c /run/${runtime}/ceph.conf --keyring ${keyring.path}";
           serviceConfig = {
             ExecStart = "${lib.getExe' cfg.package "ceph-crash"} --path ${state}/crash --name client.crash";
-            DynamicUser = true;
             User = runtime;
             StateDirectory = runtime;
             StateDirectoryMode = "0750";
@@ -2279,7 +2281,6 @@ in {
           restartTriggers = [config.configData."cluster.json".text];
           serviceConfig = {
             ExecStart = "${apply} ${directory}/cluster.json";
-            DynamicUser = true;
             User = runtime;
             RuntimeDirectory = "${runtime}-apply";
             StateDirectory = runtime;

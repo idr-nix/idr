@@ -645,7 +645,6 @@ in {
     system.services.app = {
       imports = [
         # ... application imports
-        top.inputs.idr.modules.service.mesh
         top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph.clients.app.module
       ];
       idr.mesh.id = "a1a1a1a1a1a1";
@@ -818,7 +817,6 @@ data directly at the mount point.
 # nix/role/app/nixos-module.nix
 system.services.one = {
   imports = [
-    top.inputs.idr.modules.service.mesh
     top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph.clients.one.module
   ];
   # ... tenant service's mesh ID and application settings
@@ -949,7 +947,6 @@ in {
   config = lib.mkIf cfg.enable {
     system.services.s3 = {config, ...}: {
       imports = [
-        top.inputs.idr.modules.service.mesh
         top.inputs.idr.modules.service.ceph-rgw
         top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph.clients.rgw-a.module
       ];
@@ -1159,7 +1156,6 @@ in {
   config = lib.mkIf cfg.enable {
     system.services.nfs = {
       imports = [
-        top.inputs.idr.modules.service.mesh
         top.inputs.idr.modules.service.ceph-nfs
         top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph.clients.nfs-a.module
       ];

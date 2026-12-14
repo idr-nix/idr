@@ -46,7 +46,7 @@ top: {
 in {
   _class = "service";
   key = toString ./service-module.nix;
-  imports = [top.self.modules.service.mesh];
+  imports = [top.self.modules.service.preset top.self.modules.service.mesh];
   options.idr.ldap = {
     passwordVolume = mkOption {
       default = null;
@@ -159,12 +159,12 @@ in {
     systemd.service = {
       description = "OpenLDAP directory ${cfg.domain}";
       serviceConfig = {
+        ReadWritePaths = lib.optional persistent volume.mount;
         DynamicUser = !persistent;
         User = lib.mkIf persistent volume.user;
         RuntimeDirectory = runtime;
         RuntimeDirectoryMode = "0700";
         WorkingDirectory = "/run/${runtime}";
-        UMask = "0077";
         LoadCredential = lib.mapAttrsToList (name: s: "${name}:${toString s.path}") secrets;
         ExecStartPre = lib.mkAfter (lib.optionals persistent [
           "+${pkgs.util-linux}/bin/mountpoint -q ${volume.mount}"
@@ -179,7 +179,6 @@ in {
           else "notify";
         NotifyAccess = lib.mkIf (!persistent) "all";
         AmbientCapabilities = lib.optional (cfg.port < 1024) "CAP_NET_BIND_SERVICE";
-        CapabilityBoundingSet = lib.optional (cfg.port < 1024) "CAP_NET_BIND_SERVICE";
         Restart = "on-failure";
         RestartSec = "5s";
       };

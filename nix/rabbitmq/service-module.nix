@@ -245,6 +245,7 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
     top.self.modules.service.envoy-gateways
@@ -732,7 +733,7 @@ in {
       serviceConfig = {
         Type = "notify";
         NotifyAccess = "all";
-        DynamicUser = true;
+        MemoryDenyWriteExecute = false;
         User = user;
         StateDirectory = unit;
         StateDirectoryMode = "0700";
@@ -741,7 +742,6 @@ in {
         # readiness directory too, which the mesh's agent reads; UMask keeps
         # the cookie to the broker.
         RuntimeDirectory = unit;
-        UMask = "0077";
         SupplementaryGroups = [cookies.group declared.group];
         LoadCredential = lib.mapAttrsToList (key: secret: "${credentialOf key}:${secret.path}") settingSecrets;
         EnvironmentFile = "-${nodeFile}";
@@ -784,9 +784,8 @@ in {
         # would otherwise find it reset and pass.
         Restart = "on-failure";
         RestartSec = "30s";
-        DynamicUser = true;
+        MemoryDenyWriteExecute = false;
         User = user;
-        UMask = "0077";
         EnvironmentFile = nodeFile;
         ExecStart = "${apply} ${declared.path} ${./reconcile.erl} ${config.configData."rabbitmq-cli.json".path}";
         TimeoutStartSec = "10min";

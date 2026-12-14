@@ -33,6 +33,15 @@
   meshPaths = import ../mesh/paths.nix {inherit lib;};
   identity = meshPaths.nameFile unit mesh.instanceName (config.idr.dataDirs.default.path or null);
   hostRuntime = "${runtime}-host";
+  raw = lib.attrNames (lib.filterAttrs (_: image: image.mount == null) own.rbd.maps);
+  rawPaths = map (spec: "/run/${hostRuntime}/rbd/${spec}") raw;
+  deviceAllow =
+    map (spec: "/dev/${hostRuntime}/${spec} ${
+      if lib.hasInfix "@" spec
+      then "r"
+      else "rw"
+    }")
+    raw;
   attached = "/run/${hostRuntime}/attach.json";
   paths = map (path: lib.removeSuffix "/" (toString path)) (lib.mapAttrsToList (_: map': map'.mount.path) (lib.filterAttrs (_: map': map'.mount != null) own.rbd.maps) ++ lib.attrNames own.mounts);
   attachData = {
@@ -221,6 +230,7 @@ in {
       inherit static;
       generation = builtins.hashString "sha256" (builtins.toJSON settings);
       rbd.directory = "/run/${hostRuntime}/rbd";
+      rbd.deviceAllow = deviceAllow;
     };
 
     idr.mesh = {
@@ -292,16 +302,19 @@ in {
       };
       serviceConfig = {
         SupplementaryGroups = map (secret: secret.group) read ++ [keyring.group];
+        BindPaths = lib.mkIf (raw != []) rawPaths;
+        DeviceAllow = lib.mkIf (raw != []) deviceAllow;
         # The service starts with its mounts, or again later.
         ExecStartPre =
           # Once ceph.conf is there, with what the configuration sets in it.
           ["${node} wait ${static} /run/${runtime}/ceph.conf"]
           ++ lib.optional attaches "${lib.getExe' pkgs.coreutils "test"} -e /run/${hostRuntime}/attached"
           ++ map (path: "${lib.getExe' pkgs.util-linux "mountpoint"} --quiet ${path}") paths
-          ++ map (spec: "${lib.getExe' pkgs.coreutils "test"} -b /run/${hostRuntime}/rbd/${spec}") (lib.attrNames own.rbd.maps);
+          ++ map (path: "${lib.getExe' pkgs.coreutils "test"} -b ${path}") rawPaths;
       };
     };
 
+    idr.preset.units."ceph-${name}-attach".enable = false;
     systemd.services =
       {
         "ceph-${name}" = {
@@ -312,6 +325,7 @@ in {
             {
               ExecStart = "${node} run ${directory}/${file}";
               DynamicUser = true;
+              UMask = "0022";
               RuntimeDirectory = runtime;
               RuntimeDirectoryMode = "0755";
               RestrictAddressFamilies = ["AF_UNIX" "AF_NETLINK"];

@@ -801,7 +801,6 @@ top: {
               after = ["${unit}-rtpengine.service"];
               wantedBy = ["${unit}-rtpengine.service"];
               serviceConfig = {
-                DynamicUser = true;
                 User = unit;
                 StateDirectory = stateDirectory;
                 # It reads rtpengine's spool as one of its group.
@@ -831,11 +830,9 @@ top: {
               serviceConfig = {
                 ExecStart = "${lib.getExe records} capture ${cfg.captures.directory} ${toString cfg.captures.rotation} ${toString cfg.mediaPorts.from} ${toString cfg.mediaPorts.to}";
                 NetworkNamespacePath = "/run/idr-mesh-netns/${unit}/namespace";
-                DynamicUser = true;
                 User = unit;
                 StateDirectory = stateDirectory;
                 AmbientCapabilities = ["CAP_NET_RAW"];
-                CapabilityBoundingSet = ["CAP_NET_RAW"];
                 RestrictAddressFamilies = ["AF_UNIX" "AF_NETLINK" "AF_PACKET" "AF_INET" "AF_INET6"];
                 Restart = "always";
                 RestartSec = 2;
@@ -872,7 +869,6 @@ top: {
               # could read the credentials of a running upload.
               serviceConfig = {
                 Type = "oneshot";
-                DynamicUser = true;
                 User = unit;
                 StateDirectory = stateDirectory;
                 LoadCredential = lib.mapAttrsToList (variable: secret: "${variable}:${secret.path}") secrets;
@@ -1110,7 +1106,7 @@ top: {
 in {
   _class = "service";
   key = toString ./gateway.nix;
-  imports = [top.self.modules.service.mesh top.self.modules.service.telemetry recordUnits (lib.modules.importApply ./recovery.nix top)];
+  imports = [top.self.modules.service.preset top.self.modules.service.mesh top.self.modules.service.telemetry recordUnits (lib.modules.importApply ./recovery.nix top)];
 
   options.idr.sip.gateway = {
     ipsecRules = mkOption {
@@ -1683,15 +1679,15 @@ in {
       # would hold up the other calls' messages behind them.
       environment.RES_OPTIONS = "timeout:1 attempts:1";
       serviceConfig = {
-        DynamicUser = true;
         RuntimeDirectory = runtimeDirectory;
         RuntimeDirectoryMode = "0700";
         StateDirectory = stateDirectory;
         ExecStartPre = [copySecrets];
         ExecReload = [copySecrets "${supervisor} reload ${directory}"];
         ExecStop = "${supervisor} stop ${directory}";
+        # Kamailio calls chown on its PID file as it daemonizes.
+        SystemCallFilter = (import ../systemd/service-syscalls.nix) ++ ["@chown"];
         AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
-        CapabilityBoundingSet = ["CAP_NET_BIND_SERVICE"];
         RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
         LimitNOFILE = 65536;
         # Also when the supervisor exits to see leases that appeared after
@@ -1703,6 +1699,7 @@ in {
 
     # Root in the gateway's network namespace, outside the workload: sends new
     # traffic to the Kamailio generation that the supervisor names.
+    idr.preset.units.switch.enable = false;
     systemd.services.switch = {
       description = "Kamailio generation switch of the SIP gateway ${unit}";
       requires = ["idr-mesh-netns@${unit}.service"];
@@ -1735,7 +1732,6 @@ in {
       wants = ["${unit}-valkey.service"];
       after = ["${unit}-valkey.service"];
       serviceConfig = {
-        DynamicUser = true;
         ExecStart = "${rtpengineLauncher} run ${directory} ${lib.getExe cfg.packages.rtpengine}";
         ExecReload = "${rtpengineLauncher} reload ${directory} ${lib.getExe cfg.packages.rtpengine}";
         ExecStop = "${rtpengineLauncher} stop";
@@ -1759,7 +1755,6 @@ in {
       description = "Valkey of the SIP gateway ${unit}";
       stopIfChanged = false;
       serviceConfig = {
-        DynamicUser = true;
         ExecStart = "${lib.getExe' cfg.packages.valkey "redis-server"} --bind 127.0.0.1 --port 6379 --protected-mode yes --save '' --notify-keyspace-events KEA --shutdown-on-sigterm save --appendonly no --dir /run/${runtimeDirectory}-valkey --dbfilename calls.rdb";
         # The snapshot of a clean stop goes once Valkey has loaded it: after a
         # crash, Valkey starts empty, not from an older snapshot, which would
@@ -1770,7 +1765,6 @@ in {
         TimeoutStartSec = 120;
         RuntimeDirectory = "${runtimeDirectory}-valkey";
         RuntimeDirectoryPreserve = "restart";
-        RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6"];
         Restart = "always";
         RestartSec = 2;
       };

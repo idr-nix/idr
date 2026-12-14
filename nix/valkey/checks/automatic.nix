@@ -32,6 +32,10 @@ top: {lib, ...}: {
         ${valkeyFixture.script}
         start_all()
         alpha.wait_for_unit("idr-etcd-rbac-main.service")
+        # Stop the namespace to withdraw registration. Stopping only the
+        # server keeps the member registered for an ordinary restart.
+        for m in [alpha, beta, gamma]:
+            m.succeed("systemctl stop idr-mesh-netns@extra.service")
         initial = [(m, unit) for m in [alpha, beta, gamma] for unit in ["first", "second"]]
 
         def start(machine, unit):
@@ -68,7 +72,7 @@ top: {lib, ...}: {
             for i, row in rows.items():
                 if i not in owners:
                     assert row[3] in owners and nodes[i][0] != nodes[row[3]][0], rows
-            alpha.succeed("idr-valkey-cli first --cluster check ${id}.mesh:6379")
+            alpha.wait_until_succeeds("idr-valkey-cli first --cluster check ${id}.mesh:6379", timeout=30)
 
         with subtest("a new shard receives an equal share once its replica is ready"):
             import binascii
@@ -80,7 +84,7 @@ top: {lib, ...}: {
             # count as the second member of the next pair.
             start(gamma, "extra")
             alpha.wait_until_succeeds(f"jq -e '.value.layout.pending | length == 1' {pending_file}", timeout=60)
-            gamma.succeed("systemctl stop extra.service")
+            gamma.succeed("systemctl stop idr-mesh-netns@extra.service")
             for m in [alpha, beta]:
                 m.wait_until_succeeds(in_app(m, "jq -e '.members | length == 5' /run/idr-mesh/peers/${id}.json", "first"), timeout=60)
             start(alpha, "extra")
@@ -100,7 +104,7 @@ top: {lib, ...}: {
             assert sorted(map(slots, rows.values())) == [0]*4 + [4096]*4, rows
             target = next(i for i in pair if rows[i][8:])
             assert admin(pair[target], f"GET {key}", "extra") == "kept"
-            alpha.succeed("idr-valkey-cli first --cluster check ${id}.mesh:6379")
+            alpha.wait_until_succeeds("idr-valkey-cli first --cluster check ${id}.mesh:6379", timeout=30)
 
             # An operator moving a slot away must not trigger a refill.
             assert admin(pair[target], f"CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE {donor}", "extra") == "OK"
@@ -111,7 +115,7 @@ top: {lib, ...}: {
             m, unit = nodes[replica]
             mesh_id = f"/var/lib/idr-mesh-agent/{unit}/instance-id"
             before = m.succeed(f"cat {mesh_id}")
-            m.succeed(f"systemctl stop {unit}.service")
+            m.succeed(f"systemctl stop idr-mesh-netns@{unit}.service")
             m.wait_until_fails(f"test -e /run/idr-mesh-agent/registered/{unit}", timeout=60)
             m.succeed(f"rm {mesh_id}", f"systemctl start --no-block {unit}.service")
             m.wait_until_succeeds(f"test -e {mesh_id} && systemctl is-active {unit}.service", timeout=90)

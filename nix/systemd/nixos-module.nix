@@ -12,6 +12,7 @@ in {
   imports = map (path: lib.modules.importApply path top) [
     ./providers.nix
     ./modular-units.nix
+    ./preset.nix
     ./data-directories.nix
     ./shared-mounts.nix
   ];

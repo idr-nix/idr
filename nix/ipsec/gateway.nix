@@ -123,7 +123,7 @@ top: {
 in {
   _class = "service";
   key = toString ./gateway.nix;
-  imports = [top.self.modules.service.mesh routing];
+  imports = [top.self.modules.service.preset top.self.modules.service.mesh routing];
 
   options.idr.ipsec = {
     enable = mkOption {
@@ -210,7 +210,7 @@ in {
     # The main unit owns the normal mesh workload lifecycle. Only its
     # dedicated network helpers need privileges in either namespace.
     process.argv = ["${pkgs.coreutils}/bin/sleep" "infinity"];
-    systemd.service.serviceConfig.DynamicUser = true;
+
     idr.secrets-used = lib.attrValues sources;
     idr.ipsec = {
       credentials = lib.mapAttrs (_: ref: toString ref.path) references;

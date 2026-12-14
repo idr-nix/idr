@@ -109,6 +109,7 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
     top.self.modules.service.envoy-gateways
@@ -221,7 +222,6 @@ in {
       (builtins.toJSON (marked (cfg.settings.metricsAddress or null)))
     ];
     systemd.service.serviceConfig = {
-      DynamicUser = true;
       User = instance;
       Group = instance;
       SupplementaryGroups = lib.unique (map (secret: secret.group) ([configFile] ++ secrets));
@@ -240,7 +240,6 @@ in {
       description = "Reloads of ${unit} for its disabled provisioners";
       serviceConfig = {
         ExecStart = "${retry} ${toString cfg.port} ${unit}.service";
-        DynamicUser = true;
         User = instance;
         Group = instance;
         Restart = "always";

@@ -304,7 +304,14 @@ top: {lib, ...}: {
               mesh_ready(2)
               produce(brokers["beta"], "while-stopped")
               messages = ["before-stop", "while-stopped"]
-              alpha.succeed("find /var/lib/kafka-test/data -mindepth 1 -delete", "rm /var/lib/idr-mesh-agent/kafka/instance-id")
+              # The agent retains the registration across broker stops.
+              alpha.succeed("find /var/lib/kafka-test/data -mindepth 1 -delete",
+                            "systemctl stop idr-mesh-agent",
+                            "rm /var/lib/idr-mesh-agent/kafka/instance-id",
+                            "systemctl start idr-mesh-agent")
+              # Finish address reassignment before starting the broker. The mesh
+              # restarts an active broker when its advertised address changes.
+              wait_registered(alpha, "kafka")
               alpha.succeed("systemctl start --no-block kafka.service")
               # Read while alpha starts without its data.
               consume(brokers["gamma"], messages)

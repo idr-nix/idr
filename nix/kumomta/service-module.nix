@@ -228,7 +228,7 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   # The client's options too, for the option reference.
-  imports = [top.self.modules.service.mesh top.self.modules.service.telemetry clientOptions];
+  imports = [top.self.modules.service.preset top.self.modules.service.mesh top.self.modules.service.telemetry clientOptions];
 
   options.idr.kumomta = {
     package = mkOption {
@@ -580,12 +580,11 @@ in {
       ];
       serviceConfig = {
         Type = "exec";
-        DynamicUser = true;
+        MemoryDenyWriteExecute = false;
         User = instance;
         StateDirectory = instance;
         StateDirectoryMode = "0700";
         RuntimeDirectory = [instance];
-        UMask = "0077";
         SupplementaryGroups = groups;
         ExecStartPre = "${lib.getExe' pkgs.coreutils "cp"} --force ${config.configData."idr.json".path} ${pinned}";
         # A reload before kumod listens leaves the new epoch to its config
@@ -597,24 +596,13 @@ in {
           "-${lib.getExe pkgs.curl} --fail --silent --show-error --max-time 10 --request POST http://[::1]:${toString adminPort}/api/admin/bump-config-epoch"
         ];
         AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
-        CapabilityBoundingSet = ["CAP_NET_BIND_SERVICE"];
         LimitNOFILE = 65536;
         Restart = "always";
         RestartSec = 2;
         # kumod finishes its sessions and saves what it holds, as upstream's
         # unit allows.
         TimeoutStopSec = 300;
-        PrivateTmp = true;
-        ProtectHome = true;
-        ProtectClock = true;
-        ProtectKernelTunables = true;
-        ProtectKernelModules = true;
-        ProtectKernelLogs = true;
-        ProtectControlGroups = true;
         RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
-        RestrictRealtime = true;
-        LockPersonality = true;
-        SystemCallArchitectures = "native";
       };
     };
 
@@ -627,15 +615,12 @@ in {
             LUA_PATH = luaPath;
           };
           serviceConfig = {
+            MemoryDenyWriteExecute = false;
             ExecStart = "${lib.getExe' cfg.package "tsa-daemon"} --policy ${./policy}/tsa.lua";
-            DynamicUser = true;
             StateDirectory = "${instance}-tsa";
             StateDirectoryMode = "0700";
             Restart = "always";
             RestartSec = 2;
-            PrivateTmp = true;
-            ProtectHome = true;
-            RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6"];
           };
         };
       }
@@ -646,12 +631,10 @@ in {
             Type = "oneshot";
             ExecStart = "${retention} /var/lib/${instance}/logs ${toString cfg.logRetentionDays}";
             # kumod's user, with its state directory.
-            DynamicUser = true;
             User = instance;
             StateDirectory = instance;
             StateDirectoryMode = "0700";
             PrivateNetwork = true;
-            ProtectHome = true;
           };
         };
       };

@@ -110,7 +110,6 @@ in {
   config = lib.mkIf cfg.enable {
     system.services.shop = {config, ...}: {
       imports = [
-        top.inputs.idr.modules.service.mesh
         shopDb.idr.postgresql.clients.shop.module
       ];
       idr.mesh.id = id;

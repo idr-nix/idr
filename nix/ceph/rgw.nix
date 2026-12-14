@@ -51,7 +51,7 @@ top: {
 in {
   _class = "service";
   key = toString ./rgw.nix;
-  imports = [(lib.modules.importApply ./client-options.nix top)];
+  imports = [top.self.modules.service.preset (lib.modules.importApply ./client-options.nix top)];
 
   options.idr.ceph-rgw = {
     client = mkOption {
@@ -128,12 +128,10 @@ in {
       restartTriggers = [client.generation];
       serviceConfig =
         {
-          DynamicUser = true;
           RuntimeDirectory = runtime;
           LimitNOFILE = 1048576;
           TasksMax = "infinity";
           AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
-          CapabilityBoundingSet = ["CAP_NET_BIND_SERVICE"];
           RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
           Restart = "always";
           RestartSec = 5;

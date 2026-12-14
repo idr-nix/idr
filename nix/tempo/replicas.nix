@@ -411,7 +411,7 @@ in {
     options,
     ...
   }: {
-    imports = [top.self.modules.service.mesh top.self.modules.service.telemetry top.self.modules.service.kafka-client];
+    imports = [top.self.modules.service.preset top.self.modules.service.mesh top.self.modules.service.telemetry top.self.modules.service.kafka-client];
     config = lib.mkMerge [
       (group backendUnit backendInstance scheduler backendComponents)
       {

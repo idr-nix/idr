@@ -44,6 +44,7 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
     #
@@ -355,7 +356,8 @@ in {
       # a minor update, restarts the member.
       environment.PATRONI_POSTGRESQL_BIN_DIR = "${cfg.package}/bin";
       serviceConfig = {
-        DynamicUser = true;
+        # PostgreSQL can compile query plans with LLVM.
+        MemoryDenyWriteExecute = false;
         User = instance;
         Group = instance;
         SupplementaryGroups = [patroniConfig.group];
@@ -365,7 +367,6 @@ in {
         # mesh agent reads. Patroni writes its files outside the data with the
         # umask instead.
         RuntimeDirectory = instance;
-        UMask = "0077";
         Type = "exec";
         # The start lasts until the member is ready, through Patroni's copy
         # of the leader or a restore, which a timeout would cancel and
@@ -443,7 +444,7 @@ in {
         ExecStart = "${apply} ${shared.configFile}";
         # A stopped member reports nothing, rather than its last state.
         ExecStopPost = "${lib.getExe' pkgs.coreutils "rm"} -f ${metrics}";
-        DynamicUser = true;
+        MemoryDenyWriteExecute = false;
         User = instance;
         Group = instance;
         StateDirectory = instance;

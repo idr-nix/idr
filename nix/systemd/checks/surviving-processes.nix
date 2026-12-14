@@ -34,6 +34,7 @@ top: {lib, ...}: {
           };
         in {
           idr.network = net // {confine = false;};
+          idr.slice.enable = name == "rootrt" && active "sliced";
           # Only the mesh instance supplies an application check. The
           # other two rely on automatic detection of surviving workers.
           idr.drain = lib.mkIf (name == "meshrt") {
@@ -140,7 +141,7 @@ top: {lib, ...}: {
           app.systemd.service.enable = lib.mkIf (active "retire") false;
         };
         specialisation =
-          lib.genAttrs ["blue" "restart" "move" "remove" "retire" "backing" "private" "socket" "missing"] (name: {
+          lib.genAttrs ["blue" "restart" "move" "remove" "retire" "backing" "private" "sliced" "socket" "missing"] (name: {
             configuration.system.nixos.tags = [name];
           })
           // {
@@ -300,6 +301,7 @@ top: {lib, ...}: {
               drain("meshrt")
               switch("backing", "hostrt.service: user error (Drain surviving processes")
               switch("private", "rootrt.service: user error (Drain surviving processes")
+              switch("sliced", "rootrt.service: user error (Drain surviving processes")
               switch("blue", "Drain surviving processes")
               for unit in ["rootrt", "hostrt"]:
                   drain(unit)

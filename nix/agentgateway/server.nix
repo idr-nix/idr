@@ -302,6 +302,7 @@ in {
   _class = "service";
   key = toString ./server.nix;
   imports = [
+    top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.coraza
     top.self.modules.service.telemetry
@@ -526,7 +527,6 @@ in {
       # Other runtime directories may join it in RUNTIME_DIRECTORY.
       environment.IDR_AGENTGATEWAY_RUNTIME = runtime;
       serviceConfig = {
-        DynamicUser = true;
         RuntimeDirectory = runtimeDirectory;
         RuntimeDirectoryMode = "0700";
         # For a database that `config.database.url` names there.
@@ -552,7 +552,6 @@ in {
         # fails waits as long again for the previous one.
         TimeoutStartSec = 2 * (cfg.drainOnStop + 70) + 240;
         AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
-        CapabilityBoundingSet = ["CAP_NET_BIND_SERVICE"];
       };
     };
   };

@@ -57,7 +57,6 @@
     body,
   }: {
     imports = [
-      top.self.modules.service.mesh
       # Every peer of a test service may connect to its HTTP server.
       {
         options.idr.mesh.peers = lib.mkOption {

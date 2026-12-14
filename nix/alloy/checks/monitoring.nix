@@ -643,7 +643,9 @@ top: {lib, ...}: {
               assert ("00f067aa0ba902b7", forwarded[0].split("-")[2]) in [(hexed(span.get("parentSpanId", "")), hexed(span["spanId"])) for span in spans], batches
 
           with subtest("Beyla's spans of a source's process reach Tempo as the source's, and continue the request's trace"):
-              beta.wait_until_succeeds(f"journalctl --unit=alloy-beyla.service --output=cat | grep 'instrumenting process' | grep --quiet ' pid={envoy_pid} '", timeout=120)
+              # Beyla logs the first process for each executable, which can be
+              # Envoy's validation process. Wait for the serving process's traffic.
+              beta.wait_until_succeeds(inside(curl + "--output /dev/null http://127.0.0.1:8000/", "front") + " && " + inside(curl + "http://127.0.0.1:9094/metrics", "alloy") + " | grep 'http_server_request_duration_seconds_count' | grep --quiet 'server_port=\"8000\"'", timeout=120)
               # Once Beyla measures the impostor's requests, it traces them.
               forged = "1f0e1f0e1f0e1f0e1f0e1f0e1f0e1f0e"
               beta.wait_until_succeeds(curl + f"-H 'traceparent: 00-{forged}-1111111111111111-01' http://127.0.0.1:9200/ && " + inside(curl + "http://127.0.0.1:9094/metrics", "alloy") + " | grep --quiet 'service_name=\"impostor\"'", timeout=60)

@@ -174,6 +174,7 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
     (lib.modules.importApply ./ruler.nix {
@@ -412,40 +413,21 @@ in {
     systemd.service = {
       description = "Grafana Mimir metrics store ${unit}";
       serviceConfig = {
-        DynamicUser = true;
         User = instance;
         StateDirectory = instance;
         StateDirectoryMode = "0700";
         # Mimir's data directories are relative to it.
         WorkingDirectory = state;
         RuntimeDirectory = instance;
-        UMask = "0077";
         LoadCredential = settings.credentials;
         ExecStartPre = settings.render configFile;
         # The start ends when Mimir is ready or has gone. A limit would kill
         # the replay of a long write-ahead log and start it over.
         TimeoutStartSec = "infinity";
         TimeoutStopSec = lib.mkIf cfg.replicas.enable (mkDefault "15min");
-        PrivateTmp = true;
-        PrivateDevices = true;
-        ProtectClock = true;
-        ProtectControlGroups = true;
-        ProtectHome = true;
-        ProtectHostname = true;
-        ProtectKernelLogs = true;
-        ProtectKernelModules = true;
-        ProtectKernelTunables = true;
-        ProtectProc = "invisible";
-        LockPersonality = true;
-        MemoryDenyWriteExecute = true;
         # Mimir lists the namespace's interfaces, and logs a warning for each
         # of its rings that cannot. A replica finds its mesh address there.
         RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_NETLINK" "AF_UNIX"];
-        RestrictRealtime = true;
-        RestrictSUIDSGID = true;
-        SystemCallArchitectures = "native";
-        SystemCallErrorNumber = "EPERM";
-        SystemCallFilter = ["@system-service" "~@cpu-emulation" "~@debug" "~@keyring" "~@memlock" "~@obsolete" "~@privileged" "~@setuid"];
       };
     };
 

@@ -47,6 +47,12 @@ in {
           description = "The secret with the entity's keyring.";
         };
         rbd = {
+          deviceAllow = mkOption {
+            type = types.listOf types.str;
+            internal = true;
+            readOnly = true;
+            description = "Systemd DeviceAllow entries for consumers of raw RBD images.";
+          };
           directory = mkOption {
             type = types.path;
             readOnly = true;
