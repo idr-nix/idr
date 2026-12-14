@@ -25,9 +25,11 @@ These rules apply to every kind of module. The kinds below add their own.
   that form.
 - Machines that a change affects are deployed together. A design tolerates
   short races between them and requires no deploy order.
-- A secret rotation ships as an ordinary deployment of running machines.
-  Design it for no downtime, whatever the order and the gap between the
-  machines' deploys.
+- Prefer to rotate a secret in one ordinary deployment of running machines.
+  Where rotation requires successive configuration changes, describe each
+  in the guide and say when it is safe to proceed to the next. Design for
+  no downtime throughout the rotation, whatever the order and the gap
+  between the machines' deploys.
 - A machine starts from what it already has. Do not make startup depend on
   outside provisioning, such as issuing a certificate at boot.
 - Follow a change through to the running program. Check what it reads only
@@ -64,6 +66,14 @@ These rules apply to every kind of module. The kinds below add their own.
   cheap assertion at evaluation, or at build time when the check is heavy.
   Evaluation time is critical, so keep heavy work off the evaluation path.
   Check at runtime only what needs secrets or the machine's state at runtime.
+- Account for the cost of recurring work across all workloads sharing a
+  machine. Coalesce notifications, reconcile only affected resources and
+  their dependencies, and retain a way to recover from missed events.
+  An incomplete observation never proves absence.
+- With monitoring enabled, critical operations expose their frequency,
+  scope, duration and resource consumption by default. Trace individual
+  phases and waits. Alert on excessive cost and delay even when operations
+  succeed. Telemetry delivery must not hold up the operation.
 
 ### Framework features
 
@@ -160,6 +170,8 @@ check, only if `idr.documentation.assets` in `flake.nix` lists it.
   configuration goes.
 - Every option has a description. The generated option reference is part of
   the documentation.
+- Where an option's default depends on configuration that may be absent
+  when generating the option reference, give it a `defaultText`.
 - Document a new option where the guide already shows its neighbours: a line
   in the existing example and a sentence. Add a section only for a new use.
 
@@ -176,6 +188,10 @@ check, only if `idr.documentation.assets` in `flake.nix` lists it.
 ## Implementation
 
 - Do not change behaviour that the task does not ask about.
+- Avoid a subprocess, network request or full inventory decode per resource
+  in frequent operations. Batch queries, reuse observations while valid
+  and bound concurrency. Prefer existing shared readers. Introduce
+  lower-level APIs for a measured benefit.
 - Write programs in Haskell and small glue in Nushell, using Nushell's
   builtins in preference to external tools. Do not add Bash scripts. Another
   language is fine where a dependency requires it, as Go for the Coraza
@@ -187,6 +203,9 @@ check, only if `idr.documentation.assets` in `flake.nix` lists it.
 - Test end to end with NixOS checks, and keep them few: extend an existing
   scenario before adding a check. Checks stay in the Nix sandbox and simulate
   external parties inside their VMs.
+- Keep checks beside the modules they exercise. A flake module that
+  consuming projects import must not import IDR's own checks. Import those
+  through `nix/testing/flake-module.nix`.
 - Exercise the transition the feature promises to handle. Force the
   relevant value to change and verify that it did. Where possible, make
   the old value unusable. Verify the result through the service that
@@ -209,6 +228,13 @@ check, only if `idr.documentation.assets` in `flake.nix` lists it.
 
 ## Building and checking
 
+- Profile performance changes before and after at representative scale.
+  Measure elapsed time, CPU consumption including child processes, and
+  the number of expensive operations.
+- Exercise idle behaviour, unchanged deployments, unrelated events and
+  actual drift. Verify which resources were touched as well as which were
+  repaired. Prefer deterministic work counts for performance regression
+  checks.
 - Tools come from the development shell. Use `nix develop -c <command>` when
   direnv has not loaded it.
 - Nix evaluates only files that Git tracks. Run `git add` on a new file
