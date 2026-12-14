@@ -76,7 +76,15 @@ top: {
   pciVMs = lib.filterAttrs (_: vm: vm.pci.enable) cfgs;
   pressureVMs = lib.filterAttrs (_: vm: vm.memory.hostPressure.enable) cfgs;
   managementVMs = lib.filterAttrs (_: vm: (vm.machine.config.idr.microvmGuest.enable or false) && (vm.machine.config.idr.microvmGuest.deployment.enable or false)) cfgs;
-  pciAddresses = lib.concatMap (vm: vm.pci.devices ++ vm.pci.bindOnlyDevices) (builtins.attrValues pciVMs);
+  pciDevices = lib.mapAttrs (name: vm:
+    lib.listToAttrs (lib.imap0 (index: address:
+      lib.nameValuePair "microvm-${name}-${toString index}" {
+        inherit address;
+        driver = "vfio-pci";
+        bindOnlyDevices = lib.optionals (index == 0) vm.pci.bindOnlyDevices;
+      })
+    vm.pci.devices))
+  pciVMs;
   unique = values: builtins.length values == builtins.length (lib.unique values);
   validName = name: builtins.match "[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}" name != null;
   validDiskName = name: builtins.match "[a-zA-Z0-9][a-zA-Z0-9_-]{0,15}" name != null;
@@ -173,14 +181,6 @@ top: {
       pressureVMs;
   };
 
-  pciOverride =
-    lib.concatMapStringsSep "\n" (address: ''
-      if [ -d /sys/bus/pci/devices/${lib.toLower address} ]; then
-        echo vfio-pci > /sys/bus/pci/devices/${lib.toLower address}/driver_override
-      fi
-    '')
-    pciAddresses;
-
   servicesFor = name: vm: let
     inherit (instances.${name}) unitName instanceName serviceName vmUnits provision deployment needsHostKey runtime disks hasManagedZvol;
     unit = "${serviceName}.service";
@@ -251,7 +251,8 @@ top: {
       {
         ${serviceName} = bootedCommand "microvm-run";
         "microvm-tap-interfaces@${instanceName}" = bootedCommand "tap-up";
-        "microvm-pci-devices@${instanceName}" = bootedCommand "pci-setup";
+        # An older booted runner can still contain the upstream binding helper.
+        "microvm-pci-devices@${instanceName}".serviceConfig.ExecStart = ["" "${pkgs.coreutils}/bin/true"];
         "microvm-virtiofsd@${instanceName}" = bootedCommand "virtiofsd-run";
       }
       (lib.optionalAttrs (provision != null) {
@@ -289,6 +290,12 @@ top: {
             RuntimeDirectory = "${unitName}/private";
             RuntimeDirectoryMode = "0700";
             Group = "kvm";
+            DeviceAllow = lib.mkIf vm.pci.enable (
+              ["/dev/kvm rw"]
+              ++ lib.optional vm.network.enable "/dev/net/tun rw"
+              ++ map (disk: "${disk.path} rw") (lib.filter (disk: lib.hasPrefix "/dev/" (toString disk.path)) (lib.attrValues disks))
+              ++ optionals (rbdVMs ? ${name}) config.system.services.${storageName name}.idr.ceph-client.${vm.cephClient.name}.rbd.deviceAllow
+            );
             # Virtiofs sockets share this directory and may outlive a failed VMM.
             RuntimeDirectoryPreserve = "yes";
             UMask = "0007";
@@ -335,6 +342,7 @@ in {
 
   imports = [
     inputs.microvm.nixosModules.host
+    top.self.modules.nixos.pci
     (lib.modules.importApply ./network.nix top)
   ];
 
@@ -379,10 +387,6 @@ in {
           {
             assertion = unique (map (vm: lib.toLower vm.network.macAddress) (builtins.attrValues networkVMs));
             message = "idr.microvm: guest MAC addresses must be unique.";
-          }
-          {
-            assertion = unique (map lib.toLower pciAddresses);
-            message = "idr.microvm: PCI functions may belong to only one VM.";
           }
           {
             assertion = unique (map (vm: vm.network.tapName) (builtins.attrValues networkVMs));
@@ -571,23 +575,16 @@ in {
         managedZvols;
       boot.supportedFilesystems = optionals (managedZvols != []) ["zfs"];
       boot.zfs.extraPools = lib.unique (map (dataset: builtins.head (lib.splitString "/" dataset)) storageDatasets);
-      boot.kernelModules = ["tun"] ++ optionals (pciVMs != {}) ["vfio" "vfio_iommu_type1" "vfio_pci"];
-      boot.kernelParams = optionals (pciVMs != {} && pkgs.stdenv.hostPlatform.isx86) ["intel_iommu=on" "amd_iommu=on" "iommu=pt"];
+      idr.pci = {
+        devices = lib.mkMerge (lib.attrValues pciDevices);
+        consumers = lib.mapAttrs' (name: devices:
+          lib.nameValuePair instances.${name}.serviceName (lib.attrNames devices))
+        pciDevices;
+      };
+      boot.kernelModules = ["tun"];
       boot.extraModprobeConfig = lib.optionalString (pciVMs != {}) ''
         options vfio_iommu_type1 dma_entry_limit=33554432
       '';
-      boot.initrd.availableKernelModules = optionals (pciVMs != {}) ["vfio" "vfio_iommu_type1" "vfio_pci"];
-      boot.initrd.systemd.services.idr-microvm-pci = mkIf (config.boot.initrd.enable && pciVMs != {}) {
-        description = "Reserve assigned MicroVM PCI functions before driver probing";
-        wantedBy = ["initrd.target"];
-        before = ["systemd-udev-trigger.service"];
-        after = ["systemd-udevd.service"];
-        unitConfig.DefaultDependencies = false;
-        unitConfig.ConditionCredential = "!idr.workspace-id";
-        serviceConfig.Type = "oneshot";
-        script = pciOverride;
-      };
-
       systemd.services = lib.mkMerge (
         lib.mapAttrsToList servicesFor cfgs
         ++ [(mkIf (pressureVMs != {}) {idr-microvm-memory = memoryManagement.service;})]
@@ -640,8 +637,7 @@ in {
             ++ optional (provision != null) "${unitName}-install"
             ++ optional (deployment != null) "${unitName}-deploy"))
         (lib.attrNames cfgs)
-        ++ optional (pressureVMs != {}) "idr-microvm-memory.service"
-        ++ optional (config.boot.initrd.enable && pciVMs != {}) "idr-microvm-pci.service";
+        ++ optional (pressureVMs != {}) "idr-microvm-memory.service";
     }))
   ];
 }

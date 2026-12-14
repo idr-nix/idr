@@ -1,0 +1,107 @@
+## PCI device assignments
+
+Import the NixOS modules `pci` and `systemd`. Define a device once on
+the machine and claim it by name in a modular service, or put the same
+settings directly in the claim.
+
+```nix
+{inputs, ...}: {
+  imports = with inputs.idr.modules.nixos; [pci systemd];
+
+  idr.pci.devices.gpu = {
+    address = "0000:41:00.0";
+    vendorId = "10de";
+    deviceId = "2684";
+    driver = "vfio-pci";
+    bindOnlyDevices = ["0000:41:00.1"];
+  };
+
+  system.services.viewer = {
+    idr.preset.enable = true;
+    process.argv = ["/path/to/viewer"];
+    idr.pci.devices.gpu = {};
+  };
+}
+```
+
+Enable the IOMMU in the firmware for VFIO. Deploy the boot configuration
+and reboot for the initial reservation or when a host driver still owns a
+function. IDR checks the optional vendor and device IDs before binding.
+Declare every function in the IOMMU group for the same consumers. Include
+companion functions that the guest does not use in `bindOnlyDevices`.
+
+IDR grants the service access to its VFIO group and mounts the device
+nodes in its private `/dev`. Declare additional devices such as `/dev/kvm`
+with systemd's `DeviceAllow` and, for a private `/dev`, `BindPaths`.
+
+### Native drivers
+
+The default driver setting, `"host"`, reserves the function for the
+consumer and leaves driver selection to the host. List the device nodes
+the program uses. Prefer stable udev symlinks when numbering can change.
+
+```nix
+{
+  system.services.encoder = {
+    process.argv = ["/path/to/encoder"];
+    systemd.service.serviceConfig.ExecReload = "/path/to/encoderctl reload";
+    idr.pci.devices.render = {
+      address = "0000:43:00.0";
+      deviceNodes."/dev/dri/by-path/pci-0000:43:00.0-render" = "rw";
+      managePermissions = true;
+      required = false;
+      onChange = "reload";
+      onLoss = "continue";
+    };
+  };
+}
+```
+
+Use `"r"`, `"w"` or `"rw"`. By default the service needs the ordinary
+Unix permissions, for example membership in the render group. Set
+`managePermissions` to grant access through a POSIX ACL.
+
+### Sharing and transferring devices
+
+The service owns the assignment. Include helpers by relative name in
+`idr.pci.units`. Services that share ownership set the same `idr.pci.owner`
+and claim the same device. With `scope = "slice"`, ownership defaults to
+the [slice name](../systemd/README.md#service-slices) and the device
+policy applies to its entire subtree.
+
+```nix
+{
+  system.services.worker = {
+    process.argv = ["/path/to/worker"];
+    systemd.services.dispatch.serviceConfig.ExecStart = "/path/to/dispatch";
+    idr.slice = {
+      enable = true;
+      settings.DevicePolicy = "closed";
+    };
+    idr.pci = {
+      scope = "slice";
+      units = ["dispatch"];
+      devices.gpu = {};
+    };
+  };
+}
+```
+
+Declare a persistent slice policy to keep device restrictions when the
+last claim is removed. Each consuming unit still needs access to the
+device files. A restricted ancestor slice must also permit the devices.
+
+Drain the old owner's work and close device handles before reassignment.
+Use [drain checks](../systemd/README.md#services-with-surviving-workers)
+for work outside the service cgroup. A machine declaration retains its
+driver while unclaimed. Remove the declaration to release the function.
+
+A required device blocks startup and deployment when absent. A running
+consumer continues after loss unless `onLoss = "stop"` asks IDR to stop
+it until recovery. On a change, `onChange` selects `"none"` (the default),
+`"reload"` or `"restart"`. A new private mount or supplementary group
+requires a restart. IDR reconciles at boot, on switch and on hardware
+events. A timer retries recoverable failures every 15 minutes.
+
+The telemetry source `pci` reports presence, identity, driver and readiness
+per device, and the outcome of reconciliation.

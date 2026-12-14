@@ -123,6 +123,7 @@ and run `nix run "git+https://github.com/idr-nix/idr" -- idr-mk-project .`
   - [Mesh operations](./docs/mesh-operations.md)
 - [Envoy](./nix/envoy/README.md)
 - [Network namespaces](./nix/network/README.md)
+- [PCI device assignments](./nix/pci/README.md)
 - [Nix daemons of services](./nix/nix-daemon/README.md)
 - [agentgateway](./nix/agentgateway/README.md)
 - [Authelia](./nix/authelia/README.md)

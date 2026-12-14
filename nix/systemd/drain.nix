@@ -89,7 +89,8 @@
           settings.KillMode or "control-group"
         } or "Managed";
       delegated = !lib.elem (settings.Delegate or false) [false "no" "false" "0" ""];
-      guarded = cfg.check != [] || cfg.triggers != [] || (processes != "Managed" && delegated);
+      devices = config.idr.pci.drainTriggers.${unit} or [];
+      guarded = cfg.check != [] || cfg.triggers != [] || (processes != "Managed" && (delegated || devices != []));
       mounts = plan."${unit}.service" or {};
       directories = lib.filter (entry: storage.keeps entry definition) (storage.byUnit.${unit} or []);
       paths =
@@ -98,7 +99,8 @@
         ++ lib.concatMap (dir: [dir.host dir.public]) (storage.stateDirectories definition)
         ++ storage.runtimeDirectories definition;
       identity =
-        lib.optionalAttrs (settings ? Slice) {inherit (settings) Slice;}
+        lib.optionalAttrs (devices != []) {inherit devices;}
+        // lib.optionalAttrs (settings ? Slice) {inherit (settings) Slice;}
         // {
           inherit (cfg) triggers;
           inherit processes;

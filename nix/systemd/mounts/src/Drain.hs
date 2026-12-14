@@ -1,6 +1,6 @@
 {-# LANGUAGE DeriveAnyClass #-}
 
-module Drain (preflight) where
+module Drain (preflight, verifyUnits) where
 
 import Control.Monad (filterM, forM_, unless, when)
 import Data.Aeson (FromJSON)
@@ -74,3 +74,8 @@ preflight previous incoming mounts = do
     let changed = (fingerprint <$> M.lookup unit new) /= Just guard.fingerprint
     disruptive <- if changed then pure True else viewsChanged mounts unit
     when disruptive (verify unit guard)
+
+verifyUnits :: FilePath -> [String] -> IO ()
+verifyUnits path units = do
+  inventory <- load path
+  each units $ \unit -> forM_ (M.lookup unit inventory) (verify unit)

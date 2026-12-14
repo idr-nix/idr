@@ -299,6 +299,9 @@ idr.microvm.vms.worker.pci = {
 };
 ```
 
-Enable IOMMU support in the host firmware and reboot after deploying the host
-kernel changes. Enable the guest's device driver; for headless NVIDIA use, set
+The host manages these functions as [PCI assignments](../nix/pci/README.md).
+Include all companion functions in each IOMMU group. Stop the guest before
+transferring its devices. Enable IOMMU support in the host firmware and
+reboot after deploying the host kernel changes. Enable the guest's device
+driver. For headless NVIDIA use, set
 `idr.microvmGuest.nvidia.enable = true`.

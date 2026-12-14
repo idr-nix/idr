@@ -1,0 +1,294 @@
+top: {
+  config,
+  lib,
+  options,
+  pkgs,
+  ...
+}: let
+  inherit (top.idr-lib) concatMapServices serviceUnitName;
+  cfg = config.idr.pci;
+  devices = cfg.devices;
+  tools = [pkgs.acl pkgs.kmod pkgs.systemd (pkgs.callPackage ../systemd/mounts {})];
+  pkg = pkgs.callPackage ./program {};
+  exe = lib.getExe pkg;
+  ctl = "idr-pci-apply.service";
+  declarations = concatMapServices (name: service: let
+    pci = service.idr.pci;
+  in
+    lib.optional (pci.devices != {}) {
+      inherit name pci;
+      helpers = lib.attrNames service.systemd.services;
+      members = [""] ++ pci.units;
+      keys = lib.attrNames pci.devices;
+    })
+  config.system.services;
+  claimsFor = d: let
+    slice = d.pci.scope == "slice";
+    units = map (serviceUnitName d.name) d.members;
+    placed = unit: config.systemd.services.${unit}.serviceConfig.Slice or "system.slice";
+    owner =
+      if d.pci.owner != null
+      then d.pci.owner
+      else if slice
+      then lib.removeSuffix ".slice" (placed d.name)
+      else d.name;
+  in
+    map (unit: {
+      inherit unit owner slice;
+      parent = d.name;
+      inherit (d) keys;
+      target =
+        if slice
+        then placed unit
+        else "${unit}.service";
+      private = lib.elem (config.systemd.services.${unit}.serviceConfig.PrivateDevices or false) [true "yes" "true" "1"];
+      filtered = let
+        settings = config.systemd.services.${unit}.serviceConfig;
+      in
+        settings ? DeviceAllow || settings ? DevicePolicy || settings ? ProtectClock;
+      enabled = config.systemd.services.${d.name}.enable && config.systemd.services.${unit}.enable;
+    })
+    units;
+  declared =
+    lib.concatMap claimsFor declarations
+    ++ lib.mapAttrsToList (unit: keys: {
+      inherit unit keys;
+      owner = unit;
+      target = "${unit}.service";
+      private = false;
+      filtered = true;
+      slice = false;
+      enabled = config.systemd.services.${unit}.enable;
+    })
+    cfg.consumers;
+  active = lib.filter (c: c.enabled) declared;
+  participants = key: lib.filter (c: lib.elem key c.keys) active;
+  owners = key: lib.unique (map (c: c.owner) (participants key));
+  ownerOf = key: lib.head ((owners key) ++ [""]);
+  plan = lib.mapAttrs (key: device: let
+    owner = ownerOf key;
+    # Group names must be known before systemd services are evaluated.
+    # The active subset and the resolved slice depend on users.groups.
+    declaredUnits = map (c: c.unit) (lib.filter (c: lib.elem key c.keys) declared);
+    gid = "idr-pci-" + builtins.substring 0 20 (builtins.hashString "sha256" (builtins.toJSON [declaredUnits device.address]));
+  in
+    device
+    // {
+      inherit owner gid;
+      driver =
+        if device.driver == "host"
+        then "Host"
+        else "VFIO";
+      onChange = lib.toUpper device.onChange;
+      onLoss = lib.toUpper device.onLoss;
+      consumers = map (c: {inherit (c) unit target private filtered;}) (participants key);
+    })
+  devices;
+  inventory = pkgs.writeText "idr-pci.json" (builtins.toJSON {
+    version = 1;
+    state = plan;
+  });
+  functions = lib.concatMap (d: [d.address] ++ d.bindOnlyDevices) (lib.attrValues devices);
+  vfio = lib.any (d: d.driver == "vfio-pci") (lib.attrValues devices);
+  eligible = name: !lib.elem name ["." ".."] && builtins.match "[a-zA-Z0-9_.:@-]+" name != null;
+  validOwner = name: eligible (lib.replaceStrings ["\\x2d"] ["-"] name);
+  node = path:
+    builtins.match "/dev/[a-zA-Z0-9_.:+/-]+" path
+    != null
+    && lib.all (c: c != "." && c != "..") (lib.splitString "/" path);
+  # A lower-level device allow list cannot widen the parent's policy.
+  sliceUnits = lib.filter (c: lib.hasSuffix ".slice" c.target) active;
+  below = slice: child: child == slice || lib.hasPrefix ((lib.removeSuffix ".slice" slice) + "-") child;
+  placement = c: config.systemd.services.${c.unit}.serviceConfig.Slice or "system.slice";
+  restricted = lib.filterAttrs (_: s: let
+    policy = s.sliceConfig.DevicePolicy or "auto";
+  in
+    lib.elem policy ["closed" "strict"] && (s.sliceConfig.DeviceAllow or []) == [])
+  config.systemd.slices;
+  parents = c:
+    lib.filter (slice: below slice (placement c)) (lib.unique (
+      map (other: other.target) sliceUnits ++ map (name: "${name}.slice") (lib.attrNames restricted)
+    ));
+  permits = parent: key: let
+    d = devices.${key};
+  in
+    (d.driver == "host" && d.deviceNodes == {})
+    || lib.any (other: other.target == parent && lib.elem key other.keys) sliceUnits;
+  # A slice grant also affects workers of other services placed below it.
+  grants = lib.optionalAttrs (active != []) (lib.listToAttrs (concatMapServices (name: service:
+    lib.mapAttrsToList (helper: _: let
+      unit = serviceUnitName name helper;
+      placed = config.systemd.services.${unit}.serviceConfig.Slice or "system.slice";
+    in
+      lib.nameValuePair unit (lib.filter (c: c.unit == unit || (c.slice && below c.target placed)) active))
+    service.systemd.services)
+  config.system.services));
+  triggers = lib.mapAttrs (_: cs:
+    map (c:
+      builtins.toJSON {
+        inherit (c) owner target;
+        devices = lib.getAttrs c.keys devices;
+      })
+    cs)
+  grants;
+  provision = c: {
+    name = c.unit;
+    value = {...}:
+      lib.mkIf c.enabled {
+        wants = [ctl];
+        after = [ctl];
+        unitConfig.AssertPathExists = ["/run/idr-pci/ready/${c.unit}"];
+        serviceConfig.DevicePolicy = lib.mkIf (!c.slice) (lib.mkDefault "closed");
+      };
+  };
+  run = mode: {
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${exe} ${mode} /etc/idr-pci.json";
+      TimeoutStartSec = 90;
+    };
+    path = tools;
+    unitConfig.ConditionCredential = "!idr.workspace-id";
+  };
+in {
+  key = toString ./nixos-module.nix;
+  options = import ./options.nix {inherit lib;};
+  config = lib.mkMerge [
+    {
+      idr.pci.devices = lib.mkMerge (map (d: lib.mapAttrs (_: m: {...}: {imports = [m];}) d.pci.devices) declarations);
+      idr.pci.drainTriggers = triggers;
+      assertions =
+        [
+          {
+            assertion = lib.length functions == lib.length (lib.unique functions);
+            message = "idr.pci: declare each PCI address only once, including bindOnlyDevices. Share a named device with one owner.";
+          }
+        ]
+        ++ lib.mapAttrsToList (key: d: {
+          assertion =
+            eligible key
+            && lib.length (owners key) <= 1
+            && lib.all node (lib.attrNames d.deviceNodes)
+            && (
+              if d.driver == "host"
+              then d.bindOnlyDevices == []
+              else d.deviceNodes == {} && !d.managePermissions
+            );
+          message = "idr.pci.devices.${key}: use a simple name, one owner, /dev paths for host drivers and bindOnlyDevices only for VFIO.";
+        })
+        devices
+        ++ map (d: {
+          assertion = lib.all (helper: lib.elem helper d.helpers) d.members && lib.length (lib.unique d.members) == lib.length d.members;
+          message = "idr.pci of ${d.name} requires a main service and distinct, declared helpers.";
+        })
+        declarations
+        ++ lib.concatMap (c: let
+          settings = config.systemd.services.${c.unit}.serviceConfig;
+          reload = lib.any (key: devices.${key}.onChange == "reload") c.keys;
+        in [
+          {
+            assertion = !reload || settings ? ExecReload || settings.Type or "" == "notify-reload";
+            message = "idr.pci: ${c.unit} requests reload but has no reload operation.";
+          }
+          {
+            assertion =
+              eligible c.unit
+              && validOwner c.owner
+              && lib.all (key: devices ? ${key}) c.keys
+              && (!c.slice || (lib.hasSuffix ".slice" c.target && validOwner c.target && c.target == (config.systemd.services.${c.parent}.serviceConfig.Slice or "system.slice")))
+              && !(lib.elem c.target ["system.slice" "-.slice" "user.slice" "machine.slice"])
+              && lib.all (parent: lib.all (permits parent) c.keys) (parents c);
+            message = "idr.pci of ${c.unit}: check owner, unit and devices. Slice claims need a dedicated slice, and constrained ancestors must allow the devices.";
+          }
+        ])
+        active;
+    }
+    (lib.mkIf (devices != {}) {
+      environment.etc."idr-pci.json".source = inventory;
+      users.groups = lib.mapAttrs' (_: d: lib.nameValuePair d.gid {}) (lib.filterAttrs (_: d: d.driver == "VFIO" || d.managePermissions) plan);
+      boot.kernelModules = lib.optionals vfio ["vfio" "vfio_iommu_type1" "vfio_pci"];
+      boot.kernelParams = lib.optionals (vfio && pkgs.stdenv.hostPlatform.isx86) ["intel_iommu=on" "amd_iommu=on" "iommu=pt"];
+      boot.initrd.availableKernelModules = lib.optionals vfio ["vfio" "vfio_iommu_type1" "vfio_pci"];
+      boot.initrd.systemd.storePaths = lib.optionals (config.boot.initrd.enable && vfio) [pkg inventory];
+      boot.initrd.systemd.services.idr-pci-reserve = lib.mkIf (config.boot.initrd.enable && vfio) {
+        description = "Reserve verified PCI groups before host driver probing";
+        wantedBy = ["initrd.target"];
+        before = ["systemd-udev-trigger.service"];
+        after = ["systemd-udevd.service"];
+        unitConfig.DefaultDependencies = false;
+        unitConfig.ConditionCredential = "!idr.workspace-id";
+        serviceConfig.Type = "oneshot";
+        serviceConfig.ExecStart = "${exe} reserve ${inventory}";
+      };
+      system.preSwitchChecks.idr-pci = ''
+        if [ "$2" != boot ] && [ ! -e /run/credentials/@system/idr.workspace-id ]; then
+          ${exe} preflight ${inventory}
+        fi
+      '';
+      systemd.slices = lib.mkMerge (map (c: {
+          ${lib.removeSuffix ".slice" c.target}.sliceConfig.DevicePolicy = lib.mkDefault "closed";
+        })
+        sliceUnits);
+      systemd.services =
+        lib.listToAttrs (map provision declared)
+        // {
+          idr-pci-apply = lib.recursiveUpdate (run "apply") {
+            description = "Prepare PCI assignments and access rules";
+            wantedBy = ["multi-user.target"];
+            requiredBy = ["sysinit-reactivation.target"];
+            before = ["sysinit-reactivation.target"];
+            after = ["systemd-modules-load.service" "systemd-udev-trigger.service" "systemd-sysusers.service"];
+            partOf = ["sysinit-reactivation.target"];
+            serviceConfig.RemainAfterExit = true;
+            stopIfChanged = false;
+          };
+          idr-pci-retire = {
+            description = "Return PCI functions to the host when removing all assignments";
+            wantedBy = ["multi-user.target"];
+            before = [ctl];
+            restartIfChanged = false;
+            path = tools;
+            serviceConfig = {
+              Type = "oneshot";
+              RemainAfterExit = true;
+              ExecStart = "${pkgs.coreutils}/bin/true";
+              ExecStop = "${exe} retire";
+            };
+          };
+          idr-pci-reconcile = lib.recursiveUpdate (run "reconcile") {
+            description = "Reconcile PCI device changes";
+            unitConfig.StartLimitIntervalSec = 0;
+            after = [ctl];
+          };
+        };
+      systemd.timers.idr-pci-retry.timerConfig = {
+        OnActiveSec = "15min";
+        OnUnitActiveSec = "15min";
+        Unit = "idr-pci-reconcile.service";
+      };
+      services.udev.extraRules =
+        ''
+          SUBSYSTEM=="pci", ACTION=="add|bind|unbind|remove|change", RUN+="${pkgs.coreutils}/bin/touch /run/idr-pci-event"
+          SUBSYSTEM=="vfio|vfio-dev", ACTION=="add|remove", RUN+="${pkgs.coreutils}/bin/touch /run/idr-pci-event"
+        ''
+        + lib.concatMapStrings (addr: ''
+          KERNELS=="${addr}", ACTION=="add|remove", RUN+="${pkgs.coreutils}/bin/touch /run/idr-pci-event"
+        '') (map (d: d.address) (lib.filter (d: d.deviceNodes != {}) (lib.attrValues devices)));
+      systemd.paths.idr-pci-reconcile = {
+        unitConfig.ConditionCredential = "!idr.workspace-id";
+        wantedBy = ["multi-user.target"];
+        pathConfig.TriggerLimitIntervalSec = 0;
+        pathConfig.PathExists = "/run/idr-pci-event";
+      };
+    })
+    (lib.optionalAttrs (options ? idr.telemetry) (lib.mkIf (devices != {}) {
+      idr.telemetry.sources.pci = {
+        units = ["idr-pci-apply.service" "idr-pci-reconcile.service" "idr-pci-retire.service"];
+        metrics.devices = {
+          format = "prometheus";
+          file = "/run/idr-pci/devices.prom";
+        };
+      };
+    }))
+  ];
+}

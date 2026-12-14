@@ -102,10 +102,11 @@ main = do
         "exec" : flags : cwd : program : args -> launch flags cwd program args
         ["serve", path] -> listen path
         ["check", path] -> load path >>= preflight
+        "verify" : inventory : units -> Drain.verifyUnits inventory units
         ["drain", previous, incoming, mounts] -> load mounts >>= Drain.preflight previous incoming
         ["apply", path] -> load path >>= reconcile
         ["release", key] -> release key
-        _ -> fail "Expected exec, serve, check, drain, apply or release"
+        _ -> fail "Expected exec, serve, check, verify, drain, apply or release"
   case result of
     Left e -> logLine (describe e) >> exitWith (ExitFailure 255)
     Right () -> pure ()

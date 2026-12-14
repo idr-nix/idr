@@ -20,27 +20,24 @@
     runtimeDirectory = privateDirectory;
     inherit (vm) shares;
   };
-  pciAddresses = map lib.toLower (vm.pci.devices ++ vm.pci.bindOnlyDevices);
   interfaces = lib.optional vm.network.enable {
     type = "tap";
     id = vm.network.tapName;
     mac = vm.network.macAddress;
   };
-  # Reuse the same TAP, PCI and virtiofs generators as a normal microvm.nix
+  # Reuse the same TAP and virtiofs generators as a normal microvm.nix
   # guest, without importing its direct-kernel boot or host-shared Nix store.
   helpers =
     (lib.evalModules {
       specialArgs = {inherit pkgs;};
       modules = [
         "${microvm}/nixos-modules/microvm/interfaces.nix"
-        "${microvm}/nixos-modules/microvm/pci-devices.nix"
         "${microvm}/nixos-modules/microvm/virtiofsd"
         {
           options = {
             networking.hostName = lib.mkOption {type = lib.types.str;};
             microvm = {
               interfaces = lib.mkOption {type = lib.types.listOf lib.types.attrs;};
-              devices = lib.mkOption {type = lib.types.listOf lib.types.attrs;};
               shares = lib.mkOption {type = lib.types.listOf lib.types.attrs;};
               declaredRunner = lib.mkOption {type = lib.types.raw;};
               hypervisor = lib.mkOption {type = lib.types.str;};
@@ -55,11 +52,6 @@
             networking.hostName = instanceName;
             microvm = {
               inherit interfaces shares;
-              devices = lib.optionals vm.pci.enable (map (path: {
-                  bus = "pci";
-                  inherit path;
-                })
-                pciAddresses);
               declaredRunner.passthru.tapMultiQueue = queuePairs > 1;
               hypervisor = "cloud-hypervisor";
               virtiofsd = {
@@ -175,23 +167,6 @@
       > ${privateDirectory}/memory.json.tmp
     ${pkgs.coreutils}/bin/mv -f ${privateDirectory}/memory.json.tmp ${privateDirectory}/memory.json
   '';
-  validatePci = ''
-    # Validate all groups before the upstream helper unbinds any function.
-    allowed=${lib.escapeShellArg (" " + lib.concatStringsSep " " pciAddresses + " ")}
-    for address in ${lib.escapeShellArgs pciAddresses}; do
-      group=/sys/bus/pci/devices/$address/iommu_group
-      if [ ! -d "$group/devices" ]; then
-        echo "PCI device $address has no IOMMU group" >&2
-        exit 1
-      fi
-      for member in "$group"/devices/*; do
-        case "$allowed" in
-          *" ''${member##*/} "*) ;;
-          *) echo "IOMMU group for $address also contains ''${member##*/}; include it in devices or bindOnlyDevices" >&2; exit 1 ;;
-        esac
-      done
-    done
-  '';
   validateDisks =
     lib.concatMapStringsSep "\n" (disk: ''
       storage_path=${lib.escapeShellArg disk.path}
@@ -252,13 +227,6 @@
         fi
         ${pkgs.coreutils}/bin/timeout 5 ${vm.package}/bin/ch-remote --api-socket ${lib.escapeShellArg apiSocket} power-button
         exec ${pkgs.util-linux}/bin/waitpid --exited --timeout ${toString vm.shutdownTimeoutSeconds} "$MAINPID"
-      '';
-    }
-    // lib.optionalAttrs vm.pci.enable {
-      pci-setup = ''
-        set -euo pipefail
-        ${validatePci}
-        ${helpers.pci-setup}
       '';
     }
     // lib.optionalAttrs (shares != []) {
