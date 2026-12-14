@@ -41,7 +41,7 @@ in {
 
       idr.dataDirs.default = {
         path = "/p1/pyroscope";
-        mount = true;
+        requiredMount = true;
       };
       idr.mesh.id = meshId;
       idr.pyroscope = {

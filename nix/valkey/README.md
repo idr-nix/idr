@@ -31,7 +31,7 @@ in {
     system.services.orders = {
       imports = [top.inputs.idr.modules.service.valkey];
       idr.mesh.id = id;
-      idr.dataDirs.default = {path = "/p1/orders"; mount = true;};
+      idr.dataDirs.default = {path = "/p1/orders"; requiredMount = true;};
       idr.valkey = {
         settings = {
           appendonly = true;
@@ -360,7 +360,7 @@ system.services.sessions = {
   imports = [top.inputs.idr.modules.service.valkey];
   idr.mesh.id = id;
   idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk";};
-  idr.dataDirs.default = {path = "/persist/sessions"; mount = "/persist";};
+  idr.dataDirs.default = {path = "/persist/sessions"; requiredMount = "/persist";};
   idr.valkey = {
     memberPasswords = [{sopsFile = ./members.enc.json; key = "password";}];
     cluster = {
@@ -413,7 +413,7 @@ top: {config, lib, ...}: let
     idr.mesh.id = id;
     # The members' connections to each other: replication and the cluster bus.
     idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk";};
-    idr.dataDirs.default = {path = "/p1/sessions-${shard}"; mount = true;};
+    idr.dataDirs.default = {path = "/p1/sessions-${shard}"; requiredMount = true;};
     idr.valkey = {
       # ... settings and clients as above
       memberPasswords = [{sopsFile = ./members.enc.json; key = "password";}];

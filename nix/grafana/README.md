@@ -150,10 +150,10 @@ system.services.grafana = {
 ### Single instance
 
 Leave `idr.grafana.replicas.enable` off and omit `settings.database` to run
-one instance on SQLite. To keep the database across boots, set `idr.dataDirs.default.path`
-to a persistent dataset and enable `idr.dataDirs.default.mount`, as
-[service data directories](../systemd/README.md#data-directories-of-modular-services)
-explains.
+one instance on SQLite. To keep the database across boots, set
+`idr.dataDirs.default.path` to the mount point of a persistent dataset and
+`idr.dataDirs.default.requiredMount` to `true`. See
+[service data directories](../systemd/README.md#data-directories-of-modular-services).
 
 ### Settings
 

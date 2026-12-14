@@ -433,7 +433,7 @@ system.services.ceph.idr.ceph.cluster.auth."client.bootstrap-osd".key =
 # nix/machine/storage/configuration.nix on a machine with /persist
 system.services.ceph.idr.dataDirs.default = {
   path = "/persist/ceph";
-  mount = "/persist";
+  requiredMount = "/persist";
 };
 idr.roles."storage-<id>" = {
   enable = true;
@@ -550,7 +550,7 @@ becomes active and the others are standbys.
 # nix/machine/control/configuration.nix on a machine with /persist
 system.services.ceph.idr.dataDirs.default = {
   path = "/persist/ceph";
-  mount = "/persist";
+  requiredMount = "/persist";
 };
 idr.roles."storage-<id>" = {
   enable = true;
@@ -686,6 +686,8 @@ Add `mount` to mount a filesystem on the image, with its own mount options.
 Use `<pool>/<image>@<snapshot>` to map a snapshot as a read-only device.
 To read its filesystem, mount a [clone](#declared-cluster-state) of it.
 For CephFS, the attribute name under `mounts` is the host mount point.
+The client registers both kinds of filesystem as
+[mount providers](../systemd/README.md#mount-providers).
 Set `fs` to the filesystem name. For an ordinary directory, set
 `directory` to an existing path in that filesystem (default `/`).
 

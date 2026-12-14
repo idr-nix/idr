@@ -44,7 +44,7 @@ in {
       idr.mesh.id = "a1e100000001";
       idr.dataDirs.default = {
         path = "/p1/alertmanager";
-        mount = true;
+        requiredMount = true;
       };
       idr.envoy.gateways.outbound = {
         id = "c3c3c3c3c3c3";

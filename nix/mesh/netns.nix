@@ -1,4 +1,5 @@
 {
+  top,
   setupExe,
   meshServices,
 }: {
@@ -9,6 +10,10 @@
   ...
 }: let
   cfg = config.idr.mesh;
+  storage = import ../systemd/storage.nix {inherit top lib config;};
+  identities = lib.mapAttrs' (name: service:
+    lib.nameValuePair "idr-mesh-netns@${name}" (storage.resolve service.nameFile null))
+  (lib.filterAttrs (_: service: service.nameFile != null) meshServices);
   # Workloads need their namespace, so its unit holds no store path, which
   # an update of nixpkgs would change: that would restart every workload.
   withoutStorePaths = lib.mapAttrs (_: _: null) config.systemd.globalEnvironment;
@@ -41,8 +46,19 @@
   # before any of their units start, apart from their environments.
   placeholders = lib.filterAttrs (_: service: service.ipv4Placeholder) meshServices;
   units = name: meshServices.${name}.networkUnits;
-  namespaceServices = lib.mapAttrs' (name: service:
-    lib.nameValuePair "idr-mesh-netns@${name}" {
+  namespaceServices = lib.mapAttrs' (name: service: let
+    unit = "idr-mesh-netns@${name}";
+    deps =
+      identities.${
+        unit
+      } or {
+        units = [];
+        mounts = [];
+      };
+  in
+    lib.nameValuePair unit {
+      requires = deps.units;
+      unitConfig.AssertPathIsMountPoint = lib.mkIf (deps.mounts != []) (map storage.escape deps.mounts);
       overrideStrategy = "asDropin";
       enable = config.systemd.services.${name}.enable;
       wantedBy = lib.optional config.systemd.services.${name}.enable "multi-user.target";
@@ -50,7 +66,7 @@
       enableDefaultPath = false;
       unitConfig.RequiresMountsFor =
         lib.mkIf (service.nameFile != null) (map (path: ''"${lib.escape ["\\" "\""] (lib.replaceStrings ["%"] ["%%"] (toString path))}"'')
-          ([service.nameFile] ++ lib.optional (service.dataDir != null && service.stateDirectory != null) service.stateDirectory));
+          ([service.nameFile] ++ lib.optional (service.dataDir != null && service.stateDirectory != null && lib.hasPrefix (service.dataDir + "/") service.nameFile) service.stateDirectory));
       serviceConfig = lib.mkIf (service.nameFile != null) {
         RuntimeDirectory = "idr-mesh-names/${name}";
         ExecStartPre = utils.escapeSystemdExecArgs [setupExe "instance-name" name service.nameFile];
@@ -61,6 +77,7 @@
   meshServices;
 in {
   config = lib.mkIf cfg.enable {
+    idr.systemd.mountConsumers = lib.mapAttrs (_: deps: deps.units) (lib.filterAttrs (_: deps: deps.units != []) identities);
     systemd.tmpfiles.rules = ["d /var/lib/idr-mesh-names 0700 root root -"];
     # When a drop-in disappears, systemd can start the bare template
     # while the switch still retains the old namespace for drainage.

@@ -33,7 +33,7 @@ in {
       idr.mesh.id = "aaaaaaaaaaaa";
       idr.dataDirs.default = {
         path = "/p1/authelia";
-        mount = true;
+        requiredMount = true;
       };
       idr.authelia = {
         secrets."storage.encryption_key" = {sopsFile = ./authelia.enc.json; key = "storage_key";};

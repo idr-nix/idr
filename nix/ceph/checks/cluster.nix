@@ -48,8 +48,8 @@ top: {lib, ...}: {
             ...
           }: {
             imports = [(common.machine name)];
-            system.services.ceph = common.service declaration local;
-            system.services.replica = {
+            system.services.ceph = lib.mkIf (config.specialisation ? reduced) (common.service declaration local);
+            system.services.replica = lib.mkIf (config.specialisation ? reduced) {
               imports = [top.self.modules.service.mesh config.system.services.ceph.idr.ceph.clients.app.module common.manual];
               idr.mesh.id = declaration.idr.ceph.clients.app.meshId;
               idr.ceph-client.app.rbd.maps."rbd/replicas/data" = {
@@ -59,7 +59,7 @@ top: {lib, ...}: {
               process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
               systemd.service.serviceConfig.DynamicUser = true;
             };
-            specialisation.reduced.configuration.system.services = lib.mkForce {
+            specialisation.reduced.configuration.system.services = {
               ceph = common.service reduced reducedDaemons.${name};
             };
           })
@@ -76,7 +76,7 @@ top: {lib, ...}: {
             boot.kernelPackages = pkgs.linuxPackages_6_18;
 
             # A service that uses the cluster as the client `app`.
-            system.services.store = {
+            system.services.store = lib.mkIf (config.specialisation ? reduced) {
               imports = [top.self.modules.service.mesh config.system.services.ceph.idr.ceph.clients.app.module common.manual];
               idr.mesh.id = "a1a1a1a1a1a1";
               idr.ceph-client.app = {
@@ -177,6 +177,8 @@ top: {lib, ...}: {
           with subtest("the name and reservations move the volume to a replacement VM"):
               alpha.succeed("systemctl stop idr-mesh-netns@replica.service")
               alpha.fail("findmnt /mnt/replica")
+              # The namespace caches the identity when it starts, even on a standby.
+              gamma.succeed("systemctl stop idr-mesh-netns@replica.service")
               for path in alpha.succeed(f"ls {identity}*").split():
                   contents = alpha.succeed(f"cat {path}")
                   gamma.succeed(f"umask 077; printf %s {quote(contents)} > {path}")

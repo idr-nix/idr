@@ -62,7 +62,7 @@ in {
       idr.mesh.id = meshId;
       idr.dataDirs.default = {
         path = "/p1/mimir";
-        mount = true;
+        requiredMount = true;
       };
       idr.mimir = {
         gateway.id = mimirGatewayId;

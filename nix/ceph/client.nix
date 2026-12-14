@@ -34,7 +34,7 @@
   identity = meshPaths.nameFile unit mesh.instanceName (config.idr.dataDirs.default.path or null);
   hostRuntime = "${runtime}-host";
   attached = "/run/${hostRuntime}/attach.json";
-  paths = lib.mapAttrsToList (_: map': map'.mount.path) (lib.filterAttrs (_: map': map'.mount != null) own.rbd.maps) ++ lib.attrNames own.mounts;
+  paths = map (path: lib.removeSuffix "/" (toString path)) (lib.mapAttrsToList (_: map': map'.mount.path) (lib.filterAttrs (_: map': map'.mount != null) own.rbd.maps) ++ lib.attrNames own.mounts);
   attachData = {
     conf = "/run/${runtime}/ceph.conf";
     inherit (client) entity;
@@ -198,8 +198,10 @@ in {
         message = "idr.ceph-client.${name}.rbd.maps: a snapshot is mapped only as a read-only device, without `mount`. To read its filesystem, clone the snapshot with `parent` and map the clone.";
       }
       {
-        assertion = perInstance == {} || (mesh.instanceName != null && lib.all (path: path != identity && !(lib.hasPrefix "${toString path}/" identity)) paths);
-        message = "idr.ceph-client.${name}.rbd.maps: perInstanceSize needs a mesh instance name stored outside the client's mounts.";
+        assertion =
+          (perInstance == {} || mesh.instanceName != null)
+          && (!lib.isAttrs mesh.instanceName || lib.all (path: path != identity && !(lib.hasPrefix "${path}/" identity)) paths);
+        message = "idr.ceph-client.${name}: store a generated mesh instance name outside the client's mounts. perInstanceSize requires an instance name.";
       }
       {
         # A 128-character image name includes the mesh ID and up to 63
@@ -269,6 +271,8 @@ in {
       "ceph-${name}.conf".text = text;
     };
 
+    idr.mountProviders = lib.genAttrs paths (_: {unit = "ceph-${name}-attach";});
+
     # The service's programs find the cluster, as this client.
     # The service restarts with a new key, and its images and mounts are made
     # again: the kernel keeps the key that it attached them with, which the
@@ -333,7 +337,7 @@ in {
           # which never restarts.
           # Keep the mesh registration until the kernel flushes and detaches.
           after = ["idr-mesh-agent.service" "idr-mesh-netns@${unit}.service" "${unit}-ceph-${name}.service" "idr-secrets-for-${unit}.target"];
-          wants = ["idr-secrets-for-${unit}.target"];
+          wants = ["idr-secrets-for-${unit}.target" "${unit}-ceph-${name}.service"];
           # A deployment restarts it in one job, which reaches the service as
           # a restart: the service's instances take turns and keep their
           # namespace.

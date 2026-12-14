@@ -162,7 +162,7 @@ in {
     (importApply ./singleton.nix {inherit setupExe meshServices;})
     (importApply ./health.nix {inherit meshExe;})
     (importApply ./netd.nix {inherit meshExe;})
-    (importApply ./netns.nix {inherit setupExe meshServices;})
+    (importApply ./netns.nix {inherit top setupExe meshServices;})
     (importApply ./dns.nix {inherit setupExe meshServices;})
     (importApply ./firewall.nix {inherit setupExe meshServices;})
     (importApply ./link.nix {inherit setupExe meshServices;})

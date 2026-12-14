@@ -61,7 +61,7 @@
       app = {
         imports = [top.self.modules.service.mesh monitors.system.services.ceph.idr.ceph.clients.app.module settings];
         idr.mesh.id = "a1a1a1a1a1a1";
-        idr.ceph-client.app.rbd.maps."rbd/tenant/disk".mount.path = "/mnt/disk";
+        idr.ceph-client.app.rbd.maps."rbd/tenant/disk".mount.path = "/mnt/disk/";
         process.argv = ["/bin/app"];
       };
     })
@@ -71,6 +71,7 @@
   consumer = appWith {};
   perInstance = {idr.ceph-client.app.rbd.maps."rbd/tenant/disk".perInstanceSize = "1G";};
 in
+  assert consumer.idr.mountProviders."/mnt/disk".unit == "ceph-app-attach";
   # ceph.conf has the declared sections, without options that are null, and
   # each daemon's keyring.
   assert lib.hasInfix "fsid = ${common.fsid}\n" (conf monitors.system.services.ceph);

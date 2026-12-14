@@ -159,7 +159,7 @@ Use a fresh `clusterToken` and a separate mesh ID for each cluster.
 # In the application store role
 system.services.app-store = {
   imports = [top.inputs.idr.modules.service.etcd];
-  idr.dataDirs.default = {path = "/persist/app-store"; mount = "/persist";};
+  idr.dataDirs.default = {path = "/persist/app-store"; requiredMount = "/persist";};
   idr.mesh = {
     id = "aaaaaaaaaaaa";
     peers."aaaaaaaaaaaa".psk = {sopsFile = ./members.enc.json; key = "psk";};

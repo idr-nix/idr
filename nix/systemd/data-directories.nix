@@ -26,22 +26,10 @@ top: {
   machine = config;
   dash = top.idr-lib.serviceUnitName;
 
-  # In normal form, so that paths compare as text, and nowhere in the store,
-  # which externalPath allows when a path names no store object. The NixOS
-  # unit-name escaper handles printable ASCII. systemd expands dollar signs
-  # in mount arguments after using the same paths to create directories.
-  normal = path:
-    builtins.match "[ -~]+" (toString path)
-    != null
-    && !(lib.hasInfix "$" (toString path))
-    && lib.all (part: part != "" && part != "." && part != "..") (lib.tail (lib.splitString "/" (toString path)))
-    && !(lib.hasPrefix "${builtins.storeDir}/" "${toString path}/");
-  path =
-    types.addCheck types.externalPath normal
-    // {description = "absolute path in printable ASCII outside the Nix store, without dollar signs, `.`, `..`, empty components or a trailing slash";};
-
-  escapeSpecifiers = lib.replaceStrings ["%"] ["%%"];
-  mountPath = path: ''"${lib.escape ["\\" "\""] (escapeSpecifiers path)}"'';
+  storage = import ./storage.nix {inherit top lib config;};
+  inherit (storage) within path;
+  escapeSpecifiers = storage.escape;
+  mountPath = storage.unitPath;
 
   serviceModule = prefix: {name, ...}: {
     _class = "service";
@@ -50,25 +38,18 @@ top: {
         default = {};
         description = "Host storage for the service's named state directories. Unmapped directories keep their ordinary systemd storage.";
         type = types.attrsOf (types.submodule {
-          options = {
-            path = mkOption {
-              type = path;
-              description = ''
-                Dedicated host directory, owned by root with mode 0700. Its
-                data subdirectory is created if missing and bind-mounted
-                onto the corresponding state directory.
-              '';
+          options =
+            storage.requirements
+            // {
+              path = mkOption {
+                type = path;
+                description = ''
+                  Dedicated host directory, owned by root with mode 0700. Its
+                  data subdirectory is created if missing and bind-mounted
+                  onto the corresponding state directory.
+                '';
+              };
             };
-            mount = mkOption {
-              type = types.nullOr (types.either (types.enum [true]) path);
-              default = null;
-              description = ''
-                Require this filesystem before preparing the directory.
-                Use true for a mount at the directory itself or the absolute
-                mount point of a containing filesystem, including native ZFS.
-              '';
-            };
-          };
         });
       };
       stateDirectories = mkOption {
@@ -95,10 +76,8 @@ top: {
       inherit unit name;
       dataDir = directory.path;
       stateDirectory = service.idr.stateDirectories.${name} or null;
-      expectedMount =
-        if directory.mount == true
-        then directory.path
-        else directory.mount;
+      inherit (directory) allowExternalMount;
+      deps = storage.resolve directory.path directory.requiredMount;
       units = map (dash unit) (lib.attrNames service.systemd.services);
     })
     service.idr.dataDirs)
@@ -106,7 +85,7 @@ top: {
   mounted = lib.filter (entry: entry.stateDirectory != null) placed;
   byUnit = lib.zipAttrs (map (entry: lib.genAttrs entry.units (_: entry)) mounted);
   guard = entry: "idr-data-directory@${utils.escapeSystemdPath entry.dataDir}";
-  checkMount = entry: lib.mkIf (entry.expectedMount != null) (escapeSpecifiers entry.expectedMount);
+  checkMount = entry: lib.mkIf (entry.deps.mounts != []) (map escapeSpecifiers entry.deps.mounts);
 
   # The host paths of a unit's state directories.
   statePaths = unit: let
@@ -120,7 +99,6 @@ top: {
     map (entry: "${base}/${lib.head (lib.splitString ":" entry)}") entries;
   keeps = entry: unit: lib.elem entry.stateDirectory (statePaths unit);
 
-  within = outer: inner: outer == inner || lib.hasPrefix "${outer}/" inner;
   paths = lib.concatMap (entry: map (path: {inherit path entry;}) [entry.dataDir entry.stateDirectory]) mounted;
   overlaps = lib.concatLists (lib.imap0 (index: one:
     lib.concatMap (other:
@@ -138,17 +116,27 @@ in {
 
   config = {
     systemd.mounts =
-      map (entry: {
+      map (entry: let
+        providers = entry.deps.units;
+        late = providers != [];
+      in {
         what = escapeSpecifiers "${entry.dataDir}/data";
         where = entry.stateDirectory;
         # Keep the literal path for the mount unit's name.
         mountConfig.Where = lib.mkForce (escapeSpecifiers entry.stateDirectory);
         type = "none";
         options = "bind";
-        requires = ["${guard entry}.service"];
-        after = ["${guard entry}.service"];
+        requires = ["${guard entry}.service"] ++ providers;
+        after = ["${guard entry}.service"] ++ providers;
+        partOf = providers;
+        # Storage services start after sysinit.target. Early local mounts
+        # must finish before sysinit.target, which would introduce a cycle.
+        unitConfig.DefaultDependencies = lib.mkIf late false;
+        unitConfig.StopWhenUnneeded = lib.mkIf late true;
+        conflicts = lib.optional late "umount.target";
+        before = lib.optional late "umount.target";
         unitConfig.AssertPathIsMountPoint = checkMount entry;
-        wantedBy = ["local-fs.target"];
+        wantedBy = lib.optional (!late) "local-fs.target";
       })
       mounted;
 
@@ -181,12 +169,14 @@ in {
       // lib.listToAttrs (map (entry:
         lib.nameValuePair (guard entry) {
           overrideStrategy = "asDropin";
+          requires = entry.deps.units;
+          after = entry.deps.units;
           unitConfig.AssertPathIsMountPoint = checkMount entry;
         })
-      (lib.filter (entry: entry.expectedMount != null) mounted))
+      (lib.filter (entry: entry.deps.mounts != []) mounted))
       // lib.mapAttrs (_: entries: {config, ...}: let
         used = lib.filter (entry: keeps entry config) entries;
-        mounts = lib.unique (lib.filter (point: point != null) (map (entry: entry.expectedMount) used));
+        mounts = lib.unique (lib.concatMap (entry: entry.deps.mounts) used);
       in {
         unitConfig = lib.mkIf (used != []) {
           RequiresMountsFor = lib.concatMap (entry: map mountPath [entry.stateDirectory entry.dataDir]) used;
@@ -195,17 +185,17 @@ in {
       })
       byUnit;
 
+    idr.systemd.mountConsumers = lib.mapAttrs (unit: entries:
+      lib.concatMap (entry: entry.deps.units)
+      (lib.filter (entry: keeps entry machine.systemd.services.${unit}) entries)) (lib.filterAttrs (_: entries: lib.any (entry: entry.deps.units != []) entries) byUnit);
+
     assertions =
       map (entry: {
         assertion = entry.stateDirectory != null;
         message = "idr.dataDirs.${entry.name} of service ${entry.unit}: its module names no state directory to mount it on.";
       })
       placed
-      ++ map (entry: {
-        assertion = entry.expectedMount == null || within entry.expectedMount entry.dataDir;
-        message = "idr.dataDirs.${entry.name}.mount of service ${entry.unit} must be its path or an ancestor.";
-      })
-      mounted
+      ++ lib.concatMap (entry: entry.deps.checks "idr.dataDirs.${entry.name} of service ${entry.unit}" entry.allowExternalMount) mounted
       ++ map (entry: {
         assertion = lib.any (unit: machine.systemd.services ? ${unit} && keeps entry machine.systemd.services.${unit}) entry.units;
         message = "idr.dataDirs.${entry.name} of service ${entry.unit}: none of its units keeps its state in ${entry.stateDirectory}, its idr.stateDirectories.${entry.name}.";

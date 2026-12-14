@@ -40,7 +40,7 @@ in {
       idr.mesh.id = id;
       idr.dataDirs.default = {
         path = "/p1/rabbitmq";
-        mount = true;
+        requiredMount = true;
       };
 
   {{#include checks/examples.nix:broker}}

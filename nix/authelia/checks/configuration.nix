@@ -257,9 +257,9 @@
         services.inner = portal "bbbbbbbbbbbb" {idr.dataDirs.default.path = "/p1/inner";};
       };
     };
-  placed = placedWith {} {
+  placed = placedWith {idr.mountProviders."/p1/authelia".external = true;} {
     idr.dataDirs.default.path = "/p1/authelia";
-    idr.dataDirs.default.mount = true;
+    idr.dataDirs.default.requiredMount = true;
   };
   dataFailures = config: lib.filter (lib.hasPrefix "idr.dataDirs") (map (assertion: assertion.message) (lib.filter (assertion: !assertion.assertion) config.assertions));
   refusesData = text: config: lib.any (lib.hasInfix text) (dataFailures config);
@@ -496,10 +496,10 @@ in
   # Data directories.
   && lib.assertMsg (dataFailures placed == [] && binds placed "/p1/authelia" "/var/lib/private/authelia-auth" && binds placed "/p1/inner" "/var/lib/private/authelia-outer-inner") "A data directory must be bind-mounted onto its instance's state directory, also below another service."
   && lib.assertMsg (requiredMounts placed "auth" == [''"/var/lib/private/authelia-auth"'' ''"/p1/authelia"''] && requiredMounts placed "outer-inner" == [''"/var/lib/private/authelia-outer-inner"'' ''"/p1/inner"'']) "An instance must start after its data directory's bind."
-  && lib.assertMsg (placed.systemd.services."idr-data-directory@p1-authelia".unitConfig.AssertPathIsMountPoint == "/p1/authelia") "An instance that requires its data directory to be mounted must check it before preparing the directory."
+  && lib.assertMsg (placed.systemd.services."idr-data-directory@p1-authelia".unitConfig.AssertPathIsMountPoint == ["/p1/authelia"]) "An instance that requires its data directory to be mounted must check it before preparing the directory."
   && lib.assertMsg (refusesData "must be its path or an ancestor" (placedWith {} {
     idr.dataDirs.default.path = "/p1/authelia";
-    idr.dataDirs.default.mount = "/elsewhere";
+    idr.dataDirs.default.requiredMount = "/elsewhere";
   })) "A data directory's mount point must contain the data directory."
   && lib.assertMsg (requiredMounts placed "outer" == [] && requiredMounts placed "other" == [] && !(binds placed "/p1/authelia" "/var/lib/private/authelia-other") && mountUnits both == mountUnits (machine {})) "Services without a data directory must stay as they are."
   && lib.assertMsg (lib.all (path: throws (placedWith {} {idr.dataDirs.default.path = path;}).system.services.auth.idr.dataDirs.default.path) ["p1/authelia" "/p1/./authelia" "/p1//authelia" "/p1/authelia/" "/" builtins.storeDir "${builtins.storeDir}/authelia"]) "A data directory must be an absolute path in normal form outside the store."

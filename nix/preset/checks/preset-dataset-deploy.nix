@@ -35,7 +35,7 @@ top: {lib, ...}: {
         };
         system.services.workload = {
           idr.dataDirs.default.path = "/p1/workload";
-          idr.dataDirs.default.mount = true;
+          idr.dataDirs.default.requiredMount = true;
           idr.stateDirectories.default = "/var/lib/private/workload";
           process.argv = [
             pkgs.runtimeShell
@@ -94,7 +94,7 @@ top: {lib, ...}: {
           };
           system.services.workload.idr.dataDirs.default = {
             path = lib.mkForce "/p1/moved-data/app";
-            mount = lib.mkForce "/p1/moved-data";
+            requiredMount = lib.mkForce "/p1/moved-data";
           };
           environment.persistence."/persist".directories = [
             {

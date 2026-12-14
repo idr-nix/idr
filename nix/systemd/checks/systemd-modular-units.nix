@@ -2,8 +2,62 @@ top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
     # Mount paths are literal, even when they resemble systemd substitutions.
     keeperSuffix = " 100%";
+    sample = name: dependency: {
+      process.argv = ["/bin/true"];
+      idr.mountProviders."/srv/${name}" = {};
+      idr.dataDirs.default = {
+        path = "/srv/${dependency}/state";
+        requiredMount = "/srv/${dependency}";
+      };
+      idr.stateDirectories.default = "/var/lib/${name}";
+      systemd.service.serviceConfig.StateDirectory = name;
+    };
+    invalid =
+      (top.inputs.nixpkgs.lib.nixosSystem {
+        inherit (pkgs.pkgsLinux.stdenv.hostPlatform) system;
+        modules = [
+          top.self.modules.nixos.systemd
+          top.self.modules.nixos.sops
+          top.self.modules.nixos.secrets
+          {
+            system.stateVersion = "26.11";
+            systemd.services."volume@".serviceConfig.ExecStart = "/bin/true";
+            systemd.services.off.enable = false;
+            systemd.services.nested.serviceConfig.ExecStart = "/bin/true";
+            idr.mountProviders = {
+              "/srv/disk".unit = "volume@disk.service";
+              "/srv/off".unit = "off.service";
+              "/srv/off/child".unit = "nested.service";
+            };
+            systemd.mounts = [
+              {
+                enable = false;
+                where = "/srv/masked";
+                what = "tmpfs";
+                type = "tmpfs";
+              }
+            ];
+            system.services = {
+              a = sample "a" "b";
+              b = sample "b" "a";
+              missing = sample "missing" "masked";
+              disabled = sample "disabled" "off";
+              template = sample "template" "disk";
+              outside = lib.mkMerge [(sample "outside" "outside-pool") {idr.dataDirs.default.allowExternalMount = true;}];
+            };
+          }
+        ];
+      }).config;
+    errors = map (a: a.message) (lib.filter (a: !a.assertion) invalid.assertions);
+    has = fragment: lib.any (lib.hasInfix fragment) errors;
+    checked = assert has "dependency cycle involving a";
+    assert has "no declared mount at /srv/masked";
+    assert has "Mount provider off.service for disabled";
+    assert has "Mount provider off.service for nested";
+    assert !(has "volume@disk.service for template" || has "no declared mount at /srv/outside-pool");
+      pkgs.testers.runNixOSTest;
   in {
-    checks.systemd-modular-units = pkgs.testers.runNixOSTest {
+    checks.systemd-modular-units = checked {
       name = "systemd-modular-units";
 
       nodes.machine = let
@@ -32,13 +86,53 @@ top: {lib, ...}: {
             default.path = "/data/${suffix}${keeperSuffix}";
             archive = {
               path = "/archive/keeper";
-              mount = "/archive";
+              requiredMount = "/archive";
             };
           };
           system.services.keeper-root.idr.dataDirs.default.path = "/data/${suffix}-root";
         };
       in {
         imports = with top.self.modules.nixos; [sops secrets systemd];
+        system.services.backend = {
+          process.argv = ["${pkgs.coreutils}/bin/sleep" "infinity"];
+          idr.mountProviders."/srv/volume".unit = "attach";
+          systemd.services.attach = {
+            unitConfig.StopWhenUnneeded = true;
+            serviceConfig = {
+              Type = "oneshot";
+              RemainAfterExit = true;
+              ExecStart = [
+                "${pkgs.coreutils}/bin/test -f /run/provide"
+                "${pkgs.util-linux}/bin/mount --mkdir --bind /var/lib/volume /srv/volume"
+              ];
+              ExecStop = "${pkgs.util-linux}/bin/umount /srv/volume";
+              Restart = "on-failure";
+              RestartSec = "100ms";
+            };
+            unitConfig.StartLimitIntervalSec = 0;
+          };
+        };
+        systemd.tmpfiles.rules = [
+          "d /var/lib/volume 0700 root root -"
+          "d /var/lib/child 0700 root root -"
+        ];
+        idr.mountProviders."/srv/volume/child".unit = "child@data.service";
+        systemd.services."child@" = {
+          unitConfig.StopWhenUnneeded = true;
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            ExecStart = "${pkgs.util-linux}/bin/mount --mkdir --bind /var/lib/child /srv/volume/child";
+            ExecStop = "${pkgs.util-linux}/bin/umount /srv/volume/child";
+          };
+        };
+        system.services.attached = lib.mkMerge [
+          (keeper "/var/lib/private/attached" true)
+          {
+            idr.dataDirs.default.path = "/srv/volume/child/state";
+            systemd.service.wantedBy = lib.mkForce [];
+          }
+        ];
         system.services.probe = {
           process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
           systemd.timers.tick = {
@@ -79,6 +173,32 @@ top: {lib, ...}: {
 
         machine.wait_for_unit("multi-user.target")
 
+
+        def invocation(unit):
+            return machine.succeed(f"systemctl show {unit}.service --property=InvocationID --value").strip()
+
+        with subtest("a storage provider can recover without a deployment"):
+            machine.fail("systemctl start attached.service")
+            machine.fail("test -e /srv/volume/child")
+            machine.succeed("touch /run/provide")
+            machine.wait_until_succeeds("systemctl is-active attached.service", timeout=30)
+            first = invocation("attached")
+            machine.succeed("systemctl restart backend-attach.service")
+            machine.wait_until_succeeds("systemctl is-active attached.service", timeout=30)
+            assert first != invocation("attached")
+            machine.succeed("test $(wc -l < /var/lib/child/state/data/started) = 2")
+            machine.succeed("systemctl stop attached.service")
+            machine.wait_until_fails("mountpoint /srv/volume", timeout=20)
+
+        with subtest("a deliberate stop cancels an outstanding storage request"):
+            machine.succeed("rm /run/provide")
+            machine.fail("systemctl start attached.service")
+            machine.succeed("systemctl stop attached.service")
+            machine.wait_until_succeeds("systemctl show backend-attach -p SubState --value | grep -x dead", timeout=15)
+            machine.succeed("touch /run/provide", "systemctl start backend-attach.service")
+            machine.wait_until_fails("systemctl is-active backend-attach.service", timeout=20)
+            machine.fail("systemctl is-active attached.service")
+
         with subtest("a service's timer triggers the service of the same name"):
             machine.wait_until_succeeds("test -e /run/probe-tick")
             machine.succeed("systemctl cat probe-tick.timer")
@@ -92,9 +212,6 @@ top: {lib, ...}: {
             machine.succeed("systemctl show probe-child.service --property=Environment --value | tr ' ' '\\n' | grep -qx UNIT=probe-child")
 
         keepers = {"keeper": "/var/lib/private/keeper", "keeper-root": "/var/lib/keeper-root"}
-
-        def invocation(unit):
-            return machine.succeed(f"systemctl show {unit}.service --property=InvocationID --value").strip()
 
         def switch(place):
             """Deploys the configuration that places the keepers' data, as a

@@ -80,7 +80,7 @@ in {
       idr.mesh.peers.${rgw.mesh.id}.psk = top.idr-lib.secretSourceOf rgw.mesh.peers.${lokiId}.psk;
       idr.dataDirs.default = {
         path = "/p1/loki";
-        mount = true;
+        requiredMount = true;
       };
       idr.loki = {
         gateway.id = lokiGatewayId;

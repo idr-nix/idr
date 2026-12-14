@@ -39,8 +39,8 @@ workload, check the voters with
 
 Set `idr.dataDirs.default.path` for every replica. Use a directory as above with
 the [preset's persistent filesystem](../preset/README.md#persistent-data),
-or place it on a dedicated mounted filesystem using
-[`idr.dataDirs.default.mount`](../systemd/README.md#data-directories-of-modular-services).
+or require a dedicated filesystem to be mounted with
+[`idr.dataDirs.default.requiredMount`](../systemd/README.md#data-directories-of-modular-services).
 Keep the whole directory, including `instance-name.json`, with that VM.
 The mesh stores the assignments in the shared value `kafka-genesis`.
 A controller with its name and an empty data directory rejoins the

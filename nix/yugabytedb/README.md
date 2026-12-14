@@ -39,7 +39,7 @@ in {
       idr.mesh.peers.${id}.psk = {sopsFile = ./cluster-psk.enc.json; key = "psk";};
       idr.dataDirs.default = {
         path = "/p1/orders-db";
-        mount = true;
+        requiredMount = true;
       };
       idr.yugabytedb = {
         masters = 3;

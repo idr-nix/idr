@@ -49,7 +49,7 @@ in {
       idr.mesh.id = id;
       idr.dataDirs.default = {
         path = "/p1/mail";
-        mount = true;
+        requiredMount = true;
       };
 
       idr.kumomta = {

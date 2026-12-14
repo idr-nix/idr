@@ -40,7 +40,7 @@ in {
       idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk";};
       idr.dataDirs.default = {
         path = "/p1/shop-db";
-        mount = true;
+        requiredMount = true;
       };
       idr.postgresql = {
         package = pkgs.postgresql_18;
