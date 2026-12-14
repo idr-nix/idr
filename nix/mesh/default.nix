@@ -74,6 +74,7 @@ in
       tls
       transformers
       unix
+      unliftio
     ];
     executableToolDepends = [makeWrapper (lib.getBin buildPackages.haskellPackages.Agda)];
     postInstall = ''

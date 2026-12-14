@@ -124,3 +124,4 @@ executable idr-mesh
     , tls
     , transformers
     , unix
+    , unliftio

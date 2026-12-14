@@ -128,6 +128,18 @@ name can belong to only one peer. Exact names return IPv6 addresses directly.
 For a wildcard, an AAAA answer includes a CNAME to the peer's mesh name and
 its IPv6 addresses. Changing the names does not restart the workload.
 
+To discover the ready named instances and their ports, declare SRV records
+in the workload that looks them up. This works for routed peers too.
+
+```nix
+# In the client's service
+idr.mesh.srv."333333333333"."_orders._tcp.seed" = 8080;
+```
+
+A lookup of `_orders._tcp.seed.333333333333.mesh` returns one target such as
+`orders-1.333333333333.mesh` per ready named instance, each at port 8080.
+The peer still declares inbound access separately.
+
 Configure [other DNS names and upstream resolvers](../network/README.md#resolve-names)
 in `idr.network.dns`.
 

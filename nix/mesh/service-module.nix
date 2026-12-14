@@ -31,6 +31,12 @@ in {
       defaultText = lib.literalMD "Enabled when `idr.mesh.id` is set.";
       description = "Run the service as a mesh workload.";
     };
+    srv = mkOption {
+      type = types.attrsOf (types.attrsOf types.port);
+      default = {};
+      example = {"333333333333"."_orders._tcp.seed" = 8080;};
+      description = "SRV records by peer ID and owner relative to its mesh domain, pointing to ready named instances at the given port.";
+    };
     healthChecks = import ./readiness/options.nix lib;
 
     healthChecked = mkOption {
@@ -447,6 +453,10 @@ in {
     (lib.optionalAttrs (options ? idr.preset.enable) {idr.preset.enable = lib.mkDefault true;})
     {
       assertions = [
+        {
+          assertion = lib.all (id: builtins.match serviceIdPattern id != null && lib.all (owner: builtins.match "_[a-z0-9-]{1,62}[.]_(tcp|udp)([.][a-z0-9-]{1,63})?" owner != null) (lib.attrNames cfg.srv.${id})) (lib.attrNames cfg.srv);
+          message = "idr.mesh.srv expects peer IDs and owners like _orders._tcp or _orders._tcp.seed.";
+        }
         {
           assertion = cfg.initialInstance == null || cfg.instanceName != null;
           message = "idr.mesh.initialInstance needs a named instance.";

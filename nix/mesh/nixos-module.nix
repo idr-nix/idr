@@ -55,7 +55,7 @@ top: {
         dataDir = service.idr.dataDirs.default.path or null;
         stateDirectory = service.idr.stateDirectories.default or null;
         inherit (service.idr.network) restartOnAddressChange restartUnitsOnAddressChange;
-        inherit (service.idr.mesh) id instanceName initialInstance etcd peers firewall shared reloadOnShared ipv4Placeholder units weight leases tls declarations healthChecks healthChecked rolling;
+        inherit (service.idr.mesh) id instanceName initialInstance etcd srv peers firewall shared reloadOnShared ipv4Placeholder units weight leases tls declarations healthChecks healthChecked rolling;
         singleton = service.idr.mesh.singleton or {enable = false;};
       };
     });

@@ -48,6 +48,7 @@ top: {lib, ...}: {
         imports = [./alert-tests.nix];
         system.services = {
           app = {
+            idr.mesh.srv."333333333333"."_orders._tcp.seed" = 8080;
             idr.mesh.peers."444444444444".psk = meshFixture.secret "psk";
             idr.mesh.peers."333333333333".names = ["replicas.example.test" "*.replicas.example.test"];
             systemd.service.wantedBy = ["multi-user.target"];
@@ -376,6 +377,8 @@ top: {lib, ...}: {
               retry(lambda _: resolves(replica), timeout_seconds=30)
               expect_dns(alpha, "orders-1.333333333333", [replica])
               expect_dns(alpha, "orders-1.333333333333", [replica], "replica")
+              srv = inside("${lib.getExe' pkgs.pkgsLinux.dig "dig"} +short SRV _orders._tcp.seed.333333333333.mesh")
+              alpha.wait_until_succeeds(srv + " | grep -Fx '0 0 8080 orders-1.333333333333.mesh.'")
               saved = registration(beta)
               deploy(beta, "replica-name")
               wait_records(3, {saved["publicKey"]})

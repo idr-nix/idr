@@ -32,8 +32,8 @@ soaSuffix = " 30 30 3600 30"
 
 type AddressWeights = Map Text Int
 
-renderZone :: Text -> Text -> Map Text AddressWeights -> Map Text Text -> Integer -> Text
-renderZone origin nameserver records aliases serial =
+renderZone :: Text -> Text -> Map Text AddressWeights -> Map Text Text -> [Text] -> Integer -> Text
+renderZone origin nameserver records aliases services serial =
   T.unlines $
     [ "$ORIGIN " <> origin,
       "$TTL 5",
@@ -43,6 +43,7 @@ renderZone origin nameserver records aliases serial =
     ]
       ++ [name <> " IN AAAA " <> address | (name, addresses) <- Map.toList records, address <- Map.keys addresses]
       ++ [name <> " IN CNAME " <> target | (name, target) <- Map.toList aliases]
+      ++ services
   where
     -- The nameserver's name lies in the zone.
     host = if origin == "." then "ns.mesh." else "ns." <> origin
@@ -86,7 +87,7 @@ prepareView nameserver zone names routes =
   forM_ (("mesh.", zone) : (".", names) : [(meshName service, path) | (service, path) <- routes]) $ \(origin, path) -> do
     prepareDirectory nameserver path
     seed (path ++ ".weights") ""
-    seed path (TE.encodeUtf8 (renderZone origin nameserver Map.empty Map.empty initialSerial))
+    seed path (TE.encodeUtf8 (renderZone origin nameserver Map.empty Map.empty [] initialSerial))
   where
     seed path contents = do
       exists <- doesFileExist path
@@ -105,12 +106,12 @@ prepareDirectory nameserver output = do
   createDirectoryIfMissing False (takeDirectory output)
   setFileMode (takeDirectory output) 0o755
 
-writeZoneFile :: Text -> Text -> FilePath -> Map Text AddressWeights -> Map Text Text -> IO ()
-writeZoneFile origin nameserver output records aliases = do
+writeZoneFile :: Text -> Text -> FilePath -> Map Text AddressWeights -> Map Text Text -> [Text] -> IO ()
+writeZoneFile origin nameserver output records aliases services = do
   prepareDirectory nameserver output
   previous <- readOptionalFile output >>= traverse (either (fail . show) pure . TE.decodeUtf8')
   serial <- either fail pure $ maybe (Right initialSerial) (zoneSerial origin) previous
-  let render = renderZone origin nameserver records aliases
+  let render = renderZone origin nameserver records aliases services
       next
         | serial == 4294967295 = 1
         | otherwise = serial + 1
@@ -134,15 +135,26 @@ members installed =
     | (service, address, Just label) <- installed
     ]
 
-writeZone :: Text -> FilePath -> Map ServiceId AddressWeights -> Members -> IO ()
-writeZone nameserver output peers installed =
-  writeZoneFile "mesh." nameserver output (Map.mapKeys meshName peers <> members installed) Map.empty
+type Services = Map ServiceId (Map Text Int)
+
+srvRecords :: Services -> Map ServiceId AddressWeights -> Members -> [Text]
+srvRecords services ready installed =
+  [ owner <> "." <> meshName service <> " IN SRV 0 0 " <> T.pack (show port) <> " " <> instanceNameText label <> "." <> meshName service
+  | (service, address, Just label) <- installed,
+    Just addresses <- [Map.lookup service ready],
+    Map.member address addresses,
+    (owner, port) <- Map.toList (Map.findWithDefault Map.empty service services)
+  ]
+
+writeZone :: Services -> Text -> FilePath -> Map ServiceId AddressWeights -> Members -> IO ()
+writeZone services nameserver output peers installed =
+  writeZoneFile "mesh." nameserver output (Map.mapKeys meshName peers <> members installed) Map.empty (srvRecords services peers installed)
 
 -- The names the workload resolves to its installed peers, each with a peer's
 -- mesh address.
 writeNames :: Text -> FilePath -> [(Text, ServiceId)] -> Map ServiceId AddressWeights -> IO ()
 writeNames nameserver output names peers =
-  writeZoneFile "." nameserver output records aliases
+  writeZoneFile "." nameserver output records aliases []
   where
     available = [(name <> ".", meshName service, addresses) | (name, service) <- names, Just addresses <- [Map.lookup service peers]]
     -- CoreDNS matches weights against the owner of the AAAA record. Wildcard
@@ -154,8 +166,8 @@ writeNames nameserver output names peers =
 
 -- The instances of a peer service that a linked workload forwards, in the
 -- zone of the service's name in a view that reaches it through that workload.
-writeRouted :: Text -> FilePath -> ServiceId -> AddressWeights -> Members -> IO ()
-writeRouted nameserver output service addresses installed =
-  writeZoneFile origin nameserver output (Map.singleton origin addresses <> members (filter (\(owner, _, _) -> owner == service) installed)) Map.empty
+writeRouted :: Services -> Text -> FilePath -> ServiceId -> AddressWeights -> Members -> IO ()
+writeRouted services nameserver output service addresses installed =
+  writeZoneFile origin nameserver output (Map.singleton origin addresses <> members (filter (\(owner, _, _) -> owner == service) installed)) Map.empty (srvRecords services (Map.singleton service addresses) installed)
   where
     origin = meshName service

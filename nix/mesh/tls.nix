@@ -18,11 +18,7 @@
   cfg = config.idr.mesh;
   systemctl = lib.getExe' config.systemd.package "systemctl";
   ca = lib.getExe (pkgs.callPackage ./ca {});
-  invalidate = pkgs.writers.writeNu "idr-mesh-tls-result" ''
-    def main [marker: path] {
-      if $env.SERVICE_RESULT != "success" { rm --force $marker }
-    }
-  '';
+  invalidate = pkgs.writers.writeNu "idr-mesh-step-result" (builtins.readFile ./step-result.nu);
   issuers = lib.filterAttrs (_: service: service.tls.caSecret != null) meshServices;
   issuedDirectory = name: "/var/lib/idr-mesh/tls/issued/${name}";
   # A group's name has at most 31 characters.

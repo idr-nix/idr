@@ -1,5 +1,4 @@
 {-# LANGUAGE DataKinds #-}
-{-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 
@@ -14,7 +13,7 @@ import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Concurrent.STM (TVar, check, modifyTVar', orElse, readTVar, registerDelay, stateTVar)
 import Control.Concurrent.STM qualified as STM
 import Control.Exception qualified as E
-import Control.Monad (forM, forM_, guard, unless, void, when)
+import Control.Monad (forM_, guard, unless, void, when)
 import Data.Aeson
 import Data.Aeson.Types (parseEither)
 import Data.ByteString (ByteString)
@@ -31,7 +30,6 @@ import Effectful.Concurrent.STM (atomically, readTVarIO)
 import Effectful.Exception (finally, trySync)
 import Effectful.Reader.Static (Reader, asks, runReader)
 import GHC.Conc (threadWaitReadSTM)
-import GHC.Generics (Generic)
 import IDR.Common.Certificate (Fingerprint, fingerprintText)
 import IDR.Common.Process (callChild, readChild)
 import IDR.Mesh.Addresses qualified as Addresses
@@ -83,6 +81,7 @@ import System.Posix.Files (setFileMode)
 import System.Posix.Signals (Handler (Catch), installHandler, sigTERM)
 import System.Posix.User (getUserEntryForName, userID)
 import System.Timeout (timeout)
+import UnliftIO.Async (pooledForConcurrentlyN)
 
 -- The inclusive WireGuard port range.
 data Config = Config {firstPort, lastPort :: Int}
@@ -481,18 +480,20 @@ prepareValues ns = liftIO $ do
 -- the others, and fail the request.
 refresh :: (Server es) => Eff es ()
 refresh = do
-  names <- liftIO (Map.keys . Inventory.services <$> Inventory.readInventory)
-  failed <- fmap concat . forM names $ \name -> do
-    refreshed <- trySync . locked name . liftIO $ do
-      ns <- either fail pure (NS.parseService name)
-      inventory <- Inventory.readInventory
-      forM_ (Map.lookup name (Inventory.services inventory)) $ \service -> do
-        prepare ns
-        due <- Shared.refresh name service
-        when due $ Shared.reload name
-    case refreshed of
-      Right () -> pure []
-      Left err -> [name] <$ logLine ("Could not refresh the shared values of " ++ name ++ ": " ++ describe err)
+  inventoryNow <- liftIO Inventory.cachedReader
+  names <- liftIO (Map.keys . Inventory.services <$> inventoryNow)
+  failed <- withEffToIO (ConcUnlift Persistent Unlimited) $ \run ->
+    fmap concat . pooledForConcurrentlyN 8 names $ \name -> run $ do
+      refreshed <- trySync . locked name . liftIO $ do
+        ns <- either fail pure (NS.parseService name)
+        inventory <- inventoryNow
+        forM_ (Map.lookup name (Inventory.services inventory)) $ \service -> do
+          prepare ns
+          due <- Shared.refresh name service
+          when due $ Shared.reload name
+      case refreshed of
+        Right () -> pure []
+        Left err -> [name] <$ logLine ("Could not refresh the shared values of " ++ name ++ ": " ++ describe err)
   unless (null failed) . liftIO . fail $ "Could not refresh the shared values of " ++ unwords failed
 
 -- A workload's key stores, applied state and shared values go once it left
@@ -558,7 +559,7 @@ finish ns outcome = do
   let serving = Apply.serving outcome
   forM_ (Map.lookup (NS.serviceName ns) (views dns)) $ \z -> do
     let own = [(owner, at, Just label) | Just (owner, at, label) <- [Apply.localName outcome]]
-    Dns.writeZone (serverAddress z) (zone z) serving (Apply.installed outcome ++ own)
+    Dns.writeZone (srv z) (serverAddress z) (zone z) serving (Apply.installed outcome ++ own)
     Dns.writeNames (serverAddress z) (namesZone z) (Apply.named outcome) serving
   writeRouted dns ns (Apply.forwarding outcome) serving (Apply.installed outcome)
 
@@ -584,9 +585,9 @@ writeRouted dns ns forwarding installed members =
           z <- Map.lookup client (views dns)
           r <- Map.lookup client (routed dns) >>= Map.lookup service
           guard (router r == Just (NS.serviceName ns))
-          pure (serverAddress z, routedZone r)
-    forM_ target $ \(server, path) ->
-      Dns.writeRouted server path service (Map.findWithDefault Map.empty service installed) members
+          pure (z, routedZone r)
+    forM_ target $ \(z, path) ->
+      Dns.writeRouted (srv z) (serverAddress z) path service (Map.findWithDefault Map.empty service installed) members
 
 publish :: NS.Workload -> Apply.Outcome -> IO ()
 publish ns outcome = do
@@ -609,9 +610,10 @@ writeStatus ns status = do
     atomicWriteWithMode 0o644 (statusFile (NS.serviceName ns)) (encodeState statusVersion status)
 
 -- The DNS server address and zone files of each workload's view.
-data Zone = Zone {serverAddress :: Text, zone :: FilePath, namesZone :: FilePath} deriving (Generic)
+data Zone = Zone {serverAddress :: Text, zone :: FilePath, namesZone :: FilePath, srv :: Map ServiceId (Map Text Int)}
 
-instance FromJSON Zone
+instance FromJSON Zone where
+  parseJSON = withObject "mesh zone" $ \o -> Zone <$> o .: "serverAddress" <*> o .: "zone" <*> o .: "namesZone" <*> o .:? "srv" .!= Map.empty
 
 -- The zone of a service that a view reaches through a linked workload.
 data Routed = Routed {router :: Maybe String, routedZone :: FilePath}

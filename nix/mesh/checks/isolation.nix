@@ -649,30 +649,32 @@ top: {lib, ...}: {
               assert "DNS:tls.example.test" in limits and "IP:0.0.0.0/0.0.0.0" in limits, limits
               assert json.loads(beta.succeed(f"jq -c .value.limits {value}")) == [["tls.example.test"]]
 
-              # A second issuance can run between the first one and
+              # A second preparation can run between the first one and
               # the application's check of its startup prerequisites.
-              override = "/run/systemd/system/idr-mesh-tls@tlsd.service.d"
-              marker = "/run/idr-mesh-steps/tlsd/tls"
-              beta.succeed(
-                  f"mkdir -p {override}",
-                  "printf '[Service]\\nExecStartPre=${pkgsLinux.coreutils}/bin/touch /run/refreshing\\n"
-                  "ExecStartPre=${pkgsLinux.coreutils}/bin/sleep 3\\nExecStartPre=${pkgsLinux.coreutils}/bin/false\\n'"
-                  f" > {override}/delay.conf",
-                  "systemctl daemon-reload",
-                  "systemctl start --no-block idr-mesh-tls@tlsd.service",
-              )
-              beta.wait_until_succeeds("test -e /run/refreshing", timeout=15)
-              beta.succeed(f"test -r {marker}")
-              beta.wait_until_succeeds("systemctl is-failed idr-mesh-tls@tlsd.service", timeout=15)
-              beta.fail(f"test -e {marker}")
-              alpha.succeed(fetch.format("tls.example.test"))
-              beta.succeed(f"rm {override}/delay.conf", "systemctl daemon-reload")
+              for step, result in [("tls", "tls"), ("prepare", "prepared")]:
+                  unit = f"idr-mesh-{step}@tlsd.service"
+                  override = f"/run/systemd/system/{unit}.d"
+                  marker = f"/run/idr-mesh-steps/tlsd/{result}"
+                  beta.succeed(
+                      f"mkdir -p {override}",
+                      "printf '[Service]\\nExecStartPre=${pkgsLinux.coreutils}/bin/touch /run/refreshing\\n"
+                      "ExecStartPre=${pkgsLinux.coreutils}/bin/sleep 3\\nExecStartPre=${pkgsLinux.coreutils}/bin/false\\n'"
+                      f" > {override}/delay.conf",
+                      "systemctl daemon-reload",
+                      f"systemctl start --no-block {unit}",
+                  )
+                  beta.wait_until_succeeds("test -e /run/refreshing", timeout=15)
+                  beta.succeed(f"test -r {marker}")
+                  beta.wait_until_succeeds(f"systemctl is-failed {unit}", timeout=15)
+                  beta.fail(f"test -e {marker}")
+                  alpha.succeed(fetch.format("tls.example.test"))
+                  beta.succeed(f"rm {override}/delay.conf /run/refreshing", "systemctl daemon-reload",
+                               f"systemctl start {unit}", f"test -r {marker}")
               # A run within a day of the last one issues nothing, and the
               # workload goes on.
               served = "openssl s_client -connect [::1]:8443 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint"
               tlsd = beta.succeed("systemctl show tlsd.service --property=MainPID --value").strip()
               first_served = beta.succeed(inside(served, "tlsd"))
-              beta.succeed("systemctl start idr-mesh-tls@tlsd.service", f"test -r {marker}")
               assert beta.succeed("systemctl show tlsd.service --property=MainPID --value").strip() == tlsd
               # Without the certificate on record, as a day later, it issues
               # another, and the workload restarts to serve it.
@@ -720,8 +722,9 @@ top: {lib, ...}: {
               alpha.succeed("systemctl restart caller.service")
               wait_registered(alpha, "caller")
               beta.wait_until_succeeds(f"jq -e '(.value.certificates | length) == 1' {value}", timeout=120)
-              alpha.wait_until_succeeds(more, timeout=90)
-              alpha.succeed(fetch.format("tls.example.test"))
+              # The server restarts with the new certificate. The two names
+              # can have different cached answers while it registers again.
+              alpha.wait_until_succeeds(more + " && " + fetch.format("tls.example.test"), timeout=90)
         '';
     });
   };

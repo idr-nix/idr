@@ -9,12 +9,13 @@
 }: let
   profiles = config.idr.network.dns.profiles;
   readerGroup = "idr-mesh-dns-readers";
-  services = lib.mapAttrs (name: _: let
+  services = lib.mapAttrs (name: service: let
     hash = builtins.hashString "sha256" name;
   in
     profiles.${name}
     // {
       inherit hash;
+      inherit (service) srv;
       zone = "/run/idr-mesh-dns/zones/${hash}/mesh.zone";
       namesZone = "/run/idr-mesh-dns/zones/${hash}/names.zone";
     })

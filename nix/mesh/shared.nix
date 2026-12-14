@@ -31,8 +31,7 @@
     ++ ["firewall"]
     ++ lib.optional service.ipv4Placeholder "ipv4"
     ++ lib.optional (owner && service.tls.caSecret != null) "tls";
-  marked = step: "${pkgs.coreutils}/bin/install -D --mode=0644 /dev/null ${steps}/%i/${step}";
-  unmarked = step: "${pkgs.coreutils}/bin/rm --force ${steps}/%i/${step}";
+  invalidate = pkgs.writers.writeNu "idr-mesh-step-result" (builtins.readFile ./step-result.nu);
 in {
   config = lib.mkIf cfg.enable {
     systemd.tmpfiles.rules =
@@ -142,9 +141,9 @@ in {
           unitConfig.StartLimitIntervalSec = 0;
           serviceConfig = {
             Type = "oneshot";
-            ExecStartPre = unmarked "prepared";
             ExecStart = "${setupExe} ctl prepare %i";
-            ExecStartPost = marked "prepared";
+            ExecStartPost = "${pkgs.coreutils}/bin/touch ${steps}/%i/prepared";
+            ExecStopPost = "${invalidate} ${steps}/%i/prepared";
             TimeoutStartSec = "3min";
           };
         };

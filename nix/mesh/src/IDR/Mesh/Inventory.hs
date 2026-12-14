@@ -10,14 +10,17 @@ module IDR.Mesh.Inventory
     Singleton (..),
     inventoryFile,
     readInventory,
+    cachedReader,
     resolveName,
     generateName,
     settingsFile,
   )
 where
 
+import Control.Concurrent.MVar (modifyMVar, newMVar)
 import Control.Monad (unless)
 import Data.Aeson
+import Data.ByteString qualified as BS
 import Data.List (stripPrefix)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -27,7 +30,7 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as Text
 import GHC.Generics (Generic)
 import IDR.Common.State (Held (..), readHeld)
-import IDR.Mesh.Common (atomicWriteWithMode, durableWrite, encodeState, readJson, readSaved)
+import IDR.Mesh.Common (atomicWriteWithMode, decodeJson, durableWrite, encodeState, readJson, readSaved)
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.PeerData (InstanceName, MeshPrefix, ServiceId, lowerHex)
 import System.FilePath ((<.>), (</>))
@@ -137,6 +140,19 @@ inventoryFile = "/etc/idr-mesh/services.json"
 
 readInventory :: IO Inventory
 readInventory = readJson inventoryFile
+
+-- Each workload must see a deployment immediately, but parsing the
+-- entire inventory per workload would make a refresh quadratic.
+cachedReader :: IO (IO Inventory)
+cachedReader = do
+  cache <- newMVar Nothing
+  pure $ do
+    bytes <- BS.readFile inventoryFile
+    modifyMVar cache $ \previous -> case previous of
+      Just (old, value) | old == bytes -> pure (previous, value)
+      _ -> do
+        value <- decodeJson inventoryFile bytes
+        pure (Just (bytes, value), value)
 
 -- A workload's ID and declared peers, with the paths of their PSKs.
 settingsFile :: String -> FilePath
