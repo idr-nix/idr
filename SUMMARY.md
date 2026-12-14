@@ -61,6 +61,7 @@
   - [Mimir](./nix/mimir/README.md)
   - [Tempo](./nix/tempo/README.md)
   - [Pyroscope](./nix/pyroscope/README.md)
+  - [GlitchTip](./nix/glitchtip/README.md)
   - [Grafana](./nix/grafana/README.md)
   - [Alertmanager](./nix/alertmanager/README.md)
 

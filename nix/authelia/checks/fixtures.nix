@@ -7,7 +7,7 @@ pkgs.runCommand "authelia-test-fixtures" {nativeBuildInputs = [pkgs.openssl pkgs
   mkdir "$out"
   cd "$out"
   openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=authelia-test-ca \
-    -keyout ca.key -out ca.pem 2> /dev/null
+    -addext "keyUsage=critical,keyCertSign,cRLSign" -keyout ca.key -out ca.pem 2> /dev/null
   issue() {
     openssl req -newkey rsa:2048 -nodes -subj "/CN=$2" -keyout "$1.key" -out "$1.csr" 2> /dev/null
     openssl x509 -req -in "$1.csr" -CA ca.pem -CAkey ca.key -CAcreateserial -days 3650 \

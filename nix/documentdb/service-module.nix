@@ -115,6 +115,7 @@ in {
     database = mkOption {
       type = types.str;
       default = login;
+      defaultText = lib.literalMD "`postgres` for PostgreSQL or `yugabyte` for YugabyteDB";
       description = "SQL database containing the DocumentDB catalogs.";
     };
     port = mkOption {
