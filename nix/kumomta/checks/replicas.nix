@@ -41,6 +41,11 @@ top: {lib, ...}: {
         idr.kumomta = {
           hostname = "mx.example.com";
           spool.flush = true;
+          capture = {
+            mode = "copy";
+            meshId = "dddddddddddd";
+            inherit psk;
+          };
           clients.billing = {
             meshId = billingId;
             inherit psk;
@@ -67,7 +72,7 @@ top: {lib, ...}: {
       name = "kumomta-replicas";
 
       defaults = {
-        environment.systemPackages = [pkgsLinux.swaks];
+        environment.systemPackages = [pkgsLinux.swaks top.self.packages.${pkgsLinux.stdenv.hostPlatform.system}.idr-kumomta];
         networking.firewall.filterForward = true;
       };
 
@@ -92,14 +97,32 @@ top: {lib, ...}: {
         };
 
         gamma = {
+          specialisation.disabled.configuration.system.services.mail.idr.kumomta = {
+            capture = lib.mkForce null;
+            policy = ''
+              kumo.on('spool_message_enumerated', function(msg)
+                msg:set_meta('queue', 'customer.example')
+              end)
+            '';
+          };
           idr.network.dns.nameservers = ["192.168.1.1"];
-          system.services.mail = gateway "mail";
+          system.services.mail = {
+            imports = [(gateway "mail")];
+            idr.kumomta.capture.mode = lib.mkForce "local";
+          };
+          specialisation.copy.configuration.system.services.mail.idr.kumomta.capture.mode = lib.mkOverride 40 "copy";
         };
 
         beta = {config, ...}: {
-          environment.systemPackages = [top.self.packages.${pkgsLinux.stdenv.hostPlatform.system}.idr-kumomta];
           idr.network.dns.nameservers = ["192.168.1.1"];
           system.services = {
+            inbox = {
+              imports = [config.system.services.mail.idr.kumomta.capture.module];
+              idr.mailpit.retention = {
+                maxAge = null;
+                maxMessages = null;
+              };
+            };
             mail = gateway "mail";
             mail-2 = gateway "mail-2";
             billing = {
@@ -202,12 +225,15 @@ top: {lib, ...}: {
               beta.succeed("systemctl stop billing.service")
               status, out = alpha.execute("swaks --server 192.168.1.2 --port 25 --from a@internet.example --to support@billing.example.com 2>&1")
               assert status == 0, out
+              gamma.start()
               time.sleep(10)
               beta.succeed("systemctl start billing.service")
               beta.wait_until_succeeds("grep -l support@billing.example.com /var/lib/private/billing/mail/*.json", timeout=90)
 
-          with subtest("another VM joins with the same gateway configuration"):
-              gamma.start()
+          inbox = inside("curl -fsS http://[::1]:8025/api/v1/messages?limit=1000", "inbox")
+          beta.wait_until_succeeds(inbox + " | grep -q support@billing.example.com", timeout=90)
+
+          with subtest("a local gateway shares the inbox and still delivers over the mesh"):
               gamma.succeed("systemctl start mail.service")
               wait_registered(gamma, "mail")
               name = json.loads(gamma.succeed("cat /data/mail/instance-name.json"))["state"]
@@ -215,6 +241,35 @@ top: {lib, ...}: {
               beta.wait_until_succeeds(inside("jq -e '.instances | length == 3' /run/idr-mesh/peers/${gatewayId}.json", "billing"), timeout=90)
               alpha.succeed("swaks --server 192.168.1.3 --from a@internet.example --to new@billing.example.com")
               beta.wait_until_succeeds("grep -l new@billing.example.com /var/lib/private/billing/mail/*.json", timeout=60)
+              beta.wait_until_succeeds(inbox + " | grep -q new@billing.example.com", timeout=90)
+              gamma.fail(inside("getent hosts mx.customer.example", "mail"))
+              gamma.fail(inside("ip route get 192.168.1.1", "mail"))
+              hidden = [f"hidden{i}@customer.example" for i in range(101)]
+              send = "swaks -6 --server ::1 --from a@example.com --to "
+              gamma.succeed(inside(send + "local@customer.example," + ",".join(hidden)
+                                  + " --header 'To: local@customer.example' --attach /etc/hosts", "mail"))
+              beta.wait_until_succeeds(inbox + " | grep -q local@customer.example", timeout=60)
+              messages = json.loads(beta.succeed(inbox))["messages"]
+              copies = [m for m in messages if any(a["Address"] == "local@customer.example" for a in m["To"])]
+              assert len(copies) == 1 and copies[0]["Attachments"] == 1, copies
+              assert {a["Address"] for a in copies[0]["Bcc"]} == set(hidden), copies
+
+          with subtest("enabling delivery never sends local mail out of the spool"):
+              gamma.succeed("/run/booted-system/specialisation/copy/bin/switch-to-configuration test")
+              gamma.wait_until_succeeds(inside(send + "copy@customer.example", "mail"))
+              alpha.wait_until_succeeds("grep -l copy@customer.example /var/lib/mx/*.json", timeout=60)
+              beta.wait_until_succeeds(inbox + " | grep -q copy@customer.example", timeout=60)
+              assert not delivered().intersection(hidden + ["local@customer.example"])
+
+          with subtest("disabling capture leaves undelivered copies on their own queue"):
+              beta.succeed("systemctl stop inbox")
+              gamma.succeed(inside(send + "pending@customer.example", "mail"))
+              alpha.wait_until_succeeds("grep -l pending@customer.example /var/lib/mx/*.json", timeout=60)
+              gamma.succeed("/run/booted-system/specialisation/disabled/bin/switch-to-configuration test")
+              gamma.wait_until_succeeds("idr-kumomta mail queue-summary | grep idr-capture", timeout=60)
+              gamma.succeed(inside(send + "ordinary@customer.example", "mail"))
+              alpha.wait_until_succeeds("grep -l ordinary@customer.example /var/lib/mx/*.json", timeout=60)
+              alpha.succeed("test $(grep -l pending@customer.example /var/lib/mx/*.json | wc -l) -eq 1")
         '';
     });
   };

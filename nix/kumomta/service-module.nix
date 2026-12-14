@@ -16,6 +16,8 @@ top: {
   inherit (systemdPackage.stdenv.hostPlatform) system;
   pkgs = top.inputs.nixpkgs.legacyPackages.${system};
   meshId = config.idr.mesh.id;
+  capture = cfg.capture;
+  local = capture != null && capture.mode == "local";
   prefix = config.idr.mesh.ipv6Prefix;
 
   # idr's systemd module names the unit; without it, the directory of the
@@ -107,6 +109,7 @@ top: {
           inherit (entry.client.receive) port;
         })
       received);
+      gatewayNetwork = network {inherit meshId;};
       inherit monitor;
     }
     // startup secretPath
@@ -116,6 +119,15 @@ top: {
     spool = mapSettingsSecrets secretPath cfg.spool;
     logs = mapSettingsSecrets secretPath cfg.logs;
     tsa = cfg.tsa.enable;
+    capture =
+      if capture == null
+      then null
+      else {
+        inherit (capture) mode port;
+        name = "${capture.meshId}.mesh";
+        peers = "/run/idr-mesh/peers/${capture.meshId}.json";
+        network = network capture;
+      };
   };
   contents = secretPath: {
     "listener.json" = mapSettingsSecrets secretPath listener;
@@ -242,10 +254,53 @@ in {
       type = types.nonEmptyStr;
       example = "mx1.example.com";
       description = ''
-        Name of this machine's public addresses, IPv4 and IPv6, which their
-        PTR records give: the greeting of the SMTP listener and the EHLO name
-        of deliveries.
+        Name for the SMTP greeting and EHLO. Use the public addresses'
+        PTR name for internet delivery. A local gateway can use an internal name.
       '';
+    };
+
+    capture = mkOption {
+      default = null;
+      description = "Capture accepted SMTP transactions in a shared Mailpit inbox.";
+      type = types.nullOr (types.submodule {
+        options = {
+          mode = mkOption {
+            type = types.enum ["local" "copy"];
+            description = "Deliver only to Mailpit and receiving mesh clients in local mode, or keep external delivery too in copy mode.";
+          };
+          meshId = mkOption {
+            type = types.strMatching "[0-9a-f]{12}";
+            description = "Mesh ID of the inbox.";
+          };
+          psk = mkOption {
+            type = top.idr-lib.types.secret;
+            description = "WireGuard preshared key shared with the inbox.";
+          };
+          port = mkOption {
+            type = types.port;
+            default = 1025;
+            description = "SMTP port of the inbox.";
+          };
+          module = mkOption {
+            type = types.deferredModule;
+            readOnly = true;
+            description = "Import on the inbox to run Mailpit and accept SMTP from the gateway replicas.";
+          };
+        };
+        config.module = {
+          _class = "service";
+          key = "${toString ./service-module.nix}#capture#${meshId}";
+          imports = [top.self.modules.service.mailpit (peerModule capture.meshId)];
+          idr.mesh.id = capture.meshId;
+          idr.mesh.peers.${meshId}.inbound = [
+            {
+              proto = "tcp";
+              inherit (capture) port;
+            }
+          ];
+          idr.mailpit.smtpPort = capture.port;
+        };
+      });
     };
 
     clients = mkOption {
@@ -410,7 +465,11 @@ in {
         `kumo` as KumoMTA's module, before IDR sets up the helpers. Handlers
         of `init`, `smtp_server_ehlo` and `smtp_server_message_received` run
         after IDR's; for a message, after the sender check and the queue
-        helper and before DKIM signing.
+        helper and before DKIM signing. With capture, the operator's
+        `smtp_server_split_transaction` determines the ordinary batches.
+        The capture batch skips message edits, signing and the handlers
+        of `requeue_message`, `spool_message_enumerated` and
+        `throttle_insert_ready_queue` so a fallback relay cannot take it.
         `get_queue_config` handlers run after IDR's for received domains and
         before the queue helper's. An event that IDR or a helper handles
         itself fails the build: `smtp_server_get_dynamic_parameters`,
@@ -430,7 +489,7 @@ in {
 
   config = {
     assertions = let
-      ids = map (client: client.meshId) (lib.attrValues cfg.clients);
+      ids = map (client: client.meshId) (lib.attrValues cfg.clients) ++ lib.optional (capture != null) capture.meshId;
       domains = map (entry: lib.toLower entry.domain) received;
       owned = lib.filter (path: lib.hasAttrByPath path cfg) [["listener" "listen"] ["spool" "name"] ["spool" "path"] ["logs" "log_dir"]];
     in [
@@ -440,15 +499,15 @@ in {
       }
       {
         assertion = lib.allUnique ids && !(lib.elem meshId ids);
-        message = "idr.kumomta.clients of service ${unit} have one mesh ID each, other than the gateway's.";
+        message = "idr.kumomta.clients and capture of service ${unit} have one mesh ID each, other than the gateway's.";
       }
       {
         assertion = lib.allUnique domains;
         message = "idr.kumomta.clients of service ${unit}: each domain of receive.domains belongs to one client.";
       }
       {
-        assertion = (cfg.spool.flush or false) != true || !deferred (mapSettingsSecrets (secret: toString secret.path) cfg.listener);
-        message = "idr.kumomta of service ${unit}: spool.flush requires deferred_queue and deferred_spool to be off throughout listener, including peer and via blocks.";
+        assertion = (capture == null && (cfg.spool.flush or false) != true) || !deferred (mapSettingsSecrets (secret: toString secret.path) cfg.listener);
+        message = "idr.kumomta of service ${unit}: capture and spool.flush require deferred_queue and deferred_spool to be off throughout listener, including peer and via blocks.";
       }
       {
         assertion = owned == [];
@@ -488,7 +547,10 @@ in {
 
     idr.mesh = {
       instanceName = lib.mkDefault {generate = true;};
-      peers = lib.mkMerge (lib.mapAttrsToList (_: client: {
+      peers = lib.mkMerge (lib.optional (capture != null) {
+          ${capture.meshId}.psk = capture.psk;
+        }
+        ++ lib.mapAttrsToList (_: client: {
           ${client.meshId} = {
             inherit (client) psk;
             inbound = [
@@ -507,7 +569,7 @@ in {
       };
       units = lib.optional cfg.tsa.enable "tsa";
     };
-    idr.network = {
+    idr.network = lib.mkIf (!local) {
       # Deliveries to MX hosts, and MTA-STS policies over HTTPS.
       dns.upstream = lib.mkDefault "physical";
       links.physical.routes = lib.mkDefault (top.idr-lib.uplinkRoutes [

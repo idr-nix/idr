@@ -114,9 +114,13 @@ top: {lib, ...}: {
             })
           ];
           security.pki.certificateFiles = ["${keys}/ca.pem"];
-          environment.systemPackages = [top.self.packages.${pkgsLinux.stdenv.hostPlatform.system}.idr-kumomta pkgsLinux.zstd];
+          environment.systemPackages = [top.self.packages.${pkgsLinux.stdenv.hostPlatform.system}.idr-kumomta pkgsLinux.zstd pkgsLinux.sqlite];
           idr.network.dns.nameservers = ["192.168.1.1"];
           system.services = {
+            inbox = {
+              imports = [config.system.services.mail.idr.kumomta.capture.module application];
+              idr.dataDirs.default.path = "/data/inbox";
+            };
             mail = {config, ...}: {
               imports = [top.self.modules.service.kumomta application];
               idr.mesh.id = gatewayId;
@@ -147,6 +151,11 @@ top: {lib, ...}: {
               };
               idr.kumomta = {
                 hostname = "mx.example.com";
+                capture = {
+                  mode = "copy";
+                  meshId = "dddddddddddd";
+                  inherit psk;
+                };
                 clients = {
                   billing = {
                     meshId = billingId;
@@ -169,6 +178,12 @@ top: {lib, ...}: {
                 };
                 queues.queue = {
                   default.retry_interval = "5s";
+                  "held.example".protocol.smtp.mx_list = [
+                    {
+                      name = "mx.customer.example";
+                      addr = "192.168.1.1:25";
+                    }
+                  ];
                   "partner.example".routing_domain = "smtp.provider.example";
                 };
                 shaping."smtp.provider.example" = {
@@ -192,8 +207,23 @@ top: {lib, ...}: {
                     log_parameters = { meta = { 'tenant', 'invoice' } },
                   }
 
+                  kumo.on('smtp_server_split_transaction', function(msg)
+                    if msg:recipient_list()[1].domain == 'blocked.example' then
+                      return {}
+                    end
+                  end)
+
+                  kumo.on('requeue_message', function(msg)
+                    if msg:recipient_list()[1].domain == 'partner.example' then
+                      msg:set_meta('queue', 'customer.example')
+                    end
+                  end)
+
                   kumo.on('smtp_server_message_received', function(msg)
                     local invoice = msg:get_first_named_header_value 'X-Invoice'
+                    if invoice == 'blocked' then
+                      kumo.reject(550, 'invoice blocked')
+                    end
                     if invoice then
                       msg:set_meta('invoice', invoice)
                       msg:remove_all_named_headers 'X-Invoice'
@@ -225,6 +255,11 @@ top: {lib, ...}: {
               idr.mesh.id = shopId;
               process.argv = [(lib.getExe' pkgsLinux.coreutils "sleep") "infinity"];
             };
+          };
+          specialisation.local.configuration.system.services.mail.idr.kumomta.capture.mode = lib.mkForce "local";
+          specialisation.reload.configuration.system.services.inbox.idr.mailpit.retention = {
+            maxAge = "1h";
+            maxMessages = 2;
           };
           # A sender and a queue setting more, applied by a reload.
           specialisation.reload.configuration.system.services.mail.idr.kumomta = {
@@ -311,6 +346,10 @@ top: {lib, ...}: {
               wait_stored(beta, "/var/lib/private/billing/mail", lambda r: r["from"] == "orders@shop.example", "shop's mail to billing")
 
           with subtest("queue and shaping data route to a provider, and the policy posts events"):
+              status, out = submit("billing", "invoices@example.com", "nobody@blocked.example")
+              assert status != 0 and "550 5.7.1" in out, out
+              status, out = submit("billing", "invoices@example.com", "blocked@partner.example", extra="--header 'X-Invoice: blocked'")
+              assert status != 0 and "invoice blocked" in out, out
               status, out = submit("billing", "invoices@example.com", "ap@partner.example", extra="--header 'X-Invoice: 42'")
               assert status == 0, out
               record = wait_stored(alpha, "/var/lib/provider", lambda r: r["to"] == ["ap@partner.example"], "the provider's mail")
@@ -322,10 +361,32 @@ top: {lib, ...}: {
               )
               beta.succeed("cat /var/lib/private/billing-events/*.json | jq -se 'all(.[]; .meta.tenant == \"billing\")'")
 
+          def inbox(path="messages"):
+              return inside(f"curl -fsS http://[::1]:8025/api/v1/{path}", "inbox")
+
+          with subtest("capture retries independently and stores accepted mail before policy and signing"):
+              beta.succeed("idr-kumomta mail queue-summary | grep idr-capture")
+              beta.succeed("systemctl start inbox")
+              wait_registered(beta, "inbox")
+              beta.wait_until_succeeds(inbox() + " | jq -e '.total == 6'", timeout=90)
+              messages = json.loads(beta.succeed(inbox()))["messages"]
+              recipients = {m["To"][0]["Address"]: m["ID"] for m in messages}
+              assert set(recipients) == {"ap@partner.example", "someone@customer.example", "null@customer.example", "unsigned@customer.example", "support@billing.example.com", "support@eu.billing.example.com"}, recipients
+              alpha.fail("grep -l ap@partner.example /var/lib/mx/*.json")
+              raw = beta.succeed(inbox("message/" + recipients["ap@partner.example"] + "/raw"))
+              assert "X-Invoice: 42" in raw and "DKIM-Signature" not in raw, raw
+
           with subtest("the local collector scrapes the gateway"):
               beta.wait_for_unit("telemetry-collector.service")
               address = "${nodes.beta.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.mail.metrics.kumomta.address}"
               beta.wait_until_succeeds(inside(f"curl -fsS http://{address}/metrics | grep total_messages_delivered >/dev/null", "telemetry-collector"), timeout=60)
+
+          with subtest("the inbox survives restart and prunes by age"):
+              beta.succeed("systemctl stop inbox")
+              beta.succeed("sqlite3 /data/inbox/data/mailpit.db 'UPDATE mailbox SET Created = Created - 7200000'")
+              beta.succeed("systemctl start inbox")
+              wait_registered(beta, "inbox")
+              beta.wait_until_succeeds(inbox() + " | jq -e '.total == 6'")
 
           with subtest("a change of clients and queues reloads kumod"):
               pid = beta.succeed("systemctl show --property=MainPID --value mail.service").strip()
@@ -337,6 +398,14 @@ top: {lib, ...}: {
               status, out = submit("billing", "a@extra.example", "extra@customer.example")
               assert status == 0, out
               wait_stored(alpha, "/var/lib/mx", lambda r: r["to"] == ["extra@customer.example"], "the new sender's mail")
+
+          with subtest("native age and count limits remove old mail but keep the newest"):
+              beta.wait_until_succeeds(inbox() + " | jq -e '.total == 1 and .messages[0].To[0].Address == \"extra@customer.example\"'", timeout=90)
+              for i in range(3):
+                  status, out = submit("billing", "a@extra.example", f"limit{i}@customer.example")
+                  assert status == 0, out
+              beta.wait_until_succeeds(inbox() + " | jq -e '.total == 4'")
+              beta.wait_until_succeeds(inbox() + " | jq -e '.total == 2 and all(.messages[]; .To[0].Address | startswith(\"limit\"))'", timeout=90)
 
           with subtest("the gateway keeps its files in the data directory, and old logs go"):
               beta.succeed("test -d /data/mail/data/spool/data && test -d /data/mail/data/spool/meta")
@@ -358,6 +427,17 @@ top: {lib, ...}: {
               beta.succeed("systemctl start mail-logs.service")
               beta.fail(f"test -e {logs}/old")
               beta.succeed(f"test -e {logs}/open")
+
+          with subtest("local mode holds earlier mail for a still reachable smart host"):
+              alpha.succeed("systemctl stop mx")
+              status, out = submit("billing", "invoices@example.com", "pending@held.example")
+              assert status == 0, out
+              beta.wait_until_succeeds("idr-kumomta mail queue-summary | grep held.example")
+              beta.succeed("/run/booted-system/specialisation/local/bin/switch-to-configuration test")
+              alpha.succeed("systemctl start mx")
+              beta.wait_until_succeeds("grep -l skip_hosts /var/lib/private/billing-events/*.json", timeout=60)
+              beta.succeed("idr-kumomta mail queue-summary | grep held.example")
+              alpha.fail("grep -l pending@held.example /var/lib/mx/*.json")
         '';
     });
   };

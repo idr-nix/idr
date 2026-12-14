@@ -16,10 +16,22 @@ local register = kumo.on
 local collected = {
   init = {},
   smtp_server_ehlo = {},
+  smtp_server_split_transaction = config.capture and {} or nil,
   smtp_server_message_received = {},
 }
 kumo.on = function(name, handler)
-  if collected[name] then
+  -- A fallback relay or spool migration must never rebind an inbox copy,
+  -- including copies left in the spool after capture was switched off.
+  if name == 'spool_message_enumerated'
+    or name == 'requeue_message'
+    or name == 'throttle_insert_ready_queue'
+  then
+    register(name, function(msg, ...)
+      if msg:get_meta 'queue' ~= mesh.capture_queue then
+        return handler(msg, ...)
+      end
+    end)
+  elseif collected[name] then
     table.insert(collected[name], handler)
   else
     register(name, handler)
@@ -42,7 +54,19 @@ local shaper = require('policy-extras.shaping'):setup_with_automation {
 }
 -- The shaping helper looks up literal keys, including wildcard entries.
 register('get_egress_path_config', function(domain, ...)
+  if domain == mesh.capture_queue then
+    return kumo.make_egress_path {
+      enable_tls = 'Disabled',
+      enable_mta_sts = false,
+      max_recipients_per_batch = 2147483647,
+    }
+  end
   local received = config.received[domain]
+  -- The spool may still contain external deliveries from before local
+  -- mode. Explicit smart hosts can be reachable even without DNS.
+  if config.capture and config.capture.mode == 'local' and not received then
+    return kumo.make_egress_path { skip_hosts = { '0.0.0.0/0', '::/0' } }
+  end
   return shaper.get_egress_path_config(received and received.domain or domain, ...)
 end)
 
@@ -98,8 +122,25 @@ register('init', function()
   end
 end)
 
+-- Mirror the listener's choice in connection metadata for our splitter,
+-- including overrides selected by kumod for this peer and local address.
+local function batch_mode(params)
+  if params.batch_handling then
+    params.meta = params.meta or {}
+    params.meta.x_idr_batch = params.batch_handling
+  end
+  for _, field in ipairs { 'peer', 'via' } do
+    for _, nested in pairs(params[field] or {}) do
+      batch_mode(nested)
+    end
+  end
+end
+
 local listener_parameters = kumo.memoize(function()
   local params = kumo.json_load(config.listener)
+  if config.capture then
+    batch_mode(params)
+  end
   params.listen = nil
   params.max_connections = nil
   return params
@@ -167,7 +208,47 @@ local function refuse(client, what, address)
   )
 end
 
-register('smtp_server_message_received', function(msg, conn_meta)
+if config.capture then
+  register('smtp_server_split_transaction', function(msg, conn_meta)
+    local recipients = msg:recipient_list()
+    local batches
+    for _, handler in ipairs(collected.smtp_server_split_transaction) do
+      batches = handler(msg, conn_meta)
+      if batches then
+        break
+      end
+    end
+    -- An empty split makes kumod reject DATA. Adding a copy there would
+    -- accept the transaction without running any ordinary policy.
+    if #recipients == 0 or (batches and #batches == 0) then
+      return batches
+    end
+    if not batches then
+      batches = {}
+      local by_domain = conn_meta:get_meta 'x_idr_batch' == 'BatchByDomain'
+      local domains = {}
+      for _, recipient in ipairs(recipients) do
+        if by_domain then
+          local domain = string.lower(recipient.domain)
+          if not domains[domain] then
+            domains[domain] = {}
+            table.insert(batches, domains[domain])
+          end
+          table.insert(domains[domain], recipient)
+        else
+          table.insert(batches, { recipient })
+        end
+      end
+    end
+    -- kumod processes batches in order and accepts none until all pass.
+    -- Even a single recipient needs a separate, unmodified first batch.
+    table.insert(batches, 1, recipients)
+    conn_meta:set_meta('x_idr_capture', true)
+    return batches
+  end)
+end
+
+local function deliver(msg, conn_meta)
   -- The listener on [::] gives an IPv4 peer as IPv4-mapped, which SPF and
   -- iprev do not match with the peer's IPv4 records.
   local peer = msg:get_meta 'received_from' or ''
@@ -200,17 +281,27 @@ register('smtp_server_message_received', function(msg, conn_meta)
   -- Mail for a received domain goes to its client, whatever tenant,
   -- campaign or routing domain the queue data gives.
   local recipient = msg:recipient_list()[1]
-  if recipient then
-    local domain = string.lower(recipient.domain)
-    if config.received[domain] then
-      msg:set_meta('queue', domain)
-    end
+  local domain = recipient and string.lower(recipient.domain)
+  local internal = domain and config.received[domain]
+  if internal then
+    msg:set_meta('queue', domain)
   end
   for _, handler in ipairs(collected.smtp_server_message_received) do
     handler(msg, conn_meta)
   end
-  if signed and sign then
+  if config.capture and config.capture.mode == 'local' and not internal then
+    msg:set_meta('queue', 'null')
+  elseif signed and sign then
     sign(msg)
+  end
+end
+
+register('smtp_server_message_received', function(msg, conn_meta)
+  if config.capture and conn_meta:get_meta 'x_idr_capture' then
+    conn_meta:set_meta('x_idr_capture', false)
+    msg:set_meta('queue', mesh.capture_queue)
+  else
+    deliver(msg, conn_meta)
   end
   -- RocksDB's flush chooses fsync over fdatasync. The message flag makes
   -- kumod wait for the data and metadata writes before acknowledging DATA.

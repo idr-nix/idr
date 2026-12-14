@@ -7,7 +7,7 @@ top: {lib, ...}: {
     ...
   }: let
     directories = top.idr-lib.concatMapServices (_: service:
-      lib.optionals ((service.idr or {}) ? kumomta)
+      lib.optionals ((service.idr or {}) ? kumomta || (service.idr or {}) ? mailpit)
       (lib.mapAttrsToList (_: directory: {
         inherit directory;
         mode = "0700";
@@ -21,6 +21,7 @@ top: {lib, ...}: {
     };
   };
 
+  flake.modules.service.mailpit = lib.modules.importApply ./mailpit.nix top;
   flake.modules.service.kumomta = lib.modules.importApply ./service-module.nix top;
 
   idr.reminders.kumomta-package = {

@@ -3,7 +3,7 @@
 -- watches the file, so that a new epoch follows its changes.
 local kumo = require 'kumo'
 
-local mod = {}
+local mod = { capture_queue = 'idr-capture.invalid' }
 
 -- Addresses as kumod takes them resolved: an IPv6 address with a port is no
 -- name that it resolves.
@@ -32,6 +32,18 @@ end
 -- settings gives the queue data's settings for a domain.
 function mod.setup(config, settings)
   kumo.on('get_queue_config', function(domain)
+    if domain == mod.capture_queue then
+      -- Copies can outlive capture. Retry on the gateway's unassigned
+      -- network address then. Loopback causes a permanent 550 in kumod.
+      local targets = config.capture and hosts(config.capture)
+        or { host({ name = mod.capture_queue, port = 25 }, config.gatewayNetwork) }
+      return kumo.make_queue_config {
+        retry_interval = '10 seconds',
+        max_retry_interval = '5 minutes',
+        refresh_strategy = 'Epoch',
+        protocol = { smtp = { mx_list = targets } },
+      }
+    end
     local received = config.received[domain]
     -- Nothing, rather than nil, lets the next handler answer.
     if not received then

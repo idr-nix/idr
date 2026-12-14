@@ -261,12 +261,193 @@ daemon runs in the workload, and the `automation` rules of the shaping data
 take effect. Set `idr.dataDirs.tsa.path` to give its database a separate
 directory. Otherwise IDR keeps the database across root resets with Impermanence.
 
-A change of `policy`, `spool`, `logs`, `listener.max_connections` or
+A change of `capture`, `policy`, `spool`, `logs`, `listener.max_connections` or
 `require_proxy_protocol`, `tsa.enable` or the package restarts kumod, and so
 does a secret added to the configuration or removed from it. Any other
 change reloads it, and new connections, messages and queues follow. kumod
 finishes its sessions as it stops, and a single instance refuses connections
 for the seconds of a restart.
+
+### A shared inbox
+
+For development, run one [Mailpit](https://mailpit.axllent.org/) inbox for
+all gateway replicas. In `local` mode the gateway needs no SMTP provider,
+provider credentials, public MX records or internet connection. It sets
+neither physical routes nor an external DNS upstream. Without receiving
+mesh clients the inbox is the only destination.
+
+```nix
+# In the development role
+top: {config, ...}: {
+  system.services.mail = {
+    imports = [top.inputs.idr.modules.service.kumomta];
+    idr.mesh.id = "eeeeeeeeeeee";
+    idr.kumomta = {
+      hostname = "mail.internal";
+      spool.flush = true;
+      clients.billing = {
+        meshId = "aaaaaaaaaaaa";
+        psk = {sopsFile = ./billing-psk.enc.json; key = "psk";};
+        senders = ["example.com"];
+      };
+      capture = {
+        mode = "local";
+        meshId = "bbbbbbbbbbbb";
+        psk = {sopsFile = ./mailpit.enc.json; key = "psk";};
+        port = 1025;
+      };
+    };
+  };
+
+  disko.devices.zpool.p1.datasets.inbox.type = "zfs_fs";
+  system.services.inbox = {
+    imports = [config.system.services.mail.idr.kumomta.capture.module];
+    idr.dataDirs.default = {path = "/p1/inbox"; requiredMount = true;};
+    idr.mailpit = {
+      httpPort = 8025;
+      retention = {maxAge = "30d"; maxMessages = 100000;};
+    };
+  };
+}
+```
+
+For normal delivery with a copy in the same inbox, add this to the
+public gateway in [A gateway and its clients](#a-gateway-and-its-clients),
+keeping its MX or provider configuration.
+
+```nix
+# In the mail role
+system.services.mail.idr.kumomta.capture = {
+  mode = "copy";
+  meshId = "bbbbbbbbbbbb";
+  psk = {sopsFile = ./mailpit.enc.json; key = "psk";};
+};
+```
+
+Both modes keep delivery to receiving mesh clients. The inbox gets one
+copy per accepted SMTP transaction, including incoming mail, attachments
+and envelope recipients missing from the headers, which Mailpit shows as
+Bcc. Sender checks and policy refusals apply. The copy precedes per-recipient
+edits and DKIM signing. Leave `deferred_queue` and `deferred_spool` off,
+including in the listener's `peer` and `via` blocks.
+
+Import `capture.module` from just one replica. On another machine use
+`top.self.nixosConfigurations.mx1.config.system.services.mail.idr.kumomta.capture.module`.
+It runs `modules.service.mailpit`, sets the SMTP port and allows the gateway
+mesh ID to submit. Keep one writer for the SQLite database. Without a data
+directory mapping, Impermanence preserves the service's state. For a
+[Ceph RBD mount](../ceph/README.md#clients) supplied at `/srv/mail`, replace
+the ZFS dataset and mapping with this mapping.
+
+```nix
+system.services.inbox.idr.dataDirs.default = {
+  path = "/srv/mail/inbox";
+  requiredMount = "/srv/mail";
+};
+```
+
+[Mailpit prunes](https://mailpit.axllent.org/docs/configuration/email-storage/)
+in the background at either limit shown above. Set either to `null` to
+remove that limit. Age takes hours or days. Neither limit caps disk use.
+Size storage for the retained volume including attachments, SQLite's
+write-ahead log and space to reclaim deleted pages. Give the inbox and
+gateway spools separate capacity so a full inbox cannot fill a spool.
+
+Monitor `idr-kumomta mail queue-summary` on each replica. While Mailpit is
+down, the `idr-capture.invalid` queue retries independently and grows on
+each gateway until delivery resumes or copies reach KumoMTA's default
+queue age of seven days. A full spool can stop acceptance. An SMTP retry
+after a lost acknowledgement can duplicate a copy. Reserve
+`idr-capture.invalid` for the inbox.
+
+Changing modes restarts kumod. Local mode suppresses new external
+deliveries and holds earlier SMTP deliveries for retry until they expire
+or external delivery resumes. Drain the capture queue before removing
+`capture` or moving to another inbox. With capture omitted, new mail
+follows normal delivery and queued copies stay off external routes.
+To keep browsing the stored mail after removing capture, replace the
+`capture.module` import with `top.inputs.idr.modules.service.mailpit`
+and set `idr.mesh.id` to the inbox's existing ID.
+
+### Inbox access
+
+HTTP is closed by default. Without OIDC, grant only trusted mesh peers
+access to the entire Mailpit UI and API. In this example the viewer imports
+the inbox's [peer module](../mesh/README.md) and opens
+`http://bbbbbbbbbbbb.mesh:8025/`.
+
+```nix
+system.services.inbox.idr.mesh.peers."cccccccccccc" = {
+  psk = {sopsFile = ./viewer.enc.json; key = "psk";};
+  inbound = [{proto = "tcp"; port = 8025;}];
+};
+```
+
+For group access use a dedicated hostname on an [Envoy ingress](../envoy/README.md)
+that selects TLS chains by server name. Here the ingress already serves
+[Authelia](../authelia/README.md) and has a wildcard certificate for both
+hosts. Only the ingress gets HTTP access.
+
+```nix
+# In the inbox role
+system.services.inbox = {
+  idr.envoy.gateways.public = {
+    id = "444444444444";
+    psk = {sopsFile = ./ingress.enc.json; key = "psk";};
+    ingress.tlsListeners = ["https"];
+  };
+  idr.mailpit.oidc = {
+    gateway = "public";
+    host = "mail.example.com";
+    issuer = "https://auth.example.com";
+    clientId = "mailpit";
+    clientSecret = {sopsFile = ./mailpit-oidc.enc.json; key = "client";};
+    cookieSecret = {sopsFile = ./mailpit-oidc.enc.json; key = "cookie";};
+    readGroups = ["staff"];
+    writeGroups = ["admins"];
+  };
+};
+
+# In the ingress role
+system.services.ingress.imports = [
+  top.self.nixosConfigurations.inbox.config.system.services.inbox.idr.envoy.gateways.public.module
+];
+```
+
+Give the ingress replicas the same random cookie key and client secret.
+Envoy uses the key to protect encrypted session cookies. Rotating the key
+makes users sign in again. Envoy verifies the ID token's signature, issuer,
+audience and expiry before checking its groups.
+The default back channel uses the ingress's HTTPS listener on `[::1]:443`.
+Set `issuerPort` or `caBundle` for another port or a private CA. For an
+issuer elsewhere, name its trusted Envoy cluster in `issuerCluster` and set
+`authorizationEndpoint`, `tokenEndpoint` and `jwksUri` from discovery if the
+paths differ from Authelia's. Register the client with the digest of its
+secret and include groups in its ID tokens.
+
+```nix
+system.services.auth.idr.authelia.settings.identity_providers.oidc = {
+  claims_policies.mailpit.id_token = ["groups"];
+  clients = [{
+    client_id = "mailpit";
+    client_secret = {sopsFile = ./clients.enc.json; key = "mailpit-digest";};
+    claims_policy = "mailpit";
+    authorization_policy = "one_factor";
+    redirect_uris = ["https://mail.example.com/oauth/callback"];
+    scopes = ["openid" "groups"];
+    require_pkce = true;
+    pkce_challenge_method = "S256";
+    consent_mode = "implicit";
+    token_endpoint_auth_method = "client_secret_basic";
+  }];
+};
+```
+
+Readers and writers can browse, search, download and see live updates.
+Opening mail marks it read for everyone. Only writers can otherwise change
+read status, manage tags or delete mail. Envoy denies submission and relay
+for both groups even if the UI offers those controls. Other users have no
+access. Visit `/oauth/logout` to clear the inbox session.
 
 ### Replicas
 
@@ -317,7 +498,7 @@ stays queued until its `max_age`, a week by default;
 
 ### DNS records
 
-For each gateway machine, its public name, `hostname`, resolves to each of the
+For each internet gateway, its public name, `hostname`, resolves to each of the
 machine's public addresses, with A and AAAA records, and each address's PTR
 record gives the name. kumod delivers over IPv6 to MX hosts that have an IPv6
 address, and many refuse mail from an address without a PTR record. A machine

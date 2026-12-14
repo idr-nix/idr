@@ -21,6 +21,44 @@ top: {lib, ...}: {
         alpha = {nodes, ...}: {
           system.services.ingress = autheliaFixture.ingressWithGlobalAuthz [
             nodes.beta.system.services.auth.idr.envoy.gateways.public.module
+            nodes.beta.system.services.inbox.idr.envoy.gateways.public.module
+            {
+              idr.envoy.resources.listeners = [
+                {
+                  name = "https";
+                  listener_filters = [
+                    {
+                      name = "envoy.filters.listener.tls_inspector";
+                      typed_config."@type" = "type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector";
+                    }
+                  ];
+                  filter_chain_matcher.matcher_tree = {
+                    input = {
+                      name = "server-name";
+                      typed_config."@type" = "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.ServerNameInput";
+                    };
+                    custom_match = {
+                      name = "domains";
+                      typed_config = {
+                        "@type" = "type.googleapis.com/xds.type.matcher.v3.ServerNameMatcher";
+                        domain_matchers = [
+                          {
+                            domains = ["*.example.test"];
+                            on_match.action = {
+                              name = "wildcard";
+                              typed_config = {
+                                "@type" = "type.googleapis.com/google.protobuf.StringValue";
+                                value = "wildcard";
+                              };
+                            };
+                          }
+                        ];
+                      };
+                    };
+                  };
+                }
+              ];
+            }
             nodes.beta.system.services.gateway.idr.envoy.gateways.public.module
             # The gateway reaches the portal through the ingress.
             {
@@ -99,6 +137,25 @@ top: {lib, ...}: {
               };
             };
           };
+          system.services.inbox = {
+            imports = [top.self.modules.service.mailpit];
+            idr.mesh.id = "dddddddddddd";
+            idr.envoy.gateways.public = {
+              id = ingressId;
+              inherit psk;
+              ingress.tlsListeners = ["https"];
+            };
+            idr.mailpit.oidc = {
+              host = "mail.example.test";
+              issuer = "https://auth.example.test";
+              caBundle = "${fixtures}/ca.pem";
+              clientId = "mailpit";
+              clientSecret = file "tester-client-secret";
+              cookieSecret = file "agentgateway-cookie";
+              readGroups = ["staff"];
+              writeGroups = ["admins"];
+            };
+          };
           system.services.auth = {config, ...}: {
             imports = [top.self.modules.service.authelia autheliaFixture.examples.oidc];
             idr.mesh.id = autheliaId;
@@ -113,7 +170,20 @@ top: {lib, ...}: {
             idr.authelia.settings.identity_providers.oidc.lifespans.custom.workstation.refresh_token = "30 days";
             # Its ID tokens name the user.
             idr.authelia.settings.identity_providers.oidc.claims_policies.workstation.id_token = ["preferred_username"];
+            idr.authelia.settings.identity_providers.oidc.claims_policies.mailpit.id_token = ["groups"];
             idr.authelia.settings.identity_providers.oidc.clients = [
+              {
+                client_id = "mailpit";
+                client_secret = config.idr.secrets.tester-client-digest;
+                authorization_policy = "one_factor";
+                claims_policy = "mailpit";
+                redirect_uris = ["https://mail.example.test/oauth/callback"];
+                scopes = ["openid" "groups"];
+                require_pkce = true;
+                pkce_challenge_method = "S256";
+                consent_mode = "implicit";
+                token_endpoint_auth_method = "client_secret_basic";
+              }
               {
                 client_id = "tester";
                 client_secret = config.idr.secrets.tester-client-digest;
@@ -284,6 +354,58 @@ top: {lib, ...}: {
           alpha.wait_for_unit("ingress.service")
           wait_registered(alpha, "ingress")
           ready()
+
+          with subtest("only verified ID token groups authorize the inbox and its live updates"):
+              wait_registered(beta, "inbox")
+              alpha.wait_until_succeeds("curl -s --unix-socket /run/idr-envoy-ingress/admin http://admin/clusters "
+                                        "| grep 'dddddddddddd-mailpit::.*health_flags::healthy'", timeout=90)
+              host = "mail.example.test"
+              messages = "/api/v1/messages"
+              assert https(host, options="--header 'Host: auth.example.test'")[0] == 421
+              assert https("auth.example.test", options=f"--header 'Host: {host}'")[0] == 421
+              beta.succeed("printf 'Subject: permissions\r\n\r\nHello\r\n' | " +
+                           inside("curl -fsS smtp://[::1]:1025 --mail-from alice@example.test --mail-rcpt bob@example.test -T -", "inbox"))
+              forged = "--header 'Remote-Groups: admins' --header 'Authorization: Bearer forged'"
+              assert https(host, messages, options=forged)[0] == 302
+              for user in ["carol", "bob", "alice"]:
+                  jar = "mail-" + user
+                  assert login(jar, user, user + "-password")[0] == 200
+                  status, headers, _ = https(host, messages, jar)
+                  url = location(headers)
+                  assert status == 302 and query(url)["code_challenge_method"] == ["S256"], url
+                  for target in ["auth.example.test", host]:
+                      assert url.startswith("https://" + target + "/"), url
+                      path = urllib.parse.urlsplit(url)._replace(scheme="", netloc="").geturl()
+                      status, headers, body = https(target, path, jar)
+                      assert status in (302, 303), (status, headers, body)
+                      url = location(headers)
+                  status, _, body = https(host, messages, jar, options=forged)
+                  assert status == (403 if user == "carol" else 200), (user, status, body)
+                  if user == "bob":
+                      message = json.loads(body)["messages"][0]
+                      assert message["Subject"] == "permissions" and not message["Read"], message
+                      selected = "/api/v1/message/" + message["ID"]
+                      assert https(host, selected, jar)[0] == 200
+                      assert "Hello" in https(host, selected + "/raw", jar)[2]
+                  for method, path, data in [("PUT", messages, {"Read": False}), ("DELETE", messages, {})]:
+                      status, _, body = https(host, path, jar, options=forged + " --request " + method, data=data)
+                      assert status == (200 if user == "alice" else 403), (user, status, body)
+                      if method == "PUT" and user != "carol":
+                          tag = {"IDs": [message["ID"]], "Tags": ["checked"]}
+                          status, _, _ = https(host, "/api/v1/tags", jar, options="--request PUT", data=tag)
+                          assert status == (200 if user == "alice" else 403), status
+                          saved = json.loads(https(host, messages, jar)[2])["messages"][0]
+                          assert saved["Read"] == (user == "bob"), saved
+                          assert ("checked" in saved["Tags"]) == (user == "alice"), saved
+                  for path in ["/api/v1/send", "/api/v1/message/id/release"]:
+                      assert https(host, path, jar, data={})[0] == 403
+              assert json.loads(https(host, messages, "mail-bob")[2])["total"] == 0
+              beta.succeed("""awk '$6 == "IdToken" && $7 !~ /[.]/ {found=1} END {exit !found}' /tmp/mail-bob""")
+              _, stream = beta.execute("timeout 3 curl -siN --http1.1 --cacert ${fixtures}/ca.pem --cookie /tmp/mail-bob "
+                           "--resolve mail.example.test:443:[${hosts.alpha}] -H 'Connection: Upgrade' -H 'Upgrade: websocket' "
+                           "-H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "
+                           "https://mail.example.test/api/events")
+              assert "101 Switching Protocols" in stream and '"Type":"stats"' in stream, stream
 
           with subtest("discovery names the portal's public URL, and the keys are Authelia's"):
               status, _, body = https("auth.example.test", "/.well-known/openid-configuration")
