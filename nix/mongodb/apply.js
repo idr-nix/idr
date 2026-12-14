@@ -1,0 +1,150 @@
+const fs = require("fs");
+const read = path => JSON.parse(fs.readFileSync(path, "utf8"));
+const plan = read(process.env.IDR_MONGO_PLAN);
+const mesh = path => {
+  const record = read("/run/idr-mesh/" + path + ".json");
+  if (record.version !== 1) throw Error("Unsupported mesh record");
+  return record;
+};
+const check = JSON.parse(process.env.IDR_MONGO_CHECK);
+function current() {
+  if (plan.router) {
+    const lease = mesh("leases/mongodb-apply");
+    if (!lease.held || Date.now() >= lease.until * 1000) quit();
+  }
+  const result = require("child_process").execFileSync(check[0], [...check.slice(1), "--json"]);
+  return JSON.parse(result.toString()).generation;
+}
+const own = mesh("host/instance").state;
+const host = name => name + "." + plan.id + ".mesh:" + plan.port;
+const names = () => [...new Set([own, ...mesh("peers/" + plan.id).members.map(m => m.name).filter(Boolean)])].sort();
+function member(name, votes) {
+  return {
+    host: host(name),
+    ...(votes >= 7 ? { votes: 0, priority: 0 } : {}),
+    ...plan.memberSettings[name],
+  };
+}
+const hello = db.hello();
+if (plan.replicaSet && !hello.setName) {
+  const founder = mesh("shared/" + plan.id + "/mongodb-founder").value;
+  if (founder !== own) quit();
+  const candidates = [own, ...names().filter(n => n !== own)];
+  if (candidates.length < plan.initialMembers) quit();
+  // Only the persistent founder can initiate. Declarations are published
+  // after the main unit becomes ready, which requires an election first.
+  rs.initiate({...plan.replicaConfig, _id: plan.replicaSet,
+    ...(plan.configServer ? {configsvr: true} : {}),
+    members: candidates.slice(0, plan.initialMembers).map((name, i) => ({_id: i, ...member(name, i)}))});
+  quit();
+}
+if (!hello.isWritablePrimary) quit();
+const generation = current();
+try {
+  db.auth("idr", plan.adminPassword);
+} catch (error) {
+  if (error.code !== 18) throw error;
+  if (plan.previousAdminPassword) {
+    db.auth("idr", plan.previousAdminPassword);
+    current();
+    db.changeUserPassword("idr", plan.adminPassword);
+  } else {
+    db.createUser({user: "idr", pwd: plan.adminPassword, roles: ["root"]});
+  }
+  quit();
+}
+// Revocations must still run when a new member or shard is unreachable.
+const managed = "idr-" + plan.id;
+const existing = db.getUsers().users;
+for (const user of existing) {
+  if (user.customData?.managed === managed && !Object.hasOwn(plan.users, user.user)) {
+    current();
+    db.dropUser(user.user);
+  }
+}
+if (plan.replicaSet) {
+  const config = rs.conf();
+  const missing = names().find(name => !config.members.some(m => m.host === host(name)));
+  if (missing && !config.members.some(m => m.newlyAdded)) {
+    current();
+    rs.add(member(missing, config.members.filter(m => m.votes).length));
+    quit();
+  }
+}
+if (plan.router) {
+  const catalog = db.getSiblingDB("config");
+  const topology = plan.sharding;
+  function apply(command) {
+    current();
+    db.adminCommand(command);
+  }
+  const registered = db.adminCommand({listShards: 1}).shards;
+  for (const [name, shard] of Object.entries(topology.shards ?? {})) {
+    const old = registered.find(s => s._id === name);
+    if (!old) apply({addShard: shard.connection, name});
+    else if (old.host.split("/")[0] !== shard.connection.split("/")[0])
+      throw Error("Shard identity differs for " + name);
+    for (const zone of shard.zones ?? []) {
+      if (!catalog.shards.findOne({_id: name, tags: zone}))
+        apply({addShardToZone: name, zone});
+    }
+  }
+
+  // BSON key order is significant. Rebuild the bounds in shard-key order
+  // because Nix sorts attribute names.
+  for (const [database, spec] of Object.entries(topology.databases ?? {})) {
+    const before = catalog.databases.findOne({_id: database});
+    if (!before) apply({enableSharding: database, primaryShard: spec.primaryShard});
+    else if (spec.primaryShard && before.primary !== spec.primaryShard)
+      print("Placement differs for " + database + ". Review movePrimary.");
+    for (const [name, collection] of Object.entries(spec.collections ?? {})) {
+      const ns = database + "." + name;
+      const key = Object.assign({}, ...collection.shardKey);
+      const bound = values => Object.fromEntries(Object.keys(key).map(field =>
+        [field, EJSON.deserialize(values[field])]));
+      const existing = catalog.collections.findOne({_id: ns});
+      if (existing && !existing.unsplittable) {
+        if (JSON.stringify(existing.key) !== JSON.stringify(key))
+          print("Shard key differs for " + ns + ". Review reshardCollection.");
+        const zones = catalog.tags.find({ns}).toArray();
+        if (zones.length !== (collection.zones ?? []).length ||
+            (collection.zones ?? []).some(range => !catalog.tags.findOne({
+              ns, tag: range.zone, min: bound(range.min), max: bound(range.max)
+            }))) print("Zones differ for " + ns + ". Review updateZoneKeyRange.");
+        continue;
+      }
+      const data = db.getSiblingDB(database).getCollection(name);
+      if (data.findOne() !== null) {
+        print("Existing data in " + ns + ". Review the index and run shardCollection.");
+        continue;
+      }
+      for (const range of collection.zones ?? []) {
+        const min = bound(range.min), max = bound(range.max);
+        if (!catalog.tags.findOne({ns, min, max, tag: range.zone}))
+          apply({updateZoneKeyRange: ns, min, max, zone: range.zone});
+      }
+      apply({shardCollection: ns, ...collection.options, key});
+    }
+  }
+}
+if (plan.pbm && !db.getRole("idr-pbm")) {
+  current();
+  db.createRole({role: "idr-pbm", privileges: [
+    {resource: {anyResource: true}, actions: ["anyAction"]}
+  ], roles: []});
+}
+for (const [user, grant] of Object.entries(plan.users)) {
+  const before = existing.find(u => u.user === user);
+  current();
+  if (!before) {
+    db.createUser({user, pwd: grant.password, roles: grant.roles, customData: {managed, generation}});
+  } else {
+    if (before.customData?.managed !== managed) throw Error("Unmanaged login " + user);
+    const roles = grant.roles.map(r => typeof r === "string" ? {role:r, db:"admin"} : r);
+    if (generation !== before.customData.generation) {
+      db.updateUser(user, {roles, pwd: grant.password, customData: {managed, generation}});
+    } else if (roles.length !== before.roles.length || roles.some(r => !before.roles.some(b => b.role === r.role && b.db === r.db))) {
+      db.updateUser(user, {roles});
+    }
+  }
+}

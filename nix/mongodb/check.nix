@@ -1,0 +1,125 @@
+top: {lib, ...}: {
+  perSystem = {pkgs, ...}: {
+    checks.mongodb-cluster = pkgs.testers.runNixOSTest ({
+      meshFixture,
+      config,
+      ...
+    }: let
+      value = text: {
+        exec = "printf %s ${lib.escapeShellArg text}";
+        secrets = {};
+      };
+      psk = value meshFixture.psk;
+      server = {config, ...}: {
+        idr.secrets.storage = value "public-test-secret";
+        imports = [top.self.modules.service.mongodb];
+        idr.mesh.id = "666666666666";
+        idr.mesh.peers."666666666666".psk = psk;
+        idr.mesh.peers."888888888888".psk = psk;
+        idr.mongodb = {
+          exporter.password = value "metrics-test";
+          backup = {
+            password = value "backup-test";
+            schedule = "2099-01-01 00:00:00";
+            settings.storage = {
+              type = "s3";
+              s3 = {
+                region = "us-east-1";
+                endpointUrl = "http://888888888888.mesh:7070";
+                bucket = "snapshots";
+                forcePathStyle = true;
+                credentials = {
+                  access-key-id = "public-test-access";
+                  secret-access-key = config.idr.secrets.storage;
+                };
+              };
+            };
+          };
+          settings.replication.replSetName = "history";
+          memberKeys = [(value "SampleClusterKey")];
+          adminPassword = value "test-admin";
+          clients.history = {
+            inherit psk;
+            meshId = "555555555555";
+            password = value "test-pass";
+            roles = [
+              {
+                role = "readWrite";
+                db = "history";
+              }
+            ];
+          };
+        };
+      };
+    in {
+      name = "mongodb-cluster";
+      imports = [
+        (lib.modules.importApply ../mesh/checks/fixture.nix {
+          inherit top;
+          gamma = true;
+        })
+      ];
+      defaults = {
+        system.services.history = server;
+        systemd.timers.snapshot.timerConfig = {
+          Unit = "history-backup.service";
+          OnActiveSec = "1s";
+          AccuracySec = "1s";
+        };
+        environment.systemPackages = [top.self.packages.${pkgs.pkgsLinux.stdenv.hostPlatform.system}.idr-mongodb];
+        virtualisation.memorySize = lib.mkForce 3072;
+      };
+      nodes.beta.system.services.repository = lib.modules.importApply ../testing/s3.nix {
+        inherit top psk;
+        meshId = "888888888888";
+        clients = ["666666666666"];
+        buckets = ["snapshots"];
+      };
+      nodes.alpha.system.services.reader = client @ {...}: {
+        imports = [config.nodes.beta.system.services.history.idr.mongodb.clients.history.module];
+        idr.mesh.id = "555555555555";
+        process.argv = [(lib.getExe' pkgs.pkgsLinux.coreutils "sleep") "infinity"];
+        systemd.service.serviceConfig.DynamicUser = true;
+        systemd.service.environment.MONGO_URL = client.config.idr.mongodb-client.history.url;
+      };
+      testScript =
+        meshFixture.script
+        + ''
+          setup_mesh()
+          import shlex
+          client = "${config.nodes.alpha.system.services.reader.idr.mongodb-client.history.url}"
+          def query(js):
+              return inside("${lib.getExe' pkgs.pkgsLinux.mongosh "mongosh"} " + shlex.quote(client) + " -u history -p test-pass --quiet --eval " + shlex.quote(js), "reader")
+
+          alpha.wait_for_unit("reader.service")
+          for machine in members.values():
+              machine.wait_for_unit("history.service")
+          alpha.wait_until_succeeds(query("db.messages.updateOne({_id:'keep'},{$setOnInsert:{msg:1}},{upsert:true,writeConcern:{w:'majority'}})"))
+          alpha.succeed(inside("${import ./driver pkgs.pkgsLinux} " + shlex.quote(client) + " history ${config.nodes.alpha.system.services.reader.idr.mongodb-client.history.password.path} messages indexed", "reader"))
+          alpha.wait_until_succeeds(inside("curl --noproxy '*' -fsS 'http://127.0.0.1:9216/metrics'", "history") + " | grep -E '^mongodb_up.* 1$'")
+          snapshots = "find /var/lib/private/repository/buckets -name '*.pbm.json' -printf '%f'"
+          assert not beta.succeed(snapshots).strip()
+          for member in members.values():
+              member.succeed("systemctl start snapshot.timer")
+          beta.wait_until_succeeds(snapshots + " | grep .", timeout=120)
+          for member in members.values():
+              member.wait_until_succeeds("test $(systemctl show history-backup -p ActiveState --value) = inactive")
+          snapshot = beta.succeed(snapshots).removesuffix(".pbm.json")
+          alpha.succeed(query("if(db.messages.deleteOne({_id:'keep'}).deletedCount !== 1) quit(1)"))
+          beta.succeed(f"idr-mongodb history pbm restore {shlex.quote(snapshot)} --ns=history.messages --wait --yes")
+          alpha.succeed(query("if(db.messages.findOne({_id:'keep'}).msg !== 1) quit(1)"))
+          primary = alpha.succeed(query("print(db.hello().primary.split('.')[0])")).strip().splitlines()[-1]
+          machine = next(m for m in members.values() if primary == json.loads(m.succeed(inside("cat /run/idr-mesh/host/instance.json", "history")))["state"])
+          survivor = next(m for m in members.values() if m != machine)
+          guard = "${lib.head config.nodes.alpha.system.services.history.idr.mesh.rolling.restartCheck}"
+          survivor.succeed(guard)
+          machine.succeed("systemctl stop history.service")
+          alpha.wait_until_succeeds(query("if(db.messages.findOne({_id:'keep'}).msg !== 1) quit(1); db.messages.insertOne({msg:2})"))
+          result, reason = survivor.execute(guard + " 2>&1")
+          assert result != 0 and "Restart would lose" in reason, reason
+          machine.succeed("systemctl start history.service")
+          alpha.fail(query("db.getSiblingDB('other').messages.insertOne({msg:3})"))
+        '';
+    });
+  };
+}

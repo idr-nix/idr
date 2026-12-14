@@ -79,8 +79,8 @@ in {
 };
 ```
 
-Supply the user and password separately to the driver.
-For PostgreSQL,
+Supply the user and password separately to the driver, as in the
+[MongoDB example](../mongodb/README.md#applications). For PostgreSQL,
 Envoy in the application workload connects to the primary's gateway over
 TLS. Give each connection its own local `port` when importing several
 clusters. Reuse the driver's pool. The gateway manages the SQL connections.
@@ -116,7 +116,7 @@ workloads on a validated backend.
 
 ### Team access and recovery
 
-Declare an Envoy ingress
+Use the [MongoDB ingress example](../mongodb/README.md#team-access)
 with `idr.documentdb.gateways` and import its `module` on the ingress.
 For a personal login, give the same password and access options as for
 a client, without a mesh peer.

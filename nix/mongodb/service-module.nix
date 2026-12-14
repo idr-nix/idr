@@ -1,0 +1,309 @@
+top: {
+  lib,
+  config,
+  systemdPackage,
+  ...
+}: let
+  inherit (lib) types mkOption;
+  system = systemdPackage.stdenv.hostPlatform.system;
+  pkgs = top.inputs.nixpkgs.legacyPackages.${system};
+  cfg = config.idr.mongodb;
+  mesh = config.idr.mesh;
+  inherit (mesh) id;
+  unit = config.systemd.unitName;
+  dir = "mongodb/${unit}";
+  runtime = "/run/${dir}";
+  user = "mongo-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
+  secret = top.idr-lib.types.secret;
+  json =
+    (top.idr-lib.types.jsonMergedBy {
+      key = _: null;
+      atomTypes = [top.idr-lib.types.settingsSecret];
+    }).json;
+  option = type: default: description: mkOption {inherit type default description;};
+  router = cfg.settings ? sharding.configDB;
+  replicated = cfg.settings ? replication.replSetName;
+  replicaSet = cfg.settings.replication.replSetName or null;
+  port = cfg.settings.net.port;
+  tls = lib.elem (cfg.settings.net.tls.mode or "disabled") ["preferTLS" "requireTLS"];
+  program =
+    if router
+    then "mongos"
+    else "mongod";
+  settings = top.idr-lib.secretSettings {
+    inherit pkgs;
+    name = unit;
+    settings = lib.recursiveUpdate cfg.settings (lib.optionalAttrs (!router) {
+      storage.dbPath = "/var/lib/${dir}";
+      security.authorization = "enabled";
+    });
+  };
+  keys = top.idr-lib.secretSettings {
+    inherit pkgs;
+    name = "${unit}-keys";
+    settings = cfg.memberKeys;
+  };
+  users =
+    cfg.users
+    // lib.concatMapAttrs (_: c:
+      lib.mapAttrs (_: password: {
+        inherit password;
+        inherit (c) roles;
+      })
+      c.passwords)
+    cfg.clients;
+  plan = top.idr-lib.secretSettings {
+    inherit pkgs;
+    name = "${unit}-apply";
+    settings = {
+      inherit id port users replicaSet router;
+      inherit (cfg) adminPassword previousAdminPassword initialMembers replicaConfig memberSettings sharding;
+      pbm = cfg.backup.password != null;
+      configServer = (cfg.settings.sharding.clusterRole or "") == "configsvr";
+    };
+  };
+  shell = lib.getExe' pkgs.mongosh "mongosh";
+  local = "mongodb://127.0.0.1:${toString port}/admin?directConnection=true&serverSelectionTimeoutMS=2000";
+  restartCheck = pkgs.writers.writeNu "mongodb-restart" ''
+    def main [] {
+      let pid = ^${lib.getExe' systemdPackage "systemctl"} show --property=MainPID --value ${unit}.service | str trim
+      with-env {IDR_MONGO_PLAN: "${runtime}-apply/plan.json"} {
+        exec ${lib.getExe' pkgs.util-linux "nsenter"} --target $pid --net -- ${shell} --norc --quiet "${local}" --file ${./login.js} ${./restart.js}
+      }
+    }
+  '';
+  prepare = pkgs.writers.writeNu "mongodb-keyfile" ''
+    def main [path: path] {
+    let keys = open --raw $path | from json
+    $keys | to yaml | save --force $path
+    }
+  '';
+  common = {
+    DynamicUser = true;
+    # mongosh uses V8 in the readiness probe and in the apply unit.
+    MemoryDenyWriteExecute = false;
+    User = user;
+    RuntimeDirectoryMode = "0700";
+    UMask = "0077";
+  };
+in {
+  _class = "service";
+  key = toString ./service-module.nix;
+  imports = [
+    top.self.modules.service.preset
+    top.self.modules.service.mesh
+    (lib.modules.importApply ./gateways.nix {
+      inherit top;
+      kind = "mongodb";
+    })
+    (lib.modules.importApply ./operations.nix top)
+    (lib.modules.importApply ./client-options.nix top)
+    ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = lib.mkIf (!router) "/var/lib/private/${dir}";};})
+  ];
+  options.idr.mongodb = {
+    package = mkOption {
+      type = types.package;
+      default =
+        (import top.inputs.nixpkgs {
+          inherit system;
+          config.allowUnfreePredicate = p: lib.getName p == "mongodb-ce";
+        }).mongodb-ce;
+      defaultText = lib.literalExpression "pkgs.mongodb-ce";
+      description = "MongoDB server and router package. The default uses the SSPL Community Edition.";
+    };
+    settings = option (types.attrsOf json) {} "Upstream mongod or mongos configuration with runtime secrets. Set sharding.configDB for a router.";
+    initialMembers = option (types.ints.between 1 50) 3 "Number of named members required at initial replica set formation.";
+    memberSettings = option (types.attrsOf (types.attrsOf json)) {} "Replica set member configuration by persistent mesh name, applied on admission. MongoDB assigns the numeric ID and IDR supplies the host.";
+    previousAdminPassword = option (types.nullOr secret) null "Previous provisioning password during administrator credential rotation.";
+    replicaConfig = option (types.attrsOf json) {} "Additional replica set initiation options, including settings.";
+    memberKeys = option (types.listOf secret) [] "Internal authentication keys in send order, shared by every component.";
+    adminPassword = mkOption {
+      type = secret;
+      description = "Initial password for the local provisioning account idr in admin.";
+    };
+    sharding = option (types.attrsOf json) {} "Router declarations for shards, databases, collections and zone ranges.";
+    users = option (types.attrsOf (types.submodule {
+      options = {
+        password = mkOption {
+          type = secret;
+          description = "SCRAM password.";
+        };
+        roles = option (types.listOf json) [] "MongoDB roles on the admin user.";
+      };
+    })) {} "Additional database logins by name.";
+    clients = option (types.attrsOf (types.submodule ({
+      name,
+      config,
+      ...
+    }: {
+      options = {
+        meshId = mkOption {
+          type = types.strMatching "[a-f0-9]{12}";
+          description = "Application mesh ID.";
+        };
+        psk = mkOption {
+          type = secret;
+          description = "WireGuard PSK for the application.";
+        };
+        database = option types.str name "Application database.";
+        password = mkOption {
+          type = secret;
+          description = "Password of the default login.";
+        };
+        otherPasswords = option (types.attrsOf secret) {} "Additional logins with the same roles for overlapping rotation.";
+        activeUser = option types.str name "Login supplied to the application.";
+        passwords = mkOption {
+          type = types.attrsOf secret;
+          internal = true;
+          description = "All logins for this client.";
+        };
+        roles = option (types.listOf json) [] "MongoDB role names or role and database documents.";
+        module = mkOption {
+          type = types.deferredModule;
+          readOnly = true;
+          description = "Import into the application to receive mesh access and MongoDB connection settings.";
+        };
+      };
+      config = {
+        passwords = {${name} = config.password;} // config.otherPasswords;
+        module = lib.modules.importApply ./client.nix {
+          inherit top name id replicaSet port tls;
+          client = config;
+          peer = mesh.peers.${config.meshId}.module;
+        };
+      };
+    }))) {} "Applications allowed to connect.";
+  };
+  config = {
+    assertions = [
+      {
+        assertion = lib.all (member: !(member ? _id || member ? host)) (lib.attrValues cfg.memberSettings);
+        message = "MongoDB memberSettings uses persistent mesh names. Leave the numeric ID and host to the replica set.";
+      }
+      {
+        assertion = lib.all (db:
+          lib.all (collection: let
+            fields = collection.shardKey or [];
+          in
+            lib.isList fields
+            && fields != []
+            && lib.all (field: lib.isAttrs field && lib.length (lib.attrNames field) == 1) fields
+            && lib.allUnique (lib.concatMap lib.attrNames fields)
+            && !(collection ? options.shardCollection || collection ? options.key))
+          (lib.attrValues (db.collections or {}))) (lib.attrValues (cfg.sharding.databases or {}));
+        message = "Give each sharded collection an ordered shardKey of distinct single-field documents. Supply only additional shardCollection options in options.";
+      }
+      {
+        assertion = router || cfg.sharding == {};
+        message = "Declare sharding on a MongoDB router with settings.sharding.configDB.";
+      }
+      {
+        assertion = !replicated || cfg.memberKeys != [];
+        message = "MongoDB replica sets need memberKeys.";
+      }
+      {
+        assertion = !router || (!replicated && cfg.memberKeys != []);
+        message = "MongoDB routers require memberKeys and no replication.replSetName.";
+      }
+      {
+        assertion = lib.all (name: !(cfg.clients.${name}.otherPasswords ? ${name})) (lib.attrNames cfg.clients);
+        message = "MongoDB otherPasswords must not replace the principal login.";
+      }
+      {
+        assertion = lib.allUnique (["idr"] ++ lib.attrNames cfg.users ++ lib.concatMap (c: lib.attrNames c.passwords) (lib.attrValues cfg.clients));
+        message = "MongoDB logins must be distinct.";
+      }
+      {
+        assertion = lib.all (c: c.passwords ? ${c.activeUser}) (lib.attrValues cfg.clients);
+        message = "MongoDB activeUser must be a declared login.";
+      }
+    ];
+    idr.mongodb.settings = lib.mkMerge [
+      {
+        net = {
+          port = lib.mkDefault 27017;
+          bindIpAll = lib.mkDefault true;
+          ipv6 = true;
+        };
+      }
+      (lib.mkIf (cfg.memberKeys != []) {security.keyFile = "${runtime}/keys";})
+    ];
+    idr.secrets-used = settings.secrets ++ keys.secrets ++ plan.secrets;
+    idr.secrets-restarts = settings.restartTargets ++ keys.restartTargets;
+    idr.secrets-restarts-units.apply = plan.restartTargets;
+    idr.mesh = {
+      instanceName = lib.mkDefault {generate = true;};
+      initialInstance = lib.mkIf replicated "mongodb-founder";
+      units = ["apply"];
+      rolling.enable = lib.mkDefault (replicated || router);
+      rolling.restartCheck = lib.mkIf replicated (lib.mkDefault ["${restartCheck}"]);
+      healthChecks.mongodb.timeoutSeconds = 15;
+      healthChecks.mongodb.exec = [shell "--norc" "--quiet" local "--eval" "const h=db.hello(); quit(h.isWritablePrimary || h.secondary ? 0 : 1)"];
+      declarations.mongodb = {
+        file = plan.placeholders;
+        lease = lib.mkIf router "mongodb-apply";
+        secrets = plan.secrets;
+      };
+      peers = lib.mkMerge ([
+          (lib.mkIf replicated {
+            ${id}.inbound = [
+              {
+                proto = "tcp";
+                inherit port;
+              }
+            ];
+          })
+        ]
+        ++ lib.mapAttrsToList (_: c: {
+          ${c.meshId} = {
+            inherit (c) psk;
+            inbound = [
+              {
+                proto = "tcp";
+                inherit port;
+              }
+            ];
+          };
+        })
+        cfg.clients);
+    };
+    process.argv = [(lib.getExe' cfg.package program) "--config" "${runtime}/config.json"];
+    systemd.service = {
+      description = "MongoDB ${unit}";
+      environment.HOME = runtime;
+      serviceConfig =
+        common
+        // {
+          # MongoDB locks credential memory and uses getifaddrs during startup.
+          SystemCallFilter = lib.remove "~@memlock" (import ../systemd/service-syscalls.nix);
+          RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
+          RuntimeDirectory = dir;
+          StateDirectory = lib.optional (!router) dir;
+          StateDirectoryMode = "0700";
+          LoadCredential = lib.unique (settings.credentials ++ keys.credentials);
+          ExecStartPre = [(settings.render "${runtime}/config.json")] ++ lib.optionals (cfg.memberKeys != []) [(keys.render "${runtime}/keys") "${prepare} ${runtime}/keys"];
+          TimeoutStopSec = "120s";
+        };
+    };
+    systemd.services.apply = {
+      description = "Reconcile MongoDB ${unit}";
+      # The first election needs the apply unit before the server is ready.
+      environment = {
+        HOME = "${runtime}-apply";
+        IDR_MONGO_PLAN = "${runtime}-apply/plan.json";
+        IDR_MONGO_CHECK = builtins.toJSON mesh.declarations.mongodb.check;
+      };
+      serviceConfig =
+        common
+        // {
+          RuntimeDirectory = "${dir}-apply";
+          RuntimeDirectoryPreserve = "restart";
+          LoadCredential = plan.credentials;
+          ExecStartPre = plan.render "${runtime}-apply/plan.json";
+          ExecStart = "${shell} --quiet --norc ${local} --file ${./apply.js}";
+          Restart = "always";
+          RestartSec = 10;
+        };
+    };
+  };
+}
