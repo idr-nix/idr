@@ -105,6 +105,11 @@ Use a unique route name among the application's contributed ingress routes or
 the routes served by its selected egress listeners. An application policy and
 a gateway policy on the same ingress route must agree when both apply.
 
+Ingress inspection normally runs just before the terminal filter. Use
+`idr.envoy.coraza.ingressBefore` to inspect requests before a filter that
+can reply locally. Put filters that change the selected route before
+inspection. The first matching name in each HTTP or upgrade chain wins.
+
 For route-based egress inspection, put filters that change the selected route
 before credential injection. Coraza selects the route before Envoy's first
 credential injector or request mutation that uses `%SECRET(...)%`. When neither
@@ -141,6 +146,7 @@ top: {...}: {
           }];
         }];
       };
+      coraza.ingressBefore = ["envoy.filters.http.local_ratelimit"];
       coraza.routes.https.api.orders = {
         mode = "block";
         files."waf/orders.conf" = ./waf/orders.conf;

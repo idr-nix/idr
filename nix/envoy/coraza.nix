@@ -548,6 +548,11 @@ in {
         # injector or terminal filter. Default-only egress keeps its original
         # position before all native filters.
         before = lib.lists.findFirstIndex credential (lib.length filters - 1) filters;
+        ingressIndex =
+          lib.lists.findFirstIndex
+          (item: lib.elem (item.name or null) (attachments.ingressBefore or []))
+          (lib.length outbound - 1)
+          outbound;
         # The two matchers have disjoint source ranges. A neighbor adding
         # route overrides never moves a default-only caller past a mutation.
         outbound =
@@ -577,11 +582,8 @@ in {
         then throw "idr.envoy.coraza: the inspected connection manager on listener ${listener.name} needs an HTTP filter chain."
         else if lib.any (item: lib.elem (item.name or null) reserved) filters
         then throw "idr.envoy.coraza: listener ${listener.name} already defines a generated Coraza HTTP filter."
-        # Inspect outbound requests before a credential injector. An ingress
-        # checks the resolved route after earlier filters have rewritten it,
-        # immediately before the terminal filter forwards the request.
         else if inspectIngress
-        then lib.init outbound ++ [(ingress upgrade) (lib.last outbound)]
+        then lib.take ingressIndex outbound ++ [(ingress upgrade)] ++ lib.drop ingressIndex outbound
         else outbound;
       native =
         if manager ? httpFilters

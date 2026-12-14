@@ -267,7 +267,11 @@ top: {lib, ...}: {
       imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
       name = "envoy-coraza";
 
-      nodes.alpha = {nodes, ...}: {
+      nodes.alpha = {
+        config,
+        nodes,
+        ...
+      }: {
         system.services = {
           app = {
             imports = [(client "first" ingressPolicy null)];
@@ -309,13 +313,15 @@ top: {lib, ...}: {
           };
           ingress = {
             imports = [
-              (gateway ingressId [])
-              nodes.alpha.system.services.app.idr.envoy.gateways.public.module
+              (gateway ingressId [(headerMutation "strip-word" {request_mutations = [{remove = "x-word";}];})])
+              config.system.services.app.idr.envoy.gateways.public.module
               nodes.beta.system.services.app.idr.envoy.gateways.public.module
-              nodes.alpha.system.services.observer.idr.envoy.gateways.public.module
-              nodes.alpha.system.services.legacy.idr.envoy.gateways.public.module
+              config.system.services.observer.idr.envoy.gateways.public.module
+              config.system.services.legacy.idr.envoy.gateways.public.module
             ];
             idr.envoy = {
+              # The /bundle rule must still see X-Word.
+              coraza.ingressBefore = ["strip-word"];
               # A limit of its own, with each action above it.
               coraza.routes.apps.shared.limited = {
                 mode = "block";
@@ -355,7 +361,11 @@ top: {lib, ...}: {
           };
         };
       };
-      nodes.beta = {nodes, ...}: {
+      nodes.beta = {
+        config,
+        nodes,
+        ...
+      }: {
         system.services = {
           app = {
             imports = [(client "second" null egressPolicy)];
@@ -378,7 +388,7 @@ top: {lib, ...}: {
             imports = [
               (gateway egressId [stripMarker formattedKey upstreamKey])
               nodes.alpha.system.services.app.idr.envoy.gateways.outbound.module
-              nodes.beta.system.services.app.idr.envoy.gateways.outbound.module
+              config.system.services.app.idr.envoy.gateways.outbound.module
               nodes.alpha.system.services.observer.idr.envoy.gateways.outbound.module
               nodes.alpha.system.services.legacy.idr.envoy.gateways.outbound.module
             ];

@@ -1231,6 +1231,11 @@ in {
       freeformType = types.attrsOf json;
       options = {
         coraza = {
+          ingressBefore = mkOption {
+            type = types.listOf types.nonEmptyStr;
+            default = [];
+            description = "Insert ingress inspection before the first of these HTTP filter names in each chain, defaulting to the terminal filter.";
+          };
           routes = mkOption {
             type = types.attrsOf (types.attrsOf (types.attrsOf coraza.shared.type));
             default = {};
