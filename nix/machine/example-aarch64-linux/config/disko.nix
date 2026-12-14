@@ -143,6 +143,9 @@ in {
         };
         type = "zpool";
         rootFsOptions = {
+          acltype = "posixacl";
+          xattr = "sa";
+          dnodesize = "auto";
           compression = "zstd";
           atime = "off";
         };

@@ -72,6 +72,20 @@ The default machine template resets the root filesystem on every boot, using
 a reboot are stored under `/persist` or on separately mounted persistent
 filesystems.
 
+The generated `p1` pool enables POSIX access control lists (ACLs) on its
+root dataset. Child filesystems inherit these settings. For a custom layout,
+set the properties once in the machine's `config/disko.nix`.
+
+```nix
+{
+  disko.devices.zpool.p1.rootFsOptions = {
+    acltype = "posixacl";
+    xattr = "sa";
+    dnodesize = "auto";
+  };
+}
+```
+
 Use a separate ZFS dataset when a workload needs its own snapshots or
 filesystem properties. ZFS mounts a child dataset under its parent's
 mountpoint by default. If a pool is used only for native ZFS mounts, list

@@ -167,7 +167,9 @@ each disk.
 Replace the example disk IDs and sizes for your hardware. Use stable
 `/dev/disk/by-id/` paths so disk selection does not depend on discovery order.
 
-ZFS is recommended for snapshots, incremental backups, and per-dataset tuning.
+The `p1` pool enables POSIX access control lists (ACLs). Its filesystems,
+including `/persist` and the service datasets, inherit these settings.
+For a custom pool, see [persistent data](../nix/preset/README.md#persistent-data).
 
 See the [Disko examples](https://github.com/nix-community/disko/tree/master/example) for other layouts.
 

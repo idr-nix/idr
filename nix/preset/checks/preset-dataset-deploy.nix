@@ -6,7 +6,13 @@ top: {lib, ...}: {
       node.pkgsReadOnly = false;
       globalTimeout = 15 * 60;
 
-      nodes.machine = {config, ...}: {
+      nodes.machine = {
+        config,
+        pkgs,
+        ...
+      }: let
+        example = top.self.nixosConfigurations."example-${pkgs.stdenv.hostPlatform.system}".config;
+      in {
         imports = builtins.attrValues top.self.modules.nixos;
         _module.args.inputs = top.inputs;
         virtualisation = {
@@ -75,6 +81,9 @@ top: {lib, ...}: {
             group = "my-app";
           };
           users.groups.my-app = {};
+          disko.devices.zpool.p1.rootFsOptions = {
+            inherit (example.disko.devices.zpool.p1.rootFsOptions) acltype xattr dnodesize;
+          };
           disko.devices.zpool.p1.datasets.my-app = {
             type = "zfs_fs";
             options = {
@@ -156,7 +165,9 @@ top: {lib, ...}: {
             machine.succeed("zfs list p1/keep-me")
             for directory in ["/p1/my-app", "/var/lib/my-app"]:
                 assert machine.succeed(f"stat -c '%U %G %a' {directory}").strip() == "my-app my-app 700"
-            machine.succeed("su -s /bin/sh my-app -c 'printf deployed > /p1/my-app/deployed'")
+            machine.succeed("setfacl -d -m u::rwx,g::rwx,o::--- /p1/my-app")
+            machine.succeed("su -s /bin/sh my-app -c 'umask 0022 && printf deployed > /p1/my-app/deployed'")
+            assert machine.succeed("stat -c %a /p1/my-app/deployed").strip() == "660"
             assert machine.succeed("cat /p1/my-app/deployed") == "deployed"
             machine.fail("systemctl is-active emergency.target")
 

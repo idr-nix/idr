@@ -6,6 +6,7 @@
 -- directory.
 module IDR.Common.File
   ( Private,
+    setAccessMode,
     private,
     PrivateFile,
     privateFile,

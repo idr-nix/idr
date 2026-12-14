@@ -69,7 +69,8 @@ system.services.my-app = {
 A role can choose storage independently for each state directory a service
 declares. Existing modules use the name `default`. This example places the
 main data on a ZFS dataset and an archive on a shared filesystem mounted
-at `/persist`.
+at `/persist`. Both inherit [POSIX ACL support](../preset/README.md#persistent-data)
+from the generated `p1` pool.
 
 ```nix
 # In the role's NixOS module
@@ -162,3 +163,97 @@ stops its consumers before detaching storage and brings them back after
 attachment. The provider controls retries. Stopping a waiting consumer
 cancels its request. Keep `requiredMount` when the directory must never
 fall back to the filesystem underneath, even if you remove the provider.
+
+## Shared mounts
+
+Give modular services on one machine the same mount name to share a
+directory and the filesystems mounted below it. Each unit has its own
+mount namespace. In this example, a mount made by `worker` below
+`/run/jobs` appears under `/run/input` in `indexer` and its `scan` helper.
+
+```nix
+{
+  system.services = {
+    worker.idr.sharedMounts.jobs = {
+      source = "/srv/storage/jobs";
+      requiredMount = "/srv/storage";
+      create.enable = true;
+      target = "/run/jobs";
+      propagation = "bidirectional";
+    };
+    indexer.idr.sharedMounts.jobs = {
+      target = "/run/input";
+      units.scan = {};
+      onChange = "reload";
+    };
+  };
+}
+```
+
+Declare the source once. The group merges the source, scope, creation
+settings, mount requirement and additional provider services (`requires`)
+with normal Nix priorities. Disabled services can supply these settings.
+For an ordinary directory, omit `requiredMount`. The same
+[provider rules](#mount-providers) apply as for data directories.
+
+The default `private` group receives host mounts. Use `scope = "host"`
+to publish mounts back to the host. Each unit receives mount events by
+default. Set `propagation = "bidirectional"` on units that publish them.
+Both modes permit writes according to filesystem permissions. Configure
+a read-only source on the host if needed.
+
+The main target defaults to the source. Helpers opt in by relative name
+and inherit only the target. Use disjoint targets in each unit. IDR
+creates missing target directories and leaves them in place. A mount
+hides existing files there until you remove it.
+
+With `create.enable`, IDR manages the source directory itself. It defaults
+to `root`, a group shared by the participating units, mode `2770` and a
+default POSIX ACL for group writes. Set `create.defaultAcl = false` for
+filesystems without ACLs. If you set `create.group`, grant membership
+yourself. Groups using the same source must agree on directory settings.
+For rolling restarts (`stopIfChanged = false`), keep a stable explicit
+group if stop hooks need group access to the outgoing source. NixOS
+installs the new group membership before those hooks run.
+
+All service commands, including reload and stop hooks, receive their
+mounts. Private groups survive stops and restarts while their storage
+is available. Before changing a source or removing it, unmount child
+filesystems and close files in the old tree.
+
+On a switch, `onChange` defaults to `"none"` for programs that reopen
+files. Use `"reload"` or `"restart"` for programs that cache them. A first
+attachment or a change to propagation, group membership or storage
+dependencies can require a restart. So can replacing a mount that
+contains the working directory. An active oneshot with `RemainAfterExit` runs again when its
+mounts change. Mount events within the tree need no service action.
+
+## Services with surviving workers
+
+A delegated service with `KillMode=process` or `KillMode=none` can leave
+workers running after its main process exits. IDR checks its cgroup,
+including subgroups, before a live switch removes or disables the unit,
+moves it to another network namespace, or changes its storage. Drain
+the workers first. With `KillMode=none`, stop the main process too.
+An ordinary daemon restart can keep the workers running.
+
+Use `idr.drain.check` when the service also has work outside its cgroup
+or accepts new work during deployment. In this example the application
+maintains a marker while admission is closed and all jobs have finished.
+
+```nix
+{pkgs, ...}: {
+  system.services.jobs.idr.drain = {
+    check = ["${pkgs.coreutils}/bin/test" "-f" "/run/jobs/drained"];
+    triggers = ["/run/jobs/control.sock"];
+    units.import.check = ["${pkgs.coreutils}/bin/test" "-f" "/run/jobs/import-drained"];
+  };
+}
+```
+
+Keep admission closed from before the check until the switch completes.
+Use a read-only check. IDR runs the outgoing unit's command as root on
+the host while that unit is active, including during a dry run. A
+failure or a 30-second timeout blocks the switch before services stop.
+List additional values that require a drain in `triggers`. Helpers use
+their relative names under `units`.

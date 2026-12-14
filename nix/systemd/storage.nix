@@ -29,6 +29,9 @@
       if name == ""
       then zpool.rootFsOptions
       else datasets.${name}.options or {};
+    # Creating a nested dataset also creates missing parents, inheriting
+    # the mountpoint of their nearest configured ancestor.
+    ancestors = name: [name] ++ lib.optionals (lib.hasInfix "/" name) (ancestors (dirOf name));
     location = name: let
       declared =
         (props
@@ -55,14 +58,32 @@
       else parent;
   in
     lib.concatMap (name:
-      lib.optional ((name == "" || datasets.${name}.type == "zfs_fs")
+      lib.optional ((datasets.${name}.type or "zfs_fs" == "zfs_fs")
         && (props name).canmount or "on" != "off"
-        && lib.hasPrefix "/" (location name)) (location name))
-    ([""] ++ lib.attrNames datasets);
-  known =
-    map (fs: fs.mountPoint) (lib.attrValues config.fileSystems)
-    ++ map (m: m.where) (lib.filter (m: m.enable) config.systemd.mounts)
-    ++ lib.concatLists (lib.mapAttrsToList native (config.disko.devices.zpool or {}));
+        && lib.hasPrefix "/" (location name)) {
+        where = location name;
+        pool = zpool.name or pool;
+        dataset = name;
+      })
+    ([""] ++ lib.unique (lib.concatMap ancestors (lib.attrNames datasets)));
+  filesystems = lib.groupBy (fs: fs.where) (
+    map (fs: {
+      where = fs.mountPoint;
+      inherit (fs) device fsType options;
+    }) (lib.attrValues config.fileSystems)
+    ++ map (m: {
+      inherit (m) where what type options mountConfig;
+    }) (lib.filter (m: m.enable) config.systemd.mounts)
+  );
+  systemMounts = lib.attrNames filesystems;
+  # Native datasets participate in storage identity but have no .mount
+  # unit to request when a consumer starts.
+  datasets = lib.groupBy (fs: fs.where) (lib.concatLists (lib.mapAttrsToList native (config.disko.devices.zpool or {})));
+  backing = lib.zipAttrsWith (_: lib.concatLists) [filesystems datasets];
+  known = lib.attrNames backing;
+  directoryNames = value:
+    map (entry: lib.head (lib.splitString ":" entry))
+    (lib.filter (entry: entry != "") (lib.concatMap (lib.splitString " ") (lib.toList value)));
 
   declarations = owner:
     lib.mapAttrsToList (point: p: {
@@ -101,6 +122,7 @@
       else required;
   in {
     inherit units;
+    filesystems = lib.unique (lib.filter (point: within point source) systemMounts);
     mounts = lib.unique (points ++ lib.optional (expected != null) expected);
     checks = label: allowExternal: [
       {
@@ -113,8 +135,38 @@
       }
     ];
   };
+  stateDirectories = unit: let
+    service = unit.serviceConfig;
+    base =
+      if lib.elem (service.DynamicUser or false) [true "yes"]
+      then "/var/lib/private"
+      else "/var/lib";
+  in
+    map (name: {
+      host = "${base}/${name}";
+      public = "/var/lib/${name}";
+    })
+    (directoryNames (service.StateDirectory or []));
+  # Services with a data directory, nested ones included, with their units.
+  placed = top.idr-lib.concatMapServices (unit: service:
+    lib.mapAttrsToList (name: directory: {
+      inherit unit name;
+      dataDir = directory.path;
+      stateDirectory = service.idr.stateDirectories.${name} or null;
+      inherit (directory) allowExternalMount;
+      deps = resolve directory.path directory.requiredMount;
+      units = map (dash unit) (lib.attrNames service.systemd.services);
+    })
+    service.idr.dataDirs)
+  config.system.services;
+  mounted = lib.filter (entry: entry.stateDirectory != null) placed;
+  byUnit = lib.zipAttrs (map (entry: lib.genAttrs entry.units (_: entry)) mounted);
+  keeps = entry: unit: lib.any (dir: dir.host == entry.stateDirectory) (stateDirectories unit);
 in {
-  inherit within path escape unitPath resolve enabled;
+  dataSource = directory: "${directory}/data";
+  inherit stateDirectories placed mounted byUnit keeps;
+  runtimeDirectories = unit: map (name: "/run/${name}") (directoryNames (unit.serviceConfig.RuntimeDirectory or []));
+  inherit within path escape unitPath resolve enabled backing;
   parents = lib.groupBy (p: p.unit) (map (p: let
     path = dirOf p.point;
     deps = resolve path null;

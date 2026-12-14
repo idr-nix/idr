@@ -70,34 +70,9 @@ top: {
     };
   };
 
-  # Services with a data directory, nested ones included, with their units.
-  placed = top.idr-lib.concatMapServices (unit: service:
-    lib.mapAttrsToList (name: directory: {
-      inherit unit name;
-      dataDir = directory.path;
-      stateDirectory = service.idr.stateDirectories.${name} or null;
-      inherit (directory) allowExternalMount;
-      deps = storage.resolve directory.path directory.requiredMount;
-      units = map (dash unit) (lib.attrNames service.systemd.services);
-    })
-    service.idr.dataDirs)
-  machine.system.services;
-  mounted = lib.filter (entry: entry.stateDirectory != null) placed;
-  byUnit = lib.zipAttrs (map (entry: lib.genAttrs entry.units (_: entry)) mounted);
+  inherit (storage) placed mounted byUnit keeps;
   guard = entry: "idr-data-directory@${utils.escapeSystemdPath entry.dataDir}";
   checkMount = entry: lib.mkIf (entry.deps.mounts != []) (map escapeSpecifiers entry.deps.mounts);
-
-  # The host paths of a unit's state directories.
-  statePaths = unit: let
-    service = unit.serviceConfig;
-    base =
-      if lib.elem (service.DynamicUser or false) [true "yes"]
-      then "/var/lib/private"
-      else "/var/lib";
-    entries = lib.filter (entry: entry != "") (lib.concatMap (lib.splitString " ") (lib.toList (service.StateDirectory or [])));
-  in
-    map (entry: "${base}/${lib.head (lib.splitString ":" entry)}") entries;
-  keeps = entry: unit: lib.elem entry.stateDirectory (statePaths unit);
 
   paths = lib.concatMap (entry: map (path: {inherit path entry;}) [entry.dataDir entry.stateDirectory]) mounted;
   overlaps = lib.concatLists (lib.imap0 (index: one:
@@ -120,7 +95,7 @@ in {
         providers = entry.deps.units;
         late = providers != [];
       in {
-        what = escapeSpecifiers "${entry.dataDir}/data";
+        what = escapeSpecifiers (storage.dataSource entry.dataDir);
         where = entry.stateDirectory;
         # Keep the literal path for the mount unit's name.
         mountConfig.Where = lib.mkForce (escapeSpecifiers entry.stateDirectory);
