@@ -65,12 +65,21 @@ in {
   ];
 
   options.idr.postgresql = {
+    extraPlugins = mkOption {
+      type = types.functionTo (types.listOf types.package);
+      default = _: [];
+      defaultText = lib.literalExpression "_: []";
+      description = "Additional extension packages as a function of the selected PostgreSQL server, including its major version and pkgs.";
+    };
+
     package = mkOption {
       type = types.package;
       example = lib.literalExpression "pkgs.postgresql_18.withPackages (ps: [ps.pgvector])";
-      apply = package:
-        if cfg.oauth.enable
-        then package.withPackages (ps: [(ps.callPackage ./validator {})])
+      apply = package: let
+        plugins = cfg.extraPlugins package;
+      in
+        if cfg.oauth.enable || plugins != []
+        then package.withPackages (ps: plugins ++ lib.optional cfg.oauth.enable (ps.callPackage ./validator {}))
         else package;
       description = ''
         PostgreSQL, with the extensions that the databases use. Its major

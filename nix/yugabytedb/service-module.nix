@@ -232,6 +232,12 @@ in {
   ];
 
   options.idr.yugabytedb = {
+    local = mkOption {
+      type = types.attrsOf types.str;
+      internal = true;
+      default = {inherit user runtime;};
+      description = "User and socket parent directory for local YSQL helpers.";
+    };
     package = mkOption {
       type = types.package;
       default = pkgs.callPackage ./package.nix {};

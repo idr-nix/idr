@@ -182,7 +182,8 @@ old machine, as from `db-1` above, take them from another one first.
 # nix/role/shop-db/nixos-module.nix
 config = lib.mkIf cfg.enable {
   system.services.shop-db.idr.postgresql = {
-    package = pkgs.postgresql_18.withPackages (ps: [ps.pgvector]);
+    package = pkgs.postgresql_18;
+    extraPlugins = server: [server.pkgs.pgvector];
     settings = {
       max_connections = 200;
       shared_preload_libraries = ["pg_stat_statements"];
@@ -231,6 +232,9 @@ what they need, and the client also reaches every other database that its
 role owns, as one that `databases.shop_cache.owner = "shop"` declares. A
 role or client removed from the configuration loses its login and password;
 what it owns stays, and so do databases and extensions.
+
+Use `extraPlugins` to add extensions from the selected PostgreSQL version.
+Modules can each contribute packages to the same server.
 
 `settings` apply to every member at once, without a restart. A parameter
 that PostgreSQL reads only at start, as `max_connections`, waits: Patroni
