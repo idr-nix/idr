@@ -45,6 +45,7 @@ executable idr-mesh
     IDR.Mesh.Etcd.Effect
     IDR.Mesh.Etcd.Types
     IDR.Mesh.Firewall
+    IDR.Mesh.Handshakes
     IDR.Mesh.Health
     IDR.Mesh.Identity
     IDR.Mesh.Instance
@@ -91,9 +92,11 @@ executable idr-mesh
   extra-libraries:  acl
   build-depends:
     , aeson
+    , aeson-pretty
     , async
     , base                  >=4.18  && <5
     , base64-bytestring     >=1.2.1
+    , binary
     , bytestring
     , clock
     , containers
@@ -107,6 +110,7 @@ executable idr-mesh
     , hinotify
     , http2
     , idr-common
+    , idr-netlink
     , iproute
     , network
     , network-uri

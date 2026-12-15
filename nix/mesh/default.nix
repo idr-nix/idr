@@ -41,10 +41,13 @@ in
     executableSystemDepends = [acl];
     executableHaskellDepends = with haskellPackages; [
       aeson
+      aeson-pretty
       async
       idr-common
+      idr-netlink
       base
       base64-bytestring
+      binary
       bytestring
       clock
       containers

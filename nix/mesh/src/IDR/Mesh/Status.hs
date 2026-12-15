@@ -6,9 +6,11 @@
 -- needs root to read netd's state and to enter the workload namespaces.
 module IDR.Mesh.Status (printStatus, writeMetrics) where
 
+import Control.Concurrent.MVar (MVar, newMVar)
 import Control.Exception (IOException, try)
 import Control.Monad (unless)
 import Data.Aeson
+import Data.Aeson.Encode.Pretty qualified as Pretty
 import Data.Aeson.Types (Parser, parseMaybe)
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy.Char8 qualified as BLC
@@ -25,6 +27,7 @@ import IDR.Mesh.Addresses (addressesFile, addressesVersion)
 import IDR.Mesh.Common (atomicWriteWithMode, listIfPresent, readOptionalFile, readRegularFile, readSaved, trySync)
 import IDR.Mesh.Converge (defaultMaxInstances, snapshotDirectory)
 import IDR.Mesh.Firewall qualified as Firewall
+import IDR.Mesh.Handshakes (readHandshakes)
 import IDR.Mesh.Instance (registeredDirectory, registeredVersion)
 import IDR.Mesh.Inventory qualified as Inventory
 import IDR.Mesh.Namespace qualified as NS
@@ -34,10 +37,10 @@ import IDR.Mesh.PeerData (InstanceId, ServiceId, instanceIdText, serviceIdText)
 import IDR.Mesh.Peers (snapshotVersion)
 import IDR.Mesh.Probe (Target, unhealthyFile, unhealthyVersion)
 import IDR.Mesh.Sharing (identityDirectory, proposalsDirectory)
-import IDR.Mesh.UnitState (UnitState (..), unitRunning, unitState)
-import IDR.Mesh.WireGuard qualified as WG
+import IDR.Mesh.UnitState (UnitState (..), unitRunning, unitStates)
 import System.FilePath ((<.>), (</>))
 import System.IO.Error (isDoesNotExistError)
+import UnliftIO.Async (pooledForConcurrentlyN)
 
 data Host = Host
   { publicAddresses :: Maybe [Text],
@@ -165,7 +168,13 @@ collect :: IO Host
 collect = do
   inventory <- Inventory.readInventory
   now <- floor <$> getPOSIXTime
-  states <- Map.traverseWithKey (workload now) (Inventory.services inventory)
+  let services = Inventory.services inventory
+  -- Read desired definitions before sampling invocations.
+  profiles <- Map.traverseWithKey (\name service -> (,) service <$> readDesired name) services
+  units <- unitStates (Map.keys services)
+  -- Serialize libnftables' process-wide parser while other probes run.
+  nft <- newMVar ()
+  states <- pooledForConcurrentlyN 8 (Map.mapWithKey (,) profiles) (uncurry (workload nft now units))
   addresses <- readSaved addressesVersion addressesFile
   unhealthy <- fromMaybe Set.empty <$> readSaved unhealthyVersion unhealthyFile
   pure
@@ -175,10 +184,9 @@ collect = do
         workloads = states
       }
 
-workload :: Integer -> String -> Inventory.Service -> IO Workload
-workload now name declared = do
-  -- Before the unit and its report, which are then at least as recent.
-  rolling <- readDesired name
+workload :: MVar () -> Integer -> Map String UnitState -> String -> (Inventory.Service, Maybe (Maybe Text)) -> IO Workload
+workload nft now units name (declared, rolling) = do
+  let unit = Map.lookup name units
   status <- readSaved Netd.statusVersion (Netd.statusFile name) :: IO (Maybe Netd.Status)
   registered <- readSaved registeredVersion (registeredDirectory </> name) :: IO (Maybe InstanceId)
   snapshot <- readSaved snapshotVersion (snapshotDirectory </> name <.> "json") :: IO (Maybe Value)
@@ -186,24 +194,22 @@ workload now name declared = do
   psk <- readSaved Netd.pskStatusVersion (Netd.appliedDirectory name </> "psk.json") :: IO (Maybe [Value])
   proposals <- if null (Inventory.shared declared) then pure Nothing else Just <$> waitingProposals name declared
   trusted <- if all null (Inventory.trust declared) then pure Nothing else Just <$> Shared.trustedFingerprints name declared
-  unit <- unitState name
   result <- readRoll name
   health <- case (Inventory.healthChecked declared, unit >>= unitInvocation) of
     (True, Just ident) -> Health.readReadiness name ident
     _ -> pure Nothing
   link <- case (status, NS.parseService name) of
     -- The workload can go down while this reads its link.
-    (Just _, Right ns) -> either (const Nothing) Just <$> trySync (WG.readInterface ns (Inventory.ipv6Prefix declared))
+    (Just _, Right ns) -> either (const Nothing) Just <$> trySync (readHandshakes ns)
     _ -> pure Nothing
   firewall <- case (status, NS.parseService name) of
-    (Just _, Right ns) -> either (const Nothing) Just <$> trySync (Firewall.state ns)
+    (Just _, Right ns) -> either (const Nothing) Just <$> trySync (Firewall.state nft ns)
     _ -> pure Nothing
   let presence = fromMaybe [] (snapshot >>= parseMaybe snapshotPresence)
       counts = Map.fromListWith (+) [(s, 1 :: Int) | s <- fromMaybe [] (snapshot >>= parseMaybe snapshotServices)]
       limit s = Map.findWithDefault defaultMaxInstances s (Inventory.maxInstances declared)
       ignored = sum [max 0 (n - limit s) | (s, n) <- Map.toList counts]
-      recent p = maybe False (\at -> now - at < recentSeconds) (WG.handshake p)
-      linkPeers = Map.elems . WG.peers <$> link
+      recent at = at > 0 && now - at < recentSeconds
       withdrawing = case (result, unit >>= unitInvocation) of
         (Just operation, Just ident) -> rollPhase operation `elem` ["draining", "starting"] && rollInvocation operation == ident
         _ -> False
@@ -219,7 +225,7 @@ workload now name declared = do
         discoveredRevision = snapshot >>= parseMaybe revision,
         appliedRevision = desired >>= parseMaybe revision,
         peers = Peers (length (filter id presence)) (length (filter not presence)),
-        wireguard = (\ps -> WireGuard (length ps) (length (filter recent ps))) <$> linkPeers,
+        wireguard = (\ps -> WireGuard (length ps) (length (filter recent ps))) <$> link,
         pskMismatches = length (mapMaybe (parseMaybe mismatch) (fromMaybe [] psk)) <$ status,
         ignoredInstances = ignored <$ snapshot,
         deniedServices = snapshot >>= parseMaybe snapshotDenied,
@@ -264,7 +270,9 @@ waitingProposals name declared = do
   pure [value | value <- Inventory.shared declared, any ((`elem` files) . (T.unpack value <.>)) ["json", "taken"]]
 
 printStatus :: IO ()
-printStatus = collect >>= BLC.putStrLn . encode
+printStatus = collect >>= BLC.putStrLn . Pretty.encodePretty' layout
+  where
+    layout = Pretty.defConfig {Pretty.confIndent = Pretty.Spaces 2, Pretty.confCompare = compare}
 
 -- Prometheus text, replaced atomically.
 writeMetrics :: FilePath -> IO ()

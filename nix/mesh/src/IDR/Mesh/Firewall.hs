@@ -8,6 +8,7 @@
 -- One transaction replaces them all, so no packet sees half of a change.
 module IDR.Mesh.Firewall (apply, unmark, refresh, State (..), state) where
 
+import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Monad (forM, unless)
 import Data.Aeson
 import Data.Aeson.KeyMap qualified as KM
@@ -16,12 +17,15 @@ import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.List (intercalate, isPrefixOf, stripPrefix)
 import Data.Maybe (catMaybes, mapMaybe)
 import Data.Text qualified as T
+import IDR.Common.State (decodeJson)
 import IDR.Mesh.Common (describe, listIfPresent, logLine, readJson, removeIfExists, touch, trySync)
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.PeerData (lowerHex)
+import IDR.Netlink.Nft qualified as Nft
 import System.Directory (canonicalizePath)
 import System.Exit (ExitCode (..))
 import System.FilePath ((<.>), (</>))
+import UnliftIO.Async (pooledForConcurrentlyN)
 
 -- A table's family and name. Declared ones are checked, as they become part
 -- of an nftables script.
@@ -58,16 +62,17 @@ mark :: Profile -> String
 mark p = alias p ++ " " ++ version p
 
 -- The namespace's tables, each with its comment.
-installed :: NS.Handle -> IO [(Table, Maybe String)]
-installed pin = do
-  ruleset <- NS.json pin ["nft", "--json", "list", "ruleset"]
-  either fail pure (parseEither listed ruleset)
-  where
-    listed :: Object -> Parser [(Table, Maybe String)]
-    listed ruleset = do
-      entries <- ruleset .: "nftables" :: Parser [Object]
-      found <- catMaybes <$> traverse (.:? "table") entries
-      forM found $ \t -> (,) <$> (Table <$> t .: "family" <*> t .: "name") <*> t .:? "comment"
+installed :: MVar () -> NS.Handle -> IO [(Table, Maybe String)]
+installed lock pin = do
+  raw <- withMVar lock (const (Nft.tables (NS.path pin)))
+  snapshot <- decodeJson "nft list tables" raw
+  either fail pure (parseEither listed snapshot)
+
+listed :: Object -> Parser [(Table, Maybe String)]
+listed ruleset = do
+  entries <- ruleset .: "nftables" :: Parser [Object]
+  found <- catMaybes <$> traverse (.:? "table") entries
+  forM found $ \t -> (,) <$> (Table <$> t .: "family" <*> t .: "name") <*> t .:? "comment"
 
 profileFile, stepFile :: NS.Workload -> FilePath
 profileFile service = "/etc/idr-mesh/firewall" </> NS.serviceName service <.> "json"
@@ -95,8 +100,8 @@ compare' p found =
 -- rules stay as they are, with their counters and sets. A deployment may
 -- replace the profile meanwhile, and its own run may finish first: the
 -- profile is read again afterwards, until the namespace has its rules.
-install :: NS.Workload -> IO ()
-install service = do
+install :: MVar () -> NS.Workload -> IO ()
+install lock service = do
   p <- readJson (profileFile service)
   let pin = NS.Pinned service
   present <- NS.available pin
@@ -104,18 +109,18 @@ install service = do
   source <- canonicalizePath (rules p)
   unless ("/nix/store/" `isPrefixOf` source && all (`notElem` ("\"\\\n" :: String)) source) $
     fail "Expected mesh firewall rules from the Nix store"
-  before <- compare' p <$> installed pin
+  before <- compare' p <$> installed lock pin
   unless (null (unowned before)) $
     fail ("Refusing to replace unowned nftables tables in " ++ NS.path pin ++ ": " ++ names (unowned before))
   unless (null (stale before) && current before) $ do
     let script = unlines (["delete table " ++ shown t | t <- stale before] ++ ["include \"" ++ source ++ "\""])
     (status, _, err) <- NS.tryRun pin ["nft", "--file", "-"] script
     unless (status == ExitSuccess) $ fail ("Could not apply the mesh firewall in " ++ NS.path pin ++ ": " ++ err)
-    after <- compare' p <$> installed pin
+    after <- compare' p <$> installed lock pin
     unless (current after) $
       fail ("Mesh firewall tables were not installed in " ++ NS.path pin ++ ": " ++ names (tables p))
   latest <- readJson (profileFile service)
-  unless (mark latest == mark p) $ install service
+  unless (mark latest == mark p) $ install lock service
   where
     names = intercalate ", " . map shown
 
@@ -124,18 +129,19 @@ install service = do
 -- its firewall refused since its rules last changed.
 data State = State {outdated :: Bool, refused :: Int}
 
-state :: NS.Workload -> IO State
-state service = do
+state :: MVar () -> NS.Workload -> IO State
+state lock service = do
   p <- readJson (profileFile service)
   let pin = NS.Pinned service
-  found <- compare' p <$> installed pin
+  found <- compare' p <$> installed lock pin
   -- Without the configured tables, there is no chain to read, and the
   -- workload is still told apart from one whose state cannot be read.
   if not (null (stale found) && current found)
     then pure (State True 0)
     else do
-      chain <- NS.json pin ["nft", "--json", "list", "chain", "inet", "idr_mesh_firewall", "mesh_input"]
-      State False <$> either fail pure (parseEither counted chain)
+      raw <- withMVar lock (const (Nft.chain (NS.path pin) ("inet", "idr_mesh_firewall", "mesh_input")))
+      snapshot <- decodeJson "nft list chain" raw
+      State False <$> either fail pure (parseEither counted snapshot)
   where
     -- The counters of the rules that reject, not of the workload's own
     -- rules, whose counters may also be named ones, without a count here.
@@ -151,7 +157,8 @@ state service = do
 apply :: NS.Workload -> IO ()
 apply service = do
   unmark service
-  install service
+  lock <- newMVar ()
+  install lock service
   touch (stepFile service)
 
 unmark :: NS.Workload -> IO ()
@@ -164,12 +171,13 @@ unmark = removeIfExists . stepFile
 -- namespace with it.
 refresh :: IO ()
 refresh = do
+  lock <- newMVar ()
   files <- listIfPresent "/etc/idr-mesh/firewall"
   services <- either fail pure (traverse NS.parseService (mapMaybe (stripSuffix ".json") files))
-  failed <- fmap concat . forM services $ \service -> do
+  failed <- fmap concat . pooledForConcurrentlyN 8 services $ \service -> do
     let attempt = do
           present <- NS.available (NS.Pinned service)
-          if present then either (Just . describe) (const Nothing) <$> trySync (install service) else pure Nothing
+          if present then either (Just . describe) (const Nothing) <$> trySync (install lock service) else pure Nothing
     first <- attempt
     result <- maybe (pure Nothing) (const attempt) first
     case result of
