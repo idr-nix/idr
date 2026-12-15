@@ -238,22 +238,39 @@ drain ns = do
       -- the deployment or shutdown that asked for it.
       let limit = if kind j == "stop" then min 60 (admissionTimeout settings) else admissionTimeout settings
       began <- getMonotonicTime
-      bounded limit (wait "") >>= \case
+      -- The agent can restart during routing grace and lose its leased
+      -- turn. Start a fresh withdrawal before running the application check.
+      let withinBudget action = do
+            now <- getMonotonicTime
+            bounded (max 0 (limit - floor (now - began))) action
+          sameJob = do
+            still <- pending ns
+            old <- property ns "InvocationID"
+            pure (still == Just j && old == invocation start)
+          withdraw =
+            withinBudget (wait "") >>= \case
+              Nothing -> pure Nothing
+              Just only -> do
+                saveResult ns start {phase = "draining", reason = "Published withdrawal", single = only}
+                unless only $ threadDelay (drainSeconds settings * 1000000)
+                current <- sameJob
+                if kind j == "stop" || only || not current
+                  then pure (Just only)
+                  else
+                    tryBegin ns start Turn.ValidateDrain >>= \case
+                      Right False -> pure (Just only)
+                      _ -> threadDelay 1000000 >> withdraw
+      withdraw >>= \case
         Nothing -> saveResult ns start {phase = "starting", reason = unannounced}
         Just only -> do
-          saveResult ns start {phase = "draining", reason = "Published withdrawal", single = only}
-          unless only $ threadDelay (drainSeconds settings * 1000000)
           case restartCheck settings of
             commandPath : args | kind j /= "stop" -> do
-              now <- getMonotonicTime
-              let remaining = max 0 (limit - floor (now - began))
-              (code, out, err) <- bounded remaining (readProcessWithExitCode commandPath args "")
+              (code, out, err) <- withinBudget (readProcessWithExitCode commandPath args "")
               unless (code == ExitSuccess) $ fail ("Restart check failed: " ++ out ++ err)
             _ -> pure ()
           -- Bind the permission to this actual job and this invocation.
-          still <- pending ns
-          old <- property ns "InvocationID"
-          if still == Just j && old == invocation start
+          current <- sameJob
+          if current
             then saveResult ns start {phase = "starting", reason = "Routing grace complete", single = only}
             else do
               -- One that ended meanwhile withdraws nothing more, and no

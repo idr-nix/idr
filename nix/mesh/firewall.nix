@@ -164,9 +164,9 @@ in {
         description = "Mesh firewalls of the current configuration";
         wantedBy = ["multi-user.target"];
         restartTriggers = [(pkgs.writeText "idr-mesh-firewall.json" (builtins.toJSON profiles))];
-        # Restarted with the workloads that the deployment restarts, which are
-        # ordered after it, instead of stopped before them and started later.
-        stopIfChanged = false;
+        # A restart would wait for all replicas to stop, while a rolling
+        # restart needs the first replica back before stopping the next one.
+        reloadIfChanged = true;
         unitConfig.StartLimitIntervalSec = 0;
         serviceConfig =
           capabilities
@@ -174,6 +174,7 @@ in {
             Type = "oneshot";
             RemainAfterExit = true;
             ExecStart = "${setupExe} firewall refresh";
+            ExecReload = "${setupExe} firewall refresh";
             # Workloads that a deployment restarts wait for this.
             TimeoutStartSec = "5min";
             Restart = "on-failure";

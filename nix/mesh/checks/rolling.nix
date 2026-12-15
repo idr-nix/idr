@@ -79,6 +79,15 @@ top: {lib, ...}: {
             };
           in {
             rollback.configuration = rollback;
+            firewall.configuration.system.services = lib.genAttrs ["rolling" "rolling-2"] (_: {
+              idr.mesh.peers."333333333333".inbound = [
+                {
+                  proto = "tcp";
+                  port = 18080;
+                }
+              ];
+              systemd.service.environment.ROLLING_TEST_VERSION = "firewall";
+            });
             # After it, only the secret changes: of the instance whose
             # rollouts a deployment does not wait for, and of the one whose
             # it does.
@@ -187,6 +196,19 @@ top: {lib, ...}: {
               beta.succeed("systemctl kill --kill-whom=main --signal=KILL rolling.service")
               phase(beta, "ready")
               alpha.wait_until_succeeds(f"test -z \"$({turn})\"", timeout=30)
+
+          with subtest("a lost registration during routing grace requires a fresh withdrawal"):
+              before = inv(beta)
+              beta.succeed("systemctl --no-block restart rolling.service")
+              phase(beta, "draining")
+              beta.succeed("systemctl stop idr-mesh-agent.service")
+              phase(beta, "waiting")
+              assert inv(beta) == before
+              beta.succeed("systemctl start idr-mesh-agent.service")
+              phase(beta, "draining")
+              phase(beta, "ready")
+              assert inv(beta) != before
+              all_ready()
 
           with subtest("a refused restart cancels the waiting systemd job and preserves its process"):
               beta.succeed("touch /run/mesh-test-unready-beta")
@@ -304,6 +326,15 @@ top: {lib, ...}: {
           with subtest("an instance with the older secret applies nothing"):
               beta.succeed("systemctl start rolling.service")
               ignores(beta)
+
+          with subtest("a firewall change lets two local replicas restart by turns"):
+              all_ready()
+              before = {unit: inv(alpha, unit) for unit in ("rolling", "rolling-2")}
+              alpha.succeed("/run/booted-system/specialisation/firewall/bin/switch-to-configuration test")
+              all_ready()
+              for unit, previous in before.items():
+                  assert inv(alpha, unit) != previous
+                  alpha.succeed(inside("nft list ruleset", unit) + " | grep 18080")
         '';
     });
   };

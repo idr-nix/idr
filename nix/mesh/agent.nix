@@ -51,6 +51,8 @@ in {
       systemd.services.idr-mesh-agent = physical.client {
         description = "Mesh agent";
         wantedBy = ["multi-user.target"];
+        # Rolling workloads still need the agent during the switch.
+        stopIfChanged = false;
         requires = ["idr-mesh-agent.socket"];
         wants = ["network-online.target" "idr-mesh-netd.socket"] ++ meshEtcd.targets;
         # Keep the host's addresses while workloads that stop before the
