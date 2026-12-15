@@ -209,7 +209,11 @@ names, or a resolver for a single DNS suffix.
       nameservers = ["10.17.0.53"];
     };
   };
-  system.services.worker.idr.network.onResolversChange = "reload";
+  system.services.worker = {config, ...}: {
+    idr.network.join = "jobs";
+    idr.network.onResolversChange = "reload";
+    systemd.service.environment.DNS_SERVER = config.idr.network.resolver;
+  };
 }
 ```
 
@@ -218,6 +222,10 @@ queries to those addresses from the upstream namespace, by default
 `physical`. For root and physical, IDR uses `idr.network.dns.nameservers`
 (default `networking.nameservers`) or the local systemd-resolved when the
 list is empty. DNS access grants no route to the resolved addresses.
+
+For programs that query DNS directly, `idr.network.resolver` gives the
+private namespace's resolver IPv6 address. It is null in the host namespaces
+and when IDR networking is disabled.
 
 Private namespaces get localhost and the machine's loopback names in
 `127.0.0.0/24` and `::1`. A default upstream also makes the machine's

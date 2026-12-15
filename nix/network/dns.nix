@@ -362,7 +362,7 @@
       }
     ];
 in {
-  inherit serverName serverPath augment profiles proxies proxyNames validName links;
+  inherit serverName serverPath serverAddress augment profiles proxies proxyNames validName links;
   hostService = name:
     lib.mkIf config.services.resolved.enable (let
       resolvers = ["${resolverUnit name}.service" "idr-network-dns.service"];

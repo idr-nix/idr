@@ -19,6 +19,7 @@ in {
     ../idr/roles/checks
     ../idr/search/checks
     ../idr/sops/checks
+    ../nginx/checks
   ];
 
   flake.modules.nixosTest = {

@@ -6,6 +6,7 @@
   addresses,
   liveLinks,
   linkNames,
+  serverAddress,
   resolve,
 }: let
   inherit (lib) mkOption types;
@@ -201,6 +202,16 @@ in {
               );
               defaultText = lib.literalMD "effective namespace";
               description = "Name of the network namespace in which this service runs.";
+            };
+            resolver = mkOption {
+              type = types.nullOr types.str;
+              readOnly = true;
+              default =
+                if machine.enable && !lib.elem config.namespace ["root" "physical"]
+                then serverAddress
+                else null;
+              defaultText = lib.literalMD "the private namespace's IDR resolver address, or null elsewhere";
+              description = "IPv6 address for clients that query the private namespace's resolver directly.";
             };
             interfaces = option (types.attrsOf (types.submodule {options = {inherit required;};})) {} "Required interfaces from the machine's idr.network.interfaces.";
             proxyHosts = mkOption {

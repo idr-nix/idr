@@ -21,6 +21,7 @@ top: {
   inherit (topology) spaces addresses connected resolve uplink;
   schema = import ./options.nix {
     inherit lib addresses resolve spaces liveLinks;
+    inherit (dns) serverAddress;
     linkNames = dns.links;
     machine = cfg;
     # The standalone option reference evaluates IDR without NixOS.

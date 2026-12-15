@@ -33,6 +33,7 @@
 - [Service mesh](./nix/mesh/README.md)
   - [Mesh operations](./docs/mesh-operations.md)
 - [Envoy](./nix/envoy/README.md)
+- [Nginx](./nix/nginx/README.md)
 - [Network namespaces](./nix/network/README.md)
 - [PCI device assignments](./nix/pci/README.md)
 - [Nix daemons of services](./nix/nix-daemon/README.md)
