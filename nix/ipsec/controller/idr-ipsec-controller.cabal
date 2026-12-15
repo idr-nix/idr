@@ -33,6 +33,7 @@ executable idr-ipsec-controller
     IDR.IPsec.Network
     IDR.IPsec.Policy
     IDR.IPsec.Routing
+    IDR.IPsec.Tunnels
     IDR.IPsec.Vici
     IDR.IPsec.VPN
     MAlonzo.Code.Agda.Builtin.Bool
@@ -54,6 +55,7 @@ executable idr-ipsec-controller
     , filelock
     , filepath
     , idr-common
+    , idr-netlink
     , iproute
     , network
     , text

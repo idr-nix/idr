@@ -9,7 +9,7 @@
 -- cluster keeps serving.
 module IDR.Ceph.Node.Roll (roll, stopRoll) where
 
-import Control.Monad (forever, unless, when)
+import Control.Monad (forM_, forever, unless, when)
 import Data.Aeson (FromJSON (..), ToJSON (..), Value, eitherDecodeStrict', object, withObject, (.:), (.=))
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString qualified as BS
@@ -131,7 +131,6 @@ isRunning observed = activeState observed == "active" && not (T.null (invocation
 -- One that does not run takes the configuration when it starts.
 outdated :: Settings -> Daemon -> IO Bool
 outdated settings' this = do
-  (active, _) <- systemctl ["is-active", "--quiet", unit this ++ ".service"]
   running <- readOptionalFile (daemonRuntime settings' this </> "generation")
   wanted <- stamp this
   -- A monitor that runs although it left the cluster's monitors restarts
@@ -144,7 +143,12 @@ outdated settings' this = do
       noted <- readOptionalFile (sealNote settings' this)
       now' <- sealStamp seal
       pure (maybe False (/= now') noted)
-  pure (active == ExitSuccess && maybe False (\stamped -> left || rekeyed || stamped /= wanted) running)
+  if maybe False (\stamped -> left || rekeyed || stamped /= wanted) running
+    then activeNow this
+    else pure False
+
+activeNow :: Daemon -> IO Bool
+activeNow this = (== ExitSuccess) . fst <$> systemctl ["is-active", "--quiet", unit this ++ ".service"]
 
 -- Automatic OSDs use the bootstrap principal for roll checks. Their
 -- generated OSD profile lacks permission to ask ok-to-stop.
@@ -379,14 +383,25 @@ stopRoll path = do
 -- Starts a unit that has never run since the machine started: one that a
 -- deployment added to a running service, which nothing else starts. A unit
 -- that someone stopped stays stopped.
-begin :: String -> IO ()
-begin name = do
-  (status, shown) <- systemctl ["show", "--property=ActiveState", "--property=ActiveEnterTimestampMonotonic", "--property=LoadState", name ++ ".service"]
-  let properties = map (BC.break (== '=')) (BC.lines shown)
-      has key expected = lookup key properties == Just (BC.cons '=' expected)
-  when (status == ExitSuccess && has "LoadState" "loaded" && has "ActiveState" "inactive" && has "ActiveEnterTimestampMonotonic" "0") $ do
-    logLine ("Starting " ++ name)
-    () <$ systemctl ["start", "--no-block", name ++ ".service"]
+begin :: [String] -> IO ()
+begin [] = pure ()
+begin names = do
+  let units = map (++ ".service") names
+  (status, shown) <- systemctl (["show", "--all", "--property=Id,ActiveState,ActiveEnterTimestampMonotonic,LoadState", "--"] ++ units)
+  -- During a switch a removed unit can make the whole query fail.
+  if status /= ExitSuccess
+    then when (length names > 1) (mapM_ (begin . pure) names)
+    else forM_ (blocks (BC.lines shown)) $ \rows -> do
+      let properties = map (BC.break (== '=')) rows
+          has key expected = lookup key properties == Just (BC.cons '=' expected)
+      forM_ (lookup "Id" properties) $ \ident -> do
+        let name = BC.unpack (BC.drop 1 ident)
+        when (elem name units && has "LoadState" "loaded" && has "ActiveState" "inactive" && has "ActiveEnterTimestampMonotonic" "0") $ do
+          logLine ("Starting " ++ name)
+          () <$ systemctl ["start", "--no-block", name]
+  where
+    blocks [] = []
+    blocks rows = let (fields, rest) = break BS.null rows in fields : blocks (drop 1 rest)
 
 roll :: FilePath -> IO ()
 roll path = do
@@ -407,7 +422,7 @@ roll path = do
             logLine "The workload has no mesh address yet"
         Just own -> do
           proposeMons settings' staged own
-          mapM_ begin (map unit (daemons settings') ++ others settings')
+          begin (map unit (daemons settings') ++ others settings')
           proposeKeys settings' staged
           -- The monitors take a new key at once, apart from the lock, when
           -- every monitor's machine has it: monitors with different keys do
@@ -449,9 +464,9 @@ proposeKeys settings' staged = case keys settings' of
 -- monitor takes it when it starts.
 rekey :: Settings -> Daemon -> IO ()
 rekey settings' this = do
-  (active, _) <- systemctl ["is-active", "--quiet", unit this ++ ".service"]
-  due <- if active == ExitSuccess then rekeyDue settings' this else pure False
+  due <- rekeyDue settings' this
   all' <- if due then agreed keysStored settings' this else pure False
-  when all' $ do
+  active <- if all' then activeNow this else pure False
+  when active $ do
     logLine ("Restarting " ++ unit this ++ " with the new key of the monitors")
     () <$ systemctl ["restart", unit this ++ ".service"]

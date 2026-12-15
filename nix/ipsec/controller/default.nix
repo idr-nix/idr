@@ -31,6 +31,7 @@ in
       filepath
       filelock
       idr-common
+      idr-netlink
       iproute
       network
       text

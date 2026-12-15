@@ -1,3 +1,5 @@
+{-# LANGUAGE OverloadedRecordDot #-}
+
 -- Reconcile endpoint-bound private routes inside one mesh network namespace.
 module IDR.IPsec.Routing (run) where
 
@@ -15,6 +17,8 @@ import IDR.Common.File (Durability (Atomic), privateFile, readOptionalFile, remo
 import IDR.Common.Process (ChildStderr (InheritStderr), readProcessBytes)
 import IDR.IPsec.Network
 import IDR.IPsec.Policy (LinkAction (..))
+import IDR.IPsec.Tunnels qualified as Tunnels
+import IDR.Netlink qualified as NL
 import MAlonzo.Code.IDR.IPsec.Foreign (linkAction)
 import Network.Socket qualified as Socket
 import Network.Socket.ByteString qualified as NSB
@@ -52,47 +56,21 @@ instance FromJSON Endpoint where
 range :: (MonadFail m) => String -> m (AddrRange IPv6)
 range = maybe (fail "Invalid routing IPv6 range") pure . readMaybe
 
-localDevice, groupId, protocol :: String
+localDevice, protocol :: String
 localDevice = "idr-ipsec-local"
--- Set the ownership group atomically with RTM_NEWLINK.
-groupId = "1229214257"
-protocol = "228"
+protocol = show Tunnels.protocol
 
-tunnelMetric, fallbackMetric :: Int
-tunnelMetric = 128
+fallbackMetric :: Int
 fallbackMetric = 32000
-
-ownedLinks :: IO (M.Map String Link)
-ownedLinks =
-  M.fromList
-    . map (\link -> (interfaceName link, link))
-    . filter (\link -> group link `elem` [Just (Number 1229214257), Just (String "1229214257")])
-    <$> links []
 
 newLink :: String -> String -> [String] -> IO ()
 newLink name kind' args =
-  ip (["link", "add", "name", name, "group", groupId, "type", kind'] ++ args)
-
-data Address = Address IP Int Bool
-
-instance FromJSON Address where
-  parseJSON = withObject "ip address" $ \o ->
-    Address <$> (o .: "local" >>= parseIP) <*> o .: "prefixlen" <*> ((||) <$> (o .:? "tentative" .!= False) <*> (o .:? "dadfailed" .!= False))
-
-newtype InterfaceAddresses = InterfaceAddresses {addressesOnInterface :: [Address]}
-
-instance FromJSON InterfaceAddresses where
-  parseJSON = withObject "interface addresses" $ \o ->
-    InterfaceAddresses <$> o .: "addr_info"
-
-interfaceAddresses :: [String] -> String -> IO [Address]
-interfaceAddresses args name =
-  concatMap addressesOnInterface <$> ipJSON @[InterfaceAddresses] (args ++ ["address", "show", "dev", name])
+  ip (["link", "add", "name", name, "group", show Tunnels.groupId, "type", kind'] ++ args)
 
 ownAddress :: AddrRange IPv6 -> IO (Maybe IPv6)
 ownAddress expected = do
-  found <- interfaceAddresses ["-6"] "idr-mesh"
-  case [value | Address (IPv6 value) 128 False <- found, value `isMatchedTo` expected] of
+  found <- NL.addressesOn "idr-mesh"
+  case [value | a <- found, a.prefixLength == 128, not (a.tentative || a.dadFailed), IPv6 value <- [a.local], value `isMatchedTo` expected] of
     [value] -> pure (Just value)
     _ -> pure Nothing
 
@@ -117,21 +95,21 @@ peerAddress directory peer expected = do
 
 localAddresses :: [IP] -> IO ()
 localAddresses wanted = do
-  currentLink <- M.lookup localDevice <$> ownedLinks
+  currentLink <- M.lookup localDevice <$> Tunnels.ownedLinks
   case currentLink of
     Nothing -> newLink localDevice "dummy" []
-    Just link -> unless (kind link == Just "dummy") (fail "Unexpected private address interface type")
+    Just link -> unless (link.linkKind == "dummy") (fail "Unexpected private address interface type")
   ip ["link", "set", localDevice, "addrgenmode", "none", "up"]
-  current <- interfaceAddresses [] localDevice
+  current <- NL.addressesOn localDevice
   let desired = S.fromList (map hostPrefix wanted)
-      present = S.fromList [hostPrefix value | Address value length' _ <- current, length' == hostLength value]
+      present = S.fromList [hostPrefix a.local | a <- current, a.prefixLength == hostLength a.local]
       hostLength (IPv4 _) = 32
       hostLength (IPv6 _) = 128
   forM_ (desired S.\\ present) $ \prefix ->
     ip (["addr", "add", show prefix, "dev", localDevice] ++ ["nodad" | family prefix == "-6"])
-  forM_ current $ \(Address value length' _) ->
-    when (hostPrefix value `S.notMember` desired || length' /= hostLength value) $
-      ip ["addr", "del", show value ++ "/" ++ show length', "dev", localDevice]
+  forM_ current $ \a ->
+    when (S.notMember (hostPrefix a.local) desired || a.prefixLength /= hostLength a.local) $
+      ip ["addr", "del", show a.local ++ "/" ++ show a.prefixLength, "dev", localDevice]
 
 protected :: Bool -> Endpoint -> S.Set Prefix
 protected router spec =
@@ -147,16 +125,12 @@ fallbacks profile remove = do
     forM_ networks $ \prefix ->
       ip [family prefix, "route", op, "unreachable", show prefix, "metric", show fallbackMetric, "proto", protocol]
 
-pathMatches :: Link -> (IPv6, IPv6) -> IO Bool
-pathMatches link (local, remote) = do
-  unless (kind link == Just "ip6tnl") (fail ("Unexpected tunnel type on " ++ interfaceName link))
-  let endpoints' = parseMaybe (\o -> (,) <$> (o .: "local" >>= parseIP) <*> (o .: "remote" >>= parseIP)) (info link)
-  pure (endpoints' == Just (IPv6 local, IPv6 remote))
-
-connect :: Bool -> Endpoint -> Maybe (IPv6, IPv6) -> Maybe Link -> M.Map Prefix (Maybe IP) -> IO ()
+connect :: Bool -> Endpoint -> Maybe (IPv6, IPv6) -> Maybe Tunnels.Owned -> M.Map Prefix (Maybe IP) -> IO ()
 connect router spec endpoints' current installed = do
   matches <- case (current, endpoints') of
-    (Just link, Just pair) -> pathMatches link pair
+    (Just link, Just (local, remote)) -> do
+      unless (link.linkKind == "ip6tnl") (fail ("Unexpected tunnel type on " ++ tunnel spec))
+      pure (link.endpoints == Just (IPv6 local, IPv6 remote))
     _ -> pure False
   let dev = tunnel spec
       action = linkAction (isJust current) (isJust endpoints') matches
@@ -169,7 +143,7 @@ connect router spec endpoints' current installed = do
     Replace -> withdraw >> create >> pure True
     Keep -> pure False
   forM_ endpoints' $ \_ -> do
-    when (rebuilt || maybe True (notElem "UP" . flags) current) $ do
+    when (rebuilt || maybe True (not . Tunnels.up) current) $ do
       -- The firewall checks quoted ICMP packets before admitting them.
       unless router $
         writeFile ("/proc/sys/net/ipv4/conf" </> dev </> "rp_filter") "0\n"
@@ -179,7 +153,7 @@ connect router spec endpoints' current installed = do
         source prefix
           | router = Nothing
           | otherwise = listToMaybe (filter ((== family prefix) . ipFamily) (addresses spec))
-        routeArgs prefix = [show prefix, "dev", dev, "metric", show tunnelMetric, "proto", protocol]
+        routeArgs prefix = [show prefix, "dev", dev, "metric", show Tunnels.tunnelMetric, "proto", protocol]
     forM_ desired $ \prefix -> do
       let wanted = source prefix
       unless (M.lookup prefix old == Just wanted) $
@@ -204,10 +178,9 @@ forwarding name enabled =
 reconcile :: Profile -> IO ()
 reconcile profile = do
   local <- ownAddress (ownRange profile)
-  devices <- ownedLinks
-  rows <- routes [] "unicast" protocol tunnelMetric
-  let installed = M.fromListWith M.union [(dev, M.singleton prefix (preferredSource route)) | (prefix, route) <- rows, Just dev <- [device route]]
-      router = gateway profile
+  devices <- Tunnels.ownedLinks
+  installed <- Tunnels.installed devices
+  let router = gateway profile
   when router (forwarding "ipsec0" True)
   forM_ (M.toList (endpoints profile)) $ \(peer, spec) -> do
     remote <- peerAddress (peersPath profile) peer (peerRange spec)
@@ -218,7 +191,7 @@ reconcile profile = do
 
 clean :: Profile -> IO ()
 clean profile = do
-  devices <- ownedLinks
+  devices <- Tunnels.ownedLinks
   let tunnels = S.fromList (map tunnel (M.elems (endpoints profile)))
       names = if gateway profile then tunnels else S.insert localDevice tunnels
   when (gateway profile) (forwarding "ipsec0" False)

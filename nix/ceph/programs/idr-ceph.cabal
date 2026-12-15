@@ -37,6 +37,8 @@ common shared
     , directory
     , filepath
     , idr-common
+    , idr-netlink
+    , iproute
     , process
     , scientific
     , text

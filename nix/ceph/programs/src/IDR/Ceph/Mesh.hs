@@ -1,3 +1,4 @@
+{-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- What a cluster's machines share through the mesh: the monitors' addresses,
@@ -21,22 +22,22 @@ where
 
 import Control.Concurrent (threadDelay)
 import Control.Monad (unless)
-import Data.Aeson (FromJSON (..), ToJSON (..), Value, eitherDecodeStrict', encode, object, withObject, (.!=), (.:), (.:?), (.=))
-import Data.Aeson.Types (Parser, parseMaybe)
+import Data.Aeson (FromJSON (..), ToJSON (..), eitherDecodeStrict', encode, object, withObject, (.:), (.=))
+import Data.Aeson.Types (parseMaybe)
 import Data.ByteString.Lazy qualified as BL
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
+import Data.IP (IP (IPv6))
 import Data.List (nub)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as M
-import Data.Maybe (mapMaybe)
+import Data.Maybe (listToMaybe, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import IDR.Ceph.Types
 import IDR.Common.File (Private, handOff, readOptionalFile)
 import IDR.Common.MeshValue (Proposal (Proposal), Revision, Stored (Stored))
-import IDR.Common.Process (ChildStderr (..), readProcessBytes)
 import IDR.Common.State qualified as State
-import System.Exit (ExitCode (..))
+import IDR.Netlink qualified as NL
 
 -- A monitor ID stays with its mesh instance, even while the instance
 -- is away or the ID has left the monitor map.
@@ -113,23 +114,8 @@ propose stage target replaces value =
 -- The workload's address on the mesh.
 ownAddress :: IO (Maybe Address)
 ownAddress = do
-  (status, shown) <- readProcessBytes CloseStderr "ip" ["-json", "address", "show", "dev", "idr-mesh"]
-  pure $ case (status, eitherDecodeStrict' shown) of
-    (ExitSuccess, Right (first : _)) -> case mapMaybe id <$> parseMaybe usable first of
-      Just (found : _) -> Just found
-      _ -> Nothing
-    _ -> Nothing
-  where
-    usable :: Value -> Parser [Maybe Address]
-    usable = withObject "link" $ \o -> do
-      found <- o .:? "addr_info" .!= []
-      mapM address found
-    address = withObject "address" $ \o -> do
-      scope <- o .: "scope" :: Parser Text
-      family <- o .: "family" :: Parser Text
-      tentative <- o .:? "tentative" .!= False
-      local <- o .: "local"
-      pure (if scope == "global" && family == "inet6" && not tentative then parseAddress local else Nothing)
+  found <- NL.addressesOn "idr-mesh"
+  pure (listToMaybe [a | item <- found, item.global, not item.tentative, IPv6 addr <- [item.local], Just a <- [parseAddress (T.pack (show addr))]])
 
 pause :: Int -> IO ()
 pause seconds = threadDelay (seconds * 1000000)
