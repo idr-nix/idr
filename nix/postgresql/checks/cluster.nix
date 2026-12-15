@@ -27,6 +27,10 @@ top: {lib, ...}: {
           system.services.orders = {
             imports = [orders];
             idr.postgresql = {
+              # After the standby changes address, its old TCP connection
+              # holds the replication slot until the sender times out.
+              settings.wal_sender_timeout = "15s";
+              settings.wal_receiver_status_interval = "3s";
               clients.shop = lib.mkIf (!config.test.shopRemoved) {
                 meshId = shopId;
                 inherit psk;
@@ -91,6 +95,7 @@ top: {lib, ...}: {
             shop = {
               imports = [top.self.modules.service.mesh nodes.alpha.system.services.orders.idr.postgresql.clients.shop.module client];
               idr.mesh.id = shopId;
+              idr.postgresql-client.shop.replicas.enable = true;
             };
             billing = {
               imports = [top.self.modules.service.mesh nodes.alpha.system.services.orders.idr.postgresql.clients.billing.module client];
@@ -145,6 +150,15 @@ top: {lib, ...}: {
             machine.wait_for_unit("orders.service")
         wait_settled()
 
+        def reader(recovery):
+            command = client("shop") + " -p 5433 -c 'SELECT pg_is_in_recovery(), count(*) >= 1 FROM entries'"
+            check = f"{command} | grep -Fx '{recovery}|t'"
+            alpha.wait_until_succeeds(check, timeout=45)
+            # A two-member cluster has one eligible reader. Once healthy,
+            # the primary should receive no fraction of the reader traffic.
+            if recovery == "t":
+                alpha.succeed(f"for i in $(seq 1 12); do {check} || exit 1; done")
+
         def scrape(pattern):
             address = "${nodes.alpha.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.orders.metrics.patroni.address}"
             return inside(f"curl -fsS http://{address}/metrics | grep -q '{pattern}'", "telemetry-collector")
@@ -175,6 +189,21 @@ top: {lib, ...}: {
             assert query(primary, "SELECT nspowner::regrole FROM pg_namespace WHERE nspname = 'billing'", database="shop") == "billing"
             assert query(primary, "SELECT pg_has_role('billing', 'pg_read_all_data', 'MEMBER')") == "t"
             assert query(primary, "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'shop'") == "shop"
+
+        with subtest("a lagging standby leaves the read pool and catches up"):
+            reader("t")
+            standby = next(m for m in members.values() if m != leader())
+            # Patroni resumes pg_wal_replay_pause(). Stop only the replay
+            # process so the standby keeps receiving and acknowledging WAL.
+            startup = query(standby, "SELECT pid FROM pg_stat_activity WHERE backend_type = 'startup'")
+            standby.succeed(f"kill -STOP {startup}")
+            try:
+                alpha.succeed(client("shop", "CREATE TABLE lag AS SELECT md5(i::text) FROM generate_series(1,500000) i"))
+                assert int(query(standby, "SELECT pg_last_wal_receive_lsn() - pg_last_wal_replay_lsn()")) > 16 * 1024**2
+                reader("f")
+            finally:
+                standby.succeed(f"kill -CONT {startup}")
+            reader("t")
 
         with subtest("settings apply without a restart, and wait for one where PostgreSQL needs it"):
             before = started()
@@ -225,12 +254,14 @@ top: {lib, ...}: {
             assert leader() == beta
             count = int(alpha.succeed("wc -l < /tmp/acknowledged"))
             alpha.wait_until_succeeds(f"test $(wc -l < /tmp/acknowledged) -gt {count + 5}", timeout=60)
+            reader("t")
             beta.crash()
             with alpha.nested("waiting for alpha to lead"):
                 retry(lambda _: patroni(alpha, "/patroni")["role"] == "primary", 90)
             count = int(alpha.succeed("wc -l < /tmp/acknowledged"))
             alpha.wait_until_succeeds(f"test $(wc -l < /tmp/acknowledged) -gt {count + 5}", timeout=60)
             alpha.wait_until_succeeds(client("billing", "INSERT INTO invoices VALUES (1)"), timeout=60)
+            reader("f")
             alpha.succeed("touch /tmp/stop; sleep 1")
             acknowledged = set(alpha.succeed("cat /tmp/acknowledged").split())
             stored = set(alpha.succeed(client("shop", "SELECT id FROM entries")).split())
@@ -241,6 +272,7 @@ top: {lib, ...}: {
             beta.start()
             beta.wait_for_unit("orders.service")
             wait_settled()
+            reader("t")
             assert leader() == alpha
             assert set(by_name) == {m["name"] for m in view()}
 

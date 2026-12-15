@@ -113,6 +113,12 @@ in {
         shopDb.idr.postgresql.clients.shop.module
       ];
       idr.mesh.id = id;
+      idr.postgresql-client.shop.replicas = {
+        enable = true;
+        port = 5433;
+        maxLag = "16MB";
+        fallbackToPrimary = true;
+      };
       # Optional: a pool of connections
       idr.postgresql-client.shop.pgbouncer.enable = true;
       process.argv = [(lib.getExe pkgs.shop)];
@@ -137,6 +143,14 @@ service have. Other drivers take the same values from
 clusters, with client names that differ among them, sets the variables
 itself from their `environment`, and gives each Envoy a port of its own in
 `idr.postgresql-client.<name>.port`.
+
+For reads that tolerate replication lag, use `replicas.url` or the same
+host, database and user with `replicas.port`. The same Envoy balances new
+connections across replicas passing Patroni's `/replica?lag=16MB` check.
+When none qualifies, new connections reach the primary unless
+`fallbackToPrimary` is false. A recovered replica takes new connections
+again. The reader port bypasses PgBouncer. Keep writes, migrations and
+reads that must reflect a preceding write on the primary.
 
 For an application that opens many short connections, `pgbouncer.enable`
 puts [PgBouncer](https://www.pgbouncer.org) in front of Envoy, at port

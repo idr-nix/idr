@@ -39,11 +39,28 @@
   users = pkgs.writeText "pgbouncer-${service.id}-${suffix}-users" "\"${lib.replaceStrings ["\""] ["\"\""] name}\" \"\"\n";
   primary = import ./primary.nix service;
   envoy = top.self.packages.${pkgs.stdenv.hostPlatform.system}.envoy;
-  listener = address: {
-    name = address;
+  inherit (own) replicas;
+  # The primary always fails /replica. Envoy normally spills a fraction of
+  # traffic to the next priority below 72% health, even with a good reader.
+  readers = lib.recursiveUpdate (import ./primary.nix (service // {replicaLag = replicas.maxLag;})) {
+    load_assignment.policy.overprovisioning_factor = 1000000;
+  };
+  fallback = {
+    name = "${readers.name}-fallback";
+    lb_policy = "CLUSTER_PROVIDED";
+    cluster_type = {
+      name = "envoy.clusters.aggregate";
+      typed_config = {
+        "@type" = "type.googleapis.com/envoy.extensions.clusters.aggregate.v3.ClusterConfig";
+        clusters = [readers.name primary.name];
+      };
+    };
+  };
+  listener = endpoint: target: address: {
+    name = address + lib.optionalString (endpoint != own.port) "-replicas";
     address.socket_address = {
       inherit address;
-      port_value = own.port;
+      port_value = endpoint;
     };
     filter_chains = [
       {
@@ -52,8 +69,8 @@
             name = "envoy.filters.network.tcp_proxy";
             typed_config = {
               "@type" = "type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy";
-              stat_prefix = "postgresql";
-              cluster = primary.name;
+              stat_prefix = "postgresql" + lib.optionalString (endpoint != own.port) "_replicas";
+              cluster = target.name;
               idle_timeout = "0s";
             };
           }
@@ -63,8 +80,17 @@
   };
   proxy = pkgs.writeText "postgresql-${service.id}.json" (builtins.toJSON {
     static_resources = {
-      listeners = map listener ["127.0.0.1" "::1"];
-      clusters = [primary];
+      listeners = let
+        addresses = ["127.0.0.1" "::1"];
+      in
+        map (listener own.port primary) addresses
+        ++ lib.optionals replicas.enable (map (listener replicas.port (
+            if replicas.fallbackToPrimary
+            then fallback
+            else readers
+          ))
+          addresses);
+      clusters = [primary] ++ lib.optionals replicas.enable ([readers] ++ lib.optional replicas.fallbackToPrimary fallback);
     };
   });
   # Wait for the listener even when the cluster is still electing its primary.
@@ -90,6 +116,7 @@ in {
     ];
 
     idr.postgresql-client.${name} = {
+      replicas.url = lib.mkIf replicas.enable "postgresql://${lib.escapeURL name}@localhost:${toString replicas.port}/${lib.escapeURL client.database}";
       host = "localhost";
       port = lib.mkDefault service.port;
       inherit (client) database;

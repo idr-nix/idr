@@ -14,6 +14,7 @@ in {
     {
       assertion = lib.allUnique (lib.concatLists (lib.mapAttrsToList (_: client:
         [client.port]
+        ++ lib.optional client.replicas.enable client.replicas.port
         ++ lib.optional client.pgbouncer.enable (client.pgbouncer.settings.pgbouncer.listen_port or 6432))
       config.idr.postgresql-client));
       message = "idr.postgresql-client of service ${config.systemd.unitName}: give each cluster's Envoy and PgBouncer a port of its own.";
@@ -31,6 +32,29 @@ in {
         port = mkOption {
           type = types.port;
           description = "Envoy's port on the workload's loopback addresses; two clusters need two. By default the cluster's port.";
+        };
+        replicas = {
+          enable = lib.mkEnableOption "a separate loopback listener for read replicas";
+          port = mkOption {
+            type = types.port;
+            default = 5433;
+            description = "Port of the reader listener.";
+          };
+          maxLag = mkOption {
+            type = types.strMatching "[0-9]+(kB|MB|GB|TB|B)?";
+            default = "16MB";
+            description = "Maximum WAL lag for Patroni's replica health check.";
+          };
+          fallbackToPrimary = mkOption {
+            type = types.bool;
+            default = true;
+            description = "Send new reader connections to the primary when no replica qualifies.";
+          };
+          url = mkOption {
+            type = types.str;
+            readOnly = true;
+            description = "PostgreSQL connection URL for the enabled reader listener, bypassing PgBouncer.";
+          };
         };
         pgbouncer = {
           enable = lib.mkEnableOption "PgBouncer in the service's workload, in front of Envoy, which `url` and `environment` then lead to";
