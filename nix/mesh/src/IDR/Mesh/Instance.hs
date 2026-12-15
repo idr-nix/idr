@@ -55,25 +55,30 @@ import IDR.Mesh.Inventory qualified as Inventory
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.Netd qualified as Netd
 import IDR.Mesh.PeerData qualified as Peer
+import IDR.Mesh.UnitState (UnitState)
 import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.Exit (ExitCode (ExitSuccess))
 import System.FilePath (isAbsolute, (</>))
 
 data Registrar = Registrar
   { healthPort :: Int,
+    queryUnit :: String -> IO (Maybe UnitState),
+    inventoryOf :: IO Inventory.Inventory,
     -- The etcd clusters, by the prefix of the mesh each one holds.
     clusters :: Map Peer.MeshPrefix Cluster
   }
 
-data Cluster = Cluster {leaseTTL :: Seconds, server :: Server}
+data Cluster = Cluster {leaseTTL :: Seconds, server :: E.Connector}
 
 -- The agent's etcd clusters, each with the file that holds its password.
 readClusters :: FilePath -> IO (Map Peer.MeshPrefix Cluster)
 readClusters file = do
   listed <- readJson file >>= either fail pure . parseEither (mapM cluster)
-  let prefixes = map fst listed
+  let prefixes = [prefix | (prefix, _, _) <- listed]
   unless (Peer.unique prefixes) $ fail "Each mesh prefix needs its own etcd cluster"
-  pure (Map.fromList listed)
+  fmap Map.fromList $ forM listed $ \(prefix, ttl, config) -> do
+    connector <- E.prepare config
+    pure (prefix, Cluster ttl connector)
   where
     cluster = withObject "mesh etcd cluster" $ \o -> do
       prefix <- o .: "ipv6Prefix"
@@ -83,7 +88,7 @@ readClusters file = do
       unless (isAbsolute passwordFile) $ fail "Expected an absolute mesh etcd password path"
       endpoint <- o .: "endpoint"
       user <- o .: "username"
-      pure (prefix, Cluster lease (Server endpoint user passwordFile))
+      pure (prefix, lease, Server endpoint user passwordFile)
 
 -- The etcd cluster that holds a mesh.
 clusterOf :: (Reader Registrar :> es, IOE :> es) => Peer.MeshPrefix -> Eff es Cluster
@@ -159,6 +164,8 @@ register ns registration published =
 
 registerOnce :: (Registering es) => NS.Workload -> Registration -> TVar Published -> Eff es ()
 registerOnce ns registration published = do
+  query <- asks queryUnit
+  inventoryNow <- asks inventoryOf
   Cluster {server, leaseTTL = clusterTTL} <- clusterOf prefix
   let elected = isJust single
   -- Keep failover within the service's liveness budget even in a cluster
@@ -176,11 +183,11 @@ registerOnce ns registration published = do
     -- from DNS between the claim and its first readiness report. Only the
     -- namespace that already has this address may report with the claim.
     let selected attempt = do
-          checkSelection name registration (declaredPeers initial)
+          checkSelection inventoryNow name registration (declaredPeers initial)
           status <- Netd.readStatus name
           let addressed s = Netd.publicKey s == key && Netd.addressed s == Just (service, instanceId attempt)
           if not elected && any addressed status
-            then Just . fst <$> Readiness.localReport mode name key
+            then Just . fst <$> Readiness.localReport query mode name key
             else pure Nothing
     owned <- exclusive name (claim leaseTTL (journalOf name) (idFileOf name) elected label identity value selected)
     forM_ owned $ \Claim {claimed, lease, written} -> do
@@ -207,7 +214,7 @@ registerOnce ns registration published = do
             -- Keep renewing this lease even if retiring an old instance needs
             -- a new connection.
             let running =
-                  concurrently_ (Readiness.observe name claimed lease mode usable) $
+                  concurrently_ (Readiness.observe query name claimed lease mode usable) $
                     concurrently_
                       (republish registration published claimed lease written initial)
                       (concurrently_ (retireOthers name claimed) (campaign ns prefix service claimed lease leaseTTL (Readiness.permitsLease claimed usable)))
@@ -217,7 +224,14 @@ registerOnce ns registration published = do
           -- etcd lease expires naturally.
           yield = do
             cleared <- liftIO (Common.trySync (Netd.requestWithin 5 (fence Nothing)))
-            when (isRight cleared) $ void (trySync (race (threadDelay 3000000) (revoke lease)))
+            -- Cancellation of the campaign can abandon the registration
+            -- connection. Revoke only on a fresh connection to the same cluster.
+            when (isRight cleared) $ do
+              revoked <- trySync (race (threadDelay 3000000) (sameCluster (revoke lease)))
+              case revoked of
+                Left err -> logFailure (name ++ ": releasing singleton lease") err
+                Right (Left ()) -> logLine (name ++ ": singleton lease release timed out")
+                Right (Right ()) -> pure ()
             liftIO (removeIfExists (markerOf name))
       if elected then keep `finally` yield else keep
   where
@@ -228,12 +242,13 @@ registerOnce ns registration published = do
 -- longer selected.
 markUnselected :: (Registering es) => String -> (Peer.InstanceId -> Attempt) -> Eff es ()
 markUnselected name identity = do
+  inventoryNow <- asks inventoryOf
   saved <- liftIO (savedInstanceId (idFileOf name))
   forM_ saved $ \ident -> exclusive name . liftIO $ do
     let file = attemptFile (journalOf name) (identity ident)
     intent <- readIntent file
     forM_ intent $ \i -> do
-      inventory <- Inventory.readInventory
+      inventory <- inventoryNow
       when (unselected inventory name i) (markRetiring file)
 
 -- The registration value.
@@ -255,10 +270,10 @@ payload registration p = do
       ]
 
 -- The workload still runs this service, with these peers, in this mesh.
-checkSelection :: String -> Registration -> Set Peer.ServiceId -> IO ()
-checkSelection name (Registration prefix service _ single checked label initialKey) peers = do
+checkSelection :: IO Inventory.Inventory -> String -> Registration -> Set Peer.ServiceId -> IO ()
+checkSelection inventoryNow name (Registration prefix service _ single checked label initialKey) peers = do
   current <- readJson (Inventory.settingsFile name)
-  inventory <- Inventory.readInventory
+  inventory <- inventoryNow
   selected <- traverse (Inventory.resolveName name) (Map.lookup name (Inventory.services inventory))
   let sameScope = selectedScope name inventory == Just (prefix, service)
       sameDeclarations =
@@ -353,7 +368,7 @@ retireWorkload name = do
     -- The inventory and status are read under the lock, so a registration
     -- that just claimed the slot again is not retired.
     retireFile file = do
-      inventory <- liftIO Inventory.readInventory
+      inventory <- asks inventoryOf >>= liftIO
       present <- liftIO (doesFileExist (Netd.statusFile name))
       status <- liftIO (Netd.readStatus name)
       intent <- liftIO (readIntent file)
@@ -414,7 +429,7 @@ campaign ns prefix service claimed lease ttl canHold =
     -- Returns the names to look after next time: those eligible, and those
     -- withdrawn whose keys may still be held.
     check previous = do
-      loaded <- trySync (liftIO Inventory.readInventory)
+      loaded <- trySync (asks inventoryOf >>= liftIO)
       case loaded of
         Left err -> previous <$ logFailure (name ++ ": reading the inventory") err
         Right inventory -> do

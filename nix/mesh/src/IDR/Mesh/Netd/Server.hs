@@ -18,6 +18,7 @@ import Data.Aeson
 import Data.Aeson.Types (parseEither)
 import Data.ByteString (ByteString)
 import Data.ByteString.Lazy qualified as BL
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust)
@@ -77,9 +78,8 @@ import Network.Socket
 import Network.Socket.ByteString (sendAll)
 import System.Directory (createDirectoryIfMissing, doesFileExist, removePathForcibly)
 import System.FilePath (dropExtension, takeExtension, (</>))
-import System.Posix.Files (setFileMode)
+import System.Posix.Files (readSymbolicLink, setFileMode)
 import System.Posix.Signals (Handler (Catch), installHandler, sigTERM)
-import System.Posix.User (getUserEntryForName, userID)
 import System.Timeout (timeout)
 import UnliftIO.Async (pooledForConcurrentlyN)
 
@@ -88,6 +88,8 @@ data Config = Config {firstPort, lastPort :: Int}
 
 data Env = Env
   { config :: Config,
+    -- The systemd invocation and credentials of its main process.
+    agentIdentity :: IORef (Maybe (String, Integer, Integer)),
     -- Port allocation runs one workload at a time.
     ports :: MVar (),
     -- Open connections.
@@ -108,7 +110,7 @@ serve settings = withActivatedSockets $ \case
     requireSocket [AF_UNIX] Stream listener
     stopped <- STM.newTVarIO False
     _ <- installHandler sigTERM (Catch (STM.atomically (STM.writeTVar stopped True))) Nothing
-    env <- Env settings <$> newMVar () <*> STM.newTVarIO 0 <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty
+    env <- Env settings <$> newIORef Nothing <*> newMVar () <*> STM.newTVarIO 0 <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty
     runEff . runConcurrent . runLog . runLocks . runReader env $ do
       republishUnreadable
       acceptUntilIdle stopped listener 0
@@ -182,10 +184,31 @@ background work = do
         atomically (modifyTVar' counter (subtract 1))
   void (forkFinally work done)
 
+-- NSS can lose the dynamic user under load. Ask the service manager
+-- directly and reuse its answer only for that invocation. Neither another
+-- process in the socket group nor a recycled UID can confirm a lease.
+isAgent :: IORef (Maybe (String, Integer, Integer)) -> (Integer, Integer) -> IO Bool
+isAgent cache (pid, uid) = do
+  let unit = "idr-mesh-agent.service"
+      invocation = readSymbolicLink ("/run/systemd/units/invocation:" ++ unit)
+  result <- Common.trySync $ do
+    current <- invocation
+    let identity = Just (current, pid, uid)
+    known <- readIORef cache
+    if known == identity
+      then pure True
+      else do
+        fields <- lines <$> readChild "systemctl" ["show", "--property=InvocationID,MainPID,UID", unit]
+        let verified = all (`elem` fields) ["InvocationID=" ++ current, "MainPID=" ++ show pid, "UID=" ++ show uid]
+        same <- (== current) <$> invocation
+        when (verified && same) (writeIORef cache identity)
+        pure (verified && same)
+  pure (either (const False) id result)
+
 -- Only root may manage workloads; the agent may send its own requests.
 answer :: (Server es) => Integer -> Socket -> Eff es ()
 answer n conn = do
-  (_, uid, _) <- liftIO (getPeerCredential conn)
+  (pid, uid, _) <- liftIO (getPeerCredential conn)
   received <- liftIO (timeout 10000000 (receiveAll conn))
   reply <- case eitherDecodeStrict' <$> received of
     Nothing -> pure (Failed "Timed out reading a netd request")
@@ -195,8 +218,9 @@ answer n conn = do
       -- the etcd credentials may open an elected workload's packet paths.
       allowed <- case r of
         Fence {} | uid /= Just 0 -> do
-          agent <- liftIO (Common.trySync (getUserEntryForName "idr-mesh-agent"))
-          pure (either (const False) (\entry -> Just (fromIntegral (userID entry)) == uid) agent)
+          cache <- asks agentIdentity
+          let peer = (,) <$> fmap toInteger pid <*> fmap toInteger uid
+          liftIO (maybe (pure False) (isAgent cache) peer)
         _ -> pure (uid == Just 0 || unprivileged r)
       if allowed
         then either (Failed . describe) (const Done) <$> trySync (perform n r)

@@ -41,8 +41,8 @@ type Monitoring es = (Etcd :> es, Concurrent :> es, IOE :> es)
 
 -- Polling includes the freshness deadline. Only changes to the result are
 -- published, so a probe heartbeat does not wake every consumer in the mesh.
-observe :: (Monitoring es) => String -> J.Attempt -> E.Lease -> Mode -> TVar (Maybe Text) -> Eff es ()
-observe unit attempt lease mode usable = watch Nothing
+observe :: (Monitoring es) => (String -> IO (Maybe Unit.UnitState)) -> String -> J.Attempt -> E.Lease -> Mode -> TVar (Maybe Text) -> Eff es ()
+observe query unit attempt lease mode usable = watch Nothing
   where
     ownKey = J.publicKey attempt
     ownId = J.instanceId attempt
@@ -51,7 +51,7 @@ observe unit attempt lease mode usable = watch Nothing
     ownRegistration = I.instanceKey prefix service ownId
     usableAs = atomically . writeTVar usable
     watch previous = do
-      current@(h, stopped) <- liftIO (localReport mode unit ownKey)
+      current@(h, stopped) <- liftIO (localReport query mode unit ownKey)
       -- Stop campaigning locally before a slow or failed etcd write.
       unless (R.eligible (R.readiness h)) (usableAs Nothing)
       let key = R.healthKey prefix service ownId
@@ -91,9 +91,9 @@ unchanged key = maybe (E.Missing key) (E.Modified key . E.entryRevision)
 registeredKey :: E.Entry -> Maybe PublicKey
 registeredKey e = decodeStrict' (E.entryValue e) >>= parseMaybe (withObject "registration" (.: "publicKey"))
 
-localReport :: Mode -> String -> PublicKey -> IO (R.Report, Bool)
-localReport mode name key = do
-  unit <- Unit.unitState name
+localReport :: (String -> IO (Maybe Unit.UnitState)) -> Mode -> String -> PublicKey -> IO (R.Report, Bool)
+localReport query mode name key = do
+  unit <- query name
   let inv = unit >>= Unit.unitInvocation
       unready = R.Readiness "unready" mempty
   h <- case unit of

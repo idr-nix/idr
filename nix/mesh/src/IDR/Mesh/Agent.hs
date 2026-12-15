@@ -52,6 +52,7 @@ import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.Netd qualified as Netd
 import IDR.Mesh.Probe (probePeers, savedUnhealthy)
 import IDR.Mesh.SocketActivation (requireSocket, withActivatedSockets)
+import IDR.Mesh.UnitState (withUnitQueries)
 import Network.Socket
   ( Family (AF_ROUTE),
     Socket,
@@ -93,9 +94,10 @@ type Agent es =
 
 run :: Config -> IO ()
 run config = withActivatedSockets $ \case
-  [netlink] -> do
+  [netlink] -> withUnitQueries $ \query -> do
     requireSocket [AF_ROUTE] Raw netlink
-    registrar <- Instance.Registrar (healthPort config) <$> Instance.readClusters (clustersFile config)
+    inventoryNow <- Inventory.cachedReader
+    registrar <- Instance.Registrar (healthPort config) query inventoryNow <$> Instance.readClusters (clustersFile config)
     signals <- Signals <$> STM.newTVarIO 0 <*> STM.newTVarIO True
     -- systemd reloads the agent when the inventory changes.
     void $ installHandler sigHUP (Catch (wake signals)) Nothing

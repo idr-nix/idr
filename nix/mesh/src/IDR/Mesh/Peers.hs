@@ -21,7 +21,6 @@ import Effectful.Exception (throwIO, trySync)
 import IDR.Common.Certificate qualified as Certificate
 import IDR.Mesh.Common (atomicWrite, encodeState, readStateWith)
 import IDR.Mesh.Etcd qualified as E
-import IDR.Mesh.Etcd.Config (Server)
 import IDR.Mesh.Etcd.Effect
 import IDR.Mesh.Etcd.Types (toRevision)
 import IDR.Mesh.PeerData
@@ -44,7 +43,7 @@ data Discovery = Discovery
 -- Publishes the retained snapshot first, so peers stay usable while etcd is
 -- unreachable, and then every refresh. It runs until the watch fails.
 -- `fresh` runs once the first read from etcd has given a snapshot.
-discover :: (IOE :> es) => Server -> Discovery -> (Snapshot -> Eff es ()) -> Eff es () -> Eff es ()
+discover :: (IOE :> es) => E.Connector -> Discovery -> (Snapshot -> Eff es ()) -> Eff es () -> Eff es ()
 discover server d publish fresh = do
   previous <- liftIO (retained d)
   mapM_ publish previous

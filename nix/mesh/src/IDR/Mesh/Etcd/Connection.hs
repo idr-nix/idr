@@ -13,6 +13,9 @@ module IDR.Mesh.Etcd.Connection
     checkCluster,
     Timeouts (..),
     connect,
+    Connector,
+    prepare,
+    open,
     withSameCluster,
     unary,
     unaryWith,
@@ -185,10 +188,21 @@ checkCluster client = void . responseCluster (Just (clusterId client))
 data Timeouts = Timeouts {commandSeconds, transactionSeconds :: Int}
 
 connect :: Timeouts -> Maybe ClusterId -> Server -> (Client -> IO a) -> IO a
-connect limits expected (Server url username passwordFile) use = do
+connect limits expected server use = prepare server >>= \connector -> open limits expected connector use
+
+-- The endpoint cache belongs to the configured cluster. Connections retain
+-- independent credentials and cluster checks, including after a failed dial.
+data Connector = Connector Endpoint String FilePath
+
+prepare :: Server -> IO Connector
+prepare (Server url username passwordFile) = do
   target <- maybe (fail "Expected a single HTTP or HTTPS etcd endpoint") pure (parseServer url)
-  login <- authenticateWith (commandSeconds limits) username passwordFile
   route <- makeEndpoint target
+  pure (Connector route username passwordFile)
+
+open :: Timeouts -> Maybe ClusterId -> Connector -> (Client -> IO a) -> IO a
+open limits expected (Connector route username passwordFile) use = do
+  login <- authenticateWith (commandSeconds limits) username passwordFile
   withAuthenticated limits route expected Nothing login use
 
 authenticateWith :: Int -> String -> FilePath -> IO Login
@@ -262,7 +276,8 @@ parseServer url = do
 data Endpoint = Endpoint
   { dialHost :: String,
     atAddress :: String -> G.Server,
-    knownAddresses :: TVar (Maybe DnsAnswer)
+    knownAddresses :: TVar (Maybe DnsAnswer),
+    resolving :: MVar ()
   }
 
 data DnsAnswer = DnsAnswer
@@ -273,7 +288,7 @@ data DnsAnswer = DnsAnswer
   }
 
 makeEndpoint :: Target -> IO Endpoint
-makeEndpoint target = Endpoint (targetHost target) (serverAt target) <$> newTVarIO Nothing
+makeEndpoint target = Endpoint (targetHost target) (serverAt target) <$> newTVarIO Nothing <*> newMVar ()
 
 resolve :: String -> IO [String]
 resolve host = do
@@ -323,19 +338,21 @@ withAuthenticated limits route expected pinned login use =
   where
     closeAll opened = readIORef opened >>= mapM_ (G.closeConnection . snd)
 
--- getent supplies no TTL. Only a successful NSS answer grants another five
--- seconds of fallback during resolver trouble. Concurrent lookups can finish
--- out of order, so an older query cannot undo a newer successful answer.
+-- Many registrations and watches dial together. Coalesce NSS calls for
+-- the same endpoint within the refresh interval. A failed lookup never
+-- extends the five-second fallback for a previous answer.
+refreshInterval :: Int
+refreshInterval = 500000
+
 refreshAddresses :: Endpoint -> IO ()
-refreshAddresses route = do
-  started <- getMonotonicTimeNSec
-  ips <- resolve (dialHost route)
+refreshAddresses route = withMVar (resolving route) $ \_ -> do
   now <- getMonotonicTimeNSec
-  atomically $ modifyTVar' (knownAddresses route) $ \old ->
-    let kept = mfilter (`elem` ips) (old >>= preferred)
-     in if maybe False ((> started) . lookupStarted) old
-          then old
-          else Just (DnsAnswer started (now + 5000000000) ips kept)
+  known <- readTVarIO (knownAddresses route)
+  unless (maybe False (\answer -> now < lookupStarted answer + fromIntegral refreshInterval * 1000) known) $ do
+    ips <- resolve (dialHost route)
+    finished <- getMonotonicTimeNSec
+    atomically $ modifyTVar' (knownAddresses route) $ \old ->
+      Just (DnsAnswer now (finished + 5000000000) ips (mfilter (`elem` ips) (old >>= preferred)))
 
 advertises :: Word64 -> String -> DnsAnswer -> Bool
 advertises now ip answer = now < validUntil answer && ip `elem` advertised answer
@@ -440,7 +457,7 @@ withAddressRefresh lookupAddresses use = do
   let refresh = forever $ do
         outcome <- withAsync lookupAddresses (tryIOError . wait)
         void $ tryPutMVar first outcome
-        threadDelay 500000
+        threadDelay refreshInterval
   withAsync refresh $ \resolver -> do
     link resolver
     use (readMVar first)

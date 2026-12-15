@@ -8,6 +8,8 @@ module IDR.Mesh.Etcd
   ( Client,
     ClusterId,
     clusterId,
+    Connector,
+    prepare,
     withMeshEtcd,
     withSameCluster,
     Revision,
@@ -61,7 +63,6 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as T
 import IDR.Mesh.Duration (bootMicros)
-import IDR.Mesh.Etcd.Config (Server)
 import IDR.Mesh.Etcd.Connection
 import IDR.Mesh.Etcd.Types
 import Network.GRPC.Client qualified as G
@@ -77,8 +78,8 @@ agentTimeouts = Timeouts {commandSeconds = 10, transactionSeconds = 30}
 -- The agent uses whichever cluster its endpoint reaches, so pointing the
 -- endpoint at another cluster moves the mesh there. A connection stays on the
 -- cluster it first authenticated to.
-withMeshEtcd :: Server -> (Client -> IO a) -> IO a
-withMeshEtcd = connect agentTimeouts Nothing
+withMeshEtcd :: Connector -> (Client -> IO a) -> IO a
+withMeshEtcd = open agentTimeouts Nothing
 
 data Entry = Entry
   { entryKey :: Text,
