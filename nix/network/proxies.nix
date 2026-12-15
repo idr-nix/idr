@@ -20,7 +20,10 @@
   in "127.${toString (1 + lib.mod (byte 0) 253)}.${toString (byte 2)}.${toString (byte 4)}";
   published = src: dst: key: p: let
     transparent = p.host != null;
-    name = "idr-network-proxy-${builtins.substring 0 16 (hash (builtins.toJSON [src dst key]))}";
+    unitName = parts: "idr-network-proxy-${builtins.substring 0 16 (hash (builtins.toJSON parts))}";
+    # NixOS skips changes to active socket units. Replace the unit when
+    # its binding or the access group of a Unix socket changes.
+    name = unitName [src dst key p.proto listener p.listenGroup];
     port = toString p.port;
     address =
       if transparent
@@ -31,7 +34,8 @@
     listenerKey =
       if transparent && p.proto == "udp"
       then builtins.toJSON [src p.host p.port]
-      else name;
+      # Preserve the original TCP port seed independently of the listener.
+      else unitName [src dst key];
     proxyPort = 10000 + lib.mod (lib.fromHexString (builtins.substring 0 4 (hash listenerKey))) 20000;
     target =
       if transparent

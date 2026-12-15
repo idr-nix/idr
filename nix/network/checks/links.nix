@@ -387,6 +387,10 @@ top: {lib, ...}: {
               links.storage.publish = published;
             };
           };
+          specialisation.udpOnly.configuration.idr.network.namespaces.worker.links.storage.proxies = {
+            v6.listen = lib.mkForce "[::1]:9997";
+            udp.listen = lib.mkForce "0.0.0.0:9054";
+          };
           specialisation.udpOnly.configuration.system.services.mirror.idr.network.links.root.publish = lib.mkForce [
             {
               proto = "udp";
@@ -570,14 +574,16 @@ top: {lib, ...}: {
                   machine.fail(request("storage", server, 10080))
           assert machine.succeed(request("worker", addresses["other"]["ipv4"])).strip() == "other"
           assert machine.succeed(request("worker", "127.0.0.1", 9999)).strip() == "storage"
-          assert machine.succeed(request("worker", "::1", 9998)).strip() == "storage"
           assert machine.succeed("stat -c '%a %G' /run/worker-storage.sock").strip() == "660 users"
           assert machine.succeed("curl -sSf --unix-socket /run/worker-storage.sock http://localhost/").strip() == "storage"
           # A connected client drops replies from the default loopback address.
           # Avoid an empty datagram at EOF that keeps the echo server busy.
           # The first datagram activates the proxy. Keep listening after stdin
           # closes until the five-byte echo arrives or activation times out.
-          assert machine.succeed("echo test | " + inside("worker", "socat -t5 -T5 - UDP4:127.0.0.2:9053,shut-none,readbytes=5")).strip() == "test"
+          def check_listeners(tcp, udp):
+              assert machine.succeed(request("worker", "::1", tcp)).strip() == "storage"
+              assert machine.succeed("echo test | " + inside("worker", f"socat -t5 -T5 - UDP4:127.0.0.2:{udp},shut-none,readbytes=5")).strip() == "test"
+          check_listeners(9998, 9053)
           machine.fail(inside("caller", "ip -6 route get " + addresses["storage"]["ipv6"]))
           def lookup(unit,cmd):
               return f'nsenter --target "$(systemctl show {unit}.service --property=MainPID --value)" --mount --net -- ' + cmd
@@ -717,6 +723,7 @@ top: {lib, ...}: {
               assert machine.succeed(request("caller", "10.88.0.1", 10080)).strip() == "worker"
               machine.succeed("/run/booted-system/specialisation/udpOnly/bin/switch-to-configuration test",
                               "idr-network status | jq -e '.observed.draining > 0'")
+              check_listeners(9997, 9054)
               caller_pid = machine.succeed("systemctl show caller -p MainPID --value")
               lookup_proxy = lookup("caller", "getent ahostsv4 datagrams.test")
               proxy = machine.succeed(lookup_proxy).split()[0]
@@ -797,6 +804,7 @@ top: {lib, ...}: {
               machine.wait_until_succeeds("idr-network status | jq -e '.observed.errors[] | contains(\"Waiting for clients of spare\")'", timeout=30)
               machine.succeed("ip -n idr-spare link show idr-local", "systemctl stop holder.service")
               machine.wait_for_unit("restore.service")
+              check_listeners(9998, 9053)
               machine.fail("test -e /run/netns/idr-spare")
           machine.succeed("ip -n idr-worker addr show dev data | grep 10.89.0.1")
           machine.wait_until_succeeds("ip -n idr-other link show scratch && ip -n idr-isolated link show alone", timeout=15)
