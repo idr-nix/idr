@@ -23,3 +23,4 @@ packages:
   coturn/supervisor
   oidc-tokens/login
   valkey/programs
+  forgejo/programs

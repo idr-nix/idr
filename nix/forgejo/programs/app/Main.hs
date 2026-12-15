@@ -1,0 +1,404 @@
+module Main (main) where
+
+import Control.Concurrent
+import Control.Exception
+import Control.Monad
+import Data.Aeson
+import Data.Aeson.KeyMap qualified as K
+import Data.ByteString.Char8 qualified as B
+import Data.ByteString.Lazy qualified as L
+import Data.IORef
+import Data.List (find, intercalate, stripPrefix, union)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as M
+import Data.Maybe
+import Data.Set qualified as S
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Text.Encoding (encodeUtf8)
+import Data.Text.IO qualified as T
+import Data.Time.Clock.POSIX
+import GHC.Generics (Generic)
+import MAlonzo.Code.Access (withdraw)
+import Network.HTTP.Client
+import Network.HTTP.Types (statusCode, urlEncode)
+import System.Directory
+import System.Environment
+import System.Exit
+import System.IO
+import System.IO.Error (ioeGetErrorString, isUserError)
+import System.Process
+import Text.Read (readMaybe)
+
+type Named = Map String
+
+data Source = Source {kind :: String, flags :: [String], files :: Named String} deriving (Generic, FromJSON)
+
+data Resource = Resource {create :: Object, settings :: Object} deriving (Generic, FromJSON)
+
+data User = User {profile :: Resource, password :: Maybe FilePath, existingId :: Maybe Int, subject :: Maybe Text, repositories :: Named Resource} deriving (Generic, FromJSON)
+
+data Team = Team {profile :: Resource, members :: [String], repositories :: [String]} deriving (Generic, FromJSON)
+
+data Org = Org {profile :: Resource, teams :: Named Team, repositories :: Named Resource} deriving (Generic, FromJSON)
+
+data Plan = Plan {sources :: Named Source, provider :: Maybe String, population :: Named Text, users :: Named User, organizations :: Named Org, base :: String} deriving (Generic, FromJSON)
+
+data Identity = Identity {uid :: Int, source :: Int, subject :: Text} deriving (Generic, Eq, FromJSON, ToJSON)
+
+data Grants = Grants {teamId :: Int, members :: [Int], repositories :: [Int], awaiting :: Maybe [String]} deriving (Generic, Eq, FromJSON, ToJSON)
+
+data Record = Record
+  { version :: Int,
+    appliedAt :: Integer,
+    accounts :: Named Identity,
+    pending :: Named (Int, Text),
+    grants :: Named Grants,
+    offboarded :: Maybe (S.Set Int)
+  }
+  deriving (Generic, Eq, FromJSON, ToJSON)
+
+data Runtime = Runtime {forge :: FilePath, primary :: FilePath, gate :: [String]}
+
+data Api = Api {manager :: Manager, plan :: Plan, token :: B.ByteString, runtime :: Runtime, ownership :: IORef Record}
+
+atomic :: FilePath -> L.ByteString -> IO ()
+atomic path bytes = L.writeFile (path ++ ".new") bytes >> renameFile (path ++ ".new") path
+
+load :: (FromJSON a) => FilePath -> IO a
+load path = eitherDecodeFileStrict path >>= either (const $ fail ("invalid " ++ path)) pure
+
+credential :: String -> IO FilePath
+credential key = do
+  directory <- getEnv "CREDENTIALS_DIRECTORY"
+  pure (directory ++ "/" ++ key)
+
+current :: Runtime -> IO Bool
+current rt = case rt.gate of
+  [] -> fail "missing declaration check"
+  cmd : args -> do
+    (status, _, _) <- readProcessWithExitCode cmd args ""
+    pure (status == ExitSuccess)
+
+guardWrite :: Runtime -> IO ()
+guardWrite rt = current rt >>= flip unless (fail "declaration is not current")
+
+-- A later resource can fail and the next deployment can omit this one.
+-- Keep both sets of IDs until withdrawal succeeds, without advancing the
+-- time of the last complete application.
+remember :: Api -> (Record -> Record) -> IO ()
+remember api change = do
+  before <- readIORef api.ownership
+  let after = change before
+  when (after /= before) $ do
+    guardWrite api.runtime
+    atomic "ownership.json" (encode after)
+    writeIORef api.ownership after
+
+cli :: Runtime -> Named String -> [String] -> IO String
+cli rt files args = do
+  envVars <- getEnvironment
+  (code, out, _) <- readCreateProcessWithExitCode (proc rt.forge (["--config", rt.primary, "admin"] ++ args)) {env = Just (M.toList files ++ envVars)} ""
+  unless (code == ExitSuccess) $ fail "Forgejo administration command failed"
+  pure out
+
+-- A single create issues the token. Never mint a token for a pre-existing
+-- account on the strength of its name.
+bootstrap :: Runtime -> IO B.ByteString
+bootstrap rt = do
+  exists <- doesFileExist "admin.token"
+  unless exists $ do
+    guardWrite rt
+    out <- cli rt M.empty ["user", "create", "--username=idr-admin", "--email=idr-admin@localhost.invalid", "--admin", "--random-password", "--random-password-length=64", "--must-change-password=false", "--access-token", "--access-token-name=idr", "--access-token-scopes=all"]
+    case mapMaybe (stripPrefix "Access token was successfully created... ") (lines out) of
+      [token] | not (null token) -> atomic "admin.token" (L.fromStrict $ B.pack token)
+      _ -> fail "missing administrative token"
+  B.readFile "admin.token"
+
+configure :: Runtime -> Plan -> IO (Maybe Int)
+configure rt plan = do
+  guardWrite rt
+  let list = do
+        out <- cli rt M.empty ["auth", "list", "--vertical-bars", "--pad-char= "]
+        pure $ M.fromList [(name, i) | row <- lines out, n : label : _ <- [T.splitOn "|" (T.pack row)], let name = T.unpack (T.strip label), Just i <- [readMaybe (T.unpack n) :: Maybe Int]]
+  before <- list
+  forM_ (M.toList plan.sources) $ \(name, s) -> do
+    guardWrite rt
+    let action = case M.lookup name before of
+          Nothing -> ["add-" ++ s.kind]
+          Just i -> ["update-" ++ s.kind, "--id=" ++ show i]
+    files <- traverse credential s.files
+    void $ cli rt files (["auth"] ++ action ++ ["--name=" ++ name] ++ s.flags)
+  after <- list
+  forM plan.provider $ \name -> maybe (fail "missing OIDC provider") pure (M.lookup name after)
+
+segment :: String -> String
+segment = B.unpack . urlEncode False . encodeUtf8 . T.pack
+
+request :: Api -> B.ByteString -> String -> Object -> IO (Maybe Value)
+request api verb path body = do
+  req <- parseRequest (api.plan.base ++ path)
+  when (verb /= "GET") $ guardWrite api.runtime
+  result <- httpLbs req {method = verb, redirectCount = 0, requestHeaders = [("Authorization", "token " <> api.token), ("Content-Type", "application/json")], requestBody = RequestBodyLBS (if K.null body then "" else encode body)} api.manager
+  case statusCode (responseStatus result) of
+    404 | verb == "GET" -> pure Nothing
+    n | n >= 200 && n < 300 -> pure $ Just $ fromMaybe Null (decode $ responseBody result)
+    n -> fail (B.unpack verb ++ " " ++ path ++ " returned " ++ show n)
+
+as :: (FromJSON a) => Value -> IO a
+as v = case fromJSON v of
+  Success x -> pure x
+  Error _ -> fail "unexpected Forgejo response"
+
+field :: (FromJSON a) => Key -> Object -> IO a
+field k o = maybe (fail "missing API field") as (K.lookup k o)
+
+get :: Api -> String -> IO (Maybe Object)
+get api path = request api "GET" path K.empty >>= traverse as
+
+pages :: Api -> String -> IO [Object]
+pages api path = loop (1 :: Int)
+  where
+    loop n = do
+      rows <- request api "GET" (path ++ "?limit=50&page=" ++ show n) K.empty >>= maybe (fail "missing collection") as
+      if null rows then pure [] else (rows ++) <$> loop (n + 1)
+
+write :: Api -> B.ByteString -> String -> Object -> IO ()
+write api verb path body = void (request api verb path body)
+
+ensure :: Api -> String -> String -> Object -> Resource -> IO Object
+ensure api path collection name resource = do
+  found <- get api path
+  case found of
+    Nothing -> write api "POST" collection (name <> resource.create <> resource.settings)
+    Just _ -> pure ()
+  unless (K.null resource.settings) $ write api "PATCH" path resource.settings
+  get api path >>= maybe (fail "waiting for replication") pure
+
+repos :: Api -> Bool -> String -> Named Resource -> IO (Named Int)
+repos api org owner = M.traverseWithKey $ \name r -> do
+  let target = (if org then "/orgs/" else "/admin/users/") ++ segment owner ++ "/repos"
+  repo <- ensure api ("/repos/" ++ segment owner ++ "/" ++ segment name) target (K.fromList [("name", toJSON name)]) r
+  field "id" repo
+
+identity :: Object -> IO Identity
+identity u = Identity <$> field "id" u <*> field "source_id" u <*> field "login_name" u
+
+userPath :: String -> String
+userPath name = "/admin/users/" ++ segment name
+
+updateAccount :: Api -> String -> Identity -> Object -> IO ()
+updateAccount api name account settings = do
+  record <- readIORef api.ownership
+  -- Only undo a suspension that we imposed. An operator can suspend a
+  -- current team member without waiting for a deployment.
+  let blocked = fromMaybe S.empty record.offboarded
+      restore = S.member account.uid blocked
+      changes = if restore then settings <> K.fromList [("active", Bool True), ("prohibit_login", Bool False)] else settings
+  unless (K.null changes) $ write api "PATCH" (userPath name) changes
+  when restore $ remember api $ \r -> r {offboarded = Just (S.delete account.uid blocked)}
+
+provision :: Api -> Maybe Int -> Named Object -> Named Identity -> String -> User -> IO Identity
+provision api provider existing known name user = do
+  let expected = case user.subject of
+        Nothing -> (Just 0, "")
+        Just sub -> (provider, sub)
+  u <- case M.lookup name existing of
+    Nothing -> do
+      when (M.member name known || isJust user.existingId) $ fail "managed account missing or renamed"
+      password <- forM user.password $ \key -> do
+        value <- credential key >>= T.readFile
+        pure (String (T.dropWhileEnd (\c -> c == '\n' || c == '\r') value))
+      let credentials = maybe (K.fromList [("source_id", toJSON provider), ("login_name", toJSON user.subject)]) (K.singleton "password") password
+      request api "POST" "/admin/users" (K.fromList [("username", toJSON name)] <> credentials <> user.profile.create <> user.profile.settings <> K.fromList [("must_change_password", Bool False)]) >>= maybe (fail "user creation failed") as
+    Just u -> do
+      -- A self-registered account can match both the login and email.
+      when (isJust user.password && M.notMember name known) $
+        fail ("unmanaged local account " ++ name ++ ": verify its identity and set existingId to adopt it")
+      pure u
+  actual <- identity u
+  forM_ user.existingId $ \i -> unless (actual.uid == i) $ fail "local account ID differs"
+  unless ((Just actual.source, actual.subject) == expected && maybe True (== actual) (M.lookup name known)) $ fail "account identity changed"
+  remember api $ \r -> r {accounts = M.insert name actual r.accounts}
+  updateAccount api name actual user.profile.settings
+  void $ repos api False name user.repositories
+  pure actual
+
+-- Read IDs back before removing anything. A newly added owner must already
+-- be visible, even if the previous API call reached a different replica.
+sync :: Api -> String -> Key -> Bool -> Named Int -> Maybe [Int] -> IO ()
+sync api path key owners wanted previous = do
+  let readAll = pages api path >>= mapM (\row -> (,) <$> field key row <*> field "id" row)
+      target name = path ++ "/" ++ intercalate "/" (map (segment . T.unpack) (T.splitOn "/" (T.pack name)))
+  before <- readAll
+  forM_ (M.toList wanted) $ \(name, i) -> unless ((name, i) `elem` before) $ write api "PUT" (target name) K.empty
+  actual <- readAll
+  unless (all (`elem` actual) (M.toList wanted)) $ fail "waiting for grants"
+  forM_ actual $ \(name, i) -> do
+    let managed = maybe True (i `elem`) previous
+        keep = i `elem` M.elems wanted
+        safe = not owners || not (M.null wanted)
+    when (managed && not keep) $ do
+      found <- get api (target name)
+      forM_ found $ \row -> do
+        observed <- field "id" row
+        fresh <- current api.runtime
+        unless (withdraw fresh managed keep safe (toInteger i) observed) $ fail "stale or unsafe grant removal"
+        write api "DELETE" (target name) K.empty
+        remaining <- get api (target name)
+        when (isJust remaining) $ fail "waiting for withdrawal"
+
+combineGrants :: Grants -> Grants -> Grants
+combineGrants new old =
+  Grants
+    new.teamId
+    (new.members `union` old.members)
+    (new.repositories `union` old.repositories)
+    (Just (fromMaybe [] new.awaiting `union` fromMaybe [] old.awaiting))
+
+apply :: Api -> Maybe Int -> Record -> IO Record
+apply api provider old = do
+  let plan = api.plan
+  self <- get api "/user" >>= maybe (fail "missing provisioning administrator") pure
+  admin <- field "id" self
+  unless (K.lookup "login" self == Just (String "idr-admin")) $ fail "provisioning administrator renamed"
+  existing <- M.fromList <$> (pages api "/admin/users" >>= mapM (\u -> (,u) <$> field "login" u))
+  explicit <- M.traverseWithKey (provision api provider existing old.accounts) plan.users
+  let roster = maybe M.empty (\i -> M.map (i,) plan.population) provider
+      match name (source, email) = case M.lookup name existing of
+        Nothing -> pure Nothing
+        Just row -> do
+          ident <- identity row
+          address <- field "email" row
+          let matches = maybe (address == email) (== ident) (M.lookup name old.accounts)
+          pure $ if ident.source == source && not (T.null ident.subject) && matches then Just ident else Nothing
+  seen <- M.mapMaybe id <$> M.traverseWithKey match (roster <> old.pending)
+  let known = old.accounts <> seen
+      desired = M.keysSet plan.users <> M.keysSet roster
+      approved = explicit <> M.intersection seen roster
+      resolve name = case M.lookup name approved of
+        Just i -> pure $ Just (name, i.uid)
+        Nothing | M.member name roster -> pure Nothing
+        Nothing -> case M.lookup name existing of
+          Just u -> Just . (name,) <$> field "id" u
+          Nothing -> fail ("unknown member " ++ name)
+  let pending = roster `M.difference` approved
+  remember api $ \r -> r {accounts = r.accounts <> seen, pending = pending <> r.pending}
+  forM_ (M.toList (approved `M.difference` explicit)) $ \(name, i) -> updateAccount api name i K.empty
+  let fallback = M.singleton "idr-admin" admin
+  groups <- forM (M.toList plan.organizations) $ \(org, o) -> do
+    let path = "/orgs/" ++ segment org
+    void $ ensure api path "/orgs" (K.fromList [("username", toJSON org)]) o.profile
+    available <- repos api True org o.repositories
+    teams <- pages api (path ++ "/teams")
+    M.fromList
+      <$> forM
+        (M.toList o.teams)
+        ( \(name, t) -> do
+            let key = org ++ "/" ++ name
+                body = K.fromList [("name", toJSON name)] <> t.profile.settings
+                owners = name == "Owners"
+            row <- case find (\r -> K.lookup "name" r == Just (toJSON name)) teams of
+              Just r -> pure r
+              Nothing -> do
+                when (M.member key old.grants) $ fail "managed team missing or renamed"
+                request api "POST" (path ++ "/teams") (body <> t.profile.create) >>= maybe (fail "missing team") as
+            i <- field "id" row
+            let endpoint = "/teams/" ++ show i
+            when (maybe False (\g -> g.teamId /= i) (M.lookup key old.grants)) $ fail "team identity changed"
+            unless owners $ write api "PATCH" endpoint body
+            users <- M.fromList . catMaybes <$> mapM resolve t.members
+            let members = if owners && M.null users then fallback else users
+            targets <- fmap M.fromList $ forM t.repositories $ \repo -> do
+              rid <- maybe (get api ("/repos/" ++ org ++ "/" ++ repo) >>= maybe (fail "unknown repository") (field "id")) pure (M.lookup repo available)
+              pure (org ++ "/" ++ repo, rid)
+            -- Forgejo can add these members at first login between deployments.
+            let awaiting = filter (\member -> M.member member pending) t.members
+                grant = Grants i (M.elems members) (M.elems targets) (Just awaiting)
+            remember api $ \r -> r {grants = M.insertWith combineGrants key grant r.grants}
+            sync api (endpoint ++ "/members") "login" owners members Nothing
+            unless owners $ sync api (endpoint ++ "/repos") "full_name" False targets Nothing
+            pure (key, grant)
+        )
+  let grants = M.unions groups
+  let retained = S.fromList [g.teamId | g <- M.elems grants]
+  forM_ (M.elems old.grants) $ \g -> unless (S.member g.teamId retained) $ do
+    let endpoint = "/teams/" ++ show g.teamId
+    get api endpoint
+      >>= mapM_
+        ( \row -> do
+            let owners = K.lookup "permission" row == Just (String "owner")
+                joined = [i.uid | name <- fromMaybe [] g.awaiting, Just i <- [M.lookup name known]]
+            sync api (endpoint ++ "/members") "login" owners (if owners then fallback else M.empty) (Just (joined ++ g.members))
+            unless owners $ sync api (endpoint ++ "/repos") "full_name" False M.empty (Just g.repositories)
+        )
+  -- The Owners team has its replacement before the old login is disabled.
+  let disabled = M.fromList [(i.uid, i) | i <- M.elems (M.withoutKeys known desired)]
+      wanted = S.fromList [i.uid | i <- M.elems approved]
+  forM_ (M.toList existing) $ \(name, row) -> do
+    actual <- identity row
+    forM_ (M.lookup actual.uid disabled) $ \i -> do
+      fresh <- current api.runtime
+      let sameSource = i.source == actual.source && i.subject == actual.subject
+          path = "/users/" ++ segment name
+      when (K.lookup "prohibit_login" row /= Just (Bool True) && withdraw fresh sameSource (S.member actual.uid wanted) (actual.uid /= admin) (toInteger i.uid) (toInteger actual.uid)) $ do
+        observed <- traverse identity =<< get api path
+        unless (observed == Just i) $ fail "account identity changed"
+        write api "PATCH" (userPath name) (K.fromList [("active", Bool False), ("prohibit_login", Bool True)])
+        when (K.lookup "active" row == Just (Bool True)) $
+          remember api $
+            \r -> r {offboarded = Just (S.insert actual.uid (fromMaybe S.empty r.offboarded))}
+        check <- get api path
+        unless ((check >>= K.lookup "prohibit_login") == Just (Bool True)) $ fail "waiting for offboarding"
+  stamp <- floor <$> getPOSIXTime
+  record <- readIORef api.ownership
+  pure record {appliedAt = stamp, pending = pending, grants = grants}
+
+attempt :: IO a -> IO (Maybe a)
+attempt action = catch (Just <$> action) $ \(e :: SomeException) -> do
+  -- HTTP exceptions include the Authorization header and command output
+  -- can contain the bootstrap password.
+  hPutStrLn stderr $ case fromException e of
+    Just err | isUserError err -> ioeGetErrorString err
+    _ -> "Forgejo unavailable"
+  pure Nothing
+
+main :: IO ()
+main = do
+  (path : forge : primary : web : metrics : gate) <- getArgs
+  plan <- load path
+  let rt = Runtime forge primary gate
+      report failed stamp =
+        atomic metrics $
+          L.fromStrict $
+            B.pack $
+              "idr_forgejo_apply_failing " ++ (if failed then "1" else "0") ++ "\nidr_forgejo_apply_last_success_seconds " ++ show stamp ++ "\n"
+      retry action = attempt action >>= maybe (threadDelay 5000000 >> retry action) pure
+  let readState = do
+        stored <- doesFileExist "ownership.json"
+        old <- if stored then load "ownership.json" else pure (Record 1 0 M.empty M.empty M.empty Nothing)
+        unless (old.version == 1) $ fail "unknown ownership record"
+        pure old
+  previous <- attempt readState
+  report True (maybe 0 (\r -> r.appliedAt) previous)
+  -- Forgejo promotes the first signup on an empty installation. Establish
+  -- the private administrator before opening HTTP or SSH for the first time.
+  token <- retry (bootstrap rt)
+  providers <- if M.null plan.sources then pure (Just Nothing) else attempt (configure rt plan)
+  (_, _, _, server) <- createProcess (proc forge ["--config", web, "web"])
+  _ <- forkIO $ case providers of
+    Nothing -> do
+      void $ retry (configure rt plan)
+      -- Forgejo registers OAuth providers at startup.
+      terminateProcess server
+    Just provider -> do
+      manager <- newManager (managerSetProxy noProxy defaultManagerSettings)
+      retry $ do
+        old <- readState
+        guardWrite rt
+        ownership <- newIORef old
+        next <- apply (Api manager plan token rt ownership) provider old
+        guardWrite rt
+        atomic "ownership.json" (encode next)
+        report False next.appliedAt
+  waitForProcess server >>= exitWith

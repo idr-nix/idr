@@ -9,6 +9,7 @@ in {
   imports = lib.concatMap (directory: top.idr-lib.importModules directory top) [
     ../certs/checks
     ../glitchtip/checks
+    ../forgejo/checks
     ../idr/deploy/checks
     ../idr/documentation/checks
     ../idr/files/checks

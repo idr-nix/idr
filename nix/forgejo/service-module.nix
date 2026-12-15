@@ -1,0 +1,342 @@
+top: {
+  config,
+  lib,
+  systemdPackage,
+  options,
+  ...
+}: let
+  inherit (lib) mkOption types;
+  inherit (top.idr-lib) isSecret;
+  inherit (systemdPackage.stdenv.hostPlatform) system;
+  pkgs = top.inputs.nixpkgs.legacyPackages.${system};
+  cfg = config.idr.forgejo;
+  unit = config.systemd.unitName;
+  instance =
+    "forgejo-"
+    + (
+      if lib.stringLength unit <= 22
+      then unit
+      else builtins.substring 0 16 (builtins.hashString "sha256" unit)
+    );
+  shared = cfg.ha != null;
+  mount = "/srv/${instance}";
+  state =
+    if shared
+    then "${mount}/data"
+    else "/var/lib/${instance}";
+  runtime = "/run/${instance}";
+  primary = "${runtime}/primary.ini";
+  web = "${runtime}/app.ini";
+  forge = lib.getExe cfg.package;
+  opt = type: default: description: mkOption {inherit type default description;};
+  names = opt (types.listOf types.str) [];
+  proxyOf = name:
+    if name == null
+    then null
+    else config.idr.envoy.gateways.${name}.egress.forwardProxy.url or null;
+  proxy = proxyOf cfg.egress.gateway;
+  webhookProxy = proxyOf cfg.egress.webhookGateway;
+  db =
+    if cfg.postgresqlClient == null
+    then null
+    else config.idr.postgresql-client.${cfg.postgresqlClient};
+  settings =
+    lib.recursiveUpdate {
+      server = {
+        DISABLE_SSH = !(cfg.settings.server.START_SSH_SERVER);
+        ROOT_URL = local;
+        LOCAL_ROOT_URL = local;
+      };
+    }
+    cfg.settings;
+  absolute = parent: path:
+    if lib.hasPrefix "/" path
+    then path
+    else "${parent}/${path}";
+  hooks = absolute (absolute state settings.server.APP_DATA_PATH) (settings.git.HOME_PATH or "home") + "/hooks";
+  port = settings.server.HTTP_PORT;
+  local = "http://127.0.0.1:${toString port}/";
+  hasSSH = settings.server.START_SSH_SERVER;
+  entries = lib.concatLists (lib.mapAttrsToList (section: attrs: lib.mapAttrsToList (key: value: {inherit section key value;}) attrs) settings);
+  auth = lib.concatMap (s: lib.attrValues s.settings) (lib.attrValues cfg.authSources);
+  secrets = lib.filter isSecret (map (e: e.value) entries ++ auth ++ map (u: u.password) (lib.attrValues cfg.users));
+  # Candidates have different unit and secret paths. Number credentials
+  # in declaration order so both the plan and the sealed inputs agree.
+  pathKey = s: builtins.hashString "sha256" (toString s.path);
+  byPath = lib.listToAttrs (map (s: lib.nameValuePair (pathKey s) s) secrets);
+  loaded = map (key: byPath.${key}) (lib.unique (map pathKey secrets));
+  keys = lib.listToAttrs (lib.imap0 (i: s: lib.nameValuePair (pathKey s) "secret-${toString i}") loaded);
+  keyOf = s: keys.${pathKey s};
+  credential = s: "/run/credentials/${unit}.service/${keyOf s}";
+  resources = import ./resources.nix {
+    inherit top lib pkgs cfg;
+    credential = keyOf;
+    base = "${local}api/v1";
+  };
+  plan = pkgs.writers.writeJSON "forgejo.json" resources.plan;
+  native = [
+    "security.SECRET_KEY"
+    "security.INTERNAL_TOKEN"
+    "server.LFS_JWT_SECRET"
+    "oauth2.JWT_SECRET"
+    "database.PASSWD"
+    "mailer.PASSWD"
+    "mailer.PASSWORD"
+    "email.incoming.PASSWORD"
+    "email.incoming.PASSWD"
+    "indexer.ISSUE_INDEXER_PASSWD"
+  ];
+  env = lib.listToAttrs (map (
+      e: let
+        file = isSecret e.value;
+        uri = file && lib.elem "${e.section}.${e.key}" native;
+        section =
+          if e.section == "DEFAULT"
+          then ""
+          else e.section;
+        key = "FORGEJO__${section}__${e.key}";
+      in
+        if uri
+        then lib.nameValuePair "${key}_URI" "file:${credential e.value}"
+        else if file
+        then lib.nameValuePair "${key}__FILE" (credential e.value)
+        else
+          lib.nameValuePair key (
+            if lib.isBool e.value
+            then lib.boolToString e.value
+            else toString e.value
+          )
+    )
+    entries);
+  generate = section: key:
+    lib.optionalString (!((settings.${section} or {}) ? ${key} || (settings.${section} or {}) ? ${key + "_URI"})) ''
+      if not ("${state}/${key}" | path exists) {
+        ^${forge} generate secret ${key} | save -f ${state}/${key}.new
+        mv -f ${state}/${key}.new ${state}/${key}
+      }
+      $values = ($values | insert FORGEJO__${section}__${key}_URI "file:${state}/${key}")
+    '';
+  # The machine can record a rotated secret before the running service
+  # receives it. Check the credential snapshot used by this process.
+  check = lib.init config.idr.mesh.declarations.forgejo.check ++ ["${runtime}/loaded.json"];
+  start = pkgs.writers.writeNu "forgejo-start" ''
+    cd ${state}
+    let check = ${builtins.toJSON check}
+    run-external $check.0 seal ($check | last) ${plan} ...(${builtins.toJSON (map credential loaded)})
+    mut values = open ${pkgs.writers.writeJSON "forgejo-env.json" env}
+    ${generate "security" "SECRET_KEY"}
+    ${generate "security" "INTERNAL_TOKEN"}
+    ${generate "oauth2" "JWT_SECRET"}
+    ${generate "server" "LFS_JWT_SECRET"}
+    "" | save -f ${web}
+    with-env $values { ^${cfg.package}/bin/environment-to-ini --config ${web} }
+    with-env {FORGEJO__database__HOST_REPLICA: ""} {
+      ^${cfg.package}/bin/environment-to-ini --config ${web} --out ${primary}
+    }
+    ^${forge} --config ${primary} migrate
+    exec ${lib.getExe top.self.packages.${system}.idr-forgejo} ${plan} ${forge} ${primary} ${web} ${runtime}/apply.prom ...$check
+  '';
+  storage = "${unit}-storage";
+  attach = "${storage}-ceph-${
+    if shared
+    then cfg.ha.client
+    else ""
+  }-attach";
+in {
+  _class = "service";
+  key = toString ./service-module.nix;
+  imports = with top.self.modules.service; [mesh telemetry envoy-gateways (lib.modules.importApply ./gateways.nix top)];
+  options.idr.forgejo =
+    resources.options
+    // {
+      package = opt types.package top.self.packages.${system}.forgejo "Forgejo 17 with credential-file support for authentication sources.";
+      settings = opt (types.attrsOf (types.attrsOf (types.oneOf [top.idr-lib.types.settingsSecret types.str types.int types.bool types.float]))) {} "Native app.ini sections, with DEFAULT for global keys and runtime secrets in place of values.";
+      ingress.gateways = names "Envoy gateways serving the HTTPS root URL.";
+      ssh.gateways = names "Envoy gateways with TCP listeners on server.SSH_PORT.";
+      egress.gateway = opt (types.nullOr types.str) null "Envoy gateway whose forwardProxy grant handles HTTP and Git subprocesses.";
+      egress.webhookGateway = opt (types.nullOr types.str) null "Envoy forward proxy for webhook delivery.";
+      postgresqlClient = opt (types.nullOr types.str) null "Imported IDR PostgreSQL client used for the primary and optional read replicas.";
+      ha =
+        opt (types.nullOr (types.submodule {
+          options = {
+            client = mkOption {
+              type = types.str;
+              description = "Ceph client in services.storage.";
+            };
+            image = mkOption {
+              type = types.str;
+              description = "Shared pool/image to mount exclusively.";
+            };
+            user = mkOption {
+              type = types.str;
+              description = "Service account with stable UID and primary GID on every candidate.";
+            };
+          };
+        }))
+        null "Run as a mesh singleton with an exclusive RBD filesystem.";
+    };
+  config = lib.mkMerge [
+    {
+      assertions =
+        resources.assertions
+        ++ [
+          {
+            assertion = settings.security.INSTALL_LOCK && settings.server.PROTOCOL or "http" == "http";
+            message = "Forgejo needs its installation locked and a loopback HTTP endpoint for local administration. Terminate TLS at Envoy.";
+          }
+          {
+            assertion = !shared || (db != null && db.replicas.enable);
+            message = "Forgejo HA needs a PostgreSQL client with replicas enabled.";
+          }
+          {
+            assertion = shared == config.idr.mesh.singleton.enable;
+            message = "Use idr.forgejo.ha for singleton storage.";
+          }
+          {
+            assertion = (cfg.egress.gateway == null || proxy != null) && (cfg.egress.webhookGateway == null || webhookProxy != null);
+            message = "Give each Forgejo egress gateway a forwardProxy destination policy.";
+          }
+          {
+            assertion = cfg.ssh.gateways == [] || (hasSSH && !settings.server.DISABLE_SSH);
+            message = "Enable the Forgejo SSH server for SSH gateways.";
+          }
+          {
+            assertion = !hasSSH || settings.server.SSH_LISTEN_PORT != port;
+            message = "Give Forgejo HTTP and SSH separate ports.";
+          }
+          {
+            assertion = lib.all (e: !(lib.elem "${e.section}.${e.key}" native) || isSecret e.value) entries;
+            message = "Use runtime secret references for Forgejo keys and passwords.";
+          }
+        ];
+      idr.forgejo.settings = {
+        DEFAULT.RUN_MODE = lib.mkDefault "prod";
+        security.INSTALL_LOCK = true;
+        server = {
+          HTTP_ADDR = "::";
+          HTTP_PORT = lib.mkDefault 3000;
+          APP_DATA_PATH = lib.mkDefault "${state}/data";
+          START_SSH_SERVER = lib.mkDefault false;
+          SSH_LISTEN_HOST = lib.mkDefault "::";
+          SSH_LISTEN_PORT = lib.mkDefault 2222;
+          SSH_PORT = lib.mkDefault 22;
+        };
+        database =
+          if db == null
+          then {DB_TYPE = lib.mkDefault "sqlite3";}
+          else
+            {
+              DB_TYPE = "postgres";
+              NAME = db.database;
+              USER = db.user;
+              HOST_PRIMARY = "${db.host}:${db.environment.PGPORT}";
+            }
+            // lib.optionalAttrs db.replicas.enable {HOST_REPLICA = "${db.host}:${toString db.replicas.port}";};
+        metrics.ENABLED = lib.mkDefault true;
+        log.MODE = lib.mkDefault "console";
+        proxy = lib.mkIf (proxy != null) {
+          PROXY_ENABLED = true;
+          # ProxyFromEnvironment honors loopback and the NO_PROXY list.
+          PROXY_URL = lib.mkDefault "";
+        };
+        webhook = lib.mkIf (webhookProxy != null) {
+          PROXY_URL = webhookProxy;
+          PROXY_HOSTS = lib.mkDefault "**";
+        };
+      };
+      idr.secrets-used = loaded;
+      idr.secrets-restarts = map (s: s.restartTarget) loaded;
+      idr.mesh.declarations.forgejo = {
+        file = plan;
+        secrets = loaded;
+      };
+      idr.mesh.healthChecks.ready.http = {
+        inherit port;
+        path = "/api/healthz";
+      };
+      idr.telemetry.metrics = {
+        forgejo = lib.mkIf settings.metrics.ENABLED {
+          format = "prometheus";
+          tcp = {inherit port;};
+        };
+        provision = {
+          format = "prometheus";
+          file = "${runtime}/apply.prom";
+        };
+      };
+      process.argv = [start];
+      systemd.service = {
+        description = "Forgejo ${unit}";
+        environment =
+          {
+            HOME = state;
+            FORGEJO_WORK_DIR = state;
+          }
+          // lib.optionalAttrs (proxy != null) {
+            HTTP_PROXY = proxy;
+            HTTPS_PROXY = proxy;
+            http_proxy = proxy;
+            https_proxy = proxy;
+            NO_PROXY = lib.mkDefault "localhost,127.0.0.1,::1,.mesh";
+            no_proxy = lib.mkDefault "localhost,127.0.0.1,::1,.mesh";
+          };
+        serviceConfig =
+          {
+            Type = "exec";
+            DynamicUser = !shared;
+            User =
+              if shared
+              then cfg.ha.user
+              else instance;
+            RuntimeDirectory = instance;
+            RuntimeDirectoryMode = "0700";
+            UMask = "0077";
+            PrivateTmp = true;
+            Restart = "always";
+            RestartSec = 3;
+            # The namespace's proposal can finish while dependencies such
+            # as RBD attachment still block the start of this unit.
+            ExecStartPost = ["+${systemdPackage}/bin/systemctl --no-block restart idr-mesh-declare@${unit}.service"];
+            LoadCredential = map (s: "${keyOf s}:${toString s.path}") loaded;
+          }
+          // lib.optionalAttrs (!shared) {
+            # DynamicUser mounts state noexec. Without an executable hooks
+            # directory Git accepts pushes but silently skips Forgejo's checks.
+            ExecStartPre = lib.mkAfter [("${pkgs.coreutils}/bin/mkdir -p " + lib.escapeShellArg hooks)];
+            ExecPaths = ["-${hooks}"];
+            StateDirectory = instance;
+            StateDirectoryMode = "0700";
+          };
+      };
+    }
+    (lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = lib.mkIf (!shared) "/var/lib/private/${instance}";})
+    (lib.mkIf shared {
+      idr.mesh.singleton = {
+        enable = true;
+        units = [storage attach];
+        # The same readiness window covers RBD lock recovery, migration
+        # and the first successful HTTP probes after a crash.
+        healthTimeoutSeconds = lib.mkDefault 120;
+      };
+      services.storage = {
+        imports = [top.self.modules.service.mesh];
+        idr.ceph-client.${cfg.ha.client}.rbd.maps.${cfg.ha.image}.mount = {
+          path = mount;
+          # An exclusive lock transfers the image but cannot transfer the
+          # old host's dirty pages, including an acknowledged branch update.
+          options = ["sync"];
+        };
+      };
+      systemd.service = {
+        wants = ["${storage}.service"];
+        after = ["${storage}.service" "${attach}.service"];
+        partOf = ["${attach}.service"];
+        serviceConfig.ReadWritePaths = [mount];
+        serviceConfig.ExecStartPre = [
+          "${pkgs.util-linux}/bin/mountpoint -q ${mount}"
+          "+${pkgs.coreutils}/bin/install -d -m 0700 -o ${cfg.ha.user} ${state}"
+        ];
+      };
+    })
+  ];
+}
