@@ -74,14 +74,22 @@ def dialog_messages(source):
     return re.split(r"(?m)^\d+\.\d+ IP ", output)[1:]
 
 
-def answered_invites(call_id):
+def confirmed_invites(call_id):
     accepted = set()
     for message in dialog_messages(phone_ip):
         if "SIP/2.0 200 " in message and f"Call-ID: {call_id}" in message:
             seq = re.search(r"(?im)^CSeq:\s*(\d+)\s+INVITE", message)
             if seq:
                 accepted.add(seq[1])
-    return accepted
+    # The handset's 200 can arrive before the application sees it. The
+    # next offer must wait for the ACK through the replacement gateway.
+    acknowledged = set()
+    for message in dialog_messages(sip_ip):
+        if f"Call-ID: {call_id}" in message:
+            seq = re.search(r"(?im)^CSeq:\s*(\d+)\s+ACK", message)
+            if seq:
+                acknowledged.add(seq[1])
+    return accepted & acknowledged
 
 
 # Bring up the standby after beta owns all three services. Cutting power to
@@ -221,9 +229,9 @@ with subtest("the second SIP machine restores the established call on both negot
     # Two fresh CSeqs with the original customer-visible Call-ID exercise
     # in-dialog routing and negotiation on the replacement SIP machine.
     for action in ["/hold", "/resume"]:
-        before = answered_invites(call_id)
+        before = confirmed_invites(call_id)
         voice_command(action)
-        retry(lambda _: bool(answered_invites(call_id) - before), timeout_seconds=20)
+        retry(lambda _: bool(confirmed_invites(call_id) - before), timeout_seconds=20)
     wait_media(legs)
     phone_command("/hangup")
     alpha.wait_until_succeeds("test $(journalctl -u voice | grep -c terminated) -ge 2", timeout=15)
