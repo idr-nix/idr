@@ -76,6 +76,11 @@ top: moduleArgs @ {
           source.secrets;
       }
     );
+  privateGroups = lib.concatMapAttrs (name: secret:
+    lib.optionalAttrs (secret.group == null) {
+      ${groupOf name} = {};
+    })
+  sources;
   # Groups of their own that several sources would share.
   sharedGroups = lib.filterAttrs (_: names: lib.length names > 1) (lib.groupBy groupOf (lib.attrNames (lib.filterAttrs (_: source: source.group == null) sources)));
   reference = top.idr-lib.secretAt;
@@ -145,6 +150,25 @@ in {
   imports = [(lib.modules.importApply ./services.nix top)];
 
   options.idr = {
+    secretGroupRange = lib.mkOption {
+      description = "Inclusive GID range for new private secret groups with the NixOS users activation script.";
+      type = lib.types.submodule {
+        options = {
+          from = lib.mkOption {
+            type = lib.types.ints.between 1 65533;
+            description = "Lowest group ID in the pool.";
+          };
+          to = lib.mkOption {
+            type = lib.types.ints.between 1 65533;
+            description = "Highest group ID in the pool.";
+          };
+        };
+      };
+      default = {
+        from = 55000;
+        to = 59999;
+      };
+    };
     secrets = lib.mkOption {
       description = ''
         Secrets by name, each declared by how it is derived from SOPS or exec scripts, and read
@@ -274,6 +298,10 @@ in {
 
       assertions = lib.optionals (sources != {}) [
         {
+          assertion = config.idr.secretGroupRange.from <= config.idr.secretGroupRange.to;
+          message = "idr.secretGroupRange.from must not exceed idr.secretGroupRange.to.";
+        }
+        {
           assertion = options ? sops;
           message = "sops module must be imported.";
         }
@@ -312,16 +340,20 @@ in {
     }
 
     (lib.mkIf (sources != {}) (lib.optionalAttrs (options ? sops) {
-      users.groups =
-        (lib.concatMapAttrs
-          (name: secret:
-            lib.optionalAttrs (secret.group == null) {
-              ${groupOf name} = {};
-            })
-          sources)
-        // {
-          keys = {};
-        };
+      users.groups = privateGroups // {keys = {};};
+
+      system.activationScripts.users.text =
+        lib.mkIf
+        (!config.systemd.sysusers.enable && !config.services.userborn.enable && privateGroups != {})
+        (lib.mkBefore (let
+          manifest = pkgs.writeText "secret-groups.json" (builtins.toJSON {
+            inherit (config.idr.secretGroupRange) from to;
+            names = lib.filter (name: config.users.groups.${name}.gid == null) (lib.attrNames privateGroups);
+            reserved = lib.filter (gid: gid != null) (map (group: group.gid) (lib.attrValues config.users.groups));
+          });
+        in ''
+          ${pkgs.nushell}/bin/nu -n --no-std-lib --no-history ${./allocate-groups.nu} ${manifest} || exit 1
+        ''));
 
       # A kept file gets its group at boot and at each deployment, and the
       # application can create it in a directory of the group. A directory

@@ -56,8 +56,12 @@ top: {lib, ...}: {
             ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
           };
         };
-        specialisation.updated.configuration.idr.secrets.api-token.sopsFile =
-          lib.mkForce ../../testing/fixtures/runtime-secrets/updated.enc.json;
+        users.groups.reserved.gid = 59999;
+        specialisation.updated.configuration.idr.secrets = {
+          api-token.sopsFile = lib.mkForce ../../testing/fixtures/runtime-secrets/updated.enc.json;
+          a-new.template = "added";
+        };
+        specialisation.other.configuration.idr.secrets.other.template = "other";
       };
 
       testScript = ''
@@ -66,6 +70,13 @@ top: {lib, ...}: {
         machine.wait_until_succeeds("test -s /run/my-app/token.sha256")
 
         with subtest("read a generated secret through the service's supplementary group"):
+            base = machine.succeed("readlink -f /run/current-system").strip()
+            def gid(name):
+                return int(machine.succeed(f"getent group {name}").split(":")[2])
+
+            original_gid = gid("keys_auth-header")
+            assert 55000 <= original_gid < 59999
+            assert 400 <= gid("my-app") <= 999
             original_hash = machine.succeed("sha256sum < /run/idr-secrets/auth-header").split()[0]
             assert machine.succeed("cat /run/my-app/token.sha256").strip() == original_hash
             original_pid = machine.succeed("systemctl show my-app -p MainPID --value").strip()
@@ -83,6 +94,20 @@ top: {lib, ...}: {
                 "test \"$(cat /run/my-app/token.sha256)\" = " + updated_hash
             )
             assert machine.succeed("systemctl show my-app -p MainPID --value").strip() == original_pid
+            assert gid("keys_auth-header") == original_gid
+            added = gid("keys_a-new")
+            assert 55000 <= added < 59999
+
+        with subtest("reserve removed groups and restore their IDs after rollback"):
+            machine.succeed(f"{base}/specialisation/other/bin/switch-to-configuration test")
+            machine.fail("getent group keys_a-new")
+            assert gid("keys_other") != added
+            machine.succeed(f"{base}/specialisation/updated/bin/switch-to-configuration test")
+            assert gid("keys_a-new") == added
+            machine.shutdown()
+            machine.start()
+            machine.wait_for_unit("my-app.service")
+            assert gid("keys_auth-header") == original_gid
       '';
     };
   };

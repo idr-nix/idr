@@ -103,6 +103,17 @@ idr.secrets.site-cert = {
 };
 ```
 
+With the default NixOS users activation script, each new private secret
+group gets a free GID from 55000–59999. To reserve a different range on
+a machine, set both bounds:
+
+```nix
+idr.secretGroupRange = { from = 54000; to = 54999; };
+```
+
+Existing groups keep their IDs. Preserve `/var/lib/nixos` across boots
+so a removed group keeps its ID for a rollback. The IDR preset does this.
+
 ### Use a secret
 
 `config.idr.secrets.<name>` is the declared secret:
