@@ -1,6 +1,7 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
     guestPkgs = pkgs.pkgsLinux;
+    attachment = import ../../testing/mesh-attachment.nix {inherit top lib pkgs;};
     domain = "vault.example.test";
     statusDomain = "status.example.test";
     externalDomain = "external.example.test";
@@ -77,12 +78,6 @@ top: {lib, ...}: {
           proto = "tcp";
           inherit (cfg) port;
         };
-        idr.mesh.healthChecks.admission = {
-          exec = ["${lib.getExe' guestPkgs.coreutils "test"}" "!" "-e" "/run/pause-vaultwarden"];
-          intervalSeconds = 1;
-          successThreshold = 1;
-          failureThreshold = 1;
-        };
 
         # For the ingress: a virtual host in its route table, and a cluster.
         idr.envoy.gateways.public.ingress.envoy.meshClusters.${name} = {
@@ -125,7 +120,32 @@ top: {lib, ...}: {
     };
   in {
     checks.envoy-ingress = pkgs.testers.runNixOSTest ({meshFixture, ...}: let
-      psk = {exec = "printf %s ${meshFixture.psk}";};
+      # An ordinary service and Pods.
+      vault = {
+        imports = [vaultwarden];
+        idr.mesh.id = vaultwardenId;
+        vaultwarden = {
+          domains = [domain];
+          adminToken = meshFixture.secret "admin-token";
+        };
+        idr.envoy.gateways.public = {
+          id = ingressId;
+          psk.exec = "printf %s ${meshFixture.psk}";
+          ingress.coraza = {
+            mode = "block";
+            crs = false;
+            afterCRS = [''SecRule REQUEST_HEADERS:X-Policy-Test "@streq marked" "id:10001,phase:1,deny,status:403,log"''];
+          };
+          ingress.certificates = [
+            {
+              name = "tls-vault";
+              sopsFile = fixtures + "/vault-first.enc.json";
+              recipientMachines = [];
+            }
+          ];
+        };
+      };
+      pods = attachment.declare meshFixture.prefix {vaultwarden.declaration = vault;};
     in {
       imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
       name = "envoy-ingress";
@@ -145,7 +165,7 @@ top: {lib, ...}: {
           # The ingress role: its listeners for HTTPS and HTTP/3, each with a
           # filter chain per certificate, the route table, and the module that
           # Vaultwarden's service generated.
-          alpha = {nodes, ...}: {
+          alpha = {
             # A collector, for which the ingress writes Envoy's statistics.
             imports = [
               (lib.modules.importApply ../../telemetry/checks/collector.nix {
@@ -210,7 +230,7 @@ top: {lib, ...}: {
             in {
               imports = [
                 top.self.modules.service.envoy
-                nodes.beta.system.services.vaultwarden.idr.envoy.gateways.public.module
+                pods.services.vaultwarden.idr.envoy.gateways.public.module
               ];
               idr.network.links.physical.publish = {
                 https = {
@@ -524,32 +544,18 @@ top: {lib, ...}: {
           };
           # The Vaultwarden role: the environment and its secrets.
           beta = {
+            idr.mesh.templates = pods.policies;
             environment.systemPackages = [guestPkgs.openssl];
             systemd.tmpfiles.rules = [
               "C /run/mesh-test-secrets/admin-token 0400 root root - ${guestPkgs.writeText "admin-token" "public-test-admin-token"}"
             ];
             system.services.vaultwarden = {
-              imports = [vaultwarden];
-              idr.mesh.id = vaultwardenId;
-              vaultwarden = {
-                domains = [domain];
-                adminToken = meshFixture.secret "admin-token";
-              };
-              idr.envoy.gateways.public = {
-                id = ingressId;
-                inherit psk;
-                ingress.coraza = {
-                  mode = "block";
-                  crs = false;
-                  afterCRS = [''SecRule REQUEST_HEADERS:X-Policy-Test "@streq marked" "id:10001,phase:1,deny,status:403,log"''];
-                };
-                ingress.certificates = [
-                  {
-                    name = "tls-vault";
-                    sopsFile = fixtures + "/vault-first.enc.json";
-                    recipientMachines = [];
-                  }
-                ];
+              imports = [vault];
+              idr.mesh.healthChecks.admission = {
+                exec = ["${lib.getExe' guestPkgs.coreutils "test"}" "!" "-e" "/run/pause-vaultwarden"];
+                intervalSeconds = 1;
+                successThreshold = 1;
+                failureThreshold = 1;
               };
               systemd.service.wantedBy = lib.mkOverride 900 [];
             };
@@ -559,6 +565,7 @@ top: {lib, ...}: {
 
       testScript =
         meshFixture.script
+        + attachment.script
         + ''
           setup_mesh()
           beta.succeed("systemctl start vaultwarden.service")
@@ -666,16 +673,18 @@ top: {lib, ...}: {
               beta.fail(redirect)
 
           with subtest("Envoy's statistics reach the telemetry collector"):
-              for path in ["/run/ingress-metrics/envoy.prom", "/run/idr-telemetry/files/ingress/envoy.prom"]:
+              for path in ["/run/idr-envoy-ingress/envoy.prom", "/run/idr-telemetry/files/ingress/envoy.prom"]:
                   alpha.wait_until_succeeds(f"grep -qx 'envoy_server_live{{service=\"ingress\"}} 1' {path}", timeout=60)
+              owner = int(alpha.succeed("stat -c %u /run/idr-envoy-ingress/envoy.prom"))
+              assert owner != 0 and owner == int(alpha.succeed("stat -c %u /run/idr-envoy-ingress"))
 
           with subtest("a second Envoy shares the ingress's network and writes its own metrics"):
               alpha.succeed("systemctl start local-proxy.service")
               headers = alpha.succeed(inside("curl -sS -I http://127.0.0.1:8081/", "ingress"))
               assert headers.startswith("HTTP/1.1 301"), headers
-              alpha.succeed("systemctl start local-proxy-metrics.service")
-              alpha.succeed("grep -qx 'envoy_server_live{service=\"local-proxy\"} 1' /run/local-proxy-metrics/envoy.prom")
-              alpha.succeed("systemctl stop local-proxy.service")
+              path = "/run/idr-envoy-local-proxy/envoy.prom"
+              alpha.wait_until_succeeds(f"grep -qx 'envoy_server_live{{service=\"local-proxy\"}} 1' {path}", timeout=60)
+              alpha.succeed("systemctl stop local-proxy.service", f"test ! -e {path}")
 
           with subtest("published HTTPS and HTTP/3 reach Vaultwarden over the mesh with the client's address"):
               for address in ["2001:db8:1::1", "192.168.1.1"]:
@@ -709,6 +718,26 @@ top: {lib, ...}: {
               beta.succeed("rm /run/pause-vaultwarden")
               alpha.wait_until_succeeds(f"test $({state}) = HEALTHY", timeout=60)
               beta.wait_until_succeeds(get("2001:db8:1::1"), timeout=30)
+              assert envoys() == original
+
+          with subtest("an attached replica takes requests while it is ready and the ordinary one is not"):
+              replica = Attachment(beta, "vaultwarden", "replica")
+              replica.start("${lib.getExe guestPkgs.busybox} httpd -f -p '[::]:8000' -h ${guestPkgs.writeTextDir "alive" "attached"}")
+              replica.wait_connected(alpha, "ingress")
+              beta.succeed("touch /run/pause-vaultwarden")
+              # It reported nothing yet.
+              alpha.wait_until_succeeds(f"test $(jq '[.resources[0].endpoints[].lb_endpoints[]] | length' {eds}) = 2", timeout=30)
+              beta.wait_until_succeeds(f'test "$({status})" = 503', timeout=60)
+              replica.readiness("ready")
+              assert beta.wait_until_succeeds(get("2001:db8:1::1"), timeout=60) == "attached"
+              beta.succeed(get("2001:db8:1::1", options="--header 'X-Policy-Test: marked'") + " && false || test $? = 22")
+              replica.readiness("draining")
+              beta.wait_until_succeeds(f'test "$({status})" = 503', timeout=60)
+              replica.detach()
+              replica.wait_gone(alpha, "ingress")
+              alpha.wait_until_succeeds(f"test $(jq '[.resources[0].endpoints[].lb_endpoints[]] | length' {eds}) = 1", timeout=30)
+              beta.succeed("rm /run/pause-vaultwarden")
+              beta.wait_until_succeeds(get("2001:db8:1::1"), timeout=60)
               assert envoys() == original
 
           with subtest("a WebSocket stays open past Envoy's default route timeout"):

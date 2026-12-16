@@ -22,9 +22,10 @@ Kubernetes to move applications during maintenance.
    Evaluate each shared declaration with the local `pkgs` so that workers
    get images for their architecture.
 
-The examples use these mesh IDs and TCP ports. Give each pair of peers
-the same preshared key on both sides. Allow incoming connections on the
-service that receives them.
+The examples use these mesh IDs and TCP ports. Both sides of a connection
+name the same field of one SOPS file as their preshared key, which IDR
+[generates](../nix/secrets/README.md#generate-a-sops-value). Allow incoming
+connections on the service that receives them.
 
 | Service | Mesh ID | Port | Clients |
 | --- | --- | ---: | --- |
@@ -51,6 +52,9 @@ registrar, approver and cluster administration roles on all three.
 Use the same declarations for the bootstrap and publisher replicas.
 Use mesh discovery for the replicated services and run a worker and an
 ingress gateway on each machine.
+Give each server its own mesh login so you can
+[withdraw a lost server's links](mesh-operations.md#withdraw-a-machines-registrations)
+independently.
 
 Spread CoreDNS, the Cilium operator and applications across machines.
 A scheduling preference can put every replica on the first worker to
@@ -71,8 +75,9 @@ must also tolerate losing a machine.
 Use automatic enrollment, the [service certificate
 issuer](../nix/kubernetes-pki/README.md#certificates-of-services) and the
 default authority lifetimes. Workers and services renew their credentials
-locally. Schedule key rotation in CI. A fixed certificate supplied to a
-service needs its own renewal process.
+locally. For the mesh etcd members, use [local issuance](../nix/etcd/README.md#certificates-from-the-clusters-own-authority)
+with `idr.etcd.ca` on trusted signing hosts. Otherwise include their
+certificates in CI renewal and deployment. Schedule key rotation in CI.
 
 ### Start the cluster
 
@@ -87,7 +92,16 @@ bootstrap, enrollment and any application rollout you wait for.
 The bootstrap services elect one writer through the mesh. It initializes
 the enrollment registry once and records progress in Kubernetes.
 After the deployments, check `kubectl get --raw=/readyz`, `kubectl get nodes`
-and the [add-ons](../nix/kubernetes-addons/README.md#install).
+and the [add-ons](../nix/kubernetes-addons/README.md#install). After a reboot,
+Ready can still describe the previous boot. Check that each Node's
+`status.nodeInfo.bootID` matches `/proc/sys/kernel/random/boot_id` on
+its machine.
+
+Check replica placement with `kubectl get pods -A -o wide`. Before directing
+traffic to an application, reach its Service by DNS from a Pod and send a
+request through each ingress gateway. Gateways can still be discovering
+their backends when all Pods are Ready.
+
 Back up Kubernetes etcd, the repository with its SOPS files and application
 data. Rebuilding mesh coordination state alone leaves enrollment intact.
 
@@ -98,8 +112,11 @@ namespaces you manage from Nix. Leave other namespaces to their users.
 [Preload images](../nix/containerd-images/README.md#preload-images-on-a-worker)
 or give containerd access to a registry.
 
-Use a ClusterIP Service for clients in the cluster. Cilium policies govern
-the Pod network.
+Use a ClusterIP Service for clients in the cluster. To use IDR gateways,
+bind a ServiceAccount to a [mesh template](../nix/kubernetes-pod-mesh/README.md)
+and offer it on the [workers](../nix/kubernetes-pod-mesh/worker/README.md).
+Each bound Pod gets its own mesh address. Cilium policies govern the primary
+Pod network. Mesh grants govern the additional WireGuard interface.
 
 For [Ceph volumes](../nix/kubernetes-ceph-csi/README.md) and
 [KubeVirt](../nix/kubevirt/README.md), add the worker modules and give

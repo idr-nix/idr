@@ -1,6 +1,7 @@
 -- Runs Envoy for a service, applying changes without stopping it.
 module Main (main) where
 
+import Control.Concurrent.Async (withAsync)
 import Control.Exception (SomeException, fromException, handle, throwIO)
 import Control.Monad (unless)
 import GHC.IO.Encoding (mkTextEncoding, setFileSystemEncoding, setForeignEncoding, setLocaleEncoding)
@@ -22,16 +23,16 @@ main = reported $ do
   unless (take 1 arguments == ["run"]) limitDescriptors
   case arguments of
     ["pin", pointer, link] -> pin pointer link
-    ["run", generation, base] | Just number <- readMaybe base -> runtime >>= \directory -> run directory generation number
+    ["run", generation, base] | Just number <- readMaybe base -> do
+      directory <- runtime
+      withAsync (metrics directory) (const (run directory generation number))
     ["prepare", generation] -> runtime >>= (`prepare` generation)
     ["started"] -> runtime >>= started
     ["reload", generation] -> runtime >>= (`reload` generation)
     ["stop", seconds] | Just number <- readMaybe seconds -> runtime >>= (`stop` number)
-    ["metrics", file, service, namespace] -> runtime >>= \directory -> metrics directory file service namespace
-    ["prometheus"] -> runtime >>= prometheus
     ["secrets", generation] -> runtime >>= (`secrets` generation)
     ["stage"] -> runtime >>= stage
-    _ -> die "Usage: idr-envoy-supervisor pin FILE LINK | run DIRECTORY BASE | prepare DIRECTORY | started | reload DIRECTORY | stop SECONDS | metrics FILE SERVICE NAMESPACE | prometheus | secrets DIRECTORY"
+    _ -> die "Usage: idr-envoy-supervisor pin FILE LINK | run DIRECTORY BASE | prepare DIRECTORY | started | reload DIRECTORY | stop SECONDS | secrets DIRECTORY"
 
 -- A failure as its own message, without the backtrace that GHC attaches.
 reported :: IO () -> IO ()

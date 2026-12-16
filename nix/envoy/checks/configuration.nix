@@ -1435,8 +1435,11 @@ in
     && failed local == []
     && failed root == []
     && services.local.serviceConfig.NetworkNamespacePath == "/run/idr-network/namespaces/jobs/namespace"
-    && lib.hasSuffix " ${services.local.serviceConfig.NetworkNamespacePath}" services.local-metrics.serviceConfig.ExecStart
-    && lib.hasSuffix " /proc/self/ns/net" services.root-metrics.serviceConfig.ExecStart) "Envoy and its metrics must follow network placement without a mesh."
+    && local.configData.metrics.text == "local"
+    && root.configData.metrics.text == "root"
+    && local.idr.telemetry.metrics.envoy.file == "/run/idr-envoy-local/envoy.prom"
+    && root.idr.telemetry.metrics.envoy.file == "/run/idr-envoy-root/envoy.prom"
+    && !(services ? local-metrics || services ? root-metrics)) "Standalone Envoys collect their own metrics in the network namespace they serve."
   && lib.assertMsg ((file "envoy.json").node.metadata.weights == [1 2 1]) "Opaque lists must keep their order and repeated elements."
   && lib.assertMsg (refused {} null && refused {} {} && refused domainMatch apiMatch) "An egress must identify services without a reachable HTTP chain, including when a more specific TCP chain takes all matching names and addresses."
   && lib.assertMsg (!(refused apiMatch domainMatch)) "An HTTP chain serving additional names and addresses remains a valid Coraza attachment."

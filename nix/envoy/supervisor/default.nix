@@ -49,9 +49,8 @@ in
       unix
     ];
     executableToolDepends = [makeWrapper (lib.getBin buildPackages.haskellPackages.Agda)];
-    # Envoy logs through systemd-cat; the metrics are read through nsenter
-    # and setpriv, of a service that systemctl finds running. The certificate
-    # signer signs with openssl.
+    # Envoy logs through systemd-cat. Root stages secrets through setpriv.
+    # The signer uses openssl.
     postInstall = ''
       wrapProgram "$out/bin/idr-envoy-supervisor" --prefix PATH : ${lib.makeBinPath [systemd util-linux openssl]}
     '';

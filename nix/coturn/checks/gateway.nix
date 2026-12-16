@@ -5,6 +5,7 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
     inherit (pkgs) pkgsLinux;
+    attachment = import ../../testing/mesh-attachment.nix {inherit top lib pkgs;};
     coturn = top.self.packages.${pkgsLinux.stdenv.hostPlatform.system}.coturn;
     turnId = "777777777777";
     meshTurnId = "888888888888";
@@ -18,7 +19,29 @@ top: {lib, ...}: {
       '';
     dhParameters = name: pkgsLinux.runCommand "coturn-test-dh-${name}.pem" {nativeBuildInputs = [pkgsLinux.openssl];} "openssl dhparam -dsaparam -out $out 2048";
   in {
-    checks.coturn-gateway = pkgs.testers.runNixOSTest ({meshFixture, ...}: {
+    checks.coturn-gateway = pkgs.testers.runNixOSTest ({meshFixture, ...}: let
+      psk.exec = "printf %s ${meshFixture.psk}";
+      # An ordinary service and Pods.
+      media = {
+        imports = [top.self.modules.service.mesh];
+        idr.mesh = {
+          id = mediaId;
+          peers.${turnId} = {inherit psk;};
+          peers.${privateTurnId} = {inherit psk;};
+          peers.${stunId} = {inherit psk;};
+          peers.${meshTurnId} = {
+            inherit psk;
+            inbound.relay = {
+              proto = "udp";
+              port = {
+                from = 3480;
+                to = 3481;
+              };
+            };
+          };
+        };
+      };
+    in {
       imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
       name = "coturn-gateway";
 
@@ -40,24 +63,9 @@ top: {lib, ...}: {
         # mesh gateway relays.
         alpha = {
           networking.firewall.trustedInterfaces = ["eth1"];
+          idr.mesh.templates = (attachment.declare meshFixture.prefix {media.declaration = media;}).policies;
           system.services.media = {
-            imports = [top.self.modules.service.mesh];
-            idr.mesh = {
-              id = mediaId;
-              peers.${turnId}.psk = meshFixture.secret "psk";
-              peers.${privateTurnId}.psk = meshFixture.secret "psk";
-              peers.${stunId}.psk = meshFixture.secret "psk";
-              peers.${meshTurnId} = {
-                psk = meshFixture.secret "psk";
-                inbound.relay = {
-                  proto = "udp";
-                  port = {
-                    from = 3480;
-                    to = 3481;
-                  };
-                };
-              };
-            };
+            imports = [media];
             process.argv = [(lib.getExe' coturn "turnutils_peer") "-p" "3480"];
             systemd.service = {
               wantedBy = lib.mkOverride 900 [];
@@ -157,6 +165,9 @@ top: {lib, ...}: {
 
       testScript = ''
         ${meshFixture.script}
+        ${attachment.script}
+        import base64
+        import hmac
         import json
 
         def status(unit):
@@ -313,6 +324,23 @@ top: {lib, ...}: {
             lossless(client(f"-W south -u inward -e {media} -r 3480 -n 20 -z 20 -t -p 443"))
             refused = alpha.succeed(f"turnutils_uclient -c --no-even-port -W south -u elsewhere -e {app} -r 8080 -n 5 -z 20 -t -p 443 192.168.1.2 2>&1 || true")
             assert "error 403" in refused, refused
+
+        with subtest("an attached replica gets relayed media and allocates with a credential issued to it, until it is detached"):
+            replica = Attachment(alpha, "media", "replica")
+            for gateway in ["turn", "turnmesh"]:
+                replica.wait_connected(beta, gateway)
+            replica.start("${lib.getExe' coturn "turnutils_peer"} -p 3480")
+            inward = f"-W south -u replica -e {replica.address} -r 3480 -n 20 -z 20 -t -p 443"
+            lossless(client(inward))
+            # As the holder of the REST secret issues it: the replica gets no more.
+            user = f"{int(alpha.succeed('date +%s')) + 600}:replica"
+            password = base64.b64encode(hmac.digest(b"north2", user.encode(), "sha1")).decode()
+            lossless(alpha.succeed(replica.inside(f"turnutils_uclient -c --no-even-port -u {user} -w {password} -e 192.168.1.1 -r 3480 -n 20 -z 20 {replica.peer('${turnId}')} 2>&1")))
+            replica.detach()
+            for gateway in ["turn", "turnmesh"]:
+                replica.wait_gone(beta, gateway)
+            alpha.succeed("systemctl is-active replica.service")
+            alpha.fail(f"timeout 6 turnutils_uclient -c --no-even-port {inward} 192.168.1.2 2>&1 | grep -q 'Total lost packets 0 '")
 
         with subtest("the user database changes in place"):
             before = current("turnmesh")

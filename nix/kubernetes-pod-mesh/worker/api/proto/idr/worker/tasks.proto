@@ -1,0 +1,17 @@
+// Wire-compatible subset of containerd's task API. CRI has no call that sends
+// a signal to a running container.
+syntax = "proto3";
+
+package containerd.services.tasks.v1;
+
+service Tasks {
+  rpc Kill(KillRequest) returns (Empty) {}
+}
+
+message KillRequest {
+  string container_id = 1;
+  uint32 signal = 3;
+}
+
+// google.protobuf.Empty
+message Empty {}

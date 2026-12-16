@@ -9,7 +9,8 @@ The agent runs as root of the machine. It needs a
 [network namespace](../network/README.md) and a
 [slice](../systemd/README.md#service-slices) of its own, which it shares with
 the kubelet and the runtime of the Node. Any other process on the machine that
-uses ClusterIPs must join both.
+uses ClusterIPs must join both. On one machine, give Nodes with the same API
+URL distinct names, even if separate meshes resolve that URL differently.
 
 ### Settings
 
@@ -20,8 +21,9 @@ path.
 
 ```nix
 # In the worker role
-system.services.pool.services.cilium.idr.cilium.settings = {
-  enable-l7-proxy = true;
+system.services.pool.services.cilium.idr.cilium = {
+  settings.enable-l7-proxy = true;
+  metricsPort = 9962;
 };
 ```
 
@@ -32,27 +34,43 @@ L7 network policies need `enable-l7-proxy`, as in this example. This option and
 `enable-ipsec` work only in a private network namespace, such as that of a
 worker on the mesh.
 
+On a machine with a [telemetry collector](../telemetry/README.md), the agent
+serves metrics on loopback. Alerts cover failing tasks, slow or failing Pod
+network updates and nearly full maps. Use `metricsPort` to change the port.
+Setting `settings.prometheus-serve-addr` yourself replaces the listener and
+leaves collection and alerts to you.
+
 ### Service exposure and host networks
 
-NodePorts listen only on loopback by default. To publish them, set the worker
-addresses to listen on:
+NodePorts listen only on loopback by default. Use an
+[ingress gateway](../../docs/kubernetes.md#run-applications) for HTTP and
+other TCP traffic. A NodePort can serve clients on a private network where
+no gateway carries their protocol, for example routers sending NetFlow
+datagrams over UDP.
+
+Choose worker addresses that only the intended clients can reach. Cilium
+forwards connections to Pods before the machine's and the mesh's firewall
+rules apply. Every NodePort Service can use these addresses.
+
+On workers in the machine's physical namespace, the default NodePort range
+(`30000`–`32767`) overlaps the [mesh](../mesh/README.md) ports. Set one
+range for the cluster and give it to both the workers and the API servers.
+If they run in separate roles, share `ports` in the cluster declaration.
 
 ```nix
-# In the worker role
-system.services.pool.services.cilium.idr.cilium.settings = {
-  nodeport-addresses = "192.168.10.0/24";
-  node-port-range = "28000,29999";
-};
+# In a role that defines the worker pool and the API server api
+top: {lib, ...}: let
+  ports = ["28000" "29999"];
+in {
+  system.services = {
+    pool.services.cilium.idr.cilium.settings = {
+      nodeport-addresses = "192.168.10.0/24";
+      node-port-range = lib.concatStringsSep "," ports;
+    };
+    api.idr.kube-apiserver.flags.service-node-port-range = lib.concatStringsSep "-" ports;
+  };
+}
 ```
-
-Cilium forwards these connections to Pods before the machine's and the mesh's
-firewall rules apply. Choose addresses that only the intended clients can
-reach.
-
-The default NodePort range, `30000`-`32767`, is also the port range of the
-[mesh](../mesh/README.md). On a worker in the machine's physical namespace,
-choose another one as above and set the same range with
-`service-node-port-range` on the API servers.
 
 Health checks for external load balancers are off. With
 `enable-health-check-nodeport = true` they listen on all addresses of the
@@ -155,7 +173,9 @@ restart.
 If the Node name and addresses are known only at startup, set `identityFile`
 to the [same file as the kubelet's](../kubelet/README.md#name-and-addresses-from-a-file)
 in place of `nodeName`, `ipv4-node` and `ipv6-node`. Start the agent after the
-service that writes it, and restart it when an address changes.
+service that writes it, and restart it when an address changes. For a new Node
+name, write a file at a new path and set `identityFile` to it in the
+[drained switch](#maintenance).
 
 #### Dual stack over the mesh
 
@@ -258,6 +278,12 @@ ClusterRole and the Cilium operator for a cluster. To install them yourself:
 
 ### Maintenance
 
+In IDR's development shell, `idr-update-packages cilium` updates the agent,
+the CRDs and the operator together. It takes the latest patch of the current
+minor release before moving to the next minor. When you update your project's
+IDR input, deploy the workers and add-ons together in any order. The agents
+can all restart at once. New Pods wait for their worker's agent.
+
 Pods keep their network and addresses while the agent restarts. Run the command in
 `cni.healthCheck` as root to check the agent, and request a ClusterIP from the
 Node's namespace and slice to check Services.
@@ -266,8 +292,9 @@ Drain the Node before you change its name, API address, slice, network
 namespace, address families or routing. Workers do this themselves. With your
 own runtime, close the Node to new Pods, drain it with the agent and runtime
 running, and then switch. `drainCheck` must succeed from before the switch
-until it ends.
+until it ends. With IPsec or IPIP, deploy such a change with `--boot` and
+reboot: a live switch cannot remove their kernel state.
 
 To remove a Node, drain it in the same way and remove its services together in
-a live switch. With IPsec, IPIP or L7 proxying, also remove its network
-namespace in this switch. Then delete the Node object.
+a live switch. With IPsec or IPIP, also remove its network namespace in this
+switch. Then delete the Node object.

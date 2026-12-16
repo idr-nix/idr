@@ -5,7 +5,6 @@ module IDR.Envoy.Supervisor.Commands
     reload,
     stop,
     metrics,
-    prometheus,
     secrets,
     stage,
     pin,
@@ -13,7 +12,7 @@ module IDR.Envoy.Supervisor.Commands
 where
 
 import Control.Concurrent (threadDelay)
-import Control.Monad (forM_, unless, when)
+import Control.Monad (forM_, forever, unless, when)
 import Crypto.Random (getRandomBytes)
 import Data.Aeson (eitherDecodeStrict', encode)
 import Data.ByteString qualified as BS
@@ -22,10 +21,10 @@ import Data.Char (isSpace)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import IDR.Common.File (Durability (Atomic), privateFile, readOptionalFile, removeIfExists, write)
-import IDR.Common.Handover (carry, owner, pin)
+import IDR.Common.File (readOptionalFile, removeIfExists)
+import IDR.Common.Handover (carry, pin)
 import IDR.Common.Handover qualified as Handover
-import IDR.Common.Log (logLine, trySync)
+import IDR.Common.Log (describe, logLine, trySync)
 import IDR.Common.Process (filterBytes)
 import IDR.Envoy.Supervisor.Admin (Method (..), admin)
 import IDR.Envoy.Supervisor.Applied (applied, baseline, everything)
@@ -33,11 +32,10 @@ import IDR.Envoy.Supervisor.Endpoints (resetEndpoints)
 import IDR.Envoy.Supervisor.Install (accept, install)
 import IDR.Envoy.Supervisor.Run (Outcome (..), Request (..))
 import IDR.Envoy.Supervisor.Runtime
-import System.Environment (getExecutablePath)
+import System.Environment (getEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO (stderr)
-import System.Process (readProcess, readProcessWithExitCode)
 
 -- Envoy warns at every use of an API that it marks as work in progress,
 -- thousands of lines for one configuration, so its output is shown only when
@@ -119,22 +117,24 @@ stop run seconds = do
     Left _ -> logLine "Envoy's admin interface does not answer, so its connections end now"
     Right _ -> threadDelay (seconds * 1000000)
 
--- Writes Envoy's statistics for node-exporter's textfile collector, each
--- series labelled with the service, or removes them while it does not run.
--- Root reads them as Envoy's user from inside its network namespace: the
--- runtime directory, which tells the admin interface, is that user's.
-metrics :: Runtime -> FilePath -> String -> FilePath -> IO ()
-metrics run file service namespace = do
-  (active, _, _) <- readProcessWithExitCode "systemctl" ["is-active", "--quiet", service ++ ".service"] ""
-  if active /= ExitSuccess
-    then removeIfExists file
-    else do
-      (user, group) <- let Runtime root = run in owner "Envoy" root "its statistics were not read"
-      self <- getExecutablePath
-      text <- T.pack <$> readProcess "nsenter" ["--net=" ++ namespace, "setpriv", "--reuid", user, "--regid", group, "--clear-groups", self, "prometheus"] ""
-      let series = T.unlines (map (labelled (T.pack ("service=\"" ++ service ++ "\""))) (T.lines text))
-      target <- privateFile file
-      write Atomic Nothing target (TE.encodeUtf8 (T.stripEnd series <> "\n"))
+-- A collector can appear and disappear while Envoy keeps serving.
+-- A slow or unavailable admin interface must never hold up a reload.
+metrics :: Runtime -> IO ()
+metrics run@(Runtime root) = do
+  setting <- getEnv "IDR_ENVOY_METRICS"
+  let target = root </> "envoy.prom"
+      collect = do
+        service <- T.strip . TE.decodeUtf8 <$> BS.readFile setting
+        if T.null service
+          then removeIfExists target
+          else do
+            stats <- admin run Get 10 "/stats/prometheus"
+            let label = "service=\"" <> service <> "\""
+                series = T.unlines (map (labelled label) (T.lines (TE.decodeUtf8 (BL.toStrict stats))))
+            put (TE.encodeUtf8 (T.stripEnd series <> "\n")) target
+  forever $ do
+    threadDelay 15000000
+    trySync collect >>= either (logLine . ("Cannot publish Envoy metrics: " ++) . describe) pure
 
 -- A series with the label: first of its labels, or its only one.
 labelled :: Text -> Text -> Text
@@ -148,10 +148,6 @@ labelled label line = case T.uncons rest of
   _ -> line
   where
     (name, rest) = T.break (\character -> isSpace character || character `elem` ("#{" :: String)) line
-
--- Prints Envoy's statistics in Prometheus's format.
-prometheus :: Runtime -> IO ()
-prometheus run = admin run Get 10 "/stats/prometheus" >>= BL.putStr
 
 -- As root, reads the listed secrets for stage, which writes them as Envoy's
 -- user.

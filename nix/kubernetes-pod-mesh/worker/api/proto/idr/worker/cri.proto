@@ -1,0 +1,94 @@
+// Wire-compatible subset of the Kubernetes CRI v1 API: the fields that the
+// Pod mesh manager reads and writes, with their upstream numbers. Other
+// fields pass as unknown ones. Package and service give the gRPC paths.
+syntax = "proto3";
+
+package runtime.v1;
+
+service RuntimeService {
+  rpc ListPodSandbox(ListPodSandboxRequest) returns (ListPodSandboxResponse) {}
+  rpc ListContainers(ListContainersRequest) returns (ListContainersResponse) {}
+  rpc ExecSync(ExecSyncRequest) returns (ExecSyncResponse) {}
+  rpc GetContainerEvents(GetEventsRequest) returns (stream ContainerEventResponse) {}
+}
+
+enum PodSandboxState {
+  SANDBOX_READY = 0;
+  SANDBOX_NOTREADY = 1;
+}
+
+enum ContainerState {
+  CONTAINER_CREATED = 0;
+  CONTAINER_RUNNING = 1;
+  CONTAINER_EXITED = 2;
+  CONTAINER_UNKNOWN = 3;
+}
+
+message PodSandboxMetadata {
+  string name = 1;
+  string uid = 2;
+  string namespace = 3;
+}
+
+message PodSandbox {
+  string id = 1;
+  PodSandboxMetadata metadata = 2;
+  PodSandboxState state = 3;
+}
+
+message PodSandboxFilter {
+  string id = 1;
+}
+
+message ListPodSandboxRequest {
+  PodSandboxFilter filter = 1;
+}
+
+message ListPodSandboxResponse {
+  repeated PodSandbox items = 1;
+}
+
+message ContainerMetadata {
+  string name = 1;
+}
+
+message Container {
+  string id = 1;
+  string pod_sandbox_id = 2;
+  ContainerMetadata metadata = 3;
+  ContainerState state = 6;
+}
+
+message ContainerFilter {
+  string pod_sandbox_id = 3;
+}
+
+message ListContainersRequest {
+  ContainerFilter filter = 1;
+}
+
+message ListContainersResponse {
+  repeated Container containers = 1;
+}
+
+message ExecSyncRequest {
+  string container_id = 1;
+  repeated string cmd = 2;
+  int64 timeout = 3;
+}
+
+message ExecSyncResponse {
+  int32 exit_code = 3;
+}
+
+message GetEventsRequest {}
+
+message PodSandboxStatus {
+  string id = 1;
+  PodSandboxMetadata metadata = 2;
+}
+
+message ContainerEventResponse {
+  string container_id = 1;
+  PodSandboxStatus pod_sandbox_status = 4;
+}

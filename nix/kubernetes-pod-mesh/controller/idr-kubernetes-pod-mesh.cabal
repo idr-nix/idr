@@ -1,0 +1,57 @@
+cabal-version:      3.0
+name:               idr-kubernetes-pod-mesh
+version:            0.1.0.0
+build-type:         Custom
+license:            MIT
+synopsis:           Approve and maintain the mesh bindings of Kubernetes Pods
+extra-source-files: src/*.agda
+
+custom-setup
+  setup-depends:
+    , base
+    , idr-agda-setup
+
+executable idr-kubernetes-pod-mesh
+  default-language: GHC2021
+  ghc-options:      -Wall -Werror=incomplete-patterns -threaded
+  hs-source-dirs:   app src
+  main-is:          Main.hs
+  autogen-modules:
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.ForeignPolicy
+    MAlonzo.Code.Policy
+    MAlonzo.RTE
+
+  other-modules:
+    Controller
+    Decide
+    Deployment
+    Election
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.ForeignPolicy
+    MAlonzo.Code.Policy
+    MAlonzo.RTE
+    Metrics
+    Objects
+    Settings
+    Types
+
+  build-depends:
+    , aeson
+    , async
+    , base
+    , bytestring
+    , containers
+    , crypton
+    , directory
+    , filepath
+    , hinotify
+    , idr-common
+    , idr-kubernetes
+    , stm
+    , text
+    , time

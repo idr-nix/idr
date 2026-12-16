@@ -1,5 +1,6 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
+    attachment = import ../../testing/mesh-attachment.nix {inherit top lib pkgs;};
     # Route publicly scoped origin addresses only on the test LAN.
     public4 = "93.184.216.34";
     public6 = "2606:2800:220:1::1";
@@ -13,6 +14,7 @@ top: {lib, ...}: {
     gatewayId = "666666666666";
     workerId = "777777777777";
     outsiderId = "999999999999";
+    podsId = "555555555555";
     port = 3128;
     limitedPort = 3129;
     inspectedPort = 3131;
@@ -156,6 +158,7 @@ top: {lib, ...}: {
           nodes.alpha.system.services.worker.idr.envoy.gateways.outbound.module
           nodes.alpha.system.services.named.idr.envoy.gateways.outbound.module
           edge.idr.envoy.gateways.outbound.module
+          pods.services.pods.idr.envoy.gateways.outbound.module
         ];
         idr.forwardProxy = {
           enable = true;
@@ -206,6 +209,25 @@ top: {lib, ...}: {
       alpha4 = meshFixture.instances.alpha.address;
       appAddress = "${meshFixture.instances.alpha.id}.mesh";
       psk.exec = "printf %s ${meshFixture.psk}";
+      # A service that runs as Pods alone.
+      pods = attachment.declare meshFixture.prefix {
+        pods = {
+          restrictedEgress = true;
+          declaration = {
+            imports = [top.self.modules.service.envoy-gateways];
+            idr.mesh.id = podsId;
+            idr.envoy.gateways.outbound = {
+              id = gatewayId;
+              inherit psk;
+              egress.listeners = [];
+              egress.forwardProxy = {
+                hostnames = [named];
+                tls = false;
+              };
+            };
+          };
+        };
+      };
     in {
       imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
       name = "envoy-forward-proxy";
@@ -215,6 +237,7 @@ top: {lib, ...}: {
         machine = config.system.services.edge.idr.envoy.gateways.outbound.egress.forwardProxies.machine;
       in {
         specialisation.rotated.configuration.system.services.edge.idr.envoy.gateways.outbound.egress.forwardProxies.machine.passwords = lib.mkForce [nextPassword];
+        idr.mesh.templates = pods.policies;
         # Transparent forwarding must coexist with a wildcard listener.
         idr.network.namespaces.root.links.edge.proxies.origin = {
           host = runtime4;
@@ -561,6 +584,7 @@ top: {lib, ...}: {
 
       testScript =
         meshFixture.script
+        + attachment.script
         + ''
           import shlex
 
@@ -704,6 +728,22 @@ top: {lib, ...}: {
                   return True
 
               retry(outsider_rejected, timeout_seconds=60)
+
+          with subtest("a Pod's HTTPS passes through to the hostnames of its grant"):
+              pod = Attachment(alpha, "pods", "pod")
+              pod.wait_connected(beta, "gateway")
+
+              def pod_request(url, port=${toString port}, extra="--fail"):
+                  return pod.inside(f"{curl} {extra} --proxy http://[{pod.peer('${gatewayId}')}]:{port} {url}")
+
+              # curl trusts the origin's CA alone: the gateway decrypts nothing.
+              assert alpha.succeed(pod_request("https://${named}/hook")).strip() == "https:${named}:public"
+              _, output = alpha.execute(pod_request(webhook, extra="--output /dev/null --write-out 'CONNECT %{http_connect}'"))
+              assert "CONNECT 403" in output, output
+              code, _ = alpha.execute(pod_request("https://${named}/hook", ${toString limitedPort}))
+              assert code == 7, code
+              pod.detach()
+              pod.wait_gone(beta, "gateway")
 
           with subtest("keep the worker offline outside the proxy"):
               for url, name, address in [(webhook, "${runtime4}", "${public4}"), (webhook_v6, "${runtime6}", "[${public6}]")]:

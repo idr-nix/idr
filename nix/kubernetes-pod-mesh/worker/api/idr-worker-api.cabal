@@ -1,0 +1,41 @@
+cabal-version:      3.0
+name:               idr-worker-api
+version:            0.1.0.0
+build-type:         Custom
+license:            MIT
+synopsis:
+  CRI, containerd, CSI and kubelet messages for idr's worker programs
+
+extra-source-files: proto/idr/worker/*.proto
+
+custom-setup
+  setup-depends:
+    , base
+    , Cabal
+    , proto-lens-setup
+
+library
+  default-language:   GHC2021
+  hs-source-dirs:     src
+  build-tool-depends: proto-lens-protoc:proto-lens-protoc
+  build-depends:
+    , base
+    , proto-lens-runtime
+
+  exposed-modules:
+    Proto.API.Cri
+    Proto.API.Csi
+    Proto.API.Registration
+    Proto.API.Tasks
+
+  other-modules:
+    Proto.Idr.Worker.Cri
+    Proto.Idr.Worker.Csi
+    Proto.Idr.Worker.Registration
+    Proto.Idr.Worker.Tasks
+
+  autogen-modules:
+    Proto.Idr.Worker.Cri
+    Proto.Idr.Worker.Csi
+    Proto.Idr.Worker.Registration
+    Proto.Idr.Worker.Tasks

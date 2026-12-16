@@ -1,6 +1,7 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
     guestPkgs = pkgs.pkgsLinux;
+    attachment = import ../../testing/mesh-attachment.nix {inherit top lib pkgs;};
     domain = "api.example.test";
     # Another name of the API, which an application also calls over HTTPS.
     alias = "alias.example.test";
@@ -235,6 +236,54 @@ top: {lib, ...}: {
           };
         };
       };
+      # Two applications, and a service that the egress knows as a peer alone:
+      # each runs as an ordinary service and as Pods.
+      speech = {
+        imports = [
+          top.self.modules.service.envoy-gateways
+          (client {
+            path = "/v1/audio/speech";
+            key = "Bearer speech-key";
+          })
+        ];
+        idr.mesh.id = "777777777777";
+        idr.envoy.gateways.api = peer egressId;
+      };
+      chat = {
+        imports = [
+          top.self.modules.service.envoy-gateways
+          (client {
+            path = "/v1/chat";
+            tls = true;
+          })
+          (client {
+            gateway = "partner";
+            hostname = partnerDomain;
+            path = "/v1/audio/speech";
+            key = "Bearer partner-key";
+          })
+        ];
+        idr.mesh.id = "888888888888";
+        idr.envoy.gateways = {
+          api = peer egressId;
+          partner = peer partnerId;
+        };
+      };
+      outsider = {
+        imports = [top.self.modules.service.mesh];
+        idr.mesh = {
+          id = "999999999999";
+          peers.${egressId} = {inherit (peer egressId) psk;};
+        };
+      };
+      pods = attachment.declare meshFixture.prefix {
+        speech.declaration = speech;
+        chat = {
+          trust.enable = true;
+          declaration = chat;
+        };
+        outsider.declaration = outsider;
+      };
     in {
       imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
       name = "envoy-egress";
@@ -255,47 +304,17 @@ top: {lib, ...}: {
           # peer of the egress without a filter chain there. The stand-in API
           # runs outside the mesh.
           alpha = {
+            assertions = [
+              {
+                assertion = !lib.any (key: lib.hasInfix key (builtins.toJSON pods.policies)) ["speech-key" "partner-key"];
+                message = "Keys that a gateway adds must not reach the machines of the Pods.";
+              }
+            ];
+            idr.mesh.templates = pods.policies;
             system.services = {
-              speech = {
-                imports = [
-                  top.self.modules.service.envoy-gateways
-                  idle
-                  (client {
-                    path = "/v1/audio/speech";
-                    key = "Bearer speech-key";
-                  })
-                ];
-                idr.mesh.id = "777777777777";
-                idr.envoy.gateways.api = peer egressId;
-              };
-              chat = {
-                imports = [
-                  top.self.modules.service.envoy-gateways
-                  idle
-                  (client {
-                    path = "/v1/chat";
-                    tls = true;
-                  })
-                  (client {
-                    gateway = "partner";
-                    hostname = partnerDomain;
-                    path = "/v1/audio/speech";
-                    key = "Bearer partner-key";
-                  })
-                ];
-                idr.mesh.id = "888888888888";
-                idr.envoy.gateways = {
-                  api = peer egressId;
-                  partner = peer partnerId;
-                };
-              };
-              outsider = {
-                imports = [top.self.modules.service.mesh idle];
-                idr.mesh = {
-                  id = "999999999999";
-                  peers.${egressId}.psk = meshFixture.secret "psk";
-                };
-              };
+              speech.imports = [speech idle];
+              chat.imports = [chat idle];
+              outsider.imports = [outsider idle];
             };
             networking.firewall.allowedTCPPorts = [443];
             services.nginx = {
@@ -326,8 +345,8 @@ top: {lib, ...}: {
             system.services.egress = {
               imports = [
                 top.self.modules.service.envoy
-                nodes.alpha.system.services.speech.idr.envoy.gateways.api.module
-                nodes.alpha.system.services.chat.idr.envoy.gateways.api.module
+                pods.services.speech.idr.envoy.gateways.api.module
+                pods.services.chat.idr.envoy.gateways.api.module
               ];
               idr.mesh = {
                 id = egressId;
@@ -362,7 +381,7 @@ top: {lib, ...}: {
               systemd.service.wantedBy = lib.mkOverride 900 [];
             };
             system.services.partner = {
-              imports = [nodes.alpha.system.services.chat.idr.envoy.gateways.partner.module];
+              imports = [pods.services.chat.idr.envoy.gateways.partner.module];
               idr.mesh = {
                 id = partnerId;
               };
@@ -379,6 +398,7 @@ top: {lib, ...}: {
 
       testScript = ''
         ${meshFixture.script}
+        ${attachment.script}
         import shlex
 
         domain = "${domain}"
@@ -433,6 +453,44 @@ top: {lib, ...}: {
                 timeout=60,
             )
 
+        with subtest("an attached replica gets its service's routes and key, which another service cannot take"):
+            replica = Attachment(alpha, "speech", "replica")
+            other = Attachment(alpha, "outsider", "other")
+            for attached in [replica, other]:
+                attached.wait_connected(beta, "egress")
+
+            def call_from(client, path, extra=""):
+                return client.inside(
+                    "curl --noproxy '*' --silent --show-error --connect-timeout 2 --max-time 4"
+                    + f" --resolve {domain}:80:[{client.peer('${egressId}')}] {extra} http://{domain}{path}"
+                )
+
+            assert replica.resolve(domain) == replica.peer("${egressId}")
+            reply = alpha.succeed(call_from(replica, "/v1/audio/speech", "--fail --header 'Authorization: Bearer forged'"))
+            assert reply.strip() == "speech:Bearer speech-key", reply
+            code = alpha.succeed(call_from(replica, "/v1/chat", "--output /dev/null --write-out '%{http_code}'"))
+            assert code.strip() == "404", code
+            # The other service reaches the listener, which has no chain for it.
+            code, _ = alpha.execute(call_from(other, "/v1/audio/speech"))
+            assert code in [52, 56], code
+            # The egress itself takes no address from a tunnel but its peer's,
+            # also when nothing in the namespace filters what it sends.
+            alpha.succeed(
+                f"ip -n other address add {replica.address}/128 dev idr-mesh nodad",
+                other.inside("nft flush chain inet idr_mesh_firewall output"),
+            )
+            refused = "nsenter --net=/run/idr-mesh-netns/egress/namespace ip -json -stats link show idr-mesh | jq '.[0].stats64.rx.errors'"
+            before = int(beta.succeed(refused))
+            code, _ = alpha.execute(call_from(other, "/v1/audio/speech", f"--interface {replica.address}"))
+            assert code == 28 and int(beta.succeed(refused)) > before, code
+            alpha.succeed(call_from(replica, "/v1/audio/speech", "--fail"))
+
+        with subtest("a detached replica loses the egress, which the ordinary one keeps"):
+            replica.detach()
+            replica.wait_gone(beta, "egress")
+            other.detach()
+            alpha.succeed(call("speech", "/v1/audio/speech", extra="--fail"))
+
         shared = f"/var/lib/idr-mesh/shared/egress/{mesh_prefix.replace(':', '-')}-${egressId}/values/${egressId}/ca"
 
         def https(service):
@@ -470,13 +528,31 @@ top: {lib, ...}: {
                 "chat",
             )
 
+        def https_from(pod, certificates):
+            return pod.inside(
+                "curl --noproxy '*' --fail --silent --show-error --connect-timeout 2 --max-time 4"
+                + f" --cacert {certificates} --resolve {domain}:443:[{pod.peer('${egressId}')}] https://{domain}/v1/chat"
+            )
+
+        # As the egress names it among those that hold a value back.
+        def instance_of(pod):
+            return "888888888888/" + alpha.succeed(f"jq -er .state /run/idr-mesh-agent/registered/idr-attached-{pod.key}-chat").strip()
+
+        with subtest("a Pod reaches the TLS domains of its service with the certificates of its own view"):
+            pod = Attachment(alpha, "chat", "pod")
+            pod.wait_connected(beta, "egress")
+            pod_certificates = pod.read_trust()
+            assert alpha.succeed(https_from(pod, pod_certificates)).strip() == "chat:"
+            alpha.fail(https_from(pod, "/etc/ssl/certs/ca-certificates.crt"))
+
         with subtest("a new CA secret makes a new CA, which the previous one signs for applications that loaded only it"):
             running = envoys()
             # As an application that read its bundle once, before the new CA.
             alpha.succeed(f"{bundle('chat')} > /run/mesh-test-old-bundle.crt")
+            assert not beta.succeed("systemctl show -P CapabilityBoundingSet egress-certificates").strip()
             beta.succeed(
                 "printf %s ${rotatedSecret} > /run/mesh-test-secrets/egress-ca",
-                "systemctl reload egress.service",
+                "systemctl start egress-certificates.service",
             )
             beta.wait_until_succeeds(f"test $(jq '.value.certificates | length' {shared}.json) = 2", timeout=60)
             value = json.loads(beta.succeed(f"cat {shared}.json"))["value"]
@@ -488,18 +564,30 @@ top: {lib, ...}: {
             alpha.succeed(f"printf %s '{rotated}' > /run/mesh-test-rotated.crt")
             # The egress issues with the new CA, and serves the cross-certificate.
             alpha.wait_until_succeeds(https_with("/run/mesh-test-rotated.crt"), timeout=60)
-            alpha.succeed(https_with("/run/mesh-test-old-bundle.crt"), https("chat"))
+            alpha.succeed(https_with("/run/mesh-test-old-bundle.crt"), https("chat"), https_from(pod, pod_certificates))
             unchanged(running)
-            # chat, which loaded only the previous CA, holds it back.
+
+            def held_back_by(*instances):
+                query = f".workloads.egress | (.holdouts.ca | sort) == {json.dumps(sorted(instances))} and .unlisted == " + json.dumps({"ca": []})
+                beta.wait_until_succeeds(f"idr-mesh status | jq -e {shlex.quote(query)}", timeout=60)
+
+            # chat and its Pod, which loaded only the previous CA, hold it back.
             chat = json.loads(alpha.succeed("idr-mesh status"))["workloads"]["chat"]
-            held_back = ".workloads.egress | .holdouts == " + json.dumps({"ca": [f"{chat['service']}/{chat['instance']}"]}) + " and .unlisted == " + json.dumps({"ca": []})
-            beta.wait_until_succeeds(f"idr-mesh status | jq -e {shlex.quote(held_back)}", timeout=60)
+            held_back_by(f"{chat['service']}/{chat['instance']}", instance_of(pod))
             metrics = beta.succeed("idr-mesh metrics /run/mesh-test.prom && cat /run/mesh-test.prom")
-            assert 'idr_mesh_holdouts{workload="egress",service="${egressId}",value="ca"} 1' in metrics, metrics
+            assert 'idr_mesh_holdouts{workload="egress",service="${egressId}",value="ca"} 2' in metrics, metrics
 
         with subtest("once every application loaded the new CA, the previous one and its cross-certificate go"):
-            # chat started before the new CA; a restart loads it.
+            # chat started before the new CA; a restart loads it. A Pod that
+            # replaces the first one starts with it.
             alpha.succeed("systemctl restart chat.service")
+            replacement_pod = Attachment(alpha, "chat", "replacement")
+            replacement_pod.wait_connected(beta, "egress")
+            new_certificates = replacement_pod.read_trust()
+            held_back_by(instance_of(pod))
+            assert len(json.loads(beta.succeed(f"cat {shared}.json"))["value"]["certificates"]) == 2
+            alpha.succeed(https_from(pod, pod_certificates), https_from(replacement_pod, new_certificates))
+            pod.detach()
             beta.wait_until_succeeds(f"test $(jq '.value.certificates | length' {shared}.json) = 1", timeout=120)
             value = json.loads(beta.succeed(f"cat {shared}.json"))["value"]
             assert value["certificates"] == [rotated] and value["cross"] == [], value
@@ -509,6 +597,8 @@ top: {lib, ...}: {
             alpha.wait_until_succeeds(https("chat"), timeout=60)
             # The egress no longer serves the cross-certificate.
             alpha.wait_until_fails(https_with("/run/mesh-test-old-bundle.crt"), timeout=60)
+            alpha.succeed(https_from(replacement_pod, new_certificates))
+            replacement_pod.detach()
 
         with subtest("certificates follow a new shared CA, without a new Envoy"):
             alpha.succeed(admin + f"put {scope}${egressId}/shared/ca < ${replacementCa}/value.json")

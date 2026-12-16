@@ -23,4 +23,5 @@ haskellPackages.extend (final: previous: {
   idr-livekit-common = final.callPackage ../livekit/common {};
   idr-envoy-sds-api = final.callPackage ../envoy/sds-api {inherit protobuf;};
   idr-csi-api = final.callPackage ../kubernetes-ceph-csi/node/api {inherit protobuf;};
+  idr-worker-api = final.callPackage ../kubernetes-pod-mesh/worker/api {inherit protobuf;};
 })

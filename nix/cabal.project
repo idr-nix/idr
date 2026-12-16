@@ -52,6 +52,8 @@ packages:
   kubernetes-ceph-csi/raw-block/program
   kubernetes-drain
   kubernetes-node/runtime
+  kubernetes-pod-mesh/controller
+  kubernetes-pod-mesh/worker/program
   kubernetes-state
   pci/program
 

@@ -3,6 +3,7 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
     inherit (pkgs) pkgsLinux;
+    attachment = import ../../testing/mesh-attachment.nix {inherit top lib pkgs;};
     voiceId = "666666666666";
     gatewayId = "777777777777";
     gateway4 = "10.87.6.2";
@@ -61,11 +62,9 @@ top: {lib, ...}: {
       control = 5600;
     };
   in {
-    checks.sip-private = pkgs.testers.runNixOSTest ({meshFixture, ...}: {
-      imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
-      name = "sip-private";
-      nodes.alpha.environment.systemPackages = [pkgsLinux.sipp pkgsLinux.netcat-openbsd];
-      nodes.alpha.system.services.voice = {
+    checks.sip-private = pkgs.testers.runNixOSTest ({meshFixture, ...}: let
+      # An ordinary service and Pods.
+      voice = {
         imports = [top.self.modules.service.sip];
         idr.mesh.id = voiceId;
         idr.sip.mediaPorts = {
@@ -91,6 +90,15 @@ top: {lib, ...}: {
             tlsProfile = "account";
           };
         };
+      };
+      pods = attachment.declare meshFixture.prefix {voice.declaration = voice;};
+    in {
+      imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
+      name = "sip-private";
+      nodes.alpha.environment.systemPackages = [pkgsLinux.sipp pkgsLinux.netcat-openbsd];
+      nodes.alpha.idr.mesh.templates = pods.policies;
+      nodes.alpha.system.services.voice = {
+        imports = [voice];
         process.argv = [(lib.getExe pkgsLinux.baresip) "-f" app];
         systemd.service = {
           imports = [(import ./mesh-address.nix {pkgs = pkgsLinux;})];
@@ -99,11 +107,7 @@ top: {lib, ...}: {
           serviceConfig.WorkingDirectory = "/tmp";
         };
       };
-      nodes.beta = {
-        config,
-        nodes,
-        ...
-      }: let
+      nodes.beta = {config, ...}: let
         gateway = config.system.services.gateway;
         media = {
           proto = "udp";
@@ -141,7 +145,7 @@ top: {lib, ...}: {
         environment.systemPackages = [pkgsLinux.sipp pkgsLinux.tcpdump pkgsLinux.iproute2];
         networking.firewall.trustedInterfaces = ["carrier"];
         system.services.gateway = {
-          imports = [nodes.alpha.system.services.voice.idr.sip.gateways.main.module];
+          imports = [pods.services.voice.idr.sip.gateways.main.module];
           idr.mesh.id = gatewayId;
           idr.sip.gateway.tls.clientProfiles.account = {
             server_name = "carrier.test";
@@ -156,6 +160,7 @@ top: {lib, ...}: {
 
       testScript = ''
         ${meshFixture.script}
+        ${attachment.script}
         setup_mesh()
         alpha.succeed("systemctl start voice.service")
         beta.succeed("systemctl start --no-block gateway.service")
@@ -220,6 +225,35 @@ top: {lib, ...}: {
             beta.succeed("ip addr add 10.87.6.99/24 dev carrier")
             for source, port in [("10.87.6.99", 5060), ("${carrier4}", 64919)]:
                 beta.fail(f"sipp -sf ${./provider-uac.xml} ${gateway4}:{port} -s 1001 -key to 1001 -i {source} -p 5070 -m 1 -timeout 2 -timeout_error -nostdin")
+
+        def healthy(count):
+            beta.wait_until_succeeds(f"grep -q '^idr_sip_instances_healthy{{gateway=\"gateway\",application=\"${voiceId}\"}} {count}' /run/idr-sip-gateway/metrics.prom", timeout=90)
+
+        with subtest("an attached replica takes the calls once the ordinary one stopped, and none after it is detached"):
+            replica = Attachment(alpha, "voice", "replica")
+            # It sends its calls to the gateway that the trunk's domain leads to.
+            proxy = replica.resolve("account.test")
+            alpha.succeed(
+                "cp --recursive --dereference --no-preserve=mode ${app} /run/replica",
+                f"sed -i 's/$/;outbound=\"sip:[{proxy}]:5060\"/' /run/replica/accounts",
+            )
+            replica.start("${lib.getExe pkgsLinux.baresip} -f /run/replica")
+            replica.readiness("ready")
+            healthy(2)
+            alpha.succeed("systemctl stop voice.service")
+            healthy(1)
+            received = "ip -n replica -json -stats link show idr-mesh | jq '.[0].stats64.rx.packets'"
+            before = int(alpha.succeed(received))
+            carrier_call = "sipp -sf ${./provider-uac.xml} ${gateway4}:5060 -s 1001 -key to 1001 -i ${carrier4} -p 5070 -mi ${carrier4} -mp 6000 -rtp_echo -m 1 -d 4000 -timeout 30 -timeout_error -nostdin"
+            beta.succeed(carrier_call)
+            # The carrier's echo of its tone, at 50 packets a second.
+            assert int(alpha.succeed(received)) - before > 100
+            # The account's client certificate is only at the gateway.
+            alpha.succeed(replica.inside("sh -c \"echo '/dial sip:1005@account.test' | nc -u -w1 127.0.0.1 5600\""))
+            beta.wait_until_succeeds("journalctl -u tls-carrier | grep -Fq 'account INVITE sip:1005@'", timeout=20)
+            replica.detach()
+            healthy(0)
+            beta.fail(carrier_call)
 
         # No public SIP listener, port translation or Internet access is
         # needed on beta. The host's address never appears in an offer.

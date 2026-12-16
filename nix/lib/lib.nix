@@ -1449,6 +1449,11 @@ in
     kubevirt = import ../kubevirt;
 
     /**
+    Declare the Kubernetes Pods that join the mesh, for workers, gateways and the cluster.
+    */
+    kubernetesPodMesh = import ../kubernetes-pod-mesh {inherit lib idr-lib;};
+
+    /**
     Evaluate the same cluster declaration as a Kubernetes state publisher.
     Use `manifests` for public objects and `command` for a complete apply.
 

@@ -79,6 +79,8 @@ in {
       ../kubernetes-enrollment/checks
       ../kubernetes-node/checks
       ../kubernetes-pki/checks
+      ../kubernetes-pod-mesh/checks
+      ../kubernetes-pod-mesh/worker/checks
       ../kubernetes-state/checks
       ../kubevirt/checks
       ../kumomta/checks

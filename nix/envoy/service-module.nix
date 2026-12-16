@@ -945,7 +945,7 @@ top: {
   # Source matching changes no credentials. Its publication check needs
   # the enabled units, whose names depend on secret subscriptions.
   references = lib.unique (staticReferences ++ collect (addOwnChains inspected.resources) ++ lib.optional cfg.signer.issue signerCa);
-  inherit (config.idr.telemetry) collecting networkNamespace;
+  inherit (config.idr.telemetry) collecting;
   # Only the supervisor can read the default private admin socket. A TCP
   # listener with a known address can be scraped directly in the namespace.
   metricsEndpoint = let
@@ -971,8 +971,7 @@ top: {
     }
     else null;
   writeMetrics = collecting && metricsEndpoint == null;
-  metricsDirectory = "${unit}-metrics";
-  metricsFile = "/run/${metricsDirectory}/envoy.prom";
+  metricsFile = "${runtime}/envoy.prom";
   # The reload targets of the secrets Envoy uses.
   targets = lib.unique (map (secret: secret.reloadTarget) (references ++ lib.optional (cfg.caSecret != null) cfg.caSecret));
   kind = secret:
@@ -1540,26 +1539,15 @@ in {
       cfg.hostPorts;
     })
     (lib.optionalAttrs (options ? systemd.timers) {
-      systemd.timers =
-        lib.optionalAttrs (cfg.caSecret != null) {
-          certificates = {
-            wantedBy = ["timers.target"];
-            timerConfig = {
-              OnCalendar = "daily";
-              RandomizedDelaySec = "1h";
-            };
-          };
-        }
-        // lib.optionalAttrs writeMetrics {
-          metrics = {
-            wantedBy = ["timers.target"];
-            timerConfig = {
-              OnActiveSec = "15s";
-              OnUnitActiveSec = "15s";
-              AccuracySec = "1s";
-            };
+      systemd.timers = lib.optionalAttrs (cfg.caSecret != null) {
+        certificates = {
+          wantedBy = ["timers.target"];
+          timerConfig = {
+            OnCalendar = "daily";
+            RandomizedDelaySec = "1h";
           };
         };
+      };
     })
     {
       idr.coraza.policies = inspected.policies;
@@ -1665,10 +1653,6 @@ in {
           assertion = cfg.caSecret == null || options ? systemd.timers;
           message = "idr.envoy.caSecret needs idr's systemd NixOS module, for the daily renewal of its certificates.";
         }
-        {
-          assertion = !writeMetrics || options ? systemd.timers;
-          message = "idr.envoy on a machine that collects telemetry needs idr's systemd NixOS module, for the timer that writes Envoy's statistics.";
-        }
       ];
 
       # Each issued certificate and its key in one file, which root writes and
@@ -1770,50 +1754,25 @@ in {
         }
       ];
 
-      # These helpers control the host service manager or enter the workload namespace.
-      idr.preset.units.certificates.enable = false;
-      idr.preset.units.metrics.enable = false;
       # Certificates are renewed daily by a reload. The mesh reloads Envoy when
       # the shared CA changes, to issue them again. Units are lazy attributes,
       # which mkIf cannot remove.
-      systemd.services =
-        lib.optionalAttrs (cfg.caSecret != null) {
-          certificates = {
-            description = "Renew the certificates of ${unit}";
-            # Reloads a running Envoy, and never restarts one; it fails rather
-            # than cancel a stop queued meanwhile.
-            serviceConfig = {
-              Type = "oneshot";
-              ExecCondition = "${lib.getExe' systemdPackage "systemctl"} is-active --quiet ${unit}.service";
-              ExecStart = "${lib.getExe' systemdPackage "systemctl"} --no-block --job-mode=fail reload ${unit}.service";
-            };
-          };
-        }
-        // lib.optionalAttrs writeMetrics {
-          metrics = {
-            description = "Envoy's statistics of ${unit} for the telemetry collector";
-            environment.IDR_ENVOY_RUNTIME = runtime;
-            serviceConfig = {
-              Type = "oneshot";
-              ExecStart = "${supervisor} metrics ${metricsFile} ${unit} ${
-                if networkNamespace == null
-                then "/proc/self/ns/net"
-                else networkNamespace
-              }";
-              RuntimeDirectory = metricsDirectory;
-              RuntimeDirectoryMode = "0700";
-              # Kept between runs, which a oneshot's runtime directory is not;
-              # a run while Envoy does not run removes the file. Envoy's own
-              # unit does not, so that a collector that comes or goes does not
-              # change it and restart Envoy.
-              RuntimeDirectoryPreserve = "yes";
-              # Keeps systemd's start and finish lines of every run out of the
-              # service's log; the program's own output stays above the filter.
-              LogLevelMax = "notice";
-              SyslogLevel = "notice";
-            };
+      systemd.services = lib.optionalAttrs (cfg.caSecret != null) {
+        certificates = {
+          description = "Renew the certificates of ${unit}";
+          # Reloads a running Envoy, and never restarts one; it fails rather
+          # than cancel a stop queued meanwhile.
+          serviceConfig = {
+            Type = "oneshot";
+            # Root asks the host service manager to reload Envoy.
+            DynamicUser = false;
+            PrivateNetwork = true;
+            RestrictAddressFamilies = ["AF_UNIX"];
+            ExecCondition = "${lib.getExe' systemdPackage "systemctl"} is-active --quiet ${unit}.service";
+            ExecStart = "${lib.getExe' systemdPackage "systemctl"} --no-block --job-mode=fail reload ${unit}.service";
           };
         };
+      };
       idr.telemetry.metrics.envoy = {
         format = "prometheus";
         tcp = metricsEndpoint;
@@ -1844,6 +1803,9 @@ in {
         lib.mapAttrs (_: source: {inherit source;}) stored
         // {
           "generation".text = "${directory}\n";
+          # The running supervisor observes the collector coming and going
+          # without a change to the unit or its pinned startup configuration.
+          "metrics".text = lib.optionalString writeMetrics unit;
         };
 
       # A deployment reloads Envoy itself when a SOPS secret it uses changes,
@@ -1878,6 +1840,7 @@ in {
         environment = {
           # Other runtime directories may join it in RUNTIME_DIRECTORY.
           IDR_ENVOY_RUNTIME = runtime;
+          IDR_ENVOY_METRICS = config.configData.metrics.path;
           IDR_ENVOY_APPLY_TIMEOUT = toString cfg.applyTimeoutSeconds;
           IDR_ENVOY_STARTUP_TIMEOUT = toString cfg.startupTimeoutSeconds;
         };

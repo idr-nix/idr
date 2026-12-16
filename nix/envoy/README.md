@@ -1214,8 +1214,8 @@ chain by its direct source address instead.
 ### Metrics and traces
 
 On a machine with a [telemetry collector](../telemetry/README.md), Envoy's
-statistics are metrics of the service's source. Every 15 seconds the unit
-`<service>-metrics` reads the private admin socket and labels each series
+statistics are metrics of the service's source. Every 15 seconds Envoy's
+supervisor reads the private admin socket and labels each series
 with the service, as in `envoy_server_live{service="ingress"} 1`.
 
 With an admin TCP listener on an IP address or `localhost`, the collector

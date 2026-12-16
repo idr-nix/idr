@@ -57,6 +57,8 @@
 - [Kubernetes bootstrap](./nix/kubernetes-bootstrap/README.md)
 - [Kubernetes worker drains](./nix/kubernetes-drain/README.md)
 - [Kubernetes worker](./nix/kubernetes-node/README.md)
+- [Kubernetes Pods on the mesh](./nix/kubernetes-pod-mesh/README.md)
+- [Worker setup for Pods on the mesh](./nix/kubernetes-pod-mesh/worker/README.md)
 - [Kubernetes control plane](./nix/kubernetes-control-plane/README.md)
 - [Kubernetes API network](./nix/kubernetes-api-network/README.md)
 - [Kubernetes add-ons](./nix/kubernetes-addons/README.md)
