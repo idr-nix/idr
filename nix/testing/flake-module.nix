@@ -52,6 +52,9 @@ in {
       ../weaviate/checks/service.nix
     ]
     ++ lib.concatMap (directory: top.idr-lib.importModules directory top) [
+      ../cilium/checks
+      ../containerd-images/checks
+      ../containerd/checks
       ../goose/checks
       ../glitchtip/checks
       ../forgejo/checks
@@ -66,6 +69,7 @@ in {
       ../idr/roles/checks
       ../idr/search/checks
       ../idr/sops/checks
+      ../kubelet/checks
       ../kumomta/checks
       ../nginx/checks
       ../secrets/checks

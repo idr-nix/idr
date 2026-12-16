@@ -1,0 +1,48 @@
+cabal-version:      3.0
+name:               idr-containerd-roots
+version:            0.1.0.0
+build-type:         Custom
+license:            MIT
+synopsis:           Keep the Nix closures of surviving containerd shims
+extra-source-files: src/*.agda
+
+custom-setup
+  setup-depends:
+    , base
+    , idr-agda-setup
+
+executable idr-containerd-roots
+  default-language: GHC2021
+  ghc-options:      -Wall -Werror=incomplete-patterns -rtsopts=none
+  hs-source-dirs:   app
+  main-is:          Main.hs
+  autogen-modules:
+    MAlonzo.Code.ForeignPolicy
+    MAlonzo.Code.Policy
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Builtin.Maybe
+    MAlonzo.Code.Agda.Builtin.String
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.RTE
+
+  other-modules:
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Builtin.Maybe
+    MAlonzo.Code.Agda.Builtin.String
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.ForeignPolicy
+    MAlonzo.Code.Policy
+    MAlonzo.RTE
+
+  build-depends:
+    , base        >=4.18 && <5
+    , bytestring
+    , containers
+    , directory
+    , filelock
+    , filepath
+    , process
+    , text
+    , unix

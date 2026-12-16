@@ -57,11 +57,16 @@
   network = unit: let
     placement = key: let
       peer = config.systemd.services.${lib.removeSuffix ".service" key} or {};
-    in {
-      inherit key;
-      enabled = peer.enable or false;
       path = peer.serviceConfig.NetworkNamespacePath or null;
-      private = peer.serviceConfig.PrivateNetwork or false;
+    in {
+      inherit key path;
+      enabled = peer.enable or false;
+      # An explicit path takes precedence over PrivateNetwork. Toggling
+      # the flag alone then leaves surviving processes in the same network.
+      private =
+        if lib.isString path && lib.hasPrefix "/" path
+        then false
+        else peer.serviceConfig.PrivateNetwork or false;
       joins = lib.filter (s: s != "") (lib.concatMap (lib.splitString " ") (lib.toList (peer.unitConfig.JoinsNamespaceOf or [])));
     };
   in

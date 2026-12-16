@@ -15,30 +15,33 @@
 in rec {
   systemCallFilter = ["@system-service" "~@cpu-emulation" "~@debug" "~@keyring" "~@memlock" "~@obsolete" "~@privileged" "~@setuid"];
 
+  settings =
+    process
+    // {
+      DynamicUser = true;
+      RemoveIPC = true;
+      PrivateTmp = "disconnected";
+      ProtectSystem = "strict";
+      ProtectHome = true;
+      ProtectClock = true;
+      ProtectHostname = true;
+      ProtectKernelLogs = true;
+      ProtectKernelModules = true;
+      ProtectKernelTunables = true;
+      ProtectControlGroups = "strict";
+      ProtectProc = "invisible";
+      UMask = "0077";
+      PrivateDevices = true;
+      RestrictNamespaces = true;
+      SystemCallFilter = systemCallFilter;
+      RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6"];
+      PrivateIPC = true;
+      TemporaryFileSystem = ["/dev/shm:rw,nosuid,nodev,noexec,mode=1777"];
+    };
+
   # For definitions that the module system merges with the service's own.
   defaults = ambientCapabilities:
-    lib.mapAttrs (_: lib.mkDefault) (process
-      // {
-        DynamicUser = true;
-        RemoveIPC = true;
-        PrivateTmp = "disconnected";
-        ProtectSystem = "strict";
-        ProtectHome = true;
-        ProtectClock = true;
-        ProtectHostname = true;
-        ProtectKernelLogs = true;
-        ProtectKernelModules = true;
-        ProtectKernelTunables = true;
-        ProtectControlGroups = "strict";
-        ProtectProc = "invisible";
-        UMask = "0077";
-        PrivateDevices = true;
-        RestrictNamespaces = true;
-        SystemCallFilter = systemCallFilter;
-        RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6"];
-        PrivateIPC = true;
-        TemporaryFileSystem = ["/dev/shm:rw,nosuid,nodev,noexec,mode=1777"];
-      })
+    lib.mapAttrs (_: lib.mkDefault) settings
     // {
       # Start empty, then add application grants before network confinement
       # subtracts capabilities. A plain mkDefault would lose to its mkAfter.

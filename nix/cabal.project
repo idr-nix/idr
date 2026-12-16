@@ -43,3 +43,11 @@ packages:
   goalert/provision
   listmonk/provision
   vaultwarden/client
+  grafana/provisioner
+  cilium/broker
+  containerd/roots
+  pci/program
+
+-- cabal repl, through which HLS loads a package, needs custom setups with Cabal
+-- 3.15 or later. Nix builds them with the Cabal of GHC.
+allow-newer: idr-agda-setup:Cabal

@@ -2175,4 +2175,10 @@ in
       inherit lib;
       inherit (idr-lib) isSecret;
     };
+
+    /**
+    Kubernetes credential types, kubeconfigs, control plane certificates, worker
+    enrollment and controller signer flags.
+    */
+    kubernetes = import ../kubernetes-pki {inherit lib idr-lib;};
   })

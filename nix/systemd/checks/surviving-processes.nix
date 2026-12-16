@@ -13,17 +13,14 @@ top: {lib, ...}: {
           config.Entrypoint = ["${pkgs.busybox}/bin/busybox" "sleep" "86400"];
         };
         active = name: lib.elem name config.system.nixos.tags;
-        runtime = name: net: let
+        # Bare delegated units have no application drain or triggers.
+        bare = name: net: let
           base = "/run/${name}";
-          socket =
-            if name == "meshrt" && active "socket"
-            then "${base}/new.sock"
-            else "${base}/containerd.sock";
           file = (pkgs.formats.toml {}).generate "${name}.toml" {
             version = 3;
             root = "/var/lib/${name}";
             state = "${base}/state";
-            grpc.address = socket;
+            grpc.address = "${base}/containerd.sock";
             ttrpc.address = "${base}/containerd.ttrpc";
             plugins."io.containerd.nri.v1.nri".socket_path = "${base}/nri.sock";
             plugins."io.containerd.cri.v1.images".pinned_images.sandbox = "local.test/probe:v1";
@@ -35,23 +32,25 @@ top: {lib, ...}: {
         in {
           idr.network = net // {confine = false;};
           idr.slice.enable = name == "rootrt" && active "sliced";
-          # Only the mesh instance supplies an application check. The
-          # other two rely on automatic detection of surviving workers.
-          idr.drain = lib.mkIf (name == "meshrt") {
-            triggers = [socket];
-            check = [
-              (pkgs.writers.writeNu "check-sandboxes" ''
-                def main [socket: string] {
-                  if ("/run/accepting" | path exists) { error make {msg: "Close admission"} }
-                  let pods = (^${pkgs.cri-tools}/bin/crictl --config=/dev/null $"--runtime-endpoint=unix://($socket)" pods -q | complete)
-                  if $pods.exit_code != 0 { error make {msg: $pods.stderr} }
-                  if ($pods.stdout | str trim) != "" { error make {msg: "Drain CRI sandboxes"} }
-                }
-              '')
-              socket
-            ];
+          idr.sharedMounts = mounts name;
+          process.argv = ["${pkgs.containerd}/bin/containerd" "--config" (toString file)];
+          systemd.service = {
+            path = [pkgs.containerd pkgs.runc pkgs.iptables];
+            serviceConfig = {
+              User = "root";
+              Type = "notify";
+              Delegate = true;
+              PrivateNetwork = lib.mkIf (name == "rootrt" && active "private") true;
+              KillMode = "process";
+              TasksMax = "infinity";
+              RuntimeDirectory = name;
+              RuntimeDirectoryPreserve = "yes";
+              StateDirectory = name;
+            };
           };
-          idr.sharedMounts."${name}-data" = {
+        };
+        mounts = name: {
+          "${name}-data" = {
             source =
               if active "missing" && name == "meshrt"
               then "/srv/missing"
@@ -70,25 +69,12 @@ top: {lib, ...}: {
               then "receive"
               else "bidirectional";
           };
-          process.argv = ["${pkgs.containerd}/bin/containerd" "--config" (toString file)];
-          systemd.service = {
-            path = [pkgs.containerd pkgs.runc pkgs.iptables];
-            serviceConfig = {
-              User = "root";
-              Type = "notify";
-              Delegate = true;
-              PrivateNetwork = lib.mkIf (name == "rootrt" && active "private") true;
-              KillMode = "process";
-              TasksMax = "infinity";
-              RuntimeDirectory = name;
-              RuntimeDirectoryPreserve = "yes";
-              StateDirectory = name;
-            };
-          };
         };
+        runtime = top.self.modules.service.containerd;
       in {
+        imports = [top.self.modules.nixos.containerd];
         virtualisation.memorySize = lib.mkForce 2304;
-        boot.kernelModules = ["overlay" "br_netfilter"];
+        boot.kernelModules = ["br_netfilter"];
         environment.etc."probe-image.tar.gz".source = image;
         environment.etc."cni/meshrt/01-bridge.conflist".text = builtins.toJSON {
           cniVersion = "1.0.0";
@@ -115,6 +101,15 @@ top: {lib, ...}: {
           ++ ["f /srv/backed/value 0644 root root - red"];
         systemd.mounts = [
           {
+            # Only the runtime should pull in this volume at startup.
+            where = "/var/lib/owner/io.containerd.snapshotter.v1.overlayfs";
+            what =
+              if active "backing"
+              then "replacement-images"
+              else "original-images";
+            type = "tmpfs";
+          }
+          {
             where = "/srv/backed";
             what =
               if active "backing"
@@ -131,17 +126,76 @@ top: {lib, ...}: {
           address = ["192.168.1.2/24"];
         };
         system.services = {
-          hostrt = runtime "hostrt" {placement = "physical";};
-          rootrt = runtime "rootrt" (lib.optionalAttrs (!(active "private")) {placement = "root";});
-          meshrt = lib.mkIf (!(active "remove" || active "retire")) (runtime "meshrt" (
-            if active "move"
-            then {placement = "physical";}
-            else {join = "app";}
-          ));
+          hostrt = bare "hostrt" {placement = "physical";};
+          rootrt = bare "rootrt" (lib.optionalAttrs (!(active "private")) {placement = "root";});
+          meshrt = lib.mkIf (!(active "remove" || active "retire")) {
+            imports = [runtime];
+            systemd.service.serviceConfig.PrivateNetwork = lib.mkIf (active "private") true;
+            idr.network =
+              if active "move"
+              then {placement = "physical";}
+              else {join = "app";};
+            idr.sharedMounts = mounts "meshrt";
+            idr.containerd = {
+              cri.enable = true;
+              metricsPort = 16627;
+              settings.plugins = {
+                "io.containerd.server.v1.grpc".address = lib.mkIf (active "socket") "/run/meshrt/new.sock";
+                "io.containerd.cri.v1.runtime" = {
+                  netns_mounts_under_state_dir = lib.mkIf (active "move") false;
+                  containerd = {
+                    default_runtime_name = lib.mkIf (active "handler") "alternate";
+                    runtimes.alternate = {
+                      runtime_type = "io.containerd.runc.v2";
+                      options = {
+                        SystemdCgroup = true;
+                        ConfigPath = meshFixture.secret "psk";
+                      };
+                    };
+                  };
+                };
+                "io.containerd.cri.v1.images" = {
+                  pinned_images.sandbox = "local.test/probe:v1";
+                  registry.configs."local.test".auth = lib.mkIf (!(active "socket")) {
+                    username = "probe";
+                    password = meshFixture.secret "etcd-password-mesh-beta";
+                  };
+                };
+              };
+              admissionCheck = [
+                (pkgs.writers.writeNu "check-admission" ''
+                  def main [--marker: path] {
+                    if ($marker | path exists) { error make {msg: "Close admission"} }
+                  }
+                '')
+                "--marker"
+                "/run/accepting"
+              ];
+            };
+          };
+          owner = {
+            imports = [runtime];
+            idr.mesh.id = "444444444444";
+            idr.containerd.settings = {
+              debug.level = lib.mkIf (active "socket") "debug";
+              disabled_plugins = ["io.containerd.snapshotter.v1.devmapper"];
+              plugins."io.containerd.snapshotter.v1.devmapper" = lib.mkIf (active "socket") {
+                root_path = "/var/lib/unused";
+                pool_name = "unused";
+              };
+            };
+            services.native = {
+              imports = [runtime];
+              idr.network.placement = "root";
+              idr.dataDirs.default.path = "/srv/native";
+              idr.containerd.settings.plugins."io.containerd.shim.v1.manager".socket_dir =
+                lib.mkIf (active "shimdir") "/run/owner-native/other";
+            };
+          };
           app.systemd.service.enable = lib.mkIf (active "retire") false;
         };
         specialisation =
-          lib.genAttrs ["blue" "restart" "move" "remove" "retire" "backing" "private" "sliced" "socket" "missing"] (name: {
+          lib.genAttrs ["blue" "restart" "move" "remove" "retire" "backing" "private" "sliced" "socket" "missing" "shimdir" "handler"] (name: {
             configuration.system.nixos.tags = [name];
           })
           // {
@@ -199,6 +253,11 @@ top: {lib, ...}: {
               return (unit, get(cri(unit, "runp " + spec)), spec)
 
 
+          def pod_ip(pod):
+              unit, sid, _ = pod
+              return json.loads(get(cri(unit, "inspectp " + sid)))["status"]["network"]["ip"]
+
+
           def create(pod, name, propagation=1):
               unit, sid, spec = pod
               path = f"/run/{name}-container.json"
@@ -254,28 +313,82 @@ top: {lib, ...}: {
               get(f"test -S /run/{unit}/nri.sock")
               get(f"ctr -a /run/{unit}/containerd.sock -n k8s.io images import --local /run/image.tar")
           assert len({net(pid(u)) for u in units}) == 3
+          assert "containerd_" in get(f"nsenter -t {pid('meshrt')} -n -- curl -fsS http://127.0.0.1:16627/v1/metrics")
+          get("grep -qFf /run/mesh-test-secrets/etcd-password-mesh-beta /run/meshrt/settings/config.toml")
+          get("journalctl -b -u meshrt.service -o cat > /run/runtime-log")
+          get("grep -qF /run/mesh-test-secrets/psk /run/runtime-log")
+          beta.fail("grep -qFf /run/mesh-test-secrets/psk /run/runtime-log")
+          beta.fail("grep -qFf /run/mesh-test-secrets/etcd-password-mesh-beta /run/runtime-log")
+          beta.fail("runuser -u nobody -- cat /run/meshrt/settings/config.toml")
+
+          with subtest("native clients in independent runtimes, without CRI"):
+              native = ["owner", "owner-native"]
+              for unit in native:
+                  beta.wait_for_unit(unit + ".service")
+                  beta.fail(cri(unit, "version"))
+                  beta.fail(cri(unit, "images"))
+                  ctr = f"ctr -a /run/{unit}/containerd.sock -n jobs"
+                  get(f"{ctr} images import --local /run/image.tar")
+                  get(f"{ctr} run -d --cgroup /jobs/{unit} local.test/probe:v1 same")
+              assert net(pid("owner")) not in {net(pid(u)) for u in units}
+              assert net(pid("owner-native")) == net(pid("rootrt"))
+              get("test -d /srv/native/data/io.containerd.content.v1.content")
+              volume = "/var/lib/owner/io.containerd.snapshotter.v1.overlayfs"
+              assert get(f"findmnt -n -o SOURCE -M {volume}") == "original-images"
+              get(f"test -s {volume}/metadata.db")
+              switch("backing", "Drain tasks in namespace jobs")
+              assert get(f"findmnt -n -o SOURCE -M {volume}") == "original-images"
+              switch("shimdir", "Drain tasks in namespace jobs")
+              before = pid("owner")
+              switch("socket")
+              assert before != pid("owner")
+              beta.fail("test -S /run/meshrt/containerd.sock")
+              get("crictl --config=/dev/null --runtime-endpoint=unix:///run/meshrt/new.sock version")
+              get("test ! -e /run/meshrt/settings/config.toml && test ! -e /run/meshrt/settings/config.json")
+              switch()
+              get("grep -qFf /run/mesh-test-secrets/etcd-password-mesh-beta /run/meshrt/settings/config.toml")
+              for unit in native:
+                  ctr = f"ctr -a /run/{unit}/containerd.sock -n jobs"
+                  assert get(f"{ctr} tasks ls -q") == "same"
+                  get(f"{ctr} tasks exec --exec-id probe same {box} true")
+                  get(f"{ctr} tasks rm -f same")
+                  if unit == "owner-native":
+                      # An explicitly stopped "always" container would restart with the daemon.
+                      get(f"{ctr} containers label same containerd.io/restart.status=running "
+                          "containerd.io/restart.policy=always containerd.io/restart.explicitly-stopped=true")
+                      switch("shimdir", "Disable automatic task restarts")
+                  get(f"{ctr} containers rm same")
+              switch("shimdir")
+              switch()
 
           with subtest("ordinary restarts preserve CRI tasks and propagation"):
               pods = [sandbox(u, u) for u in units]
               tasks = [create(p, p[0]) for p in pods]
+              isolated = sandbox("meshrt", "isolated", False)
+              separate = create(isolated, "isolated")
+              assert net(separate[2]) != net(pid("meshrt"))
+              ip = pod_ip(isolated)
+              get(f"test -f /var/lib/meshrt/cni/networks/probe/{ip}")
+              get(f"nsenter -t {pid('meshrt')} -n -- " + cri("meshrt", f"exec {separate[1]} {box} touch /dev/shm/marker"))
               original = [pid(u) for u in units]
               get("systemctl restart meshrt rootrt hostrt")
               for task, before in zip(tasks, original):
                   assert pid(task[0]) != before and verify(task, "red")
+              assert ip and ip == pod_ip(isolated) and verify(separate, "red")
+              sibling = create(isolated, "sibling")
+              assert net(sibling[2]) == net(separate[2])
+              get(f"nsenter -t {pid('meshrt')} -n -- " + cri("meshrt", f"exec {sibling[1]} {box} test -f /dev/shm/marker"))
               get(f"nsenter -t {pid('meshrt')} -m -- mount -t tmpfs tmpfs /run/meshrt-view/child")
               get(f"touch /proc/{pid('meshrt')}/root/run/meshrt-view/child/marker")
               get(f"test -f /proc/{tasks[0][2]}/root/data/child/marker")
               beta.fail("test -f /srv/red/child/marker")
               get(f"nsenter -t {pid('meshrt')} -m -- umount /run/meshrt-view/child")
               beta.fail(f"test -f /proc/{tasks[0][2]}/root/data/child/marker")
-              isolated = sandbox("meshrt", "isolated", False)
-              separate = create(isolated, "isolated")
-              assert net(separate[2]) != net(pid("meshrt"))
 
           with subtest("reject disruptive switches before any unit stops"):
               stable = [pid(u) for u in units]
               switch()
-              for change in ["blue", "restart", "move", "remove", "retire", "socket"]:
+              for change in ["blue", "restart", "move", "remove", "retire", "socket", "handler"]:
                   switch(change, "Drain CRI sandboxes")
                   assert stable == [pid(u) for u in units]
                   assert all(verify(task, "red") for task in tasks + [separate])
@@ -299,6 +412,7 @@ top: {lib, ...}: {
 
           with subtest("the delegated cgroup protects workers independently of CRI"):
               drain("meshrt")
+              beta.fail(f"test -e /var/lib/meshrt/cni/networks/probe/{ip}")
               switch("backing", "hostrt.service: user error (Drain surviving processes")
               switch("private", "rootrt.service: user error (Drain surviving processes")
               switch("sliced", "rootrt.service: user error (Drain surviving processes")
@@ -339,14 +453,22 @@ top: {lib, ...}: {
               drain("rootrt")
 
           with subtest("a sandbox alone protects the runtime even while the daemon is stopped"):
+              switch("private")
+              assert get("systemctl show -P PrivateNetwork meshrt") == "yes"
               pod = sandbox("meshrt", "empty")
               assert not get(cri("meshrt", "ps -q"))
+              # Only rootrt changes networks. meshrt still joins app by path.
+              switch()
+              assert get("systemctl show -P PrivateNetwork meshrt") == "no"
+              assert net(pid("meshrt")) == net(pid("app"))
               switch("remove", "Drain CRI sandboxes")
               get("systemctl stop meshrt")
               assert pid("meshrt") == "0"
               switch("retire", "Drain surviving processes")
               get("systemctl start meshrt")
               assert json.loads(get(cri("meshrt", "inspectp " + pod[1])))["status"]["state"] == "SANDBOX_READY"
+              get(cri("meshrt", "stopp " + pod[1]))
+              switch("remove", "Drain CRI sandboxes")
               drain("meshrt")
 
           with subtest("drained moves and retirement release resources"):
@@ -354,6 +476,13 @@ top: {lib, ...}: {
               task = create(sandbox("meshrt", "moved"), "moved")
               assert net(task[2]) == net(pid("hostrt"))
               assert verify(task, "red")
+              # In this placement CRI uses the conventional /var/run/netns.
+              isolated = sandbox("meshrt", "conventional", False)
+              separate = create(isolated, "conventional")
+              ip = pod_ip(isolated)
+              get("systemctl restart meshrt")
+              assert ip and ip == pod_ip(isolated) and verify(separate, "red")
+              assert net(create(isolated, "joined")[2]) == net(separate[2])
               drain("meshrt")
               switch("restart")
               task = create(sandbox("meshrt", "returned"), "returned")
