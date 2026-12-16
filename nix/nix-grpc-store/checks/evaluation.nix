@@ -894,6 +894,40 @@ top: {lib, ...}: {
           };
         }
       ];
+      "nixd-tools-clients" = [
+        {
+          system.services.tools = nixDaemon "333333333333" {};
+          system.services.tools-clients = nixDaemon "444444444444" {};
+        }
+      ];
+      "Nix daemon build ID slot 55 for builder-2, builder-7" = [
+        {
+          system.services.builder-2 = nixDaemon "aaaaaaaaaaa2" {};
+          system.services.builder-7 = nixDaemon "aaaaaaaaaaa7" {};
+        }
+      ];
+      "Nix daemon build ID slot 150" = [
+        {system.services.d = nixDaemon "999999999999" {idr.nix-daemon.idSlot = 150;};}
+      ];
+      "Nix daemon build ID slot 37" = [
+        {
+          idr.nix-daemon.buildSlots = 512;
+          system.services.d = nixDaemon "999999999999" {idr.nix-daemon.idSlot = 37;};
+        }
+      ];
+      "must be at least max-jobs (9) of d" = [
+        {
+          idr.nix-daemon.buildSlots = 8;
+          system.services.d = nixDaemon "999999999999" {idr.nix-daemon.settings.max-jobs = 9;};
+        }
+      ];
+      "must be at least max-jobs (16) of d" = [
+        {
+          idr.nix-daemon.buildSlots = 8;
+          nix.settings.max-jobs = 16;
+          system.services.d = nixDaemon "999999999999" {};
+        }
+      ];
       "share a root" = [
         {
           system.services = lib.genAttrs ["d" "e"] (name:
@@ -1151,6 +1185,23 @@ top: {lib, ...}: {
         long = "a-much-longer-service-name-for-builds";
         two = daemonsOf ["ci" "reads"] [];
         three = daemonsOf ["ci" "reads" long] [];
+        old = daemonsOf ["builder-7"] [];
+        resolved = daemonsOf ["builder-2" "builder-7"] [{system.services.builder-2.idr.nix-daemon.idSlot = 0;}];
+        retired = daemonsOf ["builder-2"] [{system.services.builder-2.idr.nix-daemon.idSlot = 0;}];
+        large = daemonsOf ["ci" "reads"] [
+          {
+            idr.nix-daemon.buildSlots = 512;
+            system.services.ci.idr.nix-daemon.idSlot = 0;
+            system.services.reads.idr.nix-daemon.idSlot = 36;
+          }
+        ];
+        small = daemonsOf ["ci"] [
+          {
+            nix.settings.max-jobs = 16;
+            idr.nix-daemon.buildSlots = 8;
+            system.services.ci.idr.nix-daemon.settings.max-jobs = 8;
+          }
+        ];
         moved = daemonsOf ["ci" "reads"] [
           {
             nix.settings = {
@@ -1161,22 +1212,40 @@ top: {lib, ...}: {
         ];
         rooted = daemonsOf ["ci"] [{system.services.ci.idr.nix-daemon.root = "/srv/builds";}];
         conflicting = daemonsOf ["ci"] [{system.services.ci.idr.nix-daemon.settings.build-dir = lib.mkMerge ["/a" "/b"];}];
-        range = config: name: lib.head config.users.users.${config.system.services.${name}.idr.nix-daemon.user}.subUidRanges;
+        account = config: name: config.users.users.${config.system.services.${name}.idr.nix-daemon.user};
+        range = config: name: lib.head (account config name).subUidRanges;
+        ids = config: name: {inherit (account config name) subUidRanges subGidRanges;};
         ranges = config: names: map (range config) names;
         within = base: rs: lib.all (r: r.startUid >= base && r.startUid + r.count <= 2147352576) rs;
-        disjoint = rs: lib.all (a: lib.all (b: a == b || a.startUid + a.count <= b.startUid || b.startUid + b.count <= a.startUid) rs) rs;
+        disjoint = rs: lib.allUnique rs && lib.all (a: lib.all (b: a == b || a.startUid + a.count <= b.startUid || b.startUid + b.count <= a.startUid) rs) rs;
         named = three.system.services.${long}.idr.nix-daemon;
         unitOf = config: config.systemd.services.ci.serviceConfig;
       in
         lib.assertMsg (
           failing two
           ++ failing three
+          ++ failing resolved
+          ++ failing large
+          ++ failing small
           ++ failing moved
           ++ failing rooted
           == []
+          && two.idr.nix-daemon.buildSlots == 128
+          && two.system.preSwitchChecks ? idr-nix-build-slots
+          && !(small.system.preSwitchChecks ? idr-nix-build-slots)
+          && (range small "ci").count == 8 * 65536
+          && (range large "ci").startUid == 832 * 1024 * 1024 + 128 * 65536
+          && (range large "reads").startUid == (range large "ci").startUid + 36 * 512 * 65536
+          && lib.all (r: r.count == 512 * 65536) (ranges large ["ci" "reads"])
+          && (lib.head (account large "ci").subGidRanges).count == 512 * 65536
+          && lib.hasInfix "id-count = 33554432\n" large.system.services.ci.configData."nix.conf".text
+          && lib.elem "33554432" large.system.services.ci.process.argv
           && within (832 * 1024 * 1024 + 128 * 65536) (ranges three ["ci" "reads" long])
           && disjoint (ranges three ["ci" "reads" long])
           && ranges two ["ci" "reads"] == ranges three ["ci" "reads"]
+          && disjoint (ranges resolved ["builder-2" "builder-7"])
+          && ids old "builder-7" == ids resolved "builder-7"
+          && ids resolved "builder-2" == ids retired "builder-2"
           && within (1000000000 + 65536) (ranges moved ["ci" "reads"])
           && lib.all (r: r.count == 65536) (ranges moved ["ci" "reads"])
           && disjoint (ranges moved ["ci" "reads"])

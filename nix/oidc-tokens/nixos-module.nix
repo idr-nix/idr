@@ -10,6 +10,7 @@ top: {
   ...
 }: let
   inherit (lib) mkOption types;
+  hardening = import ../systemd/hardening.nix lib;
   cfg = config.idr.oidc-tokens;
   shared = import ./token.nix {inherit top lib;};
   part = shared.parts null;
@@ -72,7 +73,7 @@ in {
 
   config = lib.mkMerge [
     (lib.optionalAttrs (options ? idr.telemetry) (let
-      followers = entry: ["${entry.part.renewed}.path" "${entry.part.renewed}.service"];
+      followers = entry: ["${entry.part.publication}.service" "${entry.part.renewed}.path" "${entry.part.renewed}.service"];
     in {
       idr.telemetry = {
         sources.idr-oidc-tokens = lib.mkIf (cfg != {}) {
@@ -102,16 +103,10 @@ in {
       assertions = shared.assertions cfg;
 
       idr.secrets = shared.secrets null cfg;
-      # Only the token's unit writes the directory, not the files' readers,
-      # who pass through it to the files that their group reads.
+      idr.secrets-local-files = lib.concatMap (entry: lib.mapAttrsToList (_: file: file.path) entry.token.files) withFiles;
+      # The publication unit owns the directory instead of tmpfiles.
       systemd.tmpfiles.settings.idr-secrets = lib.listToAttrs (map (entry:
-        lib.nameValuePair entry.part.directory (lib.mkForce {
-          d = {
-            mode = "0771";
-            user = "root";
-            group = entry.part.writer;
-          };
-        }))
+        lib.nameValuePair entry.part.directory (lib.mkForce {}))
       withFiles);
       idr.secrets-used = lib.mapAttrsToList (_: token: token.clientSecret) confidential ++ lib.mapAttrsToList (_: token: token.proxy) proxied;
       idr.secrets-restarts =
@@ -125,11 +120,19 @@ in {
           target = token.proxy.restartTarget;
         })
         proxied;
-      users.groups = lib.listToAttrs (lib.concatMap (entry: [
-          (lib.nameValuePair entry.part.group {})
-          (lib.nameValuePair entry.part.writer {})
+      idr.privateGroups =
+        lib.concatMap (entry: let
+          group = name: role: {
+            inherit name;
+            owner = "${role} of ${entry.part.unit}";
+            # A device login keeps a refresh token across boots.
+            migrateOnBoot = config.idr.migrateSecretGroupsOnBoot && entry.token.grant != "device_code";
+          };
+        in [
+          (group entry.part.group "readers")
+          (group entry.part.writer "writer")
         ])
-        tokens);
+        tokens;
 
       systemd.services =
         lib.concatMapAttrs (name: token: let
@@ -145,12 +148,32 @@ in {
           ${(part name).unit} =
             unit
             // {
+              serviceConfig = hardening.network unit.serviceConfig;
               wantedBy = ["multi-user.target"];
               wants = ["network-online.target"] ++ unit.wants;
               after = ["network-online.target"] ++ unit.after;
             };
         })
         cfg
+        # A token survives a restart of its writer, even if the issuer is down.
+        # Removing the declaration stops this unit and retires the whole directory.
+        // lib.listToAttrs (map (entry:
+          lib.nameValuePair entry.part.publication {
+            description = "Publish files of ${entry.part.unit}";
+            stopIfChanged = false;
+            serviceConfig = hardening.service {
+              Type = "oneshot";
+              RemainAfterExit = true;
+              DynamicUser = false;
+              Group = entry.part.writer;
+              RuntimeDirectory = entry.part.unit;
+              RuntimeDirectoryMode = "0770";
+              RuntimeDirectoryPreserve = "restart";
+              # A recycled writer UID must not grant access to an older file.
+              ExecStart = "${pkgs.acl}/bin/setfacl -m g:${entry.part.group}:--x ${entry.part.directory}";
+            };
+          })
+        withFiles)
         # Root tells the files' followers of each token: it restarts the
         # services listed for the files that began to start before them, as
         # a deployment does for the secrets that it changes, and reloads the

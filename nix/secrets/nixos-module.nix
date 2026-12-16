@@ -76,13 +76,6 @@ top: moduleArgs @ {
           source.secrets;
       }
     );
-  privateGroups = lib.concatMapAttrs (name: secret:
-    lib.optionalAttrs (secret.group == null) {
-      ${groupOf name} = {};
-    })
-  sources;
-  # Groups of their own that several sources would share.
-  sharedGroups = lib.filterAttrs (_: names: lib.length names > 1) (lib.groupBy groupOf (lib.attrNames (lib.filterAttrs (_: source: source.group == null) sources)));
   reference = top.idr-lib.secretAt;
   # The sources to provide: of the secrets declared, of those that modules
   # use, and of the inputs of generated ones. A secret that only names a
@@ -119,6 +112,7 @@ top: moduleArgs @ {
     );
   conflicting = lib.attrNames (lib.filterAttrs (_: same: lib.length (lib.unique (map fingerprint same)) > 1) (lib.groupBy (source: source.identity) (map (entry: entry.value) flattened)));
   sopsSources = lib.filterAttrs (_: isSopsSecret) sources;
+  privateSources = lib.filterAttrs (_: source: source.group == null) sources;
   # The script that generates a secret from its inputs.
   generator = template: let
     vars = lib.mapAttrsToList (name: secret: "\$${name}") template.secrets;
@@ -147,28 +141,13 @@ top: moduleArgs @ {
 in {
   key = toString ./nixos-module.nix;
 
-  imports = [(lib.modules.importApply ./services.nix top)];
+  imports = [
+    ../private-groups/nixos-module.nix
+    (lib.modules.importApply ./services.nix top)
+  ];
 
   options.idr = {
-    secretGroupRange = lib.mkOption {
-      description = "Inclusive GID range for new private secret groups with the NixOS users activation script.";
-      type = lib.types.submodule {
-        options = {
-          from = lib.mkOption {
-            type = lib.types.ints.between 1 65533;
-            description = "Lowest group ID in the pool.";
-          };
-          to = lib.mkOption {
-            type = lib.types.ints.between 1 65533;
-            description = "Highest group ID in the pool.";
-          };
-        };
-      };
-      default = {
-        from = 55000;
-        to = 59999;
-      };
-    };
+    migrateSecretGroupsOnBoot = lib.mkEnableOption "moving active private groups of runtime secrets from GIDs 400–999 to idr.privateIdRange at boot";
     secrets = lib.mkOption {
       description = ''
         Secrets by name, each declared by how it is derived from SOPS or exec scripts, and read
@@ -197,6 +176,18 @@ in {
           };
         }
       '';
+    };
+    secrets-local-files = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [];
+      internal = true;
+      description = "Secret files published only on this machine. Containers cannot inherit them or generators that need them.";
+    };
+    secrets-sops-groups = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = {};
+      internal = true;
+      description = "Private groups by SOPS source name, including those inherited from a container's host.";
     };
     secrets-used = lib.mkOption {
       description = ''
@@ -294,13 +285,26 @@ in {
       };
     })
     {
+      # Containers also install SOPS inputs of host-only services. Merge by
+      # source so an input declared in both places has just one owner.
+      idr.secrets-sops-groups = lib.mapAttrs (name: _: groupOf name) (builtins.intersectAttrs sopsSources privateSources);
+      idr.privateGroups =
+        lib.mapAttrsToList (name: group: {
+          name = group;
+          owner = "SOPS secret ${name}";
+          migrateOnBoot = config.idr.migrateSecretGroupsOnBoot;
+        })
+        config.idr.secrets-sops-groups
+        ++ lib.mapAttrsToList (name: source: {
+          name = groupOf name;
+          owner = "secret ${name}";
+          # Files kept by an application can outlive the machine's root.
+          migrateOnBoot = config.idr.migrateSecretGroupsOnBoot && !isFileSource source;
+        }) (removeAttrs privateSources (lib.attrNames sopsSources));
+
       systemd.tmpfiles.rules = lib.optional (sources == {}) "R /run/idr-secrets - - - -";
 
       assertions = lib.optionals (sources != {}) [
-        {
-          assertion = config.idr.secretGroupRange.from <= config.idr.secretGroupRange.to;
-          message = "idr.secretGroupRange.from must not exceed idr.secretGroupRange.to.";
-        }
         {
           assertion = options ? sops;
           message = "sops module must be imported.";
@@ -321,10 +325,6 @@ in {
           message = "idr.secrets: inputs are environment variables, so their names must be letters, digits and _, not starting with a digit, and neither out nor BASH...: ${lib.concatStringsSep ", " invalidInputs}";
         }
         {
-          assertion = sharedGroups == {};
-          message = "idr.secrets: these sources would share a group, so rename one of each: ${lib.concatStringsSep "; " (lib.mapAttrsToList (group: names: "${lib.concatStringsSep ", " names} (${group})") sharedGroups)}";
-        }
-        {
           assertion = misplacedPaths == [];
           message = "idr.secrets: without sopsFile, path names a file of its own, which takes no exec, template or secrets: ${lib.concatStringsSep ", " misplacedPaths}";
         }
@@ -340,21 +340,6 @@ in {
     }
 
     (lib.mkIf (sources != {}) (lib.optionalAttrs (options ? sops) {
-      users.groups = privateGroups // {keys = {};};
-
-      system.activationScripts.users.text =
-        lib.mkIf
-        (!config.systemd.sysusers.enable && !config.services.userborn.enable && privateGroups != {})
-        (lib.mkBefore (let
-          manifest = pkgs.writeText "secret-groups.json" (builtins.toJSON {
-            inherit (config.idr.secretGroupRange) from to;
-            names = lib.filter (name: config.users.groups.${name}.gid == null) (lib.attrNames privateGroups);
-            reserved = lib.filter (gid: gid != null) (map (group: group.gid) (lib.attrValues config.users.groups));
-          });
-        in ''
-          ${pkgs.nushell}/bin/nu -n --no-std-lib --no-history ${./allocate-groups.nu} ${manifest} || exit 1
-        ''));
-
       # A kept file gets its group at boot and at each deployment, and the
       # application can create it in a directory of the group. A directory
       # that exists keeps its owner and mode. Below one that an unprivileged

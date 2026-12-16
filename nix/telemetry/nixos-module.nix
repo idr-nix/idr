@@ -162,6 +162,7 @@ in {
   key = toString ./nixos-module.nix;
 
   imports = [
+    ../private-groups/nixos-module.nix
     (lib.modules.importApply ./legs.nix {inherit plan;})
     (lib.modules.importApply ./files.nix {inherit plan;})
     (lib.modules.importApply ./logs.nix {inherit plan;})

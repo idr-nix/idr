@@ -208,6 +208,9 @@ containers.example.bindMounts."/var/lib/my-app" = {
 Set the data directory's ownership for the application's user and group.
 
 Containers inherit the host's SOPS secrets and `idr.secrets` definitions.
+The host's [OIDC token files](../oidc-tokens/README.md), their aliases
+and secrets generated from them stay on the host. Declare a token in
+the container if it needs one.
 The host's private SSH keys from `sops.age.sshKeyPaths` are mounted read-only into
 each container to decrypt those secrets. See [runtime secrets](../secrets/README.md)
 for configuration.

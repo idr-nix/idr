@@ -11,7 +11,12 @@
   manifest = pkgs.writeText "idr-telemetry-files.json" (builtins.toJSON plan.files);
 in {
   config = lib.mkIf plan.collecting {
-    users.groups.idr-telemetry = {};
+    idr.privateGroups = [
+      {
+        name = "idr-telemetry";
+        owner = "telemetry collector";
+      }
+    ];
 
     systemd.services.idr-telemetry-files = lib.mkIf (plan.files != {}) {
       description = "Copy metrics files for the telemetry collector";

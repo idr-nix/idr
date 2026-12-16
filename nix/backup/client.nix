@@ -17,6 +17,8 @@ top: {
     }
   '';
 in {
+  imports = [../private-groups/nixos-module.nix];
+
   options.idr.backup.client = {
     enable = lib.mkOption {
       type = lib.types.bool;
@@ -34,7 +36,13 @@ in {
 
   config = lib.mkIf cfg.enable (lib.mkMerge [
     {
-      users.groups.${user} = {};
+      idr.privateGroups = [
+        {
+          name = user;
+          inherit user;
+          owner = "backup client";
+        }
+      ];
       users.users.${user} = {
         isSystemUser = true;
         group = user;

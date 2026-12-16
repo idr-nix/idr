@@ -31,6 +31,8 @@
     then openssh.package
     else pkgs.buildPackages.openssh;
 in {
+  imports = [../private-groups/nixos-module.nix];
+
   options.idr.microvmGuest.deployment = {
     enable = lib.mkOption {
       type = lib.types.bool;
@@ -76,12 +78,16 @@ in {
       };
 
       # Management SSH must also work when the ordinary network daemon is disabled.
-      users.users.sshd = {
+      users.users.sshd = lib.mkIf (!openssh.enable) {
         isSystemUser = true;
         group = "sshd";
         description = "SSH privilege separation user";
       };
-      users.groups.sshd = {};
+      idr.privateGroups = lib.optional (!openssh.enable) {
+        name = "sshd";
+        user = "sshd";
+        owner = "MicroVM management SSH";
+      };
       security.pam.services.idr-microvm-deployment = {
         startSession = true;
         unixAuth = false;

@@ -246,6 +246,7 @@ top: {lib, ...}: {
             assert machine.succeed("cat /var/lib/reader/pre /var/lib/reader/post") == "redred"
             assert machine.succeed(f"readlink /proc/{pid('cwd')}/cwd").strip() == "/run/cwd/work"
             machine.succeed("test $(stat -c %a /srv/managed/data) = 660")
+            assert 55000 <= int(machine.succeed("stat -c %g /srv/managed/data")) <= 59999
             machine.fail("test -e /run/cache/value")
             machine.fail("getfacl -cp /srv/managed | grep nobody")
             assert value("storage", "volume") == "mounted"

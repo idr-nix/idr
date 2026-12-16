@@ -103,16 +103,28 @@ idr.secrets.site-cert = {
 };
 ```
 
-With the default NixOS users activation script, each new private secret
-group gets a free GID from 55000–59999. To reserve a different range on
-a machine, set both bounds:
+### Private groups
+
+New secret groups and the reader and writer groups of
+[OIDC tokens](../oidc-tokens/README.md) use the machine's
+[private group range](../private-groups/README.md).
+
+To free system GIDs on an existing machine, first check that persistent
+files and ACLs do not depend on its runtime secret groups. Other groups
+can receive the old numbers after migration. Enable this on the machine
+and reboot when convenient.
 
 ```nix
-idr.secretGroupRange = { from = 54000; to = 54999; };
+{
+  idr.migrateSecretGroupsOnBoot = true;
+}
 ```
 
-Existing groups keep their IDs. Preserve `/var/lib/nixos` across boots
-so a removed group keeps its ID for a rollback. The IDR preset does this.
+A running system keeps its assignments. The next boot gives new GIDs to the
+groups in 400–999 of active SOPS secrets, generated secrets and OIDC tokens
+with client credentials. Explicit GIDs, groups for files kept by
+applications, device login groups and retired reservations stay in place.
+The setting can remain enabled. Disabling it keeps the new assignments.
 
 ### Use a secret
 

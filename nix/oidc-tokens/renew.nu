@@ -7,6 +7,8 @@ def main [settings: path] {
   let file = $env.CREDENTIALS_DIRECTORY? | default "" | path join client-secret
   let secret = if ($file | path exists) { open --raw $file | str trim }
   let renewed = $token.directory | path join .renewed
+  # Also while the issuer gives no token.
+  retire $token
   # A restart, as for a changed client secret, is ready at once while the
   # files keep an unexpired token of these settings. With resume, that token
   # stays until its renewal is due. Without, the unit gets a new one at once.
@@ -70,12 +72,25 @@ def pause [seconds: int] {
   while (sys host).uptime < $due { sleep ([10sec ($due - (sys host).uptime)] | math min) }
 }
 
+# Removes the files that left the settings. The directory holds nothing else
+# but the hidden record of the renewal.
+def retire [token: record] {
+  if $token.files == [] { return }
+  let names = $token.files | get name
+  for file in (ls --short-names $token.directory | where type == file and name not-in $names) {
+    rm --force ($token.directory | path join $file.name)
+  }
+}
+
 # The record of the token that the files hold, if it has these settings and
-# has not expired.
+# has not expired. A file that left the settings does not count.
 def kept [token: record, renewed: path] {
+  if $token.files == [] or ($token.files | any {|file| not ($token.directory | path join $file.name | path exists) }) { return }
   try {
     let record = open --raw $renewed | from json
-    if $record.version == 1 and $record.settings == $token and $record.expires_at > (date now | into int) // 1_000_000_000 { $record }
+    let files = $record.settings.files | where name in ($token.files | get name)
+    let settings = $record.settings | update files $files
+    if $record.version == 1 and $settings == $token and $record.expires_at > (date now | into int) // 1_000_000_000 { $record }
   } catch { null }
 }
 

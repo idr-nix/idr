@@ -55,6 +55,14 @@ in {
   imports = [top.self.modules.service.preset (lib.modules.importApply ./client-options.nix top)];
 
   options.idr.ceph-nfs = {
+    user = mkOption {
+      type = types.nonEmptyStr;
+      description = "Local system user that runs Ganesha and owns its recovery directory.";
+    };
+    group = mkOption {
+      type = types.nonEmptyStr;
+      description = "Local group under which Ganesha runs.";
+    };
     client = mkOption {
       type = types.str;
       example = "nfs-a";
@@ -121,16 +129,26 @@ in {
 
     process.argv = [node "await" client.static client.conf (lib.getExe' cfg.package "ganesha.nfsd") "-F" "-x" "-L" "STDERR" "-f" "${directory}/ganesha.conf" "-p" "/run/${state}/ganesha.pid"];
 
-    # Ganesha changes credentials to serve requests as the NFS client.
-    idr.preset.enable = lib.mkOverride 900 false;
     systemd.service = {
       description = "NFS server of ${unit} for Ceph";
       # Ganesha reads its configuration when it starts.
       restartTriggers = [config.configData."ganesha.conf".text client.generation];
       serviceConfig = {
-        # Ganesha serves each request with the caller's user and groups.
+        # The recovery directory can itself be a mount. DynamicUser would
+        # try to rename it into /var/lib/private on upgrade.
+        DynamicUser = false;
+        User = cfg.user;
+        Group = cfg.group;
+        # The Ceph FSAL passes client credentials directly to libcephfs.
+        # PR_SET_IO_FLUSHER needs CAP_SYS_RESOURCE in the host user namespace
+        # to prevent deadlocks on local mounts. Ganesha then calls capset.
+        AmbientCapabilities = ["CAP_SYS_RESOURCE"];
+        SystemCallFilter = (import ../systemd/service-syscalls.nix) ++ ["capset"];
+        # Ganesha clears its umask at startup.
         StateDirectory = state;
+        StateDirectoryMode = "0700";
         RuntimeDirectory = state;
+        RuntimeDirectoryMode = "0700";
         # Ganesha reads its exports when it starts, and keeps none that the
         # cluster does not serve it then.
         ExecStartPre = [(lib.escapeShellArgs ([node "ready" client.conf client.entity] ++ exported))];

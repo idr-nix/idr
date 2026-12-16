@@ -274,6 +274,11 @@ top: {lib, ...}: {
         };
         nodes.gamma = {
           imports = [(meshMachine "gamma") (node "farm-builds")];
+          specialisation.reassign.configuration.system.services.farm-builds.idr.nix-daemon.idSlot = 0;
+          specialisation.undersized.configuration = {
+            idr.nix-daemon.buildSlots = 1;
+            system.services.farm-builds.idr.nix-daemon.settings.max-jobs = "auto";
+          };
           # Room for the builder's default minFree on the daemon's root, in a
           # sparse image.
           virtualisation.diskSize = 16 * 1024;
@@ -462,12 +467,34 @@ top: {lib, ...}: {
 
             with subtest("a fixed-output build of gamma's nix-daemon downloads through the forward proxy"):
                 gamma.wait_until_succeeds(nix("store", "info", "--store", q(BUILDS)), timeout=120)
+                assert 55000 <= int(gamma.succeed(f"stat -c %u {BUILDS_ROOT}/nix/store")) <= 59999
+                store_gid, client_gid = map(int, gamma.succeed(f"stat -c %g {BUILDS_ROOT}/nix/store /run/nix-daemons/farm-builds/socket").split())
+                assert store_gid != client_gid and all(55000 <= g <= 59999 for g in [store_gid, client_gid])
                 expression = 'import <nix/fetchurl.nix> {url = "http://files.example.test/fixed"; sha256 = "${builtins.hashString "sha256" fixedText}";}'
                 path = gamma.succeed(nix("build", "--store", q(BUILDS), "--impure", "--expr", q(expression), "--no-link", "--print-out-paths")).strip()
                 assert has(gamma, path)
                 gamma.succeed(f"grep -q 'fixed output' {BUILDS_ROOT}{path}")
                 # The builds' coreutils, which that store lacks.
                 gamma.succeed(nix("copy", "--no-check-sigs", "--to", q(BUILDS), "${nodes.gamma.nixpkgs.pkgs.coreutils}"))
+
+            with subtest("auto needs enough build IDs for the target's CPUs"):
+                original_pid = gamma.succeed("systemctl show -P MainPID farm-builds")
+                refused(gamma, "/run/booted-system/specialisation/undersized/bin/switch-to-configuration test",
+                        "max-jobs = auto", "idr.nix-daemon.buildSlots")
+                assert gamma.succeed("systemctl show -P MainPID farm-builds") == original_pid
+
+            with subtest("a build survives a daemon restart and blocks reassignment of its IDs"):
+                ranges = "grep '^nixd-farm-builds:' /etc/subuid /etc/subgid"
+                original = gamma.succeed(ranges)
+                spawn(gamma, "held", nix("build", "--store", q(BUILDS), "--impure", "-f", DERIVATIONS,
+                                         "--argstr name held --arg sleep 12 --no-link --print-out-paths"))
+                gamma.wait_until_succeeds("pgrep -f '[e]cho held '", timeout=30)
+                gamma.succeed("systemctl restart farm-builds.service")
+                refused(gamma, "/run/booted-system/specialisation/reassign/bin/switch-to-configuration test",
+                        "Drain surviving processes", "farm-builds.service")
+                assert gamma.succeed(ranges) == original
+                status, output = spawned(gamma, "held")
+                assert status == 0 and has(gamma, output.strip().splitlines()[-1]), output
 
             with subtest("a node that joins is found without changing the balancer"):
                 gamma.succeed("systemctl start node.service")
@@ -558,13 +585,18 @@ top: {lib, ...}: {
 
             with subtest("the other node takes over when the scheduler stops"):
                 old_address = mesh_address(beta)
-                beta.succeed("systemctl stop node.service", "rm /var/lib/idr-mesh-agent/node/instance-id")
+                beta.succeed("systemctl stop node.service")
                 gamma.wait_until_succeeds("nix-grpc-store-ops status node | jq -e '.[0].scheduler == \"serving\"'", timeout=90)
                 gamma.succeed("journalctl -u node | grep -q scheduler_take_over")
                 out = build(delta, dev, "--argstr name after-failover --argstr salt farm")
                 assert has(gamma, out)
                 published(out)
-                beta.succeed("systemctl start node.service")
+                # Stopping the worker leaves its mesh registration alive.
+                # Release it before changing the saved address identity.
+                beta.succeed("systemctl stop idr-mesh-netns@node.service")
+                beta.wait_until_fails("test -e /run/idr-mesh-agent/registered/node", timeout=30)
+                beta.succeed("test -s ${nodes.beta.system.services.node.idr.oidc-tokens.niks3.files.token.path}",
+                             "rm /var/lib/idr-mesh-agent/node/instance-id", "systemctl start node.service")
                 beta.wait_until_succeeds("test -e /run/idr-mesh-agent/registered/node", timeout=120)
                 builders(2)
                 assert worker_name(beta) == original

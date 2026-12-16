@@ -330,7 +330,12 @@ in {
           };
         })
       issuing;
-      users.groups = lib.mapAttrs' (name: _: lib.nameValuePair (tlsGroup name) {}) issuing;
+      idr.privateGroups =
+        lib.mapAttrsToList (name: _: {
+          name = tlsGroup name;
+          owner = "etcd TLS of ${name}";
+        })
+        issuing;
       # Members reach their served files below it.
       systemd.tmpfiles.rules = lib.mkIf (issuing != {}) ["d /var/lib/idr-etcd-tls 0755 root root -"];
     })

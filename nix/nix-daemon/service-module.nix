@@ -52,6 +52,7 @@ top: {
       package = pkgs.nix;
       settings = {};
       nixConf = null;
+      defaultSlot = 0;
       firstId = 0;
       idCount = 1;
     };
@@ -222,6 +223,16 @@ in {
       description = "What the machine's module gives the daemon: its Nix, settings and nix.conf, and the daemon's IDs.";
     };
 
+    idSlot = mkOption {
+      type = types.ints.unsigned;
+      default = machine.defaultSlot;
+      defaultText = lib.literalMD "a slot derived from the service's unit name";
+      description = ''
+        Zero-based index of the daemon's subordinate UID and GID range
+        after the host's Nix build IDs. The machine's
+        `idr.nix-daemon.buildSlots` sets the size of each range.
+      '';
+    };
     user = mkOption {
       type = types.str;
       readOnly = true;
@@ -314,6 +325,8 @@ in {
       idr.secrets-used = lib.optional (cfg.netrcFile != null) cfg.netrcFile;
 
       configData."nix.conf".text = nixConf;
+
+      idr.drain.triggers = [(toString machine.firstId) (toString machine.idCount)];
 
       process.argv = [
         "${package}/libexec/nix-nswrapper"

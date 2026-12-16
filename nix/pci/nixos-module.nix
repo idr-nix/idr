@@ -152,6 +152,7 @@ top: {
   };
 in {
   key = toString ./nixos-module.nix;
+  imports = [../private-groups/nixos-module.nix];
   options = import ./options.nix {inherit lib;};
   config = lib.mkMerge [
     {
@@ -205,7 +206,10 @@ in {
     }
     (lib.mkIf (devices != {}) {
       environment.etc."idr-pci.json".source = inventory;
-      users.groups = lib.mapAttrs' (_: d: lib.nameValuePair d.gid {}) (lib.filterAttrs (_: d: d.driver == "VFIO" || d.managePermissions) plan);
+      idr.privateGroups = lib.mapAttrsToList (key: d: {
+        name = d.gid;
+        owner = "PCI device ${key}";
+      }) (lib.filterAttrs (_: d: d.driver == "VFIO" || d.managePermissions) plan);
       boot.kernelModules = lib.optionals vfio ["vfio" "vfio_iommu_type1" "vfio_pci"];
       boot.kernelParams = lib.optionals (vfio && pkgs.stdenv.hostPlatform.isx86) ["intel_iommu=on" "amd_iommu=on" "iommu=pt"];
       boot.initrd.availableKernelModules = lib.optionals vfio ["vfio" "vfio_iommu_type1" "vfio_pci"];

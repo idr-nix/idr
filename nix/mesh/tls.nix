@@ -71,7 +71,12 @@ in {
         message = "idr.mesh.tls.onRenew of ${name} is reload, but its unit has no reload command: give it one, or set onRenew to restart, or to none for a program that follows its certificate files.";
       })
       issuers;
-    users.groups = lib.mapAttrs' (name: _: lib.nameValuePair (group name) {}) issuers;
+    idr.privateGroups =
+      lib.mapAttrsToList (name: _: {
+        name = group name;
+        owner = "mesh TLS of ${name}";
+      })
+      issuers;
     environment.etc = lib.mapAttrs' (name: service:
       lib.nameValuePair "idr-mesh/tls/${name}/certificates.json" {text = settings name service;})
     issuers;

@@ -54,7 +54,13 @@ in root for the issuer's name, or give `proxy` the environment secret from an
 `config.idr.oidc-tokens.<name>.files.<file>` is a
 [secret](../secrets/README.md#use-a-secret): give it to an option that takes
 one, or its `path` to an application. Root and the token's `group` read the
-files. The content changes with every token:
+files. A separate writer group lets the token service replace them. Both
+use the [private group range](../private-groups/README.md). Renewals keep
+the same groups. Removing an output deletes that file. Removing the token
+declaration retires its groups and removes its published directory under
+`/run`.
+
+The content changes with every token.
 
 - An application that reads its file at each use needs nothing more, as Nix
   with its netrc file.

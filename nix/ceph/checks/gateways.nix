@@ -81,6 +81,32 @@ top: {lib, ...}: {
           }: let
             clients = config.system.services.ceph.idr.ceph.clients;
           in {
+            idr.privateGroups = [
+              {
+                name = "exports";
+                owner = "NFS exports";
+              }
+              {
+                name = "ganesha";
+                user = "ganesha";
+                owner = "NFS server";
+              }
+            ];
+            users.users.ganesha = {
+              isSystemUser = true;
+              group = "ganesha";
+            };
+            # An existing installation can persist its root-owned recovery
+            # directory as a mount point.
+            systemd.mounts = [
+              {
+                where = "/var/lib/idr-ceph-nfs-files";
+                what = "tmpfs";
+                type = "tmpfs";
+                wantedBy = ["local-fs.target"];
+              }
+            ];
+            systemd.tmpfiles.rules = ["f /var/lib/idr-ceph-nfs-files/kept 0600 root root - original"];
             system.services.s3 = {config, ...}: {
               imports = [top.self.modules.service.mesh top.self.modules.service.ceph-rgw clients.rgw-a.module common.manual];
               idr.mesh.id = gateway;
@@ -108,6 +134,8 @@ top: {lib, ...}: {
                 ];
               };
               idr.ceph-nfs = {
+                user = "ganesha";
+                group = "exports";
                 client = "nfs-a";
                 settings.EXPORT = [
                   {
@@ -185,7 +213,33 @@ top: {lib, ...}: {
               address = alpha.succeed('nsenter --target "$(systemctl show shopper.service --property=MainPID --value)" --mount --net -- getent ahostsv6 ${nfs}.mesh | head -n 1 | cut -d" " -f1').strip()
               alpha.succeed("mkdir -p /mnt/nfs")
               alpha.wait_until_succeeds(inside + f"mount -t nfs4 -o vers=4.2,proto=tcp6 '[{address}]:/shared' /mnt/nfs", timeout=180)
+              pid = gamma.succeed("systemctl show -P MainPID files").strip()
+              assert all(55000 <= int(i) <= 59999 for i in gamma.succeed(f"stat -c '%u %g' /proc/{pid}").split())
+              assert gamma.succeed("systemctl show -P CapabilityBoundingSet files").strip() == "cap_sys_resource"
+              gamma.succeed(
+                  f"test $(stat -c %U:%G /proc/{pid}) = ganesha:exports",
+                  f"grep -Eq '^CapEff:[[:space:]]+0+$' /proc/{pid}/status",
+                  "mountpoint /var/lib/idr-ceph-nfs-files",
+                  "grep -Fx original /var/lib/idr-ceph-nfs-files/kept",
+                  "test $(stat -c %a /var/lib/idr-ceph-nfs-files) = 700",
+                  "test $(stat -c %a /run/idr-ceph-nfs-files) = 700",
+                  "test $(stat -c %U:%G /var/lib/idr-ceph-nfs-files/kept) = ganesha:exports",
+              )
               alpha.succeed("echo exported > /mnt/nfs/file && sync && grep exported /mnt/nfs/file")
+              alpha.succeed("install -d -m 0770 -g 73003 /mnt/nfs/group")
+              client = "setpriv --reuid=73001 --regid=73002"
+              alpha.fail(client + " --clear-groups touch /mnt/nfs/group/denied")
+              alpha.succeed(client + " --groups=73003 touch /mnt/nfs/group/allowed")
+              assert alpha.succeed("stat -c %u:%g /mnt/nfs/group/allowed").strip() == "73001:73002"
+
+          with subtest("the client reclaims its lock across an NFS server restart"):
+              alpha.succeed("systemd-run --unit=holder flock -x /mnt/nfs/file ${lib.getExe' pkgs.coreutils "sleep"} infinity")
+              alpha.wait_until_succeeds("lslocks -n | grep /mnt/nfs/file", timeout=15)
+              gamma.succeed("systemctl restart files")
+              assert gamma.succeed("systemctl show -P MainPID files").strip() != pid
+              alpha.succeed("echo more >> /mnt/nfs/file && sync /mnt/nfs/file", timeout=90)
+              alpha.fail("flock -n /mnt/nfs/file true")
+              alpha.succeed("systemctl stop holder", "flock -n /mnt/nfs/file grep exported /mnt/nfs/file")
               alpha.succeed("umount /mnt/nfs")
 
           with subtest("a user that leaves the configuration keeps its bucket and loses its access"):

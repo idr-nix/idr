@@ -192,7 +192,12 @@
   install = "${lib.getExe' pkgs.coreutils "ln"} -sfnT /etc/${gateway} ${runtime}/current";
 in {
   config = lib.mkIf (pullLegs != [] && collectorNamespace != null) {
-    users.groups.idr-telemetry-pulls = {};
+    idr.privateGroups = [
+      {
+        name = "idr-telemetry-pulls";
+        owner = "telemetry scrape gateway";
+      }
+    ];
     environment.etc.${gateway}.source = generation;
     systemd.services.${gateway} = {
       description = "Telemetry scrape gateway";

@@ -18,11 +18,12 @@ top: {lib, ...}: {
       exec = "printf psk";
       secrets = {};
     };
-    machine = workload:
+    withHost = host: workload:
       (top.inputs.nixpkgs.lib.nixosSystem {
         inherit system;
         specialArgs = {inherit (top) inputs;};
         modules = [
+          host
           {
             imports = builtins.attrValues {inherit (top.self.modules.nixos) mesh sops secrets oidc-tokens telemetry;};
             idr.mesh = {
@@ -88,9 +89,21 @@ top: {lib, ...}: {
         ];
       })
       .config;
+    machine = withHost {};
     failing = config: map (assertion: assertion.message) (lib.filter (assertion: !assertion.assertion) config.assertions);
     refused = workload: needle: lib.any (lib.hasInfix needle) (failing (machine workload));
 
+    collision = withHost {
+      idr.secrets.oidc-token-ci.template = "separate";
+      idr.secrets.oidc-writer-ci.template = "separate";
+    } {};
+    shared = withHost {
+      idr.secrets.shared = {
+        template = "shared";
+        group = "keys_oidc-token-ci";
+      };
+      idr.oidc-tokens.ci.files.second.template = "Bearer $ACCESS_TOKEN";
+    } {};
     valid = machine {};
     farm = valid.system.services.farm;
     units = valid.systemd.services;
@@ -123,7 +136,11 @@ top: {lib, ...}: {
     assert valid.idr.secrets.svc-farm--oidc-token-outside-token.path == file.path;
     assert file.group == farm.idr.oidc-tokens.outside.group && token.serviceConfig.Group == file.group;
     assert valid.users.groups ? ${file.group} && valid.users.groups ? ${writer};
-    assert valid.systemd.tmpfiles.settings.idr-secrets."/run/farm-oidc-token-outside".d.group == writer;
+    assert failing shared == [];
+    assert lib.all (name: lib.any (lib.hasInfix name) (failing collision)) ["keys_oidc-token-ci" "keys_oidc-writer-ci"];
+    assert lib.elem "farm-oidc-files-outside.service" token.requires;
+    assert units.farm-oidc-files-outside.serviceConfig.Group == writer;
+    assert units.farm-oidc-files-outside.serviceConfig.RuntimeDirectory == "farm-oidc-token-outside";
     assert lib.elem "idr-oidc-token-ci.service" valid.idr.telemetry.sources.idr-oidc-tokens.units;
     assert lib.elem "farm-oidc-renewed-outside.path" valid.idr.telemetry.helperUnits.farm;
     assert valid.systemd.paths.farm-oidc-renewed-outside.pathConfig.PathChanged == "/run/farm-oidc-token-outside/.renewed";

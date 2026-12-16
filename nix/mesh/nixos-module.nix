@@ -154,6 +154,7 @@ in {
   key = toString ./nixos-module.nix;
 
   imports = with lib.modules; [
+    ../private-groups/nixos-module.nix
     ../preset/network/physical.nix
     top.self.modules.nixos.network
     {

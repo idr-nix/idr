@@ -5,48 +5,53 @@
 top: {
   config,
   lib,
+  pkgs,
   ...
 }: let
   inherit (lib) mkOption types;
   machine = config;
 
-  daemons = top.idr-lib.concatMapServices (unit: service:
+  daemons = top.idr-lib.concatMapServices (unit: service: let
+    cfg = service.idr.nix-daemon;
+    jobs = toString (cfg.settings.max-jobs or cfg.settings.build-max-jobs or machine.nix.settings.max-jobs);
+  in
     lib.optional ((service.idr or {}) ? nix-daemon) {
       inherit unit;
-      settings = service.idr.nix-daemon;
+      settings = cfg;
+      maxJobs =
+        if jobs == "auto"
+        then null
+        else lib.toIntBase10 jobs;
     })
   config.system.services;
-  units = lib.sort lib.lessThan (map (daemon: daemon.unit) daemons);
 
-  # The daemons' builds have ranges of IDs of the size of the machine's own,
-  # which its nix-daemon allocates with auto-allocate-uids, in slots after
-  # it. The slots end below systemd's foreign UID range at 0x7FFE0000, and so
-  # below 2^31, which some programs take for a negative ID.
-  idCount = machine.nix.settings.id-count or (128 * 65536);
-  base = (machine.nix.settings.start-id or (832 * 1024 * 1024)) + idCount;
+  # Nix locks one 64K block per build on Linux, even without uid-range.
+  # The service daemons' ranges start after the host's whole allocation
+  # and end below systemd's foreign UID range at 0x7FFE0000.
+  idsPerBuild = 65536;
+  hostIdCount = machine.nix.settings.id-count or (128 * idsPerBuild);
+  base = (machine.nix.settings.start-id or (832 * 1024 * 1024)) + hostIdCount;
   end = 2147352576;
-  slots = lib.max 0 ((end - base) / idCount);
-  # Each daemon takes the slot that its name hashes to, or the next free one
-  # when an earlier name, by their order, has it: a daemon that comes or goes
-  # moves no other, unless their names share a slot. A daemon that the
-  # running one leaves would keep builds of the old IDs, which another daemon
-  # could then use.
-  slotOf = let
-    hashed = unit: lib.mod (lib.fromHexString (builtins.substring 0 7 (builtins.hashString "sha256" unit))) slots;
-    take = taken: unit: let
-      free = lib.findFirst (slot: !(taken ? ${toString slot})) 0 (map (step: lib.mod (hashed unit + step) slots) (lib.range 0 (slots - 1)));
-    in
-      taken // {${toString free} = unit;};
-    taken = lib.foldl' take {} units;
-  in
-    lib.mapAttrs' (slot: unit: lib.nameValuePair unit (lib.toInt slot)) taken;
-  fits = slots > 0 && lib.length units <= slots;
-  firstId = unit:
-    if fits
-    then base + idCount * slotOf.${unit}
-    else base;
+  inherit (machine.idr.nix-daemon) buildSlots;
+  idCount = buildSlots * idsPerBuild;
+  idSlots = lib.max 0 ((end - base) / idCount);
+  automatic = lib.filter (daemon: daemon.maxJobs == null) daemons;
+  # Only the target can resolve auto. Ask Nix itself, including on a
+  # first boot or after a change to the machine's CPU count.
+  checkBuildSlots = pkgs.writers.writeNu "idr-check-nix-build-slots" ''
+    let jobs = ^${machine.nix.package}/bin/nix --extra-experimental-features nix-command --max-jobs auto config show max-jobs | str trim | into int
+    if $jobs > ${toString buildSlots} {
+      error make {msg: $"max-jobs = auto resolves to ($jobs). Set idr.nix-daemon.buildSlots to at least ($jobs) or lower max-jobs."}
+    }
+  '';
+  # Probing for a free slot would move a running daemon when another
+  # name sorts before it. Its workers can survive a daemon restart.
+  defaultSlot = unit: lib.mod (lib.fromHexString (builtins.substring 0 7 (builtins.hashString "sha256" unit))) (lib.max 1 idSlots);
+  byIdSlot = lib.groupBy (daemon: toString daemon.settings.idSlot) daemons;
+  freeIdSlot = lib.findFirst (i: !(byIdSlot ? ${toString i})) null (lib.range 0 (lib.min idSlots (lib.length daemons) - 1));
 
   serviceModule = prefix: {
+    config,
     name,
     options,
     ...
@@ -63,13 +68,28 @@ top: {
       idr.nix-daemon.machine = {
         inherit (machine.nix) package settings;
         nixConf = machine.environment.etc."nix/nix.conf".source;
-        firstId = firstId unit;
+        defaultSlot = defaultSlot unit;
+        firstId = base + idCount * config.idr.nix-daemon.idSlot;
         inherit idCount;
       };
     };
   };
 in {
   key = toString ./nixos-module.nix;
+  imports = [../private-groups/nixos-module.nix];
+
+  options.idr.nix-daemon.buildSlots = mkOption {
+    type = types.ints.between 1 (end / idsPerBuild);
+    default = hostIdCount / idsPerBuild;
+    defaultText = lib.literalMD "the host's `nix.settings.id-count` divided by 65,536 (normally 128)";
+    description = ''
+      Build ID slots per service nix-daemon on this machine. Each reserves
+      65,536 subordinate UIDs and GIDs. Provide at least as many slots
+      as the largest configured `max-jobs` of these daemons. Changing this
+      can move every service daemon's range. The host's own nix-daemon is
+      unaffected.
+    '';
+  };
 
   options.system.services = mkOption {
     type = types.attrsOf (types.submoduleWith {
@@ -79,23 +99,37 @@ in {
   };
 
   config = lib.mkIf (daemons != []) {
-    assertions = [
-      {
-        assertion = lib.allUnique (map (daemon: daemon.settings.user) daemons);
-        message = "Services of modules.service.nix-daemon ${lib.concatMapStringsSep ", " (daemon: daemon.unit) daemons} have users of the same name; rename one of the services.";
-      }
-      {
-        assertion = lib.allUnique (map (daemon: daemon.settings.root) daemons);
-        message = "Services of modules.service.nix-daemon ${lib.concatMapStringsSep ", " (daemon: daemon.unit) daemons} share a root; give each its own.";
-      }
-      {
-        assertion = fits;
-        message = "The machine has ${toString (lib.length units)} services of modules.service.nix-daemon, and IDs for the builds of ${toString slots}, after nix.settings.start-id and id-count of its own nix-daemon and below 2^31.";
-      }
-    ];
+    assertions =
+      [
+        {
+          assertion = lib.allUnique (map (daemon: daemon.settings.root) daemons);
+          message = "Services of modules.service.nix-daemon ${lib.concatMapStringsSep ", " (daemon: daemon.unit) daemons} share a root; give each its own.";
+        }
+      ]
+      ++ map (daemon: {
+        assertion = daemon.maxJobs == null || daemon.maxJobs <= buildSlots;
+        message = "idr.nix-daemon.buildSlots (${toString buildSlots}) must be at least max-jobs (${toString daemon.maxJobs}) of ${daemon.unit}.";
+      })
+      daemons
+      ++ lib.mapAttrsToList (slot: owners: {
+        assertion = lib.length owners == 1 && (lib.head owners).settings.idSlot < idSlots;
+        message =
+          "Nix daemon build ID slot ${slot} for ${lib.concatMapStringsSep ", " (d: d.unit) owners} must be unique and below ${toString idSlots}."
+          + (
+            if freeIdSlot == null
+            then " There are no free slots after the machine's nix.settings.start-id and id-count."
+            else " Set idr.nix-daemon.idSlot = ${toString freeIdSlot} on the new service to keep existing ranges in place."
+          );
+      })
+      byIdSlot;
+
+    system.preSwitchChecks.idr-nix-build-slots = lib.mkIf (automatic != []) "${checkBuildSlots}";
+    systemd.services = lib.genAttrs (map (daemon: daemon.unit) automatic) (_: {
+      serviceConfig.ExecStartPre = lib.mkBefore ["${checkBuildSlots}"];
+    });
 
     users.users = lib.listToAttrs (map (daemon: let
-      start = firstId daemon.unit;
+      start = daemon.settings.machine.firstId;
     in
       lib.nameValuePair daemon.settings.user {
         isSystemUser = true;
@@ -117,11 +151,19 @@ in {
     daemons);
     # The daemon's own group owns its store, which clients may not write:
     # they have a group of their own.
-    users.groups = lib.listToAttrs (lib.concatMap (daemon: [
-        (lib.nameValuePair daemon.settings.user {})
-        (lib.nameValuePair daemon.settings.group {})
+    idr.privateGroups =
+      lib.concatMap (daemon: [
+        {
+          name = daemon.settings.user;
+          inherit (daemon.settings) user;
+          owner = "store of ${daemon.unit}";
+        }
+        {
+          name = daemon.settings.group;
+          owner = "clients of ${daemon.unit}";
+        }
       ])
-      daemons);
+      daemons;
 
     # Created when missing, and given to the daemon's user also as an
     # existing mountpoint, as of a dataset of its own.

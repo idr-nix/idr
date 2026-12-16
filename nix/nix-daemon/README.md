@@ -26,6 +26,7 @@ in {
       };
       idr.nix-daemon = {
         root = "/srv/farm-builds";
+        # idSlot = 12; # Only to resolve a collision on this machine.
         egress = "outbound";
         forwardProxy = "downloads";
         settings = {
@@ -73,6 +74,34 @@ reads store contents with `--store`. Keep `root` on its own dataset or
 A deployment that changes the service's `settings` or the machine's
 `nix.conf` restarts the service's nix-daemon. Its socket and existing
 connections stay active.
+
+Each service daemon gets a separate ID range after the host daemon's.
+The machine option `idr.nix-daemon.buildSlots` sets how many builds each
+range can accommodate across all clients. Each build slot reserves 65,536
+UIDs and as many GIDs. By default the range matches the host's
+`nix.settings.id-count`, normally 128 build slots. For example, to reserve
+512 slots per service daemon, set this in the machine's configuration.
+
+```nix
+{
+  idr.nix-daemon.buildSlots = 512;
+}
+```
+
+Allow at least the largest `max-jobs` among the service daemons. A daemon
+inherits the host's setting unless its own `settings.max-jobs` overrides it.
+IDR checks `auto` on the target before a switch and when the daemon starts.
+Allow headroom for concurrent clients and higher `-j` requests, which
+share the same fixed allocation.
+
+The unit name selects which range the daemon uses. If two names select the
+same range, set `idSlot` on the new daemon to the free slot reported at
+evaluation. Keep that setting when the other daemon leaves.
+
+Before removing a daemon or changing its range, stop accepting new jobs
+and let its clients disconnect. IDR [checks for surviving workers](../systemd/README.md#services-with-surviving-workers)
+before the switch. Changing `idr.nix-daemon.buildSlots`, `nix.settings.start-id`
+or `nix.settings.id-count` can affect every service daemon.
 
 The machine's garbage collection does not reach the service's store.
 Use `min-free` and `max-free` for automatic collection. Any client can

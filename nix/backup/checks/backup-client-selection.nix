@@ -36,6 +36,7 @@ top: {lib, ...}: {
         testScript = ''
           start_all()
           machine.wait_for_unit("idr-backup-access.service")
+          assert 55000 <= int(machine.succeed("id -u idr-backup")) <= 59999
           machine.succeed("systemctl start --wait sanoid.service")
 
           with subtest("select a dataset instead of exposing the whole pool"):

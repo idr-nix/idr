@@ -621,9 +621,20 @@ in {
           host.succeed("test -z \"$(find /var/lib/idr-microvm-worker-install -name '.bootstrap-*' -print -quit)\"")
           check_host_partition()
     ''
-    + lib.optionalString management ''
+    + lib.optionalString offlineDeployment ''
       import json
 
+      def check_offline_guest():
+          # The physical namespace would hold the NIC. Both namespaces have
+          # a dummy interface for IDR's local addresses even without a NIC.
+          for ip in ["ip", "ip -n physical"]:
+              links = json.loads(host.succeed(ssh(f"{ip} -j -d link show")))
+              assert [link["ifname"] for link in links if link.get("linkinfo", {}).get("info_kind") != "dummy"] == ["lo"], links
+          host.succeed(ssh("test $(systemctl show sshd.service -p LoadState --value) = not-found"))
+          ids = host.succeed(ssh("id -u sshd && id -g sshd")).split()
+          assert len(ids) == 2 and all(55000 <= int(i) <= 59999 for i in ids), ids
+    ''
+    + lib.optionalString management ''
       deploy = "idr-microvm-worker-deploy.service"
       host_generation = host.succeed("readlink -f /run/current-system").strip()
       management_socket = "/run/idr-microvm-worker/private/deploy.sock"
@@ -648,8 +659,7 @@ in {
           host.succeed(f"nixos-rebuild test --store-path {host_generation} --no-reexec")
           host.wait_for_unit(deploy)
           assert host.succeed(ssh("cat /etc/generation")).strip() == "initial"
-          host.succeed(ssh("test $(ls /sys/class/net | wc -l) = 1 && test -e /sys/class/net/lo"))
-          host.succeed(ssh("test $(systemctl show sshd.service -p LoadState --value) = not-found"))
+          check_offline_guest()
           host.succeed("journalctl -b -u " + deploy + " | grep -F 'Guest deployment confirmed.'")
           assert host.succeed("stat -c '%U:%G %a' " + management_socket).strip() == "root:root 600"
           assert host.succeed("stat -c %a /var/lib/idr-microvm-worker-deploy/current/identity").strip() == "600"
@@ -714,7 +724,7 @@ in {
           assert host.succeed(ssh("cat /etc/generation")).strip() == "host-updated"
           assert host.succeed("readlink -f /run/current-system").strip() == manual_host_generation
           assert host.succeed(ssh("cat /proc/sys/kernel/random/boot_id")).strip() == boot_id
-          host.succeed(ssh("test $(ls /sys/class/net | wc -l) = 1 && test -e /sys/class/net/lo"))
+          check_offline_guest()
 
       with subtest("a failed repository build leaves the guest unchanged"):
           guest_profile = host.succeed(ssh("readlink -f /nix/var/nix/profiles/system")).strip()
@@ -728,8 +738,7 @@ in {
 
       with subtest("boot does not automatically deploy the host's guest generation"):
           assert host.succeed("systemctl show " + deploy + " -p InvocationID --value").strip() == ""
-          host.succeed(ssh("test $(ls /sys/class/net | wc -l) = 1 && test -e /sys/class/net/lo"))
-          host.succeed(ssh("test $(systemctl show sshd.service -p LoadState --value) = not-found"))
+          check_offline_guest()
           host.succeed("${updatedDeployment}/bin/idr-microvm-worker-connection deploy")
           assert host.succeed(ssh("cat /etc/generation")).strip() == "host-updated"
           manual_profile = host.succeed(ssh("readlink -f /nix/var/nix/profiles/system")).strip()

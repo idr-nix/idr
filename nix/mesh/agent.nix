@@ -34,7 +34,12 @@ in {
     })
     {
       # netd accepts the agent's requests from this group.
-      users.groups.idr-mesh = {};
+      idr.privateGroups = [
+        {
+          name = "idr-mesh";
+          owner = "mesh agent";
+        }
+      ];
 
       systemd.sockets.idr-mesh-agent = physical.socket {
         description = "Mesh host network notifications";

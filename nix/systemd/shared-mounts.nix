@@ -227,6 +227,7 @@ top: {
 in {
   options.system.services = services;
   imports = [
+    ../private-groups/nixos-module.nix
     (import ./mount-units.nix {inherit inventory byUnit live enabled providers memberships cwd storage exe;})
     (import ./drain.nix {
       inherit top plan exe storage;
@@ -237,7 +238,14 @@ in {
     idr.systemd.mountConsumers = lib.mapAttrs (_: providers) (lib.filterAttrs (_: ps: providers ps != []) byUnit);
     # NixOS derives services from users.groups, so use the declarations
     # here. Only enabled units receive the supplementary group.
-    users.groups = lib.genAttrs (memberships participants) (_: {});
+    idr.privateGroups = lib.concatLists (lib.mapAttrsToList (source: gs: let
+      inherit (lib.head gs) membership;
+    in
+      lib.optional (membership != null) {
+        name = membership;
+        owner = "shared mount ${source}";
+      })
+    sources);
     assertions =
       lib.concatMap (d: groups.${d.name}.checks "idr.sharedMounts.${d.name} of ${d.unit}" d.mount.allowExternalMount) declarations
       ++ lib.concatLists (lib.mapAttrsToList unitChecks byUnit)

@@ -17,6 +17,7 @@
 - [Local networking and workspaces](./docs/local-networking.md)
   - [NixOS QEMU host](./nix/qemu-host/README.md)
 - [Development services](./docs/development-services.md)
+- [Private groups](./nix/private-groups/README.md)
 - [Runtime secrets](./nix/secrets/README.md)
   - [Service environments](./nix/systemd/README.md)
 - [OIDC tokens](./nix/oidc-tokens/README.md)

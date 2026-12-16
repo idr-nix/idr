@@ -61,7 +61,12 @@ in {
       })
       meshServices;
     environment.etc."idr-mesh/dns.json".source = inventory;
-    users.groups.${readerGroup} = {};
+    idr.privateGroups = [
+      {
+        name = readerGroup;
+        owner = "mesh DNS";
+      }
+    ];
     systemd.tmpfiles.rules = [
       "d /run/idr-mesh-dns 0750 root ${readerGroup} -"
       "d /run/idr-mesh-dns/zones 0750 root ${readerGroup} -"

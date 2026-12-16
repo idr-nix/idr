@@ -6,6 +6,13 @@ top: moduleArgs @ {
 }: let
   cfg = config.idr.preset;
   hostSSHKeyPaths = config.sops.age.sshKeyPaths;
+  # A reference can be an alias or a generator input without a source.
+  # Match the file the consumer reads, independently of its declared name.
+  localFiles = config.idr.secrets-local-files;
+  inheritable = secret:
+    !(lib.elem (toString secret.path) localFiles)
+    && ((secret.source.sopsFile or null) != null || lib.all inheritable (lib.attrValues (secret.source.secrets or {})));
+  inheritedSecrets = lib.filterAttrs (_: inheritable) config.idr.secrets;
   containers = lib.filterAttrs (name: container: container.privateUsers == "no" && !container.privateNetwork) config.containers;
   journalRoot = "/var/log/idr-containers";
   journalDirs = lib.mapAttrs (name: _: "${journalRoot}/${name}") config.containers;
@@ -59,12 +66,14 @@ in {
         }: {
           imports = builtins.attrValues top.inputs.idr.modules.nixos;
 
+          idr.secrets-sops-groups = moduleArgs.config.idr.secrets-sops-groups;
           users.groups =
             lib.optionalAttrs (moduleArgs.options ? sops)
-            (lib.concatMapAttrs (name: secret: {
+            (lib.concatMapAttrs (name: secret:
+              lib.optionalAttrs (secret.group != null && !(moduleArgs.config.idr.secrets-sops-groups ? ${name})) {
                 ${secret.group} = {};
               })
-              (lib.filterAttrs (name: secret: secret.group != null) moduleArgs.config.sops.secrets));
+            moduleArgs.config.sops.secrets);
 
           sops.age.sshKeyPaths = lib.mkDefault hostSSHKeyPaths;
 
@@ -95,7 +104,7 @@ in {
             })
             moduleArgs.config.sops.secrets);
 
-          idr.secrets = moduleArgs.config.idr.secrets;
+          idr.secrets = inheritedSecrets;
 
           idr.preset.base.enable = lib.mkDefault true;
 

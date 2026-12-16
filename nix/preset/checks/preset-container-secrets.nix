@@ -66,8 +66,54 @@ top: {lib, ...}: {
           };
         };
 
-        specialisation.updated.configuration.idr.secrets.api-token.sopsFile =
-          lib.mkForce ./fixtures/preset-container/updated.enc.json;
+        specialisation.updated.configuration = {config, ...}: {
+          idr.secrets.api-token.sopsFile = lib.mkForce ./fixtures/preset-container/updated.enc.json;
+          services.nginx = {
+            enable = true;
+            virtualHosts.issuer = {
+              listen = [
+                {
+                  addr = "127.0.0.1";
+                  port = 8123;
+                }
+              ];
+              extraConfig = "default_type application/json;";
+              locations."/.well-known/openid-configuration".return = ''200 '{"token_endpoint":"http://127.0.0.1:8123/token"}' '';
+              locations."/token".return = ''200 '{"access_token":"issued","expires_in":3600}' '';
+            };
+          };
+          idr.oidc-tokens.ci = {
+            issuer = "http://127.0.0.1:8123";
+            clientId = "ci";
+            # An inline SOPS source is installed in the container even
+            # though the host's token client is absent there.
+            clientSecret = {
+              sopsFile = ./fixtures/preset-container/updated.enc.json;
+              key = "api_token";
+              format = "json";
+            };
+            files.token.template = "$ACCESS_TOKEN";
+          };
+          idr.secrets.alias = config.idr.oidc-tokens.ci.files.token;
+          idr.secrets.authorization = {
+            secrets.TOKEN = config.idr.secrets.alias;
+            template = "Bearer $TOKEN";
+          };
+          idr.secrets.request.secrets.HEADER = config.idr.secrets.authorization;
+          assertions = [
+            {
+              assertion = lib.any (group: group.name == config.idr.oidc-tokens.ci.clientSecret.group) config.containers.example.config.idr.privateGroups;
+              message = "The container would allocate a host SOPS group from the system pool.";
+            }
+            {
+              assertion = let
+                inherited = config.containers.example.config.idr.secrets;
+              in
+                lib.all (name: !(inherited ? ${name})) ["oidc-token-ci-token" "alias" "authorization" "request"];
+              message = "A container inherited a host token or a secret that needs it.";
+            }
+          ];
+        };
       };
 
       testScript = ''
@@ -127,6 +173,13 @@ top: {lib, ...}: {
             assert host_header_hash.split()[0] == updated_hash
             assert updated_leader == leader
             assert updated_pid not in ["", "0", application_pid]
+
+        with subtest("a token added to the host stays local along with its dependent secrets"):
+            machine.wait_until_succeeds("grep -F 'Bearer issued' /run/idr-secrets/request", timeout=45)
+            machine.fail(container + "test -e /run/idr-oidc-token-ci",
+                         container + "test -e /run/idr-secrets/request",
+                         container + "getent group keys_oidc-token-ci",
+                         container + "getent group keys_oidc-writer-ci")
       '';
     };
   };

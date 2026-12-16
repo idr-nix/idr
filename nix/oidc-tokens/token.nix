@@ -30,6 +30,7 @@ in rec {
     unit = machine + own "oidc-token";
   in {
     inherit unit;
+    publication = machine + own "oidc-files";
     # Root's units that tell the files' followers of each token.
     renewed = machine + own "oidc-renewed";
     directory = "/run/${unit}";
@@ -236,12 +237,14 @@ in rec {
     renew = pkgs.writers.writeNu "idr-oidc-token" (builtins.readFile ./renew.nu);
     proxy = token.proxy or null;
     followed = map (secret: secret.restartTarget) (lib.filter (secret: secret != null) [token.clientSecret proxy]);
+    publication = lib.optional (token.files != {}) "${part.publication}.service";
   in {
     description = "OIDC token ${name} of ${of}";
     # The login is kept below a mount on a machine that resets its root.
     unitConfig.RequiresMountsFor = lib.mkIf (token.grant == "device_code") part.state;
     wants = followed;
-    after = followed;
+    requires = publication;
+    after = followed ++ publication;
     path = [pkgs.gettext systemd];
     serviceConfig = {
       ExecStart = "${renew} ${pkgs.writers.writeJSON "${part.unit}.json" {

@@ -1138,7 +1138,9 @@ system.services.ceph.idr.ceph.clients.nfs-a = {
 };
 ```
 
-In the NFS role, import the NFS and client modules into a mesh service. Write
+In the NFS role, give each server a dedicated system user and group and
+pass their names as `idr.ceph-nfs.user` and `idr.ceph-nfs.group`. Import
+the NFS and client modules into a mesh service. Write
 `idr.ceph-nfs.settings` as `ganesha.conf` blocks, with repeated blocks such
 as `EXPORT` in a list. Set the Ceph FSAL's `User_Id` to the client ID
 without the `client.` prefix. Peer the NFS service with each service that
@@ -1154,6 +1156,11 @@ in {
   # ... generated role declarations
 
   config = lib.mkIf cfg.enable {
+    idr.privateGroups = [{name = "exports"; user = "ganesha"; owner = "NFS server";}];
+    users.users.ganesha = {
+      isSystemUser = true;
+      group = "exports";
+    };
     system.services.nfs = {
       imports = [
         top.inputs.idr.modules.service.ceph-nfs
@@ -1165,6 +1172,8 @@ in {
         inbound = [{proto = "tcp"; port = 2049;}];
       };
       idr.ceph-nfs = {
+        user = "ganesha";
+        group = "exports";
         client = "nfs-a";
         settings.EXPORT = [
           {
@@ -1193,9 +1202,10 @@ In this example the peer mounts `d4d4d4d4d4d4.mesh:/shared` over NFSv4.
 To serve other hosts,
 [publish the port](../network/README.md#publish-ports).
 
-The server keeps its clients' recovery records in
-`/var/lib/idr-ceph-nfs-<service>`. Keep this directory across reboots so
-clients can reclaim their locks when the server's machine restarts.
+At startup systemd gives the server's user and group ownership of its
+recovery directory at `/var/lib/idr-ceph-nfs-<service>`.
+Keep this directory across reboots so clients can reclaim their locks when
+the server's machine restarts.
 See [persistent data](../preset/README.md#persistent-data).
 
 ### Mirroring
