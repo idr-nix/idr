@@ -1,6 +1,7 @@
 top: {lib, ...}: {
   imports = top.idr-lib.importApplyAll top [
     ./checks/cluster.nix
+    ./checks/expansion.nix
     ./checks/mesh.nix
     ./checks/proxy.nix
     ./checks/rbac.nix

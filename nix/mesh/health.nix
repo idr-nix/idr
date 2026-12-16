@@ -1,11 +1,13 @@
-{meshExe}: {
+{
+  hardening,
+  meshExe,
+}: {
   config,
   lib,
   options,
   ...
 }: let
-  physical = import ../preset/network/units.nix {inherit config lib;};
-  hardening = import ../systemd/hardening.nix lib;
+  physical = config.idr.network.physical.units;
   cfg = config.idr.mesh;
   port = toString cfg.portRange.from;
   # NixOS replaces the socket when its listen addresses change.

@@ -1,34 +1,12 @@
-# The rules and the Alertmanager of a ruler, which Mimir and Loki share: Loki's
-# ruler is a copy of Mimir's, reads rule files in the same layout and sends
-# alerts the same way.
-{
-  top,
-  # The application's option prefix, idr.<app>.
-  app,
-  # The application's name in descriptions and messages.
-  name,
-  # The query language of its rules.
-  language,
-  # The program of the application's package that checks rule files, and its
-  # arguments before the files.
-  lint,
-  # The setting that names the Alertmanager.
-  urlSetting,
-  alertmanagerUrlPrefix ? "http://",
-  # The settings from which the ruler takes the store of its rules, as a
-  # function of the application's settings: the paths of the store's type
-  # and of its local directory.
-  storage,
-  # Nix code of an example of the rules, in the query language.
-  example,
-}: {
+# The rules and the Alertmanager of Mimir's ruler.
+top: {
   config,
   lib,
   systemdPackage,
   ...
 }: let
   inherit (lib) mkOption types;
-  cfg = config.idr.${app};
+  cfg = config.idr.mimir;
   ruler = config.idr.mesh;
   inherit (systemdPackage.stdenv.hostPlatform) system;
   pkgs = top.inputs.nixpkgs.legacyPackages.${system};
@@ -44,10 +22,13 @@
 
   # The text of each file, by tenant and namespace.
   files = lib.mapAttrs (_: lib.mapAttrs (_: groups: builtins.toJSON {groups = lib.mapAttrsToList (name: group: group // {inherit name;}) groups;})) cfg.rules;
+  # Mimir's ruler parses experimental functions too. `rules check` would also
+  # refuse recording rules without a colon in their names, which the ruler
+  # takes.
   # A build for another platform cannot run the tool, and only writes the files.
-  check = lib.optionals (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ([(lib.getExe' cfg.package lint.program)] ++ lint.arguments);
-  rulesDirectory = pkgs.runCommand "${app}-rules" {} ''
-    ${pkgs.writers.writeNu "idr-ruler-rules" (builtins.readFile ./rules.nu)} ${pkgs.writeText "${app}-rules.json" (builtins.toJSON files)} "$out" ${lib.escapeShellArgs check}
+  check = lib.optionals (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) [(lib.getExe' cfg.package "mimirtool") "rules" "lint" "--dry-run" "--enable-experimental-functions"];
+  rulesDirectory = pkgs.runCommand "mimir-rules" {} ''
+    ${pkgs.writers.writeNu "idr-ruler-rules" (builtins.readFile ./rules.nu)} ${pkgs.writeText "mimir-rules.json" (builtins.toJSON files)} "$out" ${lib.escapeShellArgs check}
   '';
 
   # Tenants and namespaces name the directories and files of the rules.
@@ -55,9 +36,8 @@
   badNamespaces = lib.concatLists (lib.mapAttrsToList (tenant: namespaces: map (namespace: "${tenant}.${namespace}") (lib.filter (namespace: builtins.match "[^/]+" namespace == null || namespace == "." || namespace == "..") (lib.attrNames namespaces))) cfg.rules);
 
   # The ruler finds the rules only in a local store in their directory.
-  store = storage cfg.settings;
-  setting = path: lib.attrByPath path null cfg.settings;
-  readsRules = setting store.type == "local" && setting store.directory == config.configData.rules.path;
+  storage = cfg.settings.ruler_storage or {};
+  readsRules = (storage.backend or null) == "local" && (storage.local.directory or null) == config.configData.rules.path;
 
   # What the Alertmanager's service imports.
   alertmanagerModule = alertmanager: {
@@ -65,7 +45,7 @@
     options,
     ...
   }: let
-    path = "idr.${app}.alertmanager";
+    path = "idr.mimir.alertmanager";
     target = config.idr.mesh;
     selected = target.id == alertmanager.id && ruler.ipv6Prefix != null && target.ipv6Prefix == ruler.ipv6Prefix;
     # The Alertmanager module's own port, where the service has that module.
@@ -78,11 +58,11 @@
         assertions = [
           {
             assertion = selected;
-            message = "The service with mesh ID ${toString target.id} in mesh ${toString target.ipv6Prefix} imports the ${path}.module of ${name}'s service ${toString ruler.id}, whose id is ${alertmanager.id} in mesh ${toString ruler.ipv6Prefix}.";
+            message = "The service with mesh ID ${toString target.id} in mesh ${toString target.ipv6Prefix} imports the ${path}.module of Mimir's service ${toString ruler.id}, whose id is ${alertmanager.id} in mesh ${toString ruler.ipv6Prefix}.";
           }
           {
             assertion = !own || config.idr.alertmanager.port == alertmanager.port;
-            message = "The ${path} of ${name}'s service ${toString ruler.id} sends alerts to port ${toString alertmanager.port}, but idr.alertmanager.port of the service ${toString target.id} that imports its module is ${toString config.idr.alertmanager.port}.";
+            message = "The ${path} of Mimir's service ${toString ruler.id} sends alerts to port ${toString alertmanager.port}, but idr.alertmanager.port of the service ${toString target.id} that imports its module is ${toString config.idr.alertmanager.port}.";
           }
         ];
       }
@@ -103,21 +83,32 @@ in {
   _class = "service";
   imports = [top.self.modules.service.mesh];
 
-  options.idr.${app} = {
+  options.idr.mimir = {
     rules = mkOption {
       type = types.attrsOf (types.attrsOf (types.attrsOf group));
       default = {};
-      example = lib.literalExpression example;
+      example = lib.literalExpression ''
+        {
+          anonymous.operations.disks.rules = [
+            {
+              alert = "DiskAlmostFull";
+              expr = "node_filesystem_avail_bytes / node_filesystem_size_bytes < 0.05";
+              for = "15m";
+              labels.severity = "page";
+            }
+          ];
+        }
+      '';
       description = ''
-        Rule groups of ${name}'s ruler, by tenant, namespace and group name,
-        each a group of a Prometheus rule file with ${language} expressions;
+        Rule groups of Mimir's ruler, by tenant, namespace and group name,
+        each a group of a Prometheus rule file with PromQL expressions;
         the group's `name` is the attribute's. The ruler evaluates a tenant's
         groups on that tenant's data. The sink modules of the collectors add
         the alert groups that sources declare in `idr.telemetry`, with the
         source's name as namespace; other rules take a namespace of their
         own. A group that is defined more than once must be the same in
         each definition. Building the service checks the rules with
-        `${lint.program} ${lib.concatStringsSep " " lint.arguments}`.
+        `mimirtool rules lint --dry-run --enable-experimental-functions`.
       '';
     };
     alertmanager = mkOption {
@@ -130,7 +121,7 @@ in {
           };
           psk = mkOption {
             type = top.idr-lib.types.secretSource;
-            description = "Source of the mesh PSK shared by ${name} and the Alertmanager. Both machines read it.";
+            description = "Source of the mesh PSK shared by Mimir and the Alertmanager. Both machines read it.";
           };
           port = mkOption {
             type = types.port;
@@ -142,7 +133,7 @@ in {
             readOnly = true;
             description = ''
               Module for the Alertmanager's service to import: it declares
-              ${name} as its mesh peer with the PSK and opens `port` to it.
+              Mimir as its mesh peer with the PSK and opens `port` to it.
               Where the service has `idr.alertmanager.port`, the two must
               agree.
             '';
@@ -153,9 +144,9 @@ in {
       default = null;
       description = ''
         The Alertmanager that the ruler sends the alerts of every tenant
-        to, a service of the mesh, which becomes a peer of ${name}'s
-        service: the default of `${lib.concatStringsSep "." urlSetting}` is
-        then `${alertmanagerUrlPrefix}<id>.mesh:<port>`. Without it, an alert reaches no
+        to, a service of the mesh, which becomes a peer of Mimir's
+        service: the default of `limits.ruler_alertmanager_client_config.alertmanager_url` is
+        then `dns+http://<id>.mesh:<port>`. Without it, an alert reaches no
         Alertmanager unless the settings name one.
       '';
     };
@@ -165,17 +156,17 @@ in {
     assertions = [
       {
         assertion = badTenants == [] && badNamespaces == [];
-        message = "idr.${app}.rules of service ${unit} has tenants or namespaces that cannot be the names of its directories and files: ${lib.concatStringsSep ", " (badTenants ++ badNamespaces)}.";
+        message = "idr.mimir.rules of service ${unit} has tenants or namespaces that cannot be the names of its directories and files: ${lib.concatStringsSep ", " (badTenants ++ badNamespaces)}.";
       }
       {
         assertion = readsRules || cfg.rules == {};
-        message = ''idr.${app}.rules of service ${unit} has rules that ${name} would not read. They are in ${config.configData.rules.path}, which ${name} reads only with ${lib.concatStringsSep "." store.type} = "local" and ${lib.concatStringsSep "." store.directory} = "${config.configData.rules.path}" in idr.${app}.settings. Set them so, or set idr.${app}.rules = lib.mkForce {} to do without the rules, the alerts that sources declare included.'';
+        message = ''idr.mimir.rules of service ${unit} has rules that Mimir would not read. They are in ${config.configData.rules.path}, which Mimir reads only with ruler_storage.backend = "local" and ruler_storage.local.directory = "${config.configData.rules.path}" in idr.mimir.settings. Set them so, or set idr.mimir.rules = lib.mkForce {} to do without the rules, the alerts that sources declare included.'';
       }
     ];
 
     configData.rules.source = rulesDirectory;
 
-    idr.${app}.settings = lib.mkIf (cfg.alertmanager != null) (lib.setAttrByPath urlSetting (lib.mkDefault "${alertmanagerUrlPrefix}${cfg.alertmanager.id}.mesh:${toString cfg.alertmanager.port}"));
+    idr.mimir.settings = lib.mkIf (cfg.alertmanager != null) {limits.ruler_alertmanager_client_config.alertmanager_url = lib.mkDefault "dns+http://${cfg.alertmanager.id}.mesh:${toString cfg.alertmanager.port}";};
     idr.mesh.peers = lib.mkIf (cfg.alertmanager != null) {${cfg.alertmanager.id}.psk = cfg.alertmanager.psk;};
   };
 }

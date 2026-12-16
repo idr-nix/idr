@@ -169,8 +169,6 @@ top @ {lib, ...}: let
   in "file-${word}-${builtins.substring 0 8 (builtins.hashString "sha512" path)}";
 
   # A declaration in idr.certs, rather than a SOPS file or its derivation.
-  # One part of an IPv4 address in dotted-decimal form.
-  ipv4Octet = "(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])";
   isDeclaration = value: lib.isAttrs value && !(value ? outPath);
   # One certificate from several mentions, each a declaration or its SOPS
   # file. They must name the same certificate and file; the declarations'
@@ -201,6 +199,145 @@ in
       if builtins.pathExists team_path
       then builtins.fromTOML (builtins.readFile team_path)
       else {};
+
+    /**
+    Sandboxes for the serviceConfig of systemd services.
+    */
+    hardening = import ./hardening.nix {inherit lib;};
+
+    /**
+    Build a systemd socket and its forwarding service. Install both under
+    the same unit name without a suffix. The listener and the forwarding
+    command can run in different network namespaces, given as paths.
+
+    Use protocol "tcp" for stream listeners (including Unix sockets) or
+    "udp" for datagrams. The command receives the listening descriptors
+    from systemd and must signal readiness for streams. Supply socket
+    lifecycle dependencies in socket and service overrides in serviceConfig.
+    */
+    mkSocketProxy = {
+      unit,
+      description,
+      listen,
+      command,
+      listenNamespace ? null,
+      connectNamespace ? null,
+      protocol ? "tcp",
+      before ? [],
+      socket ? {},
+      serviceConfig ? {},
+    }:
+      assert lib.assertMsg (lib.elem protocol ["tcp" "udp"]) "mkSocketProxy expects tcp or udp."; let
+        udp = protocol == "udp";
+        place = path: lib.optionalAttrs (path != null) {NetworkNamespacePath = path;};
+      in {
+        socket = lib.recursiveUpdate socket {
+          inherit description;
+          # A namespace is an ordinary service. Waiting for it before
+          # sockets.target would create a cycle through basic.target.
+          unitConfig.DefaultDependencies = false;
+          conflicts = ["shutdown.target"];
+          before = ["shutdown.target"] ++ before ++ (socket.before or []);
+          listenStreams = lib.optionals (!udp) listen;
+          socketConfig =
+            place listenNamespace
+            // lib.optionalAttrs udp {
+              ListenDatagram = listen;
+              PassPacketInfo = true;
+            };
+        };
+        service = {
+          enable = socket.enable or true;
+          inherit description;
+          requires = ["${unit}.socket"];
+          after = ["${unit}.socket"];
+          # Retain the socket when the forwarding process changes.
+          stopIfChanged = false;
+          unitConfig.StartLimitIntervalSec = 0;
+          serviceConfig = idr-lib.hardening.service (place connectNamespace
+            // {
+              Type =
+                if udp
+                then "exec"
+                else "notify";
+              ExecStart = command;
+              PrivateUsers = true;
+              ProcSubset = "pid";
+            }
+            // serviceConfig);
+        };
+      };
+
+    /**
+    A TCP or UDP port from 1 through 65535, or an inclusive range
+    written as `{ from = 50000; to = 60000; }`.
+    */
+    types.portOrRange = let
+      port = lib.types.ints.between 1 65535;
+    in
+      lib.types.either port (lib.types.submodule {
+        options = {
+          from = lib.mkOption {
+            type = port;
+            description = "First port of the range.";
+          };
+          to = lib.mkOption {
+            type = port;
+            description = "Last port of the range.";
+          };
+        };
+      });
+
+    /**
+    The transport protocol of a port, either `"tcp"` or `"udp"`.
+    */
+    types.transportProtocol = lib.types.enum ["tcp" "udp"];
+
+    /**
+    A TCP or UDP rule such as `{ proto = "tcp"; port = 443; }`.
+    An inclusive port range must start at or below its upper bound.
+    */
+    types.portRule = lib.types.submodule {
+      options = {
+        proto = lib.mkOption {
+          type = idr-lib.types.transportProtocol;
+          description = "Transport protocol.";
+        };
+        port = lib.mkOption {
+          type = lib.types.addCheck idr-lib.types.portOrRange (value: builtins.isInt value || value.from <= value.to);
+          description = "Port number or inclusive port range.";
+        };
+      };
+    };
+
+    /**
+    A bare IPv4 or IPv6 address accepted by `ip.isUnicast`.
+    */
+    types.unicastAddress = lib.types.addCheck lib.types.str idr-lib.ip.isUnicast // {description = "unicast IPv4 or IPv6 address";};
+
+    /**
+    Whether two selectors share a protocol and at least one port.
+    Each takes `proto` and `port`, where `port` is a number or an inclusive
+    range. Other fields such as source addresses are ignored.
+
+    # Example
+
+    ```nix
+    portsOverlap {proto = "tcp"; port = 443;} {proto = "tcp"; port = {from = 440; to = 443;}}
+    => true
+    ```
+
+    # Type
+
+    ```
+    portsOverlap :: AttrSet -> AttrSet -> Bool
+    ```
+    */
+    portsOverlap = a: b:
+      a.proto
+      == b.proto
+      && (a.port.from or a.port) <= (b.port.to or b.port)
+      && (b.port.from or b.port) <= (a.port.to or a.port);
 
     /**
     Route selected traffic through an uplink and use its source address.
@@ -747,6 +884,19 @@ in
     mkLocalIPv6 = mkIPv6 "fdcd:2227:0b15";
 
     /**
+    IPv4 and IPv6 operations. `normalized address` gives a consistent
+    spelling for comparison. `isUnicast address` accepts host addresses
+    for private or public interfaces, excluding loopback, link-local,
+    unspecified, multicast and IPv4-mapped IPv6 addresses.
+
+    `isNetwork value` accepts a bare address or a CIDR with zero host bits.
+    `contains outer inner` checks whether all of inner lies in outer.
+    `bounds value` returns the inclusive `first` and `last` addresses.
+    A bare address represents a single host in both operations.
+    */
+    ip = import ./ip.nix {inherit lib isIPv4;};
+
+    /**
     Check whether a string is an IPv6 address without a prefix length.
 
     # Type
@@ -760,18 +910,8 @@ in
     ip
     : A string potentially representing an IPv6 address
     */
-    isIPv6 = ip: let
-      octet = ipv4Octet;
-      ipv4Tail = builtins.match "(.*:)${octet}\\.${octet}\\.${octet}\\.${octet}" ip;
-      # A dotted IPv4 tail occupies two hextets; only its width matters here.
-      address =
-        if ipv4Tail == null
-        then ip
-        else "${builtins.head ipv4Tail}0:0";
-    in
-      !(lib.hasInfix "/" ip)
-      && lib.all (part: builtins.stringLength part <= 4) (lib.splitString ":" address)
-      && (builtins.tryEval (lib.network.ipv6.fromString address).address).success;
+    isIPv6 = ip:
+      lib.hasInfix ":" ip && (builtins.tryEval (idr-lib.ip.normalized ip)).success;
 
     /**
     Check whether a string is an IPv4 address in dotted-decimal form,
@@ -789,9 +929,44 @@ in
     : A string potentially representing an IPv4 address
     */
     isIPv4 = ip: let
-      octet = ipv4Octet;
+      octet = "(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])";
     in
       builtins.match "${octet}\\.${octet}\\.${octet}\\.${octet}" ip != null;
+
+    /**
+    Extract a lowercase DNS name and port from an HTTP or HTTPS URL.
+    For example, `https://Cache.Example.org./store` gives
+    `cache.example.org:443`. Return null for IP literals, other schemes
+    and non-string inputs. This extracts the endpoint without validating
+    the URL.
+    */
+    httpHostPort = url: let
+      parts = builtins.match "(https?)://([^/?#@]*@)?([A-Za-z0-9.-]+)(:([0-9]+))?([/?#].*)?" url;
+      host = lib.toLower (lib.removeSuffix "." (lib.elemAt parts 2));
+      port =
+        if lib.elemAt parts 4 != null
+        then lib.elemAt parts 4
+        else if lib.elemAt parts 0 == "https"
+        then "443"
+        else "80";
+    in
+      if !(lib.isString url) || parts == null || builtins.match "[0-9.]+" host != null
+      then null
+      else "${host}:${port}";
+
+    /**
+    Check a DNS name or `host:port` against the mesh suffix and the
+    exact and wildcard names of the supplied peers. A null endpoint
+    yields null, so callers can select external endpoints with `== false`.
+    */
+    mesh.inMesh = peers: endpoint:
+      if endpoint == null
+      then null
+      else let
+        host = lib.head (lib.splitString ":" endpoint);
+        matches = name: name == host || (lib.hasPrefix "*." name && lib.hasSuffix (lib.removePrefix "*" name) host);
+      in
+        lib.hasSuffix ".mesh" host || lib.any (peer: lib.any matches peer.names) (lib.attrValues peers);
 
     /**
     The address at which a client on the same host reaches a server that
@@ -1151,6 +1326,41 @@ in
       };
 
     /**
+    A Coraza policy for a gateway or one of its callers. Keep the
+    declared values, including nulls, when hashing or storing a policy.
+    */
+    types.corazaPolicy = import ./coraza-policy.nix {inherit lib;};
+
+    /**
+    Resolve the mode-dependent settings of a `types.corazaPolicy` for
+    the gateway's transport. Resolving them before hashing would change
+    the revision of policies with implicit defaults.
+    */
+    resolveCorazaPolicy = policy: let
+      detect = policy.mode == "detect";
+      action = lib.defaultTo (
+        if detect
+        then "ProcessPartial"
+        else "Reject"
+      );
+    in
+      policy
+      // {
+        failureMode = lib.defaultTo (
+          if detect
+          then "open"
+          else "closed"
+        ) (policy.failureMode or null);
+        requestBodyLimitAction = action (policy.requestBodyLimitAction or null);
+        responseBodyLimitAction = action (policy.responseBodyLimitAction or null);
+      };
+
+    /**
+    The hexadecimal SHA-256 digest of a value serialized by `builtins.toJSON`.
+    */
+    hashJSON = value: builtins.hashString "sha256" (builtins.toJSON value);
+
+    /**
     Generate a sha512 hash & returns first n letters.
 
     # Type
@@ -1505,7 +1715,7 @@ in
     nixosConfigurations
     : The machines that may use the cluster
     */
-    meshRbac = import ../mesh/rbac.nix {inherit lib;};
+    meshRbac = import ./mesh-rbac.nix {inherit lib;};
 
     /**
     Helpers for the configuration of Grafana Alloy, which `idr.alloy`
@@ -1584,7 +1794,7 @@ in
     nixosConfigurations
     : The machines that may run the collector; others are skipped
     */
-    alloy = import ../alloy/lib.nix {
+    alloy = import ./alloy.nix {
       inherit lib;
       inherit (idr-lib) isSecret;
     };

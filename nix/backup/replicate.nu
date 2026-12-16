@@ -7,7 +7,9 @@ def main [manifest_file: path] {
     let machine = $target.machineId | split chars | chunks 4 | each { str join } | str join ":"
     $"($target.networkPrefix):($workspace):($machine)"
   } else { $target.host }
-  let options = if $local_vm { [-p ($target.port | into string)] } else { $target.sshOptions }
+  # OpenSSH takes the first port supplied. Fall back to the source's SSH
+  # port when the deployment arguments don't override it.
+  let options = (if $local_vm { [] } else { $target.sshOptions }) ++ [-p ($target.port | into string)]
   let ssh_config = $env.RUNTIME_DIRECTORY | path join "ssh_config"
   let ssh_options = [
     -G -T -F /dev/null -l $target.user -i $target.identity

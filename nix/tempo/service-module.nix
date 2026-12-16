@@ -109,29 +109,6 @@ in {
     top.self.modules.service.telemetry
     top.self.modules.service.kafka-client
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
-    (lib.modules.importApply ../grafana/query-gateway.nix {
-      inherit top;
-      kind = "tempo";
-    })
-    (lib.modules.importApply ../alloy/gateway.nix {
-      inherit top;
-      kind = "tempo";
-      # OTLP traces over gRPC.
-      paths = ["/opentelemetry.proto.collector.trace.v1.TraceService/Export"];
-      grpc = true;
-      port = tempo: tempo.otlpPort;
-      # Its OTLP port answers only gRPC. With replicas, the distributor takes
-      # the pushes, and answers /ready only on loopback.
-      ready = tempo:
-        if tempo.replicas.enable
-        then {tcp.port = tempo.otlpPort;}
-        else {
-          http = {
-            inherit (tempo) port;
-            path = "/ready";
-          };
-        };
-    })
   ];
 
   options.idr.tempo = {
@@ -150,6 +127,20 @@ in {
       type = types.port;
       default = 4317;
       description = "TCP port on which Tempo receives traces with OTLP over gRPC, on every address of its mesh namespace: the `port` of the collectors' sinks of kind `tempo`.";
+    };
+    gateway.id = mkOption {
+      type = types.nullOr (types.strMatching "[0-9a-f]{12}");
+      default = null;
+      example = "10c100000011";
+      description = ''
+        Mesh ID of the gateway that takes the collectors' pushes in place of
+        Tempo; null for none, when the collectors reach Tempo's API directly.
+        The gateway is the sub-service `gateway`, an Envoy service, linked to
+        Tempo's instance on its machine, and comes with the `module` of the
+        sinks that name it. It takes only their pushes, each on the sink's
+        port, to the sink's tenant, and Tempo takes no collectors other than
+        through it. Envoy's settings are those of `services.gateway`.
+      '';
     };
     replicas = {
       enable = lib.mkEnableOption "Tempo's Kafka-backed microservices on replicated mesh instances";

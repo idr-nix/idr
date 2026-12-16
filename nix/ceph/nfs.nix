@@ -143,7 +143,7 @@ in {
         # PR_SET_IO_FLUSHER needs CAP_SYS_RESOURCE in the host user namespace
         # to prevent deadlocks on local mounts. Ganesha then calls capset.
         AmbientCapabilities = ["CAP_SYS_RESOURCE"];
-        SystemCallFilter = (import ../systemd/service-syscalls.nix) ++ ["capset"];
+        SystemCallFilter = config.idr.preset.systemCallFilter ++ ["capset"];
         # Ganesha clears its umask at startup.
         StateDirectory = state;
         StateDirectoryMode = "0700";

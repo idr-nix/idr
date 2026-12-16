@@ -5,10 +5,11 @@ top: {
   ...
 }: let
   inherit (lib) mkOption types;
+  inherit (top.idr-lib) hardening;
   cfg = config.idr.mesh;
   port = types.ints.between 1 65535;
   ipv6Prefix = types.strMatching "fd[0-9a-f]{2}(:[0-9a-f]{4}){2}";
-  inherit (import ./paths.nix {inherit lib;}) identity shared nameFile;
+  inherit (import ./paths.nix {inherit lib;}) identity shared;
   value = name: service: declaration: "${shared name service}/values/${service.id}/${declaration}.json";
   # The instance's declarations, which the workload sees as
   # /run/idr-mesh/declarations.
@@ -74,6 +75,11 @@ top: {
     if lib.length found == 1
     then lib.head found
     else null;
+  acknowledgements = import ./acknowledgements.nix {
+    inherit lib pkgs;
+    inherit (top.idr-lib) serviceUnitName;
+    services = config.systemd.services;
+  };
   # Gives each mesh service, sub-services too, its cluster and the cluster's
   # prefix.
   prefixModule = {config, ...}: {
@@ -84,10 +90,13 @@ top: {
         modules = [prefixModule];
       });
     };
-    config = lib.mkIf config.idr.mesh.enable {
-      idr.mesh.cluster = clusterOf config.idr.mesh;
-      idr.mesh.ipv6Prefix = prefixOf (clusterOf config.idr.mesh);
-    };
+    config = lib.mkIf config.idr.mesh.enable (lib.mkMerge [
+      {
+        idr.mesh.cluster = clusterOf config.idr.mesh;
+        idr.mesh.ipv6Prefix = prefixOf (clusterOf config.idr.mesh);
+      }
+      (acknowledgements config)
+    ]);
   };
   # Peers in the service's own cluster are reached over WireGuard, `peers`
   # here, and those in other clusters or declared with `link` over links on
@@ -121,10 +130,7 @@ top: {
     declared
     // {
       inherit cluster peers links joined networkUnits;
-      nameFile =
-        if !lib.isAttrs declared.instanceName
-        then null
-        else nameFile name declared.instanceName declared.dataDir;
+      nameFile = declared.instanceName.path or null;
       singleton =
         declared.singleton
         // {
@@ -154,9 +160,9 @@ in {
   key = toString ./nixos-module.nix;
 
   imports = with lib.modules; [
-    ../private-groups/nixos-module.nix
-    ../preset/network/physical.nix
+    top.self.modules.nixos.private-groups
     top.self.modules.nixos.network
+    top.self.modules.nixos.systemd
     {
       assertions = [
         {
@@ -165,10 +171,10 @@ in {
         }
       ];
     }
-    (importApply ./singleton.nix {inherit setupExe meshServices;})
-    (importApply ./health.nix {inherit meshExe;})
-    (importApply ./netd.nix {inherit meshExe;})
-    (importApply ./netns.nix {inherit top setupExe meshServices;})
+    (importApply ./singleton.nix {inherit hardening setupExe meshServices;})
+    (importApply ./health.nix {inherit hardening meshExe;})
+    (importApply ./netd.nix {inherit hardening meshExe;})
+    (importApply ./netns.nix {inherit setupExe meshServices;})
     (importApply ./dns.nix {inherit setupExe meshServices;})
     (importApply ./firewall.nix {inherit setupExe meshServices;})
     (importApply ./link.nix {inherit setupExe meshServices;})
@@ -178,10 +184,10 @@ in {
     })
     (importApply ./tls.nix {inherit meshServices identity shared;})
     (importApply ./declarations.nix {inherit meshServices identity shared value given;})
-    (importApply ./agent.nix {inherit meshExe meshEtcd;})
+    (importApply ./agent.nix {inherit hardening meshExe meshEtcd;})
     (importApply ./psk.nix {inherit meshExe meshServices;})
     (importApply ./telemetry.nix {inherit meshExe meshServices;})
-    (importApply ./rolling.nix {inherit setupExe meshServices meshEtcd;})
+    (importApply ./rolling.nix {inherit hardening setupExe meshServices meshEtcd;})
   ];
 
   options.system.services = mkOption {

@@ -2,13 +2,16 @@
 # and that each refers to its inputs and to no other data source. Grafana's
 # machine validates them fully, with Grafana itself. One derivation depends
 # on the dashboards alone, so machines that declare the same ones share it.
-{plan}: {
+{
+  plan,
+  top,
+}: {
   lib,
   pkgs,
   ...
 }: let
   # It runs where the machine is built.
-  provision = lib.getExe (pkgs.buildPackages.callPackage ../grafana/provisioner {});
+  provision = lib.getExe top.self.packages.${pkgs.stdenv.buildPlatform.system}.idr-grafana-provision;
   declared = lib.concatLists (lib.mapAttrsToList (source: dashboards:
     lib.mapAttrsToList (name: dashboard: {
       name = "${source}/${name}";

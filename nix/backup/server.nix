@@ -5,10 +5,6 @@ _: {
   pkgs,
   ...
 }: let
-  # An isolated uplink is in the physical namespace, and names resolve there
-  # through that namespace's resolver.
-  physical = config.idr.network.physical.enable or false;
-  resolved = physical && config.services.resolved.enable;
   cfg = config.idr.backup.server;
   identity = (builtins.head (builtins.filter (key: key.type == "ed25519") config.services.openssh.hostKeys)).path;
   machineId = config.idr.preset.base.id or null;
@@ -35,6 +31,15 @@ _: {
       '';
     }))
   cfg.nodes);
+  workspaceRoute = target: let
+    machine = lib.concatStringsSep ":" (lib.genList (i: builtins.substring (4 * i) 4 target.machineId) 3);
+  in {
+    workspace = true;
+    proto = "tcp";
+    inherit (target) port;
+    masquerade = true;
+    destinations = ["${target.networkPrefix}:0:0:${machine}"];
+  };
   prepare = pkgs.writers.writeNu "idr-backup-prepare" ''
     let dataset = ${builtins.toJSON cfg.dataset}
     let exists = ^/run/booted-system/sw/bin/zfs list -H -o name $dataset | complete
@@ -66,50 +71,64 @@ in {
 
   config = lib.mkIf cfg.enable (lib.mkMerge [
     {
-      systemd.services =
-        {
-          idr-backup-prepare = {
-            description = "Prepare the backup destination";
-            wantedBy = ["multi-user.target" "sysinit-reactivation.target"];
-            after = ["zfs.target"];
-            before = ["sanoid.service"];
-            partOf = ["sysinit-reactivation.target"];
-            serviceConfig = {
-              Type = "oneshot";
-              RemainAfterExit = true;
-              ExecStart = prepare;
-            };
+      idr.network.namespaces.backup.links.physical = {
+        ssh =
+          lib.mapAttrsToList (_: target: {
+            inherit (target) host port;
+            sshOpts = target.sshOptions;
+          })
+          targets;
+        routes = map workspaceRoute (lib.filter (t: t.networkPrefix != null) (lib.attrValues targets));
+      };
+      # Without a physical namespace, the jobs' routes pass through root.
+      networking = lib.mkIf (!config.idr.network.physical.enable) {
+        nftables.enable = lib.mkDefault true;
+        firewall.filterForward = lib.mkDefault true;
+      };
+      # Target names depend on deploy metadata. Keep them out of the
+      # modular service inventory used to evaluate that metadata.
+      system.services.idr-backup = {
+        idr.network = {
+          join = "backup";
+          units = lib.attrNames targets;
+          # Preparation and ZFS receive need administrative filesystem operations.
+          keepCapabilities.service = ["CAP_SYS_ADMIN"];
+          keepCapabilities.services = lib.mapAttrs (_: _: ["CAP_SYS_ADMIN"]) targets;
+        };
+        process.argv = [prepare];
+        systemd.service = {
+          description = "Prepare the backup destination";
+          aliases = ["idr-backup-prepare.service"];
+          wantedBy = ["multi-user.target" "sysinit-reactivation.target"];
+          after = ["zfs.target"];
+          before = ["sanoid.service"];
+          partOf = ["sysinit-reactivation.target"];
+          serviceConfig = {
+            Type = "oneshot";
+            Restart = "no";
+            RemainAfterExit = true;
           };
-        }
-        // lib.mapAttrs' (name: target:
-          lib.nameValuePair "idr-backup-${name}" {
+        };
+        systemd.services =
+          lib.mapAttrs (name: target: {
             description = "Back up ${name}";
             startAt = cfg.interval;
-            after =
-              ["idr-backup-prepare.service" "network.target" "sshd.service"]
-              ++ lib.optional physical "idr-physical-netns.service"
-              ++ lib.optional resolved "idr-physical-resolved.service";
-            requires = ["idr-backup-prepare.service"] ++ lib.optional physical "idr-physical-netns.service";
-            wants = lib.optional resolved "idr-physical-resolved.service";
+            after = ["idr-backup.service" "network.target" "sshd.service"];
+            requires = ["idr-backup.service"];
             path = [pkgs.openssh pkgs.sanoid pkgs.coreutils];
-            serviceConfig =
-              {
-                Type = "oneshot";
-                User = "root";
-                RuntimeDirectory = "idr-backup-${name}";
-                RuntimeDirectoryMode = "0700";
-                UMask = "0077";
-                PrivateTmp = true;
-                ImportCredential = ["idr.workspace-id"];
-                ExecStart = "${worker} ${pkgs.writers.writeJSON "idr-backup-${name}.json" (target // {inherit identity;})}";
-              }
-              // lib.optionalAttrs physical {NetworkNamespacePath = "/run/netns/physical";}
-              // lib.optionalAttrs resolved {
-                BindReadOnlyPaths = ["/run/idr-physical/resolve:/run/systemd/resolve"];
-                InaccessiblePaths = ["-/run/nscd"];
-              };
+            serviceConfig = {
+              Type = "oneshot";
+              ExecStart = "${worker} ${pkgs.writers.writeJSON "${target.alias}.json" (target // {inherit identity;})}";
+              User = "root";
+              RuntimeDirectory = target.alias;
+              RuntimeDirectoryMode = "0700";
+              UMask = "0077";
+              PrivateTmp = true;
+              ImportCredential = ["idr.workspace-id"];
+            };
           })
-        targets;
+          targets;
+      };
 
       services.sanoid.datasets.${cfg.dataset} = {
         use_template = ["idr_long_term"];
@@ -119,9 +138,8 @@ in {
       };
     }
     (lib.optionalAttrs (options ? idr.telemetry) {
-      idr.telemetry.sources.idr-backup.units =
-        ["idr-backup-prepare.service"]
-        ++ lib.concatMap (name: ["idr-backup-${name}.service" "idr-backup-${name}.timer"]) (lib.attrNames targets);
+      idr.telemetry.helperUnits.idr-backup =
+        lib.mapAttrsToList (_: target: "${target.alias}.timer") targets;
     })
   ]);
 }

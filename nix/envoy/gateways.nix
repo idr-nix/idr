@@ -9,16 +9,20 @@ top: {
   mesh = config.idr.mesh;
   meshId = mesh.id;
   idType = types.strMatching "[0-9a-f]{12}";
-  coraza = import ./coraza.nix {inherit lib;};
+  inherit (top.idr-lib.types) corazaPolicy;
+  coraza = import ./coraza.nix {
+    inherit lib;
+    inherit (top) idr-lib;
+  };
   policyOption = direction:
     mkOption {
-      type = types.nullOr coraza.shared.type;
+      type = types.nullOr corazaPolicy;
       default = null;
       description = "Coraza policy for this service's HTTP traffic at its ${direction}.";
     };
   routePolicies = direction:
     mkOption {
-      type = types.attrsOf (types.nullOr coraza.shared.type);
+      type = types.attrsOf (types.nullOr corazaPolicy);
       default = {};
       description = ''
         Overrides of this application's Coraza policy by Envoy HTTP route name at its ${direction}.

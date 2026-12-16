@@ -1,4 +1,5 @@
 {
+  hardening,
   meshExe,
   meshEtcd,
 }: {
@@ -9,8 +10,7 @@
   utils,
   ...
 }: let
-  physical = import ../preset/network/units.nix {inherit config lib;};
-  hardening = import ../systemd/hardening.nix lib;
+  physical = config.idr.network.physical.units;
   cfg = config.idr.mesh;
   port = toString cfg.portRange.from;
   # Journals and instance IDs. A dynamic user's state lives below /var/lib/private.

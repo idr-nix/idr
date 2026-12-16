@@ -70,14 +70,12 @@ in {
     ];
     systemd.services.sops-install-secrets.after = ["systemd-tmpfiles-setup.service"];
     networking.hosts = lib.mapAttrs' (name: ip: lib.nameValuePair ip ["etcd-${name}.example.test"]) addresses;
-    # Exercise both supported endpoint families and firewall implementations.
     networking.interfaces.eth1.ipv6.addresses = [
       {
         address = ipv6Addresses.${name};
         prefixLength = 64;
       }
     ];
-    networking.nftables.enable = name == "gamma";
     # Each member has an actual persistent volume, as required by the docs.
     virtualisation.emptyDiskImages = [
       {
@@ -122,6 +120,7 @@ in {
         cert = lib.mkIf (!authority) config.idr.secrets."${name}-cert";
         certKey = lib.mkIf (!authority) config.idr.secrets."${name}-cert-key";
         clusterToken = "public-documentation-test";
+        membershipCoordinator = lib.mkDefault null;
         publicHostname = "etcd-${name}.example.test";
         allowedIPs = ["192.168.1.0/24"];
         peers = lib.genAttrs others (_: {});

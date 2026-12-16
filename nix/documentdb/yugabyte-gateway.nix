@@ -35,5 +35,7 @@ in
     postInstall = "mv $out/bin/documentdb_gateway $out/bin/documentdb-gateway";
     # End-to-end tests need a running YSQL server.
     doCheck = false;
+    # Keep platform discovery independent of the version from the package set.
+    meta.description = "DocumentDB gateway for YugabyteDB";
     meta.platforms = ["x86_64-linux" "aarch64-linux"];
   }

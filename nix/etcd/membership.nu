@@ -186,4 +186,87 @@ def "main promote" [parameters: path] {
   }
 }
 
+# The socket supplies the address, not the requester. WireGuard allows
+# each peer to send from its own /128 only.
+def "main serve" [parameters: path] {
+  let cfg = open $parameters
+  let remote = $"http://[($env.REMOTE_ADDR)]" | url parse | get host
+  let peer = $cfg.peers | transpose name url | where {|p| ($p.url | url parse | get host) == $remote } | first
+  let request = ^head --bytes=256 | from json
+  $env.ETCDCTL_USER = "root"
+  $env.ETCDCTL_PASSWORD = open --raw ($env.CREDENTIALS_DIRECTORY | path join root-password) | str trim --right
+  let live = ^etcdctl --hex member list | from json
+  if not ($live.members | any {|m| $m.name? == $cfg.name and $m.peerURLs == [$cfg.url] and not ($m.isLearner? | default false) }) {
+    error make {msg: "The membership coordinator must be an existing voter in the configured cluster."}
+  }
+  let mine = $live.members | where {|m| $m.peerURLs == [$peer.url] }
+  if ($mine | is-empty) {
+    if $request.action == "join" and $request.id? == null and (can-add $live.members $peer.url) and not ($live.members | any {|m| $m.name? == $peer.name }) {
+      ^etcdctl --hex member add $peer.name --learner $"--peer-urls=($peer.url)" | ignore
+    }
+    # Re-read after the change, including when an add reply was lost.
+    return
+  }
+  let member = $mine.0
+  if ($member.name? | is-not-empty) and $member.name != $peer.name {
+    error make {msg: "The configured peer URL belongs to another member."}
+  }
+  let identity = {cluster: $live.header.cluster_id, id: $member.ID}
+  if $request.action == "promote" {
+    if $request.cluster != $identity.cluster or $request.id != $identity.id {
+      error make {msg: "The learner or its cluster changed."}
+    }
+    if ($member.isLearner? | default false) {
+      ^etcdctl --hex member promote $member.ID | ignore
+      # A promotion can be refused while the learner catches up. Only
+      # acknowledge a voter observed in a subsequent membership listing.
+      return
+    }
+    print ($identity | to json --raw)
+  } else if $request.action == "join" {
+    print ($identity | merge {learner: ($member.isLearner? | default false), urls: ($live.members | get peerURLs | flatten)} | to json --raw)
+  }
+}
+
+def request [cfg: record, message: record] {
+  loop {
+    let reply = $message | to json --raw | ^nc -6 -N -w 12 $cfg.coordinator $cfg.port | complete
+    if $reply.exit_code == 0 and ($reply.stdout | is-not-empty) {
+      return ($reply.stdout | from json)
+    }
+    sleep 2sec
+  }
+}
+
+def "main join" [parameters: path, etcd: path] {
+  if not (initialized) {
+    let saved = if (pending | path exists) { versioned (pending) } else { {} }
+    let live = request (open $parameters) ($saved | insert action "join")
+    if not $live.learner {
+      error make {msg: "Refusing to join as an existing voter without its data."}
+    }
+    let initial = $env.ETCD_INITIAL_CLUSTER | split row "," | where {|entry| ($entry | split row "=" | last) in $live.urls }
+    if ($initial | length) != ($live.urls | length) or $env.ETCD_INITIAL_ADVERTISE_PEER_URLS not-in $live.urls {
+      error make {msg: "The live etcd roster contains an undeclared peer."}
+    }
+    let learner = {version: 1, id: $live.id, cluster: $live.cluster}
+    if $saved != {} and $saved != $learner {
+      error make {msg: "The learner or its cluster changed during enrollment."}
+    }
+    save-state (pending) $learner
+    $env.ETCD_INITIAL_CLUSTER = $initial | str join ","
+  }
+  exec $etcd
+}
+
+def "main confirm-join" [parameters: path] {
+  if not (pending | path exists) { return }
+  let learner = versioned (pending)
+  let result = request (open $parameters) ($learner | insert action "promote")
+  if $result.id != $learner.id or $result.cluster != $learner.cluster {
+    error make {msg: "The learner or its cluster changed during promotion."}
+  }
+  rm (pending)
+}
+
 def main [] {}

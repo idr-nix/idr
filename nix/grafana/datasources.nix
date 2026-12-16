@@ -137,10 +137,15 @@
     # The backend module's own port, where the backend has such a module.
     own = options ? idr.${datasource.kind}.port;
     gated = datasource.queryGateway != null;
-    supportsGateway = options ? idr.${datasource.kind}.queryGateway;
+    supportsGateway = datasource.kind != "alertmanager";
   in {
     _file = "${path} of service ${unit}";
-    imports = [top.self.modules.service.mesh];
+    imports =
+      [top.self.modules.service.mesh]
+      ++ lib.optional (gated && supportsGateway) (lib.modules.importApply ./query-gateway.nix {
+        inherit top;
+        inherit (datasource) kind;
+      });
     config = lib.mkMerge [
       {
         assertions = [
@@ -153,8 +158,8 @@
             message = "Grafana's ${path} of service ${mesh.id} connects to port ${toString datasource.port}, but idr.${datasource.kind}.port of the service ${toString target.id} that imports its module is ${toString config.idr.${datasource.kind}.port}.";
           }
           {
-            assertion = !gated || supportsGateway;
-            message = "Grafana's ${path} needs a backend that provides idr.${datasource.kind}.queryGateway.";
+            assertion = !gated || (supportsGateway && own);
+            message = "Grafana's ${path} sets queryGateway, which only the services of idr's Loki, Mimir, Tempo and Pyroscope modules provide.";
           }
         ];
       }
@@ -169,7 +174,7 @@
           ];
         };
       })
-      (lib.optionalAttrs supportsGateway (lib.mkIf (selected && gated) {
+      (lib.optionalAttrs (gated && supportsGateway) (lib.mkIf selected {
         idr.${datasource.kind}.queryGateway = {
           id = datasource.queryGateway;
           clients."${mesh.id}-${name}" = {

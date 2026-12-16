@@ -6,6 +6,7 @@
   peer,
   port,
   backend,
+  patroniPort,
 }: {
   lib,
   config,
@@ -21,7 +22,7 @@
   pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
   proxy = "documentdb-${builtins.substring 0 12 (builtins.hashString "sha256" name)}";
   hostname = "${id}.mesh";
-  cluster = import ./upstream.nix {inherit id port pg;};
+  cluster = import ./upstream.nix {inherit id port patroniPort;};
   file = pkgs.writeText "${proxy}.json" (builtins.toJSON {
     static_resources = {
       listeners = [

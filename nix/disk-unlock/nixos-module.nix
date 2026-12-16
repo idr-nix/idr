@@ -2,7 +2,7 @@ top: {lib, ...}: {
   key = toString ./nixos-module.nix;
 
   imports =
-    [../preset/network/physical.nix]
+    [top.self.modules.nixos.network]
     ++ map (path: lib.modules.importApply path top) [
       ./client.nix
       ./server.nix

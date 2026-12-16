@@ -14,7 +14,7 @@ import Data.Aeson
 import Data.Aeson.Types (Parser)
 import Data.ByteString.Char8 qualified as BS
 import Data.Char (isAlphaNum, isAscii, isDigit)
-import Data.IP (AddrRange, IP (..), IPv4, IPv6, addr, isMatchedTo, makeAddrRange, mlen)
+import Data.IP (AddrRange, IP (..), IPv4, IPv6, addr, fromIPv6, isMatchedTo, makeAddrRange, mlen, toIPv6)
 import Data.List (nub, sortOn, (\\))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as M
@@ -140,7 +140,7 @@ protocol UDP = "udp"
 
 data Traffic = All | Only Proto (Maybe Ports) deriving (Show, Eq, Ord)
 
-data Route = Route {destination :: Prefix, traffic :: Traffic, via :: Maybe Device, priority :: Int, masquerade :: Bool} deriving (Eq, Show, Ord)
+data Route = Route {destination :: Prefix, traffic :: Traffic, via :: Maybe Device, priority :: Int, masquerade :: Bool, workspace :: Bool} deriving (Eq, Show, Ord)
 
 routesFrom :: Value -> Parser [Route]
 routesFrom = withObject "route" $ \o -> do
@@ -154,7 +154,26 @@ routesFrom = withObject "route" $ \o -> do
   interface <- o .:? "interface"
   priority <- o .: "priority"
   nat <- o .: "masquerade"
-  pure [Route prefix selector interface priority nat | prefix <- ranges]
+  workspace <- o .:? "workspace" .!= False
+  when workspace $ forM_ ranges $ \prefix ->
+    unless (bits prefix == 128) $ fail "Workspace routes need individual IPv6 addresses"
+  pure [Route prefix selector interface priority nat workspace | prefix <- ranges]
+
+-- A workspace is chosen at boot. Never grant an entire QEMU prefix or
+-- install the placeholder address on a production machine.
+workspaceRoutes :: Maybe (Int, Int) -> Config -> Config
+workspaceRoutes ident cfg = cfg {namespaces = fmap space cfg.namespaces}
+  where
+    space ns = ns {links = fmap link ns.links}
+    link e = e {routes = mapMaybe expand e.routes}
+    expand r
+      | not r.workspace = Just r
+      | Just (hi, lo) <- ident,
+        IPv6 ip <- network r.destination =
+          let parts = fromIPv6 ip
+              vm = toIPv6 (take 3 parts ++ [hi, lo] ++ drop 5 parts)
+           in Just r {destination = V6Range (makeAddrRange vm 128)}
+      | otherwise = Nothing
 
 rank :: Route -> (Int, Down Int, Int)
 rank r = (r.priority, Down (bits r.destination), width r.traffic)

@@ -1,9 +1,9 @@
-{...}: {
+top: {...}: {
   perSystem = {pkgs, ...}: {
     checks.physical-wifi = pkgs.testers.runNixOSTest {
       name = "physical-wifi";
       nodes.machine = {lib, ...}: {
-        imports = [./physical.nix];
+        imports = [(lib.modules.importApply ../physical/physical.nix top)];
         environment.systemPackages = [pkgs.iw pkgs.wpa_supplicant];
         networking.wireless = {
           enable = lib.mkOverride 9 true; # QEMU VMs normally disable Wi-Fi.

@@ -14,7 +14,7 @@
   ...
 }: let
   cfg = config.idr.network;
-  inherit (import ../preset/network/ports.nix {inherit lib;}) overlap range;
+  inherit (top.idr-lib) portsOverlap;
   checks = attrs: f: lib.concatLists (lib.mapAttrsToList f attrs);
   known = name: members ? ${resolve name};
   distinct = xs: lib.allUnique (lib.filter (x: x != null) xs);
@@ -26,7 +26,7 @@
     (a.interface == null || b.interface == null || a.interface == b.interface)
     && (a.address == null || b.address == null || a.address == b.address)
     && (a.sources == [] || b.sources == [] || lib.intersectLists a.sources b.sources != [])
-    && overlap a b
+    && portsOverlap a b
     && lib.any (v6: permits v6 a && permits v6 b) [true false];
   disjoint = xs: xs == [] || (!lib.any (conflict (lib.head xs)) (lib.tail xs) && disjoint (lib.tail xs));
   # Only selectors of the same rank can tie. IP spellings and CIDR
@@ -34,24 +34,19 @@
   unambiguous = links: let
     routes = lib.concatLists (lib.mapAttrsToList (peer: l:
       lib.concatMap (r:
-        map (dest: let
-          p =
-            if r.port == null
-            then null
-            else range r.port;
-        in {
+        map (dest: {
           rank = builtins.toJSON [
             dest
             r.priority
             r.proto
             (
-              if p == null
+              if r.port == null
               then null
-              else p.to - p.from
+              else (r.port.to or r.port) - (r.port.from or r.port)
             )
           ];
           path = [peer r.interface r.masquerade];
-          inherit p;
+          inherit (r) proto port;
         })
         r.destinations)
       l.routes)
@@ -63,7 +58,7 @@
         first = lib.head xs;
         rest = lib.tail xs;
       in
-        lib.all (r: first.path == r.path || (first.p != null && (first.p.to < r.p.from || r.p.to < first.p.from))) rest
+        lib.all (r: first.path == r.path || (first.port != null && !portsOverlap first r)) rest
         && separate rest);
   in
     lib.all separate (lib.attrValues (lib.groupBy (r: r.rank) routes));
@@ -101,7 +96,7 @@ in
       message = "Two namespaces have the same address. Set an explicit ipv4.address or ipv6.address on one of them.";
     }
     {
-      assertion = lib.all (e: !lib.any (overlap e) reserved) (publications uplink);
+      assertion = lib.all (e: !lib.any (portsOverlap e) reserved) (publications uplink);
       message = "A published port would intercept a listener reserved on the uplink.";
     }
     {

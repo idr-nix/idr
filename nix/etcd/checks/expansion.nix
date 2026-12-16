@@ -1,0 +1,80 @@
+top: {lib, ...}: {
+  perSystem = {pkgs, ...}: {
+    checks.etcd-expansion = pkgs.testers.runNixOSTest {
+      imports = [(lib.modules.importApply ./auth-fixture.nix {inherit top;})];
+      name = "etcd-expansion";
+      nodes =
+        {
+          alpha = {
+            virtualisation.writableStore = true;
+            idr.network.physical.enable = true;
+            idr.etcd.clusters.main = {
+              instances.alpha.peers = lib.mkForce {};
+              rbac.endpoints = lib.mkForce [{domain = "etcd-alpha.example.test";}];
+            };
+            specialisation.expand.configuration.idr.etcd.clusters.main.instances.alpha = {
+              peers = lib.mkOverride 40 {
+                beta = {};
+                gamma = {};
+              };
+              membershipCoordinator = "alpha";
+              initialClusterState = "existing";
+            };
+          };
+        }
+        // lib.genAttrs ["beta" "gamma"] (name: {
+          idr.etcd.clusters.main.instances.${name} = {
+            membershipCoordinator = "alpha";
+            initialClusterState = "existing";
+          };
+        });
+      testScript = ''
+        import json
+        from datetime import timedelta
+
+        admin = "ip netns exec physical env ETCDCTL_ENDPOINTS=https://etcd-alpha.example.test:2379 etcdctl --user=root:public-test-root "
+        client = "ETCDCTL_ENDPOINTS=https://etcd-gamma.example.test:2379 etcdctl --user=application:public-test-application "
+        alpha.start()
+        alpha.wait_for_unit("idr-etcd-rbac-main.service")
+        pid = alpha.succeed("systemctl show idr-etcd-main@alpha -p MainPID --value").strip()
+        alpha.succeed(f"test /proc/{pid}/ns/net -ef /run/netns/idr-etcd-main@alpha")
+        alpha.fail(f"test /proc/{pid}/ns/net -ef /run/netns/physical")
+        alpha.fail("ip -n idr-etcd-main@alpha link show idr-etcd-wg")
+        alpha.succeed("ip -n physical link show idr-etcd-wg")
+        assert alpha.succeed("systemctl show idr-etcd-wg-keys.service -p NRestarts --value").strip() == "0"
+        first = json.loads(alpha.succeed(admin + "member list -w json"))
+        assert len(first["members"]) == 1
+        alpha.succeed(admin + "put /application/item retained")
+
+        with subtest("two concurrent starts before the coordinator upgrade"):
+            beta.start()
+            gamma.start()
+            for vm in (beta, gamma):
+                vm.wait_for_unit("idr-etcd-wg-keys.service")
+            alpha.succeed("/run/current-system/specialisation/expand/bin/switch-to-configuration test", timeout=timedelta(seconds=120))
+            beta.wait_for_unit("idr-etcd-main@beta.service", timeout=timedelta(seconds=90))
+            gamma.wait_for_unit("idr-etcd-main@gamma.service", timeout=timedelta(seconds=90))
+            live = json.loads(alpha.succeed(admin + "member list -w json"))
+            assert live["header"]["cluster_id"] == first["header"]["cluster_id"]
+            assert {m["name"] for m in live["members"]} == {"alpha", "beta", "gamma"}
+            assert not any(m.get("isLearner", False) for m in live["members"])
+            assert gamma.succeed(client + "get /application/item --print-value-only").strip() == "retained"
+
+        with subtest("a lost promotion reply is safe to retry"):
+            beta_id = next(m["ID"] for m in live["members"] if m["name"] == "beta")
+            marker = json.dumps(dict(version=1, cluster=format(live["header"]["cluster_id"], "x"), id=format(beta_id, "x")))
+            beta.succeed("systemctl stop idr-etcd-main@beta.service")
+            beta.succeed(f"echo '{marker}' > /p1/etcd-beta/idr-learner.json")
+            beta.succeed("systemctl start idr-etcd-main@beta.service", "test ! -e /p1/etcd-beta/idr-learner.json")
+            after = json.loads(alpha.succeed(admin + "member list -w json"))
+            assert {m["ID"] for m in after["members"]} == {m["ID"] for m in live["members"]}
+
+        with subtest("voters can restart without the coordinator"):
+            alpha.shutdown()
+            beta.succeed("systemctl restart idr-etcd-main@beta.service", timeout=timedelta(seconds=60))
+            gamma.wait_until_succeeds(client + "put /application/item recovered")
+            assert beta.succeed(client.replace("etcd-gamma", "etcd-beta") + "get /application/item --print-value-only").strip() == "recovered"
+      '';
+    };
+  };
+}

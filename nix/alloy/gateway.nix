@@ -1,36 +1,67 @@
-# The gateway of a backend for the collectors: an Envoy sub-service, linked
-# to the backend's instance on its machine, that takes only the collectors'
-# pushes. Its listeners stand for tenants: each accepts only writes to its
-# tenant, and a collector reaches only the
-# listeners of its own sinks' tenants.
+# The gateway of a backend for the collectors, which the modules of their
+# sinks bring: an Envoy sub-service, linked to the backend's instance on its
+# machine, that takes only the collectors' pushes. Its listeners stand for
+# tenants: each accepts only writes to its tenant, and a collector reaches
+# only the listeners of its own sinks' tenants.
 {
   top,
   # The backend's options are idr.<kind>.
   kind,
-  # The request paths of the pushes, which come as POST.
-  paths,
-  # Whether the pushes are gRPC, which the backend takes over HTTP/2.
-  grpc ? false,
-  # The backend's port for the pushes, from its options.
-  port,
-  # The check of the backend's readiness through the link, from its options,
-  # as one protocol of idr.mesh.healthChecks.<name> without the host.
-  ready ? backend: {
-    http = {
-      port = port backend;
-      path = "/ready";
-    };
-  },
 }: {
   config,
+  options,
   lib,
   ...
 }: let
   inherit (lib) mkOption types;
-  cfg = config.idr.${kind}.gateway;
+  store = config.idr.${kind};
+  cfg = store.gateway;
   backend = config.idr.mesh;
-  pushPort = port config.idr.${kind};
-  check = ready config.idr.${kind};
+  httpReady.http = {
+    inherit (store) port;
+    path = "/ready";
+  };
+  # The request paths of the pushes, which come as POST, the port that takes
+  # them, and the check of readiness through the link, as one protocol of
+  # idr.mesh.healthChecks.<name> without the host.
+  ingest = {
+    # The push API and OTLP logs.
+    loki = {
+      paths = ["/loki/api/v1/push" "/otlp/v1/logs"];
+      pushPort = store.port;
+      check = httpReady;
+    };
+    # Prometheus remote write, which the collectors use for all metrics.
+    mimir = {
+      paths = ["/api/v1/push"];
+      pushPort = store.port;
+      check = httpReady;
+    };
+    # The push and ingest APIs, which the collectors forward profiles with.
+    pyroscope = {
+      paths = ["/push.v1.PusherService/Push" "/ingest"];
+      pushPort = store.port;
+      # Its /ready is on the admin server, which listens on loopback.
+      check.tcp.port = store.port;
+    };
+    # OTLP traces over gRPC.
+    tempo = {
+      paths = ["/opentelemetry.proto.collector.trace.v1.TraceService/Export"];
+      pushPort = store.otlpPort;
+      # Its OTLP port answers only gRPC. With replicas, the distributor takes
+      # the pushes, and answers /ready only on loopback.
+      check =
+        if store.replicas.enable
+        then {tcp.port = store.otlpPort;}
+        else httpReady;
+    };
+  };
+  inherit (ingest.${kind}) paths pushPort check;
+  grpc = kind == "tempo";
+  multitenancy =
+    if kind == "loki"
+    then "auth_enabled"
+    else "multitenancy_enabled";
   protocol = lib.head (lib.attrNames check);
   tcp = port: {
     proto = "tcp";
@@ -103,55 +134,48 @@
     ];
   };
 in {
-  options.idr.${kind}.gateway = {
-    id = mkOption {
-      type = types.nullOr (types.strMatching "[0-9a-f]{12}");
-      default = null;
-      example = "10c100000011";
-      description = ''
-        Mesh ID of the gateway that takes the collectors' pushes in place of
-        the backend; null for none, when the collectors reach the backend's
-        API directly. The gateway is the sub-service `gateway`, an Envoy
-        service, linked to the backend's instance on its machine. It takes
-        only the pushes of the sinks that name it, each on the sink's port, to
-        the sink's tenant, and the backend takes no collectors other than
-        through it. Envoy's settings are those of `services.gateway`.
-      '';
-    };
-    collectors = mkOption {
-      type = types.attrsOf (types.submodule {
-        options = {
-          psk = mkOption {
-            type = types.nullOr top.idr-lib.types.secretSource;
-            description = "Source of the PSK of the collectors and the gateway.";
-          };
-          listeners = mkOption {
-            type = types.listOf (types.submodule {
-              options = {
-                port = mkOption {
-                  type = types.port;
-                  description = "The gateway's port that the collectors send to.";
-                };
-                tenant = mkOption {
-                  type = types.str;
-                  description = "The tenant that the gateway sets on what reaches the port.";
-                };
-              };
-            });
-            default = [];
-            description = "The ports that the collectors send to, with their tenants.";
-          };
+  # A backend imports the modules of several collectors.
+  key = "${toString ./gateway.nix}#${kind}";
+
+  options.idr.${kind}.gateway.collectors = mkOption {
+    type = types.attrsOf (types.submodule {
+      options = {
+        psk = mkOption {
+          type = types.nullOr top.idr-lib.types.secretSource;
+          description = "Source of the PSK of the collectors and the gateway.";
         };
-      });
-      default = {};
-      internal = true;
-      visible = false;
-      description = "The collectors that send through the gateway, by the mesh ID that connects, as the sink modules of their machines declare them.";
-    };
+        listeners = mkOption {
+          type = types.listOf (types.submodule {
+            options = {
+              port = mkOption {
+                type = types.port;
+                description = "The gateway's port that the collectors send to.";
+              };
+              tenant = mkOption {
+                type = types.str;
+                description = "The tenant that the gateway sets on what reaches the port.";
+              };
+            };
+          });
+          default = [];
+          description = "The ports that the collectors send to, with their tenants.";
+        };
+      };
+    });
+    default = {};
+    internal = true;
+    visible = false;
+    description = "The collectors that send through the gateway, by the mesh ID that connects, as the sink modules of their machines declare them.";
   };
 
-  config = lib.mkIf (cfg.id != null) {
+  # Another service than the backend's module has none of its options.
+  config = lib.optionalAttrs (options ? idr.${kind}.gateway.id) (lib.mkIf (cfg.id != null) {
+    idr.${kind}.settings.${multitenancy} = lib.mkDefault true;
     assertions = [
+      {
+        assertion = store.settings.${multitenancy} == true;
+        message = "idr.${kind}.settings.${multitenancy} must be enabled when using the ingest gateway.";
+      }
       {
         assertion = cfg.id != backend.id;
         message = "idr.${kind}.gateway.id of the service with mesh ID ${backend.id} must be another mesh ID than the backend's own.";
@@ -191,11 +215,8 @@ in {
         routesByPort = lib.mapAttrs routes tenants;
         backendId = backend.id;
         backendPort = pushPort;
-        upstreamProtocol =
-          if grpc
-          then "explicit_http_config"
-          else null;
+        inherit grpc;
       };
     };
-  };
+  });
 }

@@ -18,6 +18,25 @@ top: {
     });
   };
   consumers = config.idr.systemd.mountConsumers;
+  required =
+    lib.mapAttrs (_: paths: let
+      uniquePaths = lib.unique paths;
+      deps = map (path: storage.resolve path null) uniquePaths;
+    in {
+      paths = uniquePaths;
+      units = lib.unique (lib.concatMap (d: d.units) deps);
+      mounts = lib.unique (lib.concatMap (d: d.mounts) deps);
+    })
+    config.idr.systemd.requiredPaths;
+  pathServices =
+    lib.mapAttrs (_: deps: {
+      requires = deps.units;
+      unitConfig = {
+        RequiresMountsFor = map storage.unitPath deps.paths;
+        AssertPathIsMountPoint = lib.mkIf (deps.mounts != []) (map storage.escape deps.mounts);
+      };
+    })
+    required;
   parents = lib.mapAttrs (_: entries: lib.unique (lib.concatMap (p: p.units) entries)) storage.parents;
   # A drop-in also works for an instance of a template. Defining a new
   # service for the instance would shadow the template's ExecStart.
@@ -143,6 +162,16 @@ in {
   options = {
     system.services = services;
     idr.mountProviders = storage.providerOption false;
+    idr.systemd.requiredPaths = mkOption {
+      type = types.attrsOf (types.listOf storage.path);
+      default = {};
+      description = ''
+        Absolute host paths whose storage must be available before a service
+        starts, keyed by systemd service name without the .service suffix.
+        Pull in filesystem mounts and registered mount providers for each
+        path. The file itself need not exist.
+      '';
+    };
     idr.systemd.mountConsumers = mkOption {
       internal = true;
       type = types.lazyAttrsOf (types.listOf types.str);
@@ -152,7 +181,8 @@ in {
   };
   config = {
     systemd.packages = lib.optional (parents != {}) providerUnits;
-    systemd.services = lib.mkMerge (map (r: r.services) requests);
+    idr.systemd.mountConsumers = lib.mapAttrs (_: deps: deps.units) (lib.filterAttrs (_: deps: deps.units != []) required);
+    systemd.services = lib.mkMerge ([pathServices] ++ map (r: r.services) requests);
     systemd.units = lib.mkMerge (map (r: r.units) requests);
     assertions =
       storage.assertions

@@ -54,7 +54,10 @@ in {
       };
     }
     (lib.optionalAttrs (options ? idr.telemetry) (lib.mkIf runsSanoid {
-      idr.telemetry.sources.idr-backup.units = ["sanoid.service" "sanoid.timer"];
+      idr.telemetry =
+        if config.idr.backup.server.enable
+        then {helperUnits.idr-backup = ["sanoid.service" "sanoid.timer"];}
+        else {sources.idr-backup.units = ["sanoid.service" "sanoid.timer"];};
     }))
   ];
 }

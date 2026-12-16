@@ -15,6 +15,7 @@ import Data.Aeson (FromJSON, ToJSON, encode, object, (.=))
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as B
 import Data.ByteString.Lazy.Char8 qualified as BL
+import Data.Char (isHexDigit)
 import Data.IORef
 import Data.List (isSuffixOf, nub)
 import Data.Map.Strict (Map)
@@ -39,6 +40,7 @@ import IDR.Network.Performance qualified as Perf
 import IDR.Network.Routing qualified as Routing
 import IDR.Network.Watch qualified as Watch
 import System.Directory (createDirectoryIfMissing, doesFileExist)
+import System.Environment (lookupEnv)
 import System.FilePath ((</>))
 import System.Posix.Files (fileID, getFileStatus)
 import System.Posix.Signals (Handler (Catch), installHandler, sigHUP)
@@ -221,12 +223,12 @@ mergeScan :: Scan -> Scan -> Scan
 mergeScan (Changed a) (Changed b) = Changed (S.union a b)
 mergeScan _ _ = Full
 
-reconcile :: Maybe Report -> Map String Int -> String -> Scan -> IO (Report, Config, Bool)
-reconcile previous notices trigger requested = do
+reconcile :: Maybe (Int, Int) -> Maybe Report -> Map String Int -> String -> Scan -> IO (Report, Config, Bool)
+reconcile workspaceId previous notices trigger requested = do
   started <- getMonotonicTime
   (mark, samples) <- Perf.start started
   raw <- BS.readFile configFile
-  cfg <- decodeJson configFile raw
+  cfg <- workspaceRoutes workspaceId <$> decodeJson configFile raw
   let ns = cfg.namespaces
   stale <- record raw cfg
   switch <- readSaved 1 (runtime </> "switch.json")
@@ -377,6 +379,13 @@ reconcile previous notices trigger requested = do
 serve :: IO ()
 serve = do
   limitDescriptors
+  directory <- lookupEnv "CREDENTIALS_DIRECTORY"
+  workspaceId <- case directory of
+    Nothing -> pure Nothing
+    Just dir -> File.optionalFile $ do
+      workspace <- B.unpack . B.strip <$> BS.readFile (dir </> "idr.workspace-id")
+      unless (length workspace == 8 && all isHexDigit workspace) $ fail "Invalid workspace ID"
+      pure (read ("0x" ++ take 4 workspace), read ("0x" ++ drop 4 workspace))
   mapM_ (createDirectoryIfMissing True) [runtime, staging, readyDir]
   -- ip link can move an endpoint back into root by passing the
   -- namespace pin from inside the other namespace.
@@ -422,7 +431,7 @@ serve = do
         result <- trySync $ do
           watching <- and <$> (readIORef watches >>= mapM valid . M.toList)
           counts <- readTVarIO notices
-          (current, cfg, full) <- reconcile previous counts trigger (if watching then requested else Full)
+          (current, cfg, full) <- reconcile workspaceId previous counts trigger (if watching then requested else Full)
           state "status.json" current
           let summary r = (r.generation, r.committed, r.pending, r.blocked, r.errors, r.draining)
           when (fmap summary previous /= Just (summary current)) (logEvent "reconcile" current)

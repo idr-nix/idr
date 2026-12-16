@@ -136,7 +136,7 @@ top: {
     ["segment_writer" "lifecycler" "ring" "kvstore" "store"]
   ];
   voters = "pyroscope-voters";
-  directory = "/var/lib/idr-mesh/shared/${unit}/${lib.replaceStrings [":"] ["-"] (toString mesh.ipv6Prefix)}-${mesh.id}";
+  directory = mesh.sharedDirectory;
   launcher = lib.getExe (pkgs.writers.writeNuBin "idr-pyroscope-replica" {
     makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.coreutils pkgs.getent])];
   } (builtins.readFile ./replica.nu));
@@ -175,19 +175,6 @@ in {
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
-    (lib.modules.importApply ../grafana/query-gateway.nix {
-      inherit top;
-      kind = "pyroscope";
-    })
-    (lib.modules.importApply ../alloy/gateway.nix {
-      inherit top;
-      kind = "pyroscope";
-      # The push and ingest APIs, which the collectors forward profiles with.
-      paths = ["/push.v1.PusherService/Push" "/ingest"];
-      port = pyroscope: pyroscope.port;
-      # Its /ready is on the admin server, which listens on loopback.
-      ready = pyroscope: {tcp.port = pyroscope.port;};
-    })
   ];
 
   options.idr.pyroscope = {
@@ -204,6 +191,20 @@ in {
       type = types.port;
       default = 4040;
       description = "TCP port of Pyroscope's HTTP API, which takes profiles and answers queries, on every address of its mesh namespace. Peers reach it at `<mesh id>.mesh` when their entry lists the port in `inbound`.";
+    };
+    gateway.id = mkOption {
+      type = types.nullOr (types.strMatching "[0-9a-f]{12}");
+      default = null;
+      example = "10c100000011";
+      description = ''
+        Mesh ID of the gateway that takes the collectors' pushes in place of
+        Pyroscope; null for none, when the collectors reach Pyroscope's API directly.
+        The gateway is the sub-service `gateway`, an Envoy service, linked to
+        Pyroscope's instance on its machine, and comes with the `module` of the
+        sinks that name it. It takes only their pushes, each on the sink's
+        port, to the sink's tenant, and Pyroscope takes no collectors other than
+        through it. Envoy's settings are those of `services.gateway`.
+      '';
     };
     settings = mkOption {
       type = types.submodule {freeformType = types.attrsOf json;};

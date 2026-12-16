@@ -162,12 +162,15 @@ in {
   key = toString ./nixos-module.nix;
 
   imports = [
-    ../private-groups/nixos-module.nix
-    (lib.modules.importApply ./legs.nix {inherit plan;})
+    top.self.modules.nixos.private-groups
+    (lib.modules.importApply ./legs.nix {
+      inherit plan;
+      inherit (top.idr-lib) hardening mkSocketProxy;
+    })
     (lib.modules.importApply ./files.nix {inherit plan;})
     (lib.modules.importApply ./logs.nix {inherit plan;})
     (lib.modules.importApply ./alerts.nix {inherit plan;})
-    (lib.modules.importApply ./dashboards.nix {inherit plan;})
+    (lib.modules.importApply ./dashboards.nix {inherit plan top;})
   ];
 
   options.system.services = mkOption {

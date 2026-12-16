@@ -12,8 +12,7 @@
   top,
   ...
 }: let
-  physical = import ../preset/network/units.nix {inherit config lib;};
-  proxy = import ./socket.nix {inherit lib config;};
+  physical = config.idr.network.physical.units;
   hash = s: builtins.hashString "sha256" s;
   loopback = host: let
     byte = offset: lib.fromHexString (builtins.substring offset 2 (hash host));
@@ -146,7 +145,7 @@
     clients =
       if p.src == dns.serverName
       then ["idr-network-dns.service"]
-      else map (key: "${key}.service") (consumers.${p.src} or []);
+      else map (key: "${key}.service") (lib.filter (key: !lib.hasSuffix "@" key) (consumers.${p.src} or []));
     destination =
       if lib.hasPrefix "[" p.target
       then "${hostname}:${lib.last parts}"
@@ -156,40 +155,41 @@
       then utils.escapeSystemdExecArgs [(lib.getExe pkg) "udp" hostname (lib.last parts) idle limit "/run/${name}/stats.json"]
       else utils.escapeSystemdExecArgs ["${config.systemd.package}/lib/systemd/systemd-socket-proxyd" "--connections-max=${limit}" "--exit-idle-time=${idle}s" destination];
   in
-    proxy {
-      inherit command udp destination;
+    top.idr-lib.mkSocketProxy {
+      inherit command;
+      protocol = p.proto;
       before = clients;
       unit = name;
       description = "Proxy ${p.proto} from ${p.src} to ${p.dst}";
       listen = [p.listener];
-      from =
+      listenNamespace =
         if unix
         then null
         else namespace p.src;
-      to = namespace p.dst;
-      lifetime = {
+      connectNamespace = namespace p.dst;
+      socket = {
         enable = enabled p;
         # Pull the socket into each client's start transaction without
         # changing the unit file of an already running client.
         wantedBy = lib.optionals (enabled p) (["multi-user.target"] ++ clients);
         wants = ["idr-network-prepare.service"];
         after = ["idr-network-prepare.service"];
+        # Device addresses may arrive after the socket starts.
+        socketConfig =
+          if !unix
+          then {FreeBind = true;}
+          else {
+            SocketMode =
+              if group == null
+              then "0600"
+              else "0660";
+            SocketGroup =
+              if group == null
+              then "root"
+              else group;
+            RemoveOnStop = true;
+          };
       };
-      # Device addresses may arrive after the socket starts.
-      socketConfig =
-        if !unix
-        then {FreeBind = true;}
-        else {
-          SocketMode =
-            if group == null
-            then "0600"
-            else "0660";
-          SocketGroup =
-            if group == null
-            then "root"
-            else group;
-          RemoveOnStop = true;
-        };
       serviceConfig =
         {IPAccounting = true;}
         // lib.optionalAttrs udp {RuntimeDirectory = name;}

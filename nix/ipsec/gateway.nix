@@ -11,8 +11,8 @@ top: {
   pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
   cfg = config.idr.ipsec;
   mesh = config.idr.mesh;
-  t = import ./options.nix {inherit lib;};
-  ip = import ./addresses.nix {inherit lib;};
+  t = import ./options.nix {inherit lib top;};
+  inherit (top.idr-lib) ip;
   routing = lib.modules.importApply ./routing.nix top;
   sameFamily = a: b: lib.hasInfix ":" a == lib.hasInfix ":" b;
   inSelectors = subnets: address: lib.any (subnet: ip.contains subnet address) subnets;

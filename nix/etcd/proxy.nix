@@ -6,8 +6,8 @@ top: {
   utils,
   ...
 }: let
-  physical = import ../preset/network/units.nix {inherit config lib;};
-  hardening = import ../systemd/hardening.nix lib;
+  inherit (top.idr-lib) hardening;
+  physical = config.idr.network.physical.units;
   cfg = config.idr.etcd;
   proxies = lib.filterAttrs (_: proxy: proxy.enable) cfg.proxy;
   address = name: top.idr-lib.mkLocalIPv6 "idr-etcd-proxy-${name}";

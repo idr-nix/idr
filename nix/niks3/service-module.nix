@@ -19,7 +19,6 @@ top: {
   };
   server = flags.render unit cfg.settings;
   gc = flags.render "${unit}-gc" cfg.gc.settings;
-  inherit (import ../mesh/paths.nix {inherit lib;}) shared;
   holdsLease = pkgs.writers.writeNu "niks3-gc-lease" ''
     let lease = try { open /run/idr-mesh/leases/gc.json } catch { exit 1 }
     if not ($lease.version == 1 and $lease.held == true and $lease.until * 1_000_000_000 > (date now | into int)) {
@@ -113,6 +112,7 @@ in {
       };
     };
     idr.mesh.leases = lib.optional cfg.gc.enable "gc";
+    idr.network.units = lib.optional cfg.gc.enable "gc";
     idr.mesh.healthChecks.ready =
       if given "tls-cert"
       then {
@@ -157,9 +157,7 @@ in {
         wants = gc.restarts;
         serviceConfig = {
           Type = "oneshot";
-          NetworkNamespacePath = "/run/idr-mesh-netns/${unit}/namespace";
-          InaccessiblePaths = ["/run/nscd"];
-          BindReadOnlyPaths = ["-${shared unit config.idr.mesh}/leases:/run/idr-mesh/leases"];
+          BindReadOnlyPaths = ["-${config.idr.mesh.sharedDirectory}/leases:/run/idr-mesh/leases"];
           ExecCondition = "${holdsLease}";
           LoadCredential = gc.credentials;
           ExecStart = config.systemd.lib.escapeSystemdExecArgs ([(lib.getExe' cfg.package "niks3") "gc"] ++ gc.args);

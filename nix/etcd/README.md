@@ -7,8 +7,12 @@ proxies and declarative users and roles. A separate cluster can run as
 
 ### Cluster members
 
-Configure an odd number of members, normally three, on separate hosts. For
-example, this configures `alpha` in a cluster with `beta` and `gamma`:
+Run an odd number of voters, normally three, on separate hosts. This example
+expands a running cluster from `alpha` to three members. The existing voter
+`alpha` runs the [RBAC controller](#users-and-roles) and coordinates admission
+of `beta` and `gamma`. Keep its data, cluster token and RBAC configuration.
+
+On `alpha`, declare both new peers and name `alpha` as the coordinator.
 
 ```nix
 idr.etcd = {
@@ -37,6 +41,8 @@ system.services.store = {
   idr.etcd = {
     cluster = "main";
     name = "alpha";
+    membershipCoordinator = "alpha";
+    initialClusterState = "existing";
     dataDir = "/p1/etcd-alpha";
     cert = config.idr.secrets.etcd-cert;
     certKey = config.idr.secrets.etcd-cert-key;
@@ -56,13 +62,39 @@ under `idr.etcd.clusters.main.instances.alpha` create the same service as
 `system.services."idr-etcd-main@alpha"`. To switch syntax, keep that unit
 name and the same `dataDir`, and move the member settings into the service.
 
-Configure the other hosts with their own member names, certificates, WireGuard
-keys, and peer lists. Use the same cluster name, `clusterToken`,
+Each member runs in a separate [network namespace](../network/README.md)
+named `etcd-<cluster>@<member>`. The WireGuard interface, admission socket
+and client proxies stay in `physical`. IDR routes Raft traffic to the
+declared peers over WireGuard and permits admission requests to the
+coordinator. Members need no general internet route. For the example above,
+inspect the member with `ip -n idr-etcd-main@alpha route show table all`
+and WireGuard with `ip netns exec physical wg show idr-etcd-wg`.
+
+IDR publishes the HTTPS client port to `allowedIPs` and keeps local access
+through loopback and the host's static addresses for `publicHostname`.
+When `physical` shares the root namespace, routes and publications require
+the nftables firewall with forward filtering. The module enables both by
+default in that case.
+
+On `beta` and `gamma`, keep `membershipCoordinator = "alpha"` and
+`initialClusterState = "existing"`. Give each its own name, fresh storage,
+client hostname, certificate and WireGuard keys. List the other two members
+as peers on each host. Use the same cluster name, `clusterToken`,
 `heartbeat-interval` and `election-timeout` within a cluster, and the same
 preshared key for each pair of hosts. The example's timings suit members with a
 long round trip between them, such as in different regions; without them, etcd
 uses 100 and 1000 milliseconds, as its
 [tuning guide](https://etcd.io/docs/v3.7/tuning/#time-parameters) describes.
+
+Deploy the hosts together. The coordinator admits one learner at a time and
+promotes it once it has caught up. Keep both voters online while expanding
+from two to three. See [automatic expansion](#automatic-expansion) for details.
+
+Every host member must set `membershipCoordinator`. With
+`initialClusterState = "new"`, all members bootstrap from matching peer lists
+regardless of that value. You can name the coordinator from the start and
+switch to `"existing"` after bootstrap. Set `membershipCoordinator` to `null`
+to manage membership manually in an existing cluster.
 
 Give each member a dedicated persistent `dataDir`. It can be a mount point
 or a directory on a mounted filesystem. Starting the member pulls in the
@@ -89,7 +121,7 @@ Check clients on every machine before setting `trusted-ca-file` or enabling
 
 ### Certificates from the cluster's own authority
 
-Declare a [certificate authority](../certs/README.md#certificate-authorities)
+Declare a [certificate authority](../idr/certs/README.md#certificate-authorities)
 in `idr.certs`. Set `ca = true` and list the members' endpoint names in
 `domains`. Set the service's `idr.etcd.ca` to
 `top.config.idr.certs.<name>`. Omit `cert` and `certKey`.
@@ -133,16 +165,27 @@ issue their certificates and proxies with `caCert` write metrics. They and the
 journal of the host helpers make up the source `idr-etcd`. Each member's
 journal belongs to its modular service, here `store`.
 
-Start the configured members to bootstrap the cluster. Changing `peers` does
-not update membership in an existing database; use etcd's
-[runtime membership operations](https://etcd.io/docs/v3.7/op-guide/runtime-configuration/)
-when adding or removing members.
-For a member registered with `etcdctl member add`, set `initialClusterState = "existing"`.
-
 NixOS 26.11 moves the default etcd package from 3.6 to 3.7. For an existing
 cluster, verify that every member runs at least 3.6.11, take a snapshot, then
 upgrade one member at a time and check cluster health between members.
 See the [etcd 3.7 upgrade guide](https://etcd.io/docs/v3.7/upgrades/upgrade_3_7/).
+
+### Automatic expansion
+
+The coordinator identifies each peer by its WireGuard address on TCP 1022.
+Only the coordinator uses the RBAC password. Its RBAC controller needs a
+reachable voting endpoint throughout the change. A joining member starts
+with the live roster and requests promotion until etcd accepts it. After
+promotion it can restart from disk with the coordinator offline.
+
+Keep the whole data directory, including `idr-learner.json` during a join.
+Retry an interrupted join with the same identity and data. If a learner
+is abandoned, it can block other additions. For permanent retirement,
+fence the old member and use etcd's
+[runtime membership operations](https://etcd.io/docs/v3.7/op-guide/runtime-configuration/)
+to remove its ID while the cluster has quorum. Remove its peer declarations
+when retiring it, or start its replacement with fresh storage after removal.
+IDR never removes a member because it is unreachable or absent from Nix.
 
 ### Mesh members
 

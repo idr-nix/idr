@@ -76,11 +76,15 @@ top: {lib, ...}: {
               /run/booted-system/sw/bin/zfs snapshot "p1/application@autosnap_$(date -u +%Y-%m-%d_%H:%M:%S)_hourly"
             '';
           };
-          server = {nodes, ...}: let
+          server = {
+            nodes,
+            config,
+            ...
+          }: let
             # Use the source's real published metadata in the same shape as a
             # deploy-rs system profile. Port 2222 also exercises its SSH options.
             productionNode = {
-              hostname = "source";
+              hostname = nodes.source.networking.primaryIPAddress;
               sshOpts = ["-p" "2222"];
               profiles.system.path.idr = {
                 meta = nodes.source.system.build.idr.meta;
@@ -88,6 +92,15 @@ top: {lib, ...}: {
               };
             };
           in {
+            assertions = [
+              {
+                assertion =
+                  config.system.services.idr-backup.idr.network.join
+                  == "backup"
+                  && config.system.services.idr-backup.systemd.services ? "source-${sourceId}";
+                message = "Replication must be a helper of the modular backup service.";
+              }
+            ];
             idr.preset.base.id = serverId;
             idr.backup.client.enable = false;
             idr.backup.server = {
@@ -146,6 +159,13 @@ top: {lib, ...}: {
           server.fail("getent passwd idr-backup")
           destination = "p1/backups/source-${sourceId}/p1"
           unit = "idr-backup-source-${sourceId}.service"
+
+          with subtest("replication runs in a namespace restricted to the SSH endpoint"):
+              server.succeed(f"test $(systemctl show {unit} -p NetworkNamespacePath --value) -ef /run/netns/idr-backup")
+              source_ip = server.succeed("ip netns exec physical getent ahostsv4 source | head -1 | cut -d' ' -f1").strip()
+              server.succeed(f"ip netns exec idr-backup nc -z -w 2 {source_ip} 2222")
+              server.fail("ip netns exec idr-backup ip route get 192.0.2.42 ipproto tcp dport 2222")
+              server.fail(f"ip netns exec idr-backup ip route get {source_ip} ipproto tcp dport 22")
 
           with subtest("pull snapshots immediately using the backup server host identity"):
               source.succeed("systemctl start --wait sanoid.service")

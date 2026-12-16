@@ -1,6 +1,6 @@
-# Sandboxes for systemd services. Apart from `defaults`, each takes the
+# Sandboxes for systemd services. The functions after `defaults` take the
 # service's own serviceConfig, which wins over the sandbox.
-lib: let
+{lib}: let
   # What also suits a service that shares the host's mount namespace.
   process = {
     NoNewPrivileges = true;
@@ -13,6 +13,8 @@ lib: let
     SystemCallErrorNumber = "EPERM";
   };
 in rec {
+  systemCallFilter = ["@system-service" "~@cpu-emulation" "~@debug" "~@keyring" "~@memlock" "~@obsolete" "~@privileged" "~@setuid"];
+
   # For definitions that the module system merges with the service's own.
   defaults = ambientCapabilities:
     lib.mapAttrs (_: lib.mkDefault) (process
@@ -32,7 +34,7 @@ in rec {
         UMask = "0077";
         PrivateDevices = true;
         RestrictNamespaces = true;
-        SystemCallFilter = import ./service-syscalls.nix;
+        SystemCallFilter = systemCallFilter;
         RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6"];
         PrivateIPC = true;
         TemporaryFileSystem = ["/dev/shm:rw,nosuid,nodev,noexec,mode=1777"];

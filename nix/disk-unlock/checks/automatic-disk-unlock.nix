@@ -107,7 +107,6 @@ top: {lib, ...}: {
         };
 
         nodes.client = {pkgs, ...}: {
-          imports = [../../preset/network/physical.nix];
           virtualisation = {
             emptyDiskImages = [512];
             useBootLoader = true;
@@ -173,9 +172,14 @@ top: {lib, ...}: {
           };
         };
 
-        testScript = assert lib.elem "idr-disk-unlock@.service" nodes.server.idr.telemetry.sources.idr-disk-unlock.units; ''
+        testScript = assert nodes.server.system.services."idr-disk-unlock-64997@".idr.network.join == "disk-unlock";
+        assert builtins.elem "sops-install-secrets.service" nodes.server.systemd.services."idr-disk-unlock-64997@".requisite;
+        assert nodes.server.idr.telemetry.helperUnits."idr-disk-unlock-64997@" == ["idr-disk-unlock-64997.socket"]; ''
           start_all()
           server.wait_for_unit("idr-disk-unlock.socket")
+          server.succeed("ip netns exec idr-disk-unlock ss -lnt | grep ':64997 '")
+          server.fail("ip netns exec physical ss -lnt | grep ':64997 '")
+          server.succeed("systemctl cat idr-disk-unlock-64997@.service | grep -F NetworkNamespacePath=/run/idr-network/namespaces/disk-unlock/namespace")
           server.wait_for_unit("sops-install-secrets.service")
           client.wait_for_unit("prepare-encrypted-root.service")
 
@@ -189,6 +193,7 @@ top: {lib, ...}: {
               client.start()
               # Kernel messages can split the passphrase prompt on the console.
               server.wait_until_succeeds("ip netns exec physical nc -z -w 2 client 2222", timeout=90)
+              server.succeed("ip netns exec idr-disk-unlock nc -z -w 2 ${clientNode.hostname} 2222")
               server.fail("ip netns exec physical nc -z -w 2 client 22")
 
           with subtest("initrd retries and the server decrypts and sends the authorized disk key"):
@@ -197,11 +202,12 @@ top: {lib, ...}: {
               assert client.succeed("findmnt -n -o SOURCE /").strip() == "/dev/mapper/cryptroot"
               assert client.succeed("cat /unlock-test-marker").strip() == "persisted on the encrypted root"
               server.wait_until_succeeds(
-                  "journalctl -u 'idr-disk-unlock@*' --no-pager | grep -F 'Sent disk key to client-${clientId}.'"
+                  "journalctl -u 'idr-disk-unlock-*@*' --no-pager | grep -F 'Sent disk key to client-${clientId}.'"
               )
 
           with subtest("the unlock identity does not grant ordinary root SSH access"):
               client.wait_for_unit("sshd.socket")
+              server.fail("ip netns exec idr-disk-unlock nc -z -w 2 ${clientNode.hostname} 22")
               client.succeed("ip -n physical link show eth1")
               client.fail("ip link show eth1")
               status, output = server.execute(

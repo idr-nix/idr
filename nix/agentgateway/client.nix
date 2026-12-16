@@ -15,8 +15,8 @@ top: {
     inherit lib;
     inherit (top) idr-lib;
   } ["idr" "agentgateway"];
-  coraza = import ../coraza/policy.nix {inherit lib;};
-  overrides = types.attrsOf (types.nullOr coraza.type);
+  inherit (top.idr-lib.types) corazaPolicy;
+  overrides = types.attrsOf (types.nullOr corazaPolicy);
   hasCoraza = cfg.coraza != null || cfg.corazaRoutes != {} || cfg.corazaEndpoints != {};
   unknownEndpoints = lib.subtractLists ["llm" "mcp"] (lib.attrNames cfg.corazaEndpoints);
 
@@ -165,7 +165,7 @@ in {
       freeformType = types.attrsOf format.json;
       options = {
         coraza = mkOption {
-          type = types.nullOr coraza.type;
+          type = types.nullOr corazaPolicy;
           default = null;
           description = "Default Coraza policy for this application's calls to HTTP routes, LLM and MCP endpoints at its agentgateway. The gateway identifies its caller by the connecting mesh address.";
         };

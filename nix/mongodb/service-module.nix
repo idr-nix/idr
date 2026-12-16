@@ -92,10 +92,7 @@ in {
   imports = [
     top.self.modules.service.preset
     top.self.modules.service.mesh
-    (lib.modules.importApply ./gateways.nix {
-      inherit top;
-      kind = "mongodb";
-    })
+    (lib.modules.importApply ./gateways.nix top)
     (lib.modules.importApply ./operations.nix top)
     (lib.modules.importApply ./client-options.nix top)
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = lib.mkIf (!router) "/var/lib/private/${dir}";};})
@@ -275,7 +272,7 @@ in {
         common
         // {
           # MongoDB locks credential memory and uses getifaddrs during startup.
-          SystemCallFilter = lib.remove "~@memlock" (import ../systemd/service-syscalls.nix);
+          SystemCallFilter = lib.remove "~@memlock" config.idr.preset.systemCallFilter;
           RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
           RuntimeDirectory = dir;
           StateDirectory = lib.optional (!router) dir;

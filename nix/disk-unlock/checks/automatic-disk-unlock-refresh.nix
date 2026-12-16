@@ -39,7 +39,7 @@ top: {lib, ...}: {
                     client.start()
                     client.wait_for_console_text("Please enter passphrase for disk cryptroot")
                     server.wait_until_succeeds(
-                        "journalctl -u 'idr-disk-unlock@*' --no-pager | grep -F 'Host key verification failed'"
+                        "journalctl -u 'idr-disk-unlock-*@*' --no-pager | grep -F 'Host key verification failed'"
                     )
                     server.fail("nc -z -w 2 client 22")
 
@@ -55,7 +55,7 @@ top: {lib, ...}: {
                     assert root_source.strip() == "/dev/mapper/cryptroot"
                     assert unlock_marker.strip() == "persisted on the encrypted root"
                     server.wait_until_succeeds(
-                        "journalctl -u 'idr-disk-unlock@*' --no-pager | grep -F 'Sent disk key to client-123456abcdef.'"
+                        "journalctl -u 'idr-disk-unlock-*@*' --no-pager | grep -F 'Sent disk key to client-123456abcdef.'"
                     )
               '';
             }

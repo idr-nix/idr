@@ -1,12 +1,11 @@
-# Host addresses and aligned CIDRs used by the IPsec gateway's routes and selectors.
-{lib}: let
-  ipv4Parts = addr: let
-    parts = lib.splitString "." addr;
-    valid = part: builtins.match "0|[1-9][0-9]{0,2}" part != null && lib.toInt part < 256;
-  in
-    if builtins.length parts == 4 && lib.all valid parts
-    then map lib.toInt parts
-    else throw "Invalid IPsec IPv4 address ${addr}";
+{
+  lib,
+  isIPv4,
+}: let
+  ipv4Parts = addr:
+    if isIPv4 addr
+    then map lib.toInt (lib.splitString "." addr)
+    else throw "Invalid IPv4 address ${addr}";
 
   ipv6 = addr: let
     groups = lib.splitString ":" addr;
@@ -22,7 +21,7 @@
   in
     if lib.all (part: builtins.match "[A-Fa-f0-9]{0,4}" part != null) pieces
     then (lib.network.ipv6.fromString (lib.concatStringsSep ":" pieces)).address
-    else throw "Invalid IPsec IPv6 address ${addr}";
+    else throw "Invalid IPv6 address ${addr}";
 
   normalized = addr:
     if lib.hasInfix ":" addr
@@ -61,10 +60,10 @@
       then width
       else if builtins.length parts == 2 && builtins.match "0|[1-9][0-9]{0,2}" suffix != null
       then lib.toInt suffix
-      else throw "Invalid IPsec prefix ${value}";
+      else throw "Invalid IP prefix ${value}";
   in
     if prefix > width || masked prefix bytes != bytes
-    then throw "Invalid or unaligned IPsec network ${value}"
+    then throw "Invalid or unaligned IP network ${value}"
     else {inherit bytes prefix;};
   contains = outer: inner: let
     a = network outer;

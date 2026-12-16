@@ -33,11 +33,7 @@ in {
       baseActivation = top.inputs.deploy-rs.lib.${system}.activate.nixos machine;
       activation =
         if isMicroVM
-        then
-          import ./microvm-activation.nix {
-            inherit lib pkgs machine;
-            activation = baseActivation;
-          }
+        then machine.config.idr.microvmGuest.guardActivation {activation = baseActivation;}
         else baseActivation;
       profiles = qemuProcess: {
         system = {

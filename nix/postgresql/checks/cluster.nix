@@ -15,7 +15,7 @@ top: {lib, ...}: {
       nodes,
       ...
     }: let
-      inherit (postgresqlFixture) psk client orders;
+      inherit (postgresqlFixture) psk client orders storeId storePort;
       dbId = "666666666666";
       shopId = "777777777777";
       billingId = "888888888888";
@@ -88,9 +88,8 @@ top: {lib, ...}: {
       name = "postgresql-cluster";
 
       nodes = {
-        alpha = {config, ...}: {
+        alpha = {
           imports = [member];
-          idr.etcd.clusters.main.rbac = config.system.services.orders.idr.postgresql.etcd.rbac;
           system.services = {
             shop = {
               imports = [top.self.modules.service.mesh nodes.alpha.system.services.orders.idr.postgresql.clients.shop.module client];
@@ -145,7 +144,7 @@ top: {lib, ...}: {
             return {name: query(machine, "SELECT pg_postmaster_start_time()") for name, machine in members.items()}
 
         start_all()
-        alpha.wait_for_unit("idr-etcd-rbac-main.service")
+        alpha.wait_for_unit("orders-store.service")
         for machine in members.values():
             machine.wait_for_unit("orders.service")
         wait_settled()
@@ -167,8 +166,12 @@ top: {lib, ...}: {
             names = {machine: json.loads(machine.succeed("cat /var/lib/idr-mesh-names/orders.json"))["state"] for machine in members.values()}
             by_name = {name: machine for machine, name in names.items()}
             assert len(by_name) == 2 and set(by_name) == {m["name"] for m in view()}
-            alpha.succeed(admin + "user get postgresql-fdb4-cb46-0ef1-${dbId}")
+            key = f"/idr/postgresql/{mesh_prefix}/${dbId}/leader"
+            read = f"etcdctl --endpoints=http://${storeId}.mesh:${toString storePort} get {key} --print-value-only"
+            assert beta.succeed(inside(read, "orders")).strip() == names[leader()]
+            assert not alpha.succeed(admin + f"get {key} --print-value-only").strip()
             for machine in members.values():
+                assert machine.succeed("systemctl show orders.service -p NRestarts --value").strip() == "0"
                 machine.wait_for_unit("telemetry-collector.service")
                 machine.wait_until_succeeds(scrape("^patroni_primary"), timeout=60)
                 machine.wait_until_succeeds("grep -q '^idr_postgresql_apply_failing 0' /run/idr-telemetry/files/orders/postgresql.prom", timeout=60)
@@ -212,7 +215,7 @@ top: {lib, ...}: {
             switch("settings")
             for machine in members.values():
                 machine.succeed("grep new-host.example.test /etc/hosts")
-                machine.succeed(inside("getent --no-addrconfig ahostsv4 etcd-alpha.example.test | grep -F '127.0.0.2 '", "orders"))
+                machine.succeed(inside("getent --no-addrconfig ahostsv6 ${storeId}.mesh | grep -F 'fdb4:cb46:ef1:'", "orders"))
                 machine.wait_until_succeeds("test \"$(idr-postgresql orders -XAtq -c 'SHOW work_mem')\" = 16MB", timeout=60)
                 machine.wait_until_succeeds(scrape("^patroni_pending_restart.* 1$"), timeout=60)
             assert started() == before

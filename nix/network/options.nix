@@ -1,5 +1,6 @@
 {
   lib,
+  top,
   machine,
   spaces,
   networkd,
@@ -10,7 +11,7 @@
   resolve,
 }: let
   inherit (lib) mkOption types;
-  inherit (import ../preset/network/ports.nix {inherit lib;}) ports proto;
+  inherit (top.idr-lib.types) portOrRange transportProtocol;
   optional = type: description:
     mkOption {
       type = types.nullOr type;
@@ -22,8 +23,18 @@
   interface = types.strMatching "[a-zA-Z0-9_.-]{1,15}";
   ipList = types.listOf types.nonEmptyStr;
   port = {
-    proto = proto "Transport protocol.";
-    port = ports "Destination port or inclusive range.";
+    proto = mkOption {
+      type = transportProtocol;
+      description = "Transport protocol.";
+    };
+    port = mkOption {
+      type = portOrRange;
+      example = {
+        from = 50000;
+        to = 60000;
+      };
+      description = "Destination port or inclusive range.";
+    };
   };
   publish = types.submodule {
     options =
@@ -47,16 +58,22 @@
         type = types.nonEmptyListOf types.nonEmptyStr;
         description = "Addresses or networks reached through the peer.";
       };
-      proto = optional (types.enum ["tcp" "udp"]) "Restrict the route to this transport protocol.";
-      port = optional (ports "Destination ports.").type "Restrict the selected protocol to a port or range.";
+      proto = optional transportProtocol "Restrict the route to this transport protocol.";
+      port = optional portOrRange "Restrict the selected protocol to a port or range.";
       interface = optional interface "Required outgoing interface on the peer.";
       priority = option types.ints.unsigned 1000 "Lower priorities win before prefix length, protocol and port specificity.";
       masquerade = option types.bool false "Translate the source to the peer's outgoing address.";
+      workspace = mkOption {
+        type = types.bool;
+        default = false;
+        internal = true;
+        description = "Only in a local VM, insert the workspace ID between the /48 prefix and the 48-bit machine ID of each destination.";
+      };
     };
   };
   proxy = types.submodule {
     options = {
-      proto = option (types.enum ["tcp" "udp"]) "tcp" "Transport protocol.";
+      proto = option transportProtocol "tcp" "Transport protocol.";
       listenOnPeer = lib.mkEnableOption "listening on the peer and connecting in this namespace";
       listen = optional types.nonEmptyStr "Local listener, as address:port or an absolute Unix stream socket path.";
       target = optional types.nonEmptyStr "Destination in the other namespace, as host:port or an absolute Unix stream socket path.";
@@ -84,6 +101,7 @@
   link = owner:
     types.submodule ({
       name,
+      config,
       options,
       ...
     }: let
@@ -101,8 +119,24 @@
           description = "The other namespace's ${family} address.";
         };
     in {
+      config = lib.mkIf (config.ssh != []) (import ./ssh.nix {inherit top lib;} config.ssh);
       options = {
         inherit required;
+        ssh = mkOption {
+          internal = true;
+          default = [];
+          description = "SSH endpoints reached through the peer, with their deploy SSH arguments.";
+          type = types.listOf (types.submodule {
+            options = {
+              host = mkOption {
+                type = types.nonEmptyStr;
+                description = "SSH host, before the arguments apply.";
+              };
+              port = option types.port 22 "SSH port.";
+              sshOpts = option (types.listOf types.str) [] "SSH arguments.";
+            };
+          });
+        };
         explicitRequirement = mkOption {
           type = types.bool;
           internal = true;

@@ -95,7 +95,7 @@ top: {
   ));
 
   genesis = "kafka-genesis";
-  meshState = "/var/lib/idr-mesh/shared/${unit}/${lib.replaceStrings [":"] ["-"] (toString mesh.ipv6Prefix)}-${mesh.id}";
+  meshState = mesh.sharedDirectory;
   bootstrap =
     if cfg.replicas.enable && initialize
     then {
@@ -284,13 +284,6 @@ in {
     top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
-    (import ../mesh/complete-expansion.nix {
-      inherit pkgs;
-      enabled = rebalance;
-      key = genesis;
-      lease = "kafka-access";
-      runtime = "/run/${instance}-access";
-    })
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
   ];
 
@@ -523,6 +516,11 @@ in {
       shared = lib.optional cfg.replicas.enable genesis;
       declarations.kafka-access.file = checkedDeclaration;
       declarations.kafka-access.lease = "kafka-access";
+      acknowledgements.${genesis} = lib.mkIf rebalance {
+        unit = "access";
+        lease = "kafka-access";
+        removeField = "rebalance";
+      };
       units = ["access"];
       peers =
         (lib.mapAttrs (_: client: {

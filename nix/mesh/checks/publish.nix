@@ -97,11 +97,17 @@ top: {lib, ...}: {
             idr.mesh = {
               id = "666666666666";
               leases = ["one"];
+              shared = ["tasks" "jobs"];
+              acknowledgements = lib.genAttrs ["tasks" "jobs"] (_: {
+                lease = "one";
+                removeField = "pending";
+              });
             };
             process.argv = [(lib.getExe' guestPkgs.coreutils "sleep") "infinity"];
             systemd.service = {
               wantedBy = lib.mkOverride 900 [];
               serviceConfig.DynamicUser = true;
+              serviceConfig.RuntimeDirectory = ["leader" "leader-work"];
             };
           };
           # beta's instances weigh 3 for their peers.
@@ -292,6 +298,31 @@ top: {lib, ...}: {
 
               retry(one_holds, timeout_seconds=60)
               holder, other = (alpha, beta) if found["alpha"] else (beta, alpha)
+
+              with subtest("only the lease holder can acknowledge a shared value's current revision"):
+                  base = f"{scope}666666666666/shared/"
+                  payload = {"pending": True, "items": [1, 2]}
+                  for key in ["tasks", "jobs"]:
+                      alpha.succeed(admin + f"put {base}{key} '{json.dumps(payload)}'")
+
+                  def revision(machine, key):
+                      path = f"/run/idr-mesh/shared/666666666666/{key}.json"
+                      return int(machine.wait_until_succeeds(inside(f"jq -e .revision {path}", "leader"), timeout=30))
+
+                  current = revision(holder, "tasks")
+                  assert revision(other, "tasks") == current
+                  marker = "/run/leader-work/acknowledged/tasks"
+                  for machine, rev in [(other, current), (holder, current - 1)]:
+                      machine.succeed(f"mkdir -p {marker}", f"touch {marker}/{rev}",
+                                      "systemctl start leader-acknowledge-tasks.service")
+                  assert json.loads(alpha.succeed(admin + f"get {base}tasks --print-value-only")) == payload
+                  holder.succeed(f"touch {marker}/{current}")
+                  alpha.wait_until_succeeds(admin + f"get {base}tasks --print-value-only | jq -e '. == {{items:[1,2]}}'", timeout=30)
+                  assert json.loads(alpha.succeed(admin + f"get {base}jobs --print-value-only")) == payload
+                  jobs = revision(holder, "jobs")
+                  holder.succeed("mkdir -p /run/leader/acknowledged/jobs",
+                                 f"touch /run/leader/acknowledged/jobs/{jobs}")
+                  alpha.wait_until_succeeds(admin + f"get {base}jobs --print-value-only | jq -e '. == {{items:[1,2]}}'", timeout=30)
 
               def until(machine):
                   return json.loads(machine.succeed(inside("cat /run/idr-mesh/leases/one.json", "leader")))["until"]

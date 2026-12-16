@@ -1,41 +1,39 @@
-{
-  top,
-  kind,
-}: {
+top: {
   config,
   lib,
   ...
 }: let
   inherit (lib) types mkOption;
-  cfg = config.idr.${kind};
+  cfg = config.idr.mongodb;
   id = config.idr.mesh.id;
-  native = kind == "mongodb";
-  pg = !native && cfg.backend == "postgresql";
-  port =
-    if native
-    then cfg.settings.net.port
-    else cfg.port;
-  name = "${id}-${kind}";
-  common = import ../postgresql/primary.nix {inherit id port;};
-  upstream =
-    if native
-    then {
-      inherit (common) type dns_lookup_family connect_timeout close_connections_on_host_health_failure common_lb_config;
-      health_checks = [
-        {
-          timeout = "2s";
-          interval = "3s";
-          no_traffic_interval = "3s";
-          healthy_threshold = 1;
-          unhealthy_threshold = 2;
-          # OP_MSG hello on admin and the BSON boolean isWritablePrimary=true.
-          tcp_health_check = {
-            send.text = "340000000000000000000000dd07000000000000001f0000001068656c6c6f000100000002246462000600000061646d696e0000";
-            receive = [{text = "0869735772697461626c655072696d6172790001";}];
-          };
-        }
-      ];
-      load_assignment.endpoints = [
+  inherit (cfg.settings.net) port;
+  name = "${id}-mongodb";
+  cluster = {
+    inherit name;
+    type = "STRICT_DNS";
+    dns_lookup_family = "V6_ONLY";
+    connect_timeout = "5s";
+    # A former primary's sessions end; while no member is the primary, none
+    # starts.
+    close_connections_on_host_health_failure = true;
+    common_lb_config.healthy_panic_threshold.value = 0;
+    health_checks = [
+      {
+        timeout = "2s";
+        interval = "3s";
+        no_traffic_interval = "3s";
+        healthy_threshold = 1;
+        unhealthy_threshold = 2;
+        # OP_MSG hello on admin and the BSON boolean isWritablePrimary=true.
+        tcp_health_check = {
+          send.text = "340000000000000000000000dd07000000000000001f0000001068656c6c6f000100000002246462000600000061646d696e0000";
+          receive = [{text = "0869735772697461626c655072696d6172790001";}];
+        };
+      }
+    ];
+    load_assignment = {
+      cluster_name = name;
+      endpoints = [
         {
           lb_endpoints = [
             {
@@ -47,17 +45,13 @@
           ];
         }
       ];
-    }
-    else import ../documentdb/upstream.nix {inherit pg id port;};
-  cluster = lib.recursiveUpdate upstream {
-    inherit name;
-    load_assignment.cluster_name = name;
+    };
   };
   gateway = n: config.idr.envoy.gateways.${n};
 in {
-  key = "${toString ./gateways.nix}#${kind}";
+  key = toString ./gateways.nix;
   imports = [top.self.modules.service.envoy-gateways];
-  options.idr.${kind}.gateways = mkOption {
+  options.idr.mongodb.gateways = mkOption {
     default = {};
     description = "Team ingress by Envoy gateway name. Clients need a short-lived group certificate and a database login.";
     type = types.attrsOf (types.submodule ({name, ...}: {
@@ -73,28 +67,20 @@ in {
         module = mkOption {
           type = types.deferredModule;
           readOnly = true;
-          description = "Import into the ingress service to receive this database listener and its mesh trust.";
+          description = "Import into the ingress service to receive this database listener.";
         };
       };
-      config.module = {
-        imports = [(gateway name).module];
-        idr.mesh.peers.${id}.trust = lib.optional (!native) "ca";
-      };
+      config.module = (gateway name).module;
     }));
   };
   config = {
     idr.mesh.peers = lib.mkMerge (lib.mapAttrsToList (n: _: {
-        ${(gateway n).id}.inbound =
-          [
-            {
-              proto = "tcp";
-              inherit port;
-            }
-          ]
-          ++ lib.optional pg {
+        ${(gateway n).id}.inbound = [
+          {
             proto = "tcp";
-            port = import ../postgresql/api-port.nix;
-          };
+            inherit port;
+          }
+        ];
       })
       cfg.gateways);
     idr.envoy.gateways =

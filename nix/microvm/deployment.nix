@@ -19,9 +19,7 @@
     # deployments. Its previous profile then has no deploy-rs activation wrapper.
     patches = (old.patches or []) ++ [./deploy-rs-nixos-rollback.patch];
   });
-  activation = import ../idr/deploy/microvm-activation.nix {
-    inherit lib machine;
-    pkgs = machine.pkgs;
+  activation = guest.idr.microvmGuest.guardActivation {
     activation = inputs.deploy-rs.lib.${machine.pkgs.stdenv.hostPlatform.system}.activate.nixos machine;
     activateProgram = lib.getExe' deployRs "activate";
   };

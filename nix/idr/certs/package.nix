@@ -25,5 +25,5 @@ in
       (pkgs.lib.makeBinPath [pkgs.lego pkgs.sops pkgs.gitMinimal pkgs.coreutils pkgs.openssl])
     ];
   } ''
-    source ${../scripts}/idr-update-certs.nu
+    source ${../../scripts}/idr-update-certs.nu
   ''

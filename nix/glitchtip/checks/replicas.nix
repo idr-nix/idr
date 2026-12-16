@@ -101,7 +101,7 @@ top: {lib, ...}: {
           then "glitchtip-oidc"
           else "glitchtip-ha";
         defaults = {security.pki.certificateFiles = ["${fixtures}/ca.pem"];};
-        nodes.alpha = {config, ...}: {
+        nodes.alpha = {
           specialisation.updated.configuration = lib.mkIf oidc {
             system.services.errors = {config, ...}: {
               idr.secrets.replacement.template = "synthetic-glitchtip-rotated-key";
@@ -186,7 +186,6 @@ top: {lib, ...}: {
             };
           };
           system.services.orders = db;
-          idr.etcd.clusters.main.rbac = config.system.services.orders.idr.postgresql.etcd.rbac;
           system.services.errors = replica;
           system.services.ingress = autheliaFixture.ingress ([
               nodes.beta.system.services.errors.idr.envoy.gateways.public.module
@@ -232,7 +231,7 @@ top: {lib, ...}: {
           + postgresqlFixture.script
           + ''
             start_all()
-            alpha.wait_for_unit("idr-etcd-rbac-main.service")
+            alpha.wait_for_unit("orders-store.service")
             alpha.succeed("systemctl start ingress.service")
             for vm in (alpha,beta):
                 vm.wait_until_succeeds("systemctl is-active errors.service",timeout=210)

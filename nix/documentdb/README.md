@@ -8,7 +8,8 @@ initial namespace.
 ### PostgreSQL
 
 Run the database role on three machines with separate datasets. Set up
-the role's etcd permissions and backups as in the PostgreSQL guide.
+a dedicated mesh etcd service and backups as in the PostgreSQL guide.
+Use its mesh ID as `storeId` and share the client PSK between the two services.
 
 ```nix
 # In the database role
@@ -19,12 +20,13 @@ system.services.history = {
   ];
   idr.mesh = {
     inherit id;
+    peers.${storeId}.psk = {sopsFile = ./store-client.enc.json; key = "psk";};
     peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk";};
     tls.caSecret = {sopsFile = ./members.enc.json; key = "ca";};
   };
   idr.dataDirs.default = {path = "/p1/history"; requiredMount = true;};
   idr.postgresql = {
-    etcd.password = {sopsFile = ./etcd.enc.json; key = "password";};
+    etcd.meshId = storeId;
     databases.postgres.sql = ''
       SELECT documentdb_api.create_collection('messages', 'events');
     '';

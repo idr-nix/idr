@@ -291,7 +291,7 @@ in {
     # A backend can take the collectors through a gateway of its own, which
     # the sink then names.
     gatewayId =
-      if options ? idr.${sink.kind}.gateway
+      if options ? idr.${sink.kind}.gateway.id
       then config.idr.${sink.kind}.gateway.id
       else null;
     direct = target.id == sink.id;
@@ -300,7 +300,12 @@ in {
     imported = "The service with mesh ID ${toString target.id} in mesh ${toString target.ipv6Prefix} imports idr.alloy.sinks.${name}.module of the collector ${meshId} on ${machine}";
   in {
     _file = "idr.alloy.sinks.${name} of ${machine}";
-    imports = [top.self.modules.service.mesh];
+    imports =
+      [top.self.modules.service.mesh]
+      ++ lib.optional (sink.kind != "otlp") (lib.modules.importApply ./gateway.nix {
+        inherit top;
+        inherit (sink) kind;
+      });
     config = lib.mkMerge [
       {
         assertions = [
@@ -328,7 +333,7 @@ in {
           ];
         };
       })
-      (lib.optionalAttrs (options ? idr.${sink.kind}.gateway) (lib.mkIf (selected && gated) {
+      (lib.optionalAttrs (options ? idr.${sink.kind}.gateway.id) (lib.mkIf (selected && gated) {
         idr.${sink.kind}.gateway.collectors.${peer} = {
           inherit (sink) psk;
           listeners = [{inherit (sink) port tenant;}];

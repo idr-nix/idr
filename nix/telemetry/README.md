@@ -152,13 +152,13 @@ in {
 - A source that pushes finds its endpoints in
   `config.idr.telemetry.sources.<name>.otlp` and `.pyroscope.address`.
 
-IDR's modules declare their own host units as sources:
+IDR's modules group their units under the following sources.
 
 - `idr-mesh`, `idr-etcd`, `idr-backup`, `idr-microvm` and `idr-ipsec`.
 - `idr-secrets` for secret generation and notifications, `idr-disk-unlock`
-  for disk key rotation and unlock requests, `idr-oidc-tokens` for machine
-  tokens and `idr-niks3-upload` for binary cache uploads. A workload's OIDC
-  renewal units belong to the workload.
+  for disk key rotation, `idr-disk-unlock-<port>@` for unlock requests,
+  `idr-oidc-tokens` for machine tokens and `idr-niks3-upload` for binary cache
+  uploads. A workload's OIDC renewal units belong to the workload.
 - The server preset's SSH and network units, as `ssh` and `network`.
 - Each [NixOS container](../preset/README.md#nixos-containers), as
   `container-<name>`.

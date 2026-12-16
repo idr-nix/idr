@@ -85,6 +85,11 @@ top: {lib, ...}: {
     };
     failures = service: map (x: x.message) (lib.filter (x: !x.assertion) service.assertions);
     refuses = fragment: extra: lib.any (lib.hasInfix fragment) (failures (evaluate extra).gateway);
+    invalidAttachment = settings: let
+      site = (evaluate {attachments.${workloadId} = settings;}).gateway.idr.ipsec;
+      inherit (site.attachments.${workloadId}) addresses inbound;
+    in
+      !(builtins.tryEval (builtins.deepSeq [addresses inbound] true)).success;
   in {
     checks.ipsec-evaluation = assert lib.assertMsg (failures good.gateway == [] && failures client == []) "Native IPsec gateway and generated attachment should evaluate: ${builtins.toJSON (failures good.gateway ++ failures client)}";
     assert lib.assertMsg (client.idr.mesh.id == workloadId && client.idr.ipsecAttachment.addresses == ["10.20.30.1" "fd42::2"] && lib.attrNames client.idr.ipsecRouting.attachments == [gatewayId secondId] && client.idr.ipsecRouting.attachments.${gatewayId}.remoteCidrs == base.remoteSubnets) "Workload received incorrect IPsec addresses or routes";
@@ -103,6 +108,18 @@ top: {lib, ...}: {
     assert refuses "either a runtime PSK" {authentication.ca = key;};
     assert refuses "with ikeProposals" {swanctl.connection.proposals = ["aes256-sha256-modp2048"];};
     assert refuses "a local traffic selector" {attachments.${workloadId}.addresses = ["10.99.99.99"];};
+    assert invalidAttachment {addresses = ["::ffff:10.20.30.1"];};
+    assert invalidAttachment {
+      inbound = [
+        {
+          proto = "udp";
+          port = {
+            from = 20000;
+            to = 19999;
+          };
+        }
+      ];
+    };
     assert refuses "reachable customer prefixes" {attachments.${workloadId}.remoteSubnets = ["0.0.0.0/0"];};
     assert refuses "all remote endpoints in the same address family" {
       localAddress = "192.0.2.9";

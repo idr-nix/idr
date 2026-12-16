@@ -5,7 +5,7 @@ top: {
   pkgs,
   ...
 }: let
-  physical = import ../preset/network/units.nix {inherit lib config;};
+  physical = config.idr.network.physical.units;
   cfg = config.idr.etcd;
   reconcile = pkgs.writers.writeNu "idr-etcd-rbac" (builtins.readFile ./setup-users.nu);
   # What the controller trusts: the configured certificate, and those before

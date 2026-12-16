@@ -2,11 +2,9 @@
   lib,
   pkgs,
   idr,
-  project ? idr,
 }: let
   inherit (pkgs.stdenv.hostPlatform) system;
   idrPackages = idr.packages.${system};
-  projectPackages = project.packages.${system};
   closure = name: paths:
     pkgs.linkFarm name {
       dependencies = pkgs.writeClosure paths;
@@ -26,10 +24,6 @@ in
       ++ lib.optional (idrPackages ? idr-docs) idrPackages.idr-docs.generator
       # Documentation packages include these manuals of IDR's inputs.
       ++ lib.optionals (idrPackages ? idr-docs) (builtins.attrValues idrPackages.idr-docs.inputManuals)
-    );
-    # Built from the project source, unlike the IDR-only bundles above.
-    documentation-tools = closure "idr-offline-documentation-tools" (
-      builtins.attrValues (projectPackages.default.passthru.tools or {})
     );
   }
   // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (let

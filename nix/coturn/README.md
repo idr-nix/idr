@@ -23,7 +23,7 @@ credentials. Point `turn.example.com` in public DNS at the public address
 of each gateway machine. In the `turn` role, declare a certificate for that
 name and put the TURN REST secret and mesh preshared key (PSK) in separate
 SOPS files.
-See [roles](../../docs/mk-role.md) and [certificates](../certs/README.md#use-a-certificate).
+See [roles](../../docs/mk-role.md) and [certificates](../idr/certs/README.md#use-a-certificate).
 
 Import `inputs.idr.modules.service.coturn` in the gateway service. For an
 internet gateway, omit `relay` and `relayTo` and declare mesh peers only for

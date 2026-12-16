@@ -78,7 +78,7 @@ top: {lib, ...}: {
       nodes = {
         # The internet: DNS, an MX host, a provider and a sender.
         alpha = {
-          networking.firewall.enable = false;
+          networking.firewall.trustedInterfaces = ["eth1"];
           environment.systemPackages = [python];
           services.dnsmasq = {
             enable = true;

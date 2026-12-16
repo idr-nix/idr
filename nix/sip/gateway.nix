@@ -7,12 +7,12 @@ top: {
   ...
 }: let
   inherit (lib) mkOption types;
-  hardening = import ../systemd/hardening.nix lib;
+  inherit (top.idr-lib) hardening;
   cfg = config.idr.sip.gateway;
   private = cfg.privateAddresses != [];
   publicBindings = lib.optional (!private) (builtins.toJSON config.idr.network.localAddresses);
   ipv6 = lib.hasInfix ":";
-  ipsecTypes = import ../ipsec/options.nix {inherit lib;};
+  inherit (top.idr-lib.types) portRule unicastAddress;
   inherit (systemdPackage.stdenv.hostPlatform) system;
   pkgs = top.inputs.nixpkgs.legacyPackages.${system};
   meshId = config.idr.mesh.id;
@@ -1111,12 +1111,12 @@ in {
 
   options.idr.sip.gateway = {
     ipsecRules = mkOption {
-      type = types.submodule {options = lib.genAttrs ["inbound" "outbound" "outboundLocal"] (_: mkOption {type = ipsecTypes.rules;});};
+      type = types.submodule {options = lib.genAttrs ["inbound" "outbound" "outboundLocal"] (_: mkOption {type = types.listOf portRule;});};
       readOnly = true;
       description = "The attachment rules for this gateway's signaling and negotiated media, to include in the IPsec gateway's declaration.";
     };
     privateAddresses = mkOption {
-      type = types.listOf ipsecTypes.address;
+      type = types.listOf unicastAddress;
       default = [];
       example = ["10.60.0.10" "fd12:3456:789a::10"];
       description = ''
@@ -1687,7 +1687,7 @@ in {
         ExecReload = [copySecrets "${supervisor} reload ${directory}"];
         ExecStop = "${supervisor} stop ${directory}";
         # Kamailio calls chown on its PID file as it daemonizes.
-        SystemCallFilter = (import ../systemd/service-syscalls.nix) ++ ["@chown"];
+        SystemCallFilter = config.idr.preset.systemCallFilter ++ ["@chown"];
         AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
         RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
         LimitNOFILE = 65536;

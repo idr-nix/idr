@@ -1,4 +1,4 @@
-{
+top: {
   config,
   lib,
   options,
@@ -7,7 +7,7 @@
 }: let
   cfg = config.idr.network.physical;
   units = import ./units.nix {inherit config lib;};
-  hardening = import ../../systemd/hardening.nix lib;
+  inherit (top.idr-lib) hardening;
   # systemd's own network daemons run as their static upstream users.
   networkDaemon = serviceConfig:
     hardening.network ({
@@ -120,8 +120,16 @@
     done
   '';
 in {
-  imports = [./exporters.nix ./firewall.nix ./ssh.nix];
+  key = toString ./physical.nix;
+  imports = [./exporters.nix (lib.modules.importApply ./firewall.nix top) ./management-ssh.nix];
   options.idr.network.physical = {
+    units = lib.mkOption {
+      type = lib.types.raw;
+      readOnly = true;
+      internal = true;
+      default = units;
+      description = "Systemd unit helpers for the physical network namespace.";
+    };
     enable = lib.mkOption {
       type = lib.types.bool;
       default = (config.idr.network.enable or true) && !config.boot.isContainer && ((config.idr.preset.base.enable or false) || (config.idr.mesh.enable or false));

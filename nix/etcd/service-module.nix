@@ -38,7 +38,7 @@ top: {
     inherit unit node;
     inherit (mesh) id;
     inherit (cfg) clientPort;
-    directory = (import ../mesh/paths.nix {inherit lib;}).shared unit mesh;
+    directory = mesh.sharedDirectory;
     identity = "${toString dataDir}/etcd-member.json";
     inherit enrollment;
     cluster = {

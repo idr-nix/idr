@@ -57,6 +57,7 @@ top: {lib, ...}: {
         # The profiles' command with nix-grpc, for a machine without
         # idr.nix-grpc-store.client; `withProfiles` gives it profiles.
         nix-grpc-store-cli = pkgs.callPackage ./cli-package.nix {
+          inherit (top.self.packages.${system}) idr-oidc-login;
           nix = packages.nix-grpc;
           nixCommand = "nix-grpc";
         };

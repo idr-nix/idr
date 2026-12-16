@@ -1,13 +1,15 @@
 # One local Envoy enforces all pulls. Its only upstream addresses are the
 # private sockets of the namespace proxies, including for HTTPS.
-{plan}: {
+{
+  plan,
+  hardening,
+}: {
   config,
   lib,
   pkgs,
   ...
 }: let
   inherit (plan) gateway collectorNamespace pullLegs;
-  hardening = import ../systemd/hardening.nix lib;
   namespaceUnit = config.idr.telemetry.namespaces.${collectorNamespace}.unit;
   runtime = "/run/${gateway}";
   type = name: {"@type" = "type.googleapis.com/envoy.${name}";};

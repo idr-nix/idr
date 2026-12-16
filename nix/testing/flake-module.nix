@@ -7,9 +7,9 @@ top: {lib, ...}: let
 in {
   # Projects import the IDR framework. Its checks belong only to IDR's own flake.
   imports = lib.concatMap (directory: top.idr-lib.importModules directory top) [
-    ../certs/checks
     ../glitchtip/checks
     ../forgejo/checks
+    ../idr/certs/checks
     ../idr/deploy/checks
     ../idr/documentation/checks
     ../idr/files/checks

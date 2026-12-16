@@ -38,9 +38,8 @@ top: {lib, ...}: {
         };
       };
 
-      nodes.alpha = {config, ...}: {
+      nodes.alpha = {
         system.services.orders.idr.postgresql.patroni.settings.name = "alpha";
-        idr.etcd.clusters.main.rbac = config.system.services.orders.idr.postgresql.etcd.rbac;
       };
 
       testScript = ''
@@ -66,7 +65,7 @@ top: {lib, ...}: {
             return json.loads(machine.succeed("idr-postgresql orders pgbackrest info --output=json"))[0]
 
         start_all()
-        alpha.wait_for_unit("idr-etcd-rbac-main.service")
+        alpha.wait_for_unit("orders-store.service")
         retry(lambda _: settled(), 180)
         # alpha leads, and its own disk holds the backups. Its loop waits
         # five minutes after a pass before it led.

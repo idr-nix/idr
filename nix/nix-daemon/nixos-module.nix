@@ -76,7 +76,7 @@ top: {
   };
 in {
   key = toString ./nixos-module.nix;
-  imports = [../private-groups/nixos-module.nix];
+  imports = [top.self.modules.nixos.private-groups];
 
   options.idr.nix-daemon.buildSlots = mkOption {
     type = types.ints.between 1 (end / idsPerBuild);

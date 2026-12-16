@@ -15,11 +15,15 @@ top: {
   pg = backend == "postgresql";
   unit = config.systemd.unitName;
   runtime = "/run/documentdb-${unit}";
-  postgres = import ../postgresql/shared.nix {inherit config top lib systemdPackage;};
-  sqlRuntime =
+  local =
     if pg
-    then postgres.runtime
-    else config.idr.yugabytedb.local.runtime;
+    then config.idr.postgresql.local
+    else config.idr.yugabytedb.local;
+  sqlRuntime = local.runtime;
+  patroniPort =
+    if pg
+    then config.idr.postgresql.patroni.apiPort
+    else null;
   json =
     (top.idr-lib.types.jsonMergedBy {
       key = _: null;
@@ -100,10 +104,7 @@ top: {
 in {
   _class = "service";
   imports = [
-    (lib.modules.importApply ../mongodb/gateways.nix {
-      inherit top;
-      kind = "documentdb";
-    })
+    (lib.modules.importApply ./gateways.nix top)
   ];
   key = toString ./service-module.nix;
   options.idr.documentdb = {
@@ -175,7 +176,7 @@ in {
             };
           };
         config.module = lib.modules.importApply ./client.nix {
-          inherit top name id backend port;
+          inherit top name id backend port patroniPort;
           client = config;
           peer = mesh.peers.${config.meshId}.module;
         };
@@ -261,7 +262,7 @@ in {
                 ]
                 ++ lib.optional pg {
                   proto = "tcp";
-                  port = import ../postgresql/api-port.nix;
+                  port = patroniPort;
                 };
             };
           })
@@ -276,10 +277,7 @@ in {
         after = ["${unit}.service"];
         serviceConfig = {
           DynamicUser = true;
-          User =
-            if pg
-            then postgres.instance
-            else config.idr.yugabytedb.local.user;
+          User = local.user;
           RuntimeDirectory = "documentdb-${unit}";
           RuntimeDirectoryMode = "0700";
           LoadCredential = gateway.credentials;
@@ -315,7 +313,7 @@ in {
             "documentdb.localhost_connection_string" = "host=${sqlRuntime}";
           };
           pg_hba = map (role: ''local "${database}" "${role}" peer map=idr'') localRoles;
-          pg_ident = map (role: "idr ${postgres.instance} ${role}") localRoles;
+          pg_ident = map (role: "idr ${local.user} ${role}") localRoles;
         };
         inherit roles;
         databases.${database} = {
@@ -342,7 +340,7 @@ in {
         serviceConfig = {
           Type = "oneshot";
           DynamicUser = true;
-          User = config.idr.yugabytedb.local.user;
+          User = local.user;
           Restart = "no";
           TimeoutStartSec = "15min";
           ExecStart = lib.escapeShellArgs ([install sqlRuntime schema (lib.getExe' config.idr.yugabytedb.package "ysqlsh") database] ++ mesh.declarations.documentdb.check);

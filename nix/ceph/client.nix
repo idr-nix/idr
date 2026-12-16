@@ -30,8 +30,6 @@
   attaches = own.rbd.maps != {} || own.mounts != {};
   perInstance = lib.filterAttrs (_: image: image.perInstanceSize != null) own.rbd.maps;
   mesh = config.idr.mesh;
-  meshPaths = import ../mesh/paths.nix {inherit lib;};
-  identity = meshPaths.nameFile unit mesh.instanceName (config.idr.dataDirs.default.path or null);
   hostRuntime = "${runtime}-host";
   raw = lib.attrNames (lib.filterAttrs (_: image: image.mount == null) own.rbd.maps);
   rawPaths = map (spec: "/run/${hostRuntime}/rbd/${spec}") raw;
@@ -78,7 +76,7 @@
           else {
             inherit (mesh) id;
             size = map'.perInstanceSize;
-            record = "${identity}.rbd-${builtins.substring 0 24 (builtins.hashString "sha256" (builtins.toJSON [name spec]))}.json";
+            record = "${mesh.instanceStatePrefix}.rbd-${builtins.substring 0 24 (builtins.hashString "sha256" (builtins.toJSON [name spec]))}.json";
           };
       })
       own.rbd.maps;
@@ -209,7 +207,7 @@ in {
       {
         assertion =
           (perInstance == {} || mesh.instanceName != null)
-          && (!lib.isAttrs mesh.instanceName || lib.all (path: path != identity && !(lib.hasPrefix "${path}/" identity)) paths);
+          && (!lib.isAttrs mesh.instanceName || lib.all (path: path != mesh.instanceName.path && !(lib.hasPrefix "${path}/" mesh.instanceName.path)) paths);
         message = "idr.ceph-client.${name}: store a generated mesh instance name outside the client's mounts. perInstanceSize requires an instance name.";
       }
       {
@@ -367,7 +365,7 @@ in {
             # It detaches what it attached, from the copy that it keeps, also
             # after a deployment that changed what the service declares.
             ExecStart =
-              lib.optional (perInstance != {}) "${lib.getExe' pkgs.coreutils "install"} -m 0644 ${meshPaths.shared unit mesh}/host/instance.json /run/${hostRuntime}/instance.json"
+              lib.optional (perInstance != {}) "${lib.getExe' pkgs.coreutils "install"} -m 0644 ${mesh.sharedDirectory}/host/instance.json /run/${hostRuntime}/instance.json"
               ++ ["${lib.getExe' pkgs.coreutils "install"} -m 0644 ${attachFile} ${attached}" "${host} attach ${attached}"];
             ExecStop = "${host} detach ${attached}";
             # Also what an attachment that failed halfway left.

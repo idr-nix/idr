@@ -10,7 +10,7 @@ top: {
   ...
 }: let
   inherit (lib) mkOption types;
-  hardening = import ../systemd/hardening.nix lib;
+  inherit (top.idr-lib) hardening;
   cfg = config.idr.oidc-tokens;
   shared = import ./token.nix {inherit top lib;};
   part = shared.parts null;

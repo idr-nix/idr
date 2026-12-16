@@ -7,7 +7,7 @@ top: {
   ...
 }: let
   inherit (lib) mkOption types;
-  physical = import ../preset/network/units.nix {inherit config lib;};
+  physical = config.idr.network.physical.units;
   manager =
     if physical.enabled
     then "idr-physical-networkd"
@@ -36,9 +36,15 @@ top: {
   # that import their peers from the machine configuration.
   hasMembers = declared != {} || members != [];
   instances = lib.listToAttrs (map (instance: lib.nameValuePair "${instance.cluster}@${instance.name}" instance) members);
-  network = {options, ...}: {
+  namespace = instance: "etcd-${instance.cluster}@${instance.name}";
+  network = {
+    options,
+    config,
+    ...
+  }: {
     options.services = services;
     config = lib.optionalAttrs (options ? idr.etcd.ipv6Prefix) {
+      idr.network.join = lib.mkIf cfg.enable (namespace config.idr.etcd);
       idr.etcd.ipv6Prefix = cfg.privateNetwork.ipv6Prefix;
       systemd.service.enable = lib.mkIf (!cfg.enable) false;
     };
@@ -50,7 +56,11 @@ top: {
     });
   };
   interface = "idr-etcd-wg";
-  inherit (host) peerPort tlsGroup tlsState tlsUnit;
+  inherit (host) peerPort membershipPort tlsGroup tlsState tlsUnit;
+  coordinates = instance: instance.membershipCoordinator == instance.name && instance.initialClusterState == "existing";
+  coordinators = lib.filterAttrs (_: instance: coordinates instance) instances;
+  admissionUnit = instance: "idr-etcd-admit-${instance.cluster}";
+  admission = pkgs.writers.writeNu "idr-etcd-admit" (builtins.readFile ./membership.nu);
   deviceUnit =
     if physical.enabled
     then "${manager}.service"
@@ -91,6 +101,52 @@ top: {
       ExecStart = issue name instance;
     };
   };
+  memberLink = instance: let
+    peers = lib.mapAttrsToList (_: peer: peer.address) instance.peers;
+    client = {
+      proto = "tcp";
+      port = instance.publicPort;
+    };
+    loopback = "[::1]:${toString instance.publicPort}";
+    localHosts = lib.attrNames (lib.filterAttrs (ip: names:
+      ip != "::1" && lib.elem instance.publicHostname names)
+    config.networking.hosts);
+  in {
+    ipv4.enable = true;
+    inbound = [(client // {localAddresses = lib.unique (["127.0.0.1"] ++ localHosts);})];
+    proxies.client = {
+      listenOnPeer = true;
+      listen = loopback;
+      target = loopback;
+    };
+    publish =
+      lib.optional (instance.allowedIPs != []) (client // {sources = instance.allowedIPs;})
+      ++ lib.optional (peers != []) {
+        inherit interface;
+        address = instance.address;
+        sources = peers;
+        proto = "tcp";
+        port = peerPort;
+      };
+    routes =
+      lib.optional (peers != []) {
+        inherit interface;
+        proto = "tcp";
+        port = peerPort;
+        destinations = peers;
+      }
+      ++ lib.optional (instance.membershipCoordinator != null && instance.peers ? ${instance.membershipCoordinator} && instance.initialClusterState == "existing") {
+        inherit interface;
+        proto = "tcp";
+        port = membershipPort;
+        destinations = [instance.peers.${instance.membershipCoordinator}.address];
+      };
+  };
+  # A shared WireGuard interface can have several source addresses. The
+  # remote coordinator must see the address belonging to this member.
+  peerNat = instance: let
+    local = config.idr.network.addresses.${namespace instance}.ipv6;
+  in ''oifname "${interface}" ip6 saddr ${local} snat to ${instance.address}'';
   rules =
     (map (peer: {
         source = peer.endpoint.address;
@@ -99,20 +155,14 @@ top: {
       })
       cfg.privateNetwork.peers)
     ++ lib.concatMap (instance:
-      (map (source: {
-          inherit source;
-          protocol = "tcp";
-          port = instance.publicPort;
-        })
-        instance.allowedIPs)
-      ++ map (peer: {
+      map (peer: {
         source = peer.address;
         destination = instance.address;
         inherit interface;
+        port = membershipPort;
         protocol = "tcp";
-        port = peerPort;
       }) (lib.attrValues instance.peers))
-    (lib.attrValues instances);
+    (lib.attrValues coordinators);
   inputRules = lib.concatMapStringsSep "\n" (rule: let
     family =
       if lib.hasInfix ":" rule.source
@@ -148,7 +198,12 @@ in {
     (lib.mkIf (cfg.enable && hasMembers) {
       idr.secrets-used = lib.attrValues networkSecrets;
       assertions =
-        lib.mapAttrsToList (name: instance: let
+        lib.mapAttrsToList (name: instance: {
+          assertion = (cfg.clusters.${instance.cluster}.rbac or null) != null;
+          message = "etcd ${name}: configure this cluster's RBAC controller on its membership coordinator.";
+        })
+        coordinators
+        ++ lib.mapAttrsToList (name: instance: let
           reaches = client: lib.any (endpoint: endpoint.domain == instance.publicHostname && endpoint.port == instance.publicPort) client.endpoints;
           clients =
             lib.mapAttrsToList (cluster: _: "the RBAC controller of ${cluster}") (lib.filterAttrs (_: cluster: cluster.rbac != null && reaches cluster.rbac) cfg.clusters)
@@ -164,43 +219,50 @@ in {
       idr.network.physical = lib.mkIf physical.enabled {
         netdevs.${interface} = "private";
         extraInputRules = inputRules;
-        reservedPorts =
-          [
-            {
-              proto = "udp";
-              port = cfg.privateNetwork.listenPort;
-            }
-          ]
-          ++ map (instance: {
-            proto = "tcp";
-            port = instance.publicPort;
-          }) (lib.attrValues instances);
+        reservedPorts = [
+          {
+            proto = "udp";
+            port = cfg.privateNetwork.listenPort;
+          }
+        ];
       };
+      idr.network.namespaces =
+        lib.listToAttrs (map (instance:
+          lib.nameValuePair (namespace instance) {
+            links.physical = memberLink instance;
+          })
+        members)
+        // {
+          physical.nftables.tables.etcd_peers = {
+            family = "ip6";
+            content = ''
+              chain source {
+                type nat hook postrouting priority srcnat - 2; policy accept;
+                ${lib.concatMapStringsSep "\n" peerNat members}
+              }
+            '';
+          };
+        };
       networking.useNetworkd = true;
-      networking.firewall = {
-        extraInputRules = lib.mkIf (!physical.enabled && config.networking.nftables.enable) inputRules;
-        extraCommands = lib.mkIf (!physical.enabled && !config.networking.nftables.enable) (lib.concatMapStringsSep "\n" (rule:
-          lib.escapeShellArgs ([
-              (
-                if lib.hasInfix ":" rule.source
-                then "ip6tables"
-                else "iptables"
-              )
-              "-A"
-              "nixos-fw"
-              "-s"
-              rule.source
-              "-p"
-              rule.protocol
-              "--dport"
-              (toString rule.port)
-            ]
-            ++ lib.optionals (rule ? interface) ["-i" rule.interface]
-            ++ lib.optionals (rule ? destination) ["-d" rule.destination]
-            ++ ["-j" "nixos-fw-accept"]))
-        rules);
+      networking.nftables.enable = lib.mkIf (!physical.enabled) (lib.mkDefault true);
+      networking.firewall = lib.mkIf (!physical.enabled) {
+        filterForward = lib.mkDefault true;
+        extraInputRules = inputRules;
       };
 
+      # A connection identifies a single peer by its WireGuard source address.
+      # Serialize requests so two first starts cannot both propose a learner.
+      systemd.sockets = lib.mapAttrs' (_: instance:
+        lib.nameValuePair (admissionUnit instance) (physical.socket {
+          wantedBy = ["sockets.target"];
+          listenStreams = ["[${instance.address}]:${toString membershipPort}"];
+          socketConfig = {
+            FreeBind = true;
+            Accept = true;
+            MaxConnections = 1;
+          };
+        }))
+      coordinators;
       systemd.network = {
         enable = true;
         netdevs.${interface} = {
@@ -285,6 +347,12 @@ in {
             serviceConfig = {
               Type = "oneshot";
               RemainAfterExit = true;
+              # In the physical namespace there is no systemd device unit.
+              # networkd itself can be ready before it creates the interface.
+              BindReadOnlyPaths = lib.optional physical.enabled "/run/idr-physical/netif:/run/systemd/netif";
+              ExecStartPre =
+                lib.mkIf physical.enabled (lib.mkDefault
+                  "${config.systemd.package}/lib/systemd/systemd-networkd-wait-online --interface=${interface}:routable --ipv6 --timeout=30");
               ExecStart = utils.escapeSystemdExecArgs (
                 [(lib.getExe' pkgs.wireguard-tools "wg") "set" interface "private-key" (toString cfg.privateNetwork.privKey.path)]
                 ++ lib.concatMap (peer: ["peer" peer.pubKey "preshared-key" (toString peer.psk.path)]) cfg.privateNetwork.peers
@@ -295,12 +363,41 @@ in {
             };
           };
         }
+        // lib.mapAttrs' (_: instance: let
+          controller = "idr-etcd-rbac-${instance.cluster}";
+          rbac = cfg.clusters.${instance.cluster}.rbac;
+          peerURL = peer: "http://${top.idr-lib.normalizeHost peer.address}:${toString peerPort}";
+          peers = pkgs.writers.writeJSON "etcd-${instance.cluster}-peers.json" {
+            inherit (instance) name;
+            url = peerURL instance;
+            peers = lib.mapAttrs (_: peer: peerURL peer) instance.peers;
+          };
+        in
+          lib.nameValuePair "${admissionUnit instance}@" (physical.client {
+            description = "Admit a declared etcd peer to ${instance.cluster}";
+            after = ["${controller}.service"];
+            wants = ["${controller}.service"];
+            path = [rbac.package pkgs.coreutils];
+            environment =
+              lib.filterAttrs (name: _: lib.hasPrefix "ETCDCTL_" name) config.systemd.services.${controller}.environment
+              // {XDG_CONFIG_HOME = "/var/empty";};
+            serviceConfig = {
+              Type = "oneshot";
+              DynamicUser = true;
+              StandardInput = "socket";
+              StandardOutput = "socket";
+              StandardError = "journal";
+              TimeoutStartSec = "30s";
+              LoadCredential = "root-password:${rbac.rootPassword.path}";
+              ExecStart = "${admission} serve ${peers}";
+            };
+          })) (lib.filterAttrs (_: instance: (cfg.clusters.${instance.cluster}.rbac or null) != null) coordinators)
         // lib.mapAttrs' (_: instance:
-          lib.nameValuePair instance.unit (physical.client {
+          lib.nameValuePair instance.unit {
             requires = lib.optional (!physical.enabled) deviceUnit;
-            wants = lib.optional physical.enabled deviceUnit;
-            after = [deviceUnit "network.target"];
-          }))
+            wants = lib.optionals physical.enabled [deviceUnit "idr-etcd-wg-keys.service"];
+            after = [deviceUnit "network.target"] ++ lib.optional physical.enabled "idr-etcd-wg-keys.service";
+          })
         instances
         // lib.concatMapAttrs (name: instance: {
           # Active once it has issued, so that a deployment with another
@@ -343,6 +440,7 @@ in {
       idr.telemetry.sources.idr-etcd = {
         units =
           ["idr-etcd-wg-keys.service"]
+          ++ lib.concatMap (instance: ["${admissionUnit instance}.socket" "${admissionUnit instance}@.service"]) (lib.attrValues coordinators)
           ++ lib.concatMap (name: ["${tlsUnit name}.service" "idr-etcd-tls-renew-${name}.service" "idr-etcd-tls-renew-${name}.timer"]) (lib.attrNames issuing);
         # One definition each: members whose names become alike conflict
         # instead of one hiding the other.

@@ -78,7 +78,7 @@ top: {lib, ...}: {
 
       nodes = {
         alpha = {
-          networking.firewall.enable = false;
+          networking.firewall.trustedInterfaces = ["eth1"];
           services.dnsmasq = {
             enable = true;
             resolveLocalQueries = false;

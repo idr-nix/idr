@@ -1,6 +1,6 @@
 # Starts Patroni once the workload has its mesh address, which other members
 # and clients reach it at, on data of the package's major only.
-def main [configuration: path, pgdata: path, major: string, port: int, api_port: int, --mesh-name] {
+def main [configuration: path, pgdata: path, major: string, port: int, api_port: int, etcd_name: string, --mesh-name] {
   # Patroni would rewind or copy the leader again with the wrong programs.
   # The member stays down, and a rolling restart halts at it, while the
   # others serve.
@@ -11,6 +11,10 @@ def main [configuration: path, pgdata: path, major: string, port: int, api_port:
       print --stderr $"($pgdata) holds data of PostgreSQL ($found), and idr.postgresql.package is PostgreSQL ($major). Deploy the package of ($found), and move to ($major) as the module's guide describes."
       exit 78
     }
+  }
+  # Patroni probes /version at startup and exits if DNS has no ready voter yet.
+  while (^getent --no-addrconfig ahostsv6 $etcd_name | complete).exit_code != 0 {
+    sleep 1sec
   }
   let address = mesh-address
   if $mesh_name {

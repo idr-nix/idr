@@ -10,7 +10,6 @@ top: {lib, ...}: {
     checks.postgresql-backup = pkgs.testers.runNixOSTest ({
       postgresqlFixture,
       meshFixture,
-      nodes,
       ...
     }: let
       inherit (postgresqlFixture) psk value orders;
@@ -33,7 +32,6 @@ top: {lib, ...}: {
       nodes = {
         alpha = {
           imports = [s3.node];
-          idr.etcd.clusters.main.rbac = nodes.beta.system.services.orders.idr.postgresql.etcd.rbac;
           # The S3 service's name, as a resolver on the internet gives it.
           services.dnsmasq = {
             enable = true;
@@ -160,7 +158,7 @@ top: {lib, ...}: {
             grants = ["--read" "--write" "--owner"];
           };
         }}
-        alpha.wait_for_unit("idr-etcd-rbac-main.service")
+        alpha.wait_for_unit("orders-store.service")
         beta.wait_for_unit("orders.service")
         beta.wait_until_succeeds("test \"$(idr-postgresql orders -XAtq -c 'SELECT pg_is_in_recovery()')\" = f", timeout=180)
 

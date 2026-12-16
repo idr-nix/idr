@@ -5,11 +5,13 @@ top: {
   pkgs,
   ...
 }: let
-  physical = import ../preset/network/units.nix {inherit lib config;};
   cfg = config.idr.disk-unlock.server;
   members = lib.filterAttrs (_: member: builtins.elem "unlock-server" (member.groups or [])) top.idr-lib.team;
   member = members.${cfg.member};
   port = member.port or 64998;
+  # A socket that changes its binding needs a new unit on a live switch.
+  listener = "idr-disk-unlock-${toString port}";
+  worker = "${listener}@";
   sshPrivateKey = (builtins.head (builtins.filter (key: key.type == "ed25519") config.services.openssh.hostKeys)).path;
   targets = lib.listToAttrs (lib.concatMap (node: let
     profile = node.profiles.system or {};
@@ -61,21 +63,30 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
-    networking.firewall.allowedTCPPorts = lib.mkIf (!physical.enabled) [port];
+    # Without a physical namespace, the port and the routes pass through root.
+    networking = lib.mkIf (!config.idr.network.physical.enable) {
+      nftables.enable = lib.mkDefault true;
+      firewall.filterForward = lib.mkDefault true;
+    };
     idr =
       {
-        network.physical = lib.mkIf physical.enabled {
-          extraInputRules = physical.uplinkRules "iif" "tcp dport ${toString port} accept";
-          reservedPorts = [
+        network.namespaces.disk-unlock.links.physical = {
+          publish = [
             {
               proto = "tcp";
               inherit port;
             }
           ];
+          ssh =
+            lib.mapAttrsToList (_: target: {
+              inherit (target) host port;
+              sshOpts = ["-p" (toString target.port)] ++ target.sshOpts;
+            })
+            targets;
         };
       }
       // lib.optionalAttrs (options ? idr.telemetry) {
-        telemetry.sources.idr-disk-unlock.units = ["idr-disk-unlock.socket" "idr-disk-unlock@.service"];
+        telemetry.helperUnits.${worker} = ["${listener}.socket"];
       };
 
     sops.secrets = lib.mapAttrs' (name: target:
@@ -86,25 +97,41 @@ in {
       })
     targets;
 
-    systemd.sockets.idr-disk-unlock = physical.socket {
+    systemd.sockets.${listener} = {
       description = "Disk-unlock notifications";
-      wantedBy = ["sockets.target"];
+      wantedBy = ["multi-user.target"];
+      aliases = ["idr-disk-unlock.socket"];
       listenStreams = [(toString port)];
-      socketConfig.Accept = true;
+      unitConfig.DefaultDependencies = false;
+      conflicts = ["shutdown.target"];
+      before = ["shutdown.target"];
+      wants = [config.idr.network.prepareUnit];
+      after = [config.idr.network.prepareUnit];
+      socketConfig = {
+        Accept = true;
+        inherit (config.systemd.services.${worker}.serviceConfig) NetworkNamespacePath;
+      };
     };
 
-    systemd.services."idr-disk-unlock@" = physical.client {
-      description = "Unlock a configured machine";
-      wants = lib.optional config.sops.useSystemdActivation "sops-install-secrets.service";
-      after = lib.optional config.sops.useSystemdActivation "sops-install-secrets.service";
-      path = [pkgs.openssh pkgs.coreutils];
-      serviceConfig = {
-        Type = "oneshot";
-        StandardInput = "socket";
-        StandardOutput = "journal";
-        StandardError = "journal";
-        TimeoutStartSec = cfg.timeout;
-        ExecStart = "${unlock} ${manifest}";
+    system.services.${worker} = {
+      idr.network.join = "disk-unlock";
+      process.argv = [unlock manifest];
+      systemd.service = {
+        description = "Unlock a configured machine";
+        wantedBy = [];
+        # A request during activation must not start the old secrets unit
+        # between its stop and the systemd daemon reload. The initrd retries.
+        requisite = lib.optional config.sops.useSystemdActivation "sops-install-secrets.service";
+        after = lib.optional config.sops.useSystemdActivation "sops-install-secrets.service";
+        path = [pkgs.openssh pkgs.coreutils];
+        serviceConfig = {
+          Type = "oneshot";
+          Restart = "no";
+          StandardInput = "socket";
+          StandardOutput = "journal";
+          StandardError = "journal";
+          TimeoutStartSec = cfg.timeout;
+        };
       };
     };
   };

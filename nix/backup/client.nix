@@ -17,7 +17,7 @@ top: {
     }
   '';
 in {
-  imports = [../private-groups/nixos-module.nix];
+  imports = [top.self.modules.nixos.private-groups];
 
   options.idr.backup.client = {
     enable = lib.mkOption {
@@ -81,7 +81,10 @@ in {
       };
     }
     (lib.optionalAttrs (options ? idr.telemetry) {
-      idr.telemetry.sources.idr-backup.units = ["idr-backup-access.service"];
+      idr.telemetry =
+        if config.idr.backup.server.enable
+        then {helperUnits.idr-backup = ["idr-backup-access.service"];}
+        else {sources.idr-backup.units = ["idr-backup-access.service"];};
     })
   ]);
 }

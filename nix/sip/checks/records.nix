@@ -42,7 +42,7 @@ top: {lib, ...}: {
         # The application, the provider and an S3 service.
         alpha = {
           environment.systemPackages = [pkgsLinux.awscli2];
-          networking.firewall.enable = false;
+          networking.firewall.trustedInterfaces = ["eth1"];
           system.services.voice = {
             imports = [top.self.modules.service.sip];
             idr.mesh.id = voiceId;

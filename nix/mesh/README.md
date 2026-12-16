@@ -191,6 +191,40 @@ idr.mesh.peers."333333333333".shared = ["greeting"];
 The value stays until it is replaced, also while no instance runs. A change
 replaces the files without restarting the workloads.
 
+### Acknowledging a shared value
+
+A worker can signal that it finished the work described by a shared JSON
+object. Declare the field to clear and the [lease](#workload-details) the
+instance must hold.
+
+```nix
+{
+  idr.mesh = {
+    shared = ["tasks"];
+    leases = ["apply"];
+    units = ["worker"];
+    acknowledgements.tasks = {
+      unit = "worker";
+      lease = "apply";
+      removeField = "pending";
+    };
+  };
+  systemd.services.worker.serviceConfig = {
+    RuntimeDirectory = "orders-worker";
+    ExecStart = "/path/to/worker";
+  };
+}
+```
+
+After processing revision `1234`, the worker creates the empty file
+`$RUNTIME_DIRECTORY/acknowledged/tasks/1234`, creating the directories as
+needed. If the worker has several runtime directories, use any one of them.
+Omit `unit` to acknowledge from the main service.
+
+Mesh checks the lease and proposes removing only `pending` from the stored
+object. A newer revision makes the acknowledgement stale. The worker can
+repeat the signal while the field is still present by recreating the file.
+
 ### Declarations
 
 Instances can apply one declaration to a state that they share, such as the
@@ -676,6 +710,8 @@ system.services.orders = {
 The VM keeps its name in `instance-name.json` in `idr.dataDirs.default.path`, or under
 `/var/lib/idr-mesh-names` otherwise. To choose a different location, set
 `instanceName.path` to a file in a private directory owned by root.
+For generated names, reading `idr.mesh.instanceName.path` returns the
+effective path even when you leave it unset.
 Move the file with the instance's data. Each new VM needs its own empty
 storage. For an explicit name, set `instanceName = "orders-1";` instead.
 Names are unique within a service. A new instance waits for a name in use.

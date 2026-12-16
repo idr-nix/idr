@@ -154,6 +154,16 @@ top: {lib, ...}: {
         };
       in
         assert boot;
+        # Six pull sockets and two OTLP listeners per pushing source.
+        assert lib.length (lib.filter (lib.hasPrefix "idr-telemetry-pull-") values.sockets) == 6;
+        assert lib.all (source:
+          lib.all (port:
+            lib.any (lib.hasPrefix "idr-telemetry-push-${source}-${toString port}-") values.sockets)
+          (
+            if source == "shop"
+            then [4317 4318]
+            else [1017 1018]
+          )) ["shop" "plain" "idr-networkd"];
           meshFixture.script
           + ''
             telemetry = json.load(open("${nodePkgs.writeText "telemetry-handoff.json" (builtins.toJSON values)}"))

@@ -7,6 +7,7 @@ top: {
 }: let
   inherit (lib) mkOption types;
   cfg = config.idr.mesh;
+  defaultNamePath = "/var/lib/idr-mesh-names/${config.systemd.unitName}.json";
   # Service modules receive no pkgs; the service manager's package tells the
   # machine's system.
   pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
@@ -14,7 +15,7 @@ top: {
   serviceIdPattern = "[0-9a-f]{12}";
   sharedName = types.strMatching "[a-z0-9][a-z0-9-]{0,62}";
   names = lib.concatMap (peer: peer.names) (lib.attrValues cfg.peers);
-  inherit (import ../preset/network/ports.nix {inherit lib;}) ports proto;
+  inherit (top.idr-lib.types) portOrRange transportProtocol;
   workload = import ./workload.nix;
 in {
   _class = "service";
@@ -62,6 +63,14 @@ in {
         options.path = mkOption {
           type = types.nullOr types.externalPath;
           default = null;
+          apply = path: let
+            dataDir = config.idr.dataDirs.default.path or null;
+          in
+            if path != null
+            then toString path
+            else if dataDir != null
+            then "${dataDir}/instance-name.json"
+            else defaultNamePath;
           description = "File for the generated name in an existing private directory owned by root. Defaults to instance-name.json in idr.dataDirs.default.path or a file under /var/lib/idr-mesh-names.";
         };
       }));
@@ -71,6 +80,18 @@ in {
         Host label of this instance, unique within its service. Peers read
         it with its current address in `/run/idr-mesh/peers/<id>.hosts`
         even before it is ready. An instance waits for a name in use.
+      '';
+    };
+
+    instanceStatePrefix = mkOption {
+      internal = true;
+      readOnly = true;
+      type = types.str;
+      default = cfg.instanceName.path or defaultNamePath;
+      description = ''
+        Prefix for persistent files tied to this instance. For a generated
+        name this is the name file. Fixed names reserve the default prefix
+        without creating a name file.
       '';
     };
 
@@ -149,8 +170,18 @@ in {
         options.inbound = mkOption {
           type = types.listOf (types.submodule {
             options = {
-              proto = proto "Transport protocol of the connections.";
-              port = ports "Port, or range of ports, of this workload that the peer's instances may connect to.";
+              proto = mkOption {
+                type = transportProtocol;
+                description = "Transport protocol of the connections.";
+              };
+              port = mkOption {
+                type = portOrRange;
+                example = {
+                  from = 50000;
+                  to = 60000;
+                };
+                description = "Port, or range of ports, of this workload that the peer's instances may connect to.";
+              };
             };
           });
           default = [];
@@ -284,11 +315,45 @@ in {
       };
     };
 
+    sharedDirectory = mkOption {
+      internal = true;
+      type = types.str;
+      readOnly = true;
+      default = (import ./paths.nix {inherit lib;}).shared config.systemd.unitName cfg;
+      description = "Host directory containing this workload's shared values and proposals.";
+    };
+
     shared = mkOption {
       type = types.listOf sharedName;
       default = [];
       example = ["ca"];
       description = "Names of JSON values that this service keeps in etcd for its instances and the peers that read them. Root on a machine with an instance proposes a value by moving a file to `/var/lib/idr-mesh/shared/<unit>/<ipv6Prefix with dashes>-<id>/proposals/<name>.json`, as `{\"replaces\": <revision or null>, \"value\": ...}`. The workload reads the stored value as `/run/idr-mesh/shared/<id>/<name>.json`, as `{\"version\": 1, \"revision\": ..., \"value\": ...}`.";
+    };
+
+    acknowledgements = mkOption {
+      type = types.attrsOf (types.submodule {
+        options = {
+          unit = mkOption {
+            type = types.strMatching "[A-Za-z0-9_-]*";
+            default = "";
+            description = "Relative name of the worker in systemd.services. The empty name selects the main service.";
+          };
+          lease = mkOption {
+            type = sharedName;
+            description = "Declared mesh lease the instance must hold to acknowledge this revision.";
+          };
+          removeField = mkOption {
+            type = types.strMatching "[a-zA-Z_][a-zA-Z0-9_-]*";
+            description = "Top-level JSON field to remove from the shared value on acknowledgement.";
+          };
+        };
+      });
+      default = {};
+      description = ''
+        Acknowledgements keyed by a name in `idr.mesh.shared`. The worker
+        creates an empty file at `acknowledged/<name>/<revision>` in one of
+        its runtime directories. Mesh proposes the change only for that revision.
+      '';
     };
 
     reloadOnShared = mkOption {
@@ -530,7 +595,7 @@ in {
             (lib.mkIf (config.systemd.mainExecStart == "" && !cfg.healthChecked) {
               Type = lib.mkOverride 999 "oneshot";
               RemainAfterExit = true;
-              Restart = lib.mkOverride 999 "on-failure";
+              Restart = lib.mkOverride 998 "on-failure";
               ExecStart = lib.mkAfter ["${pkgs.coreutils}/bin/test -r /run/idr-mesh/steps/firewall"];
             })
           ];

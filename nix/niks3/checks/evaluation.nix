@@ -172,6 +172,9 @@ top: {lib, ...}: {
     assert both.system.services.shared.idr.mesh.healthChecks.ready.http.port == 5751;
     assert both.system.services.shared.idr.mesh.leases == ["gc"];
     assert gc.requisite == ["shared.service"];
+    assert (gc.serviceConfig.Restart or "no") == "no";
+    assert !(lib.elem "shared-gc.service" server.wants);
+    assert lib.elem "-${both.system.services.shared.idr.mesh.sharedDirectory}/leases:/run/idr-mesh/leases" gc.serviceConfig.BindReadOnlyPaths;
     assert gc.serviceConfig.NetworkNamespacePath == "/run/idr-mesh-netns/shared/namespace";
     assert gc.serviceConfig.LoadCredential == ["auth-token-path:/run/niks3-test/admin"];
     assert builtins.match ".*/bin/niks3\"? \"?gc\"? .*" gc.serviceConfig.ExecStart != null;

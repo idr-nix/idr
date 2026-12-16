@@ -177,49 +177,8 @@ in {
     top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
-    (lib.modules.importApply ./ruler.nix {
-      inherit top;
-      app = "mimir";
-      name = "Mimir";
-      language = "PromQL";
-      lint = {
-        program = "mimirtool";
-        # Mimir's ruler parses experimental functions too. `rules check`
-        # would also refuse recording rules without a colon in their names,
-        # which the ruler takes.
-        arguments = ["rules" "lint" "--dry-run" "--enable-experimental-functions"];
-      };
-      urlSetting = ["limits" "ruler_alertmanager_client_config" "alertmanager_url"];
-      alertmanagerUrlPrefix = "dns+http://";
-      storage = _: {
-        type = ["ruler_storage" "backend"];
-        directory = ["ruler_storage" "local" "directory"];
-      };
-      example = ''
-        {
-          anonymous.operations.disks.rules = [
-            {
-              alert = "DiskAlmostFull";
-              expr = "node_filesystem_avail_bytes / node_filesystem_size_bytes < 0.05";
-              for = "15m";
-              labels.severity = "page";
-            }
-          ];
-        }
-      '';
-    })
+    (lib.modules.importApply ./ruler.nix top)
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
-    (lib.modules.importApply ../grafana/query-gateway.nix {
-      inherit top;
-      kind = "mimir";
-    })
-    (lib.modules.importApply ../alloy/gateway.nix {
-      inherit top;
-      kind = "mimir";
-      # Prometheus remote write, which the collectors use for all metrics.
-      paths = ["/api/v1/push"];
-      port = mimir: mimir.port;
-    })
   ];
 
   options.idr.mimir = {
@@ -238,6 +197,20 @@ in {
         serves Mimir's own metrics. Peers reach it at `<mesh id>.mesh` when
         their entry lists the port in `inbound`, as the sink modules of
         collectors do without `gateway`.
+      '';
+    };
+    gateway.id = mkOption {
+      type = types.nullOr (types.strMatching "[0-9a-f]{12}");
+      default = null;
+      example = "10c100000011";
+      description = ''
+        Mesh ID of the gateway that takes the collectors' pushes in place of
+        Mimir; null for none, when the collectors reach Mimir's API directly.
+        The gateway is the sub-service `gateway`, an Envoy service, linked to
+        Mimir's instance on its machine, and comes with the `module` of the
+        sinks that name it. It takes only their pushes, each on the sink's
+        port, to the sink's tenant, and Mimir takes no collectors other than
+        through it. Envoy's settings are those of `services.gateway`.
       '';
     };
     replicas = {

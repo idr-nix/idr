@@ -620,7 +620,7 @@ top: {lib, ...}: {
         nodes = {
           # The carrier, its DNS, callers and a callee.
           alpha = {
-            networking.firewall.enable = false;
+            networking.firewall.trustedInterfaces = ["eth1"];
             services.dnsmasq = {
               enable = true;
               resolveLocalQueries = false;

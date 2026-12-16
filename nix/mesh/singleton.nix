@@ -1,4 +1,5 @@
 {
+  hardening,
   setupExe,
   meshServices,
 }: {
@@ -8,7 +9,6 @@
 }: let
   services = lib.filterAttrs (_: service: service.singleton.enable) meshServices;
   rules = import ./singleton-rules.nix {inherit lib;};
-  hardening = import ../systemd/hardening.nix lib;
   physical = config.idr.network.physical.enable;
   outer = lib.filterAttrs (_: service: service.singleton.outerPeers != []) services;
   hostTables = lib.mapAttrs' (name: service: lib.nameValuePair (rules.hostTable name) (rules.host service.singleton.outerAddresses service.singleton.outerPeers)) outer;

@@ -1,15 +1,15 @@
 # A single IKE socket pair serves the host. Each active IPsec gateway loads its own
 # connection over VICI and moves a host-created XFRM interface into its mesh
 # namespace. Keys and kernel security associations stay on the host.
-_top: {
+top: {
   config,
   lib,
   options,
   pkgs,
   ...
 }: let
-  physical = import ../preset/network/units.nix {inherit config lib;};
-  hardening = import ../systemd/hardening.nix lib;
+  inherit (top.idr-lib) hardening;
+  physical = config.idr.network.physical.units;
   firewall =
     if physical.enabled
     then "idr-physical-firewall.service"
@@ -20,7 +20,7 @@ _top: {
     }
     // lib.concatMapAttrs (child: collect (lib.concatStringsSep "-" (lib.filter (part: part != "") [name child]))) service.services;
   sites = lib.concatMapAttrs collect config.system.services;
-  ip = import ./addresses.nix {inherit lib;};
+  inherit (top.idr-lib) ip;
   # The host-side fencing rules identify packets by the two outer IPs. The
   # IKE identity is inside the exchange and native ESP only carries an SPI.
   outerOverlap = a: b:
@@ -150,6 +150,7 @@ _top: {
     });
 in {
   key = toString ./vpn.nix;
+  imports = [top.self.modules.nixos.network];
   options.idr.ipsec.daemon.settings = lib.mkOption {
     type = settings.type;
     default = {};
@@ -263,7 +264,7 @@ in {
               DynamicUser = false;
               CapabilityBoundingSet = ["CAP_NET_ADMIN" "CAP_NET_BIND_SERVICE" "CAP_NET_RAW"];
               # Charon sets ownership of its VICI socket and drops startup capabilities.
-              SystemCallFilter = (import ../systemd/service-syscalls.nix) ++ ["@chown" "capset"];
+              SystemCallFilter = hardening.systemCallFilter ++ ["@chown" "capset"];
             };
           };
         };

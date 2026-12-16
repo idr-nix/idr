@@ -288,8 +288,8 @@
       InaccessiblePaths = ["/run/nscd"];
     };
   };
-  physical = import ../preset/network/units.nix {inherit config lib;};
-  hardening = import ../systemd/hardening.nix lib;
+  inherit (top.idr-lib) hardening;
+  physical = config.idr.network.physical.units;
   resolverUnit = name:
     if name == "physical"
     then "idr-physical-resolved"

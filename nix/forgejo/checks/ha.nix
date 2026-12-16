@@ -72,7 +72,7 @@ top: {lib, ...}: {
     in {
       imports = [(lib.modules.importApply ../../postgresql/checks/fixture.nix {inherit top;})];
       name = "forgejo-ha";
-      nodes = lib.genAttrs ["alpha" "beta" "gamma"] (name: {config, ...}: {
+      nodes = lib.genAttrs ["alpha" "beta" "gamma"] (name: {
         imports = [(common.machine name)] ++ lib.optional (name != "alpha") (candidate name);
         virtualisation.memorySize = lib.mkOverride 40 4096;
         environment.systemPackages = [pkgs.git pkgs.openssh];
@@ -84,13 +84,12 @@ top: {lib, ...}: {
           osd."1".device = "/dev/vdc";
         });
         system.services.orders = lib.mkIf (name != "gamma") database;
-        idr.etcd.clusters.main.rbac = lib.mkIf (name == "alpha") config.system.services.orders.idr.postgresql.etcd.rbac;
       });
       testScript =
         meshFixture.script
         + ''
           start_all()
-          alpha.wait_for_unit("idr-etcd-rbac-main.service")
+          alpha.wait_for_unit("orders-store.service")
           # The namespace can trigger Ceph's proposal before its unit is active.
           alpha.succeed("systemctl start ceph", "systemctl restart idr-mesh-declare@ceph")
           mounted = "mountpoint -q /srv/forgejo-forge"

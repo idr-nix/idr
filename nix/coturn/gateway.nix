@@ -9,8 +9,8 @@ top: {
   ...
 }: let
   inherit (lib) mkOption types;
-  hardening = import ../systemd/hardening.nix lib;
-  inherit (top.idr-lib) isSecret;
+  inherit (top.idr-lib) hardening ip isSecret;
+  inherit (top.idr-lib.types) portRule unicastAddress;
   cfg = config.idr.coturn;
   inherit (systemdPackage.stdenv.hostPlatform) system;
   pkgs = top.inputs.nixpkgs.legacyPackages.${system};
@@ -129,7 +129,6 @@ top: {
   privateRelay = cfg.relay == "private";
   privateListenerEntries = lib.optionals cfg.privateListeners listenerEntries;
   privateRelayEntries = lib.optionals privateRelay relayEntries;
-  ip = import ../ipsec/addresses.nix {inherit lib;};
   privateAllowed = map (network: let bounds = ip.bounds network; in "${bounds.first}-${bounds.last}") cfg.privatePeers;
   deniedAll = ["0.0.0.0-255.255.255.255" "::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"];
   privateFamilies = lib.filter (family: family.addresses != []) (map (family: let
@@ -372,7 +371,7 @@ in {
     };
 
     privateAddresses = mkOption {
-      type = types.listOf (types.addCheck types.str ip.isUnicast);
+      type = types.listOf unicastAddress;
       default = [];
       example = ["10.80.0.10" "fdad:40::10"];
       description = "Assigned addresses of this workload on the private network, such as its IPsec attachment addresses. Give bare IPv4 or IPv6 addresses.";
@@ -391,7 +390,7 @@ in {
     };
     ipsecRules = mkOption {
       readOnly = true;
-      type = types.attrsOf (types.listOf types.attrs);
+      type = types.attrsOf (types.listOf portRule);
       description = "IPsec attachment rules for the private listeners and relays, derived from their ports and protocols.";
     };
 

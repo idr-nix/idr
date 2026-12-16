@@ -36,8 +36,10 @@ initrd port, host-key pin, and disk-key source from the system profile metadata.
 Local VM nodes and machines without SSH-unlock metadata are skipped.
 
 The matching team member supplies the notification port (default: 64998).
-`server.member` can select a different team record. Enabling the server opens
-that TCP port; notifications can only trigger callbacks to configured targets.
+`server.member` can select a different team record. IDR publishes that TCP
+port to the `idr-disk-unlock` namespace. Notifications can only trigger SSH
+callbacks to configured initrd targets. If custom SSH settings require extra
+destinations, declare them under `idr.network.namespaces.disk-unlock.links.physical`.
 
 ### Client machines
 
@@ -59,5 +61,6 @@ server and client configurations.
 For server-side failures, inspect:
 
 ```sh
-journalctl -u 'idr-disk-unlock@*'
+systemctl status idr-disk-unlock.socket
+journalctl -u 'idr-disk-unlock-*@*'
 ```

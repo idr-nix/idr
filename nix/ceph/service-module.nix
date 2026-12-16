@@ -15,7 +15,7 @@ top: {
   ...
 }: let
   inherit (lib) mkOption types;
-  hardening = import ../systemd/hardening.nix lib;
+  inherit (top.idr-lib) hardening;
   secretType = top.idr-lib.types.secret;
   common = import ./options.nix {inherit lib;};
   cfg = config.idr.ceph;
@@ -30,7 +30,7 @@ top: {
   state = "/var/lib/${runtime}";
   rollState = "idr-ceph-roll-${unit}";
   identity = "${lib.replaceStrings [":"] ["-"] (toString config.idr.mesh.ipv6Prefix)}-${meshId}";
-  shared = "/var/lib/idr-mesh/shared/${unit}/${identity}";
+  shared = config.idr.mesh.sharedDirectory;
 
   programs = pkgs.callPackage ./programs {};
   wrapped = name: tools:

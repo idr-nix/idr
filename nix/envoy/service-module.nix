@@ -10,7 +10,10 @@ top: {
   cfg = config.idr.envoy;
   defaultApplyTimeout = 15;
   defaultStartupTimeout = 50;
-  coraza = import ./coraza.nix {inherit lib;};
+  coraza = import ./coraza.nix {
+    inherit lib;
+    inherit (top) idr-lib;
+  };
   # Each application has already evaluated its ordered SecLang directives.
   # Multiple replicas of one mesh ID must contribute the same policy.
   contributedPolicy = types.nullOr (types.attrs // {merge = lib.mergeEqualOption;});
@@ -1005,10 +1008,11 @@ top: {
   # leads there.
   issuing = "/var/lib/idr-mesh-ca/envoy/${unit}/${identity}";
   # Where root proposes the shared CA, and where netd keeps it.
-  proposal = "/var/lib/idr-mesh/shared/${unit}/${identity}/proposals/ca.json";
-  sharedCa = "/var/lib/idr-mesh/shared/${unit}/${identity}/values/${config.idr.mesh.id}/ca.json";
+  inherit (config.idr.mesh) sharedDirectory;
+  proposal = "${sharedDirectory}/proposals/ca.json";
+  sharedCa = "${sharedDirectory}/values/${config.idr.mesh.id}/ca.json";
   # The CAs that every instance and application reporting on ca rely on.
-  reliedCa = "/var/lib/idr-mesh/shared/${unit}/${identity}/relied/ca.json";
+  reliedCa = "${sharedDirectory}/relied/ca.json";
   domains = lib.unique cfg.issued;
   # Envoy's certificates, for whatever ID, so that a reload finds them
   # also before the mesh has prepared a new one.
@@ -1128,7 +1132,7 @@ top: {
 
   supervisor = lib.getExe (pkgs.callPackage ./supervisor {});
   # Issues the certificates of a service with caSecret, as root.
-  ca = lib.getExe (pkgs.callPackage ../mesh/ca {});
+  ca = lib.getExe top.self.packages.${system}.idr-mesh-ca;
   files =
     {
       "envoy.json" = let
@@ -1237,7 +1241,7 @@ in {
             description = "Insert ingress inspection before the first of these HTTP filter names in each chain, defaulting to the terminal filter.";
           };
           routes = mkOption {
-            type = types.attrsOf (types.attrsOf (types.attrsOf coraza.shared.type));
+            type = types.attrsOf (types.attrsOf (types.attrsOf top.idr-lib.types.corazaPolicy));
             default = {};
             description = "Coraza policies for gateway-owned HTTP routes, by route table, virtual host, and route name.";
           };

@@ -227,7 +227,7 @@ top: {
 in {
   options.system.services = services;
   imports = [
-    ../private-groups/nixos-module.nix
+    top.self.modules.nixos.private-groups
     (import ./mount-units.nix {inherit inventory byUnit live enabled providers memberships cwd storage exe;})
     (import ./drain.nix {
       inherit top plan exe storage;

@@ -18,6 +18,18 @@ top: {
   unitsModule = prefix: {name, ...}: let
     unit = dash prefix name;
   in {
+    # nixpkgs defaults the main service to Restart=always, which systemd
+    # rejects for oneshots. Leave explicit restart policies in control.
+    config.systemd.service = {options, ...}: let
+      # Reading config.serviceConfig here would validate Restart recursively.
+      settings = (lib.mergeDefinitions [] (types.lazyAttrsOf types.str) options.serviceConfig.definitionsWithLocations).mergedValue;
+    in {
+      serviceConfig.Restart = lib.mkOverride 999 (
+        if settings.Type == "oneshot"
+        then "no"
+        else "always"
+      );
+    };
     options.systemd =
       lib.mapAttrs (_: kind:
         mkOption {

@@ -195,44 +195,11 @@ in {
     top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
-    (lib.modules.importApply ../mimir/ruler.nix {
+    (lib.modules.importApply ./ruler.nix {
       inherit top;
-      app = "loki";
-      name = "Loki";
-      language = "LogQL";
-      lint = {
-        program = "lokitool";
-        # `rules check` would also refuse recording rules without a colon in
-        # their names, which the ruler takes.
-        arguments = ["rules" "lint" "--dry-run"];
-      };
-      urlSetting = ["ruler" "alertmanager_url"];
-      alertmanagerUrlPrefix = "dns+http://";
       storage = rulerStorage;
-      example = ''
-        {
-          anonymous.operations.ssh.rules = [
-            {
-              alert = "SshUnknownUsers";
-              expr = '''sum by (machine) (count_over_time({source="ssh"} |= "Invalid user" [10m])) > 50''';
-              labels.severity = "page";
-            }
-          ];
-        }
-      '';
     })
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
-    (lib.modules.importApply ../grafana/query-gateway.nix {
-      inherit top;
-      kind = "loki";
-    })
-    (lib.modules.importApply ../alloy/gateway.nix {
-      inherit top;
-      kind = "loki";
-      # Loki's push API and OTLP logs.
-      paths = ["/loki/api/v1/push" "/otlp/v1/logs"];
-      port = loki: loki.port;
-    })
   ];
 
   options.idr.loki = {
@@ -257,6 +224,20 @@ in {
         queries of every tenant and the administrative endpoints. Peers reach
         it at `<mesh id>.mesh` when their entry lists the port in `inbound`,
         as the sink modules of collectors do without `gateway`.
+      '';
+    };
+    gateway.id = mkOption {
+      type = types.nullOr (types.strMatching "[0-9a-f]{12}");
+      default = null;
+      example = "10c100000011";
+      description = ''
+        Mesh ID of the gateway that takes the collectors' pushes in place of
+        Loki; null for none, when the collectors reach Loki's API directly.
+        The gateway is the sub-service `gateway`, an Envoy service, linked to
+        Loki's instance on its machine, and comes with the `module` of the
+        sinks that name it. It takes only their pushes, each on the sink's
+        port, to the sink's tenant, and Loki takes no collectors other than
+        through it. Envoy's settings are those of `services.gateway`.
       '';
     };
     settings = mkOption {

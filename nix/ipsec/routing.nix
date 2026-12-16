@@ -7,9 +7,9 @@ top: {
   ...
 }: let
   inherit (lib) mkOption types;
-  hardening = import ../systemd/hardening.nix lib;
+  inherit (top.idr-lib) hardening;
   pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
-  t = import ./options.nix {inherit lib;};
+  t = import ./options.nix {inherit lib top;};
   cfg = config.idr.ipsecRouting;
   mesh = config.idr.mesh;
   ipsecGateway = cfg.gateway != null;
@@ -17,7 +17,7 @@ top: {
     if ipsecGateway
     then cfg.gateway.attachments
     else cfg.attachments;
-  ip = import ./addresses.nix {inherit lib;};
+  inherit (top.idr-lib) ip;
   addresses = lib.concatMap (a: a.addresses) (lib.attrValues cfg.attachments);
   # Keep the first spelling and order when gateways share an IPv6 address.
   firstAddress = lib.listToAttrs (map (value: lib.nameValuePair (ip.normalized value) value) addresses);
@@ -47,7 +47,7 @@ top: {
   namespace = "idr-mesh-netns@${unit}.service";
   routing = "${unit}-ipsec-routing.service";
   runtime = "idr-ipsec-routing-${unit}";
-  peersPath = "/var/lib/idr-mesh/shared/${unit}/${lib.replaceStrings [":"] ["-"] mesh.ipv6Prefix}-${mesh.id}/peers";
+  peersPath = "${mesh.sharedDirectory}/peers";
   range = id:
     top.idr-lib.meshRange {
       inherit (mesh) ipv6Prefix;

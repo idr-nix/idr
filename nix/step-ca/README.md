@@ -120,7 +120,7 @@ service itself, as the mesh resolves them for step-ca: a peer's
 `names`. Mesh workloads ask for their certificates with any ACME client, as
 `step ca certificate`, Caddy or lego. A certificate that `idr-update-certs`
 keeps in SOPS comes from step-ca with
-[`acmeServer`](../certs/README.md#issue-and-update). The example issues
+[`acmeServer`](../idr/certs/README.md#issue-and-update). The example issues
 90-day certificates for the updater's 30-day renewal interval. Use a
 separate provisioner for clients that renew short-lived certificates.
 

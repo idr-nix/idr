@@ -48,17 +48,15 @@ in {
       ++ map (name: "d ${steps}/${name} 0755 root root -") (lib.attrNames meshServices);
     systemd.services =
       lib.concatMapAttrs (name: service:
-        lib.genAttrs service.networkUnits (unit: let
+        lib.genAttrs service.networkUnits (unit: {options, ...}: let
+          settings = (lib.mergeDefinitions [] (lib.types.lazyAttrsOf lib.types.str) options.serviceConfig.definitionsWithLocations).mergedValue;
           # Sharing the network gives no access to the owner's files.
           owner = !(service.joined ? ${unit});
           prepare = lib.optional owner "idr-mesh-prepare@${name}.service";
         in {
           environment = lib.optionalAttrs owner (lib.genAttrs ["SSL_CERT_FILE" "NIX_SSL_CERT_FILE" "REQUESTS_CA_BUNDLE" "NODE_EXTRA_CA_CERTS"] (_: lib.mkDefault bundle));
-          # Each start, also a restart, prepares the files first. A workload
-          # stops only when someone stops it: it restarts after every exit, as
-          # modular services do, also when a step that it needs failed, and
-          # with no limit. It wants those steps: a start that fails for a
-          # required unit is never repeated.
+          # Long-running workloads retry failed preparation steps. A failed
+          # required dependency would cancel the job before it could retry.
           wants = prepare;
           after = prepare;
           # Rolling admission needs the stop and the replacement to
@@ -66,7 +64,11 @@ in {
           stopIfChanged = lib.mkDefault false;
           unitConfig.StartLimitIntervalSec = 0;
           serviceConfig = {
-            Restart = lib.mkDefault "always";
+            Restart = lib.mkDefault (
+              if (settings.Type or null) == "oneshot"
+              then "no"
+              else "always"
+            );
             ExecStartPre = lib.mkBefore ["${pkgs.coreutils}/bin/cat ${lib.concatMapStringsSep " " (step: "/run/idr-mesh/steps/${step}") (stepFiles service owner)}"];
             BindReadOnlyPaths =
               lib.optionals owner [

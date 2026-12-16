@@ -8,7 +8,6 @@ top: {
 }: let
   inherit (lib) mkOption types;
   cfg = config.idr.nix-grpc-store;
-  meshNames = import ../mesh/names.nix {inherit lib;};
   gateway = config.idr.envoy.gateways.${cfg.egress};
   # A provider's keys come from its jwks_url, without discovery at the
   # issuer, where it is set.
@@ -23,7 +22,8 @@ top: {
     ++ lib.optionals (cfg.niks3 != null) [cfg.niks3.url cfg.niks3.cacheUrl];
   # Names that lead to another mesh peer, as an issuer that an ingress of
   # the mesh serves, stay in the mesh.
-  hosts = meshNames.egressHosts config.idr.mesh.peers gateway.id urls;
+  inMesh = top.idr-lib.mesh.inMesh (removeAttrs config.idr.mesh.peers [gateway.id]);
+  hosts = lib.filter (host: inMesh host == false) (lib.unique (map top.idr-lib.httpHostPort urls));
 in {
   _class = "service";
   imports = [top.self.modules.service.envoy-gateways];

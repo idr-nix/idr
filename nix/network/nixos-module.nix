@@ -8,7 +8,7 @@ top: {
 }: let
   inherit (lib) mkOption types;
   cfg = config.idr.network;
-  physical = import ../preset/network/units.nix {inherit config lib;};
+  physical = config.idr.network.physical.units;
   unitName = top.idr-lib.serviceUnitName;
   all = lib.listToAttrs (lib.reverseList (top.idr-lib.concatMapServices
     (name: service: [(lib.nameValuePair name service.idr.network)])
@@ -20,6 +20,7 @@ top: {
   };
   inherit (topology) spaces addresses connected resolve uplink;
   schema = import ./options.nix {
+    inherit top;
     inherit lib addresses resolve spaces liveLinks;
     inherit (dns) serverAddress;
     linkNames = dns.links;
@@ -202,8 +203,11 @@ top: {
 in {
   key = toString ./nixos-module.nix;
   imports = [
-    ../preset/network/physical.nix
-    (lib.modules.importApply ./activation.nix {inherit checked pkg entries rootNeeds rootFiltered;})
+    (lib.modules.importApply ./physical/physical.nix top)
+    (lib.modules.importApply ./activation.nix {
+      inherit checked pkg entries rootNeeds rootFiltered;
+      inherit (top.idr-lib) hardening;
+    })
     (lib.modules.importApply ./interfaces.nix args)
     (lib.modules.importApply ./telemetry.nix {inherit pkg proxyNames;})
   ];
@@ -214,6 +218,17 @@ in {
       default = !config.boot.isContainer && config.networking.enableIPv6;
       defaultText = lib.literalMD "enabled outside containers when IPv6 is available";
       description = "Manage local network namespaces and links with IDR.";
+    };
+    prepareUnit = mkOption {
+      type = types.str;
+      readOnly = true;
+      default = "idr-network-prepare.service";
+      description = ''
+        Systemd unit that prepares IDR-managed network namespaces at boot
+        and during activation. Use it in wants and after for listeners that
+        need a namespace before binding. It does not wait for publications
+        or external connectivity.
+      '';
     };
     namespaces = mkOption {
       type = types.attrsOf schema.namespace;

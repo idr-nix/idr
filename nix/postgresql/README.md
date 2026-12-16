@@ -1,22 +1,24 @@
 ## PostgreSQL
 
 A PostgreSQL cluster runs as a service on the [service mesh](../mesh/README.md).
-Its members are the service's instances: [Patroni](https://patroni.readthedocs.io)
-elects the primary in the mesh's etcd, copies it to the other members and
-fails over to one of them. Applications connect as the cluster's clients,
-which the database recognizes by their mesh addresses, without a password.
-[pgBackRest](https://pgbackrest.org) archives the WAL and backs the cluster
-up.
+[Patroni](https://patroni.readthedocs.io) uses a dedicated
+[mesh etcd service](../etcd/README.md#mesh-members) to elect the primary.
+It copies the database to replicas and fails over to one of them when
+needed. PostgreSQL recognizes application clients by their mesh addresses
+without a password. [pgBackRest](https://pgbackrest.org) archives the WAL
+and backs up the cluster.
 
-Import `inputs.idr.modules.service.postgresql` in the database's service. The
-machines need `inputs.idr.modules.nixos.postgresql`, which IDR's machines
-import with its other modules.
+Import `inputs.idr.modules.service.postgresql` in the database service.
+Patroni connects directly to ready instances of the etcd service at
+`<etcd.meshId>.mesh:<etcd.port>`. The client port defaults to 2379.
+The host etcd cluster handles mesh discovery separately.
 
 ### A database for an application
 
 The `shop-db` role runs the database and the `shop` role runs the
 application that uses it. Enable `shop-db` on one machine for a single
-instance, or on three for a highly available cluster: nothing else changes.
+instance or on three for a highly available cluster. Set the initial etcd
+member count accordingly before the first deployment.
 
 ```nix
 # nix/role/shop-db/nixos-module.nix
@@ -24,7 +26,9 @@ top: {config, lib, pkgs, ...}: let
   inherit (lib.importJSON ./meta.json) id;
   roleName = "shop-db-${id}";
   cfg = config.idr.roles.${roleName};
-  shopId = (lib.importJSON ../shop/meta.json).id;
+  shopId = "bbbbbbbbbbbb"; # The shop role's mesh ID.
+  storeId = "aaaaaaaaaaaa";
+  storeKey = {sopsFile = ./store-client.enc.json; key = "psk";};
 in {
   key = toString ./nixos-module.nix;
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the shop database";
@@ -33,10 +37,29 @@ in {
     disko.devices.zpool.p1.datasets.shop-db.type = "zfs_fs";
     environment.systemPackages = [top.inputs.idr.packages.${pkgs.stdenv.hostPlatform.system}.idr-postgresql];
 
+    disko.devices.zpool.p1.datasets.shop-store.type = "zfs_fs";
+    system.services.shop-store = {
+      imports = [top.inputs.idr.modules.service.etcd];
+      idr.dataDirs.default = {path = "/p1/shop-store"; requiredMount = true;};
+      idr.mesh = {
+        id = storeId;
+        peers.${storeId}.psk = {sopsFile = ./store-members.enc.json; key = "psk";};
+        peers.${id} = {
+          psk = storeKey;
+          inbound = [{proto = "tcp"; port = 2379;}];
+        };
+      };
+      idr.etcd = {
+        initialMembers = 3;
+        clusterToken = "shop-store-1";
+      };
+    };
+
     system.services.shop-db = {
       imports = [top.inputs.idr.modules.service.postgresql];
       idr.mesh.id = id;
-      # The members' connections to each other: replication and Patroni.
+      idr.mesh.peers.${storeId}.psk = storeKey;
+      # Replication and Patroni's API between database members.
       idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk";};
       idr.dataDirs.default = {
         path = "/p1/shop-db";
@@ -44,8 +67,7 @@ in {
       };
       idr.postgresql = {
         package = pkgs.postgresql_18;
-        # The etcd RBAC machines read this file too.
-        etcd.password = {sopsFile = ./etcd.enc.json; key = "password";};
+        etcd.meshId = storeId;
         clients.shop = {
           meshId = shopId;
           psk = {sopsFile = ./shop.enc.json; key = "psk";};
@@ -61,28 +83,31 @@ in {
 idr.roles."shop-db-<id>".enable = true;
 ```
 
-Make each PSK with `wg genpsk` and the password with `openssl rand -base64 32`.
+The example bootstraps three etcd instances. For a single machine set
+`initialMembers = 1` before the first start. Keep that value fixed when
+adding machines. Generate each PSK separately with `wg genpsk`.
 `clients.shop` gives the shop the login role `shop` and the database `shop`,
 which that role owns. `package` sets the major version of the data, so that
 an update of nixpkgs never changes it.
 
-Patroni keeps the cluster's state in the etcd that the service's mesh uses.
-It reaches that etcd over HTTPS from the workload, with the endpoints and
-authority of the machine's [local proxy](../etcd/README.md#local-proxy) of
-the same name. Declare the cluster's etcd user on the RBAC machines:
+The mesh encrypts connections to the store. The example grants its client
+port only to the database service. Without etcd authentication any peer
+admitted to that port has full access to the store. For an authenticated
+store, set `idr.postgresql.patroni.settings.etcd3.username` and `password`
+using the cluster's account and a secret reference. For HTTPS, set
+`protocol = "https"` and `cacert` under the same settings. The certificate
+must cover the etcd service's mesh name.
 
-```nix
-# nix/role/etcd/nixos-module.nix
-config = lib.mkIf cfg.enable {
-  idr.etcd.clusters.main.rbac = lib.mkMerge [
-    {
-      # ... endpoints, root password and other users
-    }
-    (top.idr-lib.meshRbac "main" top.self.nixosConfigurations)
-    top.self.nixosConfigurations.db-1.config.system.services.shop-db.idr.postgresql.etcd.rbac
-  ];
-};
-```
+For a cluster using the former host proxy, remove the machine-level
+`modules.nixos.postgresql` import and the PostgreSQL grant from the host
+RBAC configuration after migrating. Replace the old endpoint list with
+`idr.postgresql.etcd.meshId` and the mesh peer declaration above. Move any
+required authentication and TLS settings to `patroni.settings.etcd3`.
+
+Changing the endpoint does not transfer Patroni's state. Stop all database
+members before moving the state under
+`/idr/postgresql/<mesh IPv6 prefix>/<PostgreSQL mesh ID>/` and keep them
+on the same store to avoid conflicting leader elections.
 
 The first member to start creates the cluster. The others copy it. Each
 new VM can use the same configuration with its own empty dataset. Patroni

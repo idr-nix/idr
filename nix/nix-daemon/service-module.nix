@@ -19,7 +19,6 @@ top: {
   # machine's system.
   inherit (systemdPackage.stdenv.hostPlatform) system;
   pkgs = top.inputs.nixpkgs.legacyPackages.${system};
-  meshNames = import ../mesh/names.nix {inherit lib;};
 
   # idr's systemd module names the unit; without it, the directory of the
   # configuration data has its name.
@@ -91,12 +90,14 @@ top: {
   # may choose.
   caches = lib.unique (effective "substituters" ++ effective "trusted-substituters");
   gateway = config.idr.envoy.gateways.${cfg.egress};
-  egressHosts = meshNames.egressHosts config.idr.mesh.peers gateway.id caches;
+  inMesh = top.idr-lib.mesh.inMesh (removeAttrs config.idr.mesh.peers [gateway.id]);
+  endpoints = lib.unique (map top.idr-lib.httpHostPort caches);
+  egressHosts = lib.filter (host: inMesh host == false) endpoints;
   # Names that the daemon reaches without the forward proxy: its caches,
   # through the static egress or in the mesh, mesh names, and the names of
   # its peers.
   noProxy = lib.concatStringsSep "," (lib.unique (
-    map (host: lib.head (lib.splitString ":" host)) (lib.filter (host: host != null) (map meshNames.hostOf caches))
+    map (host: lib.head (lib.splitString ":" host)) (lib.remove null endpoints)
     ++ [".mesh"]
     ++ map (name: lib.removePrefix "*" name) (lib.concatMap (peer: peer.names) (lib.attrValues config.idr.mesh.peers))
   ));

@@ -231,7 +231,7 @@ idr.envoy.gateways.public = {
 ```
 
 The server's certificate names `valkey.example.com`, as
-[`idr.certs`](../certs/README.md) issues it, also by step-ca. The ingress
+[`idr.certs`](../idr/certs/README.md) issues it, also by step-ca. The ingress
 imports the gateway's module, as for any application. A person connects
 with the certificate that step-ca gave them:
 

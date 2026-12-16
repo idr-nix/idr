@@ -1,7 +1,6 @@
 # Exercise the deployed gateway and its companion across NixOS generations.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
-    coraza = import ../policy.nix {inherit lib;};
     policy = tag: {
       mode = "block";
       crs = false;
@@ -15,7 +14,7 @@ top: {lib, ...}: {
     };
     manifest = settings:
       pkgs.writeText "coraza-registry.json" (builtins.toJSON {
-        policies.${coraza.revision settings} = settings;
+        policies.${top.idr-lib.hashJSON settings} = settings;
         callerGroups = {};
       });
     currentManifest = manifest (policy "first");

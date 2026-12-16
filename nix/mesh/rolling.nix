@@ -1,4 +1,5 @@
 {
+  hardening,
   setupExe,
   meshServices,
   meshEtcd,
@@ -8,8 +9,7 @@
   pkgs,
   ...
 }: let
-  physical = import ../preset/network/units.nix {inherit config lib;};
-  hardening = import ../systemd/hardening.nix lib;
+  physical = config.idr.network.physical.units;
   enabled = lib.filterAttrs (_: service: service.rolling.enable) meshServices;
   deferred = lib.filterAttrs (_: service: !service.rolling.wait) enabled;
   # These directives are ignored or handled as reloads by the NixOS service
@@ -199,7 +199,7 @@ in {
             CapabilityBoundingSet = "CAP_DAC_READ_SEARCH";
             RestrictAddressFamilies = ["AF_UNIX"];
             RestrictNamespaces = true;
-            SystemCallFilter = import ../systemd/service-syscalls.nix;
+            SystemCallFilter = hardening.systemCallFilter;
           };
         })
       deferred;

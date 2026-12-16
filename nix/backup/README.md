@@ -48,6 +48,10 @@ addresses, SSH options, host-key pins, and dataset roots come from deploy metada
 Only listed nodes are backed up. The server skips itself and the generated
 `vm-` nodes.
 
+Replication jobs run in the `idr-backup` namespace with SSH access to the
+configured sources. If custom SSH settings require additional destinations,
+declare them under `idr.network.namespaces.backup.links.physical`.
+
 Backups are stored under `<destination>/<machine-name>-<machine-id>/<source-root>`.
 Received datasets are read-only and are not mounted automatically. The destination
 is marked `syncoid:sync=false` to exclude it from further backups.
@@ -100,8 +104,9 @@ journalctl -u 'idr-backup-*'
 A [telemetry collector](../telemetry/README.md) receives the journal of these
 units and of Sanoid as the source `idr-backup`.
 
-When the backup server runs in local QEMU, it connects to source VMs in the same
-workspace using their local IPv6 addresses and configured SSH ports.
+In local QEMU, the backup server uses each source VM's IPv6 address and SSH
+port. IDR derives the individual address from the workspace ID at boot.
+No workspace route is installed on production hosts.
 
 After source host-key rotation, update the corresponding project input and deploy
 the backup server. After rotating the backup server's host key, update its team

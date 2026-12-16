@@ -142,7 +142,7 @@ in {
   key = toString ./nixos-module.nix;
 
   imports = [
-    ../private-groups/nixos-module.nix
+    top.self.modules.nixos.private-groups
     (lib.modules.importApply ./services.nix top)
   ];
 

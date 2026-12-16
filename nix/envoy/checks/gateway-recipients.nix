@@ -96,7 +96,7 @@
       } ({config, ...}: {
         imports = [
           (lib.modules.importApply ../../idr/sops/flake-module.nix top)
-          (lib.modules.importApply ../../certs/project-module.nix top)
+          (lib.modules.importApply ../../idr/certs/flake-module.nix top)
         ];
         systems = [];
         # A certificate that no machine of the project uses.

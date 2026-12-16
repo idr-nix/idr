@@ -1,8 +1,12 @@
+# The gateway of a store for Grafana's queries, which the modules of the data
+# sources bring: an Envoy sub-service that passes only queries, with one tenant
+# on each port.
 {
   top,
   kind,
 }: {
   config,
+  options,
   lib,
   ...
 }: let
@@ -157,6 +161,9 @@
     then "auth_enabled"
     else "multitenancy_enabled";
 in {
+  # A store imports the modules of several data sources.
+  key = "${toString ./query-gateway.nix}#${kind}";
+
   options.idr.${kind}.queryGateway = {
     id = mkOption {
       type = types.nullOr (types.strMatching "[0-9a-f]{12}");
@@ -191,64 +198,56 @@ in {
     };
   };
 
-  config = lib.mkMerge [
-    (lib.mkIf (cfg.id != null || store.gateway.id != null) {
-      idr.${kind}.settings.${multitenancy} = lib.mkDefault true;
-      assertions = [
-        {
-          assertion = store.settings.${multitenancy} == true;
-          message = "idr.${kind}.settings.${multitenancy} must be enabled when using the ingest or query gateway.";
-        }
-      ];
-    })
-    (lib.mkIf (cfg.id != null) {
-      assertions = [
-        {
-          assertion = cfg.id != mesh.id && cfg.id != store.gateway.id;
-          message = "idr.${kind}.queryGateway.id must differ from the store's mesh ID and the ingest gateway's mesh ID.";
-        }
-        {
-          assertion = ambiguous == {};
-          message = "idr.${kind}.queryGateway accepts one tenant per port. Give each tenant its own Grafana data source port. Conflicting ports: ${lib.concatStringsSep ", " (lib.attrNames ambiguous)}.";
-        }
-        {
-          assertion = bypassing == [];
-          message = "The Grafana peers ${lib.concatStringsSep ", " bypassing} must reach idr.${kind} only through its query gateway.";
-        }
-      ];
-      idr.mesh.peers.${cfg.id} = {
-        link = true;
-        inbound = [(tcp store.port)];
-      };
-      services.query-gateway = {
-        imports = [top.self.modules.service.envoy];
-        idr.mesh = {
-          inherit (cfg) id;
-          inherit (mesh) etcd;
-          peers = lib.mkMerge ([{${mesh.id}.link = true;}]
-            ++ map (client: {
-              ${client.id} = {
-                inherit (client) psk;
-                inbound = [(tcp client.port)];
-              };
-            })
-            clients);
-          healthChecks.backend.tcp = {
-            host = "${mesh.id}.mesh";
-            port = store.port;
-          };
-        };
-        idr.envoy.resources = import ../alloy/gateway-resources.nix {inherit lib;} {
-          routesByPort = lib.mapAttrs routes tenants;
-          backendId = mesh.id;
-          backendPort = store.port;
-          websocket = kind == "loki";
-          upstreamProtocol =
-            if kind == "tempo"
-            then "use_downstream_protocol_config"
-            else null;
+  # Another service than the store's module has none of its options.
+  config = lib.optionalAttrs (options ? idr.${kind}.port) (lib.mkIf (cfg.id != null) {
+    idr.${kind}.settings.${multitenancy} = lib.mkDefault true;
+    assertions = [
+      {
+        assertion = store.settings.${multitenancy} == true;
+        message = "idr.${kind}.settings.${multitenancy} must be enabled when using the query gateway.";
+      }
+      {
+        assertion = cfg.id != mesh.id && cfg.id != store.gateway.id;
+        message = "idr.${kind}.queryGateway.id must differ from the store's mesh ID and the ingest gateway's mesh ID.";
+      }
+      {
+        assertion = ambiguous == {};
+        message = "idr.${kind}.queryGateway accepts one tenant per port. Give each tenant its own Grafana data source port. Conflicting ports: ${lib.concatStringsSep ", " (lib.attrNames ambiguous)}.";
+      }
+      {
+        assertion = bypassing == [];
+        message = "The Grafana peers ${lib.concatStringsSep ", " bypassing} must reach idr.${kind} only through its query gateway.";
+      }
+    ];
+    idr.mesh.peers.${cfg.id} = {
+      link = true;
+      inbound = [(tcp store.port)];
+    };
+    services.query-gateway = {
+      imports = [top.self.modules.service.envoy];
+      idr.mesh = {
+        inherit (cfg) id;
+        inherit (mesh) etcd;
+        peers = lib.mkMerge ([{${mesh.id}.link = true;}]
+          ++ map (client: {
+            ${client.id} = {
+              inherit (client) psk;
+              inbound = [(tcp client.port)];
+            };
+          })
+          clients);
+        healthChecks.backend.tcp = {
+          host = "${mesh.id}.mesh";
+          port = store.port;
         };
       };
-    })
-  ];
+      idr.envoy.resources = import ./gateway-resources.nix {inherit lib;} {
+        routesByPort = lib.mapAttrs routes tenants;
+        backendId = mesh.id;
+        backendPort = store.port;
+        websocket = kind == "loki";
+        grpc = kind == "tempo";
+      };
+    };
+  });
 }

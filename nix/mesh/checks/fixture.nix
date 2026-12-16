@@ -248,6 +248,7 @@ in {
               cert = config.idr.secrets.alpha-cert;
               certKey = config.idr.secrets.alpha-cert-key;
               clusterToken = "public-mesh-test";
+              membershipCoordinator = null;
               publicHostname = "etcd-alpha.example.test";
               allowedIPs = ["192.168.1.0/24"];
             };

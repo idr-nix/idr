@@ -112,7 +112,7 @@ The following options are relative to `idr.envoy.gateways.<name>`.
 | Option | Purpose |
 |---|---|
 | `id`, `psk` | The gateway's mesh ID and the source of the pre-shared key that it shares with the workload. |
-| `ingress.certificates` | Certificates the ingress presents for the application's domains. Pass declarations from `idr.certs` or map certificate names to the JSON SOPS files written by [`idr-update-certs`](../certs/README.md). |
+| `ingress.certificates` | Certificates the ingress presents for the application's domains. Pass declarations from `idr.certs` or map certificate names to the JSON SOPS files written by [`idr-update-certs`](../idr/certs/README.md). |
 | `ingress.tlsListeners` | Listeners that present those certificates. Defaults to `["https" "http3"]`. |
 | `ingress.routes` | Route table for the application. Defaults to `"https"`. Use this name when adding virtual hosts in `ingress.envoy`. |
 | `ingress.chain` | A filter chain of the application's own on the TCP listeners of `ingress.tlsListeners`, for connection settings such as HTTP/2 windows. It copies the chain that its `serverNames` select, with `connectionManager` merged in. |
@@ -518,7 +518,7 @@ top: {
 
 The `monitoring` role chooses the dashboard's public hostname, the hosts Gatus
 checks, and the ingress that serves the page. Set `idr.envoy.gateways.public.ingress.certificates`
-to include the [certificate declaration](../certs/README.md) for `status.example.com`.
+to include the [certificate declaration](../idr/certs/README.md) for `status.example.com`.
 
 ```nix
 # nix/role/monitoring/nixos-module.nix
@@ -558,7 +558,7 @@ Within the same project, IDR automatically adds each gateway machine as a
 recipient of the role's SOPS files it reads. For an ingress or egress
 in another project, explicitly list its machines in `recipientMachines` on
 each [SOPS source](../secrets/README.md#secrets-in-module-options) it reads
-and on each [certificate declaration](../certs/README.md) it uses. For a
+and on each [certificate declaration](../idr/certs/README.md) it uses. For a
 generated secret, set `recipientMachines` on each input that specifies
 `sopsFile`. When a recipient changes,
 [update the affected encrypted files](../../docs/mk-role.md#roles-from-another-repository)

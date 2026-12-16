@@ -11,7 +11,6 @@ top: {
   inherit (lib) mkOption types;
   cfg = config.idr.oidc-tokens;
   shared = import ./token.nix {inherit top lib;};
-  meshNames = import ../mesh/names.nix {inherit lib;};
   pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
   owner = config.systemd.unitName;
   # The token's unit, under the workload's `systemd.services`.
@@ -66,8 +65,12 @@ in {
     idr.secrets-used = lib.mapAttrsToList (_: token: token.clientSecret) confidential;
     idr.secrets-restarts-units = lib.mapAttrs' (name: token: lib.nameValuePair (unitOf name) [token.clientSecret.restartTarget]) confidential;
 
-    idr.envoy.gateways = lib.mkMerge (lib.mapAttrsToList (_: token: {
-        ${token.egress}.egress.hosts = meshNames.egressHosts config.idr.mesh.peers config.idr.envoy.gateways.${token.egress}.id [token.issuer];
+    idr.envoy.gateways = lib.mkMerge (lib.mapAttrsToList (_: token: let
+        gateway = config.idr.envoy.gateways.${token.egress};
+        peers = removeAttrs config.idr.mesh.peers [gateway.id];
+        host = top.idr-lib.httpHostPort token.issuer;
+      in {
+        ${token.egress}.egress.hosts = lib.optional (top.idr-lib.mesh.inMesh peers host == false) host;
       })
       egressed);
 

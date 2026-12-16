@@ -37,7 +37,7 @@ top: {lib, ...}: {
         # that uses the internet gateway as a client and receives media that the
         # mesh gateway relays.
         alpha = {
-          networking.firewall.enable = false;
+          networking.firewall.trustedInterfaces = ["eth1"];
           system.services.media = {
             imports = [top.self.modules.service.mesh];
             idr.mesh = {

@@ -154,6 +154,7 @@ in {
       environment.etc."nix-grpc-store/profiles.json".source = cfg.profilesFile;
       environment.systemPackages = [
         (pkgs.callPackage ./cli-package.nix {
+          inherit (top.self.packages.${pkgs.stdenv.hostPlatform.system}) idr-oidc-login;
           nix = config.nix.package;
         })
       ];

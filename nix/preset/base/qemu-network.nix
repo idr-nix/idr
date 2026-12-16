@@ -10,7 +10,8 @@ top: {
     networkPrefix = config.idr.qemu.networkPrefix;
   };
 in {
-  imports = [../../qemu-network/options.nix];
+  # The host's bridge and its VMs share idr.qemu.networkPrefix.
+  imports = [top.self.modules.nixos.qemu-host];
 
   config = lib.mkIf (config.idr.preset.base.enable && !config.boot.isContainer && config.systemd.network.enable) {
     idr = lib.optionalAttrs (options ? idr.telemetry) {

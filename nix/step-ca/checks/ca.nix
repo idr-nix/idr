@@ -68,11 +68,10 @@ top: {lib, ...}: {
       };
 
       nodes = {
-        alpha = {config, ...}: {
+        alpha = {
           imports = [(lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})];
           # The person outside the mesh, at beta's ingress.
           networking.extraHosts = "192.168.1.2 ca.example.test";
-          idr.etcd.clusters.main.rbac = config.system.services.orders.idr.postgresql.etcd.rbac;
           system.services = {
             orders = {
               imports = [postgresqlFixture.orders];

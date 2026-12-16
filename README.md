@@ -101,7 +101,7 @@ and run `nix run "git+https://github.com/idr-nix/idr" -- idr-mk-project .`
 - [Automatic disk unlocking](./nix/disk-unlock/README.md)
 - [Deployment](./docs/deployment.md)
 - [Key rotation](./docs/key-rotation.md)
-- [Certificates](./nix/certs/README.md)
+- [Certificates](./nix/idr/certs/README.md)
 - [Backups](./nix/backup/README.md)
 - [Local VMs](./docs/local-vms.md)
 - [microVMs](./docs/microvm.md)

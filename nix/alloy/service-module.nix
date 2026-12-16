@@ -128,8 +128,7 @@ top: {
       then standard
       else lib.toIntBase10 port;
   }) (lib.filterAttrs (_: sink: sink.url != null) cfg.sinks);
-  inherit (import ../preset/network/ports.nix {inherit lib;}) overlap;
-  ip = import ../ipsec/addresses.nix {inherit lib;};
+  inherit (top.idr-lib) ip portsOverlap;
   normalize = host:
     if top.idr-lib.isIPv6 host
     then ip.normalized host
@@ -137,7 +136,7 @@ top: {
   reachable = target: let
     host = normalize (lib.removeSuffix "]" (lib.removePrefix "[" target.host));
     numeric = top.idr-lib.isIPv4 host || top.idr-lib.isIPv6 host;
-    matches = overlap {
+    matches = portsOverlap {
       proto = "tcp";
       inherit (target) port;
     };

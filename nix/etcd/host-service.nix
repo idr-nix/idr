@@ -7,12 +7,21 @@ top: {
   inherit (lib) types mkOption;
   pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
   member = import ./member.nix {inherit top lib pkgs;};
-  inherit (import ./host.nix {inherit top lib pkgs;}) options peerPort tlsState tlsGroup tlsUnit;
+  inherit (import ./host.nix {inherit top lib pkgs;}) options peerPort membershipPort tlsState tlsGroup tlsUnit;
   instance = config.idr.etcd;
   unit = config.systemd.unitName;
   name = "${instance.cluster}@${instance.name}";
   label = types.strMatching "[A-Za-z0-9_.-]+";
   peerURL = address: "http://${top.idr-lib.normalizeHost address}:${toString peerPort}";
+  coordinator = instance.membershipCoordinator;
+  joining = coordinator != null && coordinator != instance.name && instance.initialClusterState == "existing";
+  node = pkgs.writers.writeNu "idr-etcd-join" {
+    makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.coreutils pkgs.netcat])];
+  } (builtins.readFile ./membership.nu);
+  parameters = pkgs.writers.writeJSON "etcd-${unit}-join.json" {
+    coordinator = instance.peers.${coordinator}.address or "";
+    port = membershipPort;
+  };
   # etcd's options that the module sets for a member, from its own options.
   owned = {
     inherit (instance) name;
@@ -30,7 +39,7 @@ top: {
       ++ lib.mapAttrsToList (name: peer: "${name}=${peerURL peer.address}") instance.peers
     );
     initial-advertise-peer-urls = peerURL instance.address;
-    listen-peer-urls = peerURL instance.address;
+    listen-peer-urls = peerURL "::";
     listen-client-urls = "https://[::]:${toString instance.publicPort}";
     advertise-client-urls = "https://${top.idr-lib.normalizeHost instance.publicHostname}:${toString instance.publicPort}";
   };
@@ -50,6 +59,7 @@ in {
     member.serviceOptions
     (member.service {
       inherit owned;
+      launcher = lib.optionals joining [node "join" parameters];
       groups = lib.optional issuing (tlsGroup name) ++ map (secret: secret.group) files;
     })
   ];
@@ -75,6 +85,10 @@ in {
     idr.etcd.initialClusterState = lib.mkOptionDefault member.options.initialClusterState.default;
     assertions = [
       {
+        assertion = !joining || instance.peers ? ${coordinator};
+        message = "etcd ${unit}: the membership coordinator must be this member or one of its peers.";
+      }
+      {
         assertion =
           if issuing
           then files == []
@@ -97,6 +111,7 @@ in {
       ];
       serviceConfig = {
         AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
+        ExecStartPost = lib.mkIf joining (lib.mkBefore ["${node} confirm-join ${parameters}"]);
       };
     };
   };

@@ -1411,6 +1411,15 @@ in
   && lib.assertMsg (shadowedIngress true) "A gateway role's winning route must not inherit the policy of an identical lower-priority application route."
   && lib.assertMsg (import ./coraza-routes.nix {inherit lib meshMachine owner manager failed;}) "Coraza route overrides must resolve uniquely within the application's own ingress routes or its reachable egress tables."
   && lib.assertMsg (lib.length replicaPolicies == 1 && (lib.head replicaPolicies).beforeCRS == replicaPolicy.beforeCRS && (lib.head replicaPolicies).afterCRS == replicaPolicy.afterCRS && !(lib.any (mentionsCoraza "") (failed agreeing))) "A gateway must accept the same effective policy from both replicas without doubling its SecLang directives."
+  && lib.assertMsg (let
+    policy = lib.head replicaPolicies;
+  in
+    policy.failureMode
+    == null
+    && policy.requestBodyLimitAction == null
+    && policy.responseBodyLimitAction == null
+    && agreeing.idr.coraza.policies ? ${top.idr-lib.hashJSON policy})
+  "A Coraza revision must retain implicit mode defaults as null in the hashed policy."
   && lib.assertMsg (!(builtins.tryEval (builtins.deepSeq (replicaGateway (replicaPolicy // {mode = "block";})).idr.coraza.policies true)).success) "Replicas with different Coraza policies for one gateway must report a configuration conflict."
   && lib.assertMsg (smallBuffer {} && !(smallBuffer {request_body_buffer_limit = 65536;})) "A policy's own body limit must fit the buffer of each listener that serves its route, which the route can raise."
   && lib.assertMsg (formatter.secret_configs.token ? sds_config) "A %SECRET()% formatter's secret must load from its file."

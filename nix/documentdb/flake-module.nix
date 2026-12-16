@@ -31,7 +31,9 @@ top: {lib, ...}: {
       idr.packages =
         {
           yugabyte-documentdb-gateway = {
-            package = pkgs.callPackage ./yugabyte-gateway.nix {yugabytedb = pkgs.callPackage ../yugabytedb/package.nix {};};
+            package = pkgs.callPackage ./yugabyte-gateway.nix {
+              inherit (top.self.packages.${system}) yugabytedb;
+            };
             update = pkgs.writers.writeNu "update-yugabyte-documentdb-gateway" ''
               ^${lib.getExe pkgs.nix-update} --flake yugabyte-documentdb-gateway --version=skip --custom-dep errorMapping --override-filename nix/documentdb/yugabyte-gateway.nix
             '';

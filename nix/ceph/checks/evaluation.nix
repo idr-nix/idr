@@ -205,6 +205,27 @@ in
   assert lib.attrNames consumer.idr.mesh.peers == [common.meshId];
   assert consumer.idr.mesh.instanceName == null;
   assert (appWith perInstance).idr.mesh.instanceName.generate;
+  assert let
+    meshFor = settings: (appWith (lib.recursiveUpdate perInstance settings)).idr.mesh;
+    generated = meshFor {};
+    data = meshFor {idr.dataDirs.default.path = "/srv/app";};
+    custom = meshFor {
+      idr.mesh.instanceName = {
+        generate = true;
+        path = "/private/name.json";
+      };
+    };
+    fixed = meshFor {
+      idr.mesh.instanceName = "replica";
+      idr.dataDirs.default.path = "/srv/app";
+    };
+  in
+    generated.instanceName.path
+    == "/var/lib/idr-mesh-names/app.json"
+    && data.instanceName.path == "/srv/app/instance-name.json"
+    && custom.instanceName.path == "/private/name.json"
+    && lib.all (mesh: mesh.instanceStatePrefix == mesh.instanceName.path) [generated data custom]
+    && fixed.instanceStatePrefix == generated.instanceName.path;
   assert failed (appWith perInstance) == [];
   assert let
     refused = settings: lib.any (lib.hasInfix "perInstanceSize") (failed (appWith (lib.recursiveUpdate perInstance settings)));

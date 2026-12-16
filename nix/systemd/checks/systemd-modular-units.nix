@@ -50,7 +50,7 @@ top: {lib, ...}: {
       }).config;
     errors = map (a: a.message) (lib.filter (a: !a.assertion) invalid.assertions);
     has = fragment: lib.any (lib.hasInfix fragment) errors;
-    defaults =
+    presetMachine =
       (top.inputs.nixpkgs.lib.nixosSystem {
         inherit (pkgs.pkgsLinux.stdenv.hostPlatform) system;
         modules =
@@ -62,12 +62,19 @@ top: {lib, ...}: {
                 process.argv = ["/bin/true"];
                 idr.preset.enable = false;
                 services.child.process.argv = ["/bin/true"];
+                services.child.systemd.service.serviceConfig.Type = "oneshot";
               };
             }
           ];
-      }).config.systemd.services;
+      }).config;
+    defaults = presetMachine.systemd.services;
+    filter = presetMachine.system.services.parent.idr.preset.systemCallFilter;
     checked = assert !(defaults.parent.serviceConfig.DynamicUser or false);
+    assert !(defaults.parent.serviceConfig ? SystemCallFilter);
+    assert defaults.parent-child.serviceConfig.SystemCallFilter == filter;
     assert defaults.parent-child.serviceConfig.DynamicUser;
+    assert defaults.parent.serviceConfig.Restart == "always";
+    assert defaults.parent-child.serviceConfig.Restart == "no";
     assert has "dependency cycle involving a";
     assert has "no declared mount at /srv/masked";
     assert has "Mount provider off.service for disabled";
@@ -135,6 +142,13 @@ top: {lib, ...}: {
           "d /var/lib/child 0700 root root -"
         ];
         idr.mountProviders."/srv/volume/child".unit = "child@data.service";
+        idr.systemd.requiredPaths.identity = ["/srv/volume/child/identity 100%" "/archive/name"];
+        systemd.services.identity = {
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = "${pkgs.coreutils}/bin/touch '/srv/volume/child/identity 100%%'";
+          };
+        };
         systemd.services."child@" = {
           unitConfig.StopWhenUnneeded = true;
           serviceConfig = {
@@ -243,6 +257,12 @@ top: {lib, ...}: {
             assert first != invocation("attached")
             machine.succeed("test $(wc -l < /var/lib/child/state/data/started) = 2")
             machine.succeed("systemctl stop attached.service")
+            machine.wait_until_fails("mountpoint /srv/volume", timeout=20)
+
+        with subtest("a required file pulls in its nested providers before creation"):
+            machine.succeed("systemctl start identity.service")
+            machine.succeed("test -f '/var/lib/child/identity 100%'")
+            assert "archive.mount" in prop("identity.service", "Requires").split()
             machine.wait_until_fails("mountpoint /srv/volume", timeout=20)
 
         with subtest("a deliberate stop cancels an outstanding storage request"):

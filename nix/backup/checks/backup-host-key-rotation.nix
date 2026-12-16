@@ -42,6 +42,8 @@ top: {lib, ...}: {
         server = {nodes, ...}: let
           updatedMetadata = nodes.source.specialisation.source-key.configuration.system.build.idr.meta;
         in {
+          # Use the source's reported SSH port through its DNS proxy.
+          test.backup.sshOptions = [];
           specialisation = {
             source-metadata.configuration.test.backup.sourceMetadata = updatedMetadata;
             backup-key.configuration.test.backup = {

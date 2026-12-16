@@ -59,7 +59,8 @@ top: {lib, ...}: {
               prefixLength = 64;
             }
           ];
-          networking.nftables.enable = lib.mkIf (name == "alpha") (lib.mkForce false);
+          # Keep iptables coverage on the peer without published etcd ports.
+          networking.nftables.enable = lib.mkIf (name == "beta") (lib.mkForce false);
           # Its TLS server gets a second name; or another port for alpha's app, in a
           # range, without the rule and the table.
           specialisation = lib.mkIf (name == "beta") {

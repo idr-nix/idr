@@ -1,5 +1,5 @@
-# PostgreSQL's checks build on the mesh fixture: alpha runs etcd, and the
-# machines run members of the cluster `orders` and its clients.
+# The host cluster runs mesh discovery. A separate mesh service holds
+# Patroni's state, including when the PostgreSQL primary fails over.
 {top}: {
   lib,
   config,
@@ -13,11 +13,8 @@
     exec = "printf %s ${lib.escapeShellArg text}";
     secrets = {};
   };
-  # etcd's member certificate comes from an authority that idr-update-certs
-  # made, as it does on real machines: Patroni's Python client refuses the
-  # mesh fixture's older authority, which lacks a key usage.
-  authority = ../../etcd/checks/fixtures/authority.enc.json;
-  trust = top.idr-lib.certificateAuthority "etcd-ca" authority;
+  storeId = "edcdedcdedcd";
+  storePort = 12379;
   # A client workload that only waits, for commands run in it.
   client = {
     process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
@@ -29,10 +26,14 @@
     idr.mesh = {
       id = "666666666666";
       peers."666666666666".psk = psk;
+      peers.${storeId}.psk = psk;
     };
     idr.postgresql = {
       package = lib.mkDefault pkgs.postgresql_18;
-      etcd.password = value "etcd-orders-password";
+      etcd = {
+        meshId = storeId;
+        port = storePort;
+      };
       # A new replica copies the leader without waiting minutes for a
       # spread checkpoint, as after the databases' creation.
       patroni.settings.postgresql.basebackup = [{checkpoint = "fast";}];
@@ -47,7 +48,7 @@
 in {
   imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
   _module.args.postgresqlFixture = {
-    inherit psk value client orders;
+    inherit psk value client orders storeId storePort;
     script = ''
       import json
       import shlex
@@ -74,23 +75,31 @@ in {
     '';
   };
 
-  nodes.alpha = {
-    idr.etcd.clusters.main = {
-      instances.alpha = {
-        ca = top.idr-lib.certificate {
-          name = "etcd-ca";
-          sopsFile = authority;
-        };
-        cert = lib.mkForce null;
-        certKey = lib.mkForce null;
+  nodes.alpha.system.services.orders-store = {
+    imports = [top.self.modules.service.etcd];
+    idr.dataDirs.default.path = "/srv/orders-store";
+    idr.mesh = {
+      id = storeId;
+      instanceName = "alpha";
+      peers."666666666666" = {
+        inherit psk;
+        inbound = [
+          {
+            proto = "tcp";
+            port = storePort;
+          }
+        ];
       };
-      rbac.caCert = lib.mkForce trust;
+    };
+    idr.etcd = {
+      members = ["alpha"];
+      clusterToken = "orders-store";
+      clientPort = storePort;
+      initialClusterState = "new";
     };
   };
 
   defaults = {
-    imports = [top.self.modules.nixos.postgresql];
-    idr.etcd.proxy.main.caCert = lib.mkForce trust;
     environment.systemPackages = [top.self.packages.${pkgs.stdenv.hostPlatform.system}.idr-postgresql pkgs.postgresql_18 pkgs.util-linux];
     virtualisation.memorySize = lib.mkForce 1536;
   };

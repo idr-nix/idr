@@ -9,36 +9,28 @@
   action = mkOption {
     type = types.nullOr (types.enum ["Reject" "ProcessPartial"]);
     default = null;
-    description = "What a body above its limit gets: `Reject` refuses it, for which the proxy buffers it whole, and `ProcessPartial` inspects it up to the limit and passes all of it on. Rejects in block mode and inspects in part in detect mode when null.";
+    description = "For bodies above the limit, `Reject` buffers the whole body and refuses it. `ProcessPartial` inspects the prefix and passes the whole body on. A null value selects `Reject` in block mode and `ProcessPartial` in detect mode.";
   };
-in {
-  revision = value: builtins.hashString "sha256" (builtins.toJSON value);
-
-  failOpen = p: (p.failureMode or null) == "open" || ((p.failureMode or null) == null && p.mode == "detect");
-  partial = p: field: let
-    action = p."${field}LimitAction" or null;
-  in
-    action == "ProcessPartial" || (action == null && p.mode == "detect");
-
-  type = lib.types.submodule {
+in
+  types.submodule {
     options = {
-      mode = lib.mkOption {
-        type = lib.types.enum ["detect" "block"];
+      mode = mkOption {
+        type = types.enum ["detect" "block"];
         default = "detect";
         description = "Log rule matches in detect mode and enforce disruptive actions in block mode.";
       };
-      crs = lib.mkOption {
-        type = lib.types.bool;
+      crs = mkOption {
+        type = types.bool;
         default = true;
         description = "Load the OWASP Core Rule Set bundled with the processor.";
       };
-      beforeCRS = lib.mkOption {
-        type = lib.types.listOf lib.types.lines;
+      beforeCRS = mkOption {
+        type = types.listOf types.lines;
         default = [];
         description = "SecLang directives to read in order before loading the Core Rule Set.";
       };
-      afterCRS = lib.mkOption {
-        type = lib.types.listOf lib.types.lines;
+      afterCRS = mkOption {
+        type = types.listOf types.lines;
         default = [];
         description = "SecLang directives to read in order after the Core Rule Set, including rule exclusions.";
       };
@@ -47,8 +39,8 @@ in {
         default = {};
         description = "Rule files and the data that their rules read, by their paths in the policy. A rule file is named `*.conf` and loaded with `Include` in beforeCRS, afterCRS or another rule file. It names its data and further rule files relative to itself.";
       };
-      requestBodyLimit = limit "The most of a request body that the policy inspects, in bytes; 1 MiB when null.";
-      responseBodyLimit = limit "The most of a response body that the policy inspects, in bytes; 1 MiB when null.";
+      requestBodyLimit = limit "Maximum request body size to inspect in bytes. A null value selects 1 MiB.";
+      responseBodyLimit = limit "Maximum response body size to inspect in bytes. A null value selects 1 MiB.";
       requestBodyLimitAction = action;
       responseBodyLimitAction = action;
       failureMode = mkOption {
@@ -56,16 +48,15 @@ in {
         default = null;
         description = "Whether the gateway passes traffic on (`open`) or refuses it (`closed`) while the processor does not answer. Open in detect mode and closed in block mode when null.";
       };
-      requestBody = lib.mkOption {
-        type = lib.types.bool;
+      requestBody = mkOption {
+        type = types.bool;
         default = true;
         description = "Buffer and inspect HTTP request bodies, up to requestBodyLimit.";
       };
-      responseBody = lib.mkOption {
-        type = lib.types.bool;
+      responseBody = mkOption {
+        type = types.bool;
         default = false;
         description = "Buffer and inspect HTTP response bodies, up to responseBodyLimit. Leave disabled for streaming responses.";
       };
     };
-  };
-}
+  }

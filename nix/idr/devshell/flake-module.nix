@@ -144,12 +144,10 @@ top: args @ {
             deps =
               top.self.legacyPackages.${system}.idrOfflineDependencies
               // {
-                documentation-tools =
-                  (import ../../devshell/offline-deps.nix {
-                    inherit lib pkgs;
-                    idr = top.self;
-                    project = self;
-                  }).documentation-tools;
+                # Built from the project's source, unlike IDR's own bundles.
+                documentation-tools = pkgs.linkFarm "idr-offline-documentation-tools" {
+                  dependencies = pkgs.writeClosure (builtins.attrValues (self'.packages.default.passthru.tools or {}));
+                };
               };
           };
       };

@@ -9,6 +9,7 @@ in {
   # Only privileged processes may bind it, so no local process can take over a
   # member's peer traffic while the member is down.
   peerPort = 1023;
+  membershipPort = 1022;
   # A group of its own for each member: others on the machine read no key of it.
   tlsGroup = name: "idr-etcd-tls-${top.idr-lib.shortHash 12 name}";
   tlsUnit = name: "idr-etcd-tls-issue-${name}";
@@ -75,6 +76,10 @@ in {
       type = types.str;
       default = memberAddress clusterName name;
       defaultText = "IPv6 address derived from the cluster and member names.";
+    };
+    membershipCoordinator = mkOption {
+      type = types.nullOr (types.strMatching "[A-Za-z0-9_.-]+") // {emptyValue = {};};
+      description = "For an existing cluster, the name of the voter running the RBAC controller for automatic expansion, or null for manual membership. Required but unused during bootstrap.";
     };
     peers = mkOption {
       default = {};

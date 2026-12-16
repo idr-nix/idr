@@ -1,7 +1,7 @@
 ## Certificates
 
 Manage certificates in the role that uses them. Before issuing, configure the
-role's [secret recipients](../../docs/mk-role.md#optional-secrets).
+role's [secret recipients](../../../docs/mk-role.md#optional-secrets).
 
 Declare the certificate in the role's `flake-module.nix`. Include the role ID in
 certificate names to avoid collisions between projects. For example:
@@ -55,7 +55,7 @@ are staged in Git for review.
 Another ACME authority, such as a private step-ca, issues a certificate
 whose `acmeServer` names its directory; `acmeRoot` is the root of its TLS
 where the system does not trust it. The directory URL is saved
-unencrypted. Configure the [provisioner](../step-ca/README.md#an-authority)
+unencrypted. Configure the [provisioner](../../step-ca/README.md#an-authority)
 to issue certificates for longer than the renewal and deployment interval.
 
 ```nix
@@ -125,7 +125,7 @@ configuration to load the certificates into services.
 
 A role's `nixos-module.nix` receives the flake's `top`, and with it the
 declaration. For an ACME certificate, `top.config.idr.certs.<name>` has three
-[secrets](../secrets/README.md) and the domains:
+[secrets](../../secrets/README.md) and the domains:
 
 | Field | Content |
 |---|---|
@@ -135,7 +135,7 @@ declaration. For an ACME certificate, `top.config.idr.certs.<name>` has three
 | `domains` | The certificate's domains |
 
 Give them to the options that take secrets, as in
-[Valkey's TLS settings](../valkey/README.md#team-access).
+[Valkey's TLS settings](../../valkey/README.md#team-access).
 
 The machine that uses a certificate becomes a recipient of its SOPS file.
 Services receive paths, access groups, and reload/restart targets through these
@@ -143,7 +143,7 @@ secrets. Issuance runs on the operator machine or in CI; servers and local VMs
 use the deployed certificates.
 
 To read a certificate's file in a service of your own, list the secret in
-[`idr.secrets-used`](../secrets/README.md#take-a-secret-in-your-own-module),
+[`idr.secrets-used`](../../secrets/README.md#take-a-secret-in-your-own-module),
 so that the machine provides it:
 
 ```nix

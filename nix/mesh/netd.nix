@@ -1,11 +1,13 @@
-{meshExe}: {
+{
+  hardening,
+  meshExe,
+}: {
   config,
   lib,
   pkgs,
   ...
 }: let
-  physical = import ../preset/network/units.nix {inherit config lib;};
-  hardening = import ../systemd/hardening.nix lib;
+  physical = config.idr.network.physical.units;
   # Enter only the network namespace: netd must pin workloads in the host mount namespace.
   enter = lib.optionalString physical.enabled "${pkgs.util-linux}/bin/nsenter --net=${physical.path} -- ";
   cfg = config.idr.mesh;

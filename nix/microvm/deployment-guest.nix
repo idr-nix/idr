@@ -31,8 +31,6 @@
     then openssh.package
     else pkgs.buildPackages.openssh;
 in {
-  imports = [../private-groups/nixos-module.nix];
-
   options.idr.microvmGuest.deployment = {
     enable = lib.mkOption {
       type = lib.types.bool;

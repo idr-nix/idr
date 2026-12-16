@@ -23,6 +23,8 @@ top: {lib, ...}: {
               cert = config.idr.secrets."${name}-cert";
               certKey = config.idr.secrets."${name}-cert-key";
               clusterToken = "public-documentation-test";
+              # A named coordinator must not turn bootstrap into a join.
+              membershipCoordinator = "alpha";
               publicHostname = "etcd-${name}.example.test";
               publicPort = 2381;
               allowedIPs = ["192.168.1.0/24"];
@@ -105,6 +107,11 @@ top: {lib, ...}: {
                 ).strip() == "before-reboot"
 
         with subtest("isolate clusters with the same member names on one WireGuard interface"):
+            for name, machine in members.items():
+                for unit, cluster in [(f"idr-etcd-main@{name}", "main"), ("second", "test")]:
+                    pid = machine.succeed(f"systemctl show {unit} -p MainPID --value").strip()
+                    machine.succeed(f"test /proc/{pid}/ns/net -ef /run/netns/idr-etcd-{cluster}@{name}")
+                    machine.fail(f"test /proc/{pid}/ns/net -ef /proc/1/ns/net")
             test_listing = json.loads(alpha.succeed(test_client + "member list --write-out=json"))["members"]
             assert {member["name"] for member in test_listing} == set(members)
             assert not {

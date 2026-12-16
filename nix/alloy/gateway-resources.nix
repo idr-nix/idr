@@ -2,8 +2,8 @@
   routesByPort,
   backendId,
   backendPort,
-  upstreamProtocol ? null,
-  websocket ? false,
+  # Whether the backend takes the pushes over HTTP/2.
+  grpc,
 }: let
   typed = type: {"@type" = "type.googleapis.com/envoy.${type}";};
 in {
@@ -28,7 +28,6 @@ in {
                   normalize_path = true;
                   merge_slashes = true;
                   path_with_escaped_slashes_action = "REJECT_REQUEST";
-                  upgrade_configs = lib.optional websocket {upgrade_type = "websocket";};
                   http_filters = [
                     {
                       name = "envoy.filters.http.router";
@@ -64,10 +63,10 @@ in {
           ];
         };
       }
-      // lib.optionalAttrs (upstreamProtocol != null) {
+      // lib.optionalAttrs grpc {
         typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions" =
           typed "extensions.upstreams.http.v3.HttpProtocolOptions"
-          // {${upstreamProtocol}.http2_protocol_options = {};};
+          // {explicit_http_config.http2_protocol_options = {};};
       })
   ];
 }

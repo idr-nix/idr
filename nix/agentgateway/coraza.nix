@@ -2,7 +2,7 @@
 # have both its own policy and a policy chosen by the connecting workload.
 {
   lib,
-  policy,
+  idr-lib,
   settings,
   callers,
   routes,
@@ -12,6 +12,7 @@
 }: let
   inherit (builtins) attrNames attrValues isAttrs isList isString toJSON;
   inherit (lib) optional optionalAttrs optionals;
+  inherit (idr-lib) hashJSON resolveCorazaPolicy;
   list = value:
     if isList value
     then lib.filter isAttrs value
@@ -33,10 +34,10 @@
   clients = lib.filterAttrs (_: c: c.default != null || c.routes != {} || c.endpoints != {}) callers;
   group = choices: let
     policies = lib.filterAttrs (_: p: p != null) choices;
-    members = lib.mapAttrs (_: policy.revision) policies;
+    members = lib.mapAttrs (_: hashJSON) policies;
   in {
     inherit policies members;
-    revision = policy.revision members;
+    revision = hashJSON members;
   };
   defaults = group (lib.mapAttrs (_: c: c.default) clients);
   overrides = field: let
@@ -61,16 +62,18 @@
   # Agentgateway selects one conditional entry and accepts at most 64 per
   # policy. Group by the three transport choices, irrespective of the number
   # of clients or distinct SecLang configurations.
-  transport = policies: {
+  transport = declared: let
+    policies = map resolveCorazaPolicy declared;
+  in {
     failureMode =
-      if lib.any (p: !policy.failOpen p) policies
+      if lib.any (p: p.failureMode != "open") policies
       then "failClosed"
       else "failOpen";
     processingOptions = let
       body = field: let
         inspecting = lib.filter (p: p.${field}) policies;
       in
-        if lib.any (p: !policy.partial p field) inspecting
+        if lib.any (p: p."${field}LimitAction" != "ProcessPartial") inspecting
         then "buffered"
         else if inspecting != []
         then "bufferedPartial"
@@ -106,7 +109,7 @@
             idr-coraza-direction = toJSON "agentgateway";
             idr-coraza-service = toJSON gateway;
           }
-          // optionalAttrs (static != null) {idr-coraza-policy = toJSON (policy.revision static);}
+          // optionalAttrs (static != null) {idr-coraza-policy = toJSON (hashJSON static);}
           // optionalAttrs withCaller {
             idr-coraza-callers = toJSON selected.revision;
             idr-coraza-source = "source.rawAddress";
@@ -267,7 +270,7 @@
     ++ lib.filter (p: p != null) (map endpointPolicy managedFeatures)
     ++ lib.concatMap (g: attrValues g.policies) (attrValues usedGroups);
 in {
-  policies = lib.listToAttrs (map (p: lib.nameValuePair (policy.revision p) p) usedPolicies);
+  policies = lib.listToAttrs (map (p: lib.nameValuePair (hashJSON p) p) usedPolicies);
   callerGroups = lib.mapAttrs (_: g: g.members) usedGroups;
   settings =
     settings

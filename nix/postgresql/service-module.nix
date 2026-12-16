@@ -1,5 +1,5 @@
 # A member of a PostgreSQL cluster as a mesh workload. Patroni runs
-# PostgreSQL, elects the primary in the mesh's etcd and copies it to the
+# PostgreSQL, elects the primary through a mesh etcd service and copies it to the
 # replicas; the members recognize each other, and the clients, by their mesh
 # addresses. A loop unit of the workload applies the declared dynamic
 # configuration, roles and databases.
@@ -21,7 +21,8 @@ top: {
   };
   apiPort = import ./api-port.nix;
   major = lib.versions.major cfg.package.version;
-  etcdUser = "postgresql-${lib.replaceStrings [":"] ["-"] prefix}-${id}";
+  etcdName = "${cfg.etcd.meshId}.mesh";
+  etcdHost = "${etcdName}:${toString cfg.etcd.port}";
   settingsValue = types.oneOf [types.bool types.int types.float types.str (types.listOf types.str)];
   # The dynamic configuration as declared, with the parameters of every
   # member. A deployment writes it to etcd; Patroni applies it.
@@ -35,7 +36,7 @@ top: {
   patroniConfig = config.idr.secrets.patroni;
   template = pkgs.writeText "${instance}-patroni.json" (builtins.toJSON (shared.marked cfg.patroni.settings));
   launch = pkgs.writers.writeNu "idr-postgresql-launch" {
-    makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.patroni])];
+    makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.getent pkgs.patroni])];
   } (builtins.readFile ./scripts/launch.nu);
   apply = pkgs.writers.writeNu "idr-postgresql-apply" (builtins.readFile ./scripts/apply.nu);
   roleNames = lib.attrNames cfg.roles;
@@ -55,7 +56,6 @@ in {
     # loss of etcd's data, the running members elect a leader, which writes
     # the cluster's identity and dynamic configuration back.
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
-    (lib.modules.importApply ./forwards.nix top)
     (lib.modules.importApply ./objects.nix top)
     (lib.modules.importApply ./clients.nix top)
     (lib.modules.importApply ./pgbackrest.nix top)
@@ -95,46 +95,14 @@ in {
     };
 
     etcd = {
-      password = mkOption {
-        type = top.idr-lib.types.secret;
-        description = ''
-          Password of the cluster's etcd user, `postgresql-<ipv6Prefix with
-          dashes>-<id>`. Give it as a source: the RBAC machines provide it
-          too, through `etcd.rbac`. A new password applies by a reload.
-        '';
+      meshId = mkOption {
+        type = types.strMatching "[0-9a-f]{12}";
+        description = "Mesh ID of the application etcd service that stores Patroni's cluster state.";
       };
-      endpoints = mkOption {
-        type = types.listOf (types.submodule {
-          options = {
-            domain = mkOption {
-              type = types.strMatching "[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?";
-              description = "Host name of the etcd member, as its certificate names it.";
-            };
-            port = mkOption {
-              type = types.port;
-              default = 2379;
-              description = "Client port of the etcd member.";
-            };
-          };
-        });
-        default = [];
-        defaultText = lib.literalMD "the endpoints of the machine's `idr.etcd.proxy.<cluster>`, `<cluster>` being the service's mesh cluster";
-        description = "Client endpoints of the etcd cluster that Patroni keeps the cluster's state in, over HTTPS.";
-      };
-      caCert = mkOption {
-        type = types.nullOr types.path;
-        default = null;
-        defaultText = lib.literalMD "the `caCert` of that proxy";
-        description = "Authority of the endpoints' certificates; null trusts the system's authorities.";
-      };
-      rbac = mkOption {
-        type = types.raw;
-        readOnly = true;
-        description = ''
-          The cluster's etcd user and role, `{roles; users;}`, for
-          `idr.etcd.clusters.<name>.rbac` on the RBAC machines: read and write
-          on `/idr/postgresql/<ipv6Prefix>/<id>/`.
-        '';
+      port = mkOption {
+        type = types.port;
+        default = 2379;
+        description = "Client port of the mesh etcd service.";
       };
     };
 
@@ -154,7 +122,24 @@ in {
       '';
     };
 
+    local = mkOption {
+      type = types.attrsOf types.str;
+      internal = true;
+      readOnly = true;
+      default = {
+        user = instance;
+        inherit runtime;
+      };
+      description = "User and socket directory for local helpers.";
+    };
+
     patroni = {
+      apiPort = mkOption {
+        type = types.port;
+        readOnly = true;
+        default = apiPort;
+        description = "Port of Patroni's REST API on every member, which tells the primary. Read it to open the port to a client that looks for the primary.";
+      };
       settings = mkOption {
         type = types.attrsOf (json [top.idr-lib.types.settingsSecret]);
         default = {};
@@ -216,24 +201,18 @@ in {
         message = "idr.postgresql.roles of service ${unit} declares postgres, replicator or rewind, which Patroni owns.";
       }
       {
-        assertion = cfg.etcd.endpoints != [];
-        message = "idr.postgresql.etcd.endpoints of service ${unit}: give the etcd cluster's endpoints, or an idr.etcd.proxy of the service's mesh cluster on the machine.";
+        assertion = cfg.etcd.meshId != id && config.idr.mesh.peers ? ${cfg.etcd.meshId};
+        message = "PostgreSQL service ${unit} needs a separate etcd service as a mesh peer.";
+      }
+      {
+        assertion =
+          !(cfg.patroni.settings ? etcd)
+          && cfg.patroni.settings.etcd3.hosts
+          == [etcdHost]
+          && lib.intersectLists ["host" "proxy" "srv" "url"] (lib.attrNames cfg.patroni.settings.etcd3) == [];
+        message = "PostgreSQL service ${unit} takes Patroni's etcd endpoint from idr.postgresql.etcd.";
       }
     ];
-
-    idr.postgresql.etcd.rbac = {
-      roles.${etcdUser}.permissions = [
-        {
-          target = "/idr/postgresql/${prefix}/${id}/";
-          prefix = true;
-          access = "readwrite";
-        }
-      ];
-      users.${etcdUser} = {
-        password = top.idr-lib.secretSourceOf cfg.etcd.password;
-        roles = [etcdUser];
-      };
-    };
 
     idr.postgresql.patroni.dynamic = {
       # A failover promotes the synchronous replica alone, which has every
@@ -250,18 +229,9 @@ in {
       namespace = "/idr/postgresql/${prefix}/";
       log.format = lib.mkDefault "%(levelname)s: %(message)s";
       etcd3 = {
-        hosts = map (endpoint: "${endpoint.domain}:${toString endpoint.port}") cfg.etcd.endpoints;
-        protocol = "https";
-        # The listed members only: Patroni would otherwise use the addresses
-        # that they announce, which the workload does not reach.
+        hosts = [etcdHost];
+        # Let mesh DNS select ready voters, including after an address change.
         use_proxies = true;
-        # Python trusts its own bundle, not the system's.
-        cacert =
-          if cfg.etcd.caCert != null
-          then cfg.etcd.caCert
-          else "/etc/ssl/certs/ca-certificates.crt";
-        username = etcdUser;
-        inherit (cfg.etcd) password;
       };
       # GET requests answer anyone who reaches the port; the members and the
       # loop units change the cluster.
@@ -322,7 +292,7 @@ in {
     };
 
     idr.secrets.patroni = shared.rendered "json" template cfg.patroni.settings;
-    idr.secrets-used = [cfg.etcd.password] ++ shared.secretsIn cfg.patroni.settings;
+    idr.secrets-used = shared.secretsIn cfg.patroni.settings;
     # Patroni rereads its file on a reload, the etcd credentials too.
     idr.secrets-reloads = [patroniConfig.reloadTarget];
 
@@ -354,7 +324,7 @@ in {
       // cfg.internal);
 
     process.argv =
-      [launch patroniConfig.path pgdata major (toString cfg.port) (toString apiPort)]
+      [launch patroniConfig.path pgdata major (toString cfg.port) (toString apiPort) etcdName]
       ++ lib.optional (!(cfg.patroni.settings ? name)) "--mesh-name";
 
     systemd.service = {

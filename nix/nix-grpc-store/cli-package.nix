@@ -9,11 +9,11 @@
   callPackage,
   writers,
   openssl,
+  idr-oidc-login,
   nix,
   nixCommand ? "nix",
   profiles ? null,
 }: let
-  login = callPackage ../oidc-tokens/login {};
   generator = import ./profiles.nix {inherit lib;};
 in
   (writers.writeNuBin "nix-grpc-store" {
@@ -22,7 +22,7 @@ in
         "--prefix"
         "PATH"
         ":"
-        (lib.makeBinPath [openssl login nix])
+        (lib.makeBinPath [openssl idr-oidc-login nix])
         "--set-default"
         "NIX_GRPC_NIX"
         nixCommand
@@ -38,7 +38,7 @@ in
         # rather than runtime secrets.
         withProfiles = given:
           callPackage ./cli-package.nix {
-            inherit nix nixCommand;
+            inherit idr-oidc-login nix nixCommand;
             profiles = generator.file pkgs given;
           };
       };

@@ -13,7 +13,7 @@ in {
   key = toString ./nixos-module.nix;
 
   imports =
-    [../preset/network/physical.nix top.self.modules.nixos.systemd]
+    [top.self.modules.nixos.network top.self.modules.nixos.systemd]
     ++ top.idr-lib.importApplyAll top [
       ./options.nix
       ./server.nix

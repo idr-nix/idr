@@ -54,6 +54,9 @@ top: {lib, ...}: {
         server.wait_until_succeeds("ip netns exec physical ping -6 -c 1 -W 1 ${sourceAddress}")
 
         with subtest("pull from this QEMU workspace using its configured SSH port"):
+            server.succeed("ip -n idr-backup -6 route get ${sourceAddress} ipproto tcp dport 2222")
+            server.fail("ip -n idr-backup -6 route get ${prefix}:12ab:34ce:bac0:0000:0001 ipproto tcp dport 2222")
+            server.fail("ip -n idr-backup -6 route get ${serverAddress} ipproto tcp dport 2222")
             server.succeed("systemctl start idr-backup-source-bac000000001.service", timeout=300)
             dataset = "p1/backups/source-bac000000001/p1/application"
             assert server.succeed("zfs list -H -t snapshot -o name " + dataset).strip() == dataset + "@test-initial"

@@ -4,6 +4,7 @@
   rootFiltered,
   pkg,
   entries,
+  hardening,
 }: {
   config,
   lib,
@@ -12,7 +13,6 @@
   ...
 }: let
   cfg = config.idr.network;
-  hardening = import ../systemd/hardening.nix lib;
   command = lib.getExe pkg;
   deadline = toString cfg.activationTimeoutSeconds;
   physical = lib.optionals cfg.physical.enable ["idr-physical-netns.service" "idr-physical-firewall.service"];
@@ -111,6 +111,7 @@ in {
           unitConfig.StartLimitIntervalSec = 0;
           serviceConfig = hardening.namespaceManager {
             Type = "notify";
+            ImportCredential = ["idr.workspace-id"];
             ExecStart = "${command} run";
             Restart = "always";
             RestartSec = 1;
@@ -138,7 +139,7 @@ in {
           description = "Switch network publications and confirm convergence";
           wantedBy = ["multi-user.target"];
           wants = ["idr-network-prepare.service"];
-          after = ["idr-network-prepare.service"] ++ map (key: "${key}.service") (lib.attrNames entries);
+          after = ["idr-network-prepare.service"] ++ map (key: "${key}.service") (lib.filter (key: !lib.hasSuffix "@" key) (lib.attrNames entries));
           restartTriggers = [checked];
           # The switch starts this unit with new units, after its restart
           # phase. A failed activation can run it again on rollback.

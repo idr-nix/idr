@@ -405,7 +405,9 @@ public final class Access {
           () -> client.alterPartitionReassignments(moves).all().get());
     } else {
       mayWrite();
-      Path done = Files.createDirectories(metrics.resolveSibling("balanced")).resolve(saved.get("revision").asText());
+      String key = registry.getFileName().toString().replaceFirst("\\.json$", "");
+      Path directory = Path.of(System.getenv("RUNTIME_DIRECTORY").split(":", 2)[0], "acknowledged", key);
+      Path done = Files.createDirectories(directory).resolve(saved.get("revision").asText());
       Files.deleteIfExists(done);
       Files.createFile(done);
     }

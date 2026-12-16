@@ -63,7 +63,12 @@ writes to the host. Declare writable directories with systemd, for example
 The default socket families are Unix, IPv4 and IPv6. Include `AF_NETLINK`
 in `RestrictAddressFamilies` for applications that enumerate interfaces.
 
-Override individual settings in `serviceConfig`. Set `idr.preset.enable = false`
+Override individual settings in `serviceConfig`. To adjust `SystemCallFilter`
+for one unit, start from the read-only `config.idr.preset.systemCallFilter`
+in the modular service. It contains the preset's original list even when
+the unit overrides the filter.
+
+Set `idr.preset.enable = false`
 to omit the preset or `idr.preset.units.backup.enable = false` to exempt
 one helper, including its automatic slice placement. Nested modular
 services choose their own preset.
@@ -229,8 +234,13 @@ machine. Use `external` for a mount supplied by a parent environment.
     "/srv/archive".unit = "archive.service";
     "/srv/import".external = true;
   };
+  idr.systemd.requiredPaths.indexer = ["/srv/archive/index.json"];
 }
 ```
+
+List the paths an ordinary service needs under `idr.systemd.requiredPaths`,
+using its name without `.service`. The example waits for the storage backing
+`index.json` so the indexer can read or create the file.
 
 Consumers wait for all providers along their path. A provider restart
 stops its consumers before detaching storage and brings them back after

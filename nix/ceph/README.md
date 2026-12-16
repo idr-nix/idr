@@ -1349,7 +1349,7 @@ Give `ssl.cert` the certificate chain and `ssl.certKey` its RSA private
 key. The active manager serves HTTPS on port 8443 by default. To serve
 HTTP on port 8080 without a certificate, set
 `idr.ceph.cluster.config.mgr."mgr/dashboard/ssl" = false`.
-See [certificates](../certs/README.md).
+See [certificates](../idr/certs/README.md).
 
 The cluster service opens both dashboard ports to its own instances.
 For each service that uses the dashboard, list its TCP port (8443 for

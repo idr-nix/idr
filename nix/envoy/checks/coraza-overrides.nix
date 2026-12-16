@@ -1,13 +1,16 @@
 # Exercise native per-filter settings on both placements of an HTTP route
 # table. A neighboring listener may use a filter with the same instance name.
-{lib}: let
-  adapter = import ../coraza.nix {inherit lib;};
+{
+  lib,
+  idr-lib,
+}: let
+  adapter = import ../coraza.nix {inherit lib idr-lib;};
   policy =
     (lib.evalModules {
       modules = [
         {
           options.policy = lib.mkOption {
-            type = adapter.shared.type;
+            type = idr-lib.types.corazaPolicy;
             default = {};
           };
         }

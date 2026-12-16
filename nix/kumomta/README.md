@@ -167,7 +167,7 @@ without TLS on the mesh. While none is ready, the mail waits in the queue,
 and goes out within minutes of one being ready again.
 Point the domain's MX records at the gateway machines' names once they run
 the change. The certificate, one of the
-[project's certificates](../certs/README.md#use-a-certificate) for those names,
+[project's certificates](../idr/certs/README.md#use-a-certificate) for those names,
 serves STARTTLS to the internet; without it, KumoMTA uses a self-signed one.
 
 With `billing.example.com` in its `senders` and an envelope sender such as

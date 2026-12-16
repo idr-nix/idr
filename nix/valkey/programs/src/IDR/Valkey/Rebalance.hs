@@ -25,7 +25,7 @@ import IDR.Valkey.Resp
 import MAlonzo.Code.IDR.Valkey.Foreign (canMove)
 import System.Directory (createDirectoryIfMissing)
 import System.Environment (getEnv)
-import System.FilePath ((</>))
+import System.FilePath (takeBaseName, (</>))
 
 holds :: IO Bool
 holds = do
@@ -116,7 +116,8 @@ balance d automatic event@(revision, first, groups) = do
   case sortOn count (filter ((< share) . count) new) of
     [] -> do
       current
-      directory <- (</> "balanced") <$> getEnv "RUNTIME_DIRECTORY"
+      runtime <- takeWhile (/= ':') <$> getEnv "RUNTIME_DIRECTORY"
+      let directory = runtime </> "acknowledged" </> takeBaseName automatic.file
       createDirectoryIfMissing True directory
       BC.writeFile (directory </> show (revisionNumber revision)) ""
     target : _ -> case reverse donors of

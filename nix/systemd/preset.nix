@@ -6,7 +6,7 @@ top: {
   ...
 }: let
   inherit (lib) mkOption types;
-  inherit (top.idr-lib) serviceUnitName concatMapServices;
+  inherit (top.idr-lib) serviceUnitName concatMapServices hardening;
   global = config.idr.systemd.preset.enable;
   serviceOptions = parent: {
     name,
@@ -30,6 +30,12 @@ top: {
           default = global;
           defaultText = lib.literalExpression "config.idr.systemd.preset.enable";
           description = "Apply the IDR service preset to the main unit and its helpers.";
+        };
+        systemCallFilter = mkOption {
+          type = types.listOf types.str;
+          readOnly = true;
+          default = hardening.systemCallFilter;
+          description = "The preset's default SystemCallFilter, before any per-unit overrides.";
         };
         units = mkOption {
           default = {};
@@ -96,7 +102,6 @@ top: {
         modules = [(serviceOptions parent)];
       });
     };
-  hardening = import ./hardening.nix lib;
   units = name: service: let
     inherit (service.idr) preset slice;
   in
@@ -140,7 +145,7 @@ in {
           # Only migrate after the switch has restarted changed services.
           # A move may need a mesh turn, or a token from an updated issuer.
           wantedBy = lib.optional (placement != []) "multi-user.target";
-          after = ["idr-shared-mounts-apply.service" "idr-network-prepare.service"];
+          after = ["idr-shared-mounts-apply.service"] ++ lib.optional (config.idr.network.enable or false) config.idr.network.prepareUnit;
           serviceConfig = {
             Type = "oneshot";
             ExecStart = pkgs.writers.writeNu "idr-service-slices" ''

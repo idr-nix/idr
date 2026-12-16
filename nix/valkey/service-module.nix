@@ -33,7 +33,6 @@ top: {
   cluster = cfg.cluster.enable;
   automatic = cluster && cfg.cluster.replicasPerShard != null;
   rebalance = automatic && cfg.cluster.rebalance;
-  balanceRuntime = "valkey/${unit}-rebalance";
   placement = "valkey-shards";
   replicated = sentinel || cluster;
   exporter = cfg.exporter.enable;
@@ -312,13 +311,6 @@ in {
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
     top.self.modules.service.envoy-gateways
-    (import ../mesh/complete-expansion.nix {
-      inherit pkgs;
-      enabled = rebalance;
-      key = placement;
-      lease = "valkey-rebalance";
-      runtime = "/run/${balanceRuntime}";
-    })
     # For the option reference: an application's service gets these options
     # from a client's module.
     (lib.modules.importApply ./client-options.nix top)
@@ -812,7 +804,7 @@ in {
           }
           else {
             Type = "notify";
-            ExecStartPre = lib.optional automatic "+${idr-valkey} place ${declarationPath} /var/lib/idr-mesh/shared/${unit}/${lib.replaceStrings [":"] ["-"] config.idr.mesh.ipv6Prefix}-${id}" ++ ["${idr-valkey} prepare ${declarationPath}"];
+            ExecStartPre = lib.optional automatic "+${idr-valkey} place ${declarationPath} ${config.idr.mesh.sharedDirectory}" ++ ["${idr-valkey} prepare ${declarationPath}"];
             ExecStartPost = ["${idr-valkey} started ${declarationPath}"];
             ExecReload = "${idr-valkey} reload ${declarationPath}";
             ExecStop = "${idr-valkey} stop ${declarationPath}";
@@ -834,7 +826,7 @@ in {
           serviceConfig =
             removeAttrs sandbox ["StateDirectory" "StateDirectoryMode"]
             // {
-              RuntimeDirectory = balanceRuntime;
+              RuntimeDirectory = "valkey/${unit}-rebalance";
               ExecStart = "${idr-valkey} rebalance ${declarationPath}";
             };
         };
@@ -882,6 +874,11 @@ in {
     idr.mesh = {
       shared = lib.optional automatic placement;
       leases = lib.optional rebalance "valkey-rebalance";
+      acknowledgements.${placement} = lib.mkIf rebalance {
+        unit = "rebalance";
+        lease = "valkey-rebalance";
+        removeField = "rebalance";
+      };
       # A new shard changes no running member's assignment.
       reloadOnShared = lib.mkIf automatic (lib.mkDefault false);
       instanceName = lib.mkIf (sentinel || automatic) (lib.mkDefault {generate = true;});

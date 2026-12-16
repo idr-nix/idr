@@ -8,7 +8,7 @@ top: {
   inherit (top.idr-lib) concatMapServices serviceUnitName;
   cfg = config.idr.pci;
   devices = cfg.devices;
-  tools = [pkgs.acl pkgs.kmod pkgs.systemd (pkgs.callPackage ../systemd/mounts {})];
+  tools = [pkgs.acl pkgs.kmod pkgs.systemd top.self.packages.${pkgs.stdenv.hostPlatform.system}.idr-shared-mounts];
   pkg = pkgs.callPackage ./program {};
   exe = lib.getExe pkg;
   ctl = "idr-pci-apply.service";
@@ -152,7 +152,7 @@ top: {
   };
 in {
   key = toString ./nixos-module.nix;
-  imports = [../private-groups/nixos-module.nix];
+  imports = [top.self.modules.nixos.private-groups];
   options = import ./options.nix {inherit lib;};
   config = lib.mkMerge [
     {

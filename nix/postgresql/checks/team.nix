@@ -11,7 +11,6 @@ top: {lib, ...}: {
     checks.postgresql-team = pkgs.testers.runNixOSTest ({
       postgresqlFixture,
       meshFixture,
-      nodes,
       ...
     }: let
       inherit (postgresqlFixture) psk;
@@ -43,7 +42,6 @@ top: {lib, ...}: {
 
       nodes = {
         alpha = {
-          idr.etcd.clusters.main.rbac = nodes.beta.system.services.orders.idr.postgresql.etcd.rbac;
           systemd.services.idp = {
             wantedBy = ["multi-user.target"];
             serviceConfig.ExecStart = "${python}/bin/python3 ${./idp.py} ${issuer} 8443 ${idp}/idp.pem ${idp}/idp.key";
@@ -230,7 +228,7 @@ top: {lib, ...}: {
 
         start_all()
         alpha.wait_for_unit("idp.service")
-        alpha.wait_for_unit("idr-etcd-rbac-main.service")
+        alpha.wait_for_unit("orders-store.service")
         beta.wait_until_succeeds("test \"$(idr-postgresql orders -XAtq -c 'SELECT pg_is_in_recovery()')\" = f", timeout=180)
         # The databases' access is applied last.
         beta.wait_until_succeeds("test \"$(idr-postgresql orders -XAtq -d shop -c 'SELECT count(*) > 0 FROM pg_default_acl')\" = t", timeout=60)

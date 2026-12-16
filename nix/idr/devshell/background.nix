@@ -18,7 +18,7 @@
     idr = project;
   };
   jobs =
-    lib.genAttrs (builtins.attrNames idr.legacyPackages.${system}.idrOfflineDependencies) (name: {
+    lib.genAttrs (["documentation-tools"] ++ builtins.attrNames idr.legacyPackages.${system}.idrOfflineDependencies) (name: {
       source = toString (
         if name == "documentation-tools"
         then projectSource

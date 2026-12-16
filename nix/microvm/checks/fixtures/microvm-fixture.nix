@@ -200,9 +200,7 @@
   updatedGuest = makeGuest "host-updated";
   failedGuest = makeGuest "activation-fails";
   updatedDeployment = config.nodes.host.specialisation.staged.configuration.system.build.idrMicrovmDeployments.worker;
-  guestActivation = import ../../../idr/deploy/microvm-activation.nix {
-    inherit lib pkgs;
-    machine = guest;
+  guestActivation = guest.config.idr.microvmGuest.guardActivation {
     activation = top.inputs.deploy-rs.lib.${system}.activate.nixos guest;
   };
 in {

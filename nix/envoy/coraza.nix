@@ -1,8 +1,11 @@
 # Attach Coraza to the routes an ingress application contributed and to the
 # direct source ranges of applications using an egress.
-{lib}: let
+{
+  lib,
+  idr-lib,
+}: let
   inherit (lib) concatMap mapAttrsToList optional optionalAttrs;
-  shared = import ../coraza/policy.nix {inherit lib;};
+  inherit (idr-lib) hashJSON resolveCorazaPolicy;
   typed = name: {"@type" = "type.googleapis.com/${name}";};
   extension = name: type: config: {
     inherit name;
@@ -41,7 +44,7 @@
     (managers (resources.listeners or []));
   # Routes have no required name. Their lists concatenate during module merging.
   # Look up the intact route at the same location in the merged configuration.
-  routeKey = location: host: path: route: builtins.toJSON [location host path (shared.revision route)];
+  routeKey = location: host: path: route: builtins.toJSON [location host path (hashJSON route)];
   # The other native virtual-host routing form is a matcher tree whose
   # actions contain a Route or RouteList. The same traversal inventories
   # application contributions and rewrites the matching actions after merge.
@@ -54,7 +57,7 @@
       # host. A predicate identifies its branch across that merge.
       nested =
         if lib.isList value
-        then map (child: walk (path ++ optional (child ? predicate) (shared.revision child.predicate)) child) value
+        then map (child: walk (path ++ optional (child ? predicate) (hashJSON child.predicate)) child) value
         else lib.mapAttrs (field: walk (path ++ [field])) value;
       results =
         if lib.isList nested
@@ -149,24 +152,28 @@
   clusterName = "idr-coraza";
   processorType = "envoy.extensions.filters.http.ext_proc.v3.";
   grpc = {envoy_grpc.cluster_name = clusterName;};
-  processing = policy: upgrade: let
+  processing = declared: upgrade: let
+    policy = resolveCorazaPolicy declared;
     body = field:
       if !policy.${field} || upgrade
       then "NONE"
-      else if shared.partial policy field
+      else if policy."${field}LimitAction" == "ProcessPartial"
       then "BUFFERED_PARTIAL"
       else "BUFFERED";
   in {
-    request_header_mode = "SEND";
-    response_header_mode = "SEND";
-    request_body_mode = body "requestBody";
-    response_body_mode = body "responseBody";
-    request_trailer_mode = "SEND";
-    response_trailer_mode = "SEND";
+    failure_mode_allow = policy.failureMode == "open";
+    processing_mode = {
+      request_header_mode = "SEND";
+      response_header_mode = "SEND";
+      request_body_mode = body "requestBody";
+      response_body_mode = body "responseBody";
+      request_trailer_mode = "SEND";
+      response_trailer_mode = "SEND";
+    };
   };
   metadata = direction: attachment: upgrade:
     mapAttrsToList (key: value: {inherit key value;}) ({
-        idr-coraza-policy = shared.revision attachment.policy;
+        idr-coraza-policy = hashJSON attachment.policy;
         idr-coraza-direction = direction;
         idr-coraza-service = attachment.service;
       }
@@ -207,11 +214,10 @@
             map (caller: {
               ranges = [caller.range];
               on_match.action = extension caller.service "envoy.extensions.filters.http.composite.v3.ExecuteFilterAction" {
-                typed_config = processor egressProcessor {
-                  grpc_service = grpc // {initial_metadata = metadata "egress" caller upgrade;};
-                  processing_mode = processing caller.policy upgrade;
-                  failure_mode_allow = shared.failOpen caller.policy;
-                };
+                typed_config = processor egressProcessor (processing caller.policy upgrade
+                  // {
+                    grpc_service = grpc // {initial_metadata = metadata "egress" caller upgrade;};
+                  });
               };
             })
             callers;
@@ -232,7 +238,7 @@
       matcher = egressMatcher (lib.filter (caller: caller.policy != null) callers) upgrade;
     };
 in {
-  inherit shared entries;
+  inherit entries;
   # External route discovery can supply paths after Nix evaluation. Reject
   # such a contribution even if it also contains an inspectable static path.
   localRoutes = resources:
@@ -418,11 +424,11 @@ in {
       ${ingressFilter upgrade} =
         typed "${processorType}ExtProcPerRoute"
         // {
-          overrides = {
-            grpc_initial_metadata = metadata "ingress" attachment upgrade;
-            processing_mode = processing attachment.policy upgrade;
-            failure_mode_allow = shared.failOpen attachment.policy;
-          };
+          overrides =
+            processing attachment.policy upgrade
+            // {
+              grpc_initial_metadata = metadata "ingress" attachment upgrade;
+            };
         };
     };
     # Replace the entire matcher for this route. Callers without an override
@@ -561,11 +567,10 @@ in {
           else if bound != null
           then
             [
-              (processor egressFilter {
-                grpc_service = grpc // {initial_metadata = metadata "egress" bound upgrade;};
-                processing_mode = processing bound.policy upgrade;
-                failure_mode_allow = shared.failOpen bound.policy;
-              })
+              (processor egressFilter (processing bound.policy upgrade
+                // {
+                  grpc_service = grpc // {initial_metadata = metadata "egress" bound upgrade;};
+                }))
             ]
             ++ filters
           else if scope == null
@@ -662,7 +667,7 @@ in {
     }
     else {
       inherit assertions;
-      policies = lib.listToAttrs (map (policy: lib.nameValuePair (shared.revision policy) policy) policies);
+      policies = lib.listToAttrs (map (policy: lib.nameValuePair (hashJSON policy) policy) policies);
       resources =
         resources
         // optionalAttrs (policies != []) {

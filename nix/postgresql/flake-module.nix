@@ -1,10 +1,7 @@
 top: {lib, ...}: {
   imports = top.idr-lib.importApplyAll top [./checks/cluster.nix ./checks/backup.nix ./checks/upgrade.nix ./checks/team.nix];
 
-  flake.modules = {
-    nixos.postgresql = lib.modules.importApply ./nixos-module.nix top;
-    service.postgresql = lib.modules.importApply ./service-module.nix top;
-  };
+  flake.modules.service.postgresql = lib.modules.importApply ./service-module.nix top;
 
   perSystem = {pkgs, ...}: {
     packages = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {

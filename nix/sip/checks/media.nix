@@ -111,7 +111,7 @@ top: {lib, ...}: {
         nodes = {
           # The provider's callers and callees, and the applications.
           alpha = {
-            networking.firewall.enable = false;
+            networking.firewall.trustedInterfaces = ["eth1"];
             system.services.voice = voice meshFixture;
             system.services.fax = fax meshFixture;
           };

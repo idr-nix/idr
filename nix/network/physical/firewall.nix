@@ -1,4 +1,4 @@
-{
+top: {
   config,
   lib,
   options,
@@ -8,7 +8,6 @@
   cfg = config.idr.network.physical;
   units = import ./units.nix {inherit config lib;};
   ssh = config.services.openssh;
-  inherit (import ./ports.nix {inherit lib;}) publish;
   # The table files that changed are replaced together. Leave other tables
   # alone, in particular the live expiry sets of IPsec singleton gateways.
   tables = pkgs.linkFarm "idr-physical-firewall" (lib.mapAttrsToList (name: body: {
@@ -55,7 +54,23 @@ in {
   options.idr.network.physical = {
     reservedPorts = lib.mkOption {
       internal = true;
-      inherit (publish) type;
+      type = lib.types.listOf (lib.types.submodule {
+        options = {
+          proto = lib.mkOption {
+            type = top.idr-lib.types.transportProtocol;
+            description = "Transport protocol of the reserved port.";
+          };
+          port = lib.mkOption {
+            type = top.idr-lib.types.portOrRange;
+            description = "Reserved port or inclusive range.";
+          };
+          sources = lib.mkOption {
+            type = lib.types.listOf lib.types.nonEmptyStr;
+            default = [];
+            description = "Source addresses or networks, or an empty list for all sources.";
+          };
+        };
+      });
       default = [];
     };
     extraForwardRules = lib.mkOption {

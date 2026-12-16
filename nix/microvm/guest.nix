@@ -16,7 +16,9 @@ in {
   key = toString ./guest.nix;
 
   imports = [
-    (lib.modules.importApply ../preset/impermanence/impermanence.nix top)
+    top.self.modules.nixos.preset
+    top.self.modules.nixos.private-groups
+    ./activation.nix
     ./deployment-guest.nix
   ];
 

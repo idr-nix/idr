@@ -633,7 +633,7 @@ in {
           }
           // lib.optionalAttrs ysql {ysql = cfg.settings.tserver.pgsql_proxy_webserver_port or 13000;}
           // lib.optionalAttrs ycql {ycql = cfg.settings.tserver.cql_proxy_webserver_port or 12000;};
-        directory = "/var/lib/idr-mesh/shared/${unit}/${lib.replaceStrings [":"] ["-"] mesh.ipv6Prefix}-${mesh.id}";
+        directory = mesh.sharedDirectory;
         prefix = lib.removeSuffix "::" (top.idr-lib.envoySourceRange mesh).address_prefix;
       };
       "master.json".text = builtins.toJSON (daemon "master");
