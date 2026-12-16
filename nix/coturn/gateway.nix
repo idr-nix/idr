@@ -9,6 +9,7 @@ top: {
   ...
 }: let
   inherit (lib) mkOption types;
+  hardening = import ../systemd/hardening.nix lib;
   inherit (top.idr-lib) isSecret;
   cfg = config.idr.coturn;
   inherit (systemdPackage.stdenv.hostPlatform) system;
@@ -834,21 +835,17 @@ in {
       # A deployment's reload of the gateway needs the running switch: it is
       # replaced after the reload.
       stopIfChanged = false;
-      serviceConfig = {
+      serviceConfig = hardening.network {
         ExecStart = "${supervisor} switch ${directory} /run/${runtimeDirectory}";
         NetworkNamespacePath = "/run/idr-mesh-netns/${unit}/namespace";
         RuntimeDirectory = "${runtimeDirectory}-switch";
         RuntimeDirectoryMode = "0755";
         # What it applied last, which it starts from again.
         RuntimeDirectoryPreserve = "yes";
-        # Changes the namespace's NAT rules and conntrack entries, and reads
-        # the gateway's request.
+        DynamicUser = false;
+        # The gateway reads the applied generation from this directory.
+        UMask = "0022";
         CapabilityBoundingSet = ["CAP_NET_ADMIN" "CAP_DAC_READ_SEARCH"];
-        NoNewPrivileges = true;
-        ProtectSystem = "strict";
-        ProtectHome = true;
-        PrivateTmp = true;
-        RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
         Restart = "always";
         RestartSec = 2;
       };

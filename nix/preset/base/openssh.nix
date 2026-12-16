@@ -90,6 +90,7 @@ in {
         enable = lib.mkDefault true;
         openFirewall = lib.mkDefault true;
         settings = {
+          LoginGraceTime = lib.mkDefault 30;
           PrintMotd = lib.mkDefault true;
           KbdInteractiveAuthentication = lib.mkDefault false;
           PasswordAuthentication = lib.mkDefault false;

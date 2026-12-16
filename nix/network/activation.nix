@@ -12,6 +12,7 @@
   ...
 }: let
   cfg = config.idr.network;
+  hardening = import ../systemd/hardening.nix lib;
   command = lib.getExe pkg;
   deadline = toString cfg.activationTimeoutSeconds;
   physical = lib.optionals cfg.physical.enable ["idr-physical-netns.service" "idr-physical-firewall.service"];
@@ -108,14 +109,13 @@ in {
           wants = ["idr-network-hosts.service"];
           stopIfChanged = false;
           unitConfig.StartLimitIntervalSec = 0;
-          serviceConfig = {
+          serviceConfig = hardening.namespaceManager {
             Type = "notify";
             ExecStart = "${command} run";
             Restart = "always";
             RestartSec = 1;
             RuntimeDirectory = "idr-network";
             RuntimeDirectoryPreserve = true;
-            NoNewPrivileges = true;
             # Namespace pins must be mounts in the host's mount namespace.
             # ip netns pids needs ptrace permission to see the network
             # namespaces of services that run under other UIDs.

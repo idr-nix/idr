@@ -182,6 +182,8 @@ the client address. Replies use the same link unless you set
 [`inbound`](#connect-two-namespaces) to reach the receiver locally.
 
 To publish a gateway in root, set `idr.network.namespaces.root.links.physical.publish`.
+The [base preset](../preset/README.md#base-preset) publishes management SSH
+automatically. Leave those ports out of application publications.
 To move a port between publications, transfer its declaration in one
 deployment. New TCP connections and UDP datagrams go to the new receiver.
 Keep the old receiver and its publishing interface active until the TCP
@@ -368,7 +370,8 @@ requirement holds up only that service. In the interface example, only
 on the link.
 
 Use the usual NixOS deployment. Link rules, routes and publications change
-while applications run. A publisher switches its ports together once all
+while applications run. Management SSH takes effect during network preparation.
+A publisher switches its application ports together once all
 units in the receiving namespaces have their network prerequisites.
 Losing a link does not stop running applications. IDR retries
 failed changes and reports them. A switch fails if required resources

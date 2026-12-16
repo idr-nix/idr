@@ -15,6 +15,7 @@ module IDR.Network.Firewall
     UdpBinding (..),
     DatagramPolicy (..),
     UdpRoute (..),
+    Closing,
   )
 where
 
@@ -84,17 +85,23 @@ allowSource f p
 original :: Proto -> Ports -> String
 original proto p = "meta l4proto " ++ protocol proto ++ " ct original proto-dst " ++ portsText p
 
-input :: Topology -> Link -> String
-input topology l =
+-- Publications that a receiver is losing, by publisher. It still accepts
+-- the connections that they brought, but no new ones.
+type Closing = M.Map Name [Publication]
+
+input :: Topology -> [Publication] -> Link -> String
+input topology closing l =
   chain ("in_" ++ show l.table) (["ct state invalid drop"] ++ reserved ++ concatMap local (addresses topology l) ++ ["counter reject with icmpx admin-prohibited"])
   where
     reserved = [unwords [match "saddr" c.remote, match "daddr" c.local, "accept"] | c <- maybeToList l.local.channel]
     local (us, peer) =
       [unwords [match "daddr" us, match "saddr" peer, "goto local_" ++ show l.table]]
-        ++ [ unwords [match "daddr" us, src, original p.listener.proto p.target, "accept"]
-           | p <- l.local.publish,
-             src <- allowSource (family us) p
-           ]
+        ++ concatMap (allow us "") l.local.publish
+        ++ concatMap (allow us ("ct state established ct mark " ++ show l.table ++ " ")) closing
+    allow us condition p =
+      [ unwords [match "daddr" us, src, condition ++ original p.listener.proto p.target, "accept"]
+      | src <- allowSource (family us) p
+      ]
 
 fromPeer :: Link -> String
 fromPeer l =
@@ -181,12 +188,15 @@ forward topology ns l =
       let selector = unwords [iif, match "saddr" peer, traffic r]
        in [unwords [selector, oif, "accept"] | oif <- devices ns "oif" r.via] ++ [selector ++ " drop"]
 
-filterTable :: Topology -> Name -> [Link] -> [Device] -> DatagramPolicy -> Table
-filterTable topology name draining retiring policy =
+filterTable :: Topology -> Name -> [Link] -> [Device] -> Closing -> DatagramPolicy -> Table
+filterTable topology name draining retiring closing policy =
   Table "inet" filterName $
     concatMap perLink links
       ++ uplinkFilter
       ++ outbound topology name policy
+      -- Management listeners must work even when an unrelated receiver
+      -- never becomes ready. Never publish a retained, draining selector.
+      ++ management (ingress topology name (.early))
       ++ hook
         "filter"
         "input"
@@ -230,6 +240,8 @@ filterTable topology name draining retiring policy =
   where
     ns = topology M.! name
     links = connections topology name
+    management [] = ""
+    management rules = hook "nat" "prerouting" "dstnat - 1" rules
     -- Match by name before networkd creates the device and by group
     -- while an obsolete assignment is waiting for retirement.
     uplinkRules
@@ -271,7 +283,7 @@ filterTable topology name draining retiring policy =
       [ dir ++ "group " ++ ownedGroup ++ " ct state established,related " ++ condition ++ " accept"
       | condition <- ["meta l4proto != udp", "ct direction reply"]
       ]
-    perLink l = input topology l ++ fromPeer l ++ output topology ns l ++ chain ("custom_" ++ show l.table) (lines l.local.output)
+    perLink l = input topology (M.findWithDefault [] l.there closing) l ++ fromPeer l ++ output topology ns l ++ chain ("custom_" ++ show l.table) (lines l.local.output)
 
 data UdpBinding = UdpBinding
   { source :: String,
@@ -414,31 +426,29 @@ outbound topology name policy =
     links = connections topology name
 
 ingressTable :: Topology -> Name -> Table
-ingressTable topology name =
-  Table "inet" natName $
-    hook
-      "nat"
-      "prerouting"
-      "dstnat"
-      [ unwords
-          [ nic,
-            "fib daddr type local",
-            addr,
-            src,
-            port p.listener.proto p.listener.port,
-            "dnat",
-            af f,
-            "to",
-            target peer p
-          ]
-      | l <- links,
-        (_, peer) <- addresses topology l,
-        let f = family peer,
-        p <- l.remote.publish,
-        src <- allowSource f p,
-        nic <- devices ns "iif" p.interface,
-        let addr = maybe ("meta nfproto " ++ if f == V4 then "ipv4" else "ipv6") (match "daddr") p.address
+ingressTable topology name = Table "inet" natName (hook "nat" "prerouting" "dstnat" (ingress topology name deferred))
+
+ingress :: Topology -> Name -> (End -> [Publication]) -> [String]
+ingress topology name published =
+  [ unwords
+      [ nic,
+        "fib daddr type local",
+        addr,
+        src,
+        port p.listener.proto p.listener.port,
+        "dnat",
+        af f,
+        "to",
+        target peer p
       ]
+  | l <- links,
+    (_, peer) <- addresses topology l,
+    let f = family peer,
+    p <- published l.remote,
+    src <- allowSource f p,
+    nic <- devices ns "iif" p.interface,
+    let addr = maybe ("meta nfproto " ++ if f == V4 then "ipv4" else "ipv6") (match "daddr") p.address
+  ]
   where
     ns = topology M.! name
     links = connections topology name
@@ -479,7 +489,7 @@ ruleset t =
 check :: FilePath -> Config -> IO ()
 check preload cfg =
   forM_ (M.toList cfg.namespaces) $ \(name, ns) -> do
-    let rules = concatMap ruleset (filterTable cfg.namespaces name [] [] (publications cfg.namespaces name) : ingressTable cfg.namespaces name : ns.tables)
+    let rules = concatMap ruleset (filterTable cfg.namespaces name [] [] M.empty (publications cfg.namespaces name) : ingressTable cfg.namespaces name : ns.tables)
     (code, _, err) <- tryChild "env" ["LD_PRELOAD=" ++ preload, "nft", "--check", "--file", "-"] rules
     unless (code == ExitSuccess) $ fail (name.label ++ ": " ++ err)
 
@@ -520,11 +530,11 @@ apply owner ns tables keep = do
     _ <- feed ns ["nft", "--file", "-"] (concatMap dropTable remove ++ concatMap ruleset changed)
     forM_ changed $ \t -> snapshot ns (ident t) >>= state (key t)
 
-prepare :: [Topology] -> Topology -> [Link] -> Name -> DatagramPolicy -> DatagramPolicy -> IO Guarded
-prepare previous ns draining name before after = do
+prepare :: [Topology] -> Topology -> [Link] -> Name -> DatagramPolicy -> DatagramPolicy -> Closing -> IO Guarded
+prepare previous ns draining name before after closing = do
   let space = ns M.! name
       retiring = nub [d.nic | old <- previous, Just prior <- [M.lookup name old], prior.path == space.path, d <- prior.netdevs, d.nic `notElem` concat (maybeToList space.uplinks)]
-      rules = filterTable ns name draining retiring
+      rules = filterTable ns name draining retiring closing
       changed = before.bindings /= after.bindings || before.reserved /= after.reserved
   apply name space (rules before : space.tables) [("inet", natName)]
   pure (Guarded name (if changed then Just (rules after) else Nothing))

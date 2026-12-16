@@ -9,15 +9,6 @@
   units = import ./units.nix {inherit config lib;};
   ssh = config.services.openssh;
   inherit (import ./ports.nix {inherit lib;}) publish;
-  sshPorts =
-    if ssh.listenAddresses == []
-    then ssh.ports
-    else
-      lib.unique (lib.concatMap (a:
-        if a.port == null
-        then ssh.ports
-        else [a.port])
-      ssh.listenAddresses);
   # The table files that changed are replaced together. Leave other tables
   # alone, in particular the live expiry sets of IPsec singleton gateways.
   tables = pkgs.linkFarm "idr-physical-firewall" (lib.mapAttrsToList (name: body: {
@@ -95,7 +86,7 @@ in {
           ip protocol icmp accept
           ${units.uplinkRules "iif" "udp sport 67 udp dport 68 accept"}
           ${units.uplinkRules "iif" "udp sport 547 udp dport 546 accept"}
-          ${lib.optionalString (ssh.enable && ssh.openFirewall && sshPorts != []) (units.uplinkRules "iif" "tcp dport { ${lib.concatMapStringsSep ", " toString sshPorts} } accept")}
+          ${lib.optionalString (ssh.enable && ssh.startWhenNeeded && ssh.openFirewall && cfg.ssh.ports != []) (units.uplinkRules "iif" "tcp dport { ${lib.concatMapStringsSep ", " toString cfg.ssh.ports} } accept")}
           ${cfg.extraInputRules}
         }
         # Only a packet admitted by the network daemon's earlier chains

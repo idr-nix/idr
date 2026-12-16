@@ -53,6 +53,7 @@ in
       containers
       crypton
       crypton-x509
+      dbus
       directory
       filepath
       effectful

@@ -5,6 +5,7 @@
   ...
 }: let
   physical = import ../preset/network/units.nix {inherit config lib;};
+  hardening = import ../systemd/hardening.nix lib;
   # Enter only the network namespace: netd must pin workloads in the host mount namespace.
   enter = lib.optionalString physical.enabled "${pkgs.util-linux}/bin/nsenter --net=${physical.path} -- ";
   cfg = config.idr.mesh;
@@ -44,11 +45,10 @@ in {
       stopIfChanged = false;
       # Port retries recognize the kernel's address-in-use error message.
       environment.LC_ALL = "C";
-      serviceConfig = {
+      serviceConfig = hardening.namespaceManager {
         ExecStart = "${enter}${meshExe} netd ${toString (cfg.portRange.from + 1)} ${toString cfg.portRange.to}";
         # CAP_CHOWN gives workloads' shared directories the agent's group.
         CapabilityBoundingSet = ["CAP_CHOWN" "CAP_NET_ADMIN" "CAP_NET_BIND_SERVICE" "CAP_SYS_ADMIN" "CAP_DAC_OVERRIDE" "CAP_DAC_READ_SEARCH"];
-        NoNewPrivileges = true;
         UMask = "0077";
         # SIGTERM reaches netd alone, which finishes its requests, including their
         # ip, nsenter and wg children, before it exits.

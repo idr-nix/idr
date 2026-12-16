@@ -7,6 +7,7 @@
   ...
 }: let
   inherit (plan) gateway collectorNamespace pullLegs;
+  hardening = import ../systemd/hardening.nix lib;
   namespaceUnit = config.idr.telemetry.namespaces.${collectorNamespace}.unit;
   runtime = "/run/${gateway}";
   type = name: {"@type" = "type.googleapis.com/envoy.${name}";};
@@ -200,9 +201,8 @@ in {
       partOf = [namespaceUnit];
       unitConfig.ConditionPathExists = collectorNamespace;
       reloadTriggers = [generation];
-      serviceConfig = {
+      serviceConfig = hardening.service {
         Type = "exec";
-        DynamicUser = true;
         SupplementaryGroups = ["idr-telemetry-pulls"];
         RuntimeDirectory = gateway;
         RuntimeDirectoryMode = "0700";
@@ -212,20 +212,9 @@ in {
         ExecStart = "${lib.getExe' pkgs.envoy-bin "envoy"} --disable-hot-restart --concurrency 1 --drain-time-s 1 -c ${bootstrap}";
         Restart = "always";
         RestartSec = "2s";
-        CapabilityBoundingSet = ["CAP_NET_BIND_SERVICE"];
         AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
         IPAddressDeny = "any";
         IPAddressAllow = "localhost";
-        RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_UNIX"];
-        NoNewPrivileges = true;
-        ProtectHome = true;
-        PrivateDevices = true;
-        ProtectKernelTunables = true;
-        ProtectKernelModules = true;
-        ProtectControlGroups = true;
-        RestrictNamespaces = true;
-        RestrictRealtime = true;
-        LockPersonality = true;
       };
     };
   };

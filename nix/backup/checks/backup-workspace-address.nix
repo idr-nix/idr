@@ -49,7 +49,7 @@ top: {lib, ...}: {
       testScript = ''
         start_all()
         source.wait_for_unit("idr-backup-access.service")
-        source.wait_for_unit("sshd.socket")
+        source.wait_for_unit("sshd.service")
         server.wait_for_unit("idr-backup-prepare.service")
         server.wait_until_succeeds("ip netns exec physical ping -6 -c 1 -W 1 ${sourceAddress}")
 

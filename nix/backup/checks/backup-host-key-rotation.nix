@@ -55,7 +55,7 @@ top: {lib, ...}: {
       testScript = ''
         start_all()
         source.wait_for_unit("idr-backup-access.service")
-        source.wait_for_unit("sshd.socket")
+        source.wait_for_unit("sshd.service")
         server.wait_for_unit("idr-backup-prepare.service")
         source_system = source.succeed("readlink -f /run/current-system").strip()
         server_system = server.succeed("readlink -f /run/current-system").strip()
@@ -66,13 +66,16 @@ top: {lib, ...}: {
             server.succeed("systemctl start " + unit, timeout=300)
             server.succeed("zfs list " + dataset + "@test-initial")
 
-        with subtest("source key rotation requires deploying its updated metadata to the backup server"):
+        def switch_source(generation):
             # A deployment fails when a user's service manager stops under it,
             # as the backup user's does shortly after its last session.
             source.wait_until_fails("loginctl show-user idr-backup", timeout=60)
-            source.succeed(source_system + "/specialisation/source-key/bin/switch-to-configuration test", timeout=180)
-            source.wait_for_unit("sshd.socket")
+            source.succeed(f"{source_system}/specialisation/{generation}/bin/switch-to-configuration test", timeout=180)
+            source.wait_for_unit("sshd.service")
             source.wait_for_unit("test-payload.service")
+
+        with subtest("source key rotation requires deploying its updated metadata to the backup server"):
+            switch_source("source-key")
             server.fail("systemctl start " + unit, timeout=120)
             assert "Host key verification failed" in server.succeed("journalctl -u " + unit + " -I --no-pager")
             server.succeed(server_system + "/specialisation/source-metadata/bin/switch-to-configuration test", timeout=180)
@@ -83,9 +86,7 @@ top: {lib, ...}: {
             server.succeed(server_system + "/specialisation/backup-key/bin/switch-to-configuration test", timeout=180)
             server.fail("systemctl start " + unit, timeout=120)
             assert "Permission denied (publickey)" in server.succeed("journalctl -u " + unit + " -I --no-pager")
-            source.succeed(source_system + "/specialisation/team-key/bin/switch-to-configuration test", timeout=180)
-            source.wait_for_unit("sshd.socket")
-            source.wait_for_unit("test-payload.service")
+            switch_source("team-key")
             server.succeed("systemctl start " + unit, timeout=300)
             server.succeed("zfs list " + dataset + "@team-key-updated")
 

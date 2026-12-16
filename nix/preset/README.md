@@ -14,16 +14,27 @@ preset. It also sets `idr.preset.base.defaultSopsFile` to the machine's
 `secrets.enc.json`.
 
 The defaults include systemd-networkd with DHCP, nftables, key-based SSH access,
-declarative users, Fail2ban, ZFS scrubbing, and Podman. The initrd configures
+declarative users, ZFS scrubbing, and Podman. The initrd configures
 the uplink in the root namespace for SSH disk unlock on port `2222`. After
-unlock, the uplink and management SSH socket use the `physical` namespace.
-SSH sessions run in root. Use
-[`idr.network.namespaces.root.links.physical`](../network/README.md#route-traffic)
+unlock, IDR forwards the SSH ports from `physical` to OpenSSH in root,
+preserving client addresses. Management access does not wait for application
+gateways. OpenSSH allows 30 seconds to authenticate and 10 unauthenticated
+connections per source IP (`services.openssh.settings.LoginGraceTime` and
+`PerSourceMaxStartups`). Authenticated sessions run in root.
+
+Set `services.openssh.startWhenNeeded = true` to listen directly in
+`physical`, for example if the link from root uses asymmetric routing.
+IDR also uses socket activation for explicit `services.openssh.listenAddresses`,
+`openFirewall = false`, an enabled Fail2ban SSH jail or disabled nftables.
+In that mode `systemd.sockets.sshd.socketConfig.MaxConnectionsPerSource`
+limits each source to 10 connections including authenticated ones.
+
+Use [`idr.network.namespaces.root.links.physical`](../network/README.md#route-traffic)
 to route traffic or publish gateway ports from root.
 Root SSH access is controlled through the [team configuration](../../docs/team-input.md#ssh-access).
 A [telemetry collector](../telemetry/README.md) receives these journals:
 
-- SSH and Fail2ban, as the source `ssh`.
+- SSH, as the source `ssh`.
 - networkd, resolved, the WPA supplicant and the units that configure
   `physical`, as the source `network`.
 

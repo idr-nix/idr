@@ -102,6 +102,7 @@ executable idr-mesh
     , containers
     , crypton               >=1.1
     , crypton-x509
+    , dbus
     , directory
     , effectful
     , effectful-core

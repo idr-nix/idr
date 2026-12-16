@@ -15,6 +15,7 @@ top: {
   ...
 }: let
   inherit (lib) mkOption types;
+  hardening = import ../systemd/hardening.nix lib;
   secretType = top.idr-lib.types.secret;
   common = import ./options.nix {inherit lib;};
   cfg = config.idr.ceph;
@@ -2237,13 +2238,17 @@ in {
           requires = ["idr-mesh-netns@${unit}.service"];
           after = ["idr-mesh-netns@${unit}.service" "${unit}.service"];
           partOf = ["${unit}.service"];
-          serviceConfig = {
+          serviceConfig = hardening.network {
+            DynamicUser = false;
+            CapabilityBoundingSet = ["CAP_DAC_OVERRIDE"];
+            # Proposals are renamed from drafts into shared on the same mount.
+            ReadWritePaths = ["/var/lib/idr-mesh"];
+            SystemCallFilter = ["@system-service"];
             ExecStart = "${node} roll ${directory}/node.json";
             ExecStopPost = "${node} stop-roll ${directory}/node.json";
             StateDirectory = rollState;
             StateDirectoryMode = "0700";
             NetworkNamespacePath = "/run/idr-mesh-netns/${unit}/namespace";
-            RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
             Restart = "always";
             RestartSec = 5;
           };

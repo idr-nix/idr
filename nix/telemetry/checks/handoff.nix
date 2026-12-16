@@ -154,8 +154,6 @@ top: {lib, ...}: {
         };
       in
         assert boot;
-        # And root's leg of the source network.
-        assert lib.length values.sockets == 10;
           meshFixture.script
           + ''
             telemetry = json.load(open("${nodePkgs.writeText "telemetry-handoff.json" (builtins.toJSON values)}"))
@@ -208,6 +206,12 @@ top: {lib, ...}: {
             alpha.start()
 
             with subtest("the legs start at boot, without an ordering cycle"):
+                # Check the fixture's sockets independently of other sources
+                # the machine enables, such as network reconciliation traces.
+                for source in ("shop", "plain"):
+                    assert len(sockets(source)) == 3
+                for source in ("trusted", "untrusted", "mismatch", "network"):
+                    assert len(sockets(source)) == 1
                 for unit in ["telemetry-collector", "idr-telemetry-scrape", "shop", "plain"]:
                     alpha.wait_for_unit(f"{unit}.service")
                 for socket in sockets():

@@ -7,6 +7,15 @@
 }: let
   cfg = config.idr.network.physical;
   units = import ./units.nix {inherit config lib;};
+  hardening = import ../../systemd/hardening.nix lib;
+  # systemd's own network daemons run as their static upstream users.
+  networkDaemon = serviceConfig:
+    hardening.network ({
+        DynamicUser = false;
+        UMask = "0022";
+        SystemCallFilter = ["@system-service"];
+      }
+      // serviceConfig);
   # Assign virtual links used as uplink layers to the same manager as
   # their lower interfaces. Unattached host bridges and tunnels stay in root.
   networkd = config.systemd.network;
@@ -23,6 +32,7 @@
     cfg.netdevs.${name} or default)
   networkd.netdevs;
   moved = lib.filterAttrs (_: location: location != "root") placement;
+  needsTun = lib.any (name: lib.elem networkd.netdevs.${name}.netdevConfig.Kind ["tun" "tap"]) (lib.attrNames moved);
   files = lib.filterAttrs (name: _: lib.hasSuffix ".network" name || (moved ? ${lib.removeSuffix ".netdev" name} && lib.hasSuffix ".netdev" name)) networkd.units;
   networkDirectory = pkgs.linkFarm "idr-physical-networks" (lib.mapAttrsToList (name: unit: {
       inherit name;
@@ -49,7 +59,6 @@
   };
   ip = lib.getExe' pkgs.iproute2 "ip";
   firewallUnit = "idr-physical-firewall.service";
-  ssh = config.services.openssh;
   wireless = config.networking.wireless;
   autoSupplicant = wireless.enable && wireless.interfaces == [] && wireless.autoDetectInterfaces;
   moveUplink = pkgs.writeShellScript "idr-physical-uplink" ''
@@ -111,7 +120,7 @@
     done
   '';
 in {
-  imports = [./exporters.nix ./firewall.nix];
+  imports = [./exporters.nix ./firewall.nix ./ssh.nix];
   options.idr.network.physical = {
     enable = lib.mkOption {
       type = lib.types.bool;
@@ -201,6 +210,7 @@ in {
         in
           lib.optional (modules ? ${kind}) modules.${kind}) (lib.attrNames moved)));
       systemd.network.enable = true;
+      boot.kernelModules = lib.optional needsTun "tun";
       networking.useNetworkd = true;
       systemd.network.networks."00-idr-physical-links" = unmanaged;
       systemd.services.idr-physical-netns = {
@@ -280,7 +290,7 @@ in {
         after = ["idr-physical-networkd.service"];
         # Keep the physical resolver off the host's system bus.
         environment.DBUS_SYSTEM_BUS_ADDRESS = "unix:path=/run/systemd/resolve/bus";
-        serviceConfig = {
+        serviceConfig = networkDaemon {
           Type = "notify-reload";
           User = "systemd-resolve";
           ExecStart = "${config.systemd.package}/lib/systemd/systemd-resolved";
@@ -309,7 +319,7 @@ in {
         reloadTriggers = [networkDirectory];
         restartTriggers = [netdevDirectory];
         environment.DBUS_SYSTEM_BUS_ADDRESS = "unix:path=/run/systemd/netif/bus";
-        serviceConfig = {
+        serviceConfig = networkDaemon {
           Type = "notify-reload";
           ExecStart = "${config.systemd.package}/lib/systemd/systemd-networkd";
           ExecStartPre = "+${syncNetworks}";
@@ -320,16 +330,16 @@ in {
           User = "systemd-network";
           RuntimeDirectory = "idr-physical/netif";
           RuntimeDirectoryPreserve = "yes";
-          BindPaths = ["/run/idr-physical/netif:/run/systemd/netif"];
+          BindPaths = ["/run/idr-physical/netif:/run/systemd/netif"] ++ lib.optional needsTun "/dev/net/tun";
+          DeviceAllow = lib.optional needsTun "/dev/net/tun rw";
           BindReadOnlyPaths = ["/run/idr-physical/network:/etc/systemd/network"];
           ReadOnlyPaths = ["/sys"];
           AmbientCapabilities = ["CAP_NET_ADMIN" "CAP_NET_RAW" "CAP_NET_BIND_SERVICE" "CAP_NET_BROADCAST"];
+          # networkd configures per-link sysctls and uses packet sockets for DHCP.
+          ProtectKernelTunables = false;
+          RestrictAddressFamilies = ["AF_UNIX" "AF_NETLINK" "AF_INET" "AF_INET6" "AF_PACKET"];
         };
       };
-
-      systemd.services.fail2ban = lib.mkIf config.services.fail2ban.enable (units.service {});
-      services.openssh.startWhenNeeded = lib.mkIf ssh.enable true;
-      systemd.sockets.sshd = lib.mkIf ssh.enable (units.socket {socketConfig.FreeBind = true;});
     })
     (lib.optionalAttrs (options ? idr.telemetry) (let
       networkUnits =
@@ -344,16 +354,11 @@ in {
         ++ lib.optionals cfg.enable (["idr-physical-netns.service" "idr-physical-uplink@.service" "idr-physical-networkd.service"]
           ++ lib.optional cfg.liveMigration "idr-physical-live-migration.service"
           ++ lib.optional config.services.resolved.enable "idr-physical-resolved.service");
-      sshUnits =
-        # sshd.service runs the daemon without socket activation: outside physical and in the initrd.
-        lib.optionals ssh.enable ["sshd.service" "sshd.socket" "sshd@.service" "sshd-keygen.service"]
-        ++ lib.optional config.services.fail2ban.enable "fail2ban.service";
     in {
       idr.telemetry = {
         # Not private: the units of many sources run in it.
         namespaces = lib.mkIf cfg.enable {${units.path}.unit = "idr-physical-netns.service";};
         sources.network = lib.mkIf (networkUnits != []) {units = networkUnits;};
-        sources.ssh = lib.mkIf (sshUnits != []) {units = sshUnits;};
       };
     }))
   ];

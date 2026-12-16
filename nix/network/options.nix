@@ -33,6 +33,12 @@
         interface = optional interface "Receiving interface in the publishing namespace.";
         address = optional types.nonEmptyStr "Destination address in the publishing namespace, by default all local addresses.";
         targetPort = optional types.port "Port on the receiver for a single published port. Defaults to the original destination port.";
+        early = mkOption {
+          type = types.bool;
+          default = false;
+          internal = true;
+          description = "Install this management TCP publication during network preparation.";
+        };
       };
   };
   route = types.submodule {

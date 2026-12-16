@@ -119,7 +119,6 @@
           boot.loader.timeout = 0;
           hardware.enableRedistributableFirmware = false;
           virtualisation.podman.enable = false;
-          services.fail2ban.enable = false;
           services.journald.settings.Journal.ForwardToConsole = lib.mkIf management true;
           services.openssh.enable = lib.mkIf offlineDeployment (lib.mkForce false);
           system.activationScripts.recordManagementGeneration = lib.mkIf management ''

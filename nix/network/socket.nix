@@ -15,6 +15,7 @@
   command ? "${config.systemd.package}/lib/systemd/systemd-socket-proxyd ${destination}",
   udp ? false,
 }: let
+  hardening = import ../systemd/hardening.nix lib;
   place = path: lib.optionalAttrs (path != null) {NetworkNamespacePath = path;};
 in {
   socket = lib.recursiveUpdate lifetime {
@@ -41,35 +42,16 @@ in {
     # Retain the socket when the forwarding process changes.
     stopIfChanged = false;
     unitConfig.StartLimitIntervalSec = 0;
-    serviceConfig =
-      place to
+    serviceConfig = hardening.service (place to
       // {
         Type =
           if udp
           then "exec"
           else "notify";
         ExecStart = command;
-        DynamicUser = true;
-        CapabilityBoundingSet = "";
-        NoNewPrivileges = true;
-        RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_UNIX"];
-        UMask = "0077";
-        PrivateDevices = true;
-        ProtectClock = true;
-        ProtectControlGroups = true;
-        ProtectHome = true;
-        ProtectHostname = true;
-        ProtectKernelLogs = true;
-        ProtectKernelModules = true;
-        ProtectKernelTunables = true;
-        ProtectProc = "invisible";
+        PrivateUsers = true;
         ProcSubset = "pid";
-        LockPersonality = true;
-        MemoryDenyWriteExecute = true;
-        RestrictNamespaces = true;
-        RestrictRealtime = true;
-        SystemCallArchitectures = "native";
       }
-      // serviceConfig;
+      // serviceConfig);
   };
 }

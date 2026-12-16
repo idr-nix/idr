@@ -7,6 +7,7 @@ top: {
   ...
 }: let
   physical = import ../preset/network/units.nix {inherit config lib;};
+  hardening = import ../systemd/hardening.nix lib;
   cfg = config.idr.etcd;
   proxies = lib.filterAttrs (_: proxy: proxy.enable) cfg.proxy;
   address = name: top.idr-lib.mkLocalIPv6 "idr-etcd-proxy-${name}";
@@ -68,7 +69,7 @@ in {
               # directories.
               SSL_CERT_DIR = "/var/empty";
             };
-            serviceConfig = {
+            serviceConfig = hardening.network {
               Type = "notify";
               ExecStartPre =
                 if proxy.caCert != null
@@ -77,9 +78,7 @@ in {
                 else "+${lib.getExe' pkgs.coreutils "rm"} --recursive --force ${trustState name}";
               Restart = "on-failure";
               RestartSec = "5s";
-              DynamicUser = true;
               AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
-              CapabilityBoundingSet = ["CAP_NET_BIND_SERVICE"];
               ExecStart = lib.escapeShellArgs ([
                   "${proxy.package}/bin/etcd"
                   "grpc-proxy"
@@ -110,8 +109,8 @@ in {
               description = "Connect host clients to the local etcd proxy ${name}";
               requires = ["idr-etcd-proxy-${name}.service"];
               after = ["idr-etcd-proxy-${name}.service"];
-              serviceConfig = {
-                DynamicUser = true;
+              serviceConfig = hardening.network {
+                PrivateUsers = true;
                 ExecStart = "${config.systemd.package}/lib/systemd/systemd-socket-proxyd ${name}.etcd.internal:${port}";
               };
             }))

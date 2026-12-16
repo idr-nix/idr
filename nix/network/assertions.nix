@@ -69,25 +69,9 @@
     lib.all separate (lib.attrValues (lib.groupBy (r: r.rank) routes));
   publications = name: lib.concatMap (s: s.links.${name}.publish or []) (lib.attrValues spaces);
   declared = lib.attrNames cfg.providers;
-  ssh = config.services.openssh;
+  inherit (cfg.physical) ssh;
   usableName = name: !(lib.elem name ["." ".." "lo"]) && builtins.match "idr[-pvn].*" name == null;
-  reserved =
-    cfg.physical.reservedPorts
-    ++ cfg.reservedPorts
-    ++ lib.optionals ssh.enable
-    (map (port: {
-        inherit port;
-        proto = "tcp";
-      }) (
-        if ssh.listenAddresses == []
-        then ssh.ports
-        else
-          lib.concatMap (a:
-            if a.port == null
-            then ssh.ports
-            else [a.port])
-          ssh.listenAddresses
-      ));
+  reserved = cfg.physical.reservedPorts ++ cfg.reservedPorts;
   v4 = lib.splitString "/" cfg.addressing.ipv4Prefix;
   v6 = lib.network.ipv6.fromString cfg.addressing.ipv6Prefix;
 in
@@ -119,6 +103,18 @@ in
     {
       assertion = lib.all (e: !lib.any (overlap e) reserved) (publications uplink);
       message = "A published port would intercept a listener reserved on the uplink.";
+    }
+    {
+      assertion =
+        !ssh.routed
+        || lib.all (port:
+          lib.any (p: p.early && p.proto == "tcp" && p.port == port) (connected.root.physical.publish or []))
+        ssh.ports;
+      message = "Keep the automatic SSH publications when overriding root.links.physical.publish, or set services.openssh.startWhenNeeded.";
+    }
+    {
+      assertion = !ssh.routed || (connected.root.physical.symmetric or true);
+      message = "Routed SSH needs a return path. Keep root.links.physical.symmetric enabled or use services.openssh.startWhenNeeded to listen in physical.";
     }
   ]
   ++ checks selected (name: n: let

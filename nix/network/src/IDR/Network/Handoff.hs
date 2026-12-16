@@ -1,10 +1,10 @@
 -- DNAT changes affect only new connections. Forget stale UDP mappings
 -- after the switch. Retain a withdrawn TCP return path while it drains.
-module IDR.Network.Handoff (checkReceiverAddresses, previousPublications, draining, prune, releaseLinks, releaseConflicts, releaseFor, retire) where
+module IDR.Network.Handoff (checkReceiverAddresses, previousPublications, draining, prune, withdraw, releaseLinks, releaseConflicts, releaseFor, retire) where
 
-import Control.Monad (forM, forM_, unless, when)
+import Control.Monad (forM, forM_, unless, void, when)
 import Data.IP (IP (..), isMatchedTo)
-import Data.List (find, isInfixOf, nub, stripPrefix, (\\))
+import Data.List (find, nub, stripPrefix, (\\))
 import Data.Map.Strict qualified as M
 import Data.Maybe (catMaybes, listToMaybe, mapMaybe)
 import IDR.Common.NetworkNamespace qualified as Pin
@@ -16,7 +16,6 @@ import IDR.Network.Link qualified as Link
 import IDR.Network.Netlink (inspect)
 import IDR.Network.Routing qualified as Routing
 import MAlonzo.Code.IDR.Network.Foreign qualified as Proof
-import System.Exit (ExitCode (..))
 import Text.Read (readMaybe)
 
 selector :: String -> [String]
@@ -25,10 +24,21 @@ selector address = ["-f", if ':' `elem` address then "ipv6" else "ipv4"]
 flows :: Namespace -> [String] -> IO [String]
 flows ns args = lines <$> feed ns ("conntrack" : "-L" : args) ""
 
-erase :: Namespace -> [String] -> IO ()
-erase ns args = do
-  (code, _, err) <- attempt ns ("conntrack" : "-D" : args) ""
-  unless (code == ExitSuccess || (code == ExitFailure 1 && "0 flow entries" `isInfixOf` err)) (fail err)
+-- A changed port range can carry many calls. Submit the selectors together
+-- so the last call doesn't wait for a process per connection. Batch deletes
+-- also tolerate a connection expiring between the dump and the delete.
+erase :: Namespace -> [String] -> [[String]] -> IO ()
+erase _ _ [] = pure ()
+erase ns filters rows =
+  void $ feed ns ["conntrack", "-R", "-"] (unlines [unwords ("-D" : filters ++ fields) | fields <- rows])
+
+udpTuples :: Namespace -> [String] -> IO [(String, (IP, IP, Int))]
+udpTuples ns filters = flows ns filters >>= mapM (\row -> (row,) <$> originalTuple row)
+
+exact :: String -> (IP, IP, Int) -> IO [String]
+exact row (src, dst, port) = do
+  srcPort <- maybe (fail "Missing UDP source port") pure (tupleField "sport=" row :: Maybe Int)
+  pure ["--orig-src", show src, "--orig-dst", show dst, "--orig-port-src", show srcPort, "--orig-port-dst", show port]
 
 -- conntrack prints the original tuple before the reply tuple.
 ports :: Bool -> String -> Maybe Int
@@ -63,15 +73,13 @@ prune ns (Just previous) current = do
           && (restricted address p previous || not (any (\b -> b.source == address && owns p b) previous.bindings))
   forM_ (nub (map (.source) (mappings previous))) $ \a -> when (by a previous /= by a current) $ do
     let dnat = selector a ++ ["-p", "udp", "--reply-src", a, "--dst-nat"]
-    incoming <- flows ns dnat
-    tuples <- forM incoming $ \row -> (row,) <$> originalTuple row
-    let changed = [(row, dst, port) | (row, tuple@(_, dst, port)) <- tuples, stale a tuple]
+    tuples <- udpTuples ns dnat
+    let changed = filter (stale a . snd) tuples
         retained port = any (owns port) (by a current)
-    -- One command per port when the whole port moves. Shared ports
-    -- need tuple selectors to preserve the other publications.
-    forM_ (nub [port | (_, _, port) <- changed, not (retained port)]) $ \port ->
-      erase ns (dnat ++ ["--orig-port-dst", show port])
-    forM_ changed $ \(row, dst, port) -> when (retained port) (eraseTuple ns dnat row dst port)
+        moved = nub [port | (_, (_, _, port)) <- changed, not (retained port)]
+    -- Shared ports need exact selectors to preserve other publications.
+    shared <- sequence [exact row t | (row, t@(_, _, port)) <- changed, retained port]
+    erase ns dnat ([["--orig-port-dst", show port] | port <- moved] ++ shared)
   -- A peer can keep other masqueraded routes while one destination
   -- changes. Compare the first matching rule, in firewall order.
   forM_ (nub (previous.clients ++ current.clients)) $ \a -> do
@@ -80,29 +88,54 @@ prune ns (Just previous) current = do
         snat = udp ++ ["--src-nat"]
         legacy = previous.selectors == Nothing && elem a previous.clients
     when (rules previous /= rules current || legacy) $ do
-      outgoing <- flows ns (if legacy then snat else udp)
-      forM_ outgoing $ \row -> do
-        (_, dst, port) <- originalTuple row
-        let translation policy = do
-              candidates <- rules policy
-              rule <- find (\r -> contains dst r.destination && all (\(lo, hi) -> lo <= port && port <= hi) r.portRange) candidates
-              rule.translation
-            changed = if legacy then translation current == Nothing else translation previous /= translation current
-        when changed (eraseTuple ns (selector a ++ ["-p", "udp"]) row dst port)
+      outgoing <- udpTuples ns (if legacy then snat else udp)
+      let changed (_, dst, port) =
+            let translation policy = do
+                  candidates <- rules policy
+                  rule <- find (\r -> contains dst r.destination && all (\(lo, hi) -> lo <= port && port <= hi) r.portRange) candidates
+                  rule.translation
+             in if legacy then translation current == Nothing else translation previous /= translation current
+      selected <- mapM (uncurry exact) (filter (changed . snd) outgoing)
+      erase ns (selector a ++ ["-p", "udp"]) selected
     when (elem a previous.clients && elem a current.clients) $ do
       outgoing <- flows ns snat
-      forM_ (filter (reserved a) (nub (mapMaybe (ports True) outgoing))) $ \p ->
-        erase ns (snat ++ ["--reply-port-dst", show p])
       -- A sender active during handoff can still have a temporary port.
       let shifted = [(src, dst) | row <- outgoing, Just src <- [tupleField "sport=" row], Just dst <- [ports True row], src /= dst, restored a src]
-      forM_ (nub shifted) $ \(src, dst) ->
-        erase ns (snat ++ ["--orig-port-src", show src, "--reply-port-dst", show dst])
+          claimed = filter (reserved a) (nub (mapMaybe (ports True) outgoing))
+      erase ns snat $
+        [["--reply-port-dst", show p] | p <- claimed]
+          ++ [["--orig-port-src", show src, "--reply-port-dst", show dst] | (src, dst) <- nub shifted]
 
-eraseTuple :: Namespace -> [String] -> String -> IP -> Int -> IO ()
-eraseTuple ns filters row dst port = do
-  src <- maybe (fail "Missing UDP source address") pure (tupleField "src=" row :: Maybe IP)
-  srcPort <- maybe (fail "Missing UDP source port") pure (tupleField "sport=" row :: Maybe Int)
-  erase ns (filters ++ ["--orig-src", show src, "--orig-dst", show dst, "--orig-port-src", show srcPort, "--orig-port-dst", show port])
+-- The receiver tracks direction independently of the publisher. After DNAT
+-- moves, a gateway can still send over an outbound route. Keep the old
+-- flows working while deleting them, but disallow new ones so only an
+-- outbound packet can establish the new direction.
+withdraw :: Topology -> Topology -> Name -> (Firewall.Closing -> IO a) -> IO ()
+withdraw staged active name close = do
+  let receiver = active M.! name
+      affected =
+        [ (l, us, peer, before, after)
+        | l <- connections staged name,
+          l.local.symmetric,
+          (us, peer) <- addresses staged l,
+          let udp = filter (\p -> p.listener.proto == UDP && permits (family us) p)
+              before = udp l.local.publish
+              after = maybe [] (udp . (.publish)) (M.lookup l.there receiver.links),
+          any (`notElem` after) before
+        ]
+  pending <- forM affected $ \(l, us, peer, before, after) -> do
+    let filters = selector (show us) ++ ["-p", "udp", "--mark", show l.table]
+        withdrawn (src, _, port) =
+          let accepts p = p.target.lower <= port && port <= p.target.upper && (null p.sources || any (contains src) p.sources)
+           in src /= peer && any accepts before && not (any accepts after)
+    incoming <- udpTuples receiver (filters ++ ["--orig-dst", show us])
+    selected <- mapM (uncurry exact) (filter (withdrawn . snd) incoming)
+    pure (l.there, before \\ after, map (filters ++) selected)
+  let closing = M.fromListWith (++) [(peer, ps) | (peer, ps, rows) <- pending, not (null rows)]
+  unless (M.null closing) $ do
+    void (close (M.map nub closing))
+    erase receiver [] (concat [rows | (_, _, rows) <- pending])
+  void (close M.empty)
 
 gone :: Topology -> Link -> Bool
 gone active link = (M.lookup link.here active >>= M.lookup link.there . (.links)) == Nothing

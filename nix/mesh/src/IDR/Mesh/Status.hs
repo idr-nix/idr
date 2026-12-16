@@ -37,7 +37,7 @@ import IDR.Mesh.PeerData (InstanceId, ServiceId, instanceIdText, serviceIdText)
 import IDR.Mesh.Peers (snapshotVersion)
 import IDR.Mesh.Probe (Target, unhealthyFile, unhealthyVersion)
 import IDR.Mesh.Sharing (identityDirectory, proposalsDirectory)
-import IDR.Mesh.UnitState (UnitState (..), unitRunning, unitStates)
+import IDR.Mesh.UnitState (ServiceState (..), UnitState (..), serviceStates, unitRunning, unitStates)
 import System.FilePath ((<.>), (</>))
 import System.IO.Error (isDoesNotExistError)
 import UnliftIO.Async (pooledForConcurrentlyN)
@@ -172,9 +172,10 @@ collect = do
   -- Read desired definitions before sampling invocations.
   profiles <- Map.traverseWithKey (\name service -> (,) service <$> readDesired name) services
   units <- unitStates (Map.keys services)
+  counters <- serviceStates (Map.keys services)
   -- Serialize libnftables' process-wide parser while other probes run.
   nft <- newMVar ()
-  states <- pooledForConcurrentlyN 8 (Map.mapWithKey (,) profiles) (uncurry (workload nft now units))
+  states <- pooledForConcurrentlyN 8 (Map.mapWithKey (,) profiles) (uncurry (workload nft now units counters))
   addresses <- readSaved addressesVersion addressesFile
   unhealthy <- fromMaybe Set.empty <$> readSaved unhealthyVersion unhealthyFile
   pure
@@ -184,9 +185,10 @@ collect = do
         workloads = states
       }
 
-workload :: MVar () -> Integer -> Map String UnitState -> String -> (Inventory.Service, Maybe (Maybe Text)) -> IO Workload
-workload nft now units name (declared, rolling) = do
+workload :: MVar () -> Integer -> Map String UnitState -> Map String ServiceState -> String -> (Inventory.Service, Maybe (Maybe Text)) -> IO Workload
+workload nft now units counters name (declared, rolling) = do
   let unit = Map.lookup name units
+      counter = Map.lookup name counters
   status <- readSaved Netd.statusVersion (Netd.statusFile name) :: IO (Maybe Netd.Status)
   registered <- readSaved registeredVersion (registeredDirectory </> name) :: IO (Maybe InstanceId)
   snapshot <- readSaved snapshotVersion (snapshotDirectory </> name <.> "json") :: IO (Maybe Value)
@@ -237,8 +239,8 @@ workload nft now units name (declared, rolling) = do
         checks = Health.checks <$> health,
         roll = result,
         rollout = progress,
-        restarts = unit >>= unitRestarts,
-        reloadFailed = (/= "success") . unitReload <$> (unit <* status),
+        restarts = serviceRestarts <$> counter,
+        reloadFailed = (/= "success") . serviceReload <$> (counter <* status),
         firewallOutdated = Firewall.outdated <$> firewall,
         firewallRefused = Firewall.refused <$> firewall,
         holdouts = ownValues snapshot "holdouts",

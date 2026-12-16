@@ -9,6 +9,7 @@
   ...
 }: let
   physical = import ../preset/network/units.nix {inherit config lib;};
+  hardening = import ../systemd/hardening.nix lib;
   enabled = lib.filterAttrs (_: service: service.rolling.enable) meshServices;
   deferred = lib.filterAttrs (_: service: !service.rolling.wait) enabled;
   # These directives are ignored or handled as reloads by the NixOS service
@@ -189,10 +190,16 @@ in {
           wantedBy = ["multi-user.target"];
           after = ["idr-mesh-turn.socket"];
           stopIfChanged = false;
-          serviceConfig = {
+          # A private mount namespace hides other units' credentials. Without
+          # the running generation the worker requests a needless restart.
+          serviceConfig = hardening.hostMounts {
             ExecStart = "${turn} worker ${name}";
             Restart = "always";
             RestartSec = 2;
+            CapabilityBoundingSet = "CAP_DAC_READ_SEARCH";
+            RestrictAddressFamilies = ["AF_UNIX"];
+            RestrictNamespaces = true;
+            SystemCallFilter = import ../systemd/service-syscalls.nix;
           };
         })
       deferred;

@@ -96,43 +96,7 @@ top: {
         modules = [(serviceOptions parent)];
       });
     };
-  hardening = settings: let
-    ambient = lib.toList (settings.AmbientCapabilities or []);
-  in
-    lib.mapAttrs (_: lib.mkDefault) {
-      DynamicUser = true;
-      NoNewPrivileges = true;
-      RestrictSUIDSGID = true;
-      RemoveIPC = true;
-      PrivateTmp = "disconnected";
-      ProtectSystem = "strict";
-      ProtectHome = true;
-      ProtectClock = true;
-      ProtectHostname = true;
-      ProtectKernelLogs = true;
-      ProtectKernelModules = true;
-      ProtectKernelTunables = true;
-      ProtectControlGroups = "strict";
-      ProtectProc = "invisible";
-      LockPersonality = true;
-      RestrictRealtime = true;
-      UMask = "0077";
-      PrivateDevices = true;
-      DevicePolicy = "closed";
-      RestrictNamespaces = true;
-      SystemCallArchitectures = "native";
-      SystemCallErrorNumber = "EPERM";
-      SystemCallFilter = import ./service-syscalls.nix;
-      RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6"];
-      MemoryDenyWriteExecute = true;
-      PrivateIPC = true;
-      TemporaryFileSystem = ["/dev/shm:rw,nosuid,nodev,noexec,mode=1777"];
-    }
-    // {
-      # Start empty, then add application grants before network confinement
-      # subtracts capabilities. A plain mkDefault would lose to its mkAfter.
-      CapabilityBoundingSet = lib.mkBefore ([""] ++ ambient);
-    };
+  hardening = import ./hardening.nix lib;
   units = name: service: let
     inherit (service.idr) preset slice;
   in
@@ -142,7 +106,7 @@ top: {
         included = preset.units.${helper}.enable or true;
       in {
         serviceConfig = lib.mkMerge [
-          (lib.mkIf (included && preset.enable) (hardening config.serviceConfig))
+          (lib.mkIf (included && preset.enable) (hardening.defaults (config.serviceConfig.AmbientCapabilities or [])))
           (lib.mkIf (included && slice.enable) {Slice = lib.mkDefault "${slice.name}.slice";})
         ];
       };

@@ -7,6 +7,7 @@ top: {
   ...
 }: let
   inherit (lib) mkOption types;
+  hardening = import ../systemd/hardening.nix lib;
   pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
   t = import ./options.nix {inherit lib;};
   cfg = config.idr.ipsecRouting;
@@ -304,7 +305,7 @@ in {
             StopWhenUnneeded = true;
             StartLimitIntervalSec = 0;
           };
-          serviceConfig = {
+          serviceConfig = hardening.network {
             Type = "notify";
             ExecStart = "${helper} run ${profile}";
             ExecStopPost = "${helper} clean ${profile}";
@@ -313,12 +314,10 @@ in {
             NetworkNamespacePath = "/run/idr-mesh-netns/${unit}/namespace";
             RuntimeDirectory = runtime;
             RuntimeDirectoryMode = "0755";
-            CapabilityBoundingSet = ["CAP_NET_ADMIN" "CAP_DAC_READ_SEARCH"];
-            NoNewPrivileges = true;
-            ProtectSystem = "strict";
-            ProtectHome = true;
-            PrivateTmp = true;
-            RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
+            DynamicUser = false;
+            CapabilityBoundingSet = ["CAP_NET_ADMIN"];
+            # Routing sets rp_filter and forwarding on the tunnel interfaces.
+            ReadWritePaths = ["/proc/sys/net/ipv4/conf" "/proc/sys/net/ipv6/conf"];
           };
         };
       };

@@ -7,6 +7,7 @@ top: {
   ...
 }: let
   inherit (lib) mkOption types;
+  hardening = import ../systemd/hardening.nix lib;
   cfg = config.idr.sip.gateway;
   private = cfg.privateAddresses != [];
   publicBindings = lib.optional (!private) (builtins.toJSON config.idr.network.localAddresses);
@@ -1705,18 +1706,15 @@ in {
       requires = ["idr-mesh-netns@${unit}.service"];
       after = ["idr-mesh-netns@${unit}.service"];
       partOf = ["${unit}.service"];
-      serviceConfig = {
+      serviceConfig = hardening.network {
         ExecStart = "${supervisor} switch ${directory} /run/${runtimeDirectory}";
         NetworkNamespacePath = "/run/idr-mesh-netns/${unit}/namespace";
         RuntimeDirectory = "${runtimeDirectory}-switch";
         RuntimeDirectoryMode = "0755";
-        # Changes the namespace's NAT rules, and reads the gateway's request.
+        DynamicUser = false;
+        # The gateway reads the applied generation from this directory.
+        UMask = "0022";
         CapabilityBoundingSet = ["CAP_NET_ADMIN" "CAP_DAC_READ_SEARCH"];
-        NoNewPrivileges = true;
-        ProtectSystem = "strict";
-        ProtectHome = true;
-        PrivateTmp = true;
-        RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
         Restart = "always";
         RestartSec = 2;
       };

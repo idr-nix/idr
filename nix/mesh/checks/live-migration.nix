@@ -54,6 +54,24 @@ top: {lib, ...}: {
           process.argv = ["${pkgs.coreutils}/bin/sleep" "infinity"];
           systemd.service.serviceConfig.DynamicUser = true;
         };
+        specialisation.incomplete.configuration = {
+          services.openssh.ports = [2223];
+          idr.network = {
+            physical.enable = true;
+            activationTimeoutSeconds = 10;
+            namespaces.root.links.physical = rootLink;
+            namespaces.gateway.links.physical.publish = [
+              {
+                proto = "tcp";
+                port = 8888;
+              }
+            ];
+            interfaces.missing = {
+              namespace = "gateway";
+              match.macAddress = "02:00:00:aa:bb:cc";
+            };
+          };
+        };
       };
       testScript =
         meshFixture.script
@@ -82,7 +100,7 @@ top: {lib, ...}: {
           alpha.wait_until_succeeds(request("beta"))
 
           # Start the switch over the uplink it will move. tmux keeps it on
-          # the guest while sshd changes to socket activation in physical.
+          # the guest while the SSH connection's network path changes.
           alpha.succeed("install -m 0600 ${keys.snakeOilEd25519PrivateKey} /tmp/test-key")
           ssh = "ssh -n -i /tmp/test-key -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=accept-new root@192.168.1.2 "
           run_switch = "${pkgs.writers.writeNu "switch-live" ''
@@ -93,7 +111,8 @@ top: {lib, ...}: {
           alpha.succeed(ssh + f"tmux new-session -d -s migration {run_switch}")
           beta.wait_until_succeeds("test -s /run/live-switch-status", timeout=240)
           assert beta.succeed("cat /run/live-switch-status").strip() == "0", beta.succeed("cat /run/live-switch.log")
-          alpha.wait_until_succeeds(ssh + "true")
+          alpha.wait_until_succeeds(ssh + "'test /proc/self/ns/net -ef /proc/1/ns/net'")
+          assert alpha.succeed(ssh + "'echo $SSH_CONNECTION'").split()[0] == "192.168.1.1"
           assert alpha.succeed("curl -fsS --max-time 3 http://192.168.1.2:8081/").strip() == "host"
           migration = invocation("idr-physical-live-migration")
           assert migration
@@ -131,6 +150,11 @@ top: {lib, ...}: {
           alpha.succeed(request("beta"))
           assert invocation("app.service") == workload
           assert invocation("idr-mesh-netns@app.service") == namespace
+          with subtest("a missing gateway cannot block a new management port"):
+              beta.fail("/run/booted-system/specialisation/incomplete/bin/switch-to-configuration test", timeout=120)
+              beta.succeed("idr-network status | grep -F 'gateway/missing'")
+              alpha.succeed(ssh.replace("root@", "-p 2223 root@") + "'test /proc/self/ns/net -ef /proc/1/ns/net'")
+              alpha.fail(ssh + "true")
         '';
     });
   };

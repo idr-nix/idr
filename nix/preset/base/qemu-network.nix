@@ -20,7 +20,8 @@ in {
     boot.initrd.availableKernelModules = ["qemu_fw_cfg" "virtio_pci" "virtio_net"];
 
     systemd.services.idr-qemu-network = services.network;
-    systemd.services."sshd@" = lib.mkIf (config.services.openssh.enable && config.services.openssh.startWhenNeeded) {
+    # Keep the template stable for sessions that outlive socket activation.
+    systemd.services."sshd@" = lib.mkIf config.services.openssh.enable {
       wants = ["idr-qemu-ssh.service"];
       after = ["idr-qemu-ssh.service"];
     };

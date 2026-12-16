@@ -15,7 +15,7 @@ import Data.Aeson.Types (Parser)
 import Data.ByteString.Char8 qualified as BS
 import Data.Char (isAlphaNum, isAscii, isDigit)
 import Data.IP (AddrRange, IP (..), IPv4, IPv6, addr, isMatchedTo, makeAddrRange, mlen)
-import Data.List (nub, sortOn)
+import Data.List (nub, sortOn, (\\))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as M
 import Data.Maybe (isJust, mapMaybe, maybeToList)
@@ -183,24 +183,24 @@ loopback4 :: IP -> Bool
 loopback4 (IPv4 a) = a `isMatchedTo` "127.0.0.0/8"
 loopback4 _ = False
 
+-- The UDP receipt uses the Show representation to recognize unchanged
+-- mappings across deployments. Keep TCP handoff policy out of that identity.
 data Publication = Publication {listener :: Port, sources :: [Prefix], interface :: Maybe Device, address :: Maybe IP, target :: Ports} deriving (Show, Eq)
 
-instance FromJSON Publication where
-  parseJSON v =
-    withObject
-      "publication"
-      ( \o -> do
-          p <- parseJSON v
-          target <- o .:? "targetPort"
-          case target of
-            Just t | p.port.lower /= p.port.upper || t.lower /= t.upper -> fail "A remapped port must be a single port"
-            _ -> pure ()
-          scopes <- o .: "sources"
-          dest <- traverse parseAddress =<< o .:? "address"
-          when (maybe False (\ip -> any ((/= family ip) . family . network) scopes) dest) $ fail "Publication sources and address have different families"
-          Publication p scopes <$> o .:? "interface" <*> pure dest <*> pure (maybe p.port id target)
-      )
-      v
+publicationFrom :: Value -> Parser (Publication, Bool)
+publicationFrom = withObject "publication" $ \o -> do
+  p <- parseJSON (Object o)
+  target <- o .:? "targetPort"
+  case target of
+    Just t | p.port.lower /= p.port.upper || t.lower /= t.upper -> fail "A remapped port must be a single port"
+    _ -> pure ()
+  scopes <- o .: "sources"
+  dest <- traverse parseAddress =<< o .:? "address"
+  when (maybe False (\ip -> any ((/= family ip) . family . network) scopes) dest) $ fail "Publication sources and address have different families"
+  early <- o .:? "early" .!= False
+  when (early && p.proto /= TCP) $ fail "Only TCP publications can precede the UDP handoff"
+  interface <- o .:? "interface"
+  pure (Publication p scopes interface dest (maybe p.port id target), early)
 
 permits :: Family -> Publication -> Bool
 permits f p = all ((== f) . family) p.address && (null p.sources || any ((== f) . family . network) p.sources)
@@ -242,6 +242,7 @@ data End = End
     ipv4 :: Bool,
     inbound :: [Inbound],
     publish :: [Publication],
+    early :: [Publication],
     routes :: [Route],
     natSources :: [NatSource],
     input :: String,
@@ -250,6 +251,10 @@ data End = End
     channel :: Maybe Channel
   }
   deriving (Eq, Show)
+
+-- Publications that wait until their receivers are ready.
+deferred :: End -> [Publication]
+deferred end = end.publish \\ end.early
 
 attachedSources :: End -> Family -> [(Device, [Prefix])]
 attachedSources endpoint f =
@@ -263,12 +268,14 @@ attachedSources endpoint f =
 instance FromJSON End where
   parseJSON = withObject "link" $ \o -> do
     routes <- concat <$> (mapM routesFrom =<< (o .: "routes" :: Parser [Value]))
+    publications <- mapM publicationFrom =<< o .: "publish"
     End
       <$> o .: "device"
       <*> o .: "required"
       <*> o .: "ipv4"
       <*> o .: "inbound"
-      <*> o .: "publish"
+      <*> pure (map fst publications)
+      <*> pure [p | (p, True) <- publications]
       <*> pure (nub routes)
       <*> o .:? "natSources" .!= []
       <*> o .: "input"

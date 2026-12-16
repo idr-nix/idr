@@ -289,6 +289,7 @@
     };
   };
   physical = import ../preset/network/units.nix {inherit config lib;};
+  hardening = import ../systemd/hardening.nix lib;
   resolverUnit = name:
     if name == "physical"
     then "idr-physical-resolved"
@@ -457,22 +458,21 @@ in {
           after = ["idr-network-prepare.service" "systemd-tmpfiles-setup.service"];
           wants = ["idr-network-prepare.service"];
           enable = active != {};
-          wantedBy = lib.optional (active != {}) "multi-user.target";
+          # A changed resolver must start before rolling restarts. Otherwise
+          # systemd waits for all its clients to stop, while each replica
+          # waits for the previous one to be ready again.
+          wantedBy = lib.optionals (active != {}) ["multi-user.target" "sysinit-reactivation.target"];
           reloadTriggers = [corefile];
           unitConfig.StartLimitIntervalSec = 0;
-          serviceConfig = {
+          serviceConfig = hardening.network {
             Type = "exec";
             ExecStart = "${lib.getExe pkgs.coredns} -conf=/etc/idr-network/Corefile";
             ExecReload = lib.mkAfter ["${pkgs.coreutils}/bin/kill -USR1 $MAINPID"];
             Restart = "on-failure";
             RestartSec = "5s";
-            DynamicUser = true;
             NetworkNamespacePath = serverPath;
             InaccessiblePaths = ["/run/nscd"];
-            CapabilityBoundingSet = ["CAP_NET_BIND_SERVICE"];
             AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
-            NoNewPrivileges = true;
-            ProtectHome = true;
           };
         };
       };

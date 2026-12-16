@@ -399,6 +399,7 @@ top: {lib, ...}: {
           ];
           specialisation.restricted.configuration = {
             networking.hosts."192.0.2.77" = ["new-root.test"];
+            idr.network.namespaces.caller.firewall.uplinkInput = ''iifname "client" ip saddr 10.88.0.1 udp dport 9123 accept'';
             idr.network.namespaces.caller.links.storage.proxies = lib.mkForce {};
             idr.network.namespaces.caller.links.worker.proxies.moved = udpProxy;
             idr.network.namespaces.isolated.networkd.netdevs = lib.mkForce {};
@@ -753,11 +754,23 @@ top: {lib, ...}: {
                   machine.succeed("echo probe | " + inside("worker", f"socat -u - UDP4-SENDTO:10.88.0.2:{port}"))
                   machine.succeed(nat_flow(port))
                   machine.succeed(inside("storage", f"conntrack -U -p udp --orig-dst 10.88.0.2 --dport {port} -t 180"))
+              # The client sends first to public port 10082, translated to 9055.
+              incoming = inside("caller", "socat -T2 - UDP4:10.88.0.1:10082,sourceport=9123,shut-none,readbytes=5")
+              assert machine.succeed("echo call | " + incoming).strip() == "call"
+              machine.succeed(inside("worker", "conntrack -U -p udp --orig-src 10.88.0.2 --sport 9123 --dport 9055 -t 180"))
               machine.succeed("/run/booted-system/specialisation/restricted/bin/switch-to-configuration test")
               machine.fail(nat_flow(9053))
               machine.succeed(nat_flow(9123))
               machine.succeed("touch /run/udp-moved")
               machine.wait_until_succeeds("test -e /run/udp-ok", timeout=12)
+              with subtest("a withdrawn UDP listener can still receive replies on an allowed route"):
+                  machine.fail("echo call | " + incoming + " | grep -Fx call")
+                  machine.succeed("systemctl stop mirror",
+                                  "systemd-run --unit=peer ip netns exec idr-caller ${echo} UDP4-RECVFROM:9123 EXEC:${guest.coreutils}/bin/cat")
+                  machine.wait_until_succeeds(inside("caller", "ss -lun | grep :9123"))
+                  outgoing = inside("worker", "socat -T2 - UDP4:10.88.0.2:9123,sourceport=9055,shut-none,readbytes=5")
+                  assert machine.succeed("echo back | " + outgoing).strip() == "back"
+                  machine.succeed("systemctl start mirror")
               assert machine.succeed("systemctl show caller -p MainPID --value") == caller_pid
               machine.succeed("grep -F new-root.test /etc/hosts", lookup("caller", "grep -F new-root.test /etc/hosts"))
               assert machine.succeed(lookup_proxy).split()[0] == proxy

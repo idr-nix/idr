@@ -10,6 +10,7 @@
   ...
 }: let
   physical = import ../preset/network/units.nix {inherit config lib;};
+  hardening = import ../systemd/hardening.nix lib;
   cfg = config.idr.mesh;
   port = toString cfg.portRange.from;
   # Journals and instance IDs. A dynamic user's state lives below /var/lib/private.
@@ -68,7 +69,7 @@ in {
           RequiresMountsFor = private;
           StartLimitIntervalSec = 0;
         };
-        serviceConfig = {
+        serviceConfig = hardening.network {
           Type = "exec";
           ExecStart = utils.escapeSystemdExecArgs (
             [meshExe "agent"]
@@ -80,7 +81,7 @@ in {
           ExecStopPost = "${lib.getExe' pkgs.coreutils "rm"} -rf /run/idr-mesh-agent/registered";
           Restart = "always";
           RestartSec = "5s";
-          DynamicUser = true;
+          PrivateUsers = true;
           SupplementaryGroups = ["idr-mesh"] ++ meshEtcd.groups;
           StateDirectory = state;
           StateDirectoryMode = "0700";
@@ -92,9 +93,6 @@ in {
           # Retained discovery snapshots keep peers usable while etcd is
           # unreachable, also across a stop and start of the agent.
           RuntimeDirectoryPreserve = true;
-          CapabilityBoundingSet = "";
-          ProtectHome = true;
-          UMask = "0077";
         };
       };
     }

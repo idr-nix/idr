@@ -174,7 +174,7 @@ retained = foldr add
             { links = M.insertWith merge l.there endpoint s.links,
               ipv4 = s.ipv4 <|> (if l.local.ipv4 then (old M.! l.here).ipv4 else Nothing)
             }
-        endpoint = l.local {routes = [], inbound = [], input = "", output = "", channel = Nothing}
+        endpoint = l.local {routes = [], inbound = [], early = [], input = "", output = "", channel = Nothing}
         merge previous new = new {publish = nub (new.publish ++ previous.publish), ipv4 = new.ipv4 || previous.ipv4, symmetric = new.symmetric || (previous.symmetric && not (null previous.publish))}
 
 interfaces :: Config -> [Config] -> Faults -> Map Name Firewall.Guarded -> Topology -> [String] -> IO ([String], [Interface])
@@ -277,7 +277,7 @@ reconcile previous notices trigger requested = do
     let outbound = case prior of
           Nothing -> desired {Firewall.bindings = [], Firewall.reserved = []}
           Just old -> old {Firewall.selectors = desired.selectors, Firewall.clients = desired.clients, Firewall.localUDP = desired.localUDP}
-    guarded <- firewall $ prepare guardsFor (map snd existing) name outbound desired
+    guarded <- firewall $ prepare guardsFor (map snd existing) name outbound desired M.empty
     when (prior /= Just outbound) $ do
       Handoff.prune space prior outbound
       state receipt outbound
@@ -320,7 +320,7 @@ reconcile previous notices trigger requested = do
     let ready peer = M.member peer active && not (any (\d -> d.namespace == peer && d.required) absent)
         -- Publications can be declared on the namespace itself, without
         -- identifying which member owns the listening socket.
-        connected l = null l.remote.publish || ((l.here, l.there) `elem` good && ready l.there && l.there `notElem` blockedSpaces)
+        connected l = null (deferred l.remote) || ((l.here, l.there) `elem` good && ready l.there && l.there `notElem` blockedSpaces)
     when (ready name && all connected (connections ns name)) $ void . observe faults (name.label ++ "/publish") $ do
       firewall (Firewall.publish ns g)
       -- Draining TCP links may keep the journal for hours. Apply each
@@ -337,13 +337,13 @@ reconcile previous notices trigger requested = do
   drains <- if commit && not (null stagingPaths) then outstanding else pure existing
   successful <- M.null <$> readIORef faults
   when (commit && successful && null blocked) $ do
-    when (applied /= Just cfg.generation) (state "applied.json" cfg.generation)
     when (guardsFor /= ns) $ pooledForConcurrentlyN_ 8 names $ \name -> void . observe faults (name.label ++ "/finish") $ do
       let live = Firewall.publications ns name
-      _ <- firewall $ prepare ns (map snd drains) name live live
+      Handoff.withdraw guardsFor ns name (firewall . prepare ns (map snd drains) name live live)
       let final = retained ns drains
       Routing.install final name
     finished <- M.null <$> readIORef faults
+    when (finished && applied /= Just cfg.generation) (state "applied.json" cfg.generation)
     let root = Name "root"
         forwards f l = any ((== f) . family . network . (.destination)) l.remote.routes || any (permits f) l.remote.publish || not (null (attachedSources l.local f))
         needed f = any (forwards f) (connections ns root) || any (\(_, l) -> l.there == root && any (permits f) l.local.publish) drains

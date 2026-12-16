@@ -5,6 +5,7 @@
   ...
 }: let
   physical = import ../preset/network/units.nix {inherit config lib;};
+  hardening = import ../systemd/hardening.nix lib;
   cfg = config.idr.mesh;
   port = toString cfg.portRange.from;
   # NixOS replaces the socket when its listen addresses change.
@@ -34,10 +35,11 @@ in {
         requires = ["${socket}.socket"];
         after = ["${socket}.socket"];
         stopIfChanged = false;
-        serviceConfig = {
+        serviceConfig = hardening.service {
           ExecStart = "${meshExe} health";
-          DynamicUser = true;
           PrivateNetwork = true;
+          PrivateUsers = true;
+          RestrictAddressFamilies = ["AF_UNIX"];
           Restart = "on-failure";
           RestartSec = "1s";
         };

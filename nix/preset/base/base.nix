@@ -16,7 +16,6 @@ in {
     ./network.nix
     ./nixos-version.nix
     ./zfs.nix
-    ./fail2ban.nix
     ./dbus.nix
     ./audit.nix
     ./nix.nix

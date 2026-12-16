@@ -23,7 +23,6 @@ top: {
   boot.initrd.network.ssh.enable = false;
   users.allowNoPasswordLogin = true;
   virtualisation.podman.enable = false;
-  services.fail2ban.enable = false;
   idr.preset.base.inputs = {inherit (top) self;};
 
   # The test harness owns the root disk. Disko prepares only this disposable

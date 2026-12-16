@@ -47,8 +47,6 @@
       serviceConfig = {
         IPAddressDeny = "any";
         IPAddressAllow = leg.address;
-        SystemCallErrorNumber = "EPERM";
-        SystemCallFilter = ["@system-service" "~@privileged"];
       };
     };
 in {

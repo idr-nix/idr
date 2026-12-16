@@ -79,6 +79,7 @@ top: {lib, ...}: {
             };
           in {
             rollback.configuration = rollback;
+            firewall.configuration.systemd.services.idr-network-dns.environment.IDR_MESH_TEST_GENERATION = "firewall";
             firewall.configuration.system.services = lib.genAttrs ["rolling" "rolling-2"] (_: {
               idr.mesh.peers."333333333333".inbound = [
                 {
@@ -285,6 +286,8 @@ top: {lib, ...}: {
               alpha.succeed("idr-mesh status | jq -e '.workloads.rolling.rollout.current == false'")
               alpha.succeed("systemctl start rolling-2.service", "systemctl start idr-mesh-roll-worker-rolling.service")
               alpha.wait_until_succeeds(applied, timeout=60)
+              worker = alpha.succeed("systemctl show -p MainPID --value idr-mesh-roll-worker-rolling").strip()
+              alpha.succeed(f"test /proc/{worker}/root/run/credentials/rolling.service/idr-mesh-roll -ef /run/credentials/rolling.service/idr-mesh-roll")
               alpha.wait_until_succeeds("idr-mesh status | jq -e '.workloads.rolling.rollout.current'", timeout=30)
               assert inv(alpha) != before
               alpha.succeed("grep -zFxq ROLLING_TEST_VERSION=A /proc/$(systemctl show -p MainPID --value rolling.service)/environ")
@@ -327,11 +330,13 @@ top: {lib, ...}: {
               beta.succeed("systemctl start rolling.service")
               ignores(beta)
 
-          with subtest("a firewall change lets two local replicas restart by turns"):
+          with subtest("a DNS and firewall change lets two local replicas restart by turns"):
               all_ready()
+              resolver = inv(alpha, "idr-network-dns")
               before = {unit: inv(alpha, unit) for unit in ("rolling", "rolling-2")}
               alpha.succeed("/run/booted-system/specialisation/firewall/bin/switch-to-configuration test")
               all_ready()
+              assert inv(alpha, "idr-network-dns") != resolver
               for unit, previous in before.items():
                   assert inv(alpha, unit) != previous
                   alpha.succeed(inside("nft list ruleset", unit) + " | grep 18080")

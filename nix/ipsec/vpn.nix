@@ -9,6 +9,7 @@ _top: {
   ...
 }: let
   physical = import ../preset/network/units.nix {inherit config lib;};
+  hardening = import ../systemd/hardening.nix lib;
   firewall =
     if physical.enabled
     then "idr-physical-firewall.service"
@@ -130,7 +131,7 @@ _top: {
         ReloadPropagatedFrom = site.credentialTargets;
         StartLimitIntervalSec = 0;
       };
-      serviceConfig = {
+      serviceConfig = hardening.network {
         Type = "exec";
         RuntimeDirectory = "idr-ipsec/${name}";
         RuntimeDirectoryMode = "0700";
@@ -139,13 +140,12 @@ _top: {
         ExecStopPost = "${controller} stop ${profile}";
         Restart = "on-failure";
         RestartSec = "2s";
-        UMask = "0077";
+        DynamicUser = false;
         CapabilityBoundingSet = ["CAP_NET_ADMIN" "CAP_SYS_ADMIN" "CAP_DAC_OVERRIDE"];
-        NoNewPrivileges = true;
-        ProtectHome = true;
-        ProtectSystem = "strict";
+        # ip -n enters the gateway's network namespace and remounts sysfs.
+        RestrictNamespaces = "mnt net";
+        SystemCallFilter = ["@system-service" "@mount"];
         ReadWritePaths = ["/run/idr-ipsec"];
-        RestrictAddressFamilies = ["AF_NETLINK" "AF_UNIX" "AF_INET" "AF_INET6"];
       };
     });
 in {
@@ -251,7 +251,7 @@ in {
             # If charon restarts, the active site controllers reload their own
             # credentials and connections, including responder-only profiles.
             unitConfig.StartLimitIntervalSec = 0;
-            serviceConfig = {
+            serviceConfig = hardening.network {
               RuntimeDirectory = "idr-ipsec";
               RuntimeDirectoryMode = "0700";
               RuntimeDirectoryPreserve = "yes";
@@ -260,12 +260,10 @@ in {
               Type = "notify";
               Restart = "on-failure";
               RestartSec = "1s";
-              UMask = "0077";
+              DynamicUser = false;
               CapabilityBoundingSet = ["CAP_NET_ADMIN" "CAP_NET_BIND_SERVICE" "CAP_NET_RAW"];
-              NoNewPrivileges = true;
-              ProtectHome = true;
-              ProtectSystem = "strict";
-              RestrictAddressFamilies = ["AF_NETLINK" "AF_UNIX" "AF_INET" "AF_INET6"];
+              # Charon sets ownership of its VICI socket and drops startup capabilities.
+              SystemCallFilter = (import ../systemd/service-syscalls.nix) ++ ["@chown" "capset"];
             };
           };
         };

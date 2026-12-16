@@ -319,15 +319,18 @@ top: {lib, ...}: {
           idr.sip.gateway.wss.port = 8443;
           idr.sip.gateway.replicas.psk.exec = "printf %s ${meshFixture.psk}";
         };
-        # A unit of LiveKit's workload, which starts with it.
-        livekitUnit = command: {
+        voiceUnit = {
           wantedBy = lib.mkOverride 900 [];
           serviceConfig = {
             DynamicUser = true;
-            ExecStart = command;
             Restart = "always";
             RestartSec = 2;
           };
+        };
+        livekitUnit = {
+          imports = [voiceUnit];
+          # Both LiveKit processes enumerate interfaces before serving.
+          serviceConfig.RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
         };
       in {
         imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
@@ -486,17 +489,18 @@ top: {lib, ...}: {
                 };
                 process.argv = [(lib.getExe livekit-sip) "--config" livekitSip];
                 systemd.service = {
-                  wantedBy = lib.mkOverride 900 [];
+                  imports = [livekitUnit];
                   wants = ["voice-server.service" "voice-redis.service"];
                   after = ["voice-server.service"];
-                  serviceConfig = {
-                    DynamicUser = true;
-                    Restart = "always";
-                    RestartSec = 2;
-                  };
                 };
-                systemd.services.server = livekitUnit "${lib.getExe' pkgsLinux.livekit "livekit-server"} --config ${livekitServer}";
-                systemd.services.redis = livekitUnit "${lib.getExe' pkgsLinux.valkey "redis-server"} --bind 127.0.0.1 --port 6379 --save '' --appendonly no";
+                systemd.services.server = {
+                  imports = [livekitUnit];
+                  serviceConfig.ExecStart = "${lib.getExe' pkgsLinux.livekit "livekit-server"} --config ${livekitServer}";
+                };
+                systemd.services.redis = {
+                  imports = [voiceUnit];
+                  serviceConfig.ExecStart = "${lib.getExe' pkgsLinux.valkey "redis-server"} --bind 127.0.0.1 --port 6379 --save '' --appendonly no";
+                };
               };
               systemd.services =
                 lib.mapAttrs (name: config: {

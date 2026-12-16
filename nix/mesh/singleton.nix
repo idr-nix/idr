@@ -8,6 +8,7 @@
 }: let
   services = lib.filterAttrs (_: service: service.singleton.enable) meshServices;
   rules = import ./singleton-rules.nix {inherit lib;};
+  hardening = import ../systemd/hardening.nix lib;
   physical = config.idr.network.physical.enable;
   outer = lib.filterAttrs (_: service: service.singleton.outerPeers != []) services;
   hostTables = lib.mapAttrs' (name: service: lib.nameValuePair (rules.hostTable name) (rules.host service.singleton.outerAddresses service.singleton.outerPeers)) outer;
@@ -33,12 +34,13 @@ in {
         "idr-mesh-fence@${name}" = {
           description = "Stop ${name} when its mesh lease expires";
           partOf = ["${target name}.target"];
-          serviceConfig = {
+          serviceConfig = hardening.service {
+            DynamicUser = false;
+            PrivateNetwork = true;
+            RestrictAddressFamilies = ["AF_UNIX"];
             ExecStart = "${setupExe} singleton-monitor ${name}";
             Restart = "on-failure";
             RestartSec = "1s";
-            CapabilityBoundingSet = "";
-            NoNewPrivileges = true;
           };
         };
       })

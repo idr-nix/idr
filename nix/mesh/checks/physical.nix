@@ -1,6 +1,10 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: {
-    checks.mesh-physical = pkgs.testers.runNixOSTest ({meshFixture, ...}: {
+    checks.mesh-physical = pkgs.testers.runNixOSTest ({
+      meshFixture,
+      nodes,
+      ...
+    }: {
       imports = [(lib.modules.importApply ./fixture.nix {inherit top;})];
       name = "mesh-physical";
       nodes.alpha = {
@@ -37,6 +41,11 @@ top: {lib, ...}: {
           Kind = "bridge";
           Name = "uplink0";
         };
+        systemd.network.netdevs.test-tun.netdevConfig = {
+          Kind = "tun";
+          Name = "tunnel0";
+        };
+        idr.network.physical.netdevs.test-tun = "uplink";
         systemd.network.networks."05-test-member" = {
           matchConfig.Name = "eth1";
           bridge = ["uplink0"];
@@ -89,6 +98,8 @@ top: {lib, ...}: {
           }
         '';
         services.openssh.enable = true;
+        # Start with a physical listener, then migrate to the routed daemon.
+        services.openssh.listenAddresses = [{addr = "192.168.1.2";}];
         networking.hosts."127.0.0.1" = ["root-http.test"];
         idr.network.namespaces.physical.links.root.proxies.web = {
           host = "root-http.test";
@@ -150,6 +161,7 @@ top: {lib, ...}: {
           };
         };
         specialisation.migration.configuration = {
+          services.openssh.listenAddresses = lib.mkForce [];
           system.services.probe.idr.network.placement = "physical";
           networking.hosts."127.0.0.1" = ["second-http.test"];
           idr.network.namespaces.physical.links.root.proxies.second = {
@@ -234,10 +246,23 @@ top: {lib, ...}: {
               beta.succeed(f'test /proc/$(systemctl show -p MainPID --value probe)/ns/net -ef {namespace}')
 
           check_probe("/run/idr-mesh-netns/app/namespace")
+          beta.wait_until_succeeds("ip -n physical tuntap show | grep '^tunnel0: tun'", timeout=30)
+          manager = beta.succeed("systemctl show -P MainPID idr-networkd").strip()
+          beta.succeed(f"test /proc/{manager}/ns/mnt -ef /proc/1/ns/mnt")
+          for unit in ("idr-physical-networkd", "idr-physical-resolved"):
+              pid = beta.succeed(f"systemctl show -p MainPID --value {unit}").strip()
+              beta.succeed(f"grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/{pid}/status")
           beta.succeed("test -e /run/initrd-uplink-ready", "ip -n physical addr show uplink0 | grep 192.168.1.2")
           assert beta.succeed("stat -c '%a:%U' /run/idr-physical").strip() == "700:root"
           beta.fail("ip link show eth1", "ip -4 route get 1.1.1.1", "ip -6 route get 2606:4700:4700::1111")
           beta.succeed(etcd + f"--user=root:public-test-root get {scope} --prefix --limit=1 -w json | jq -e '.count > 0'")
+          with subtest("isolated helpers answer on their inherited sockets and reach their peers"):
+              health = ${toString nodes.beta.idr.mesh.portRange.from}
+              alpha.wait_until_succeeds(f"printf idr-mesh-health-v1 | ${pkgs.socat}/bin/socat -T2 - UDP4:192.168.1.2:{health} | grep -Fx idr-mesh-health-v1", timeout=30)
+              for unit in ("idr-mesh-health", "idr-mesh-agent", "idr-etcd-local-main"):
+                  pid = beta.succeed(f"systemctl show -P MainPID {unit}").strip()
+                  beta.succeed(f"test ! /proc/{pid}/ns/user -ef /proc/1/ns/user",
+                               f"grep -Eq '^CapBnd:[[:space:]]+0+$' /proc/{pid}/status")
           beta.succeed("ip -n idr-mesh-app link show idr-mesh")
           alpha.wait_until_succeeds(request("beta"))
           beta.wait_until_succeeds(request("alpha"))
@@ -350,6 +375,10 @@ top: {lib, ...}: {
           resolvers = "systemctl show -p InvocationID --value systemd-resolved idr-physical-resolved"
           resolver_ids = beta.succeed(resolvers)
           beta.succeed("/run/booted-system/specialisation/migration/bin/switch-to-configuration test")
+          beta.wait_for_unit("sshd.service")
+          beta.fail("systemctl is-active sshd.socket")
+          alpha.succeed("ssh-keyscan -T 3 -t ed25519 192.168.1.2 2>/dev/null | grep ssh-")
+          alpha.succeed("ssh-keyscan -T 3 -t ed25519 2001:db8:1::2 2>/dev/null | grep ssh-")
           assert beta.succeed("systemctl show -p InvocationID --value idr-mesh-agent") == agent
           for flag in ("-4", "-6"):
               beta.fail(f"ip {flag} rule show | grep 'lookup 4271'")
