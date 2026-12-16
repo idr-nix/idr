@@ -1,7 +1,10 @@
 ## Kubelet
 
-Import `modules.service.kubelet` to
-[combine it with your runtime and CNI](#use-your-own-runtime).
+A [Kubernetes worker](../kubernetes-node/README.md) runs a kubelet and
+configures its Node name, credentials and runtime. Give that kubelet further
+settings in `services.kubelet.idr.kubelet` of the worker. Import
+`modules.service.kubelet` yourself only to
+[combine it with another runtime or CNI](#use-your-own-runtime).
 
 For an application that has to start on one machine without a cluster, use
 [local-only static Pods](#local-only-static-pods).
@@ -18,7 +21,6 @@ leading `--`:
 system.services.pool.services.kubelet.idr.kubelet = {
   settings = {
     maxPods = 80;
-    failSwapOn = false;
     systemReserved = {cpu = "500m"; memory = "1Gi";};
   };
   flags.node-labels = "example.org/site=east";
@@ -29,14 +31,20 @@ Kubelet writes its settings to the journal, so keep secrets out of them.
 
 #### Resources
 
-Each kubelet offers the capacity of the whole machine to its cluster, whatever
-the limits of its slice. Subtract what other services and workers on the
-machine need with `systemReserved` and `kubeReserved`, and check
-the allocatable resources of the Node after a deployment.
+Kubelet offers its cluster what the limits of its slice and the slices around
+it leave of the machine: `MemoryMax`, `CPUQuota` and `AllowedCPUs`, for
+example `idr.slice.settings.MemoryMax = "45%";` on the worker. It reads them at
+each start. `systemReserved` and `kubeReserved` subtract further what the
+kubelet and its runtime need, and without such limits, the other services and
+workers on the machine. With a static CPU or memory manager, reserve that
+resource yourself. A slice limit on it does not count. With
+`reservedSystemCPUs`, those CPUs are the entire CPU reservation, even
+without the static CPU manager.
 
 Kubelet refuses to start on a machine with active swap, which the default
-[disk layout](../../docs/mk-machine.md) has. With `failSwapOn = false` it
-starts, and Pods run without swap by default.
+[disk layout](../../docs/mk-machine.md) has. With `failSwapOn = false`, the
+default of workers and local-only static Pods, it starts, and Pods run without
+swap by default.
 
 If the slice restricts devices, allow `/dev/kmsg r` and, for statistics on
 ZFS, `/dev/zfs rw`. For device plugins, also match the devices that a plugin
@@ -50,19 +58,9 @@ With `cpuManagerPolicy = "static"`, reserve CPUs for the system with
 nodes in `reservedMemory`. Its sum must equal the memory in `systemReserved`
 and `kubeReserved` plus the hard eviction threshold.
 
-Kubelet stores the resulting assignments and does not start with a
-policy that contradicts them. To change the policy, its options or these
-reservations, also when rolling back:
-
-1. Drain the worker, stop kubelet and check that the runtime has no Pods left.
-2. Delete the affected file in kubelet's `root` directory, for example
-   `/var/lib/idr-kubelet/pool-kubelet/root`: `cpu_manager_state` for CPU
-   changes, `memory_manager_state` for memory changes. With a
-   [data directory](../systemd/README.md#data-directories-of-modular-services),
-   `root` is in its `data` subdirectory.
-3. Switch to the new configuration.
-
-Keep both files in all other cases.
+A change of the policy, its options or these reservations
+[drains](#drain-and-move) the worker, and kubelet then starts with new
+assignments.
 
 ### Use your own runtime
 
@@ -106,6 +104,7 @@ in {
           };
           clientCAFile = ./kubelet-callers.pem;
           serving = leaf ./east-serving.enc.json;
+          issuers = {client = ./node-client-ca.pem; serving = ./node-serving-ca.pem;};
         };
         settings = {
           containerRuntimeEndpoint = "unix://${rt.idr.containerd.paths.socket}";
@@ -127,7 +126,7 @@ does not change the kubelet's identity or policies under running Pods. Each
 worker on a machine needs its own runtime, slice and Node name.
 
 `enableServer` opens TCP 10250 for logs and exec. Grant it to the API servers
-and configure their access to kubelets.
+and configure their [access to kubelets](../kubernetes-pki/README.md#api-server-access-to-kubelets).
 The serving certificate must cover the address that they use, here the Node
 name.
 
@@ -153,7 +152,8 @@ as kubelet keeps its state.
 #### Credentials
 
 Kubelet uses separate keys as a client of the API and for its own HTTPS
-server. The API needs Node authorization, RBAC and NodeRestriction.
+server. The API needs Node authorization, RBAC and NodeRestriction. See
+[Kubernetes PKI](../kubernetes-pki/README.md) for the issuers.
 
 - By default, `api.client` is a bootstrap certificate with the CN
   `system:node:<nodeName>` and no organizations. Kubelet enrolls with it and
@@ -166,6 +166,14 @@ server. The API needs Node authorization, RBAC and NodeRestriction.
   same CN and the organization `system:nodes`. No signer in the cluster is
   needed. Replace it and `serving` before they expire.
 
+Without `mode = "preissued"`, `issuers` are the bundles of the authorities
+that sign the certificates which kubelet requests. Add an authority to them
+before the cluster signs with it. When one of its certificates has an
+authority that they do not contain, as after its replacement for a leak,
+kubelet sets it aside and enrolls again. With
+[telemetry](../telemetry/README.md), it alerts when such a certificate is
+missing or about to expire, or is set aside again and again.
+
 Without `serving`, kubelet requests a certificate from the cluster. Approve
 these requests only after checking the requester and every requested address.
 For a serving certificate from SOPS, keep `sops.keepGenerations = 1` to let
@@ -175,9 +183,10 @@ when the certificate or key changes.
 #### Budgets from a file
 
 A parent can supply `systemReserved`, `kubeReserved`, `maxPods` and
-`podPidsLimit` at runtime. Point
+`podPidsLimit` at runtime, for example from a
+[drain controller's bundle](../kubernetes-drain/README.md#deploy-to-a-worker). Point
 `flags.config-dir` to a root-owned directory with KubeletConfiguration files
-named `*.conf`. Restart kubelet after changing them.
+in JSON, named `*.conf`. Restart kubelet after changing them.
 
 ```nix
 {pkgs, ...}: {
@@ -230,13 +239,21 @@ top: {pkgs, ...}: let
   };
   image = "${archive.imageName}:${archive.imageTag}";
 in {
-  system.services.cabinet = {
+  system.services.cabinet = {config, ...}: {
     imports = [top.inputs.idr.modules.service.local-pods];
     idr.local-pods = {
       images.${image} = archive;
+      secrets.password = {
+        source = {sopsFile = ./cabinet.enc.json; key = "password";};
+        user = 65532;
+      };
       pods.status.spec = {
         hostNetwork = true;
         dnsPolicy = "Default";
+        volumes = [{
+          name = "password";
+          hostPath = {path = config.idr.local-pods.secrets.password.path; type = "File";};
+        }];
         containers = [{
           name = "web";
           inherit image;
@@ -246,6 +263,7 @@ in {
             allowPrivilegeEscalation = false;
             capabilities.drop = ["ALL"];
           };
+          volumeMounts = [{name = "password"; mountPath = "/run/password"; readOnly = true;}];
         }];
       };
     };
@@ -254,9 +272,13 @@ in {
 ```
 
 Each attribute of `pods` is a v1 Pod named after its key. Ship all images in
-the configuration and keep the previous version declared for a rollback.
-Manifests are public, so keep secrets out of them. Set budgets in
-`idr.kubelet.settings`.
+the configuration and give each build a new reference, as `archive.imageTag`
+does here. Reusing a tag leaves a running Pod on the old image. Set budgets
+in `idr.kubelet.settings`.
+
+Manifests are public, so mount each secret as a read-only file. Set `user` to
+the numeric user of the container, including when the image chooses it.
+Rotating the secret restarts only the Pods that mount it.
 
 Here `hostNetwork` means a private namespace of this service, in which only
 loopback works. The machine cannot reach the Pods either, unless a command
@@ -266,6 +288,33 @@ enters the namespace:
 nsenter --net=/run/idr-network/namespaces/cabinet/namespace curl -fsS http://127.0.0.1:8080/
 crictl --runtime-endpoint=unix:///run/cabinet-runtime/containerd.sock ps
 ```
+
+#### Monitoring
+
+With [telemetry](../telemetry/README.md), an alert after local Pod preparation
+reports runs that took over a minute or used over five CPU seconds. The
+journal lists the Pods stopped, the reason and the time each took.
+
+A deployment succeeds once kubelet runs, even if a container then fails to
+start. Declare a metrics endpoint of the application and alert when it does
+not answer. Here the application serves Prometheus metrics on port 9090 in
+the private namespace.
+
+```nix
+# In the role
+system.services.cabinet = {
+  # ... images, secrets and pods
+  idr.telemetry = {
+    metrics.app = {format = "prometheus"; tcp.port = 9090;};
+    alerts.cabinet.rules.CabinetDown = {
+      expr = ''up{source="cabinet"} == 0'';
+      for = "5m";
+    };
+  };
+};
+```
+
+The output of the containers stays on the machine. Read it with `crictl logs`.
 
 #### Data
 
@@ -278,35 +327,19 @@ so back it up.
 
 #### Updates
 
-A changed manifest or image replaces the Pod at the next switch. The new Pod
-can start while the old one is still running. If two copies must never write
-to the data at the same time, use the following steps for **every** change of
-the manifest, including a rollback. Also use them before changing the runtime
-or removing the service. Turn off your deployment tool's automatic rollback
-for this time.
+A deployment that changes the manifest, image or secret of a Pod stops this
+Pod within its `terminationGracePeriodSeconds` and starts the new one only
+after it has exited. Two copies never run at the same time, and the
+application is down in between. The other Pods keep running. A rollback works
+the same way. All containers of the Pod get their stop signal at once, and
+`preStop` hooks are not supported.
 
-1. Deploy `pods = {};` and keep the images. Wait until both commands succeed
-   without output:
+Allow time in [`activationTimeout`](../../docs/deployment.md#connection-settings-and-timeouts)
+for importing the images and for the longest grace period of the outgoing Pods.
 
-   ```console
-   crictl --runtime-endpoint=unix:///run/cabinet-runtime/containerd.sock pods -q
-   ctr -a /run/cabinet-runtime/containerd.sock -n k8s.io tasks ls -q
-   ```
-
-2. Keep the service from starting again, also after a reboot. Leave
-   `cabinet-runtime.service` running.
-
-   ```console
-   touch /var/lib/idr-local-maintenance/cabinet/closed
-   systemctl stop cabinet.service
-   ```
-
-3. Deploy the new configuration. To remove the service, deploy without it and
-   stop here. Its data and the `closed` file stay.
-4. Check that the commands from step 1 still print nothing, then start the
-   service:
-
-   ```console
-   rm /var/lib/idr-local-maintenance/cabinet/closed
-   systemctl start cabinet.service
-   ```
+Before removing the service or making a change that
+[needs a drain](../containerd/README.md#changes-that-need-a-drain), deploy
+`pods = {};`, which stops the Pods, and then the change. Or deploy the change
+with `--boot` and reboot. This also applies to a rollback across such a change,
+so deploy-rs cannot roll back the deployment that adds the service with its
+Pods. The data stays on the machine.

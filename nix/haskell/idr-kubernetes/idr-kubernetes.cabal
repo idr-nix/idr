@@ -1,0 +1,30 @@
+cabal-version: 3.0
+name:          idr-kubernetes
+version:       0.1.0.0
+build-type:    Simple
+license:       MIT
+synopsis:      Kubernetes API client for idr's Haskell controllers
+
+library
+  default-language: GHC2021
+  ghc-options:      -Wall -Werror=incomplete-patterns
+  hs-source-dirs:   src
+  exposed-modules:  IDR.Kubernetes.Client
+  build-depends:
+    , aeson
+    , base
+    , bytestring
+    , crypton-connection
+    , crypton-x509
+    , crypton-x509-store
+    , crypton-x509-validation
+    , data-default
+    , directory
+    , http-client
+    , http-client-tls
+    , http-types
+    , idr-common
+    , iproute
+    , text
+    , time
+    , tls

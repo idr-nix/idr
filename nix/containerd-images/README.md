@@ -1,8 +1,9 @@
 ## Declarative container images
 
-Ship container images with the NixOS configuration. Each deployment imports
-them into [containerd](../containerd/README.md), so workloads can start
-without a registry.
+Ship container images with the NixOS configuration. The import runs when
+[containerd](../containerd/README.md) starts and when you change the
+declaration, so workloads can start without a registry.
+[Kubernetes workers](../kubernetes-node/README.md) include this module.
 
 ### Preload images on a worker
 
@@ -33,30 +34,56 @@ in {
 
 Any Docker or OCI archive for the machine's platform works. `imageDigest`
 and `hash` can differ between architectures. Give every release a new
-reference, since the import refuses to replace an image under an existing
-one. The default tag of `buildImage` changes with the image.
+reference. Running Pods do not notice a new image under an existing one. The
+default tag of `buildImage` changes with the image.
 
 In the Pod, set `image` to the declared reference and `imagePullPolicy` to
 `Never`. Also preload the images of init containers and of everything the
 cluster needs before its registry is reachable. The module supplies the
 pause image.
 
-Avoid preloading an image that the worker also pulls from a private registry
-under another name. Kubelet can then require the registry's credentials for
-the preloaded name too.
+If a Pod pulls another image under a declared name, the next import
+restores the declared image. Avoid preloading an image that the worker
+also pulls from a private registry under another name. Kubelet can then
+require the registry's credentials for the preloaded name too.
 
 ### Release and roll back
 
-1. Deploy the new image next to the old one on every worker that can run the
-   workload. The deployment waits for the import and fails if it fails.
-2. Update the workload.
-3. Remove the old declaration once you no longer need to roll back. Kubelet
-   can then delete the unused image.
+Release applications from a [registry](#pull-images-from-a-registry) or a
+[binary cache](#deliver-nix-images-through-a-binary-cache), which need no
+deployment of the workers. Preload the images that the cluster needs before
+these are reachable.
+
+A preloaded release takes one deployment of all machines:
+
+1. Declare the new image next to the old one on every worker that can run
+   the workload, and change the workload to the new reference. Set
+   `maxUnavailable: 0` in its Deployment's rolling update, so that the old
+   Pods serve until the new ones run.
+2. Deploy. A worker's deployment waits for the import and fails if it fails.
+   Give its
+   [activation timeout](../../docs/deployment.md#connection-settings-and-timeouts)
+   time for large images. Kubelet retries the new Pods until their worker
+   has the image.
+3. Remove the old declaration in a later release, once you no longer need to
+   roll back. Kubelet can then delete the unused image.
+
+A publisher that [waits](../kubernetes-state/README.md#wait-and-roll-back) for
+the rollout leaves it in place until the workers have the image and finishes
+it in the background. For a release that also changes a credential, the
+publisher needs the former value as well. Declare it with
+[`previousOf`](../secrets/README.md#keep-the-previous-value-during-rotation)
+from the start, as in the [example](../kubernetes-state/README.md).
 
 A NixOS rollback restores the images of that generation and leaves the
 workload's manifests as they are. Roll back the workload while its images
 are still declared. Plan disk space for every declared image in the Nix
 store, in containerd's content store and as unpacked snapshots.
+
+The images unit's journal lists the images, the waits for CRI and the cost
+of each run. With [telemetry](../telemetry/README.md), an alert reports an
+import that takes over three minutes or uses over a minute of CPU in the
+importer and its clients.
 
 ### Other runtimes
 
@@ -87,17 +114,19 @@ in {
 }
 ```
 
-Images outside `k8s.io` stay in containerd after you remove their
-declaration. Delete them with `ctr images rm`. They are unpacked for
-`overlayfs` unless you name another snapshotter in
-`idr.containerd.imageSnapshotters.<namespace>`.
+In a native namespace, the deployment that removes an image's declaration
+also deletes the image from containerd. Containers created from it keep
+running. To unpack a namespace's images for another snapshotter than the
+default, set `idr.containerd.imageSnapshotters.<namespace>`.
 
 ### Images for live migration
 
 KubeVirt starts a migration target from the digest of the source's image.
 For guest kernels and container disks, wrap the archive in `withRepoDigest`
 on every worker that can run the guest. The image is then available under
-both its tag and its digest.
+both its tag and its digest. Keep one repository digest per image ID for
+these images. CRI reports the first digest for the whole ID, even for a
+container started by tag.
 
 ```nix
 # In the worker role
@@ -110,22 +139,18 @@ top: {pkgs, ...}: {
 
 ### Pull images from a registry
 
-Workers refuse registry pulls until you allow a registry. Keep the
-`_default` entry, which refuses all others.
+Workers refuse registry pulls until you allow a registry. Declare it in
+`registries`, in the form of containerd's
+[`hosts.toml`](https://github.com/containerd/containerd/blob/main/docs/hosts.md).
+Other registries stay refused.
 
 ```nix
 # In the worker role
 {
-  environment.etc."containerd/pool/certs.d/_default/hosts.toml".text = ''
-    server = "https://unused.invalid"
-    capabilities = ["resolve"]
-  '';
-  environment.etc."containerd/pool/certs.d/images.example.com/hosts.toml".text = ''
-    server = "https://images.example.com"
-    capabilities = ["pull", "resolve"]
-  '';
-  system.services.pool.services.containerd.idr.containerd.settings.plugins."io.containerd.cri.v1.images".registry.config_path =
-    "/etc/containerd/pool/certs.d";
+  system.services.pool.services.containerd.idr.containerd.registries."images.example.com" = {
+    server = "https://images.example.com";
+    capabilities = ["pull" "resolve"];
+  };
 }
 ```
 
@@ -134,11 +159,12 @@ not apply. Allow the registry and the hosts it uses for login and redirects
 at the worker's [egress gateway](../envoy/README.md#gateways).
 
 For a private registry, use `imagePullSecrets` or a kubelet credential
-provider. For a client certificate, set `client` in `hosts.toml` to the paths
-of the certificate and of a [secret](../secrets/README.md) with its key.
+provider. For a client certificate, set `client = [[<certificate path> <key>]]`,
+where the key is a [secret](../secrets/README.md).
 
-A runtime of your own can pull from every registry it reaches. Its
-`hosts.toml` files go in `/etc/containerd/<service>/certs.d`.
+In a runtime of your own, CRI pulls from every registry it reaches unless
+you set `allowUndeclaredRegistries = false`, which the
+[Nix snapshotter](#share-the-nix-store-with-containers) sets by default.
 
 ### Share the Nix store with containers
 
@@ -151,21 +177,23 @@ allowed image sources at admission.
 
 ```nix
 # In the worker role
-top: {pkgs, ...}: {
+top: {pkgs, ...}: let
+  report = top.inputs.idr.containerdImages.buildImage pkgs {
+    config.Entrypoint = ["${pkgs.hello}/bin/hello"];
+    copyToRoot = [pkgs.cacert];
+  };
+in {
   system.services.pool.services.containerd.idr.containerd.nixSnapshotter = {
     enable = true;
-    images."k8s.io"."idr.invalid/report:r42" = top.inputs.idr.containerdImages.buildImage pkgs {
-      config.Entrypoint = ["${pkgs.hello}/bin/hello"];
-      copyToRoot = [pkgs.cacert];
-    };
+    images."k8s.io"."idr.invalid/report:${report.imageTag}" = report;
   };
 }
 ```
 
 `config` is the image's OCI configuration. The packages it refers to become
 part of the image. `copyToRoot` links the files of further packages into the
-root directory. Store paths stay protected from garbage collection while
-containerd uses the image.
+root directory. `imageTag` changes with the image. Store paths stay protected
+from garbage collection while containerd uses the image.
 
 Ordinary images keep working on the same worker. If you configure runtime
 handlers with another snapshotter, select one that uses `nix` through the
@@ -176,31 +204,74 @@ Keep the default `idr.containerd.package` for shared images. If you supply
 your own, check that it resolves users and groups from the whole image,
 including its store mounts.
 
+Pods with their own user namespace can use the shared store with either
+worker isolation. Use a file system that Linux can ID-map for `/nix/store`,
+such as ext4. An overlay store does not work for these Pods.
+
+With `isolation = "host"`, keep every handler that uses `nix` on
+`io.containerd.runc.v2` without a `runtime_path`. Give other shims their
+own snapshotter, such as `overlayfs`. If any handler using `nix` has a
+custom shim, only Pods that share the host's users can run shared-store
+images on this worker. For ordinary images on `nix`, containerd then copies
+the files for each Pod's range of user IDs.
+
 ### Deliver Nix images through a binary cache
 
 With a signed cache, you can release images without deploying the workers.
-Configure the cache once. Omit `netrcFile` for a public one.
+Configure the cache once. Trust its signers to supply paths for the machine's
+Nix store. Other users can read paths that the worker adds. They do not get
+the worker's permission to add signed paths.
+
+For a private [niks3 cache](../niks3/README.md#who-may-read-and-write), give
+the worker a [machine token](../oidc-tokens/README.md#a-machines-token).
+Register the client with the audience `cache` and let it read only. Omit
+`public = true` from the cache role. Keep niks3's API token off the worker,
+since it can upload and delete too.
+
+```nix
+# In the cache role, alongside the rules for publishers
+{
+  system.services.cache.idr.niks3.oidc.providers.team = {
+    issuer = "https://auth.example.com";
+    jwks_url = "https://auth.example.com/jwks.json";
+    audience = "cache";
+    rules = [{bound_claims.client_id = ["pool-reader"]; scopes = ["read"];}];
+  };
+}
+```
 
 ```nix
 # In the worker role
-{config, ...}: {
-  idr.secrets.cache-reader = {
-    secrets.TOKEN = {sopsFile = ./cache.enc.json; key = "read-token";};
-    template = "machine cache.example.com login cache password $TOKEN";
+top: {config, ...}: {
+  imports = [top.inputs.idr.modules.nixos.oidc-tokens];
+  idr.oidc-tokens.reader = {
+    issuer = "https://auth.example.com";
+    clientId = "pool-reader";
+    clientSecret = {sopsFile = ./cache.enc.json; key = "reader-client-secret";};
+    files.netrc.template = "machine cache.example.com login pool-reader password $ACCESS_TOKEN";
   };
   system.services.pool.services.containerd.idr.containerd.nixSnapshotter = {
     enable = true;
     cache = {
       url = "https://cache.example.com";
       publicKeys = ["cache.example.com-1:<base64 public key>"];
-      netrcFile = config.idr.secrets.cache-reader;
+      netrcFile = config.idr.oidc-tokens.reader.files.netrc;
     };
   };
 }
 ```
 
-Allow the worker to reach the cache at its egress gateway. Registry pulls
-keep their own rules. Define the image as a package of the project:
+Allow the worker to reach the cache at its egress gateway and the machine
+to reach the issuer. IDR renews the token automatically. Each fetch reads
+the current file. For a public cache omit the token and `netrcFile`.
+
+To rotate a signing key, add the new key alongside the old one on the cache
+and the workers. Deploy together in any order. Once every worker trusts
+the new key and no release or rollback needs paths signed only by the old
+key, remove the old key from both sides and deploy again.
+
+Registry pulls keep their own rules. Define the image as a package of the
+project.
 
 ```nix
 # flake-module.nix
@@ -236,12 +307,15 @@ Continue to preload the images that the cluster needs to start.
 ### Disable the Nix snapshotter
 
 Containerd keeps snapshots that depend on the snapshotter. Remove them
-before you disable it.
+before you disable it. Run `ctr` as root. The
+[containerd guide](../containerd/README.md#configure-a-runtime) shows how to
+install it.
 
 1. Drain the worker and keep new Pods and pulls away. Remove its Nix images
    from the configuration and deploy with the snapshotter still enabled.
-2. In each containerd namespace, delete the unused images with
+2. Delete the unused images of `k8s.io` with
    `ctr -a /run/pool-containerd/containerd.sock -n k8s.io images rm --sync <reference>`.
+   The deployment has deleted those of native namespaces.
 3. Repeat `ctr -a /run/pool-containerd/containerd.sock -n k8s.io snapshots --snapshotter nix ls`
    until no snapshots are listed. Remove containers and leases that still
    hold some.

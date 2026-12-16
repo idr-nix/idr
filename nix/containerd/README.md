@@ -5,11 +5,16 @@ services. A machine can run several, each with its own socket, storage and
 versions. The daemon runs as root. Access to its socket gives root on the
 machine, so reserve it for trusted clients.
 
+A [Kubernetes worker](../kubernetes-node/README.md) already contains a
+configured runtime. Change its settings under
+`services.containerd.idr.containerd` of the worker's service.
+
 ### Configure a runtime
 
 ```nix
 # In the role's NixOS module
 top: {config, ...}: {
+  disko.devices.zpool.p1.datasets.jobs.type = "zfs_fs";
   system.services.jobs = {
     imports = [top.inputs.idr.modules.service.containerd];
     idr.network.placement = "root";
@@ -45,9 +50,10 @@ Choose a snapshotter that supports the filesystem. If you set its
 ### Serve Kubernetes clients
 
 Enable the Container Runtime Interface (CRI) for a
-[kubelet](../kubelet/README.md) that you configure yourself. This runtime
-joins the network of the existing mesh service `node`. The
-[images module](../containerd-images/README.md) supplies the pause image.
+[kubelet](../kubelet/README.md#use-your-own-runtime) that you configure
+yourself. This runtime joins the network of the existing mesh service
+`node`. The [images module](../containerd-images/README.md) supplies the
+pause image.
 
 ```nix
 # In the role's NixOS module
@@ -70,6 +76,10 @@ credentials. Device specifications (CDI) go in `/etc/containerd/runtime/cdi`
 or `/run/runtime/cdi`. Run `crictl exec` and other streaming clients in the
 runtime's network namespace.
 
+CRI pulls images from every registry it reaches. To limit it, declare the
+[registries](../containerd-images/README.md#pull-images-from-a-registry) and
+set `allowUndeclaredRegistries = false`.
+
 If you also serve CRI over TCP, set `tls_cert`, `tls_key` and `tls_ca` of
 `io.containerd.server.v1.grpc-tcp` so that clients need a certificate.
 
@@ -78,13 +88,25 @@ If you also serve CRI over TCP, set `tls_cert`, `tls_key` and `tls_ca` of
 Containers keep running when you deploy a new `package`, `runc`, setting or
 secret, except for the [changes that need a drain](#changes-that-need-a-drain).
 The daemon restarts and reconnects to them. A running container keeps the
-runc and shim it started with, and containers added to its Pod use the same
-ones. New Pods and tasks use the new versions. IDR keeps the old versions in
-the Nix store until their last container is gone.
+shim it started with, and containers added to its Pod use the same one. New
+Pods and tasks use the new shim. Old and new shims call the deployed runc,
+also for `exec` into a running container. IDR keeps old shims in the Nix
+store until their last container is gone.
 
-To bring a runc or shim fix to existing containers, replace them. Drain the
-runtime before an upgrade to a containerd release that cannot recover the
-running tasks. IDR does not detect this incompatibility.
+To bring a shim fix to existing containers, replace them.
+
+IDR does not detect a containerd release that cannot recover the running
+tasks, or a runc release that cannot manage containers of its predecessor.
+In the deployment of such a release, also add or change a value in the
+runtime's `idr.drain.triggers`, such as the release's version. The switch
+then needs a drain, like the changes below.
+
+A worker in its [own user namespace](../kubernetes-node/README.md#isolation)
+starts every container through IDR's build of the runc shim. Use a worker
+with `isolation = "host"` for other shims, such as gVisor or Kata
+Containers. On the host, IDR's shim handles only
+[Nix snapshots](../containerd-images/README.md#share-the-nix-store-with-containers)
+and only when every handler for them uses runc's default shim.
 
 ### Changes that need a drain
 
@@ -93,11 +115,15 @@ changes one of these:
 
 - the sockets, CRI mode, runtime handlers or snapshotters
 - the data directory or snapshot storage
-- the CNI configuration or plugin directories
-- the network placement
+- the CNI configuration, or the package or directory of its plugins. A new
+  version of the same plugin package is live.
+- the network placement or the slice
 - the service itself, when you disable or remove it
 
-To prepare the switch:
+On Kubernetes workers, the [drain controller](../kubernetes-drain/README.md)
+prepares the switch. For [local static Pods](../kubelet/README.md#updates),
+deploy `pods = {};` first, or deploy the change with `--boot` and reboot. For
+other runtimes:
 
 1. Stop everything that starts containers, including reconcilers, static
    Pods and containerd's own restart policies.

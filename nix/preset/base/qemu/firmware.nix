@@ -2,8 +2,6 @@
   lib,
   stdenv,
   OVMF,
-  edk2,
-  fetchFromGitHub,
 }:
 if stdenv.hostPlatform.isAarch64
 then
@@ -39,20 +37,15 @@ then
   .fd
 else if stdenv.hostPlatform.isx86_64
 then
-  (OVMF.override {
-    # OVMF 202611 skips NVMe disks with a nonzero EUI-64 when QEMU
-    # advertises zero in their boot paths. See the ovmf-nvme-boot reminder.
-    edk2 = edk2.overrideAttrs (final: {
-      version = "202602";
-      __intentionallyOverridingVersion = true;
-      srcWithVendoring = fetchFromGitHub {
-        owner = "tianocore";
-        repo = "edk2";
-        tag = "edk2-stable${final.version}";
-        fetchSubmodules = true;
-        hash = "sha256-TeMGpqVpXYRaeLjjg/aWHjtvfJpEfauA7Xg7dfe3XNg=";
-      };
-    });
-  })
+  (OVMF.overrideAttrs (old: {
+    # QEMU gives the controller's boot path an EUI-64 of zero even for
+    # a namespace with its own EUI. Match that path through the NSID.
+    prePatch =
+      (old.prePatch or "")
+      + ''
+        sed -i 's/\r$//' OvmfPkg/Library/QemuBootOrderLib/QemuBootOrderLib.c
+      '';
+    patches = (old.patches or []) ++ [./nvme-boot.patch];
+  }))
   .fd
 else OVMF.fd

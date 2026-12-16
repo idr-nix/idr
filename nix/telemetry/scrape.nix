@@ -6,6 +6,7 @@
 }: {
   config,
   lib,
+  options,
   pkgs,
   ...
 }: let
@@ -13,6 +14,42 @@
   namespaceUnit = config.idr.telemetry.namespaces.${collectorNamespace}.unit;
   runtime = "/run/${gateway}";
   type = name: {"@type" = "type.googleapis.com/envoy.${name}";};
+  client = leg: (lib.head leg.requests).tls.client or null;
+  credentials = lib.concatMap (leg: let
+    pair = client leg;
+  in
+    lib.optionals (pair != null) [pair.cert pair.certKey])
+  pullLegs;
+  reloads = lib.unique (map (secret: secret.reloadTarget) credentials);
+  # Both the initial certificate and replacements can arrive after the
+  # gateway starts. Reuse its reload notification for the SDS file watch.
+  certificate = validate: leg: let
+    # The runtime directory is absent in the build sandbox.
+    directory =
+      if validate
+      then "/tmp"
+      else runtime;
+    pair = client leg;
+    secret =
+      type "extensions.transport_sockets.tls.v3.Secret"
+      // {
+        inherit (leg) name;
+        tls_certificate = {
+          certificate_chain.filename = toString pair.cert.path;
+          private_key.filename = toString pair.certKey.path;
+          watched_directory.path = directory;
+        };
+      };
+  in {
+    inherit (leg) name;
+    sds_config = {
+      resource_api_version = "V3";
+      path_config_source = {
+        path = toString (pkgs.writers.writeJSON "scrape-certificate.json" {resources = [secret];});
+        watched_directory.path = directory;
+      };
+    };
+  };
   # Alloy's default pyroscope.scrape profiles, with one second of its 15 s
   # interval left for transfer. Route path matching alone ignores the query.
   profilePaths = map (profile: "/debug/pprof/${profile}") ["allocs" "block" "goroutine" "mutex" "profile?seconds=14"];
@@ -20,7 +57,7 @@
     inherit (lib.head leg.requests) tls;
     host =
       if tls != null
-      then tls.serverName
+      then lib.removePrefix "*." tls.serverName
       else if lib.hasInfix ":" leg.address
       then "[${leg.address}]:${toString leg.port}"
       else leg.destination;
@@ -74,18 +111,24 @@
         typed_config = type "extensions.filters.http.upstream_codec.v3.UpstreamCodec";
       }
     ];
+    pool = lib.hasPrefix "*." tls.serverName;
     tlsSocket = {
       name = "envoy.transport_sockets.tls";
       typed_config =
         type "extensions.transport_sockets.tls.v3.UpstreamTlsContext"
         // {
-          sni = tls.serverName;
-          auto_sni_san_validation = true;
+          auto_sni_san_validation = !pool;
+          common_tls_context.tls_certificate_sds_secret_configs = lib.optional (client leg != null) (certificate validate leg);
+          common_tls_context.validation_context.match_typed_subject_alt_names = lib.optional pool {
+            san_type = "DNS";
+            matcher.safe_regex.regex = "[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?[.]${lib.replaceStrings ["."] ["[.]"] host}";
+          };
           common_tls_context.validation_context.trusted_ca.filename =
             if tls.caFile == null
             then "${config.environment.etc."ssl/certs/ca-certificates.crt".source}"
             else "${tls.caFile}";
-        };
+        }
+        // lib.optionalAttrs (!pool) {sni = host;};
     };
   in {
     cluster =
@@ -156,22 +199,27 @@
       ];
     };
   };
-  clusters = map (leg: (resources true leg).cluster) pullLegs;
+  clusters = validate: map (leg: (resources validate leg).cluster) pullLegs;
   listeners = validate: map (leg: (resources validate leg).listener) pullLegs;
   response = kind: entries:
     pkgs.writeText "${kind}.json" (builtins.toJSON {
       resources = map (entry: type "config.${kind}" // entry) entries;
     });
+  node = {
+    id = gateway;
+    cluster = gateway;
+  };
   validation = pkgs.writeText "scrape-validation.json" (builtins.toJSON {
+    inherit node;
     static_resources = {
-      inherit clusters;
+      clusters = clusters true;
       listeners = listeners true;
     };
   });
   generation = pkgs.runCommand "telemetry-scrapes" {} ''
     ${lib.getExe' pkgs.buildPackages.envoy-bin "envoy"} --mode validate --disable-hot-restart --concurrency 1 -c ${validation}
     mkdir "$out"
-    ln -s ${response "cluster.v3.Cluster" clusters} "$out/clusters.json"
+    ln -s ${response "cluster.v3.Cluster" (clusters false)} "$out/clusters.json"
     ln -s ${response "listener.v3.Listener" (listeners false)} "$out/listeners.json"
   '';
   source = name: {
@@ -182,10 +230,7 @@
     };
   };
   bootstrap = pkgs.writeText "telemetry-envoy.json" (builtins.toJSON {
-    node = {
-      id = gateway;
-      cluster = gateway;
-    };
+    inherit node;
     dynamic_resources = {
       cds_config = source "clusters";
       lds_config = source "listeners";
@@ -195,12 +240,24 @@
   install = "${lib.getExe' pkgs.coreutils "ln"} -sfnT /etc/${gateway} ${runtime}/current";
 in {
   config = lib.mkIf (pullLegs != [] && collectorNamespace != null) {
-    idr.privateGroups = [
-      {
-        name = "idr-telemetry-pulls";
-        owner = "telemetry scrape gateway";
-      }
-    ];
+    idr =
+      (lib.optionalAttrs (options.idr ? secrets-used) {
+        secrets-used = credentials;
+        secrets-reloads =
+          map (target: {
+            inherit target;
+            service = gateway;
+          })
+          reloads;
+      })
+      // {
+        privateGroups = [
+          {
+            name = "idr-telemetry-pulls";
+            owner = "telemetry scrape gateway";
+          }
+        ];
+      };
     environment.etc.${gateway}.source = generation;
     systemd.services.${gateway} = {
       description = "Telemetry scrape gateway";
@@ -208,10 +265,11 @@ in {
       after = [namespaceUnit];
       partOf = [namespaceUnit];
       unitConfig.ConditionPathExists = collectorNamespace;
+      unitConfig.ReloadPropagatedFrom = reloads;
       reloadTriggers = [generation];
       serviceConfig = hardening.service {
         Type = "exec";
-        SupplementaryGroups = ["idr-telemetry-pulls"];
+        SupplementaryGroups = ["idr-telemetry-pulls"] ++ lib.unique (map (secret: secret.group) credentials);
         RuntimeDirectory = gateway;
         RuntimeDirectoryMode = "0700";
         NetworkNamespacePath = collectorNamespace;

@@ -1,41 +1,5 @@
 top: {lib, ...}: {
-  perSystem = {
-    config,
-    pkgs,
-    ...
-  }: let
-    project = config.checks.mk-project;
-    sshModule = pkgs.writeText "project-ssh-flake-module.nix" ''
-      top: {
-        perSystem = {
-          devshells.default.idr.sshConfig = '''
-            Host build-host
-              HostName 127.0.0.1
-              User deploy
-              Port 2222
-              ControlMaster auto
-              ControlPath /home/operator/.ssh/idr-%C
-          ''';
-        };
-        flake.deploy.nodes = let
-          inherit (top.config.flake.nixosConfigurations.test-machine) pkgs;
-          deployRs = import "''${top.inputs.idr}/nix/idr/deploy/deploy-rs.nix" {
-            inherit (top.inputs.idr) inputs;
-            inherit (pkgs.stdenv.hostPlatform) system;
-          };
-        in
-          pkgs.lib.genAttrs ["app-1" "app-2"] (version: {
-            hostname = "user-host";
-            sshUser = "deploy";
-            profiles.app = {
-              user = "deploy";
-              profilePath = "/home/deploy/app";
-              # Longer than the deployer needs to log in and confirm.
-              path = deployRs.lib.activate.custom (pkgs.writeTextDir "version" version) "sleep 5";
-            };
-          });
-      }
-    '';
+  perSystem = {pkgs, ...}: let
     userConfig = pkgs.writeText "operator-ssh-config" ''
       Host build-host
         HostName 192.0.2.40
@@ -55,13 +19,27 @@ top: {lib, ...}: {
     checks.project-ssh-config = pkgs.testers.runNixOSTest ({config, ...}: let
       inherit (pkgs.stdenv.hostPlatform) isLinux;
       inherit (config.node.pkgs.stdenv.hostPlatform) system;
+      devshell = top.self.packages.${system}.default;
+      sshModule = pkgs.writeText "project-ssh-flake-module.nix" ''
+        (${builtins.readFile ./fixtures/ssh-project.nix}) "${system}"
+      '';
+      deployRs = import ../deploy-rs.nix {
+        inherit (top) inputs;
+        inherit system;
+      };
+      previous = deployRs.lib.activate.custom top.inputs.nixpkgs.legacyPackages.${system}.emptyDirectory "/etc/activate-fixture previous";
+      fixture = import ./fixtures/ssh-project.nix system top {inherit lib;};
+      inherit (fixture.flake.deploy) nodes;
+      candidate = nodes.first.profiles.system.path;
+      versions = [nodes.app-1.profiles.app.path nodes.app-2.profiles.app.path];
     in {
       imports = with top.self.modules.nixosTest; [base operator];
 
       name = "project-ssh-config";
       globalTimeout = 20 * 60;
 
-      idr.test.storePaths = [top.self.packages.${system}.default];
+      # The containers share the store but keep separate Nix databases.
+      idr.test.storePaths = [devshell previous candidate] ++ versions;
 
       defaults = {pkgs, ...}: {
         services.openssh = {
@@ -118,26 +96,15 @@ top: {lib, ...}: {
             install -m 0644 /home/operator/.ssh/id_ed25519.pub /var/lib/ssh-fixture/authorized_keys
           '';
         };
-        systemd.services.idr-project-fixture = {
-          description = "Restore the project archive with project SSH settings";
-          wantedBy = ["multi-user.target"];
-          after = ["systemd-tmpfiles-setup.service"];
-          path = [pkgs.coreutils pkgs.gnutar pkgs.gitMinimal];
-          serviceConfig = {
-            Type = "oneshot";
-            RemainAfterExit = true;
-            User = "operator";
-            Group = "operator";
-            WorkingDirectory = "/home/operator";
-          };
-          script = ''
-            tar -xf ${project}/project.tar
-            git -C project init -q
-            git -C project add -A
-            mkdir project/nix/project-ssh
-            cp ${sshModule} project/nix/project-ssh/flake-module.nix
-          '';
-        };
+        environment.etc."activate-fixture".source = pkgs.writers.writeNu "activate-fixture" ''
+          def main [generation: string] {
+            $"($generation)\n" | save --append /home/deploy/activations
+            if $generation == "candidate" {
+              if ("/run/refuse" | path exists) { error make {msg: "Refusing the candidate"} }
+              sleep 2sec
+            }
+          }
+        '';
       };
 
       # Explicit SSH includes must be owned inside the container's user namespace.
@@ -145,9 +112,13 @@ top: {lib, ...}: {
         environment.etc."ssh/ssh_config".mode = "0644";
         programs.ssh.systemd-ssh-proxy.enable = false;
       };
-      containers = lib.optionalAttrs isLinux {machine = {};};
+      containers = lib.optionalAttrs isLinux {
+        machine = {};
+        peer = {};
+      };
 
       nodes = lib.optionalAttrs (!isLinux) {
+        peer.networking.useDHCP = false;
         machine = {
           virtualisation = {
             memorySize = 8192;
@@ -161,8 +132,9 @@ top: {lib, ...}: {
         import json
         import shlex
 
-        def operator(command):
-            return machine.succeed(
+        def operator(command, *, fails=False):
+            run = machine.fail if fails else machine.succeed
+            return run(
                 "su - operator -c " + shlex.quote("cd project && " + command),
                 timeout=900,
             )
@@ -173,9 +145,10 @@ top: {lib, ...}: {
 
         start_all()
         machine.wait_for_unit("sshd.service")
-        machine.wait_for_unit("idr-project-fixture.service")
 
         with subtest("load the project settings and connect using the development shell's SSH command"):
+            machine.succeed("su - operator -c '${devshell}/bin/idr-mk-project project'")
+            operator("mkdir nix/project-ssh && cp ${sshModule} nix/project-ssh/flake-module.nix")
             operator("git add nix/project-ssh/flake-module.nix")
             operator("direnv allow")
             assert operator("direnv exec . ssh build-host whoami").strip() == "deploy"
@@ -206,7 +179,7 @@ top: {lib, ...}: {
             assert ssh_config("-p 2222 -o UserKnownHostsFile=/dev/null build-host")["userknownhostsfile"] == "/dev/null"
 
         with subtest("deployment SSH options disable the user's persistent connection sharing"):
-            ssh_opts = json.loads(operator("nix --offline eval --json .#deploy.nodes.test-machine.sshOpts"))
+            ssh_opts = json.loads(operator("nix --offline eval --json .#deploy.nodes.first.sshOpts"))
             assert "-F" in ssh_opts, ssh_opts
             settings = ssh_config("test-machine " + shlex.join(ssh_opts))
             assert settings["controlpersist"] == "600", settings
@@ -228,6 +201,27 @@ top: {lib, ...}: {
             assert operator(deployed) == "app-1"
             operator(deploy.format("app-2"))
             assert operator(deployed) == "app-2"
+
+        with subtest("failure of the second activation rolls back both profiles, each with its own timeout"):
+            peer.wait_for_unit("sshd.service")
+            public_key = machine.succeed("cat /home/operator/.ssh/id_ed25519.pub")
+            peer.succeed("printf %s " + shlex.quote(public_key) + " > /var/lib/ssh-fixture/authorized_keys", "touch /run/refuse")
+            profile = "/home/deploy/profile"
+            for target in (machine, peer):
+                target.succeed(f"su - deploy -c 'nix-env -p {profile} --set ${previous}'")
+
+            operator("mkdir nix/short && echo 'top: {...}: {flake.deploy.activationTimeout = 1;}' > nix/short/flake-module.nix")
+            operator("git add nix/short/flake-module.nix")
+            output = operator("nix --offline eval .#deploy.nodes.first.profiles.system.activationTimeout 2>&1", fails=True)
+            assert "at least 2460 seconds" in output, output
+            operator("git rm -f nix/short/flake-module.nix")
+            output = operator("direnv exec . deploy -s --debug-logs --targets .#first .#second 2>&1", fails=True)
+            assert "--activation-timeout 2460" in output and "--activation-timeout 900" in output, output
+            # deploy-rs can report failure while the remote rollback is still running.
+            for target in (machine, peer):
+                target.wait_until_succeeds("grep -qx previous /home/deploy/activations", timeout=30)
+                assert target.succeed("cat /home/deploy/activations").splitlines() == ["candidate", "previous"]
+                assert target.succeed(f"readlink -f {profile}").strip() == "${previous}"
       '';
     });
   };

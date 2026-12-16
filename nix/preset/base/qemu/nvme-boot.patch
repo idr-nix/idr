@@ -1,0 +1,10 @@
+--- a/OvmfPkg/Library/QemuBootOrderLib/QemuBootOrderLib.c
++++ b/OvmfPkg/Library/QemuBootOrderLib/QemuBootOrderLib.c
+@@ -1027,6 +1027,7 @@
+     Written = UnicodeSPrintAsciiFormat (
+                 Translated,
+                 *TranslatedSize * sizeof (*Translated), // BufferSize in bytes
++                (Namespace[1] == 0) ? "PciRoot(0x%x)%s/Pci(0x%Lx,0x%Lx)/NVMe(0x%Lx," :
+                 "PciRoot(0x%x)%s/Pci(0x%Lx,0x%Lx)/"
+                 "NVMe(0x%Lx,%02x-%02x-%02x-%02x-%02x-%02x-%02x-%02x)",
+                 PciRoot,

@@ -1,8 +1,9 @@
 ## Cilium agent
 
 The Cilium agent connects the Pods of one Node and routes their traffic to
-Services. Import `modules.service.cilium-agent` to
-[combine it with your runtime and kubelet](#use-your-own-runtime).
+Services. A [Kubernetes worker](../kubernetes-node/README.md) runs and
+configures its own agent. Import `modules.service.cilium-agent` yourself only
+to [combine it with another runtime or kubelet](#use-your-own-runtime).
 
 The agent runs as root of the machine. It needs a
 [network namespace](../network/README.md) and a
@@ -194,8 +195,9 @@ tunnel packets. Add a rule for each further mesh ID that has workers.
 #### A runtime in its own user namespace
 
 Such a runtime cannot change the Node's network. Its CNI requests go through a
-broker on the machine, which runs Cilium's plugin for it. Enable the broker on
-the agent:
+broker on the machine, which runs Cilium's plugin for it. Workers with
+[isolation](../kubernetes-node/README.md#isolation) do this themselves. For
+your own runtime, enable the broker on the agent:
 
 ```nix
 top: {config, ...}: let
@@ -243,8 +245,8 @@ the `portmap` plugin.
 
 ### Cluster resources
 
-The cluster needs Cilium's CRDs, the agent's ClusterRole and the Cilium
-operator:
+The [add-ons](../kubernetes-addons/README.md) install the CRDs, the agent's
+ClusterRole and the Cilium operator for a cluster. To install them yourself:
 
 - Apply the CRDs from the agent's `idr.cilium.crds` before it starts. They
   match its package.

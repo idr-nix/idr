@@ -70,6 +70,15 @@ in {
       ../idr/search/checks
       ../idr/sops/checks
       ../kubelet/checks
+      ../kubernetes-addons/checks
+      ../kubernetes-api-network/checks
+      ../kubernetes-bootstrap/checks
+      ../kubernetes-control-plane/checks
+      ../kubernetes-drain/checks
+      ../kubernetes-enrollment/checks
+      ../kubernetes-node/checks
+      ../kubernetes-pki/checks
+      ../kubernetes-state/checks
       ../kumomta/checks
       ../nginx/checks
       ../secrets/checks

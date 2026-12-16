@@ -38,8 +38,24 @@
             type = types.nullOr (types.submodule {
               options = {
                 serverName = mkOption {
-                  type = types.addCheck (types.strMatching "[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?") (name: !(top.idr-lib.isIPv4 name));
-                  description = "DNS name for TLS SNI and certificate verification. The connection goes to tcp.address.";
+                  type = types.addCheck (types.strMatching "([*][.])?[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?") (name: !(top.idr-lib.isIPv4 (lib.removePrefix "*." name)));
+                  description = "DNS name for SNI and certificate verification. For a local listener with a generated name, *.example.org accepts one label under example.org and omits SNI. The connection always goes to tcp.address.";
+                };
+                client = mkOption {
+                  default = null;
+                  type = types.nullOr (types.submodule {
+                    options = {
+                      cert = mkOption {
+                        type = top.idr-lib.types.secret;
+                        description = "PEM certificate chain for the scrape gateway as an HTTPS client.";
+                      };
+                      certKey = mkOption {
+                        type = top.idr-lib.types.secret;
+                        description = "Private key for this scrape's client certificate.";
+                      };
+                    };
+                  });
+                  description = "Present a client certificate to this listener. Null uses server authentication alone.";
                 };
                 caFile = mkOption {
                   type = types.nullOr types.pathInStore;

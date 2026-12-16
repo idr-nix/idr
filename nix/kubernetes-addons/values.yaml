@@ -1,0 +1,30 @@
+ipam:
+  mode: kubernetes
+kubeProxyReplacement: true
+hubble:
+  enabled: false
+envoy:
+  enabled: false
+l7Proxy: false
+operator:
+  skipCRDCreation: true
+  removeNodeTaints: false
+  setNodeTaints: false
+  setNodeNetworkStatus: false
+  unmanagedPodWatcher:
+    restart: false
+  prometheus:
+    enabled: false
+  hostNetwork: false
+  # Admission chooses. Not every worker can isolate Pods during an upgrade.
+  hostUsers: null
+  affinity: null
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
+tls:
+  secretSync:
+    enabled: false
+  secretsNamespace:
+    create: false

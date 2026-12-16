@@ -39,6 +39,7 @@ in {
             tls = {
               serverName = "orders.example.test";
               caFile = ./orders-ca.pem;
+              client = {inherit (config.idr.certificates.cluster.issue.monitor) cert certKey;};
             };
           };
         };
@@ -97,8 +98,10 @@ the `endpoint` label of its metrics.
   by default. Scrapes of metrics follow `tcp.path` every `tcp.interval`.
   For HTTPS, set `tcp.tls.serverName` to the certificate's DNS name and
   optionally `tcp.tls.caFile` to a public PEM bundle. Otherwise the proxy
-  trusts the machine's CAs. Use the same TLS settings for metrics and
-  profiles on one listener.
+  trusts the machine's CAs. For mutual TLS, set `tcp.tls.client` to a
+  certificate and key as in the example, which uses a
+  [step-ca request](../step-ca/README.md). Otherwise omit `client`.
+  Use the same TLS settings for metrics and profiles on one listener.
 - **Files** (`prometheus` metrics with `file`): root copies the file for the
   collector and keeps its modification time, which tells how old the metrics
   are.

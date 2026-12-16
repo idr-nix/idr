@@ -1,6 +1,7 @@
 top: {
   lib,
   pkgs,
+  config,
   idrSsh,
   idrNu,
   ...
@@ -12,12 +13,13 @@ top: {
   };
   # Demarcated output pipes the remote activation through deploy, which exits
   # when activation fails and so interrupts the machine's automatic rollback.
+  flags = ["--no-demarcate-output"] ++ lib.optional (!config.idr.deploy.rollbackSucceeded) "--rollback-succeeded=false";
   deploy = pkgs.symlinkJoin {
     name = "deploy-rs";
     paths = [deployRs.package];
     nativeBuildInputs = [pkgs.makeWrapper];
     postBuild = ''
-      wrapProgram $out/bin/deploy --add-flags --no-demarcate-output
+      wrapProgram $out/bin/deploy --add-flags ${lib.escapeShellArg (toString flags)}
     '';
   };
 
@@ -62,37 +64,49 @@ top: {
       '';
   };
 in {
-  commands = [
-    {
-      name = "idr-mk-images";
-      package = idr-mk-images;
-      help = "Create or reuse disk images for a machine";
-    }
-    {
-      name = "idr-unlock-disks";
-      package = idr-unlock-disks;
-      help = "Unlock a machine's disks over SSH";
-    }
-    {
-      name = "idr-etcd-retire";
-      package = idr-etcd-retire;
-      help = "Remove a retired host member through the etcd membership coordinator";
-    }
-    {
-      name = "idr-anywhere";
-      package = idr-anywhere;
-      help = "Install a deploy node using nixos-anywhere";
-    }
-    {
-      name = "idr-copy-extra-files";
-      package = idr-copy-extra-files;
-      help = "Copy post-format files to a running machine";
-    }
-    {
-      name = "deploy";
-      package = deploy;
-      help = "Deploy machine configurations";
-    }
-  ];
-  packages = [pkgs.qemu];
+  options.idr.deploy.rollbackSucceeded = lib.mkOption {
+    type = lib.types.bool;
+    default = true;
+    description = ''
+      Whether `deploy` also tries to roll back earlier successful profiles
+      when an activation fails, as deploy-rs does by default. Otherwise
+      they keep their new generation, even on the same machine.
+    '';
+  };
+
+  config = {
+    commands = [
+      {
+        name = "idr-mk-images";
+        package = idr-mk-images;
+        help = "Create or reuse disk images for a machine";
+      }
+      {
+        name = "idr-unlock-disks";
+        package = idr-unlock-disks;
+        help = "Unlock a machine's disks over SSH";
+      }
+      {
+        name = "idr-etcd-retire";
+        package = idr-etcd-retire;
+        help = "Remove a retired host member through the etcd membership coordinator";
+      }
+      {
+        name = "idr-anywhere";
+        package = idr-anywhere;
+        help = "Install a deploy node using nixos-anywhere";
+      }
+      {
+        name = "idr-copy-extra-files";
+        package = idr-copy-extra-files;
+        help = "Copy post-format files to a running machine";
+      }
+      {
+        name = "deploy";
+        package = deploy;
+        help = "Deploy machine configurations";
+      }
+    ];
+    packages = [pkgs.qemu];
+  };
 }

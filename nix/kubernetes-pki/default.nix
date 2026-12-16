@@ -68,15 +68,30 @@
     };
   };
 
-  issuers = t.submodule {
-    options = {
-      client = mkOption {
-        type = t.path;
-        description = "Public PEM bundle of the authorities that sign kubelet client certificates, as the API servers trust them.";
-      };
-      serving = mkOption {
-        type = t.path;
-        description = "Public PEM bundle of the authorities that sign kubelet HTTPS certificates, as the API servers trust them.";
+  issuerOptions = {
+    client = mkOption {
+      type = t.path;
+      description = "Public PEM bundle of the authorities that sign kubelet client certificates, as the API servers trust them.";
+    };
+    serving = mkOption {
+      type = t.path;
+      description = "Public PEM bundle of the authorities that sign kubelet HTTPS certificates, as the API servers trust them.";
+    };
+  };
+  issuers = t.submodule {options = issuerOptions;};
+
+  # Services of the mesh among the hosts of these URLs.
+  meshPeers = urls: let
+    peer = url: builtins.match "https?://([^/:]+[.])?([0-9a-f]{12})[.]mesh([:/].*)?" url;
+  in
+    lib.unique (map (found: builtins.elemAt found 1) (lib.filter (found: found != null) (map peer urls)));
+
+  # Imported by a service that also runs without the mesh.
+  needs = urls: dependents: {options, ...}: {
+    config = lib.optionalAttrs (options ? idr.mesh) {
+      idr.mesh = {
+        dependencies = meshPeers urls;
+        inherit dependents;
       };
     };
   };
@@ -176,7 +191,8 @@
     ];
   };
 in {
-  inherit leafSecrets apiSecrets kubeconfig kubeconfigFile seconds issuing;
+  inherit meshPeers needs leafSecrets apiSecrets kubeconfig kubeconfigFile seconds issuing;
+  nodeAuthorityName = "node-authorities";
   # What the services of a control plane host ask for in
   # `idr.certificates.<name>.issue` of the API server, in whose network they
   # run: its HTTPS certificate, for its mesh ID and the address of the Service
@@ -199,6 +215,17 @@ in {
 
   types = {
     inherit leaf issuers;
+    nodeAuthorities = t.submodule {
+      options =
+        issuerOptions
+        // {
+          grace = mkOption {
+            type = t.ints.unsigned;
+            default = 300;
+            description = "Seconds to keep trusting a removed worker authority while workers enroll again. Anyone with its signing key keeps access for this long. Set to zero to end trust immediately.";
+          };
+        };
+    };
     api = apiType false;
     worker = t.submodule {
       options = {

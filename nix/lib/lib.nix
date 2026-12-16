@@ -1429,6 +1429,33 @@ in
       else host;
 
     /**
+    Build the mesh gateways and worker routes for the Kubernetes API.
+    */
+    kubernetesApiNetwork = import ../kubernetes-api-network/network.nix {inherit idr-lib lib;};
+
+    /**
+    Generate the Kubernetes DNS, metrics and Cilium operator bundles.
+    */
+    kubernetesAddons = import ../kubernetes-addons idr-lib;
+
+    /**
+    Evaluate the same cluster declaration as a Kubernetes state publisher.
+    Use `manifests` for public objects and `command` for a complete apply.
+
+    # Arguments
+
+    pkgs
+    : Packages for the machine that runs the command
+
+    declaration
+    : The Kubernetes state settings as a module
+    */
+    kubernetesState = pkgs: declaration:
+      (lib.evalModules {
+        modules = [(import ../kubernetes-state/declaration.nix {inherit idr-lib pkgs;}) declaration];
+      }).config;
+
+    /**
     A secret in place of a value in settings that are otherwise free-form:
     one that is resolved already, or a source that `sopsFile`, `previousOf`
     or a relation to a generated credential distinguishes from the settings around it. A module lists those it

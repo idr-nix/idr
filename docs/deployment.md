@@ -11,6 +11,13 @@ deploy -s .#some-machine -- -L
 `-s` skips the preliminary flake checks; omit it when you want to run them.
 `-- -L` enables Nix build logs.
 
+To deploy the machines that a change affects in one run, name them with
+`--targets`. The run activates them one after another:
+
+```sh
+deploy -s --targets .#some-machine .#other-machine -- -L
+```
+
 By default, `deploy` builds locally and copies missing store paths over SSH.
 The destination needs no DNS or binary cache access for the copy. If it can
 reach its caches, set `flake.deploy.nodes.some-machine.fastConnection = false`
@@ -69,6 +76,16 @@ IDR leaves the node timeout to deploy-rs and generated VM nodes default to
 precedence over these defaults. `confirmTimeout` controls the confirmation
 window after activation.
 
+A module of the machine can ask for more time, as a
+[Kubernetes drain](../nix/kubernetes-drain/README.md#deploy-to-a-worker) does.
+The system profile defaults to at least the longest such request. An explicit
+`activationTimeout` on the profile, node or flake must cover that minimum.
+The command-line `--activation-timeout` overrides the result without this check.
+
+To reserve time for an activation in your own NixOS module, set
+`idr.deploy.minimumActivationTimeout` in seconds. If waits run one after
+another, allow for their sum. Deploy-rs accepts at most 65,535 seconds.
+
 ### Rollback
 
 Deploy-rs enables two rollback mechanisms by default:
@@ -77,6 +94,16 @@ Deploy-rs enables two rollback mechanisms by default:
 - `magicRollback` attempts to roll back if activation is not confirmed over SSH.
 
 Deploy-rs confirms activation automatically by reconnecting over SSH.
+
+If an activation fails, the run stops. By default deploy-rs tries to roll
+back the failed profile and the profiles already activated in the same run.
+Later profiles keep their old configuration. Rollback does not restore
+application data. To leave successful profiles on their new generation,
+set this inside `perSystem`:
+
+```nix
+devshells.default.idr.deploy.rollbackSucceeded = false;
+```
 
 For a deliberate rollback from a working deployed generation, connect using the
 machine's SSH address and options. For example:

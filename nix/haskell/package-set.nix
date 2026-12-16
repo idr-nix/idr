@@ -13,6 +13,7 @@ haskellPackages.extend (final: previous: {
   });
   idr-agda-setup = final.callPackage ./idr-agda-setup {};
   idr-common = final.callPackage ./idr-common {};
+  idr-kubernetes = final.callPackage ./idr-kubernetes {};
   idr-netlink = final.callPackage ./idr-netlink {inherit nftables;};
   idr-datagram = final.callPackage ../connectivity/datagram {};
   idr-rendezvous = final.callPackage ../connectivity/nats {};

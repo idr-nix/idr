@@ -102,7 +102,23 @@ top: {lib, ...}: {
             ExecStart = "${openssl} s_server -quiet -www -accept 127.0.0.1:9102 -cert ${certificate}/cert.pem -key ${certificate}/key.pem";
           };
         };
+        systemd.services.test-mutual = {
+          wantedBy = ["multi-user.target"];
+          serviceConfig = {
+            DynamicUser = true;
+            ExecStart = "${openssl} s_server -quiet -www -accept 127.0.0.1:9103 -cert ${certificate}/cert.pem -key ${certificate}/key.pem -CAfile ${certificate}/cert.pem -Verify 1 -verify_return_error";
+          };
+        };
         idr.telemetry.sources = {
+          mutual.metrics.app = lib.recursiveUpdate (secure "*.test") {
+            tcp = {
+              port = 9103;
+              tls.client = {
+                cert = meshFixture.secret "client.crt";
+                certKey = meshFixture.secret "client.key";
+              };
+            };
+          };
           trusted.metrics.app = secure "metrics.test";
           mismatch.metrics.app = secure "other.test";
           untrusted.metrics.app = {
@@ -154,8 +170,8 @@ top: {lib, ...}: {
         };
       in
         assert boot;
-        # Six pull sockets of the check's own sources and two OTLP listeners per pushing source.
-        assert lib.length (lib.filter (name: lib.hasPrefix "idr-telemetry-pull-" name && !lib.hasPrefix "idr-telemetry-pull-idr-etcd-" name) values.sockets) == 6;
+        # One pull socket per listener and source, and two OTLP listeners per pushing source.
+        assert lib.length (lib.filter (name: lib.hasPrefix "idr-telemetry-pull-" name && !lib.hasPrefix "idr-telemetry-pull-idr-etcd-" name) values.sockets) == 7;
         assert lib.all (source:
           lib.all (port:
             lib.any (lib.hasPrefix "idr-telemetry-push-${source}-${toString port}-") values.sockets)
@@ -220,7 +236,7 @@ top: {lib, ...}: {
                 # the machine enables, such as network reconciliation traces.
                 for source in ("shop", "plain"):
                     assert len(sockets(source)) == 3
-                for source in ("trusted", "untrusted", "mismatch", "network"):
+                for source in ("trusted", "untrusted", "mismatch", "mutual", "network"):
                     assert len(sockets(source)) == 1
                 for unit in ["telemetry-collector", "idr-telemetry-scrape", "shop", "plain"]:
                     alpha.wait_for_unit(f"{unit}.service")
@@ -250,6 +266,20 @@ top: {lib, ...}: {
                 for source in ["mismatch", "untrusted"]:
                     address = sources[source]["metrics"]["app"]["address"]
                     alpha.fail(within("collector", curl + f"http://{address}/metrics"))
+
+            with subtest("client certificates arrive late and renew without stopping the gateway"):
+                gateway = invocation("idr-telemetry-scrape.service")
+                alpha.wait_for_unit("test-mutual")
+                mutual_url = "http://" + sources["mutual"]["metrics"]["app"]["address"] + "/metrics"
+                alpha.fail(within("collector", curl + mutual_url))
+                for user in ("first-monitor", "second-monitor"):
+                    alpha.succeed(
+                        f"cd /run/mesh-test-secrets && umask 027 && ${openssl} req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN={user} -out client.csr -keyout client.key && "
+                        "${openssl} x509 -req -in client.csr -CA ${certificate}/cert.pem -CAkey ${certificate}/key.pem -out client.crt -days 1",
+                        "chmod 0440 /run/mesh-test-secrets/client.key && systemctl reload mesh-test-secrets.target",
+                    )
+                    alpha.wait_until_succeeds(within("collector", curl + mutual_url) + f" | grep {user}", timeout=30)
+                    assert invocation("idr-telemetry-scrape.service") == gateway
 
             with subtest("programs push through their legs into the collector's namespace"):
                 receive()
