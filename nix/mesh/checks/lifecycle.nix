@@ -291,6 +291,48 @@ top: {lib, ...}: {
                   timeout=30,
               )
 
+          with subtest("read only what changed from etcd, and a whole service only after a deletion"):
+              def asked():
+                  sample = alpha.succeed("idr-mesh metrics /run/mesh-test.prom && cat /run/mesh-test.prom").splitlines()
+                  counters = [line.split(" ") for line in sample if line.startswith(("idr_mesh_discovery_", "idr_mesh_etcd_"))]
+                  return {name: float(value) for name, value in counters}
+
+              def reads(kind):
+                  return f'idr_mesh_discovery_reads_total{{mesh="{mesh_prefix}",kind="{kind}"}}'
+
+              # Both of alpha's workloads watch the service, each with reads of its own.
+              def wait_both(kind, before):
+                  retry(lambda _: asked()[reads(kind)] >= before[reads(kind)] + 2, timeout_seconds=60)
+                  return asked()
+
+              unrelated = scope + "333333333333/unrelated"
+              before = asked()
+              assert before[reads("full")] > 0, before
+              for kind in ("new", "reused"):
+                  assert before[f'idr_mesh_etcd_logins_total{{mesh="{mesh_prefix}",kind="{kind}"}}'] > 0, before
+              # The counters come with a delay. A sample that counts the first
+              # change counts every full read before it too.
+              alpha.succeed(admin + f"put {unrelated} first")
+              before = wait_both("incremental", before)
+              alpha.succeed(admin + f"put {unrelated} second")
+              after = wait_both("incremental", before)
+              assert after[reads("full")] == before[reads("full")], (before, after)
+              alpha.succeed(admin + f"del {unrelated}")
+              before = wait_both("full", after)
+
+              # A deletion and an insertion can leave the total unchanged.
+              # Losing beta's health report must still withdraw it from DNS.
+              health = scope + "333333333333/health/" + remote_replica["instance_id"]
+              saved_health = json.loads(alpha.succeed(admin + f"get {health} -w json"))["kvs"][0]
+              swap = f"printf '\\ndel {health}\\nput {unrelated} third\\n\\n\\n' | " + admin + "txn"
+              assert "SUCCESS" in alpha.succeed(swap)
+              wait_both("full", before)
+              expect_dns(alpha, "333333333333", [local_replica["address"]])
+              report = base64.b64decode(saved_health["value"]).decode()
+              alpha.succeed(admin + f"put --lease={int(saved_health['lease']):x} {health} '{report}'",
+                            admin + f"del {unrelated}")
+              expect_dns(alpha, "333333333333", [local_replica["address"], remote_replica["address"]])
+
           with subtest("restart registration without changing the live namespace or instance"):
               before = registration(beta)
               app_invocation = invocation(beta, "app")

@@ -24,7 +24,6 @@ module IDR.Mesh.PeerData
     parseRegistration,
     parseSnapshot,
     parseScopedSnapshot,
-    peerRetired,
     initiates,
     precedes,
     unique,
@@ -163,6 +162,7 @@ data Peer = Peer
     peerPort, peerHealthPort :: Int,
     peerAdverts :: Map ServiceId Advert,
     peerRevision :: Revision,
+    peerAuthority :: Maybe (Text, Integer),
     peerPresent :: Bool,
     -- By "<service id>/<name>" of a shared value, the SHA-256 fingerprints of
     -- the certificates in it that the instance relies on.
@@ -214,6 +214,7 @@ instance ToJSON Peer where
         "readiness" .= peerReadiness p
       ]
         ++ ["transport" .= t | Just t <- [peerTransport p]]
+        ++ ["authority" .= a | Just a <- [peerAuthority p]]
 
 data Retirement = Retirement
   { retirementServiceId :: ServiceId,
@@ -297,7 +298,7 @@ parsePeer service ident address revision present o = do
   checked <- o .:? "healthChecked" .!= False
   status <- o .:? "readiness" .!= if checked then R.unknown else R.ready
   label <- o .:? "instanceName"
-  pure (Peer service ident label address key addresses port health (remoteAdverts o) revision present reports weight checked status machine)
+  pure (Peer service ident label address key addresses port health (remoteAdverts o) revision Nothing present reports weight checked status machine)
   where
     ipLiteral value = case parseIP (T.unpack value) of
       Just ip -> pure (T.pack (show ip))
@@ -342,7 +343,9 @@ parseSnapshot prefix = withObject "mesh peer snapshot" $ \o -> do
       (service, ident, address) <- identity o
       observed <- observedAt revision "registrationRevision" o
       present <- o .: "registrationPresent"
-      parsePeer service ident address observed present o
+      parsed <- parsePeer service ident address observed present o
+      owner <- o .:? "authority"
+      pure parsed {peerAuthority = owner}
     cachedRetirement revision = withObject "cached mesh retirement" $ \o -> do
       (service, ident, address) <- identity o
       Retirement service ident address <$> o .: "publicKey" <*> observedAt revision "revision" o
@@ -367,15 +370,6 @@ parseScopedSnapshot prefix ownKey = withObject "mesh peer snapshot" $ \o -> do
 
 unique :: (Ord a) => [a] -> Bool
 unique xs = length xs == Set.size (Set.fromList xs)
-
-peerRetired :: [Retirement] -> Peer -> Bool
-peerRetired markers p = any applies markers
-  where
-    applies r =
-      retirementServiceId r == peerServiceId p
-        && retirementInstanceId r == peerInstanceId p
-        && retirementPublicKey r == peerPublicKey p
-        && peerRevision p <= retirementRevision r
 
 -- A host without advertised addresses cannot receive the first handshake, so it
 -- initiates; otherwise the lower key does. A peer without addresses cannot be

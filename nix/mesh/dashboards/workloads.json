@@ -156,6 +156,79 @@
     },
     {
       "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "id": 6,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (machine, mesh, kind) (rate(idr_mesh_discovery_reads_total{source=\"idr-mesh\", machine=~\"$machine\"}[$__rate_interval]))",
+          "legendFormat": "{{kind}} reads on {{machine}} ({{mesh}})",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (machine, mesh, kind) (rate(idr_mesh_etcd_logins_total{source=\"idr-mesh\", machine=~\"$machine\"}[$__rate_interval]))",
+          "legendFormat": "{{kind}} logins on {{machine}} ({{mesh}})",
+          "refId": "B"
+        }
+      ],
+      "title": "Reads of services from etcd",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
+      "id": 7,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (machine, mesh) (rate(idr_mesh_discovery_read_seconds_total{source=\"idr-mesh\", machine=~\"$machine\"}[$__rate_interval]))",
+          "legendFormat": "{{machine}} ({{mesh}})",
+          "refId": "A"
+        }
+      ],
+      "title": "Time reading services from etcd (total seconds per second)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
         "type": "loki",
         "uid": "${logs}"
       },
@@ -163,7 +236,7 @@
         "h": 10,
         "w": 24,
         "x": 0,
-        "y": 16
+        "y": 24
       },
       "id": 5,
       "targets": [

@@ -34,8 +34,11 @@ import Data.ByteArray.Encoding (Base (Base16), convertFromBase, convertToBase)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as B
 import Data.ByteString.Lazy qualified as BL
+import Data.Foldable (toList)
 import Data.IP (AddrRange, IP (..), IPv4, IPv6, isMatchedTo)
 import Data.List (sortOn)
+import Data.List.NonEmpty (NonEmpty (..))
+import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Text.Encoding qualified as TE
 import IDR.Mesh.Common (atomicWrite, decodeJson, describe, encodeState, logLine, optionalFile, readOptionalFile, readSaved, trySync)
@@ -180,12 +183,15 @@ exportDirectory = "/run/idr-mesh-transport"
 exportFile :: String -> FilePath
 exportFile name = exportDirectory </> name <.> "json"
 
--- Each peer's advert and WireGuard port, whether its registration is in etcd,
--- and this end's port. A peer that left etcd stays, so that a path that still
--- works is kept, but idr-connectivity need not look for another.
+-- Each peer machine's advert, the WireGuard ports of its peers, whether any of
+-- their registrations is in etcd, and this end's port. A peer that left etcd
+-- stays, so that a path that still works is kept, but idr-connectivity need
+-- not look for another.
 encodeExport :: Int -> [(Transport, Int, Bool)] -> ByteString
 encodeExport localPort peers =
-  BL.toStrict (encode (object ["version" .= (1 :: Int), "peers" .= map entry (sortOn order peers)])) <> "\n"
+  BL.toStrict (encode (object ["version" .= (1 :: Int), "peers" .= map entry (Map.elems machines)])) <> "\n"
   where
-    order (t, port, _) = (identity t, port)
-    entry (t, port, present) = object ["transport" .= t, "port" .= port, "localPort" .= localPort, "present" .= present]
+    machines = Map.fromListWith (flip (<>)) [(identity t, NE.singleton p) | p@(t, _, _) <- sortOn order peers]
+    order (t, port, present) = (identity t, not present, port)
+    entry ps@((t, _, present) :| _) =
+      object ["transport" .= t, "ports" .= [port | (_, port, _) <- toList ps], "localPort" .= localPort, "present" .= present]

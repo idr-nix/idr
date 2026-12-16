@@ -6,7 +6,7 @@ module IDR.Network.Daemon (serve, preflight, releaseHosts, retire, status, reque
 
 import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (async, cancel, poll)
+import Control.Concurrent.Async (async, cancel, concurrently_, poll)
 import Control.Concurrent.MVar (newMVar, withMVar)
 import Control.Concurrent.STM
 import Control.Exception (finally)
@@ -29,6 +29,7 @@ import IDR.Common.Log (describe, logLine, trySync)
 import IDR.Common.NetworkNamespace qualified as NS
 import IDR.Common.Process (callChild, limitDescriptors)
 import IDR.Common.State (decodeJson, encodeState, readJson, readSaved)
+import IDR.Network.Announced qualified as Announced
 import IDR.Network.Config as Config
 import IDR.Network.Connectivity qualified as Connectivity
 import IDR.Network.Firewall qualified as Firewall
@@ -347,8 +348,11 @@ reconcile mtu source workspaceId previous notices trigger requested = do
         pure result
   valid <- if cfg.connectivity then observeMTU "connectivity" (Connectivity.refresh source) else Nothing <$ Connectivity.forget source
   selections <- Connectivity.latest source
-  settled <- MTU.reconcile mtu observeMTU cfg selections touched (M.map (\(_, ds, _) -> ds) ends)
-  when (settled && valid == Just True) (Connectivity.acknowledge source)
+  listed <- if cfg.connectivity then observeMTU "announced" Announced.interfaces else pure (Just M.empty)
+  let followed = cfg {Config.namespaces = M.union ns (M.map fst announced), Config.wireguardMTU = cfg.wireguardMTU ++ map snd (M.elems announced)}
+      announced = fromMaybe M.empty listed
+  settled <- MTU.reconcile mtu observeMTU followed selections touched (M.map (\(_, ds, _) -> ds) ends)
+  when (settled && isJust listed && valid == Just True) (Connectivity.acknowledge source)
   progress <- if cfg.connectivity then Just <$> Connectivity.progress source settled else pure Nothing
   mark "wireguardMTU"
   let active = M.union reused (M.intersection ns routed)
@@ -495,8 +499,11 @@ serve = do
           let published = do
                 atomically (modifyTVar' notices (M.insertWith (+) "Connectivity" 1))
                 wake (Changed S.empty)
-              -- Without notifications, periodic scans still read the file.
-              follow = trySync (Connectivity.watch published) >>= either (logEvent "monitor" . describe) pure
+              announced which = do
+                atomically (modifyTVar' notices (M.insertWith (+) "WireGuard" 1))
+                wake (maybe Full (Changed . S.singleton) which)
+              -- Without notifications, periodic scans still read the files.
+              follow = trySync (concurrently_ (Connectivity.watch published) (Announced.watch announced)) >>= either (logEvent "monitor" . describe) pure
           next <- if cfg.connectivity then Just <$> async follow else pure Nothing
           writeIORef follower next
       loop mtu previous deadline trigger requested = do

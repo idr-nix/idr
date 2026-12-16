@@ -23,7 +23,7 @@ top: {
   trustState = name: "/var/lib/idr-etcd-trust/idr-etcd-proxy-${name}";
   # One at a time: a check of the endpoints, or a start with another
   # configuration.
-  locked = name: [(lib.getExe' pkgs.util-linux "flock") "/run/idr-etcd-trust-proxy-${name}.lock"];
+  trustLock = import ./certificate-lock.nix {inherit lib pkgs;} "trust-proxy" (lib.attrNames trusting);
   collecting = config.idr.telemetry.collecting or false;
   metricsDirectory = name: "idr-etcd-trust-proxy-${name}";
   metricsFile = name: "/run/${metricsDirectory name}/metrics.prom";
@@ -53,6 +53,7 @@ in {
         })
       proxies);
 
+      systemd.tmpfiles.rules = trustLock.files;
       systemd.services =
         lib.mapAttrs' (name: proxy:
           lib.nameValuePair "idr-etcd-proxy-${name}" (physical.client {
@@ -76,7 +77,7 @@ in {
               Type = "notify";
               ExecStartPre =
                 if proxy.caCert != null
-                then "+" + utils.escapeSystemdExecArgs (locked name ++ [trust "prepare" (trustState name) "${proxy.caCert}"])
+                then "+" + utils.escapeSystemdExecArgs (trustLock.command name ++ [trust "prepare" (trustState name) "${proxy.caCert}"])
                 # A bundle already holds all authorized roots, including after an emergency replacement.
                 else "+${lib.getExe' pkgs.coreutils "rm"} --recursive --force ${trustState name}";
               Restart = "on-failure";
@@ -128,9 +129,11 @@ in {
           lib.nameValuePair "idr-etcd-trust-proxy-${name}" (physical.client {
             description = "Check the certificates of etcd proxy ${name}";
             path = [pkgs.coreutils pkgs.openssl config.systemd.package];
-            serviceConfig = {
+            serviceConfig = hardening.network {
               Type = "oneshot";
-              ExecStart = utils.escapeSystemdExecArgs (locked name
+              DynamicUser = false;
+              ReadWritePaths = lib.optional (proxy.caCert != null) "-${trustState name}";
+              ExecStart = utils.escapeSystemdExecArgs (trustLock.command name
                 ++ (
                   if proxy.caBundle != null
                   then [trust "observe" "${proxy.caBundle}"]

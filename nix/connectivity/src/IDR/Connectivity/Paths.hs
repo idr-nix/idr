@@ -490,7 +490,7 @@ route cfg inv relay now p = do
       singles = map (\v -> Ports v v) . S.toAscList . S.fromList
       outgoingSetup = concatMap (.setupPorts) (M.elems clients)
       incomingSetup = concatMap (.setupPorts) (M.elems serving)
-      ports = singles (map (.port) mesh ++ concatMap (.ports) (M.elems clients) ++ outgoingSetup)
+      ports = singles (concatMap (.ports) mesh ++ concatMap (.ports) (M.elems clients) ++ outgoingSetup)
       listeners = singles (map (.localPort) mesh ++ concatMap (.ports) (M.elems serving) ++ incomingSetup)
       -- The peer can use DTLS over a smaller uplink even when this
       -- machine reaches the same relay over a stream.

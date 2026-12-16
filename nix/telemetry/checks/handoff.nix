@@ -154,8 +154,8 @@ top: {lib, ...}: {
         };
       in
         assert boot;
-        # Six pull sockets and two OTLP listeners per pushing source.
-        assert lib.length (lib.filter (lib.hasPrefix "idr-telemetry-pull-") values.sockets) == 6;
+        # Six pull sockets of the check's own sources and two OTLP listeners per pushing source.
+        assert lib.length (lib.filter (name: lib.hasPrefix "idr-telemetry-pull-" name && !lib.hasPrefix "idr-telemetry-pull-idr-etcd-" name) values.sockets) == 6;
         assert lib.all (source:
           lib.all (port:
             lib.any (lib.hasPrefix "idr-telemetry-push-${source}-${toString port}-") values.sockets)

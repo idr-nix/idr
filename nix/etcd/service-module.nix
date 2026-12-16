@@ -19,6 +19,13 @@ top: {
   in
     lib.filter (name: lib.any (option: option.highestPrio < (lib.mkOptionDefault null).priority) (lib.collect lib.isOption options.idr.etcd.${name})) declared;
   secrets = lib.filter top.idr-lib.isSecret (lib.attrValues cfg.settings);
+  metrics = import ./metrics.nix lib;
+  # The collector reads etcd's own metrics from the member's loopback
+  # listener, since the client endpoint may require a client certificate. A
+  # host member that idr.etcd.enable turns off joins no namespace: a scrape
+  # would then reach an unrelated listener on the host's loopback.
+  metricsURL = metrics.local cfg;
+  collecting = config.idr.telemetry.collecting && (cfg.mode != "host" || config.idr.network.join != null);
   # toString would write false as the empty string, which etcd reads as unset.
   render = value:
     if top.idr-lib.isSecret value
@@ -56,6 +63,7 @@ in {
       (lib.optional (cfg.mode == "mesh" && cfg.initialMembers != null) cfg.membership.password))
     top.self.modules.service.preset
     top.self.modules.service.mesh
+    top.self.modules.service.telemetry
     (lib.modules.importApply ./admission/service.nix top)
   ];
 
@@ -147,6 +155,13 @@ in {
       idr.secrets-used = secrets;
       idr.secrets-restarts = lib.unique (map (secret: secret.restartTarget) secrets);
       idr.stateDirectories.default = "/var/lib/private/${unit}";
+      idr.telemetry = {
+        metrics.etcd = lib.mkIf (collecting && metricsURL != "") {
+          format = "prometheus";
+          tcp.port = lib.toInt (lib.last (lib.splitString ":" metricsURL));
+        };
+        alerts.idr-etcd-member.rules = lib.mapAttrsRecursive (_: lib.mkDefault) (metrics.alerts unit);
+      };
       process.argv = member.launcher ++ ["${cfg.package}/bin/etcd"];
       systemd.service = {
         # Null leaves an option out, or to the launcher to fill at runtime.

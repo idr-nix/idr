@@ -65,6 +65,8 @@
   # what its own rules do not refuse.
   mesh = name: service: let
     local = "${address service.ipv6Prefix service.id}/96";
+    attached = service.dynamic or false;
+    meshRange = "${service.ipv6Prefix}::/48";
     inbound = lib.groupBy (entry: entry.proto) (lib.concatMap grants (sources service));
     # Every original UDP datagram needs the current grants. Look up its
     # service once, ignoring the low 32 bits that distinguish replicas.
@@ -97,24 +99,43 @@
       ++ lib.optional (inbound ? tcp) "meta l4proto udp ${reject}"
       ++ map direct (inbound.tcp or [])
       # Only tagged MTU echoes addressed to this service, inside WireGuard.
-      ++ lib.optional (config.idr.network.enable && mtu.enable && probing ? ${name})
+      ++ lib.optional (config.idr.network.enable && mtu.enable && (attached || probing ? ${name}))
       ''iifname "idr-mesh" ip6 daddr ${local} icmpv6 type echo-request @th,64,64 0x6964722d6d747531 accept''
       ++ ["meta l4proto tcp counter reject with tcp reset" reject]
     )
-    ++ chain "input" [
-      "type filter hook input priority filter; policy accept;"
-      ''iifname != "idr-mesh" iifname != "idrn*" accept''
-      ''iifname "idrn*" meta nfproto != ipv6 accept''
-      ''iifname "idrn*" ip6 daddr != ${local} accept''
-      # A peer can keep an answered UDP flow alive after its grant is withdrawn.
-      "ct state established,related meta l4proto != udp accept"
-      "ct state established,related ct direction reply accept"
-      # Not answered: a reset for a late segment would end its connection.
-      "ct state invalid drop"
-      "jump mesh_input"
-    ]
+    ++ chain "input" ([
+        "type filter hook input priority filter; policy accept;"
+      ]
+      ++ lib.optionals attached [
+        ''iifname "idr-mesh" ip6 daddr != ${local} drop''
+        ''iifname != { "lo", "idr-mesh" } ip6 daddr ${meshRange} drop''
+        ''iifname != { "lo", "idr-mesh" } ip6 saddr ${meshRange} drop''
+      ]
+      ++ [
+        ''iifname != "idr-mesh" iifname != "idrn*" accept''
+        ''iifname "idrn*" meta nfproto != ipv6 accept''
+        ''iifname "idrn*" ip6 daddr != ${local} accept''
+        # A peer can keep an answered UDP flow alive after its grant is withdrawn.
+        "ct state established,related meta l4proto != udp accept"
+        "ct state established,related ct direction reply accept"
+        # Not answered: a reset for a late segment would end its connection.
+        "ct state invalid drop"
+        "jump mesh_input"
+      ])
+    ++ lib.optionals attached (chain "forward" [
+      "type filter hook forward priority filter; policy accept;"
+      ''iifname "idr-mesh" drop''
+      ''oifname "idr-mesh" drop''
+    ])
     ++ chain "output" ([
         "type filter hook output priority filter; policy accept;"
+      ]
+      ++ lib.optionals attached [
+        ''oifname "idr-mesh" ip6 saddr != ${local} drop''
+        ''oifname != { "lo", "idr-mesh" } ip6 daddr ${meshRange} reject''
+        ''oifname != { "lo", "idr-mesh" } ip6 saddr ${meshRange} reject''
+      ]
+      ++ [
         ''oifname != "idr-mesh" oifname != "idrn*" accept''
         ''oifname "idrn*" meta nfproto != ipv6 accept''
         ''oifname "idrn*" ip6 saddr != ${local} accept''

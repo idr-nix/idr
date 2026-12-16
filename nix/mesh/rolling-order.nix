@@ -4,6 +4,7 @@
   pkgs,
   deferred,
   conditional,
+  dependents,
 }: let
   # A restart in its stop phase holds up any job ordered against it,
   # including starts of already active targets during a later switch.
@@ -46,18 +47,25 @@
   order = name: service: let
     before =
       lib.optional service.rolling.enable "idr-mesh-verify.service"
-      ++ lib.optional (config.idr.network.enable && !lib.elem name published) "idr-network-commit.service";
+      ++ lib.optional (networked && !lib.elem name published) "idr-network-commit.service";
   in
     pkgs.writeTextDir "etc/systemd/system/${name}.service.d/idr-mesh-order.conf" ''
       [Unit]
       Before=${lib.concatStringsSep " " before}
     '';
+  networked = config.idr.network.enable;
+  awaited = lib.optionals networked (lib.subtractLists published config.idr.network.awaitedUnits);
+  orderDependent = unit:
+    pkgs.writeTextDir "etc/systemd/system/${unit}.service.d/idr-mesh-order.conf" ''
+      [Unit]
+      ${lib.optionalString (lib.elem unit awaited) "Before=idr-network-commit.service"}
+    '';
 in {
   inherit independent;
-  packages = lib.mapAttrsToList order conditional;
+  packages = lib.mapAttrsToList order conditional ++ map orderDependent dependents;
   # The early generator directory takes precedence over /etc. Removing
   # the implicit ordering before a target still leaves its Wants intact.
-  generators.idr-mesh-order = lib.mkIf (conditional != {}) (pkgs.writers.writeNu "idr-mesh-order" ''
+  generators.idr-mesh-order = lib.mkIf (conditional != {} || dependents != []) (pkgs.writers.writeNu "idr-mesh-order" ''
     def main [normal: path, early: path, late: path] {
       let file = "/run/nixos/activation-no-wait-list"
       if not ($file | path exists) { return }
@@ -73,13 +81,13 @@ in {
   '');
   services =
     lib.concatMapAttrs workload workloads
-    // lib.optionalAttrs (workloads != {} && config.idr.network.enable) {
+    // lib.optionalAttrs (workloads != {} && networked) {
       # A direct port handoff needs the listener's startup and readiness.
       idr-network-commit = {...}: {
         options.after = lib.mkOption {
           apply =
             lib.subtractLists (map (name: "${name}.service")
-              (lib.subtractLists published (lib.attrNames workloads)));
+              (lib.subtractLists published (lib.attrNames workloads ++ dependents)));
         };
       };
     };

@@ -88,8 +88,9 @@ top: {lib, ...}: {
             alpha.wait_for_unit("idr-etcd-rbac-main.service")
             key = scope + "${id}/singleton"
 
-            def lease():
-                result = json.loads(alpha.succeed(admin + f"get {key} --write-out=json"))
+            def lease(*, acquiring=False):
+                command = admin + f"get {key} --write-out=json"
+                result = json.loads(alpha.wait_until_succeeds(command, timeout=15) if acquiring else alpha.succeed(command))
                 return next((kv["lease"] for kv in result.get("kvs", [])), None)
 
             def owner():
@@ -97,7 +98,7 @@ top: {lib, ...}: {
                     "systemctl is-active --quiet idr-mesh-active@owner.target && "
                     "systemctl is-active --quiet host-resource.service && test -e /run/idr-mesh-apply/owner/active"
                 )
-                held = lease()
+                held = lease(acquiring=True)
                 alpha.wait_for_unit("owner.service")
                 alpha.wait_for_unit("owner-helper.service")
                 shared = "mountpoint /run/idr-mesh/shared"

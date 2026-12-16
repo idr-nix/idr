@@ -130,6 +130,9 @@ top: {lib, ...}: {
       testScript =
         meshFixture.script
         + ''
+          import base64
+          import hashlib
+
           setup_mesh()
 
           def declared(machine, unit="rolling"):
@@ -205,6 +208,23 @@ top: {lib, ...}: {
           with subtest("the reports of instances whose runtime directories only they may enter list them in DNS"):
               alpha.succeed("test \"$(stat -c %a /run/mesh-test-alpha)\" = 700")
               beta.wait_until_succeeds(inside("getent ahostsv6 ${serviceId}.mesh") + " | awk '{print $1}' | sort -u | wc -l | grep -qx 3", timeout=60)
+          with subtest("the peer file prefers registered replicas and keeps the others for an outage"):
+              def peers(condition):
+                  beta.wait_until_succeeds(inside(f"jq -e '{condition}' /run/idr-mesh/peers/${serviceId}.json"), timeout=60)
+
+              peers(".instances | length == 3")
+              alpha.succeed("systemctl freeze idr-mesh-agent.service")
+              try:
+                  peers("(.members | length == 3) and ([.members[] | select(.registered == false)] | length == 2) "
+                        "and (.instances | length == 1 and .[0].registered != false)")
+                  assert beta.succeed(request("${serviceId}")).strip() == "beta"
+                  beta.succeed("touch /run/mesh-test-unready-beta")
+                  peers(".instances | length == 2 and all(.registered == false)")
+              finally:
+                  alpha.succeed("systemctl thaw idr-mesh-agent.service")
+                  beta.succeed("rm -f /run/mesh-test-unready-beta")
+              all_ready()
+              peers(".instances | length == 3 and all(.registered != false)")
           with subtest("the switch keeps the health requirement it saw before restarting"):
               def change(tag, generation):
                   old = inv(alpha, "rolling-2")
@@ -387,6 +407,8 @@ top: {lib, ...}: {
 
           with subtest("maintenance turns are operation specific"):
               beta.fail("ip route get 192.168.1.1")
+              # The switch does not wait until the canceled restart gave its turn back.
+              alpha.wait_until_succeeds(f"test -z \"$({turn})\"", timeout=15)
               alpha.succeed("idr-mesh turn acquire rolling work-a", "idr-mesh turn confirm rolling work-a")
               beta.fail("idr-mesh turn acquire rolling work-b")
               beta.succeed("idr-mesh turn release rolling work-b")
@@ -491,6 +513,23 @@ top: {lib, ...}: {
                   assert inv(alpha, unit) != previous
                   alpha.succeed(inside("nft list ruleset", unit) + " | grep 18080")
 
+          with subtest("a new namespace waits for its own read of the declaration"):
+              alpha.succeed("systemctl stop rolling-2.service", "systemctl stop idr-mesh-netns@rolling-2.service")
+              # Leave the first instance's watch open with the same declaration
+              # that the second instance has on disk. No new read can succeed.
+              proxy = int(alpha.succeed("systemctl show -p MainPID --value idr-etcd-proxy-main.service"))
+              assert proxy > 1
+              alpha.succeed(f"kill -STOP {proxy}")
+              try:
+                  alpha.succeed("systemctl start rolling-2.service", declared(alpha))
+                  for field in ("current", "own"):
+                      alpha.succeed(f"cmp $(jq -r '.declarations[0].{field}' /etc/idr-mesh/declarations/rolling*.json)")
+                  unknown(alpha, "rolling-2")
+              finally:
+                  alpha.succeed(f"kill -CONT {proxy}")
+              follows(alpha, "rolling-2")
+              all_ready()
+
           with subtest("turning off a machine's rolling restarts releases its turn and allows ordinary restarts"):
               assert alpha.succeed(marker.format("rolling-2")).strip() == "one"
               alpha.succeed("touch /run/mesh-test-unready-alpha-2", "systemctl restart rolling-2.service")
@@ -506,6 +545,27 @@ top: {lib, ...}: {
               alpha.succeed("systemctl restart rolling-2.service")
               assert inv(alpha, "rolling-2") != changed
               all_ready()
+
+          with subtest("a restart can rely on more replicas than etcd's own transaction limit allows"):
+              own = beta.succeed("ip netns exec idr-mesh-rolling wg show idr-mesh public-key").strip()
+              records = {
+                  base64.b64decode(entry["key"]).decode(): base64.b64decode(entry.get("value", "")).decode()
+                  for entry in json.loads(alpha.succeed(f"{admin} get {prefix} --prefix -w json"))["kvs"]
+              }
+              instance = next(key for key, value in records.items() if "/instances/" in key and own in value).rsplit("/", 1)[1]
+              lease = registration_lease(beta)
+              for start in range(0, 200, 50):
+                  puts = []
+                  for number in range(start, start + 50):
+                      copy = base64.b64encode(hashlib.sha256(str(number).encode()).digest()).decode()
+                      for kind in ("instances", "health"):
+                          value = json.dumps(records[f"{prefix}{kind}/{instance}"].replace(own, copy))
+                          puts.append(f"put {prefix}{kind}/{0xff000000 + number:x} {value} --lease={lease}")
+                  alpha.succeed(f"{admin} txn <<'EOF'\n\n" + "\n".join(puts) + "\n\n\nEOF")
+              # beta's policy needs 67 of the 203 replicas.
+              old = inv(beta)
+              beta.succeed("systemctl restart rolling.service")
+              assert inv(beta) != old
         '';
     });
   };

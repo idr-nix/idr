@@ -94,7 +94,8 @@ top: {lib, ...}: {
           system.services =
             {ceph = common.service declaration local;}
             // services name config.system.services.ceph;
-          specialisation.rotated.configuration.system.services = lib.mkForce ({
+          # Only Ceph and the tenants change: the mesh's etcd stays.
+          specialisation.rotated.configuration.system.services = lib.mapAttrs (_: lib.mkForce) ({
               ceph = common.service rotated local;
             }
             // services name config.specialisation.rotated.configuration.system.services.ceph);

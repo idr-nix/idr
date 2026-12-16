@@ -7,8 +7,9 @@
 -- work on one workload. systemd starts it on demand through its socket, and it
 -- exits once idle or stopped. It never tears anything down on exit, so a
 -- restart is free.
-module IDR.Mesh.Netd.Server (Config (..), serve, prepareDns) where
+module IDR.Mesh.Netd.Server (Config (..), serve, detachAll, prepareDns) where
 
+import Control.Concurrent qualified as Conc
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Concurrent.STM (TVar, check, modifyTVar', orElse, readTVar, registerDelay, stateTVar)
 import Control.Concurrent.STM qualified as STM
@@ -18,9 +19,11 @@ import Data.Aeson
 import Data.Aeson.Types (parseEither)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.IP (IP)
+import Data.List (partition)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust)
@@ -30,13 +33,14 @@ import Data.Text qualified as T
 import Effectful
 import Effectful.Concurrent (Concurrent, forkFinally, runConcurrent, threadDelay)
 import Effectful.Concurrent.STM (atomically, readTVarIO)
-import Effectful.Exception (finally, trySync)
+import Effectful.Exception (bracket, finally, trySync)
 import Effectful.Reader.Static (Reader, asks, runReader)
 import GHC.Conc (threadWaitReadSTM)
 import IDR.Common.Certificate (Fingerprint, fingerprintText)
 import IDR.Common.Process (callChild, readChild)
 import IDR.Mesh.Addresses qualified as Addresses
 import IDR.Mesh.Apply qualified as Apply
+import IDR.Mesh.Attachment qualified as A
 import IDR.Mesh.Common
   ( atomicWritePrivate,
     atomicWriteWithMode,
@@ -52,21 +56,26 @@ import IDR.Mesh.Common
   )
 import IDR.Mesh.Common qualified as Common
 import IDR.Mesh.Desired qualified as D
+import IDR.Mesh.Device qualified as Device
 import IDR.Mesh.Dns qualified as Dns
 import IDR.Mesh.Effects
-import IDR.Mesh.Identity (InstanceId, InstanceName, ServiceId, serviceIdText, singletonInstance)
+import IDR.Mesh.Firewall qualified as Firewall
+import IDR.Mesh.Identity (InstanceId, InstanceName, ServiceId, meshAddress, serviceIdText, singletonInstance)
 import IDR.Mesh.Inventory qualified as Inventory
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.Netd
 import IDR.Mesh.Netd.Shared qualified as Shared
+import IDR.Mesh.Netd.Trust qualified as Trust
 import IDR.Mesh.Netns qualified as Netns
 import IDR.Mesh.PSK qualified as PSK
 import IDR.Mesh.PSK.Keys (keys)
 import IDR.Mesh.PeerData (Settings (settingsId, settingsPrefix))
+import IDR.Mesh.Readiness qualified as R
 import IDR.Mesh.Sharing (sharedDirectory)
 import IDR.Mesh.Sharing qualified as Sharing
 import IDR.Mesh.Singleton qualified as Singleton
 import IDR.Mesh.Transport qualified as Transport
+import IDR.Mesh.UnitState (shuttingDown, unitActive, unitState)
 import IDR.Mesh.WireGuard qualified as WG
 import IDR.Underlay.SocketActivation (requireSocket, withActivatedSockets)
 import Network.Socket
@@ -76,13 +85,16 @@ import Network.Socket
     accept,
     close,
     getPeerCredential,
+    recvFd,
     withFdSocket,
   )
-import Network.Socket.ByteString (sendAll)
+import Network.Socket.ByteString (recv, sendAll)
 import System.Directory (createDirectoryIfMissing, doesFileExist, removePathForcibly)
 import System.FilePath (dropExtension, takeExtension, (</>))
 import System.Posix.Files (readSymbolicLink, setFileMode)
+import System.Posix.IO (FdOption (CloseOnExec), closeFd, setFdOption)
 import System.Posix.Signals (Handler (Catch), installHandler, sigTERM)
+import System.Posix.Types (Fd (..))
 import System.Timeout (timeout)
 import UnliftIO.Async (pooledForConcurrentlyN, pooledForConcurrentlyN_)
 
@@ -96,6 +108,11 @@ data Env = Env
     agentIdentity :: IORef (Maybe (String, Integer, Integer)),
     -- Port allocation runs one workload at a time.
     ports :: MVar (),
+    occupied :: TVar (Set.Set A.Key),
+    firewallLock :: MVar (),
+    -- Work on attachments, whose number a runtime decides.
+    attaching :: Common.Slots,
+    inventoryOf :: IO Inventory.Inventory,
     -- Open connections.
     active :: TVar Int,
     -- The newest connection that sent each workload a desired state.
@@ -115,20 +132,54 @@ serve settings = withActivatedSockets $ \case
     requireSocket [AF_UNIX] Stream listener
     stopped <- STM.newTVarIO False
     _ <- installHandler sigTERM (Catch (STM.atomically (STM.writeTVar stopped True))) Nothing
-    env <- Env <$> newIORef settings <*> newIORef Nothing <*> newMVar () <*> STM.newTVarIO 0 <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty <*> Transport.selectedReader
-    runEff . runConcurrent . runLog . runLocks . runReader env $ do
-      republishUnusable
-      acceptUntilIdle stopped listener 0
+    withServer settings (republishUnusable >> acceptUntilIdle stopped listener 0)
   _ -> fail "idr-mesh netd requires exactly one activated socket"
+
+withServer :: Config -> (forall es. (Server es) => Eff es a) -> IO a
+withServer settings action = do
+  reserved <- Set.fromList <$> A.listing
+  env <- Env <$> newIORef settings <*> newIORef Nothing <*> newMVar () <*> STM.newTVarIO reserved <*> newMVar () <*> Common.newSlots <*> Inventory.cachedReader <*> STM.newTVarIO 0 <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty <*> Transport.selectedReader
+  runEff . runConcurrent . runLog . runLocks . runReader env $ action
+
+-- When the last template leaves the configuration. A deployment that also
+-- removes the mesh stops netd with its socket, and systemd starts it no
+-- more. The attached namespaces live on without it, so this process then
+-- takes netd's place once netd has ended. At shutdown they end anyway.
+detachAll :: IO ()
+detachAll = do
+  stopping <- shuttingDown
+  unless stopping $ do
+    result <- Common.trySync (requestWithin 900 DetachAll)
+    case result of
+      Right () -> pure ()
+      Left err -> do
+        gone <- withdrawn
+        unless gone (E.throwIO err)
+        ended <- timeout 60000000 awaitEnd
+        unless (isJust ended) (fail "netd did not end")
+        -- Detaching allocates no port.
+        withServer (Config 0 0) (refreshAttachments True)
+  where
+    awaitEnd = do
+      unit <- unitState "idr-mesh-netd"
+      unless (any ((`elem` ["inactive", "failed"]) . unitActive) unit) (Conc.threadDelay 200000 >> awaitEnd)
 
 -- Port allocation runs one workload at a time, and each keeps its lock while it
 -- waits for that. The others can meanwhile confirm the leases of singletons.
 republishUnusable :: (Server es) => Eff es ()
 republishUnusable = do
-  files <- liftIO (listIfPresent statusDirectory)
-  let running = [ns | file <- files, takeExtension file == ".json", Right ns <- [NS.parseService (dropExtension file)]]
+  (attached, ordinary) <- liftIO runningWorkloads
   background $ withEffToIO (ConcUnlift Persistent Unlimited) $ \run ->
-    pooledForConcurrentlyN_ 8 running $ \ns -> run (trySync (republish ns) >>= either (logLine . describe) pure)
+    pooledForConcurrentlyN_ 8 (ordinary ++ attached) $ \ns -> run (trySync (republish ns) >>= either (logLine . describe) pure)
+
+-- The attached workloads, whose number a runtime decides, and the others.
+runningWorkloads :: IO ([NS.Workload], [NS.Workload])
+runningWorkloads = do
+  files <- listIfPresent statusDirectory
+  pure $
+    partition
+      (isJust . A.slot . NS.serviceName)
+      [ns | file <- files, takeExtension file == ".json", Right ns <- [NS.parseService (dropExtension file)]]
 
 -- A status this release cannot read, for example one an older or newer
 -- release wrote before a switch, is published again from the applied state.
@@ -229,22 +280,42 @@ isAgent cache (pid, uid) = do
 answer :: (Server es) => Integer -> Socket -> Eff es ()
 answer n conn = do
   (pid, uid, _) <- liftIO (getPeerCredential conn)
-  received <- liftIO (timeout 10000000 (receiveAll conn))
-  reply <- case eitherDecodeStrict' <$> received of
-    Nothing -> pure (Failed "Timed out reading a netd request")
-    Just (Left err) -> pure (Failed ("Invalid netd request: " ++ err))
-    Just (Right r) -> do
-      -- The socket group includes mesh operators. Only the agent that holds
-      -- the etcd credentials may open an elected workload's packet paths.
-      allowed <- case r of
-        Fence {} | uid /= Just 0 -> do
-          cache <- asks agentIdentity
-          let peer = (,) <$> fmap toInteger pid <*> fmap toInteger uid
-          liftIO (maybe (pure False) (isAgent cache) peer)
-        _ -> pure (uid == Just 0 || unprivileged r)
-      if allowed
-        then either (Failed . describe) (const Done) <$> trySync (perform n r)
-        else pure (Failed "Netd request not permitted")
+  let timed action = timeout 10000000 action >>= maybe (fail "Timed out reading a netd request") pure
+      receive prefix = do
+        rest <- timed (receiveAll conn)
+        either fail pure (eitherDecodeStrict' (prefix <> rest))
+      withFd = do
+        raw <- timed (recvFd conn)
+        when (raw < 0) (fail "Missing namespace descriptor")
+        let fd = Fd raw
+        setFdOption fd CloseOnExec True `E.onException` closeFd fd
+        pure fd
+      privileged r = case r of
+        Fence {} -> True
+        Address ns _ -> isJust (A.slot (NS.serviceName ns))
+        Desired ns _ -> isJust (A.slot (NS.serviceName ns))
+        Deliver ns _ -> isJust (A.slot (NS.serviceName ns))
+        _ -> False
+      handle = do
+        opening <- liftIO (timed (recv conn 1))
+        if opening == "!" && uid == Just 0
+          then bracket (liftIO withFd) (liftIO . closeFd) $ \fd -> do
+            r <- liftIO (sendAll conn "!" >> receive BS.empty)
+            case r of
+              Attach template k label -> attachNamespace template k label fd
+              _ -> liftIO (fail "Unexpected namespace descriptor")
+          else do
+            r <- liftIO (receive opening)
+            allowed <-
+              if uid /= Just 0 && privileged r
+                then do
+                  cache <- asks agentIdentity
+                  let peer = (,) <$> fmap toInteger pid <*> fmap toInteger uid
+                  liftIO (maybe (pure False) (isAgent cache) peer)
+                else pure (uid == Just 0 || unprivileged r)
+            unless allowed (liftIO (fail "Netd request not permitted"))
+            perform n r
+  reply <- either (Failed . describe) (const Done) <$> trySync handle
   case reply of
     Failed message -> logLine message
     Done -> pure ()
@@ -253,14 +324,26 @@ answer n conn = do
 -- `n` is the request's connection number.
 perform :: (Server es) => Integer -> Request -> Eff es ()
 perform n = \case
+  Attach {} -> liftIO (fail "An attachment needs a namespace descriptor")
+  Detach k -> withAttachment k (mapM_ detachNamespace)
+  Readiness k state -> withAttachment k $ \found -> case found of
+    Just e | A.phase e == A.Attached -> unless (A.health e == state) (liftIO (A.store e {A.health = state}))
+    _ -> liftIO (fail "Inactive mesh attachment")
+  Adopt k generation -> withAttachment k $ \found -> case found of
+    Just e | A.phase e == A.Attached -> do
+      let ns = A.workload e
+      locked (NS.serviceName ns) . liftIO $ Trust.adopt k generation (reportTrust ns)
+    _ -> liftIO (fail "Inactive mesh attachment")
+  RefreshAttachments -> refreshAttachments False
+  DetachAll -> refreshAttachments True
   Up ns -> workload ns (up ns)
   Down ns -> locked (NS.serviceName ns) (down ns)
   MigrateTransport ns -> workload ns (migrateTransport ns)
   Apply ns -> workload ns (reapply ns)
-  Desired ns desired -> workload ns (desire n ns desired)
-  Address ns ident -> locked (NS.serviceName ns) (assign ns ident)
+  Desired ns desired -> workload ns . turnOf ns $ checkActive ns >> desire n ns desired
+  Address ns ident -> locked (NS.serviceName ns) . turnOf ns $ checkActive ns >> assign ns ident
   Prune -> prune
-  Deliver ns delivery -> locked (NS.serviceName ns) (deliverValues n ns delivery)
+  Deliver ns delivery -> locked (NS.serviceName ns) (checkActive ns >> deliverValues n ns delivery)
   Prepare ns -> locked (NS.serviceName ns) (prepareValues ns)
   Refresh -> refresh
   Started ns -> locked (NS.serviceName ns) (startedWith ns)
@@ -279,6 +362,150 @@ perform n = \case
         Just cfg -> Singleton.grant ns entry cfg generation until'
         Nothing -> fail "Workload is not a singleton candidate"
   Expire ns -> locked (NS.serviceName ns) (liftIO (Singleton.expire ns))
+
+-- Taken last, under the locks of one attachment.
+turn :: (Server es) => Eff es a -> Eff es a
+turn action = do
+  slots <- asks attaching
+  withEffToIO (ConcUnlift Persistent Unlimited) $ \run -> Common.withSlot slots (const (run action))
+
+-- Ordinary workloads never wait for attachments.
+turnOf :: (Server es) => NS.Workload -> Eff es a -> Eff es a
+turnOf ns = if isJust (A.slot (NS.serviceName ns)) then turn else id
+
+-- Serialize by runtime key even when a second caller names a different
+-- template. Lock the namespace too while checking for an existing tunnel.
+withAttachment :: (Server es) => A.Key -> (Maybe A.Entry -> Eff es a) -> Eff es a
+withAttachment k action =
+  exclusive ("/attachment/" ++ T.unpack (A.keyText k)) (liftIO (A.readEntry k) >>= action)
+
+checkActive :: (Server es) => NS.Workload -> Eff es ()
+checkActive ns = do
+  let name = NS.serviceName ns
+  when (isJust (A.slot name)) $ do
+    live <- liftIO (A.current name)
+    declared <- asks inventoryOf >>= liftIO
+    unless (maybe False (selected declared) live) $ liftIO (fail "Stale mesh attachment")
+
+selected :: Inventory.Inventory -> A.Entry -> Bool
+selected inventory e = case Inventory.lookupService (NS.serviceName (A.workload e)) inventory of
+  Just t -> A.service e == Inventory.id t && A.mesh e == Inventory.ipv6Prefix t
+  Nothing -> False
+
+attachNamespace :: (Server es) => A.Template -> A.Key -> Maybe InstanceName -> Fd -> Eff es ()
+attachNamespace template k label fd = withAttachment k $ \previous -> do
+  inode <- liftIO (A.namespaceInode fd)
+  exclusive ("/namespace/" ++ show inode) $ do
+    inventory <- asks inventoryOf >>= liftIO
+    policy <-
+      maybe (liftIO (fail "Unknown mesh template")) (pure . Inventory.policy) $
+        Map.lookup (A.templateName template) (Inventory.templates inventory)
+    let ns = A.instanceWorkload k template
+    alias <- liftIO (Firewall.owner ns)
+    let entry = A.Entry k template (Inventory.ipv6Prefix policy) (Inventory.id policy) label inode alias A.Checking R.unknown
+        e = fromMaybe entry previous
+    unless (e {A.phase = A.Checking, A.health = R.unknown} == entry) $
+      liftIO (fail "Mesh attachment identity changed")
+    when (A.phase e `elem` [A.Fencing, A.Fenced]) $ liftIO (fail "Mesh attachment is being removed")
+    slots <- asks occupied
+    Config {firstPort, lastPort} <- asks config >>= liftIO . readIORef
+    let capacity = lastPort - firstPort + 1 - Map.size (Inventory.services inventory)
+        reserve = do
+          held <- readTVar slots
+          when (Set.notMember k held && Set.size held >= capacity) $
+            STM.throwSTM (userError "Mesh attachment capacity exhausted")
+          STM.writeTVar slots (Set.insert k held)
+        releaseAbsent = do
+          left <- liftIO (A.readEntry k)
+          when (left == Nothing) $ atomically (modifyTVar' slots (Set.delete k))
+    workload ns $ do
+      atomically reserve
+      flip finally releaseAbsent $ do
+        when (previous == Nothing) (liftIO (A.store e))
+        liftIO (A.reserve e `E.onException` when (A.phase e == A.Checking) (A.erase e))
+        liftIO (A.pin e fd)
+        activateAttachment e
+
+activateAttachment :: (Server es) => A.Entry -> Eff es ()
+activateAttachment e = turn $ do
+  let ns = A.workload e
+  lock <- asks firewallLock
+  liftIO (A.reserve e)
+  when (A.phase e == A.Checking) $ liftIO $ do
+    -- The intent precedes creation. Once creation starts, a retry is
+    -- allowed to finish a partially configured WireGuard device.
+    taken <- Device.present (NS.Pinned ns)
+    when taken $ do
+      A.unpin e
+      A.erase e
+      fail "Network namespace already has a mesh interface"
+    A.store e {A.phase = A.Connecting}
+  liftIO (A.announce ns >> Firewall.install lock ns)
+  if A.phase e == A.Attached
+    then do
+      present <- liftIO (Device.present (NS.Pinned ns))
+      if present then reapply ns else up ns
+    else up ns
+  publishTrust ns (A.key e) Nothing
+
+-- Close the packet path before dropping the registration and pins. A
+-- missing manager or unavailable etcd cannot postpone local withdrawal.
+detachNamespace :: (Server es) => A.Entry -> Eff es ()
+detachNamespace e = do
+  let ns = A.workload e
+      name = NS.serviceName ns
+  exclusive ("/namespace/" ++ show (A.inode e)) . exclusive name . turn $ do
+    lock <- asks firewallLock
+    unless (A.phase e `elem` [A.Checking, A.Fenced]) $ liftIO $ do
+      A.store e {A.phase = A.Fencing}
+      pinned <- A.pinned e
+      unless pinned (fail "Lost the reference to an attached network namespace")
+      A.reserve e
+      Netns.remove ns
+      removeIfExists (statusFile name)
+      Firewall.remove lock ns (A.ownerAlias e)
+      A.store e {A.phase = A.Fenced}
+    queue <- asks pending
+    seen <- asks newest
+    delivered <- asks newestDelivery
+    atomically $ do
+      modifyTVar' queue (Map.delete name)
+      modifyTVar' seen (Map.delete name)
+      modifyTVar' delivered (Map.delete name)
+    liftIO $ do
+      A.unpin e
+      mapM_ removePathForcibly [keysDirectory ns, runtime ns, pskRoot </> name]
+      A.erase e
+    slots <- asks occupied
+    atomically (modifyTVar' slots (Set.delete (A.key e)))
+
+refreshAttachments :: (Server es) => Bool -> Eff es ()
+refreshAttachments stopping = do
+  keys' <- liftIO A.listing
+  failed <- withEffToIO (ConcUnlift Persistent Unlimited) $ \run ->
+    fmap concat . pooledForConcurrentlyN 8 keys' $ \k -> run $ do
+      result <- trySync $ withAttachment k $ mapM_ $ \e -> do
+        ended <- if stopping then pure True else obsolete e
+        if ended
+          then detachNamespace e
+          else do
+            pinned <- liftIO (A.pinned e)
+            if not pinned && A.phase e == A.Checking
+              then detachNamespace e
+              else do
+                unless pinned (liftIO (fail "Missing pinned namespace"))
+                exclusive ("/namespace/" ++ show (A.inode e)) $
+                  workload (A.workload e) (activateAttachment e)
+      case result of
+        Right () -> pure []
+        Left err -> [A.keyText k] <$ logFailure "Could not update attached namespace" err
+  unless (null failed) $ liftIO (fail ("Could not update attachments: " ++ show failed))
+
+-- Its template is gone, or its removal was interrupted.
+obsolete :: (Server es) => A.Entry -> Eff es Bool
+obsolete e = do
+  inventory <- asks inventoryOf >>= liftIO
+  pure (not (selected inventory e) || A.phase e `elem` [A.Fencing, A.Fenced])
 
 -- Work on one workload never overlaps. It starts by writing the workload's
 -- pending key stores. Work that reads them fails while they cannot be
@@ -386,8 +613,8 @@ up ns = do
   configured <- liftIO (readJson (Apply.settings (paths ns)))
   let service = settingsId configured
   registered <- liftIO (readState instanceVersion (instanceFile ns))
-  inventory <- liftIO Inventory.readInventory
-  let candidate = Map.lookup (NS.serviceName ns) (Inventory.services inventory) >>= Inventory.singleton
+  inventory <- asks inventoryOf >>= liftIO
+  let candidate = Inventory.lookupService (NS.serviceName ns) inventory >>= Inventory.singleton
   case registered of
     Just (owner, ident) | owner == service && ident /= singletonInstance && not (isJust candidate) -> address ns configured ident
     Just _ -> liftIO (mapM_ removeIfExists [instanceFile ns, desiredFile ns])
@@ -478,6 +705,7 @@ assign ns ident = do
       atomicWritePrivate (instanceFile ns) (encodeState instanceVersion current)
       live <- readStatus (NS.serviceName ns)
       forM_ live $ \status -> writeStatus ns status {addressed = Just current}
+    when (isJust (A.slot (NS.serviceName ns))) (reapply ns)
 
 address :: (Server es) => NS.Workload -> Settings -> InstanceId -> Eff es ()
 address ns configured ident =
@@ -488,7 +716,7 @@ inventoryEntry :: NS.Workload -> IO Inventory.Service
 inventoryEntry ns = do
   inventory <- Inventory.readInventory
   let name = NS.serviceName ns
-  maybe (fail (name ++ " is not in the mesh inventory")) pure (Map.lookup name (Inventory.services inventory))
+  maybe (fail (name ++ " is not in the mesh inventory")) pure (Inventory.lookupService name inventory)
 
 -- A changed value the workload follows reloads it, if it can be. Values that
 -- a newer connection overtook on their way to the workload's lock, as from a
@@ -499,17 +727,19 @@ deliverValues n ns delivery = do
   let name = NS.serviceName ns
       claim seen = (Map.lookup name seen, Map.insertWith max name n seen)
   before <- atomically (stateTVar newest claim)
-  unless (any (> n) before) $ do
-    service <- liftIO (inventoryEntry ns)
-    liftIO $ do
-      prepare ns
-      -- Fresh only for the namespace that now runs: a convergence that served
-      -- an earlier one, before the agent noticed its new key, delivers its own.
-      current <- readStatus name
-      let fresh = isJust (Sharing.deliveryFresh delivery) && (publicKey <$> current) == Sharing.deliveryFresh delivery
-      due <- Shared.deliver name service delivery fresh
-      when due $ Shared.reload name
-    relabel ns service
+  unless (any (> n) before) $ case A.slot name of
+    Just (k, _) -> publishTrust ns k (Just delivery)
+    Nothing -> do
+      service <- liftIO (inventoryEntry ns)
+      liftIO $ do
+        prepare ns
+        -- Fresh only for the namespace that now runs: a convergence that served
+        -- an earlier one, before the agent noticed its new key, delivers its own.
+        current <- readStatus name
+        let fresh = isJust (Sharing.deliveryFresh delivery) && (publicKey <$> current) == Sharing.deliveryFresh delivery
+        due <- Shared.deliver name service delivery fresh
+        when due $ Shared.reload name
+      relabel ns service
 
 -- Publishes a running workload's labels where they changed.
 relabel :: (Server es) => NS.Workload -> Inventory.Service -> Eff es ()
@@ -525,6 +755,26 @@ relabel ns service = do
     if written
       then liftIO (stored ns) >>= converge PSK.KeepLast ns Nothing
       else liftIO (fail ("The new labels of " ++ name ++ " wait for its key stores"))
+
+-- The certificates that an attachment's template grants, for its caller to
+-- read.
+publishTrust :: (Server es) => NS.Workload -> A.Key -> Maybe Sharing.Delivery -> Eff es ()
+publishTrust ns k delivery = do
+  let name = NS.serviceName ns
+  inventory <- asks inventoryOf >>= liftIO
+  service <- maybe (liftIO (fail "Unknown mesh template")) pure (Inventory.lookupService name inventory)
+  trusted <- liftIO $ do
+    prepare ns
+    mapM_ (Shared.checkDelivery name service) delivery
+    Shared.granted service . maybe id Shared.received delivery <$> Shared.recorded name service
+  exclusive Trust.bundles . liftIO $ Trust.publish k service trusted (reportTrust ns)
+  liftIO $ Shared.writeRecord name service trusted
+
+-- Each delivery asks for it, so an unchanged report writes nothing.
+reportTrust :: NS.Workload -> Map Text [Text] -> IO ()
+reportTrust ns current = do
+  previous <- readReports ns
+  unless (previous == current) $ updateReports ns (const current)
 
 -- A workload starts: it relies on the certificates that it now trusts. The
 -- reports on its own service's values stay.
@@ -560,7 +810,10 @@ refresh = do
   configured <- liftIO inventoryNow
   settings <- asks config
   liftIO . forM_ (Inventory.transportPorts configured) $ writeIORef settings . uncurry Config
-  let names = Map.keys (Inventory.services configured)
+  (attached, _) <- liftIO runningWorkloads
+  -- An instance whose template left the inventory is about to be detached.
+  let known name = isJust (Inventory.lookupService name configured)
+      names = Map.keys (Inventory.services configured) ++ filter known (map NS.serviceName attached)
   failed <- withEffToIO (ConcUnlift Persistent Unlimited) $ \run ->
     fmap concat . pooledForConcurrentlyN 8 names $ \name -> run $ do
       refreshed <- trySync $ do
@@ -580,20 +833,29 @@ refresh = do
   unless (null failed) . liftIO . fail $ "Could not refresh the shared values of " ++ unwords failed
 
 -- A workload's key stores, applied state and shared values go once it left
--- the inventory and is down.
+-- the inventory and is down. A namespace can be attached while a deployment
+-- removes its template, after the others were detached. It goes here, as the
+-- agent asks for this once it has read the new inventory.
 prune :: (Server es) => Eff es ()
 prune = do
+  exclusive Trust.bundles (liftIO Trust.sweep)
   inventory <- liftIO Inventory.readInventory
   names <- liftIO (Set.fromList . concat <$> mapM listIfPresent [pskRoot, appliedRoot, sharedDirectory])
   forM_ (Set.filter (`Map.notMember` Inventory.services inventory) names) $ \name ->
     locked name $ do
       -- A deployment may have brought it back meanwhile.
-      current <- liftIO Inventory.readInventory
       up' <- liftIO (doesFileExist (statusFile name))
+      current <- asks inventoryOf >>= liftIO
       unless (up' || Map.member name (Inventory.services current)) $ do
         liftIO (mapM_ (removePathForcibly . (</> name)) [pskRoot, appliedRoot, sharedDirectory])
         queue <- asks pending
         atomically (modifyTVar' queue (Map.delete name))
+  keys' <- liftIO A.listing
+  forM_ keys' $ \k -> do
+    result <- trySync . withAttachment k $ mapM_ $ \e -> do
+      ended <- obsolete e
+      when ended (detachNamespace e)
+    either (logFailure "Could not detach a withdrawn namespace") pure result
 
 -- Without a desired state only declarations are applied.
 converge ::
@@ -636,12 +898,28 @@ persist ns outcome = do
 -- Publishes the workload's status and DNS zones, including those of the
 -- services it forwards in its linked workloads' views.
 finish :: (Server es) => NS.Workload -> Apply.Outcome -> Eff es ()
+finish ns outcome | Just (k, _) <- A.slot (NS.serviceName ns) = liftIO $ do
+  current <- A.readEntry k >>= maybe (fail "Missing attached namespace") pure
+  unless (A.workload current == ns && A.phase current `elem` [A.Connecting, A.Attached]) (fail "Attachment was withdrawn")
+  assigned <- readSaved instanceVersion (instanceFile ns)
+  let ready = Apply.serving outcome
+      peers = [object ["service" .= service, "address" .= at, "name" .= label, "weight" .= (Map.lookup service ready >>= Map.lookup at)] | (service, at, label) <- Apply.installed outcome]
+      addr = do
+        (owner, ident) <- assigned
+        guard (owner == A.service current)
+        pure (meshAddress (A.mesh current) owner ident)
+      view = object ["key" .= k, "template" .= A.template current, "service" .= A.service current, "name" .= A.label current, "address" .= addr, "aliases" .= Map.fromList (Apply.named outcome), "peers" .= peers]
+      content = encodeState 1 view
+  previous <- Common.readOptionalFile (A.viewFile k)
+  unless (previous == Just content) (atomicWriteWithMode 0o600 (A.viewFile k) content)
+  when (A.phase current /= A.Attached) (A.store current {A.phase = A.Attached})
+  publish ns outcome
 finish ns outcome = liftIO $ do
   publish ns outcome
-  service <- describePeers ns outcome
-  dns <- readDns
   let serving = Apply.serving outcome
-      name = NS.serviceName ns
+  service <- describePeers ns outcome serving
+  dns <- readDns
+  let name = NS.serviceName ns
       own = [(owner, at, Just label) | Just (owner, at, label) <- [Apply.localName outcome]]
       members = Apply.installed outcome ++ own
   -- A failure here leaves the members' own names in the zone.
@@ -658,8 +936,8 @@ finish ns outcome = liftIO $ do
 -- The workload's peer instances and the host's public addresses, for the
 -- workload to read. A workload not in the inventory, as one being removed,
 -- reads nothing. Returns the workload's entry in the inventory.
-describePeers :: NS.Workload -> Apply.Outcome -> IO (Maybe Inventory.Service)
-describePeers ns outcome = do
+describePeers :: NS.Workload -> Apply.Outcome -> Apply.Serving -> IO (Maybe Inventory.Service)
+describePeers ns outcome serving = do
   let name = NS.serviceName ns
       failed err = Nothing <$ Common.logLine ("Could not describe the peers of " ++ name ++ ": " ++ describe err)
   -- A failure here leaves the apply itself, and the DNS zones, alone.
@@ -667,13 +945,13 @@ describePeers ns outcome = do
   forM_ service $ \entry -> do
     result <- Common.trySync $ do
       host <- readSaved Addresses.addressesVersion Addresses.addressesFile
-      Shared.describePeers name entry (Apply.installed outcome) (Apply.weights outcome) (Apply.readiness outcome) (Apply.absent outcome) (maybe [] Addresses.advertised host)
+      Shared.describePeers name entry outcome serving (maybe [] Addresses.advertised host)
     either (void . failed) pure result
   pure service
 
 -- Each view only takes the zone of a routed service from the workload it
 -- reaches the service through.
-writeRouted :: Dns -> NS.Workload -> [(String, [ServiceId])] -> Map ServiceId (Map Text Int) -> [(ServiceId, Text, Maybe InstanceName)] -> IO ()
+writeRouted :: Dns -> NS.Workload -> [(String, [ServiceId])] -> Apply.Serving -> [(ServiceId, Text, Maybe InstanceName)] -> IO ()
 writeRouted dns ns forwarding installed members =
   forM_ forwarding $ \(client, services) -> forM_ services $ \service -> do
     let target = do

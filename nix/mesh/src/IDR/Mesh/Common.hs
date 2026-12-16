@@ -22,13 +22,18 @@ module IDR.Mesh.Common
     Locks,
     newLocks,
     withNamedLock,
+    Slots,
+    newSlots,
+    withSlot,
     trySync,
     describe,
     logLine,
   )
 where
 
-import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, tryTakeMVar, withMVar)
+import Control.Concurrent.STM (TVar, atomically, check, modifyTVar', newTVarIO, readTVar)
+import Control.Exception (bracket)
 import Control.Monad (unless)
 import Data.Aeson (FromJSON)
 import Data.ByteString (ByteString)
@@ -63,17 +68,34 @@ readProcessJson program args = do
   unless (status == ExitSuccess) $ fail (command ++ " exited with " ++ show status)
   decodeJson command raw
 
--- One in-process lock per name, created on first use.
-newtype Locks = Locks (MVar (Map String (MVar ())))
+-- Include waiters in the reference count. A runtime namespace name can
+-- disappear forever once the last request releases it.
+newtype Locks = Locks (MVar (Map String (Int, MVar ())))
 
 newLocks :: IO Locks
 newLocks = Locks <$> newMVar Map.empty
 
 withNamedLock :: Locks -> String -> IO a -> IO a
-withNamedLock (Locks locks) name action = do
-  lock <- modifyMVar locks $ \held -> case Map.lookup name held of
-    Just lock -> pure (held, lock)
-    Nothing -> do
-      lock <- newMVar ()
-      pure (Map.insert name lock held, lock)
-  withMVar lock (const action)
+withNamedLock (Locks locks) name action =
+  bracket acquire release (\lock -> withMVar lock (const action))
+  where
+    acquire = modifyMVar locks $ \held -> do
+      (refs, lock) <- maybe ((0,) <$> newMVar ()) pure (Map.lookup name held)
+      pure (Map.insert name (refs + 1, lock) held, lock)
+    release _ = modifyMVar locks $ \held -> do
+      let dropRef (n, lock) = if n <= 1 then Nothing else Just (n - 1, lock)
+      pure (Map.update dropRef name held, ())
+
+-- How much work of one kind runs at once. A burst beyond it waits here
+-- instead of exhausting every deadline together and starting over.
+newtype Slots = Slots (TVar Int)
+
+newSlots :: IO Slots
+newSlots = Slots <$> newTVarIO 8
+
+-- The action can give its slot back before it ends.
+withSlot :: Slots -> (IO () -> IO a) -> IO a
+withSlot (Slots free) action = bracket acquire giveBack (action . giveBack)
+  where
+    acquire = atomically (readTVar free >>= check . (> 0) >> modifyTVar' free (subtract 1)) >> newMVar ()
+    giveBack held = tryTakeMVar held >>= mapM_ (const (atomically (modifyTVar' free (+ 1))))

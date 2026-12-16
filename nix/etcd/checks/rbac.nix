@@ -65,6 +65,12 @@ top: {lib, ...}: {
             idr.etcd.clusters.main.rbac = lib.mkForce (updatedRBAC config);
             idr.secrets.application-password.sopsFile = lib.mkForce ./fixtures/updated.enc.json;
           };
+          previous.configuration = {config, ...}: {
+            idr.etcd.clusters.main.rbac = lib.mkForce (updatedRBAC config);
+            idr.secrets.application-password.sopsFile = lib.mkForce ./fixtures/updated.enc.json;
+            # Another value of the same file, as the new root password.
+            idr.secrets.root-password.key = "application-password";
+          };
           root.configuration = {config, ...}: {
             idr.etcd.clusters.main.rbac = lib.mkForce (updatedRBAC config
               // {
@@ -325,11 +331,31 @@ top: {lib, ...}: {
             assert alpha.succeed(f"systemctl show {controller} --property=InvocationID --value").strip() != old_invocation
             assert json.loads(alpha.succeed(admin + "user get root --write-out=json"))["roles"] == ["root"]
 
+        with subtest("change the root password from the machine's previous one, as after a reboot"):
+            previous = "/run/idr-secrets/etcd-rbac-main-root-previous"
+            remembered = "/run/idr-etcd-rbac-main/root-password"
+            alpha.succeed(f"rm {remembered}")
+            alpha.succeed("/run/booted-system/specialisation/previous/bin/switch-to-configuration test", timeout=180)
+            alpha.wait_until_succeeds(reconciled)
+            replaced = "ip netns exec physical etcdctl --user=root:public-test-application "
+            alpha.succeed(replaced + "user list")
+            alpha.fail(admin + "user list")
+            assert alpha.succeed(f"cat {previous}") == "public-test-root"
+            assert alpha.succeed(new_application + "get /application/message --print-value-only").strip() == "initial"
+
+        with subtest("forget the previous root password after a day without another run"):
+            invocation = alpha.succeed(f"systemctl show {controller} --property=InvocationID --value")
+            alpha.succeed("date -s '+25 hours'")
+            alpha.wait_until_succeeds(f"test \"$(cat {previous})\" = public-test-application", timeout=30)
+            assert alpha.succeed(f"systemctl show {controller} --property=InvocationID --value") == invocation
+            alpha.succeed(replaced + "user list")
+            assert alpha.succeed(new_application + "get /application/message --print-value-only").strip() == "initial"
+
         with subtest("change the root password from the one that last worked"):
             alpha.succeed("/run/booted-system/specialisation/root/bin/switch-to-configuration test", timeout=180)
             rotated = "ip netns exec physical etcdctl --user=root:public-test-root-rotated "
             alpha.wait_until_succeeds(rotated + "user list")
-            alpha.fail(admin + "user list")
+            alpha.fail(replaced + "user list")
             alpha.wait_until_succeeds(reconciled)
             assert alpha.succeed(new_application + "get /application/message --print-value-only").strip() == "initial"
 

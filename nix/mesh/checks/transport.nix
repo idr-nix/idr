@@ -486,7 +486,7 @@ top: {lib, ...}: {
                   machine.wait_until_succeeds(request(peer), timeout=60)
                   assert json.loads(machine.succeed(f"cat {exported}")) == {
                       "version": 1,
-                      "peers": [{"transport": advert(peer), "port": published(peer)["port"], "localPort": published(name)["port"], "present": True}],
+                      "peers": [{"transport": advert(peer), "ports": [published(peer)["port"]], "localPort": published(name)["port"], "present": True}],
                   }
                   member = "setpriv --reuid=nobody --regid=nogroup"
                   machine.succeed(f"{member} --groups=idr-mesh-transport cat {exported}")

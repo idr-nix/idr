@@ -11,6 +11,7 @@
 # restarted, as Envoy, gains values and trust by a reload.
 {
   directory,
+  hardening,
   setupExe,
   meshServices,
 }: {
@@ -182,8 +183,12 @@ in {
           wants = ["idr-mesh-netd.socket"];
           after = ["idr-mesh-netd.socket"];
           unitConfig.StartLimitIntervalSec = 0;
-          serviceConfig = {
+          serviceConfig = hardening.local {
             Type = "oneshot";
+            DynamicUser = false;
+            ReadWritePaths = ["${steps}/%i"];
+            # The workload reads the marker before it starts.
+            UMask = "0022";
             ExecStart = "${setupExe} ctl prepare %i";
             ExecStartPost = "${pkgs.coreutils}/bin/touch ${steps}/%i/prepared";
             ExecStopPost = "${invalidate} ${steps}/%i/prepared";
@@ -198,8 +203,9 @@ in {
           description = "Reload %i for changed shared values";
           after = ["%i.service"];
           unitConfig.StartLimitIntervalSec = 0;
-          serviceConfig = {
+          serviceConfig = hardening.local {
             Type = "oneshot";
+            DynamicUser = false;
             ExecCondition = "${systemctl} is-active --quiet %i.service";
             # Fails rather than cancel a stop that is queued meanwhile.
             ExecStart = "${systemctl} --no-block --job-mode=fail reload %i.service";
@@ -234,8 +240,9 @@ in {
             # A VM that uses its host's certificates has no such file.
             ++ lib.optional (config.environment.etc ? "ssl/certs/ca-certificates.crt") config.environment.etc."ssl/certs/ca-certificates.crt".source;
           unitConfig.StartLimitIntervalSec = 0;
-          serviceConfig = {
+          serviceConfig = hardening.local {
             Type = "oneshot";
+            DynamicUser = false;
             RemainAfterExit = true;
             ExecStart = [
               "${setupExe} ctl refresh"

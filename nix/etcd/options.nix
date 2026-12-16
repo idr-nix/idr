@@ -79,6 +79,12 @@ top: {
         roles = mkOption {
           default = {};
           type = types.attrsOf (types.submodule {
+            options.meshRegistration = mkOption {
+              type = types.nullOr types.raw;
+              default = null;
+              internal = true;
+              description = "Authority for lease proofs of one mesh account.";
+            };
             options.meshAccess = mkOption {
               type = types.nullOr types.raw;
               default = null;
@@ -132,6 +138,23 @@ top: {
               password = mkOption {
                 type = secret;
                 description = "etcd user password, such as a SOPS key in another machine's password file.";
+              };
+              overlap = mkOption {
+                default = null;
+                type = types.nullOr (types.submodule {
+                  options = {
+                    name = mkOption {
+                      type = types.nonEmptyStr;
+                      description = "Second login with the same roles and the previous password.";
+                    };
+                    retainFor = mkOption {
+                      type = types.ints.unsigned;
+                      default = 86400;
+                      description = "Seconds to accept the previous password after promotion.";
+                    };
+                  };
+                });
+                description = "Add a second login during password rotation for clients that know both names.";
               };
               roles = mkOption {
                 type = types.listOf types.str;

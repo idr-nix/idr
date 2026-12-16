@@ -98,7 +98,7 @@
     # Every machine reaches etcd through its local proxy, as the agents do.
     etcd = "etcdctl --endpoints=http://main.etcd.internal:1023 --command-timeout=3s "
     # The test observes etcd over alpha's loopback, which outages leave alone.
-    admin = "etcdctl --endpoints=https://[::1]:2379 --insecure-skip-tls-verify --command-timeout=3s --user=root:public-test-root "
+    admin = "etcdctl --endpoints=https://[::1]:2379 --insecure-skip-tls-verify --command-timeout=10s --user=root:public-test-root "
 
     # The agent marks each workload once its instance is registered and addressed.
     def wait_registered(machine, service="app"):
@@ -120,6 +120,15 @@
 
     def registrations():
         return json.loads(alpha.succeed(admin + f"get {scope} --prefix --write-out=json"))
+
+    # Give simulated replicas a proof on the same lease as their registration.
+    def registration_lease(machine):
+        account, epoch = json.loads(machine.succeed("jq -ce .state.self.authority /run/idr-mesh-agent/peers/app.json"))
+        assert epoch == 0
+        lease = alpha.succeed(admin + "lease grant 600").split()[1]
+        proof = f"/idr/mesh/{mesh_prefix}/registrations/v1/proofs/{account}/{epoch}/{int(lease, 16)}"
+        alpha.succeed(admin + f'put --lease={lease} {proof} ""')
+        return lease
 
     def inside(command, service="app"):
         return f'nsenter --target "$(systemctl show {service}.service --property=MainPID --value)" --mount --net -- ' + command

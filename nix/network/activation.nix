@@ -64,11 +64,14 @@
       };
     };
 
-  request = action: {
-    Type = "oneshot";
-    ExecStart = "${command} ${action} ${deadline}";
-    TimeoutStartSec = cfg.activationTimeoutSeconds + 5;
-  };
+  request = action:
+    hardening.local {
+      Type = "oneshot";
+      DynamicUser = false;
+      ReadWritePaths = ["/run/idr-network"];
+      ExecStart = "${command} ${action} ${deadline}";
+      TimeoutStartSec = cfg.activationTimeoutSeconds + 5;
+    };
 in {
   options.idr.network.publishedUnits = lib.mkOption {
     type = lib.types.listOf lib.types.str;
@@ -78,6 +81,13 @@ in {
       lib.any (link: link.publish != []) (lib.attrValues (connected.${entry.net.namespace} or {})))
     entries);
     description = "Units sharing a network namespace that receives published traffic.";
+  };
+  options.idr.network.awaitedUnits = lib.mkOption {
+    type = lib.types.listOf lib.types.str;
+    internal = true;
+    readOnly = true;
+    default = lib.filter (key: !lib.hasSuffix "@" key) (lib.attrNames entries);
+    description = "Units with a declared network whose start precedes the confirmation of the network.";
   };
   config = lib.mkMerge [
     (lib.mkIf cfg.enable {
@@ -151,7 +161,7 @@ in {
           description = "Switch network publications and confirm convergence";
           wantedBy = ["multi-user.target"];
           wants = ["idr-network-prepare.service"];
-          after = ["idr-network-prepare.service"] ++ map (key: "${key}.service") (lib.filter (key: !lib.hasSuffix "@" key) (lib.attrNames entries));
+          after = ["idr-network-prepare.service"] ++ map (unit: "${unit}.service") cfg.awaitedUnits;
           restartTriggers = [checked];
           # The switch starts this unit with new units, after its restart
           # phase. A failed activation can run it again on rollback.

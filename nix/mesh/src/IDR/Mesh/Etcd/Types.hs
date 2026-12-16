@@ -25,7 +25,7 @@ newtype ClusterId = ClusterId Word64
 -- | Lease IDs are signed and nonzero. The protobuf zero denotes a
 -- persistent key and is represented by Nothing at call sites.
 newtype LeaseId = LeaseId Int64
-  deriving stock (Eq, Show)
+  deriving stock (Eq, Ord, Show)
 
 leaseNumber :: LeaseId -> Int64
 leaseNumber (LeaseId n) = n

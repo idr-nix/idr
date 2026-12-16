@@ -34,6 +34,15 @@ module IDR.Mesh.Netd.Shared
     further,
     describePeers,
     describeLeases,
+    Trusted,
+    trusts,
+    recorded,
+    checkDelivery,
+    received,
+    granted,
+    writeRecord,
+    trustFiles,
+    certificateNames,
   )
 where
 
@@ -64,6 +73,7 @@ import IDR.Common.Certificate qualified as Certificate
 import IDR.Common.MeshValue (Stored (..), fileVersion)
 import IDR.Common.Process (ChildStderr (CloseStderr), callChild, readProcessBytes)
 import IDR.Mesh.Addresses qualified as Addresses
+import IDR.Mesh.Apply qualified as Apply
 import IDR.Mesh.Common
   ( atomicWriteWithMode,
     describe,
@@ -184,9 +194,8 @@ prepare name service = do
 -- whether the workload's reload is due.
 deliver :: String -> Inventory.Service -> Delivery -> Bool -> IO Bool
 deliver name service delivery fresh = do
-  unless ((deliveryPrefix delivery, deliveryService delivery) == identity service) $
-    fail (name ++ ": the delivered values are for another mesh or service ID")
-  recorded <- ensure name service
+  checkDelivery name service delivery
+  before <- ensure name service
   let directory = home name service
       delivered = Map.fromList [((valueOwner v, valueName v), v) | v <- deliveryValues delivery]
       unread = Set.fromList (deliveryUnread delivery)
@@ -199,9 +208,6 @@ deliver name service delivery fresh = do
         Map.union
           (Map.fromList [(valueFile key, file v) | (key, v) <- Map.toList delivered, Set.member key (follows service)])
           (Map.restrictKeys kept (Set.map valueFile (follows service)))
-      trusted =
-        [Trusted owner value (map Certificate.pem (Certificate.listed (valueContent v))) | ((owner, value), v) <- Map.toList delivered]
-          ++ [t | t <- recorded, Set.member (trustedOwner t) unread, Map.notMember (trustedOwner t, trustedName t) delivered]
       changes = [(path, Just contents) | (path, contents) <- Map.toList wanted, Map.lookup path present /= Just contents]
       removals = [(path, Nothing) | path <- Map.keys present, Map.notMember path wanted]
   -- What is relied on of the service's values, as far as it is known; while
@@ -232,10 +238,23 @@ deliver name service delivery fresh = do
   when fresh $ do
     makeDirectory (valuesDirectory directory) 0o755 0
     atomicWriteWithMode 0o644 (freshFile directory) (BL.toStrict (encode (object ["version" .= fileVersion])) <> "\n")
-  rebuild name service trusted
+  rebuild name service (received delivery before)
   pure marked
   where
     file v = BL.toStrict (encode (Stored (valueRevision v) (valueContent v))) <> "\n"
+
+checkDelivery :: String -> Inventory.Service -> Delivery -> IO ()
+checkDelivery name service delivery =
+  unless ((deliveryPrefix delivery, deliveryService delivery) == identity service) $
+    fail (name ++ ": the delivered values are for another mesh or service ID")
+
+-- The certificates of each delivered value, and of those on record whose
+-- service the agent could not read.
+received :: Delivery -> [Trusted] -> [Trusted]
+received delivery before = new ++ [t | t <- before, trustedOwner t `elem` deliveryUnread delivery, not (any (same t) new)]
+  where
+    new = [Trusted (valueOwner v) (valueName v) (map Certificate.pem (Certificate.listed (valueContent v))) | v <- deliveryValues delivery]
+    same a b = (trustedOwner a, trustedName a) == (trustedOwner b, trustedName b)
 
 -- Before the workload's values change: whether its reload is due, also one
 -- that a crash left due. The marker comes first, so a crash meanwhile still
@@ -346,7 +365,13 @@ ensure name service = do
   makeDirectory (peersDirectory directory) 0o755 0
   makeDirectory (hostDirectory directory) 0o755 0
   makeDirectory (leasesDirectory directory) 0o755 0
-  -- An error reading the record fails, rather than drop what it holds.
+  recorded name service
+
+-- The trusted certificates on record for the workload's current mesh and
+-- service ID. An error reading the record fails, rather than drop what it
+-- holds.
+recorded :: String -> Inventory.Service -> IO [Trusted]
+recorded name service = do
   record <- readState recordVersion (recordFile name)
   pure $ case record of
     Just r | (recordPrefix r, recordService r) == identity service -> recordTrusted r
@@ -356,11 +381,10 @@ ensure name service = do
 -- bundle from them.
 rebuild :: String -> Inventory.Service -> [Trusted] -> IO ()
 rebuild name service trusted = do
-  let kept = filter (trustedBy service) trusted
+  let kept = granted service trusted
       certs = certsDirectory (home name service)
-  system <- fromMaybe BS.empty <$> optionalFile (readRegularFile systemBundle)
-  let separated = if BS.null system || BC.last system == '\n' then system else system <> "\n"
-  replace 0o644 (certs </> "ca-certificates.crt") (separated <> foldMap (foldMap T.encodeUtf8 . trustedCertificates) kept)
+  system <- systemCertificates
+  replace 0o644 (certs </> "ca-certificates.crt") (bundle system kept)
   pointTo (certs </> "ca-bundle.crt") "ca-certificates.crt"
   -- Each value's certificates alone too, for a program that trusts one peer
   -- for a connection rather than all of the bundle.
@@ -370,17 +394,55 @@ rebuild name service trusted = do
   present <- listIfPresent alone
   forM_ present $ \entry -> unless (entry == spiffeFile || entry `elem` map (T.unpack . serviceIdText) owners) (removePathForcibly (alone </> entry))
   forM_ owners $ \owner -> do
-    let files = [(T.unpack (trustedName t) <.> "pem", foldMap T.encodeUtf8 (trustedCertificates t)) | t <- kept, trustedOwner t == owner]
+    let files = [(valuePem t, certificatesOf t) | t <- kept, trustedOwner t == owner]
     makeDirectory (ownerDirectory owner) 0o755 0
     before <- listIfPresent (ownerDirectory owner)
     forM_ before $ \entry -> unless (entry `elem` map fst files) (removePathForcibly (ownerDirectory owner </> entry))
     forM_ files $ \(file, contents) -> replace 0o644 (ownerDirectory owner </> file) contents
-  -- The mesh signer publishes its authority as `ca`. Other values can
-  -- contain certificates for uses such as HTTPS to an external service.
-  let spiffeAuthorities = [(trustedOwner t, trustedCertificates t) | t <- kept, trustedName t == "ca"]
-  replace 0o644 (alone </> spiffeFile) (BL.toStrict (encode (bundleMap spiffeAuthorities)))
+  replace 0o644 (alone </> spiffeFile) (spiffeBundle kept)
   -- Last, as the start waits for the record: the bundle is then in place.
   writeRecord name service kept
+
+granted :: Inventory.Service -> [Trusted] -> [Trusted]
+granted service = filter (trustedBy service)
+
+systemCertificates :: IO ByteString
+systemCertificates = fromMaybe BS.empty <$> optionalFile (readRegularFile systemBundle)
+
+bundle :: ByteString -> [Trusted] -> ByteString
+bundle system trusted = separated <> foldMap certificatesOf trusted
+  where
+    separated = if BS.null system || BC.last system == '\n' then system else system <> "\n"
+
+valuePem :: Trusted -> FilePath
+valuePem t = T.unpack (trustedName t) <.> "pem"
+
+certificatesOf :: Trusted -> ByteString
+certificatesOf = foldMap T.encodeUtf8 . trustedCertificates
+
+-- The mesh signer publishes its authority as `ca`. Other values can
+-- contain certificates for uses such as HTTPS to an external service.
+spiffeBundle :: [Trusted] -> ByteString
+spiffeBundle trusted = BL.toStrict (encode (bundleMap [(trustedOwner t, trustedCertificates t) | t <- trusted, trustedName t == "ca"]))
+
+-- For a runtime that gives them to its own containers, the files that an
+-- ordinary workload sees as /etc/ssl/certs and /run/idr-mesh/trust.
+trustFiles :: [Trusted] -> IO (Map FilePath ByteString)
+trustFiles trusted = do
+  system <- systemCertificates
+  pure . Map.fromList $
+    ("certs/ca-certificates.crt", bundle system trusted)
+      : ("trust" </> spiffeFile, spiffeBundle trusted)
+      : [("trust" </> T.unpack (serviceIdText (trustedOwner t)) </> valuePem t, certificatesOf t) | t <- trusted]
+
+-- By "<owner>/<name>" of each value, the SHA-256 fingerprints of its
+-- certificates.
+certificateNames :: [Trusted] -> Map Text [Text]
+certificateNames trusted =
+  Map.fromList
+    [ (serviceIdText (trustedOwner t) <> "/" <> trustedName t, [Certificate.fingerprintText (Certificate.fingerprint c) | Right c <- map Certificate.parsePem (trustedCertificates t)])
+    | t <- trusted
+    ]
 
 spiffeFile :: FilePath
 spiffeFile = "spiffe.json"
@@ -504,14 +566,8 @@ trustedFingerprints :: String -> Inventory.Service -> IO (Map Text [Text])
 trustedFingerprints name service = do
   record <- readSaved recordVersion (recordFile name)
   let configured = Map.fromList [(serviceIdText owner <> "/" <> value, []) | (owner, value) <- Set.toList (trusts service)]
-  pure . (`Map.union` configured) $
-    Map.fromList
-      [ (serviceIdText (trustedOwner t) <> "/" <> trustedName t, [Certificate.fingerprintText (Certificate.fingerprint c) | Right c <- map Certificate.parsePem (trustedCertificates t)])
-      | Just r <- [record],
-        (recordPrefix r, recordService r) == identity service,
-        t <- recordTrusted r,
-        trustedBy service t
-      ]
+  pure . (`Map.union` configured) . certificateNames $
+    granted service [t | Just r <- [record], (recordPrefix r, recordService r) == identity service, t <- recordTrusted r]
 
 -- The file of a declared peer's instances, and of the host's public addresses.
 peerFile :: ServiceId -> FilePath
@@ -610,8 +666,8 @@ describeAtStart name configured = do
 -- declares, with their weights, and the host's public addresses. An instance
 -- at an address in `absent` keeps the readiness that it reported last, and
 -- is marked as not registered. Files of peers it no longer declares go.
-describePeers :: String -> Inventory.Service -> [(ServiceId, Text, Maybe InstanceName)] -> Map Text Int -> Map Text R.Readiness -> Set Text -> [Text] -> IO ()
-describePeers name configured installed weights readiness absent public = do
+describePeers :: String -> Inventory.Service -> Apply.Outcome -> Apply.Serving -> [Text] -> IO ()
+describePeers name configured Apply.Outcome {Apply.installed, Apply.weights, Apply.readiness, Apply.absent} serving public = do
   service <- Inventory.resolveName name configured
   let directory = home name service
       peers = peersDirectory directory
@@ -620,7 +676,7 @@ describePeers name configured installed weights readiness absent public = do
       declared = Set.toList (Set.union (Inventory.peers service) (Set.fromList [owner | (owner, _, _) <- installed]))
       tables = Set.toList (Set.fromList (ownTable service ++ [owner | (owner, _, Just _) <- installed]))
       peerEntries peer =
-        [ (["address" .= address, "weight" .= Map.findWithDefault 1 address weights] ++ ["name" .= n | Just n <- [label]] ++ ["registered" .= False | Set.member address absent], Map.findWithDefault R.ready address readiness)
+        [ (address, ["address" .= address, "weight" .= Map.findWithDefault 1 address weights] ++ ["name" .= n | Just n <- [label]] ++ ["registered" .= False | Set.member address absent], Map.findWithDefault R.ready address readiness)
         | (owner, address, label) <- installed,
           owner == peer
         ]
@@ -632,8 +688,9 @@ describePeers name configured installed weights readiness absent public = do
   makeDirectory (hostDirectory directory) 0o755 0
   forM_ declared $ \peer -> do
     let listed = peerEntries peer
-        instances = [object entry | (entry, h) <- listed, R.eligible h]
-        members = [object (entry ++ ["state" .= R.state h, "checks" .= R.checks h]) | (entry, h) <- listed]
+        ready = Map.findWithDefault Map.empty peer serving
+        instances = [object entry | (address, entry, _) <- listed, Map.member address ready]
+        members = [object (entry ++ ["state" .= R.state h, "checks" .= R.checks h]) | (_, entry, h) <- listed]
     replace 0o644 (peers </> peerFile peer) (BL.toStrict (encode (object ["version" .= fileVersion, "instances" .= instances, "members" .= members])))
   known <- aliases name service
   forM_ tables $ \peer ->

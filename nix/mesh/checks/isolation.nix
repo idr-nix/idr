@@ -84,6 +84,15 @@ top: {lib, ...}: {
           ];
           # Keep iptables coverage on the peer without published etcd ports.
           networking.nftables.enable = lib.mkIf (name == "beta") (lib.mkForce false);
+          # Instances that a caller attaches, beside the ordinary one of the
+          # same service.
+          idr.mesh.templates.pod = lib.mkIf (name == "alpha") {
+            id = "666666666666";
+            peers."555555555555" = {
+              psk = meshFixture.secret "psk";
+              trust = ["ca"];
+            };
+          };
           specialisation =
             if name == "alpha"
             then {
@@ -94,6 +103,15 @@ top: {lib, ...}: {
                 };
                 systemd.services.app.reloadTriggers = ["trust"];
                 systemd.services.mesh-isolation-host-probe.environment.REVISION = "trust";
+              };
+              untrusted.configuration.idr.mesh = {
+                # Attached instances may no longer trust the TLS server's CA.
+                templates.pod.peers."555555555555".trust = lib.mkForce [];
+                # Their running namespaces move into the new range.
+                portRange = {
+                  from = 40000;
+                  to = 40099;
+                };
               };
             }
             else {
@@ -206,6 +224,13 @@ top: {lib, ...}: {
                 maxInstances = 1;
                 trust = ["ca" "extra-ca"];
                 shared = ["greeting"];
+              };
+              # This peer has no instance. A less specific live wildcard
+              # must not answer for it, even while a forwarding rule matches.
+              app.idr.network.dns.zones."wild.example.test".upstream = "isolated";
+              app.idr.mesh.peers."999999999999" = {
+                psk = meshFixture.secret "psk";
+                names = ["missing.wild.example.test" "*.private.wild.example.test"];
               };
               app.systemd.service.serviceConfig = {
                 IPAddressDeny = ["any"];
@@ -344,6 +369,9 @@ top: {lib, ...}: {
               beta_app = alpha.succeed(inside(f"dig +short {instances['beta']['id']}.mesh AAAA")).strip()
               for name in ["named.example.test", "any.wild.example.test"]:
                   alpha.wait_until_succeeds(inside(f"dig +time=1 +tries=1 +short {name} AAAA | grep -x '{beta_app}'"), timeout=60)
+              for name in ["missing.wild.example.test", "x.private.wild.example.test"]:
+                  reply = alpha.succeed(inside(f"dig +time=1 +tries=1 {name} AAAA"))
+                  assert "status: SERVFAIL" in reply and "ANSWER: 0" in reply, reply
               # Only the declaring workload has them; other names stay refused.
               for machine, service, name in [
                   (alpha, "isolated", "named.example.test"),
@@ -451,7 +479,9 @@ top: {lib, ...}: {
                   alpha.succeed(f"touch /run/udp-{phase}")
                   for service in ("app", "caller"):
                       expected = "refused" if phase == "withdrawn" and service == "app" else phase
-                      alpha.wait_until_succeeds(f"grep -Fx {expected} /run/udp-{phase}-{service}", timeout=10)
+                  # The first round includes loading Python in both namespaces.
+                  alpha.wait_until_succeeds(f"grep -Fx {expected} /run/udp-{phase}-{service}",
+                                            timeout=60 if phase == "before" else 10)
 
               datagrams("before")
               # Expiring the flow during the switch would mask stale access.
@@ -510,16 +540,22 @@ top: {lib, ...}: {
                   "port": 31000,
                   "healthPort": 30999,
               })
-              lease = alpha.succeed(admin + "lease grant 600").split()[1]
+              lease = registration_lease(beta)
               alpha.succeed(admin + f"put --lease={lease} {scope}{beta_id}/instances/0badcafe '{registration}'")
               alpha.wait_until_succeeds(
                   "test $(jq '.state.peers | length' /run/idr-mesh-agent/peers/app.json) = 2", timeout=60
               )
-              wait_mesh_idle(alpha)
+              def app_with_capacity():
+                  # Discovery can advance again between a wait and a separate status read.
+                  return json.loads(alpha.wait_until_succeeds(
+                      "idr-mesh status | jq -ce '.workloads.app | select(.peerCapacity != null)'", timeout=60
+                  ))
+
+              status = app_with_capacity()
               used = json.loads(alpha.succeed("jq -c '[.state.peers[].instanceId]' /run/idr-mesh-apply/app/desired.json"))
               assert used == [real], used
-              status = json.loads(alpha.succeed("idr-mesh status"))["workloads"]["app"]
               assert status["ignoredInstances"] == 1, status
+              assert status["peerCapacity"][beta_id] == {"discovered": 2, "limit": 1, "excluded": 1}, status
               alpha.wait_until_succeeds(request("beta"))
               # An unrelated registration that lists no peers cannot
               # displace a mutual peer even while its program is stopped.
@@ -530,6 +566,29 @@ top: {lib, ...}: {
               wait_mesh_idle(alpha)
               assert alpha.succeed("jq -r '.state.peers[0].instanceId' /run/idr-mesh-apply/app/desired.json").strip() == real
               beta.succeed("systemctl start app.service")
+              alpha.wait_until_succeeds(request("beta"))
+              # Discovery keeps an instance whose registration is gone, as of a
+              # lost machine; the limit excludes none of those that run.
+              alpha.succeed(admin + f"lease revoke {lease}")
+              alpha.wait_until_succeeds(
+                  f"jq -e '.state.peers[] | select(.publicKey == \"{fake_key}\") | .registrationPresent == false' /run/idr-mesh-agent/peers/app.json",
+                  timeout=60,
+              )
+              status = app_with_capacity()
+              assert status["peerCapacity"][beta_id] == {"discovered": 1, "limit": 1, "excluded": 0}, status
+              lease = registration_lease(beta)
+              # A draining replica may keep its tunnel above the limit.
+              checked = json.dumps(dict(json.loads(registration), healthChecked=True))
+              draining = json.dumps(dict(version=1, publicKey=fake_key, invocation="0" * 32, state="draining", checks={}))
+              alpha.succeed(admin + f"put --lease={lease} {scope}{beta_id}/instances/0badcafe '{checked}'",
+                            admin + f"put --lease={lease} {scope}{beta_id}/health/0badcafe '{draining}'")
+              alpha.wait_until_succeeds("jq -e '.state.peers | length == 2' /run/idr-mesh-apply/app/desired.json")
+              wait_mesh_idle(alpha)
+              metrics = alpha.succeed("idr-mesh metrics /run/mesh-test.prom && cat /run/mesh-test.prom")
+              labels = f'workload="app",service="{instances["alpha"]["id"]}",peer="{beta_id}"'
+              assert f'idr_mesh_peer_instances_excluded{{{labels}}} 0' in metrics, metrics
+              assert f'idr_mesh_peer_instance_limit{{{labels}}} 1' in metrics, metrics
+              alpha.succeed(admin + f"lease revoke {lease}")
               alpha.wait_until_succeeds(request("beta"))
 
           with subtest("a workload trusts the certificates that a peer shares, updated in place"):
@@ -734,20 +793,22 @@ top: {lib, ...}: {
                   unit = f"idr-mesh-{step}@tlsd.service"
                   override = f"/run/systemd/system/{unit}.d"
                   marker = f"/run/idr-mesh-steps/tlsd/{result}"
+                  refreshing = "/run/idr-mesh-steps/tlsd/refreshing"
+                  readonly = "ExecStartPre=${pkgsLinux.coreutils}/bin/test ! -w /run\\n" if step == "prepare" else ""
                   beta.succeed(
                       f"mkdir -p {override}",
-                      "printf '[Service]\\nExecStartPre=${pkgsLinux.coreutils}/bin/touch /run/refreshing\\n"
+                      f"printf '[Service]\\n{readonly}ExecStartPre=${pkgsLinux.coreutils}/bin/touch {refreshing}\\n"
                       "ExecStartPre=${pkgsLinux.coreutils}/bin/sleep 3\\nExecStartPre=${pkgsLinux.coreutils}/bin/false\\n'"
                       f" > {override}/delay.conf",
                       "systemctl daemon-reload",
                       f"systemctl start --no-block {unit}",
                   )
-                  beta.wait_until_succeeds("test -e /run/refreshing", timeout=15)
+                  beta.wait_until_succeeds(f"test -e {refreshing}", timeout=15)
                   beta.succeed(f"test -r {marker}")
                   beta.wait_until_succeeds(f"systemctl is-failed {unit}", timeout=15)
                   beta.fail(f"test -e {marker}")
                   alpha.succeed(fetch.format("tls.example.test"))
-                  beta.succeed(f"rm {override}/delay.conf /run/refreshing", "systemctl daemon-reload",
+                  beta.succeed(f"rm {override}/delay.conf {refreshing}", "systemctl daemon-reload",
                                f"systemctl start {unit}", f"test -r {marker}")
               # A run within a day of the last one issues nothing, and the
               # workload goes on.
@@ -764,6 +825,58 @@ top: {lib, ...}: {
               beta.wait_until_succeeds(inside(served, "tlsd") + f" | grep -vF '{first_served.strip()}'", timeout=30)
               alpha.wait_until_succeeds(fetch.format("tls.example.test"), timeout=30)
 
+          pods = {"first": "c" * 64, "second": "d" * 64}
+
+          def trust_file(pod):
+              return f"/run/idr-mesh-attachments/trust/{pods[pod]}.json"
+
+          def granted(pod):
+              return json.loads(alpha.succeed(f"cat {trust_file(pod)}"))["state"]
+
+          # As an application that reads its bundle once: it keeps its copy
+          # until the caller has it load another.
+          def load(pod, copy):
+              state = granted(pod)
+              alpha.succeed(f"cp {state['directory']}/certs/ca-certificates.crt /run/{copy}.crt")
+              return state["generation"]
+
+          def adopt(pod, generation):
+              return f"idr-mesh ctl adopt {pods[pod]} {generation}"
+
+          def from_pod(pod, copy, name):
+              view = json.loads(alpha.succeed(f"cat /run/idr-mesh-attachments/views/{pods[pod]}.json"))["state"]
+              address = next(peer["address"] for peer in view["peers"] if peer["service"] == "555555555555")
+              return (f"ip netns exec {pod} curl --noproxy '*' --fail --silent --show-error --connect-timeout 2 --max-time 4 "
+                      f"--cacert /run/{copy}.crt --resolve {name}:8443:[{address}] https://{name}:8443/")
+
+          def standing(kind, count):
+              beta.wait_until_succeeds(f"idr-mesh status | jq -e '(.workloads.tlsd.{kind}.ca | length) == {count}'", timeout=60)
+
+          with subtest("attached instances of the same service share the certificates that their template grants"):
+              for pod, key in pods.items():
+                  alpha.succeed(f"ip netns add {pod}", f"ip -n {pod} link set lo up", f"idr-mesh ctl attach pod {key} /run/netns/{pod}")
+                  alpha.wait_until_succeeds(f"jq -e '.state | .missing == [] and (.certificates[\"555555555555/ca\"] | length) == 1' {trust_file(pod)}", timeout=60)
+                  alpha.wait_until_succeeds(f"jq -e 'any(.state.peers[]; .service == \"555555555555\")' /run/idr-mesh-attachments/views/{key}.json", timeout=60)
+              directory = granted("first")["directory"]
+              assert granted("second")["directory"] == directory
+              alpha.succeed(
+                  f"cmp {directory}/trust/555555555555/ca.pem <(" + inside("cat /run/idr-mesh/trust/555555555555/ca.pem", "caller") + ")",
+                  f"cmp {directory}/trust/spiffe.json <(" + inside("cat /run/idr-mesh/trust/spiffe.json", "caller") + ")",
+                  f"cmp {directory}/certs/ca-certificates.crt <(" + inside("cat /etc/ssl/certs/ca-certificates.crt", "caller") + ")",
+                  f"test $(find {directory} -type f | wc -l) = 3",
+                  f"! grep -r 'PRIVATE KEY' {directory}",
+              )
+              alpha.fail(f"setpriv --reuid 65534 --regid 65534 --clear-groups ls {directory}")
+              # Nothing counts as trusted before the caller says so.
+              standing("unlisted", 2)
+              initial = {pod: load(pod, f"{pod}-initial") for pod in pods}
+              alpha.fail(adopt("first", initial["second"]))
+              for pod in pods:
+                  alpha.succeed(adopt(pod, initial[pod]))
+                  assert granted(pod)["adopted"]
+                  alpha.wait_until_succeeds(from_pod(pod, f"{pod}-initial", "tls.example.test"), timeout=60)
+              standing("holdouts", 0)
+
           with subtest("a name added to a certificate is served once the peers rely on a CA that may sign for it"):
               more = fetch.format("more.example.test")
               alpha.fail(more)
@@ -774,7 +887,8 @@ top: {lib, ...}: {
               # The caller, which read its trust at its start, relies on the
               # older CA: the name it knew goes on working, and the certificate
               # has no other.
-              beta.wait_until_succeeds("idr-mesh status | jq -e '.workloads.tlsd.holdouts.ca | length == 1'", timeout=60)
+              # So do the attached instances, which have not loaded the newer one.
+              standing("holdouts", 3)
               # The certificate is the new CA's, and one that trusts only the CA
               # before it follows the chain in the certificate's file to that one.
               beta.wait_until_succeeds(
@@ -799,10 +913,96 @@ top: {lib, ...}: {
               # the older one goes, and the certificate has both names.
               alpha.succeed("systemctl restart caller.service")
               wait_registered(alpha, "caller")
+              standing("holdouts", 2)
+              for pod in pods:
+                  alpha.wait_until_succeeds(f"jq -e '.state | (.adopted | not) and (.certificates[\"555555555555/ca\"] | length) == 2' {trust_file(pod)}", timeout=60)
+                  alpha.succeed(from_pod(pod, f"{pod}-initial", "tls.example.test"))
+                  # What it loaded before is not what it must load now.
+                  alpha.fail(adopt(pod, initial[pod]))
+              both = load("first", "first-both")
+              alpha.succeed(adopt("first", both))
+              standing("holdouts", 1)
+              # The report outlives the programs that keep it, and a run of
+              # the issuer leaves the older CA to the second instance.
+              alpha.succeed("systemctl restart idr-mesh-netd.service idr-mesh-agent.service")
+              wait_registered(alpha, f"idr-attached-{pods['first']}-pod")
+              wait_registered(alpha, f"idr-attached-{pods['second']}-pod")
+              assert granted("first")["adopted"] and granted("first")["generation"] == both
+              assert not granted("second")["adopted"]
+              beta.succeed("systemctl start idr-mesh-tls@tlsd.service", f"jq -e '(.value.certificates | length) == 2' {value}")
+              standing("holdouts", 1)
+              alpha.succeed(from_pod("second", "second-initial", "tls.example.test"))
+              # One that is gone holds nothing back.
+              alpha.succeed(f"idr-mesh ctl detach {pods['second']}", f"test ! -e {trust_file('second')}")
               beta.wait_until_succeeds(f"jq -e '(.value.certificates | length) == 1' {value}", timeout=120)
               # The server restarts with the new certificate. The two names
               # can have different cached answers while it registers again.
               alpha.wait_until_succeeds(more + " && " + fetch.format("tls.example.test"), timeout=90)
+              # The first instance went from one CA to the other without a gap. It
+              # trusts all that is left, so it need not load anything again. What
+              # both loaded at first is of no use any more.
+              alpha.wait_until_succeeds(from_pod("first", "first-both", "more.example.test"), timeout=30)
+              alpha.succeed(from_pod("first", "first-initial", "more.example.test") + " && false || test $? -eq 60")
+              alpha.wait_until_succeeds(f"jq -e '.state | .adopted and .confirmed == .certificates and (.certificates[\"555555555555/ca\"] | length) == 1' {trust_file('first')}", timeout=60)
+              assert load("first", "first-last") == both
+              alpha.succeed(from_pod("first", "first-last", "more.example.test"))
+              standing("holdouts", 0)
+              # The agent's next full pass removes what no instance uses.
+              alpha.succeed("systemctl reload idr-mesh-agent.service")
+              alpha.wait_until_succeeds(f"test \"/var/lib/idr-mesh/bundles/$(ls /var/lib/idr-mesh/bundles)\" = {granted('first')['directory']}", timeout=30)
+
+          with subtest("a running instance follows a withdrawn grant and a changed port range"):
+              def unchanged():
+                  return alpha.succeed(
+                      "systemctl show --property=InvocationID --value caller.service idr-mesh-netns@caller.service isolated.service",
+                      "ip netns exec first wg show idr-mesh public-key",
+                  )
+              before = unchanged()
+              last = granted("first")
+              alpha.succeed("/run/booted-system/specialisation/untrusted/bin/switch-to-configuration test", timeout=180)
+              alpha.succeed(f"test ! -e {trust_file('first')}")
+              alpha.fail(adopt("first", last["generation"]))
+              assert unchanged() == before
+              alpha.wait_until_succeeds("port=$(ip netns exec first wg show idr-mesh listen-port); test $port -gt 40000 -a $port -le 40099", timeout=60)
+              # It still reaches the server: only the certificates are gone.
+              alpha.succeed(from_pod("first", "first-last", "more.example.test"), more)
+              standing("unlisted", 0)
+              alpha.succeed("/run/booted-system/bin/switch-to-configuration test", timeout=180)
+              alpha.wait_until_succeeds(f"jq -e '.state | .missing == [] and .directory == \"{last['directory']}\" and (.adopted | not)' {trust_file('first')}", timeout=60)
+              assert unchanged() == before
+              # The same files again still need the caller's word, and a late one
+              # from before the withdrawal is none.
+              standing("unlisted", 1)
+              alpha.fail(adopt("first", last["generation"]))
+              alpha.succeed(adopt("first", load("first", "first-last")))
+              standing("unlisted", 0)
+
+          with subtest("either side can change a mesh password first"):
+              unit = "systemctl show idr-mesh-agent -p InvocationID --value"
+              original = alpha.succeed(unit)
+              settings = alpha.succeed("systemctl show idr-mesh-agent -p ExecStart --value | grep -o '/nix/store/[^ ]*-idr-mesh-etcd.json' | head -1").strip()
+              login = json.loads(alpha.succeed(f"cat {settings}"))[0]
+              current = login["passwordFile"]
+              alternate, previous = login["alternate"]
+              assert alternate == "mesh-alpha.idr-previous"
+
+              def registered_again():
+                  alpha.succeed("systemctl stop idr-mesh-netns@app.service")
+                  alpha.wait_until_fails("test -e /run/idr-mesh-agent/registered/app", timeout=60)
+                  alpha.succeed("systemctl start app.service")
+                  wait_registered(alpha)
+                  assert alpha.succeed(unit) == original
+                  beta.wait_until_succeeds(request("alpha"))
+
+              # A different current password each time prevents session reuse.
+              alpha.succeed(f"cmp {current} {previous}", f"printf %s public-test-new > {current}")
+              alpha.fail(f"cmp {current} {previous}")
+              registered_again()
+              alpha.succeed("printf %s public-test-new | " + admin + "user passwd --interactive=false mesh-alpha",
+                            f"cat {previous} > {current}")
+              alpha.fail(etcd + "--user=mesh-alpha:public-test-mesh-alpha user get mesh-alpha")
+              registered_again()
+              alpha.succeed("systemctl restart idr-etcd-rbac-main")
         '';
     });
   };

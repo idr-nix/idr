@@ -43,19 +43,28 @@ def await-quorum [] {
   }
 }
 
-# Changes the root password from the one that last worked when etcd refuses the
-# configured one.
+def refused [] {
+  $in.exit_code != 0 and ($in.stderr =~ 'authentication failed, invalid user ID or password')
+}
+
+# When etcd refuses the configured root password, sets it with a former one:
+# the one that last worked, or the machine's previous one, which survives a
+# reboot.
 def rotate-root [root_password: string] {
-  let check = (^etcdctl user get root | complete)
-  if $check.exit_code == 0 or not ($check.stderr =~ 'authentication failed, invalid user ID or password') {
-    return
+  if not (^etcdctl user get root | complete | refused) { return }
+  let former = ([(remembered) ($env.CREDENTIALS_DIRECTORY | path join root-password-previous)]
+    | where {|file| $file | path exists })
+  for file in $former {
+    let password = (open --raw $file | decode utf-8 | str replace --regex '[\r\n]+$' '')
+    let change = (with-env {ETCDCTL_PASSWORD: $password} {
+      $root_password | ^etcdctl user passwd --interactive=false -- root | complete
+    })
+    if not ($change | refused) {
+      $change | checked "user passwd root" | ignore
+      return
+    }
   }
-  if not (remembered | path exists) {
-    error make {msg: "etcd refuses the root password, and no other worked since boot: if it changed, set it once with etcdctl user passwd root"}
-  }
-  with-env {ETCDCTL_PASSWORD: (open --raw (remembered) | decode utf-8)} {
-    set-password passwd root $root_password
-  }
+  error make {msg: "etcd refuses the root password, the one that last worked since boot and the machine's previous one: set the configured one once with etcdctl user passwd root"}
 }
 
 # Match etcd's bytewise prefix boundary without decoding that boundary as Unicode.
@@ -140,11 +149,97 @@ def mesh-permission [role: record, permission: record] {
   ($path | str starts-with $prefix) and (($path | str substring ($prefix | str length)..) =~ '^[0-9a-f]{12}/$')
 }
 
+# Only the controller writes the roster. Keep withdrawn accounts as
+# negative generations so an older deployment cannot reinstate them.
+def enrollment [root: string, accounts: record, users: list] {
+  let path = $"($root)accounts"
+  let stored = (ectl get $path | from json | get -o kvs | default [] | get -o 0)
+  let prior_roster = if $stored == null { {epochs: {}, permit: 0} } else { $stored.value | decode base64 | decode utf-8 | from json }
+  let old = $prior_roster.epochs
+  mut next = $old
+  for item in ($old | transpose name generation) {
+    if $item.name not-in $accounts and $item.generation >= 0 {
+      $next = $next | upsert $item.name (-1 - $item.generation)
+    }
+  }
+  for item in ($accounts | transpose name identity) {
+    let n = $item.identity.epoch
+    let prior = ($old | get -o $item.name)
+    if $prior != null and ($n < $prior or ($prior < 0 and $n < (0 - $prior))) {
+      error make {msg: $"Refusing an older registration epoch for ($item.identity.user)"}
+    }
+    if $prior != null and $n != $prior and $item.identity.alternate != null {
+      let pair = ($users | where {|u| $u.name in [$item.identity.user $item.identity.alternate] })
+      if ($pair | length) != 2 or $pair.0.password != $pair.1.password {
+        error make {msg: $"Withdraw the old password of ($item.identity.user) on both logins before advancing its registration epoch"}
+      }
+    }
+    $next = $next | upsert $item.name $n
+  }
+  # An older deployment can still be running with longer permits.
+  let ttl = ($accounts | values | get leaseTTLSeconds | math max)
+  let permit = ([$prior_roster.permit ($ttl // 2 + 1) 7] | math max)
+  let roster = {epochs: $next, permit: $permit}
+  {root: $root, key: $path, accounts: $next, revision: ($stored.mod_revision? | default 0),
+    changed: ($roster != $prior_roster), roster: $roster}
+}
+
+def lease-hex [id: int] { $id | format number | get lowerhex | str replace '0x' '' }
+
+def compare-put [key: string, revision: int, value: string] {
+  let test = 'mod("' + $key + '") = "' + ($revision | into string) + '"'
+  let write = 'put ' + $key + ' ' + $value
+  let result = ([$test "" $write "" "" ""] | str join (char newline)
+    | ^etcdctl txn | complete | checked "publish mesh registration epochs" | from json)
+  $result.succeeded? | default false
+}
+
+def settle-enrollment [plan: record] {
+  if $plan.changed {
+    if not (compare-put $plan.key $plan.revision ($plan.roster | to json --raw | to json --raw)) {
+      let stored = (ectl get $plan.key | from json | get kvs.0.value | decode base64 | decode utf-8 | from json)
+      if $stored != $plan.roster { error make {msg: "Concurrent change to mesh registration epochs"} }
+    }
+  }
+
+  # Repeat after an interrupted cutover. Unknown keys cannot name a
+  # lease to revoke. Only the lease number returned by etcd counts.
+  let prefix = $"($plan.root)proofs/"
+  let stale = (ectl get --prefix $prefix | from json | get -o kvs | default [] | each {|item|
+    let path = ($item.key | decode base64 | decode utf-8)
+    let parts = ($path | str substring ($prefix | str length).. | split row "/")
+    if ($parts | length) == 3 and $item.lease? != null and $parts.2 == ($item.lease | into string) {
+      let current = ($plan.accounts | get -o $parts.0)
+      if $current == null or $current < 0 or ($current | into string) != $parts.1 { $item.lease }
+    }
+  } | uniq)
+  # Revoking a lease can leave a singleton or application using the
+  # remainder of its last local permit. Hold new acquisitions throughout
+  # cleanup, even across a crash. Only the latest writer can end the hold.
+  let fence = $"($plan.root)fence"
+  let revision = if ($stale | is-empty) {
+    let interrupted = (ectl get $fence | from json | get -o kvs | default [] | get -o 0)
+    if $interrupted == null or $interrupted.lease? != null { return }
+    $interrupted.mod_revision
+  } else {
+    ectl put $fence closing | from json | get header.revision
+  }
+  for id in $stale {
+    let revoke = (^etcdctl lease revoke (lease-hex $id) | complete)
+    if $revoke.exit_code != 0 and $revoke.stderr !~ "requested lease not found" {
+      $revoke | checked "withdraw mesh lease" | ignore
+    }
+  }
+  let release = (ectl lease grant ($plan.roster.permit | into string) | from json | get ID | lease-hex $in)
+  compare-put $fence $revision ("cooldown --lease=" + $release) | ignore
+}
+
 def main [settings: path, observer?: path] {
   let rbac = (open $settings)
   let root_password = (password root-password)
-  # Validate all credentials before changing the cluster.
-  let users = ($rbac.users | transpose name value | each {|user|
+  # Validate all credentials before changing the cluster. Move the current
+  # password onto the other login first, even if its last overlap is ongoing.
+  let users = ($rbac.users | transpose name value | sort-by {|u| $u.value.primary } | each {|user|
     {name: $user.name, roles: $user.value.roles, password: (password $user.value.password)}
   })
 
@@ -181,11 +276,33 @@ def main [settings: path, observer?: path] {
   let existing_users = (ectl user list | from json | get users? | default [])
   let existing_roles = (ectl role list | from json | get roles? | default [])
 
+  let plans = ($rbac.registrations? | default {} | transpose prefix accounts | each {|p|
+    enrollment $p.prefix $p.accounts $users
+  })
   for user in ($existing_users | where {|user| $user != "root" and $user not-in $rbac.users }) {
     ectl user delete -- $user | ignore
   }
   for role in ($existing_roles | where {|role| $role != "root" and $role not-in $rbac.roles }) {
     ectl role delete -- $role | ignore
+  }
+
+  # A new epoch's write permission must never be granted to the old password.
+  for user in $users {
+    if $user.name not-in $existing_users {
+      set-password add $user.name $user.password
+    } else {
+      # Each user may inspect itself, even without any assigned roles.
+      let check = (with-env {ETCDCTL_USER: $user.name, ETCDCTL_PASSWORD: $user.password} {
+        ^etcdctl user get -- $user.name | complete
+      })
+      if $check.exit_code != 0 {
+        if $check.stderr =~ 'authentication failed, invalid user ID or password' {
+          set-password passwd $user.name $user.password
+        } else {
+          $check | checked $"checking password for ($user.name)" | ignore
+        }
+      }
+    }
   }
 
   for role in ($rbac.roles | transpose name value) {
@@ -212,22 +329,6 @@ def main [settings: path, observer?: path] {
   }
 
   for user in $users {
-    if $user.name not-in $existing_users {
-      set-password add $user.name $user.password
-    } else {
-      # Each user may inspect itself, even without any assigned roles.
-      let check = (with-env {ETCDCTL_USER: $user.name, ETCDCTL_PASSWORD: $user.password} {
-        ^etcdctl user get -- $user.name | complete
-      })
-      if $check.exit_code != 0 {
-        if $check.stderr =~ 'authentication failed, invalid user ID or password' {
-          set-password passwd $user.name $user.password
-        } else {
-          $check | checked $"checking password for ($user.name)" | ignore
-        }
-      }
-    }
-
     let current_roles = (ectl user get -- $user.name | from json | get roles? | default [])
     for role in ($current_roles | where {|role| $role not-in $user.roles }) {
       ectl user revoke-role -- $user.name $role | ignore
@@ -236,6 +337,7 @@ def main [settings: path, observer?: path] {
       ectl user grant-role -- $user.name $role | ignore
     }
   }
+  for plan in $plans { settle-enrollment $plan }
   print "Reconciled etcd users and roles."
   if $observer != null {
     # The local agent may not yet have started. Never depend on its request.

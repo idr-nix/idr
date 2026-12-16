@@ -20,7 +20,6 @@ in {
         sopsFile = ./mesh-etcd.enc.json;
         key = "password";
         generate.password = {};
-        rotate = null;
       };
     };
   };
@@ -37,10 +36,15 @@ configure `endpoint = "http://main.etcd.internal:1023";` in place of
 Keep each machine's password in a SOPS file of its own: the RBAC machines read
 it and become recipients of the file. List RBAC machines of other projects in
 the password's `recipientMachines`. A password passed as a reference stays
-local, so also set that user's `password` on the RBAC machines. Set
-`rotate = null` for a generated login password. The etcd user accepts one
-password at a time.
+local, so also set that user's `password` on the RBAC machines. For a
+SOPS source reserve the second login `<username>.idr-previous`. The RBAC
+controller gives it the same permissions during password rotation.
 
+To change the password, see [mesh operations](../../docs/mesh-operations.md#rotate-a-mesh-agents-etcd-password).
+Registration proofs are required by default. Before upgrading a mesh without
+proofs, follow the [migration steps](../../docs/mesh-operations.md#withdraw-a-machines-registrations).
+Use a separate login and password for each group of machines that may
+have to lose access together.
 On the RBAC controller, derive the etcd [users and roles](../etcd/README.md#users-and-roles).
 By default a workload change requires deploying the controller with the
 new permissions. Use [signed access](#signed-access) to let enrolled
@@ -222,6 +226,88 @@ and it releases its application leases. Joined services run independently.
 Disable or remove the workload to retire it. For
 [singletons](#a-single-active-instance), use the candidate maintenance procedure.
 
+### Attach an existing namespace
+
+A runtime that manages its own network namespaces can connect each of them to
+the mesh as an instance of a service. Declare the service and its peers once
+on the machine.
+
+```nix
+{config, ...}: {
+  idr.mesh.templates.web = {
+    id = "222222222222";
+    peers."333333333333" = {
+      psk = config.idr.secrets.web-gateway;
+      inbound.http = {proto = "tcp"; port = 8080;};
+      names = ["gateway.example.com"];
+    };
+  };
+}
+```
+
+The gateway declares `222222222222` as its peer. Ordinary replicas can share
+the service ID. If an instance name is in use, the new instance waits for its
+release.
+
+Run these commands as root. The key is 64 lowercase hexadecimal digits. Use a
+new one for each instance that the runtime starts, such as a SHA-256 digest of
+its unique ID, and keep it until `detach` succeeds. The instance name, here
+`shop`, is optional.
+
+```console
+idr-mesh ctl attach web "$key" /run/netns/shop shop
+idr-mesh ctl readiness "$key" ready
+idr-mesh ctl readiness "$key" draining
+idr-mesh ctl detach "$key"
+```
+
+`attach` sets up the WireGuard interface and its firewall. Registration and
+peer discovery continue afterwards. An attached instance uses
+[machine connectivity](../connectivity/README.md) like the machine's own
+workloads. With
+[per-peer MTU adjustment](../network/README.md#adapt-wireguard-to-the-path-mtu),
+peers adapt what they send to the instance, while its own interface keeps an
+MTU of 1420 bytes. The `state` in
+`/run/idr-mesh-attachments/views/<key>.json` holds the instance's `address`,
+null until it is assigned, the peers' names in `aliases` and the installed
+`peers`. Send new work only to peers with a non-null `weight`. The runtime
+provides DNS in the namespace and keeps its other interfaces. Do not let the
+application administer the namespace.
+
+Report `ready` when the application can serve, `unready` after a failed check
+and `unknown` while its health is uncertain. Reports do not expire. When the
+runtime restarts, check each application again and update its report.
+Report `draining` before stopping the application and detach afterwards,
+which also works without etcd. Repeat an interrupted command with the same
+key. Removing a template detaches its instances during the switch.
+
+#### Trust a peer's certificates
+
+If the application has to trust a [peer's authority](#trusted-certificates),
+for example behind an egress that inspects HTTPS, grant it in the template.
+
+```nix
+idr.mesh.templates.web.peers."333333333333".trust = ["ca"];
+```
+
+The `state` in `/run/idr-mesh-attachments/trust/<key>.json` then names a
+`directory`. Copy its files for the application once `missing` is empty, before
+the start, and again whenever `directory` changes. `certs/ca-certificates.crt`
+is the whole bundle and `trust/<id>/ca.pem` one peer's authority.
+
+While `adopted` is false, have all processes that use the files read the new
+copy. Replace them, or reload them and verify the result. Then confirm the
+`generation` that you copied.
+
+```console
+idr-mesh ctl adopt "$key" "$generation"
+```
+
+The peer keeps its previous authority until every instance has confirmed
+the new one. If the generation has changed again, the command fails. Copy
+the current files and start over. When you withdraw the grant, the switch
+removes the file. Delete the copies then.
+
 ### Names
 
 Resolve domain names to a peer's instances in this workload:
@@ -237,6 +323,8 @@ A leading `*.` covers the names below a domain that no other name matches. A
 name can belong to only one peer. Exact names return IPv6 addresses directly.
 For a wildcard, an AAAA answer includes a CNAME to the peer's mesh name and
 its IPv6 addresses. Changing the names does not restart the workload.
+While no instance can serve a declared name, the resolver returns `SERVFAIL`,
+also for a name inside a forwarded DNS zone.
 
 To discover the ready named instances and their ports, declare SRV records
 in the workload that looks them up. This works for routed peers too.
@@ -352,6 +440,7 @@ applies it:
 system.services.svc-a = {config, ...}: {
   idr.mesh.declarations.users = {
     file = pkgs.writeText "users.json" (builtins.toJSON {alice.roles = ["admin"];});
+    share = true;
     secrets = [config.idr.secrets.alice-password];
   };
   idr.mesh.units = ["apply"];
@@ -364,7 +453,9 @@ system.services.svc-a = {config, ...}: {
 ```
 
 A changed secret also makes a newer declaration. `check` itself does not read
-the secrets.
+the secrets. With `share = true`, the file must be public JSON. Its content
+travels with the declaration as `value.content` in the shared file. Other
+instances and peers that subscribe to `users` can read it.
 
 `check` prints its answer and exits with:
 
@@ -500,7 +591,9 @@ for the names below them. Adding a name outside that limit replaces the
 authority. The new name appears on the certificate once every peer relies
 on the new authority. Run `idr-mesh status` as root. It lists instances that
 still rely on the old authority under `holdouts`. Restart peers that read their
-trust only at startup. Existing names keep working throughout.
+trust only at startup. The list includes an
+[attached instance](#trust-a-peers-certificates) until its runtime confirms the
+new authority. Existing names keep working throughout.
 
 Changing the passphrase also replaces the authority. Peers keep accepting the
 service during the change. An authority made with `limitNames = false` keeps
@@ -637,7 +730,7 @@ in {
   config = lib.mkIf cfg.enable {
     system.services.orders = {
       # ... process, mesh ID and peers
-      idr.mesh.peers."333333333333".dependency = true;
+      idr.mesh.peers."333333333333".dependency = "any";
       idr.mesh.startupCheck = [
         (lib.getExe pkgs.curl)
         "--silent" "--fail" "--globoff" "--noproxy" "*" "http://[::1]:8080/started"
@@ -686,14 +779,23 @@ returns or is retired. Without peering between replicas, only local
 readiness is visible. Reloads and unchanged services keep their invocation
 and skip verification.
 
-Mark a peer as a `dependency` on the client that needs it. If the client
-sees no members of that peer before the switch, or any member is unregistered
-or unready, the switch queues the client's start or restart without waiting
-for it. This includes a new client with no peer snapshot yet. The client
+Mark a peer as a `dependency` on the client that needs it. With `"any"`,
+one registered, ready member is enough. With `true`, every visible member
+must be registered and ready. If the requirement is unmet before the switch
+or no member is visible, the switch queues the client's start or restart
+without waiting for it. While the client is stopped, the mesh uses the view
+of a running workload on the same machine that sees the peer. Without one
+it waits only if the client saw the peer before. The client
 must handle the outage, for example by retrying connections or letting
 systemd restart it. Keep a health check that fails until it can serve.
 This works with or without rolling restarts. The switch can succeed while
 the client is still failing to start.
+
+A module can list peer IDs in `idr.mesh.dependencies` to default their
+`dependency` to `"any"` where the role declares them. List other units
+that need the same peers in `idr.mesh.dependents`, for example `["apply"]`
+for `orders-apply.service`. Units of the service ordered after these or
+after its main unit follow automatically.
 
 With `idr.mesh.rolling.enable`, deployments and `systemctl restart` share
 a limit across the replicas of a service. The default `maxUnavailable = 1`
@@ -721,9 +823,11 @@ prevent any restart. An instance already reporting `unready` can restart
 to recover. With the default limit, a sole replica must remain alone for
 one mesh lease interval before it can restart.
 
-If the policy requires more than 62 other ready replicas, increase
-`settings.max-txn-ops` on each [mesh etcd server](../etcd/README.md#cluster-members).
-For `N` required ready replicas, use at least `2 * N + 4`. The default is 128.
+[Attached instances](#attach-an-existing-namespace) count as replicas too.
+A policy can require up to 4998 other ready replicas. If the mesh uses an etcd
+that IDR does not run, or for more replicas, set `max-txn-ops` on each
+[etcd server](../etcd/README.md#cluster-members) to at least `2 * N + 4` for
+`N` required ready replicas.
 
 Once admitted, the instance stops taking new work and allows
 `drainSeconds` (10 by default) for cached routes to expire. A sole replica
@@ -846,7 +950,9 @@ it while its state is `draining`. The other states are `ready`, `unready`
 and `unknown`. An instance whose registration expired, as on a machine that
 is cut off from etcd or gone, stays with its last state and
 `"registered": false`. So does every instance while the workload's own
-registration is not in etcd.
+registration is not in etcd. Like mesh DNS, `instances` prefers ready peers
+with a current registration. If none is registered and ready, it includes
+the peers last known to be ready.
 
 Set `idr.mesh.weight` per machine to publish its capacity relative to the
 service's other instances (default 1). Mesh DNS returns the eligible addresses and
@@ -991,6 +1097,10 @@ crossing the workload's network namespace and the gateway's declared IKE/ESP flo
 A clean handover closes these paths and waits briefly for the member units
 to stop. If a stop fails or takes longer, the old lease expires.
 
+A deployment that restarts the mesh agent can also stop the active singleton,
+even when the activation plan lists no change to the application. Allow for
+the application's full startup time after the next election.
+
 To start and stop additional host services with the owner, list their names
 without `.service` in `idr.mesh.singleton.units`. Host resources outside
 the fenced packet paths need their own mechanism for enforcing ownership
@@ -1010,7 +1120,15 @@ when the machine can serve.
 
 ### Monitoring
 
-Run `idr-mesh status` as root to print each workload's mesh state as JSON.
+Run `idr-mesh status` as root to print the mesh state of each workload and
+[attached instance](#attach-an-existing-namespace) as JSON. Metrics cover
+attached instances as totals. Set
+`idr.mesh.templates.web.detailedMetrics = true` to include each one. Alerts
+warn at 80% of a peer's `maxInstances` and when the limit excludes an instance.
+For each mesh, metrics count full and incremental reads of etcd, records read
+and logins. Read times add up across concurrent requests. Alerts warn when
+reads keep failing, are slow or take too much time in total, or when the
+agent logs in often.
 
 On a machine with a [telemetry collector](../telemetry/README.md), the unit
 `idr-mesh-metrics` writes the same state as metrics every 30 seconds. They and

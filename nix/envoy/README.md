@@ -1137,6 +1137,13 @@ under the same name. An application behind an ingress declares the cluster
 that leads to it in the gateway entry's `ingress.envoy.meshClusters`, with
 `config.idr.mesh.id` as the peer.
 
+A server that loses power can remain registered until its lease expires.
+For HTTP, give the cluster a `connect_timeout` short enough to try another
+replica within the client's deadline. Set the route's
+`retry_policy.retry_on` to `"connect-failure,reset-before-request"` and use
+the `envoy.retry_host_predicates.previous_hosts` predicate to prefer a
+different replica. Active health checks can detect the outage earlier.
+
 ### Mesh certificates
 
 Some peers identify their callers by their certificates, inside the mesh's

@@ -8,6 +8,15 @@ let
   standby = "(${own "idr_mesh_workload_singleton"} == 1 and ${own "idr_mesh_workload_up"} == 1 and ${own "idr_mesh_workload_registered"} == 0 and ${own "idr_mesh_workload_active"} == 0 and on (service) ${own "idr_mesh_workload_registered"} == 1)";
   workload = "{{ $labels.workload }} on {{ $labels.machine }}";
 in {
+  IdrMeshAttachmentFailure = {
+    expr = ''idr_mesh_attachment_oldest_issue_seconds{source="idr-mesh",reason!="capacity"} >= 300'';
+    annotations.summary = "Mesh attachments for {{ $labels.template }} in {{ $labels.pool }} on {{ $labels.machine }} have a continuing {{ $labels.reason }} problem.";
+  };
+  IdrMeshAttachmentExcluded = {
+    expr = ''idr_mesh_attachment_issues{source="idr-mesh",reason="capacity"} > 0'';
+    labels.severity = "page";
+    annotations.summary = "A peer limit excludes instances for {{ $labels.template }} in {{ $labels.pool }} on {{ $labels.machine }}.";
+  };
   IdrMeshUnregistered = {
     expr = "${own "idr_mesh_workload_up"} == 1 and ${own "idr_mesh_workload_registered"} == 0 unless ${standby}";
     for = "5m";
@@ -27,6 +36,17 @@ in {
     expr = "${own "idr_mesh_denied_services"} > 0";
     for = "10m";
     annotations.summary = "etcd does not let the mesh agent read peer services of ${workload}.";
+  };
+  IdrMeshPeerCapacity = {
+    expr = ''(${own "idr_mesh_peer_instances"} >= 0.8 * ${own "idr_mesh_peer_instance_limit"}) unless (${own "idr_mesh_peer_instances_excluded"} > 0)'';
+    for = "5m";
+    labels.severity = "warning";
+    annotations.summary = "Peer {{ $labels.peer }} uses at least 80% of the instance limit for ${workload}.";
+  };
+  IdrMeshPeerExcluded = {
+    expr = "${own "idr_mesh_peer_instances_excluded"} > 0";
+    labels.severity = "page";
+    annotations.summary = "The instance limit for ${workload} excludes {{ $value }} instances of peer {{ $labels.peer }}.";
   };
   IdrMeshProposalsPending = {
     expr = "${own "idr_mesh_pending_proposals"} > 0";
@@ -85,6 +105,38 @@ in {
     expr = "${own "idr_mesh_wireguard_recent_handshakes"} < ${own "idr_mesh_wireguard_peers"} unless ${standby}";
     for = "10m";
     annotations.summary = "${workload} has had no recent handshake with some of its peers.";
+  };
+  # IdrMeshServicesDenied reports denied reads by workload, without a mesh
+  # label. Suppress the duplicate only on machines with a single mesh.
+  IdrMeshDiscoveryFailing = let
+    failed = ''idr_mesh_discovery_reads_total{source="idr-mesh", kind="failed"}'';
+  in {
+    expr = ''
+      increase(${failed}[5m]) > 0
+        unless on (machine) (
+          ${own "idr_mesh_denied_services"} > 0
+          and on (machine) count by (machine) (${failed}) == 1
+        )
+    '';
+    for = "15m";
+    annotations.summary = "The mesh agent of {{ $labels.machine }} keeps failing to read services of mesh {{ $labels.mesh }} from etcd.";
+  };
+  IdrMeshDiscoverySlow = {
+    expr = "rate(${own "idr_mesh_discovery_read_seconds_total"}[15m]) / sum without (kind) (rate(${own "idr_mesh_discovery_reads_total"}[15m])) > 5";
+    for = "15m";
+    annotations.summary = "Reads from etcd for mesh {{ $labels.mesh }} on {{ $labels.machine }} average more than 5 seconds.";
+  };
+  # The time of reads that run at once adds up.
+  IdrMeshDiscoveryBusy = {
+    expr = "rate(${own "idr_mesh_discovery_read_seconds_total"}[15m]) > 0.5";
+    for = "15m";
+    annotations.summary = "Reads from etcd for mesh {{ $labels.mesh }} on {{ $labels.machine }} total more than half a second per second.";
+  };
+  # A login serves for a minute, and each one with the password costs etcd CPU.
+  IdrMeshEtcdLogins = {
+    expr = ''60 * rate(idr_mesh_etcd_logins_total{source="idr-mesh", kind="new"}[15m]) > 5'';
+    for = "15m";
+    annotations.summary = "The agent for mesh {{ $labels.mesh }} on {{ $labels.machine }} logs in to etcd with its password more than 5 times a minute.";
   };
   IdrMeshNoPublicAddress = {
     expr = "${own "idr_mesh_public_addresses"} == 0";

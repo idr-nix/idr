@@ -11,8 +11,10 @@ module IDR.Mesh.Netd
     Reply (..),
     unprivileged,
     request,
+    attach,
     requestWithin,
     requestDown,
+    withdrawn,
     socketPath,
     receiveAll,
     Status (..),
@@ -40,20 +42,31 @@ import Data.Text (Text)
 import GHC.Generics (Generic)
 import IDR.Common.Certificate (Fingerprint)
 import IDR.Common.Process (ChildStderr (CloseStderr), readProcessBytes)
+import IDR.Mesh.Attachment qualified as A
 import IDR.Mesh.Common
 import IDR.Mesh.Desired qualified as D
-import IDR.Mesh.Identity (InstanceId, MeshPrefix, ServiceId)
+import IDR.Mesh.Identity (InstanceId, InstanceName, MeshPrefix, ServiceId)
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.PeerData (Advert)
 import IDR.Mesh.PublicKey (PublicKey)
+import IDR.Mesh.Readiness qualified as R
 import IDR.Mesh.Sharing qualified as Sharing
 import Network.Socket
 import Network.Socket.ByteString (recv, sendAll)
 import System.FilePath (dropExtension, takeExtension, (<.>), (</>))
+import System.Posix.IO (OpenMode (ReadOnly), cloexec, closeFd, defaultFileFlags, openFd)
+import System.Posix.Types (Fd (..))
 import System.Timeout (timeout)
 
 data Request
-  = Up NS.Workload
+  = Attach A.Template A.Key (Maybe InstanceName)
+  | Detach A.Key
+  | Readiness A.Key R.Readiness
+  | -- Every process of an attachment runs with this generation of its trust.
+    Adopt A.Key Text
+  | RefreshAttachments
+  | DetachAll
+  | Up NS.Workload
   | Down NS.Workload
   | MigrateTransport NS.Workload
   | -- Re-apply the stored desired state, for example with changed secrets.
@@ -130,7 +143,15 @@ request :: Request -> IO ()
 request = requestWithin 60
 
 requestWithin :: Int -> Request -> IO ()
-requestWithin seconds r = do
+requestWithin seconds = exchangeWithin seconds Nothing
+
+attach :: A.Template -> A.Key -> FilePath -> Maybe InstanceName -> IO ()
+attach template key path label =
+  bracket (openFd path ReadOnly defaultFileFlags {cloexec = True}) closeFd $ \fd ->
+    exchangeWithin 60 (Just fd) (Attach template key label)
+
+exchangeWithin :: Int -> Maybe Fd -> Request -> IO ()
+exchangeWithin seconds namespace r = do
   received <- timeout (seconds * 1000000) exchange >>= maybe (fail "netd did not answer") pure
   case eitherDecodeStrict' received of
     Right Done -> pure ()
@@ -139,9 +160,24 @@ requestWithin seconds r = do
   where
     exchange = bracket (socket AF_UNIX Stream defaultProtocol) close $ \sock -> do
       connect sock (SockAddrUnix socketPath)
+      -- recvFd also consumes a dummy payload. Wait for its acknowledgment
+      -- before sending the request so it cannot consume any JSON bytes.
+      case namespace of
+        Nothing -> pure ()
+        Just (Fd fd) -> do
+          sendAll sock "!"
+          sendFd sock fd
+          ok <- recv sock 1
+          when (ok /= "!") (fail "netd did not accept the namespace descriptor")
       sendAll sock (BL.toStrict (encode r))
       shutdown sock ShutdownSend
       receiveAll sock
+
+-- Whether netd's socket is being stopped.
+withdrawn :: IO Bool
+withdrawn = do
+  (_, jobs) <- readProcessBytes CloseStderr "systemctl" ["list-jobs", "--no-legend", "--plain", "idr-mesh-netd.socket"]
+  pure (any ((== ["idr-mesh-netd.socket", "stop"]) . take 2 . drop 1 . BC.words) (BC.lines jobs))
 
 -- While netd's socket is being stopped, at shutdown or when the mesh is
 -- removed, systemd no longer starts netd. The namespace then stays until /run
@@ -154,8 +190,7 @@ requestDown ns = do
     Right () -> pure ()
     Left err -> do
       let reported = isJust (fromException err :: Maybe NetdFailed)
-      (_, jobs) <- readProcessBytes CloseStderr "systemctl" ["list-jobs", "--no-legend", "--plain", "idr-mesh-netd.socket"]
-      let stopping = any ((== ["idr-mesh-netd.socket", "stop"]) . take 2 . drop 1 . BC.words) (BC.lines jobs)
+      stopping <- withdrawn
       when (reported || not stopping) (throwIO err)
       logLine ("Leaving " ++ NS.serviceName ns ++ " until the next boot, netd is stopping: " ++ describe err)
 

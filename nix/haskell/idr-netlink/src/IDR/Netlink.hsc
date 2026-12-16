@@ -5,8 +5,11 @@
 -- subscriptions. A partial dump must never be mistaken for absent devices.
 module IDR.Netlink (
   inNamespace,
+  socketIn,
   subscribe,
+  subscribeIn,
   withRoute,
+  withRouteIn,
   decode,
   dump,
   exchange,
@@ -21,10 +24,12 @@ module IDR.Netlink (
   AddressInfo (..),
   addresses,
   addressesOn,
+  interfaceIndex,
   linkRows,
   linkRowsWithFlags,
   wireGuardDevice,
   updateWireGuard,
+  wireGuardDeviceIn,
   Route (..),
   routes,
   routeTable,
@@ -55,7 +60,8 @@ import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as M
 import Data.Maybe (catMaybes, fromMaybe)
 import Data.Word (Word16, Word32, Word8)
-import Foreign.C.Error (throwErrnoIfMinus1_)
+import Foreign.C.Error (throwErrnoIfMinus1_, throwErrnoPathIfMinus1)
+import Foreign.C.String (CString, withCString)
 import Foreign.C.Types (CInt (..))
 import Foreign.ForeignPtr (mallocForeignPtrBytes, withForeignPtr)
 import Foreign.Storable (peekByteOff, pokeByteOff)
@@ -66,9 +72,25 @@ import System.Posix.IO (OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
 import System.Posix.Types (Fd (..))
 import System.Timeout (timeout)
 
+foreign import ccall unsafe "idr_socket_in" openIn :: CString -> CInt -> CInt -> CInt -> IO CInt
+
+-- Like Network.Socket.socket, in the network namespace that the path names.
+-- The socket stays there, so its options, bind, connect and listen need no
+-- thread in that namespace.
+socketIn :: FilePath -> Socket.Family -> SocketType -> Socket.ProtocolNumber -> IO Socket
+socketIn path family kind@(Socket.GeneralSocketType raw) protocol = bracketOnError opened close $ \s -> s <$ defaults s
+  where
+    opened = withCString path (\p -> throwErrnoPathIfMinus1 "open socket in" path (openIn p (Socket.packFamily family) raw protocol)) >>= Socket.mkSocket
+    -- The defaults of Network.Socket.socket.
+    defaults s = do
+      when (family == Socket.AF_INET6 && kind `elem` [Socket.Stream, Socket.Datagram]) $ Socket.setSocketOption s Socket.IPv6Only 0
+      when (family == Socket.AF_INET) $ Socket.setSocketOption s Socket.DontFragment 1
+
 foreign import ccall unsafe "setns" enterNetwork :: CInt -> CInt -> IO CInt
 
--- Only a fresh bound OS thread enters the namespace. It exits there.
+-- Only a fresh bound OS thread enters the namespace. It exits there. An OS
+-- thread that the runtime starts from it meanwhile stays in the namespace,
+-- so prefer a socket that socketIn opens there.
 inNamespace :: FilePath -> IO a -> IO a
 inNamespace path action = withAsyncBound run wait
  where
@@ -88,11 +110,20 @@ instance SocketAddress Endpoint where
     pokeByteOff p #{offset struct sockaddr_nl, nl_groups} groups
 
 subscribe :: CInt -> Word32 -> IO Socket
-subscribe protocol groups = bracketOnError (socket Socket.AF_ROUTE Raw protocol) close $ \s ->
-  s <$ bind s (Endpoint 0 groups)
+subscribe protocol = joined (socket Socket.AF_ROUTE Raw protocol)
+
+-- In the network namespace that the path names.
+subscribeIn :: FilePath -> CInt -> Word32 -> IO Socket
+subscribeIn path protocol = joined (socketIn path Socket.AF_ROUTE Raw protocol)
+
+joined :: IO Socket -> Word32 -> IO Socket
+joined open groups = bracketOnError open close $ \s -> s <$ bind s (Endpoint 0 groups)
 
 withRoute :: (Socket -> IO a) -> IO a
 withRoute = bracket (subscribe 0 0) close
+
+withRouteIn :: FilePath -> (Socket -> IO a) -> IO a
+withRouteIn path = bracket (subscribeIn path 0 0) close
 
 decode :: (MonadFail m) => Get a -> BS.ByteString -> m a
 decode parser bytes = case runGetOrFail parser (BL.fromStrict bytes) of
@@ -258,6 +289,11 @@ addressesOn name =
     Nothing -> pure []
     Just index -> filter (\a -> a.interface == index) <$> withRoute addresses
 
+-- For a socket in another namespace. A lookup of a missing name would make
+-- the kernel start modprobe.
+interfaceIndex :: Socket -> String -> IO (Maybe Int)
+interfaceIndex s name = lookup name <$> linkRows s (\index _ attrs -> pure (string #{const IFLA_IFNAME} attrs, index))
+
 linkRows :: Socket -> (Int -> Bool -> Attributes -> Get a) -> IO [a]
 linkRows s parse = linkRowsWithFlags s $ \index flags -> parse index (flags .&. #{const IFF_UP} /= 0)
 
@@ -286,14 +322,24 @@ genericName cmd version key name = do
 -- The kernel may split a single peer across several dump messages. Let each
 -- reader decode just the public fields it needs before leaving the namespace.
 wireGuardDevice :: String -> Get a -> IO [a]
-wireGuardDevice interface parse =
-  withWireGuard $ \s family -> do
+wireGuardDevice = wireGuardDump (subscribe #{const NETLINK_GENERIC} 0)
+
+-- In the network namespace that the path names.
+wireGuardDeviceIn :: FilePath -> String -> Get a -> IO [a]
+wireGuardDeviceIn path = wireGuardDump (subscribeIn path #{const NETLINK_GENERIC} 0)
+
+wireGuardDump :: IO Socket -> String -> Get a -> IO [a]
+wireGuardDump open interface parse =
+  withWireGuardOn open $ \s family -> do
     let device = genericRequest #{const WG_CMD_GET_DEVICE} #{const WG_GENL_VERSION} #{const WGDEVICE_A_IFNAME} interface
     exchange s family family True device (skip 4 >> parse)
 
 withWireGuard :: (Socket -> Word16 -> IO a) -> IO a
-withWireGuard use =
-  bracket (subscribe #{const NETLINK_GENERIC} 0) close $ \s -> do
+withWireGuard = withWireGuardOn (subscribe #{const NETLINK_GENERIC} 0)
+
+withWireGuardOn :: IO Socket -> (Socket -> Word16 -> IO a) -> IO a
+withWireGuardOn open use =
+  bracket open close $ \s -> do
     let lookupFamily = genericRequest #{const CTRL_CMD_GETFAMILY} 1 #{const CTRL_ATTR_FAMILY_NAME} #{const_str WG_GENL_NAME}
     [Just family] <-
       exchange s #{const GENL_ID_CTRL} #{const GENL_ID_CTRL} False lookupFamily $

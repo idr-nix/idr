@@ -1,29 +1,30 @@
+{-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 module IDR.Mesh.Netns
   ( create,
     remove,
     allocatePort,
-    listenPort,
     configureAddress,
-    interfaceAddresses,
+    hasAddress,
   )
 where
 
 import Control.Monad (forM_, unless, when)
-import Data.Aeson ((.:), (.:?))
-import Data.Aeson.Types (Object, parseEither)
 import Data.ByteString.Char8 qualified as BS
+import Data.IP (AddrRange, IP (IPv6), IPv6, isMatchedTo)
 import Data.IntSet qualified as IntSet
 import Data.List (isInfixOf)
 import Data.Maybe (catMaybes, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
-import IDR.Common.Process (callChild)
 import IDR.Mesh.Common (readOptionalFile)
+import IDR.Mesh.Device qualified as D
+import IDR.Mesh.IP (parseIP)
 import IDR.Mesh.Identity (InstanceId, MeshPrefix, ServiceId, meshAddress, meshPrefixText)
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.WireGuard (setPrivateKey)
+import IDR.Netlink qualified as NL
 import Numeric (readHex)
 import System.Exit (ExitCode (..))
 import Text.Read (readMaybe)
@@ -32,11 +33,10 @@ create :: NS.Workload -> FilePath -> IO ()
 create ns privateKey = do
   present <- NS.available handle
   unless present $ fail "The network namespace is not ready"
-  links <- NS.json handle ["ip", "-json", "link", "show"] :: IO [Object]
-  names <- either fail pure $ traverse (parseEither (.: "ifname")) links
+  exists <- D.present handle
   -- netd runs in the uplink namespace. WireGuard keeps its UDP socket there.
-  unless (("idr-mesh" :: Text) `elem` names) $
-    ip ["link", "add", "dev", "idr-mesh", "netns", NS.path handle, "type", "wireguard"]
+  unless exists $
+    NS.runHere ["ip", "link", "add", "dev", "idr-mesh", "netns", NS.path handle, "type", "wireguard"]
   setPrivateKey ns privateKey
   where
     handle = NS.Pinned ns
@@ -46,19 +46,11 @@ remove ns = do
   -- Close the transport UDP socket even if a straggler keeps the namespace alive.
   pinned <- NS.available handle
   when pinned $ do
-    devices <- NS.output handle ["wg", "show", "interfaces"]
-    when ("idr-mesh" `elem` words devices) $
+    exists <- D.present handle
+    when exists $
       NS.run handle ["ip", "link", "delete", "dev", "idr-mesh"]
   where
     handle = NS.Pinned ns
-
-ip :: [String] -> IO ()
-ip = callChild "ip"
-
-listenPort :: NS.Workload -> IO Int
-listenPort ns = do
-  output <- NS.output (NS.Pinned ns) ["wg", "show", "idr-mesh", "listen-port"]
-  maybe (fail "Invalid WireGuard listen port") pure (readMaybe output)
 
 tryPort :: NS.Workload -> Int -> IO Bool
 tryPort ns port = do
@@ -90,7 +82,7 @@ allocatePort :: NS.Workload -> Int -> Int -> IO ()
 allocatePort namespace first lastPort = do
   unless (1 <= first && first <= lastPort && lastPort <= 65535) $
     fail "Expected a UDP port range with 1 <= FIRST <= LAST <= 65535"
-  current <- listenPort namespace
+  current <- D.listenPort <$> D.readDevice namespace
   let inRange = current >= first && current <= lastPort
   retained <- if inRange then tryPort namespace current else pure False
   unless retained $ do
@@ -104,34 +96,24 @@ allocatePort namespace first lastPort = do
 
 configureAddress :: NS.Workload -> ServiceId -> MeshPrefix -> InstanceId -> IO ()
 configureAddress ns service prefix instanceId = do
-  let cidr = T.unpack (meshAddress prefix service instanceId) ++ "/128"
-      change op address =
-        NS.run (NS.Pinned ns) ["ip", "-6", "address", op, address, "dev", "idr-mesh"]
-      addresses = interfaceAddresses (NS.Pinned ns) "idr-mesh" . Just
-  change "replace" cidr
-  -- Match the kernel's spelling when pruning old /128 addresses.
-  current <- addresses cidr
-  assigned <- case current of
-    (local, _) : _ -> pure local
-    [] -> fail "Mesh address missing after ip address replace"
-  existing <- addresses (T.unpack (meshPrefixText prefix) ++ "::/48")
-  forM_ existing $ \(local, bits) ->
-    when (bits == 128 && local /= assigned) $ change "del" (local ++ "/128")
+  let change op ip' = NS.run (NS.Pinned ns) ["ip", "-6", "address", op, show ip' ++ "/128", "dev", "idr-mesh"]
+  assigned <- parsed (meshAddress prefix service instanceId)
+  mesh <- maybe (fail "Invalid mesh prefix") pure (readMaybe (T.unpack (meshPrefixText prefix) ++ "::/48"))
+  existing <- filter (`isMatchedTo` (mesh :: AddrRange IPv6)) <$> hostAddresses (NS.Pinned ns)
+  unless (assigned `elem` existing) $ change "replace" assigned
+  forM_ (filter (/= assigned) existing) (change "del")
 
-interfaceAddresses :: NS.Handle -> String -> Maybe String -> IO [(String, Int)]
-interfaceAddresses pin device subnet = do
-  let args =
-        ["ip", "-json", "-6", "address", "show", "dev", device]
-          ++ maybe [] (\s -> ["to", s]) subnet
-  rows <- NS.json pin args :: IO [Object]
-  info <- either fail pure $ concat <$> traverse (parseEither (.: "addr_info")) rows
-  either fail pure $ fmap concat $ traverse (parseEither address) info
-  where
-    address row = do
-      -- iproute2 emits an empty object for addresses outside the requested subnet.
-      local <- row .:? "local"
-      case local of
-        Nothing -> pure []
-        Just name -> do
-          bits <- row .: "prefixlen"
-          pure [(name, bits)]
+hasAddress :: NS.Handle -> Text -> IO Bool
+hasAddress pin wanted = elem <$> parsed wanted <*> hostAddresses pin
+
+parsed :: Text -> IO IPv6
+parsed text = case parseIP (T.unpack text) of
+  Just (IPv6 address) -> pure address
+  _ -> fail "Invalid mesh address"
+
+-- The /128 addresses of the mesh interface.
+hostAddresses :: NS.Handle -> IO [IPv6]
+hostAddresses pin = D.inspect . NL.withRouteIn (NS.path pin) $ \s -> do
+  device <- NL.interfaceIndex s "idr-mesh"
+  found <- NL.addresses s
+  pure [address | a <- found, Just a.interface == device, a.prefixLength == 128, IPv6 address <- [a.local]]

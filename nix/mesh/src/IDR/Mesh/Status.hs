@@ -8,7 +8,7 @@ module IDR.Mesh.Status (printStatus, writeMetrics) where
 
 import Control.Concurrent.MVar (MVar, newMVar)
 import Control.Exception (IOException, try)
-import Control.Monad (unless)
+import Control.Monad (forM, guard, unless)
 import Data.Aeson
 import Data.Aeson.Encode.Pretty qualified as Pretty
 import Data.Aeson.Types (Parser, parseMaybe)
@@ -16,7 +16,7 @@ import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy.Char8 qualified as BLC
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust, mapMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe, maybeToList)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -24,10 +24,12 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import GHC.Generics (Generic)
 import IDR.Common.Readiness qualified as Health
 import IDR.Mesh.Addresses (addressesFile, addressesVersion)
-import IDR.Mesh.Common (atomicWriteWithMode, listIfPresent, readOptionalFile, readRegularFile, readSaved, trySync)
+import IDR.Mesh.Attachment qualified as A
+import IDR.Mesh.Common (atomicWriteWithMode, describe, encodeState, listIfPresent, logLine, readOptionalFile, readRegularFile, readSaved, trySync)
 import IDR.Mesh.Converge (defaultMaxInstances, snapshotDirectory)
+import IDR.Mesh.Device qualified as D
+import IDR.Mesh.Etcd.Usage (Usage (..), usageFile, usageVersion)
 import IDR.Mesh.Firewall qualified as Firewall
-import IDR.Mesh.Handshakes (readHandshakes)
 import IDR.Mesh.Instance (registeredDirectory, registeredVersion)
 import IDR.Mesh.Inventory qualified as Inventory
 import IDR.Mesh.Namespace qualified as NS
@@ -36,6 +38,7 @@ import IDR.Mesh.Netd.Shared qualified as Shared
 import IDR.Mesh.PeerData (InstanceId, ServiceId, instanceIdText, serviceIdText)
 import IDR.Mesh.Peers (snapshotVersion)
 import IDR.Mesh.Probe (Target, unhealthyFile, unhealthyVersion)
+import IDR.Mesh.Readiness qualified as R
 import IDR.Mesh.Sharing (identityDirectory, proposalsDirectory)
 import IDR.Mesh.Singleton qualified as Singleton
 import IDR.Mesh.UnitState (ServiceState (..), UnitState (..), serviceStates, unitRunning, unitStates)
@@ -47,7 +50,10 @@ import UnliftIO.Async (pooledForConcurrentlyN)
 data Host = Host
   { publicAddresses :: Maybe [Text],
     unhealthyEndpoints :: [Target],
-    workloads :: Map String Workload
+    workloads :: Map String Workload,
+    attachments :: [Attached],
+    -- What the agent asked of etcd since it started, by mesh prefix.
+    etcdUsage :: Map Text Usage
   }
 
 instance ToJSON Host where
@@ -55,8 +61,21 @@ instance ToJSON Host where
     object
       [ "publicAddresses" .= publicAddresses h,
         "unhealthyEndpoints" .= unhealthyEndpoints h,
-        "workloads" .= workloads h
+        "workloads" .= workloads h,
+        "attachments" .= attachments h,
+        "etcd" .= etcdUsage h
       ]
+
+data Attached = Attached
+  { entry :: A.Entry,
+    pool :: Maybe Text,
+    detailed :: Bool,
+    sample :: Maybe Workload
+  }
+  deriving (Generic)
+
+instance ToJSON Attached where
+  toJSON a = object ["entry" .= entry a, "pool" .= pool a, "status" .= sample a, "issues" .= issues a]
 
 data Workload = Workload
   { service :: ServiceId,
@@ -74,6 +93,7 @@ data Workload = Workload
     pskMismatches :: Maybe Int,
     -- Discovered peer instances beyond the workload's limit for their service.
     ignoredInstances :: Maybe Int,
+    peerCapacity :: Maybe (Map ServiceId Capacity),
     -- Peer services that etcd does not let the agent read.
     deniedServices :: Maybe [ServiceId],
     -- Values of its service whose proposal etcd has not stored yet.
@@ -160,6 +180,10 @@ data Peers = Peers {present :: Int, absent :: Int} deriving (Generic)
 
 instance ToJSON Peers
 
+data Capacity = Capacity {discovered :: Int, limit :: Int, excluded :: Int} deriving (Generic)
+
+instance ToJSON Capacity
+
 data WireGuard = WireGuard {installed :: Int, recentHandshakes :: Int} deriving (Generic)
 
 instance ToJSON WireGuard where
@@ -183,13 +207,27 @@ collect = do
   -- Serialize libnftables' process-wide parser while other probes run.
   nft <- newMVar ()
   states <- pooledForConcurrentlyN 8 (Map.mapWithKey (,) profiles) (\(name, profile) -> workload nft now units counters (Set.member name held) name profile)
+  keys <- A.listing
+  attached <- fmap catMaybes . pooledForConcurrentlyN 8 keys $ \k -> do
+    value <- trySync (A.readEntry k)
+    either (logLine . describe) (const (pure ())) value
+    forM (either (const Nothing) id value) $ \e -> do
+      let name = NS.serviceName (A.workload e)
+          selected = Map.lookup (A.templateName (A.template e)) (Inventory.templates inventory)
+      state' <- forM selected $ \t -> do
+        measured <- workload nft now Map.empty counters False name (Inventory.policy t, Nothing)
+        pure measured {active = Just (A.phase e == A.Attached), ready = Just (R.eligible (A.health e)), checks = Just (R.checks (A.health e))}
+      pure (Attached e (Inventory.pool <$> selected) (any Inventory.detailedMetrics selected) state')
   addresses <- readSaved addressesVersion addressesFile
   unhealthy <- fromMaybe Set.empty <$> readSaved unhealthyVersion unhealthyFile
+  used <- fromMaybe Map.empty <$> readSaved usageVersion usageFile
   pure
     Host
       { publicAddresses = addresses >>= parseMaybe (withObject "host addresses" (.: "publicAddresses")),
         unhealthyEndpoints = Set.toList unhealthy,
-        workloads = states
+        workloads = states,
+        attachments = attached,
+        etcdUsage = used
       }
 
 -- The other workloads that a singleton starts and stops with itself, while
@@ -212,21 +250,37 @@ workload nft now units counters waits name (declared, rolling) = do
   psk <- readSaved Netd.pskStatusVersion (Netd.appliedDirectory name </> "psk.json") :: IO (Maybe [Value])
   proposals <- if null (Inventory.shared declared) then pure Nothing else Just <$> waitingProposals name declared
   trusted <- if all null (Inventory.trust declared) then pure Nothing else Just <$> Shared.trustedFingerprints name declared
-  result <- readRoll name
+  result <- if isJust (A.slot name) then pure Nothing else readRoll name
   health <- case (Inventory.healthChecked declared, unit >>= unitInvocation) of
     (True, Just ident) -> Health.readReadiness name ident
     _ -> pure Nothing
   link <- case (status, NS.parseService name) of
     -- The workload can go down while this reads its link.
-    (Just _, Right ns) -> either (const Nothing) Just <$> trySync (readHandshakes ns)
+    (Just _, Right ns) -> either (const Nothing) Just <$> trySync (map D.handshake . Map.elems . D.peers <$> D.readDevice ns)
     _ -> pure Nothing
   firewall <- case (status, NS.parseService name) of
     (Just _, Right ns) -> either (const Nothing) Just <$> trySync (Firewall.state nft ns)
     _ -> pure Nothing
   let presence = fromMaybe [] (snapshot >>= parseMaybe snapshotPresence)
-      counts = Map.fromListWith (+) [(s, 1 :: Int) | s <- fromMaybe [] (snapshot >>= parseMaybe snapshotServices)]
-      limit s = Map.findWithDefault defaultMaxInstances s (Inventory.maxInstances declared)
-      ignored = sum [max 0 (n - limit s) | (s, n) <- Map.toList counts]
+      -- The applied selection includes extra tunnels for draining peers.
+      -- A newer discovery cannot yet tell us which peers netd excluded.
+      capacity = do
+        before <- snapshot
+        after <- desired
+        revision' <- parseMaybe revision before
+        guard (parseMaybe revision after == Just revision')
+        -- Discovery keeps an instance whose registration is gone until it is
+        -- retired, also one of a machine that never returns. It counts
+        -- neither as discovered nor as excluded, or the alerts on excluded
+        -- instances would not clear.
+        available <- parseMaybe (slots "serviceId" (.: "registrationPresent")) before
+        used <- parseMaybe (slots "service" (const (pure True))) after
+        let summarize s ids =
+              Capacity
+                (Set.size ids)
+                (Map.findWithDefault defaultMaxInstances s (Inventory.maxInstances declared))
+                (Set.size (Set.difference ids (Map.findWithDefault Set.empty s used)))
+        pure (Map.mapWithKey summarize available)
       recent at = at > 0 && now - at < recentSeconds
       withdrawing = case (result, unit >>= unitInvocation) of
         (Just operation, Just ident) -> rollPhase operation `elem` ["draining", "starting"] && rollInvocation operation == ident
@@ -246,7 +300,8 @@ workload nft now units counters waits name (declared, rolling) = do
         peers = Peers (length (filter id presence)) (length (filter not presence)),
         wireguard = (\ps -> WireGuard (length ps) (length (filter recent ps))) <$> link,
         pskMismatches = length (mapMaybe (parseMaybe mismatch) (fromMaybe [] psk)) <$ status,
-        ignoredInstances = ignored <$ snapshot,
+        ignoredInstances = sum . fmap excluded <$> capacity,
+        peerCapacity = capacity,
         deniedServices = snapshot >>= parseMaybe snapshotDenied,
         pendingProposals = proposals,
         missingTrust = Map.keys . Map.filter null <$> trusted,
@@ -267,8 +322,13 @@ workload nft now units counters waits name (declared, rolling) = do
     revision = withObject "mesh state" (.: "revision") :: Value -> Parser Integer
     snapshotPresence = withObject "mesh peer snapshot" $ \o ->
       o .: "peers" >>= traverse (withObject "mesh peer" (.: "registrationPresent"))
-    snapshotServices = withObject "mesh peer snapshot" $ \o ->
-      o .: "peers" >>= traverse (withObject "mesh peer" (.: "serviceId")) :: Parser [ServiceId]
+    -- The instances by service of the listed peers that `counted` selects.
+    slots field counted = withObject "mesh peer list" $ \o -> do
+      let slot = withObject "mesh peer" $ \p -> do
+            selected <- counted p
+            peer <- p .: "instanceId"
+            (,) <$> p .: field <*> pure (if selected then Set.singleton peer else Set.empty)
+      Map.fromListWith Set.union <$> (o .: "peers" >>= traverse slot) :: Parser (Map ServiceId (Set.Set InstanceId))
     snapshotDenied = withObject "mesh peer snapshot" $ \o ->
       o .:? "unread" .!= [] :: Parser [ServiceId]
     -- By value of the workload's service, from the snapshot.
@@ -293,11 +353,61 @@ printStatus = collect >>= BLC.putStrLn . Pretty.encodePretty' layout
   where
     layout = Pretty.defConfig {Pretty.confIndent = Pretty.Spaces 2, Pretty.confCompare = compare}
 
+-- Resolve each condition on one instance. Combining peer counts first
+-- could hide a failed attachment behind a healthy replica.
+issues :: Attached -> [Text]
+issues a = case sample a of
+  Nothing -> ["withdrawal"]
+  Just w
+    | A.phase e /= A.Attached -> ["setup"]
+    | otherwise ->
+        concat
+          [ ["registration" | not (isJust (instance' w))],
+            ["observation" | not (up w && isJust (wireguard w) && isJust (firewallOutdated w) && isJust (discoveredRevision w) && isJust (appliedRevision w))],
+            ["convergence" | isJust (discoveredRevision w) && discoveredRevision w /= appliedRevision w],
+            ["denied" | any (not . null) (deniedServices w)],
+            ["firewall" | firewallOutdated w == Just True],
+            ["credentials" | any (> 0) (pskMismatches w)],
+            ["trust" | any (not . null) (missingTrust w)],
+            ["capacity" | any (> 0) (ignoredInstances w)],
+            ["readiness" | R.state (A.health e) `elem` ["unready", "unknown"]]
+          ]
+  where
+    e = entry a
+
+type Since = Map Text (Map Text Int)
+
+attachmentMetrics :: Host -> Int -> Since -> (Since, String)
+attachmentMetrics host now previously =
+  ( current,
+    concat
+      [ totals "idr_mesh_attachments" "Attached runtime namespaces." (const True),
+        totals "idr_mesh_attachments_ready" "Attachments reporting ready." (R.eligible . A.health . entry),
+        totals "idr_mesh_attachments_draining" "Attachments withdrawing from discovery." ((== "draining") . R.state . A.health . entry),
+        family "idr_mesh_attachment_issues" "Attachments affected by each condition." (byReason length),
+        family "idr_mesh_attachment_oldest_issue_seconds" "Age of the oldest continuing condition on one attachment." (byReason (\times -> now - minimum times))
+      ]
+  )
+  where
+    token = A.keyText . A.key . entry
+    labels a = [("template", T.pack (A.templateName (A.template (entry a)))), ("pool", fromMaybe "" (pool a)), ("service", serviceIdText (A.service (entry a)))]
+    groups = Map.fromListWith (++) [(labels a, [a]) | a <- attachments host]
+    started a reason = min now (Map.findWithDefault now reason (Map.findWithDefault Map.empty (token a) previously))
+    current = Map.fromList [(token a, Map.fromList [(reason, started a reason) | reason <- reasons]) | a <- attachments host, let reasons = issues a, not (null reasons)]
+    grouped = Map.fromListWith (++) [(("reason", reason) : labels a, [time]) | a <- attachments host, Just times <- [Map.lookup (token a) current], (reason, time) <- Map.toList times]
+    totals name help keep = family name help [(ls, length (filter keep members)) | (ls, members) <- Map.toList groups]
+    byReason count = [(ls, count values) | (ls, values) <- Map.toList grouped]
+
 -- Prometheus text, replaced atomically.
 writeMetrics :: FilePath -> IO ()
 writeMetrics path = do
   host <- collect
-  atomicWriteWithMode 0o644 path (BC.pack (metrics host))
+  now <- floor <$> getPOSIXTime
+  let history = path ++ ".issues"
+  previous <- fromMaybe Map.empty <$> readSaved 1 history
+  let (current, summary) = attachmentMetrics host now previous
+  unless (current == previous) (atomicWriteWithMode 0o600 history (encodeState 1 current))
+  atomicWriteWithMode 0o644 path (BC.pack (metrics host ++ summary))
 
 metrics :: Host -> String
 metrics host =
@@ -334,8 +444,11 @@ metrics host =
         each (\w -> [([], recentHandshakes g) | Just g <- [wireguard w]]),
       family "idr_mesh_psk_mismatches" "Installed peers whose PSK is not the agreed one." $
         each (\w -> [([], n) | Just n <- [pskMismatches w]]),
-      family "idr_mesh_ignored_instances" "Discovered peer instances beyond the workload's limit for their service, which it does not use." $
+      family "idr_mesh_ignored_instances" "Registered peer instances beyond the workload's limit for their service, which it does not use." $
         each (\w -> [([], n) | Just n <- [ignoredInstances w]]),
+      family "idr_mesh_peer_instances" "Distinct discovered instances of this peer service whose registration is in etcd." $ byPeer discovered,
+      family "idr_mesh_peer_instance_limit" "Instance limit for this peer service." $ byPeer limit,
+      family "idr_mesh_peer_instances_excluded" "Registered instances excluded by this peer service's limit." $ byPeer excluded,
       family "idr_mesh_denied_services" "Peer services that etcd does not let the agent read." $
         each (\w -> [([], length s) | Just s <- [deniedServices w]]),
       family "idr_mesh_pending_proposals" "Values of the workload's service whose proposal etcd has not stored yet." $
@@ -355,26 +468,40 @@ metrics host =
       family "idr_mesh_public_addresses" "Public addresses the host advertises." $
         [([], maybe 0 length (publicAddresses host))],
       family "idr_mesh_unhealthy_endpoints" "Peer endpoints that fail their health check." $
-        [([], length (unhealthyEndpoints host))]
+        [([], length (unhealthyEndpoints host))],
+      counter "idr_mesh_discovery_reads_total" "Reads of services' records from etcd: with whole services, of only what changed, or failed." $
+        perMesh (\u -> [([("kind", "full")], fullReads u), ([("kind", "incremental")], incrementalReads u), ([("kind", "failed")], failedReads u)]),
+      counter "idr_mesh_discovery_read_seconds_total" "Time that these reads took." $
+        perMesh (\u -> [([], fromIntegral (readMicros u) / 1000000 :: Double)]),
+      counter "idr_mesh_discovery_records_total" "Records that etcd sent for these reads." $
+        perMesh (\u -> [([], readRecords u)]),
+      counter "idr_mesh_etcd_logins_total" "Logins of the agent to etcd: with the password, or with the token of an earlier login." $
+        perMesh (\u -> [([("kind", "new")], newLogins u), ([("kind", "reused")], reusedLogins u)])
     ]
   where
     flag b = if b then 1 else 0
-    each sample =
+    byPeer field = each (\w -> [([("peer", serviceIdText s)], field c) | Just cs <- [peerCapacity w], (s, c) <- Map.toList cs])
+    details = [(NS.serviceName (A.workload (entry a)), w) | a <- attachments host, detailed a, Just w <- [sample a]]
+    each series =
       [ (("workload", T.pack name) : ("service", serviceIdText (service w)) : labels, value)
-      | (name, w) <- Map.toList (workloads host),
-        (labels, value) <- sample w
+      | (name, w) <- Map.toList (workloads host) ++ details,
+        (labels, value) <- series w
       ]
+    perMesh :: (Usage -> [([(Text, Text)], a)]) -> [([(Text, Text)], a)]
+    perMesh series = [(("mesh", mesh) : labels, value) | (mesh, used) <- Map.toList (etcdUsage host), (labels, value) <- series used]
     checkSamples results =
       [ ([("check", name)], flag (state == "pass"))
       | byName <- maybeToList results,
         (name, state) <- Map.toList byName
       ]
 
-family, counter :: String -> String -> [([(Text, Text)], Int)] -> String
+family :: String -> String -> [([(Text, Text)], Int)] -> String
 family = metric "gauge"
+
+counter :: (Show a) => String -> String -> [([(Text, Text)], a)] -> String
 counter = metric "counter"
 
-metric :: String -> String -> String -> [([(Text, Text)], Int)] -> String
+metric :: (Show a) => String -> String -> String -> [([(Text, Text)], a)] -> String
 metric kind name help samples =
   unlines $
     ["# HELP " ++ name ++ " " ++ help, "# TYPE " ++ name ++ " " ++ kind]

@@ -1,5 +1,6 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedLabels #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -15,6 +16,8 @@ module IDR.Mesh.Etcd.Connection
     connect,
     Connector,
     prepare,
+    usage,
+    clientMeter,
     open,
     withSameCluster,
     unary,
@@ -34,7 +37,8 @@ import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.Async (Async, async, cancel, link, mapConcurrently_, wait, waitAnySTM, withAsync)
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
-  ( TVar,
+  ( STM,
+    TVar,
     atomically,
     check,
     modifyTVar',
@@ -42,6 +46,7 @@ import Control.Concurrent.STM
     orElse,
     readTVar,
     readTVarIO,
+    registerDelay,
     writeTVar,
   )
 import Control.Exception
@@ -78,6 +83,7 @@ import IDR.Common.Process (ChildStderr (CloseStderr), readProcessBytes)
 import IDR.Mesh.Common (readRegularFile)
 import IDR.Mesh.Etcd.Config (Server (..))
 import IDR.Mesh.Etcd.Types (ClusterId (..))
+import IDR.Mesh.Etcd.Usage (Meter, Usage (..), count, newMeter, usageOf)
 import IDR.Mesh.IP (numericHostIP, parseHost)
 import IDR.Mesh.Port (parsePort)
 import Network.GRPC.Client qualified as G
@@ -168,7 +174,20 @@ data Client = Client
     abandoned :: IORef Bool
   }
 
-type Login = Maybe ClusterId -> IO () -> G.Connection -> IO (ClusterId, Token)
+data Login = Login
+  { -- No later login may reuse this token.
+    forget :: Token -> IO (),
+    counted :: Meter,
+    signIn :: Maybe ClusterId -> IO () -> G.Connection -> IO (ClusterId, Token)
+  }
+
+-- etcd hashes the password for every login, which takes it tens of
+-- milliseconds of CPU, and each lease, watch and late transaction has a
+-- connection of its own. A fresh token serves those that follow. The limit
+-- lies well below etcd's, so that a stream gets a token that lasts.
+data Session = Session {account :: Proto P.AuthenticateRequest, member :: ClusterId, granted :: Token, reusableUntil :: Word64}
+
+data Sessions = Sessions {session :: TVar (Maybe Session), signingIn :: TVar Bool, meter :: Meter}
 
 data DifferentCluster = DifferentCluster deriving (Show)
 
@@ -192,42 +211,91 @@ connect limits expected server use = prepare server >>= \connector -> open limit
 
 -- The endpoint cache belongs to the configured cluster. Connections retain
 -- independent credentials and cluster checks, including after a failed dial.
-data Connector = Connector Endpoint String FilePath
+data Connector = Connector Endpoint Server Sessions
 
 prepare :: Server -> IO Connector
-prepare (Server url username passwordFile) = do
+prepare server@(Server url _ _ _) = do
   target <- maybe (fail "Expected a single HTTP or HTTPS etcd endpoint") pure (parseServer url)
   route <- makeEndpoint target
-  pure (Connector route username passwordFile)
+  Connector route server <$> (Sessions <$> newTVarIO Nothing <*> newTVarIO False <*> newMeter)
+
+usage :: Connector -> STM Usage
+usage (Connector _ _ sessions) = usageOf (meter sessions)
+
+clientMeter :: Client -> Meter
+clientMeter = counted . authenticate
 
 open :: Timeouts -> Maybe ClusterId -> Connector -> (Client -> IO a) -> IO a
-open limits expected (Connector route username passwordFile) use = do
-  login <- authenticateWith (commandSeconds limits) username passwordFile
+open limits expected (Connector route server sessions) use = do
+  login <- authenticateWith (commandSeconds limits) server sessions
   withAuthenticated limits route expected Nothing login use
 
-authenticateWith :: Int -> String -> FilePath -> IO Login
-authenticateWith seconds username passwordFile = do
+authenticateWith :: Int -> Server -> Sessions -> IO Login
+authenticateWith seconds (Server _ username passwordFile alternate) sessions = do
   -- Unusable credentials fail the connection at once. Each login reads the
   -- file again, so a new password applies without a restart.
-  _ <- credentials
-  pure $ \expected beforeSend channel -> do
-    request <- credentials
-    -- Auth-enabled etcd requires a user for Maintenance.Status. An empty
-    -- transaction reads and writes no keys and returns the member's cluster
-    -- header before we disclose the password on this channel.
-    when (isJust expected) $ do
-      let method = Proxy @(Protobuf P.KV "txn")
-      probe <- unaryRPC beforeSend channel seconds def method defMessage
-      void $ responseCluster expected (getProto probe ^. #maybe'header)
-    let method = Proxy @(Protobuf P.Auth "authenticate")
-    response <- unaryRPC beforeSend channel seconds def method request
-    cluster <- responseCluster expected (getProto response ^. #maybe'header)
-    let token = response ^. #token
-    when (T.null token) $ fail "etcd returned an empty authentication token"
-    pure (cluster, Token (Just (T.encodeUtf8 token)))
+  _ <- credentials passwordFile
+  pure . Login forgotten (meter sessions) $ \expected beforeSend channel -> do
+    request <- credentials passwordFile
+    let empty' = Proxy @(Protobuf P.KV "txn")
+        -- Auth-enabled etcd requires a user for Maintenance.Status. An empty
+        -- transaction reads and writes no keys and returns the member's cluster
+        -- header before we disclose the password or a token on this channel.
+        reached = do
+          probe <- unaryRPC beforeSend channel seconds def empty' defMessage
+          responseCluster expected (getProto probe ^. #maybe'header)
+        fresh = do
+          now <- getMonotonicTimeNSec
+          let countLogin = count (meter sessions) $ \used -> used {newLogins = newLogins used + 1}
+              attempt candidate fallback =
+                unaryRPC beforeSend channel seconds def (Proxy @(Protobuf P.Auth "authenticate")) candidate `catch` \err ->
+                  if etcdError err GrpcInvalidArgument "etcdserver: authentication failed, invalid user ID or password"
+                    then countLogin >> fallback err
+                    else throwIO err
+          -- If RBAC deployed first our password moved to the other login.
+          -- If we deployed first our previous password still works on the
+          -- primary login. Never retry a transport or permission error.
+          response <- attempt request $ \err -> case alternate of
+            Nothing -> throwIO err
+            Just (other, previous) -> do
+              prior <- credentials previous
+              let secondary = attempt (request & #name .~ T.pack other) throwIO
+              if prior == request then secondary else attempt prior (const secondary)
+          countLogin
+          cluster <- responseCluster expected (getProto response ^. #maybe'header)
+          let text = response ^. #token
+              token = Token (Just (T.encodeUtf8 text))
+          when (T.null text) $ fail "etcd returned an empty authentication token"
+          atomically (writeTVar (session sessions) (Just (Session request cluster token (now + 60000000000))))
+          pure (cluster, token)
+    bracket (claim request) (either release (const (pure ()))) $ \case
+      Right s -> do
+        cluster <- reached
+        if cluster == member s
+          then do
+            count (meter sessions) $ \used -> used {reusedLogins = reusedLogins used + 1}
+            pure (cluster, granted s)
+          else fresh
+      Left _ -> when (isJust expected) (void reached) >> fresh
   where
-    credentials = do
-      bytes <- BS.dropWhileEnd (\c -> c == 10 || c == 13) <$> readRegularFile passwordFile
+    forgotten token = atomically (modifyTVar' (session sessions) (mfilter ((/= token) . granted)))
+    -- A usable session, or whether this login is the one that others wait
+    -- for. They do not wait long, as it may be at an address that does not
+    -- answer.
+    claim request = do
+      late <- registerDelay 2000000
+      now <- getMonotonicTimeNSec
+      atomically $ do
+        known <- mfilter (\s -> account s == request && now < reusableUntil s) <$> readTVar (session sessions)
+        busy <- readTVar (signingIn sessions)
+        case known of
+          Just s -> pure (Right s)
+          Nothing
+            | busy -> readTVar late >>= check >> pure (Left False)
+            | otherwise -> Left True <$ writeTVar (signingIn sessions) True
+    release ours = when ours (atomically (writeTVar (signingIn sessions) False))
+    credentials path = do
+      bytes <- BS.dropWhileEnd (\c -> c == 10 || c == 13) <$> readRegularFile path
       password <- either (const $ fail "Invalid etcd password encoding") pure (T.decodeUtf8' bytes)
       when (null username || T.null password || T.any (== '\0') password) $
         fail "Invalid etcd credentials"
@@ -320,7 +388,7 @@ withAuthenticated limits route expected pinned login use =
               dialParams = def {G.connReconnectPolicy = G.ReconnectPolicy (pure G.DontReconnect)}
           channel <- G.openConnection dialParams (atAddress route address)
           credential <-
-            restore (login expected verify channel) `onException` G.closeConnection channel
+            restore (signIn login expected verify channel) `onException` G.closeConnection channel
           key <- newUnique
           atomicModifyIORef' opened (\cs -> ((key, channel) : cs, ()))
           pure (key, address, channel, credential)
@@ -573,12 +641,12 @@ unaryWith budget client method input = deadline seconds . guarded client $ do
     unless (staleToken err) $ throwIO err
     -- Concurrent callers that saw the same stale token log in once.
     updated <- modifyMVar (currentToken client) $ \current -> do
-      fresh <- if current == token then login else pure current
+      fresh <- if current == token then forget (authenticate client) token >> login else pure current
       pure (fresh, fresh)
     call updated
   where
     seconds = budget (timeouts client)
-    login = snd <$> authenticate client (Just (clusterId client)) (pure ()) (connection client)
+    login = snd <$> signIn (authenticate client) (Just (clusterId client)) (pure ()) (connection client)
 
 -- A call cut short, by a cancellation or a timeout, before grapesy has queued
 -- its request breaks the connection: later calls on it hang, or rethrow the
@@ -666,7 +734,10 @@ stream client method use =
           | selectedAddress client == selectedAddress streamClient = PrimaryProbe client
           | otherwise = PinnedProbe streamClient
         params = def {G.callRequestMetadata = WithRequireLeader token}
-    apart (G.withRPC (connection streamClient) params method) (use probe)
+    -- etcd can also end a stream because it no longer accepts its token.
+    outcome <- try (apart (G.withRPC (connection streamClient) params method) (use probe))
+    unless (either (isJust . fromException @SomeAsyncException) (const False) outcome) $ forget (authenticate client) token
+    either (throwIO @SomeException) pure outcome
 
 -- Leaving G.withRPC can wait without bound on a connection that makes no
 -- progress, as when etcd's proxy took a request right after a machine

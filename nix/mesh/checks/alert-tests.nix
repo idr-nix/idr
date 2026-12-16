@@ -38,6 +38,13 @@
   unregistered = workload "m1" "app" "a00000000001";
   serving = workload "m2" "app" "a00000000001";
   stopped = workload "m3" "app" "a00000000001";
+  # What an agent asked of etcd, for the mesh of one etcd cluster.
+  mesh = machine: stamped machine // {mesh = "fd00:0000:0001";};
+  ofKind = kind: machine: mesh machine // {inherit kind;};
+  reads = kind: machine: series "idr_mesh_discovery_reads_total" (ofKind kind machine);
+  readSeconds = machine: series "idr_mesh_discovery_read_seconds_total" (mesh machine);
+  newLogins = machine: series "idr_mesh_etcd_logins_total" (ofKind "new" machine);
+  otherMesh = ofKind "failed" "m5" // {mesh = "fd00:0000:0002";};
   alert = name: labels: summary: {
     eval_time = "10m";
     alertname = name;
@@ -89,6 +96,33 @@ in {
         (alert "IdrMeshWorkloadUnready" [stopped] (labels: "${labels.workload} on ${labels.machine} takes no new work."))
         (alert "IdrMeshPskMismatch" [unregistered] (labels: "Peers of ${labels.workload} on ${labels.machine} have not agreed on its PSK."))
         (alert "IdrMeshPeersUnreachable" [] (_: ""))
+      ];
+    }
+    {
+      interval = "1m";
+      input_series = [
+        # Many quick reads and logins, few slow reads, and reads that fail.
+        (reads "incremental" "m1" "0+60x45")
+        (readSeconds "m1" "0+60x45")
+        (newLogins "m1" "0+6x45")
+        (reads "incremental" "m2" "0+1x45")
+        (readSeconds "m2" "0+10x45")
+        (newLogins "m2" "0+1x45")
+        (reads "failed" "m3" "0+2x45")
+        (readSeconds "m3" "0+0x45")
+        # Reads that fail because etcd denies a service.
+        (reads "failed" "m4" "0+2x45")
+        (series "idr_mesh_denied_services" (workload "m4" "app" "a00000000001") "1x45")
+        # One denial while reads fail in two meshes on the same machine.
+        (reads "failed" "m5" "0+2x45")
+        (series "idr_mesh_discovery_reads_total" otherMesh "0+1x45")
+        (series "idr_mesh_denied_services" (workload "m5" "app" "a00000000001") "1x45")
+      ];
+      alert_rule_test = map (test: test // {eval_time = "40m";}) [
+        (alert "IdrMeshDiscoveryFailing" [(ofKind "failed" "m3") (ofKind "failed" "m5") otherMesh] (labels: "The mesh agent of ${labels.machine} keeps failing to read services of mesh ${labels.mesh} from etcd."))
+        (alert "IdrMeshDiscoverySlow" [(mesh "m2")] (labels: "Reads from etcd for mesh ${labels.mesh} on ${labels.machine} average more than 5 seconds."))
+        (alert "IdrMeshDiscoveryBusy" [(mesh "m1")] (labels: "Reads from etcd for mesh ${labels.mesh} on ${labels.machine} total more than half a second per second."))
+        (alert "IdrMeshEtcdLogins" [(ofKind "new" "m1")] (labels: "The agent for mesh ${labels.mesh} on ${labels.machine} logs in to etcd with its password more than 5 times a minute."))
       ];
     }
   ];

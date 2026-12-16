@@ -183,8 +183,8 @@ close ns p = do
   exists <- NS.available pin
   when exists $ forM_ (address p) $ \ip -> do
     let cidr = ip ++ "/128"
-    configured <- Netns.interfaceAddresses pin "idr-mesh" (Just cidr)
-    unless (null configured) $ NS.run pin ["ip", "-6", "address", "del", cidr, "dev", "idr-mesh"]
+    configured <- Netns.hasAddress pin (T.pack ip)
+    when configured $ NS.run pin ["ip", "-6", "address", "del", cidr, "dev", "idr-mesh"]
   -- A disappearance of the host table cannot count as an acknowledgment
   -- while its IKE unit still runs. Until all old units stop, its agent
   -- leaves the etcd lease to expire.

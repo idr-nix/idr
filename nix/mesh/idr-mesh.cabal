@@ -17,6 +17,7 @@ executable idr-mesh
   hs-source-dirs:   app src
   main-is:          Main.hs
   autogen-modules:
+    MAlonzo.Code.IDR.Mesh.Adoption
     MAlonzo.Code.IDR.Mesh.Agreement
     MAlonzo.Code.IDR.Mesh.Availability
     MAlonzo.Code.Agda.Builtin.Nat
@@ -34,9 +35,11 @@ executable idr-mesh
     IDR.Mesh.Addresses
     IDR.Mesh.Agent
     IDR.Mesh.Apply
+    IDR.Mesh.Attachment
     IDR.Mesh.Common
     IDR.Mesh.Converge
     IDR.Mesh.Desired
+    IDR.Mesh.Device
     IDR.Mesh.Dns
     IDR.Mesh.Duration
     IDR.Mesh.Effects
@@ -45,8 +48,8 @@ executable idr-mesh
     IDR.Mesh.Etcd.Connection
     IDR.Mesh.Etcd.Effect
     IDR.Mesh.Etcd.Types
+    IDR.Mesh.Etcd.Usage
     IDR.Mesh.Firewall
-    IDR.Mesh.Handshakes
     IDR.Mesh.Health
     IDR.Mesh.Identity
     IDR.Mesh.Instance
@@ -59,6 +62,7 @@ executable idr-mesh
     IDR.Mesh.Netd
     IDR.Mesh.Netd.Server
     IDR.Mesh.Netd.Shared
+    IDR.Mesh.Netd.Trust
     IDR.Mesh.Netns
     IDR.Mesh.PeerData
     IDR.Mesh.Peers
@@ -86,6 +90,7 @@ executable idr-mesh
     MAlonzo.Code.Agda.Builtin.Maybe
     MAlonzo.Code.Agda.Builtin.Nat
     MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.IDR.Mesh.Adoption
     MAlonzo.Code.IDR.Mesh.Agreement
     MAlonzo.Code.IDR.Mesh.Availability
     MAlonzo.Code.IDR.Mesh.Foreign

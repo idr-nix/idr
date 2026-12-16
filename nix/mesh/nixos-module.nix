@@ -21,16 +21,29 @@ top: {
   setupExe = "/etc/${setupTarget}";
   # The agent reads a cluster's password at each login, so a new password
   # needs no restart.
-  passwords = lib.mapAttrs (_: settings: settings.password) cfg.etcd;
+  overlapping = lib.filterAttrs (_: c: c.access.overlap != null) cfg.etcd;
+  previous = lib.mapAttrs (cluster: c:
+    top.idr-lib.secretFrom "mesh-etcd-${cluster}-previous" {
+      previousOf = c.password;
+      inherit (c.access.overlap) retainFor;
+    })
+  overlapping;
+  passwords = map (c: c.password) (lib.attrValues cfg.etcd) ++ lib.attrValues previous;
   meshEtcd = {
-    groups = lib.unique (lib.mapAttrsToList (_: password: password.group) passwords);
+    groups = lib.unique (map (password: password.group) passwords);
     # Only to start after the passwords exist.
-    targets = lib.unique (lib.mapAttrsToList (_: password: password.restartTarget) passwords);
-    clusters = pkgs.writeText "idr-mesh-etcd.json" (builtins.toJSON (lib.mapAttrsToList (cluster: settings: {
+    targets = lib.unique (map (password: password.restartTarget) passwords);
+    clusters = pkgs.writeText "idr-mesh-etcd.json" (builtins.toJSON (lib.mapAttrsToList (cluster: settings:
+      {
         inherit (settings) ipv6Prefix leaseTTLSeconds endpoint username;
-        passwordFile = toString passwords.${cluster}.path;
+        inherit (settings) acceptLegacyRegistrations;
+        inherit (settings.access) registration;
+        passwordFile = toString settings.password.path;
+      }
+      // lib.optionalAttrs (previous ? ${cluster}) {
+        alternate = [settings.access.overlap.name (toString previous.${cluster}.path)];
       })
-      cfg.etcd));
+    cfg.etcd));
   };
   # Modular services can own subservices. Use their systemd unit names as
   # inventory keys, including when a subservice has the empty name.
@@ -56,7 +69,7 @@ top: {
         dataDir = service.idr.dataDirs.default.path or null;
         stateDirectory = service.idr.stateDirectories.default or null;
         inherit (service.idr.network) restartOnAddressChange restartUnitsOnAddressChange;
-        inherit (service.idr.mesh) id instanceName initialInstance aliases dnsFallback etcd srv peers firewall shared reloadOnShared ipv4Placeholder units weight leases tls declarations healthChecks healthChecked rolling;
+        inherit (service.idr.mesh) id instanceName initialInstance aliases dnsFallback etcd srv peers firewall shared reloadOnShared ipv4Placeholder units dependents weight leases tls declarations healthChecks healthChecked rolling;
         singleton = service.idr.mesh.singleton or {enable = false;};
       };
     });
@@ -101,7 +114,24 @@ top: {
   # Peers in the service's own cluster are reached over WireGuard, `peers`
   # here, and those in other clusters or declared with `link` over links on
   # this machine, `links`.
-  meshServices = lib.mapAttrs (name: declared: let
+  meshServices = lib.mapAttrs configure declaredServices;
+  templates = lib.mapAttrs (name: t:
+    configure name (t
+      // {
+        peers = lib.mapAttrs (_: p:
+          p
+          // {
+            link = false;
+            etcd = null;
+          })
+        t.peers;
+        singleton.enable = false;
+        dynamic = true;
+      }))
+  cfg.templates;
+  templateProfiles = lib.mapAttrs' (name: t: lib.nameValuePair "idr-template-${name}" t) templates;
+  trustOf = service: lib.filterAttrs (_: values: values != []) (lib.mapAttrs (_: peer: peer.trust) service.peers);
+  configure = name: declared: let
     cluster = clusterOf declared;
     joined =
       lib.genAttrs (joinedBy.${name} or []) (unit: attached.${unit})
@@ -154,14 +184,13 @@ top: {
           links;
       });
       pskTargets = lib.unique (lib.mapAttrsToList (_: psk: psk.restartTarget) psks);
-    })
-  declaredServices;
+    };
 in {
   key = toString ./nixos-module.nix;
 
   imports = with lib.modules; [
     (top.idr-lib.blockSecretRotation "The mesh agent and the etcd RBAC controller need overlapping logins during a password change."
-      (lib.optionals cfg.enable (lib.attrValues passwords)))
+      (lib.optionals cfg.enable (lib.mapAttrsToList (_: c: c.password) (removeAttrs cfg.etcd (lib.attrNames overlapping)))))
     top.self.modules.nixos.private-groups
     top.self.modules.nixos.network
     top.self.modules.nixos.connectivity
@@ -182,14 +211,18 @@ in {
     (importApply ./netd.nix {inherit hardening meshExe;})
     (importApply ./netns.nix {inherit setupExe meshServices;})
     (importApply ./dns.nix {inherit setupExe meshServices;})
-    (importApply ./firewall.nix {inherit setupExe meshServices;})
+    (importApply ./firewall.nix {
+      inherit setupExe;
+      meshServices = meshServices // templateProfiles;
+    })
+    (importApply ./templates.nix {inherit top setupExe templates templateProfiles meshServices trustOf;})
     (importApply ./link.nix {inherit setupExe meshServices;})
     (importApply ./shared.nix {
-      inherit setupExe meshServices;
+      inherit hardening setupExe meshServices;
       directory = shared;
     })
     (importApply ./tls.nix {inherit meshServices identity shared;})
-    (importApply ./declarations.nix {inherit meshServices identity shared value given;})
+    (importApply ./declarations.nix {inherit hardening meshServices identity shared value given;})
     (importApply ./etcd.nix top)
     (importApply ./agent.nix {inherit hardening meshExe meshEtcd;})
     (importApply ./psk.nix {inherit meshExe meshServices;})
@@ -266,8 +299,23 @@ in {
           };
           password = mkOption {
             type = top.idr-lib.types.secret;
-            example = lib.literalExpression ''{ sopsFile = ./mesh-etcd.enc.json; key = "password"; generate.password = {}; rotate = null; }'';
+            example = lib.literalExpression ''{ sopsFile = ./mesh-etcd.enc.json; key = "password"; generate.password = {}; }'';
             description = "The etcd user's password. The RBAC machines also provide it from its source and become recipients of its SOPS file, so keep it in a file of its own; list RBAC machines of other projects in its recipientMachines. A reference stays local: also set the user's password on the RBAC machines.";
+          };
+          passwordOverlap = mkOption {
+            type = types.ints.unsigned;
+            default = 86400;
+            description = "Seconds to keep the preceding SOPS password usable during rollout. Set zero to cut it off immediately.";
+          };
+          registrationEpoch = mkOption {
+            type = types.nullOr types.ints.unsigned;
+            default = 0;
+            description = "Generation of this machine's mesh registration authority. Increase together with a forced password rotation to withdraw all earlier registrations of this account. Set null on every machine of a mesh to keep using the legacy protocol.";
+          };
+          acceptLegacyRegistrations = mkOption {
+            type = types.bool;
+            default = false;
+            description = "During adoption of registrationEpoch, keep connections to peers without a registration proof until every machine has upgraded.";
           };
           authorization = mkOption {
             type = types.nullOr (types.submodule {
@@ -296,7 +344,7 @@ in {
             readOnly = true;
             description = "The etcd access this machine's agent needs in this cluster, from which `idr-lib.meshRbac` derives its role. Disabled services keep their access.";
             default = let
-              services = lib.filterAttrs (_: service: service.cluster == name) meshServices;
+              services = lib.filterAttrs (_: service: service.cluster == name) (meshServices // templateProfiles);
               write = lib.unique (lib.mapAttrsToList (_: service: service.id) services);
               peers = lib.concatMap (service: lib.attrNames service.peers) (lib.attrValues services);
               access = {
@@ -308,6 +356,21 @@ in {
             in
               access
               // {
+                registration =
+                  lib.mapNullable (epoch: {
+                    inherit epoch;
+                    account = builtins.hashString "sha256" config.username;
+                    root = "/idr/mesh/${config.ipv6Prefix}/registrations/v1/";
+                    inherit (config) leaseTTLSeconds;
+                  })
+                  config.registrationEpoch;
+                overlap =
+                  if (config.password.source.sopsFile or null) == null
+                  then null
+                  else {
+                    name = "${config.username}.idr-previous";
+                    retainFor = config.passwordOverlap;
+                  };
                 # Other machines can provide a secret from its source, but not one
                 # that only names a file of this machine.
                 password =
@@ -356,7 +419,7 @@ in {
     # `idr-mesh status` for operators.
     environment.systemPackages = [meshPackage];
     idr.secrets-used =
-      lib.attrValues passwords
+      passwords
       ++ lib.concatMap (service:
         lib.filter (secret: secret != null) ([service.tls.caSecret] ++ lib.mapAttrsToList (_: peer: peer.psk) service.peers)
         ++ lib.concatMap (declared: declared.secrets) (lib.attrValues service.declarations))
@@ -364,6 +427,14 @@ in {
     # The agent and netd read the enabled services from one generation.
     environment.etc."idr-mesh/services.json".text = builtins.toJSON {
       transportPorts = [(cfg.portRange.from + 1) cfg.portRange.to];
+      templates =
+        lib.mapAttrs (_: service: {
+          inherit (service) id ipv6Prefix weight pool detailedMetrics;
+          peers = lib.attrNames service.peers;
+          maxInstances = lib.mapAttrs (_: peer: peer.maxInstances) service.peers;
+          trust = trustOf service;
+        })
+        templates;
       services = lib.mapAttrs (name: service: {
         inherit (service) id ipv6Prefix initialInstance aliases dnsFallback;
         restartOnAddressChange = lib.optional service.restartOnAddressChange name ++ map (unit: "${name}-${unit}") service.restartUnitsOnAddressChange ++ lib.attrNames (lib.filterAttrs (_: member: member.restartOnAddressChange) service.joined);
@@ -375,7 +446,7 @@ in {
         peers = lib.attrNames service.peers;
         maxInstances = lib.mapAttrs (_: peer: peer.maxInstances) service.peers;
         inherit (service) shared;
-        trust = lib.filterAttrs (_: values: values != []) (lib.mapAttrs (_: peer: peer.trust) service.peers);
+        trust = trustOf service;
         reads = lib.filterAttrs (_: values: values != []) (lib.mapAttrs (_: peer: peer.shared) service.peers);
         # Only a unit that defines a reload command is reloaded.
         reload = service.reloadOnShared && toString (config.systemd.services.${name}.serviceConfig.ExecReload or "") != "";

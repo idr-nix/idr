@@ -1,3 +1,5 @@
+{-# LANGUAGE CApiFFI #-}
+
 module IDR.Mesh.Namespace
   ( Workload,
     serviceName,
@@ -7,18 +9,19 @@ module IDR.Mesh.Namespace
     runtimeFile,
     available,
     run,
-    output,
-    json,
+    runHere,
     tryRun,
   )
 where
 
+import Control.Monad (unless)
 import Data.Aeson (FromJSON (..), ToJSON (..))
+import Foreign.C.Error (throwErrnoIfMinus1_)
+import Foreign.C.Types (CInt (..), CUInt (..))
 import IDR.Common.NetworkNamespace qualified as Net
-import IDR.Common.Process (callChild, readChild, tryChild)
-import IDR.Mesh.Common (readProcessJson)
-import System.Exit (ExitCode)
+import System.Exit (ExitCode (ExitSuccess))
 import System.FilePath ((</>))
+import System.Process (CreateProcess, proc, readCreateProcessWithExitCode, waitForProcess, withCreateProcess)
 
 newtype Workload = Workload {serviceName :: String} deriving (Eq)
 
@@ -52,18 +55,35 @@ pin h = Net.Pin (path h) (publicName h)
 available :: Handle -> IO Bool
 available = Net.available . pin
 
+-- The child enters the namespace. Haskell code must not, see idr-netlink.
 enter :: Handle -> [String] -> [String]
-enter ns command = ["--net=" ++ path ns, "--"] ++ command
+enter ns command = ["nsenter", "--net=" ++ path ns, "--"] ++ command
 
 run :: Handle -> [String] -> IO ()
-run ns = callChild "nsenter" . enter ns
+run ns = runHere . enter ns
 
-output :: Handle -> [String] -> IO String
-output ns command = readChild "nsenter" (enter ns command)
-
-json :: (FromJSON a) => Handle -> [String] -> IO a
-json ns = readProcessJson "nsenter" . enter ns
+runHere :: [String] -> IO ()
+runHere command = do
+  spec <- light command
+  status <- withCreateProcess spec (\_ _ _ child -> waitForProcess child)
+  unless (status == ExitSuccess) $ fail (unwords command ++ " failed (" ++ show status ++ ")")
 
 -- Run a command with standard input and return its status and output.
 tryRun :: Handle -> [String] -> String -> IO (ExitCode, String, String)
-tryRun ns command = tryChild "nsenter" (enter ns command)
+tryRun ns command input = do
+  spec <- light (enter ns command)
+  readCreateProcessWithExitCode spec input
+
+-- A transport takes several children. Closing every descriptor in the child
+-- needs a fork, which copies netd's page tables each time. Closing them on
+-- exec leaves the start to posix_spawn. A descriptor that another thread
+-- opens meanwhile can reach a child, which lives for milliseconds.
+light :: [String] -> IO CreateProcess
+light [] = fail "Missing command"
+light (program : args) = do
+  throwErrnoIfMinus1_ "close_range" (closeRange 3 maxBound onExec)
+  pure (proc program args)
+
+foreign import capi unsafe "unistd.h close_range" closeRange :: CUInt -> CUInt -> CInt -> IO CInt
+
+foreign import capi "linux/close_range.h value CLOSE_RANGE_CLOEXEC" onExec :: CInt

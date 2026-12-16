@@ -2,7 +2,7 @@
 
 -- Claiming and retiring registration slots in etcd. Every claim is journaled
 -- before it is sent, so a lost response or a crash is resumed, not repeated.
-module IDR.Mesh.Instance.Registry (Claim (..), claim, publishPending) where
+module IDR.Mesh.Instance.Registry (Claim (..), Names, newNames, claim, publishPending) where
 
 import Control.Monad (forM_, guard, mfilter, void, when)
 import Data.Aeson (decodeStrict', encode, toJSON, withObject, (.:))
@@ -11,6 +11,7 @@ import Data.Aeson.Types (parseMaybe)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
+import Data.IORef (IORef, atomicModifyIORef', atomicWriteIORef, newIORef)
 import Data.Int (Int64)
 import Data.List (find)
 import Data.Maybe (isJust)
@@ -22,6 +23,7 @@ import IDR.Mesh.Common (describe, durableWrite, encodeState, logLine)
 import IDR.Mesh.Duration (Seconds, secondsValue)
 import IDR.Mesh.Etcd qualified as E
 import IDR.Mesh.Etcd.Effect
+import IDR.Mesh.Etcd.Types (leaseNumber)
 import IDR.Mesh.Identity (membershipKey)
 import IDR.Mesh.Instance.Journal
 import IDR.Mesh.PeerData qualified as Peer
@@ -59,11 +61,22 @@ registeredKey e =
   decodeStrict' (E.entryValue e)
     >>= parseMaybe (withObject "mesh registration" (.: "publicKey"))
 
+-- Keep at most one service's name index per cluster. This is a hint for
+-- the next quorum read. The prefix comparison remains authoritative, so
+-- even a registrar without a separate name index can never take the same
+-- name concurrently. Losing the cache only costs a full read.
+newtype Names = Names (IORef (Maybe (E.Index (E.Entry, Maybe Peer.InstanceName))))
+
+newNames :: IO Names
+newNames = Names <$> newIORef Nothing
+
 -- Claims the saved instance ID, or a new random one when another registrar
 -- holds it. The selection check runs once the lease exists, right before the
 -- claim is sent.
 claim ::
   (Etcd :> es, IOE :> es) =>
+  Names ->
+  Maybe (Text, Text) ->
   Seconds ->
   FilePath ->
   FilePath ->
@@ -73,7 +86,7 @@ claim ::
   ByteString ->
   (Attempt -> IO (Maybe R.Report)) ->
   Eff es (Maybe Claim)
-claim leaseTTL journal idFile singleton label identity value checkSelection = do
+claim (Names cache) protection leaseTTL journal idFile singleton label identity value checkSelection = do
   saved <- liftIO (savedInstanceId idFile)
   let ordinary ident = ident /= Peer.localInstance && ident /= Peer.singletonInstance
   ident <- if singleton then pure Peer.singletonInstance else maybe allocate pure (mfilter ordinary saved)
@@ -93,12 +106,22 @@ claim leaseTTL journal idFile singleton label identity value checkSelection = do
       -- Check the range in the claim transaction too, so concurrent starts
       -- cannot both take it. Retirement releases the name with the slot.
       let prefix = Peer.servicePrefix (meshPrefix attempt) (serviceId attempt) <> "instances/"
-          registrations = maybe (pure []) (const (E.prefix prefix)) label
-          taken e = E.entryKey e /= registrationKey attempt && isJust label && registeredName e == label
           registeredName e = decodeStrict' (E.entryValue e) >>= parseMaybe (withObject "mesh registration" (.: "instanceName"))
-      (revision, ((current, retired), others)) <- readSnapshot ((,) <$> slots attempt <*> registrations)
+      (revision, (current, retired), taken) <- case label of
+        Nothing -> do
+          (rev, pair) <- readSnapshot (slots attempt)
+          pure (rev, pair, Nothing)
+        Just name -> do
+          previous <- liftIO (atomicModifyIORef' cache (Nothing,))
+          let marker = markerKey attempt
+          index <- readIndex [(prefix, \e -> Just (e, registeredName e)), (marker, \e -> Just (e, Nothing))] previous
+          liftIO (atomicWriteIORef cache (Just index))
+          let records = E.indexValues index
+              at k = fst <$> find ((== k) . E.entryKey . fst) records
+              owned (e, n) = n == Just name && E.entryKey e /= registrationKey attempt
+          pure (E.indexRevision index, (at (registrationKey attempt), at marker), fst <$> find owned records)
       ours <- ownedByUs attempt current
-      forM_ (find taken others) $ \e ->
+      forM_ taken $ \e ->
         liftIO (fail ("Its instance name is in use by " ++ T.unpack (E.entryKey e)))
       if not ours
         then if singleton then pure Nothing else allocate >>= tryClaim (remaining - 1)
@@ -128,10 +151,11 @@ claim leaseTTL journal idFile singleton label identity value checkSelection = do
       let membership = membershipKey (meshPrefix attempt) (serviceId attempt)
       result <-
         transaction
-          ([unchanged key observed, unchangedEntry marker retired] ++ checks ++ [E.Missing owner | singleton])
+          ([unchanged key observed, unchangedEntry marker retired] ++ checks ++ [E.Missing owner | singleton] ++ [E.Missing (root <> "fence") | singleton, Just (root, _) <- [protection]])
           ( [E.Put key value (Just (E.leaseId lease')), E.Delete marker]
               ++ [E.Put owner (BL.toStrict (encode (publicKey attempt))) (Just (E.leaseId lease')) | singleton]
               ++ [E.Put membership "" (Just (E.leaseId lease'))]
+              ++ [E.Put (proof <> T.pack (show (leaseNumber (E.leaseId lease')))) "" (Just (E.leaseId lease')) | Just (_, proof) <- [protection]]
               ++ [E.Put (R.healthKey (meshPrefix attempt) (serviceId attempt) (instanceId attempt)) (BL.toStrict (encode report)) (Just (E.leaseId lease')) | Just report <- [initial]]
           )
       case result of

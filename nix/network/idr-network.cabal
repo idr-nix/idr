@@ -32,6 +32,7 @@ executable idr-network
     MAlonzo.RTE
 
   other-modules:
+    IDR.Network.Announced
     IDR.Network.Config
     IDR.Network.Connectivity
     IDR.Network.Daemon

@@ -29,18 +29,19 @@ import Data.ByteString.Lazy qualified as BL
 import Data.Either (isRight)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.Set (Set)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Effectful
 import Effectful.Concurrent (Concurrent, threadDelay)
-import Effectful.Concurrent.Async (concurrently_, mapConcurrently, race)
+import Effectful.Concurrent.Async (concurrently_, race)
 import Effectful.Concurrent.STM (atomically, newTVarIO, readTVarIO)
 import Effectful.Exception (finally, trySync)
 import Effectful.Reader.Static (Reader, asks)
 import IDR.Common.Process (ChildStderr (CloseStderr), readProcessBytes)
+import IDR.Mesh.Attachment qualified as A
 import IDR.Mesh.Common (atomicWrite, describe, encodeState, listIfPresent, readJson, removeIfExists)
 import IDR.Mesh.Common qualified as Common
 import IDR.Mesh.Duration (Seconds, bootMicros, parseSeconds, secondsValue)
@@ -57,29 +58,32 @@ import IDR.Mesh.Netd qualified as Netd
 import IDR.Mesh.PeerData qualified as Peer
 import IDR.Mesh.Transport (Transport)
 import IDR.Mesh.UnitState (UnitState)
-import System.Directory (createDirectoryIfMissing, doesFileExist)
+import System.Directory (createDirectoryIfMissing, doesFileExist, removePathForcibly)
 import System.Exit (ExitCode (ExitSuccess))
 import System.FilePath (isAbsolute, (</>))
+import UnliftIO.Async (pooledForConcurrentlyN)
 
 data Registrar = Registrar
   { healthPort :: Int,
     queryUnit :: String -> IO (Maybe UnitState),
     inventoryOf :: IO Inventory.Inventory,
+    changes :: A.Changes,
     -- The etcd clusters, by the prefix of the mesh each one holds.
     clusters :: Map Peer.MeshPrefix Cluster
   }
 
-data Cluster = Cluster {leaseTTL :: Seconds, server :: E.Connector}
+data Cluster = Cluster {leaseTTL :: Seconds, server :: E.Connector, registrationProof :: Maybe (Text, Text), allowLegacy :: Bool, nameIndex :: Names, starting :: Common.Slots}
 
 -- The agent's etcd clusters, each with the file that holds its password.
 readClusters :: FilePath -> IO (Map Peer.MeshPrefix Cluster)
 readClusters file = do
   listed <- readJson file >>= either fail pure . parseEither (mapM cluster)
-  let prefixes = [prefix | (prefix, _, _) <- listed]
+  let prefixes = [prefix | (prefix, _, _, _, _) <- listed]
   unless (Peer.unique prefixes) $ fail "Each mesh prefix needs its own etcd cluster"
-  fmap Map.fromList $ forM listed $ \(prefix, ttl, config) -> do
+  fmap Map.fromList $ forM listed $ \(prefix, ttl, config, proof, legacy) -> do
     connector <- E.prepare config
-    pure (prefix, Cluster ttl connector)
+    names <- newNames
+    (prefix,) . Cluster ttl connector proof legacy names <$> Common.newSlots
   where
     cluster = withObject "mesh etcd cluster" $ \o -> do
       prefix <- o .: "ipv6Prefix"
@@ -89,7 +93,20 @@ readClusters file = do
       unless (isAbsolute passwordFile) $ fail "Expected an absolute mesh etcd password path"
       endpoint <- o .: "endpoint"
       user <- o .: "username"
-      pure (prefix, lease, Server endpoint user passwordFile)
+      alternate <- o .:? "alternate"
+      forM_ alternate $ \(other, path) ->
+        unless (other /= user && not (null other) && isAbsolute path) $ fail "Invalid mesh etcd password overlap"
+      proof <-
+        o .:? "registration"
+          >>= traverse
+            ( withObject "registration proof" $ \r -> do
+                base <- r .: "root"
+                account <- r .: "account"
+                epoch <- r .: "epoch" :: Parser Integer
+                pure (base, base <> "proofs/" <> account <> "/" <> T.pack (show epoch) <> "/")
+            )
+      legacy <- o .:? "acceptLegacyRegistrations" .!= False
+      pure (prefix, lease, Server endpoint user passwordFile alternate, proof, legacy)
 
 -- The etcd cluster that holds a mesh.
 clusterOf :: (Reader Registrar :> es, IOE :> es) => Peer.MeshPrefix -> Eff es Cluster
@@ -155,11 +172,17 @@ registeredVersion = 1
 -- Registers one workload until cancelled, retrying after failures.
 register :: (Registering es) => NS.Workload -> Registration -> TVar Published -> Eff es a
 register ns registration published =
-  forever attempt `finally` liftIO (removeIfExists (markerOf (NS.serviceName ns)))
+  forever attempt `finally` liftIO (removeIfExists (markerOf name))
   where
+    name = NS.serviceName ns
+    -- The registration of an attachment fails when netd starts to remove it,
+    -- before the agent stops this worker.
+    removed
+      | isJust (A.slot name) = either (const False) isNothing <$> trySync (liftIO (A.current name))
+      | otherwise = pure False
     attempt = do
       result <- trySync (registerOnce ns registration published)
-      either (logFailure (NS.serviceName ns)) pure result
+      either (\err -> removed >>= \gone -> unless gone (logFailure name err)) pure result
       case (singleton registration, result) of
         (Just _, Right ()) -> threadDelay 2000000 -- A candidate waiting for the slot.
         (Just _, Left _) -> threadDelay 10000000 -- Give a healthy standby time to claim it.
@@ -168,18 +191,24 @@ register ns registration published =
 registerOnce :: (Registering es) => NS.Workload -> Registration -> TVar Published -> Eff es ()
 registerOnce ns registration published = do
   query <- asks queryUnit
+  records <- asks changes
   inventoryNow <- asks inventoryOf
-  Cluster {server, leaseTTL = clusterTTL} <- clusterOf prefix
+  Cluster {server, leaseTTL = clusterTTL, registrationProof, nameIndex, starting} <- clusterOf prefix
   let elected = isJust single
   -- Keep failover within the service's liveness budget even in a cluster
   -- that normally retains registrations for a minute or longer.
   leaseTTL <- if elected then either (liftIO . fail) pure (parseSeconds 10 15 (show (min 15 (secondsValue clusterTTL)))) else pure clusterTTL
   let mode = Readiness.identify (healthChecked registration)
+      -- A runtime decides how many attachments register at once. Ordinary
+      -- workloads do not wait for them.
+      admitted act
+        | isJust (A.slot name) = withEffToIO (ConcUnlift Persistent Unlimited) $ \run -> Common.withSlot starting (run . act)
+        | otherwise = act (pure ())
   usable <- newTVarIO Nothing
   liftIO (removeIfExists (markerOf name) >> createDirectoryIfMissing True (stateOf name))
   let identity ident = Attempt prefix service ident key
   markUnselected name identity
-  withEtcd (E.withMeshEtcd server) $ do
+  admitted $ \registered -> withEtcd (E.withMeshEtcd server) $ do
     initial <- readTVarIO published
     value <- payload registration initial
     -- Reclaiming a live instance after an outage must not withdraw it
@@ -192,7 +221,15 @@ registerOnce ns registration published = do
           if not elected && any addressed status
             then Just . fst <$> Readiness.localReport query mode name key
             else pure Nothing
-    owned <- exclusive name (claim leaseTTL (journalOf name) (idFileOf name) elected label identity value selected)
+    -- Named claims compare the service prefix for compatibility with
+    -- live registrars. Keep local contenders from invalidating that same
+    -- comparison and repeatedly allocating leases during a burst.
+    let claiming = exclusive name (claim nameIndex registrationProof leaseTTL (journalOf name) (idFileOf name) elected label identity value selected)
+    owned <-
+      if isJust label && not elected
+        then exclusive (T.unpack (Peer.servicePrefix prefix service)) claiming
+        else claiming
+    liftIO registered
     forM_ owned $ \Claim {claimed, lease, written} -> do
       -- Only the current registration can initialize the shared value.
       -- No lease: even a complete outage must not elect another founder.
@@ -217,10 +254,13 @@ registerOnce ns registration published = do
             -- Keep renewing this lease even if retiring an old instance needs
             -- a new connection.
             let running =
-                  concurrently_ (Readiness.observe query name claimed lease mode usable) $
+                  concurrently_ (Readiness.observe query records name claimed lease mode usable) $
                     concurrently_
                       (republish registration published claimed lease written initial)
-                      (concurrently_ (retireOthers name claimed) (campaign ns prefix service claimed lease leaseTTL (Readiness.permitsLease claimed usable)))
+                      ( concurrently_ (retireOthers name claimed) $ case A.slot name of
+                          Just _ -> pure ()
+                          Nothing -> campaign (fst <$> registrationProof) ns prefix service claimed lease leaseTTL (Readiness.permitsLease claimed usable)
+                      )
             if elected then concurrently_ (forever (threadDelay 1000000 >> pulse deadline)) running else running
           -- Netd acknowledges only after closing the packet gates and
           -- confirming that the member units have stopped. Otherwise the
@@ -279,7 +319,7 @@ checkSelection :: IO Inventory.Inventory -> String -> Registration -> Set Peer.S
 checkSelection inventoryNow name (Registration prefix service _ single checked label initialKey) peers = do
   current <- readJson (Inventory.settingsFile name)
   inventory <- inventoryNow
-  selected <- traverse (Inventory.resolveName name) (Map.lookup name (Inventory.services inventory))
+  selected <- maybe (pure Nothing) (Inventory.activeService name) (Inventory.lookupService name inventory)
   let sameScope = selectedScope name inventory == Just (prefix, service)
       sameDeclarations =
         Peer.settingsId current == service
@@ -331,7 +371,7 @@ retireOthers name active =
 
 selectedScope :: String -> Inventory.Inventory -> Maybe (Peer.MeshPrefix, Peer.ServiceId)
 selectedScope name inventory = do
-  service <- Map.lookup name (Inventory.services inventory)
+  service <- Inventory.lookupService name inventory
   pure (Inventory.ipv6Prefix service, Inventory.id service)
 
 -- A registration ends when its workload no longer runs that service in that mesh.
@@ -355,10 +395,11 @@ stale present status i = case status of
 -- delay the rest. Every retirement is attempted before the failures are
 -- reported, so an old, inaccessible etcd prefix cannot starve the currently
 -- selected scope.
-retire :: (Registering es) => Eff es ()
-retire = do
-  names <- liftIO (listIfPresent stateRoot)
-  failures <- concat <$> mapConcurrently retireWorkload names
+retire :: (Registering es) => Maybe [String] -> Eff es ()
+retire selected = do
+  names <- maybe (liftIO (listIfPresent stateRoot)) pure selected
+  failures <- withEffToIO (ConcUnlift Persistent Unlimited) $ \run ->
+    concat <$> pooledForConcurrentlyN 8 names (run . retireWorkload)
   unless (null failures) $ liftIO (fail (unlines failures))
 
 retireWorkload :: (Registering es) => String -> Eff es [String]
@@ -368,6 +409,10 @@ retireWorkload name = do
     Left err -> pure [name ++ ": " ++ describe err]
     Right files -> do
       outcomes <- forM files $ \file -> (file,) <$> trySync (exclusive name (retireFile file))
+      when (isJust (A.slot name)) $ exclusive name . liftIO $ do
+        present <- doesFileExist (Netd.statusFile name)
+        remaining <- registrationFiles (journalOf name)
+        unless (present || not (null remaining)) (removePathForcibly (stateOf name))
       pure [file ++ ": " ++ describe err | (file, Left err) <- outcomes]
   where
     -- The inventory and status are read under the lock, so a registration
@@ -404,6 +449,7 @@ retireWorkload name = do
 -- holding its leases at the time last reported.
 campaign ::
   (Registering es, Etcd :> es) =>
+  Maybe Text ->
   NS.Workload ->
   Peer.MeshPrefix ->
   Peer.ServiceId ->
@@ -412,7 +458,7 @@ campaign ::
   Seconds ->
   Eff es Bool ->
   Eff es a
-campaign ns prefix service claimed lease ttl canHold =
+campaign protected ns prefix service claimed lease ttl canHold =
   go [] `finally` release
   where
     name = NS.serviceName ns
@@ -473,7 +519,7 @@ campaign ns prefix service claimed lease ttl canHold =
         | E.entryLease e == Just (E.leaseId lease) -> pure True
         | otherwise -> took (E.Modified key (E.entryRevision e))
       where
-        took condition = isJust <$> transaction [condition] [E.Put key ours (Just (E.leaseId lease))]
+        took condition = isJust <$> transaction (condition : [E.Missing (root <> "fence") | Just root <- [protected]]) [E.Put key ours (Just (E.leaseId lease))]
     -- Briefly, so as not to hold up the agent: the workload stops counting
     -- on its leases, and another instance can take them at once.
     release = do

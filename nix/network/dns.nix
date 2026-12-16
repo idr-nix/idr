@@ -163,11 +163,11 @@
       then "[::1]:5300"
       else lib.concatStringsSep " " endpoints
     );
-  view = name: ''
+  view = name: condition: ''
     bind ::
     errors
-    view ${hash name} {
-      expr incidr(client_ip(), '${addresses.${name}.ipv6}/128')
+    view ${hash name}${lib.optionalString (condition != null) "-private"} {
+      expr incidr(client_ip(), '${addresses.${name}.ipv6}/128')${lib.optionalString (condition != null) " && (${condition})"}
     }
   '';
   corefile = pkgs.writeText "idr-network-Corefile" (
@@ -178,21 +178,25 @@
           fallthrough
         }
       '';
-      recordsAndForward = d: ''
-        ${localRecords}
-        ${s.provider.rootZone or ""}
-        ${forward d}
-      '';
-      zone = domain: body: ''
+      zone = condition: domain: body: ''
         ${domain}:53 {
-          ${view name}
+          ${view name condition}
           ${body}
         }
       '';
+      # A provider can claim individual names even within a forwarded zone.
+      # A failed local lookup must not reach the ordinary upstream.
+      private = s.provider.privateNames or null;
+      forwarded = domain: d:
+        lib.optionalString (private != null) (zone private.condition domain private.body)
+        + zone null domain ''
+          ${localRecords}
+          ${forward d}
+        '';
     in
-      lib.concatStrings (lib.mapAttrsToList zone (s.provider.zones or {}))
-      + lib.concatStrings (lib.mapAttrsToList (domain: d: zone domain (recordsAndForward d)) s.dns.zones)
-      + zone "." (recordsAndForward s.dns))
+      lib.concatStrings (lib.mapAttrsToList (zone null) (s.provider.zones or {}))
+      + lib.concatStrings (lib.mapAttrsToList forwarded s.dns.zones)
+      + forwarded "." s.dns)
     active)
     + ''
       .:5300 {
@@ -268,7 +272,6 @@
   private = lib.filterAttrs (_: s: !s.host) spaces;
   resolverFile = pkgs.writeText "idr-network-resolver.conf" "nameserver ${serverAddress}\n";
   resolverFiles = lib.mapAttrs' (name: _: lib.nameValuePair "${name}.conf" resolverFile) private;
-  copy = "${pkgs.coreutils}/bin/cp /etc/idr-network/resolv/%i.conf /run/idr-network-resolv/";
   clientsFor = name: lib.filterAttrs (_: e: e.net.namespace == name) entries;
   service = name: e: let
     change = e.net.onResolversChange;
@@ -464,11 +467,17 @@ in {
           };
           requires = ["systemd-tmpfiles-setup.service"];
           after = ["systemd-tmpfiles-setup.service"];
-          serviceConfig = {
+          serviceConfig = hardening.local {
             Type = "oneshot";
             RemainAfterExit = true;
-            ExecStart = copy;
-            ExecReload = copy;
+            # Clients keep a bind mount of this inode. Let systemd open it
+            # for writing even when its mode is 0444.
+            UMask = "0022";
+            StandardInput = "file:/etc/idr-network/resolv/%i.conf";
+            StandardOutput = "truncate:/run/idr-network-resolv/%i.conf";
+            StandardError = "journal";
+            ExecStart = "${pkgs.coreutils}/bin/cat";
+            ExecReload = "${pkgs.coreutils}/bin/cat";
           };
         };
         # A deployment starts reloads one by one, in the order of the units'
@@ -482,8 +491,9 @@ in {
           after = ["idr-network-prepare.service" "systemd-tmpfiles-setup.service"];
           before = ["idr-network-dns.service" "sysinit-reactivation.target"];
           restartTriggers = [corefile];
-          serviceConfig = {
+          serviceConfig = hardening.local {
             Type = "oneshot";
+            DynamicUser = false;
             RemainAfterExit = true;
             # The resolver's jobs would otherwise wait for this unit to start.
             ExecStart = "${systemctl} --job-mode=ignore-dependencies try-reload-or-restart idr-network-dns.service";

@@ -47,6 +47,16 @@ in rec {
 
   service = serviceConfig: defaults (serviceConfig.AmbientCapabilities or []) // serviceConfig;
 
+  local = serviceConfig:
+    service ({
+        PrivateNetwork = true;
+        RestrictAddressFamilies = ["AF_UNIX"];
+        # With ProtectControlGroups=strict, systemd 262 can leave a
+        # separate /run writable despite ProtectSystem=strict.
+        ReadOnlyPaths = ["/run"];
+      }
+      // serviceConfig);
+
   # Adds netlink, with which network services enumerate interfaces and routes.
   network = serviceConfig:
     service ({RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];} // serviceConfig);

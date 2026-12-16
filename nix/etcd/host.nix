@@ -185,7 +185,10 @@ in {
 
   config = {
     idr.mesh.enable = false;
-    idr.etcd.settings.listen-metrics-urls = lib.mkIf (cfg.peers != {}) (lib.mkDefault (metrics.default [cfg.clientPort cfg.publicPort]));
+    # The mesh compares two keys per replica that a restart relies on. etcd
+    # allows 128 by default, and its request size is the limit from here on.
+    idr.etcd.settings.max-txn-ops = lib.mkDefault 10000;
+    idr.etcd.settings.listen-metrics-urls = lib.mkIf (cfg.peers != {} || config.idr.telemetry.collecting) (lib.mkDefault (metrics.default [cfg.clientPort cfg.publicPort]));
     idr.etcd.initialClusterState = lib.mkOptionDefault "new";
     idr.etcd.membershipCoordinator = lib.mkIf (cfg.peers == {}) (lib.mkOptionDefault null);
     assertions = [

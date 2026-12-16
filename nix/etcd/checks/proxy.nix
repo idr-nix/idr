@@ -12,6 +12,64 @@ top: {lib, ...}: {
     };
     # Members and proxies write metrics only on a machine with a collector.
     collector = lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;};
+    # m1 has a persistently slow disk. On m2 just one write stalls.
+    memberAlerts = let
+      labelled = extra: metric: machine: values: {
+        series = ''${metric}{source="idr-etcd-main@alpha", machine="${machine}"${extra}}'';
+        inherit values;
+      };
+      series = labelled "";
+      synced = le: labelled '', le="${le}"'' "etcd_disk_wal_fsync_duration_seconds_bucket";
+      logins = labelled '', grpc_method="Authenticate", grpc_code="OK"'' "grpc_server_handled_total";
+      up = labelled '', endpoint="etcd"'' "up";
+      firingWith = labels: alertname: summary: {
+        inherit alertname;
+        eval_time = "25m";
+        exp_alerts = [
+          {
+            exp_labels =
+              {
+                source = "idr-etcd-main@alpha";
+                machine = "m1";
+              }
+              // labels;
+            exp_annotations.summary = summary;
+          }
+        ];
+      };
+      firing = firingWith {};
+    in {
+      interval = "1m";
+      input_series = [
+        (up "m1" "0x25")
+        (up "m2" "1x25")
+        (series "etcd_server_has_leader" "m1" "0x25")
+        (series "etcd_server_has_leader" "m2" "1x25")
+        (series "etcd_server_leader_changes_seen_total" "m1" "0+1x25")
+        (series "etcd_server_leader_changes_seen_total" "m2" "0x9 1x15")
+        (series "etcd_mvcc_db_total_size_in_bytes" "m1" "80x24 99")
+        (series "etcd_mvcc_db_total_size_in_bytes" "m2" "79x25")
+        (series "etcd_server_quota_backend_bytes" "m1" "100x25")
+        (series "etcd_server_quota_backend_bytes" "m2" "100x25")
+        (synced "0.512" "m1" "0x25")
+        (synced "8.192" "m1" "0+60x25")
+        (synced "+Inf" "m1" "0+60x25")
+        (synced "0.256" "m2" "0+60x23 1439 1499")
+        (synced "8.192" "m2" "0+60x23 1439 1499")
+        (synced "+Inf" "m2" "0+60x25")
+        (logins "m1" "0+600x25")
+        (logins "m2" "0+6x25")
+      ];
+      alert_rule_test = [
+        (firingWith {endpoint = "etcd";} "IdrEtcdDown" "The collector cannot reach etcd member idr-etcd-main@alpha on m1.")
+        (firing "IdrEtcdNoLeader" "The etcd member idr-etcd-main@alpha on m1 has no leader, so its cluster takes no writes through it.")
+        (firing "IdrEtcdSlowDisk" "One write in a hundred of etcd member idr-etcd-main@alpha on m1 takes over half a second to reach its disk, which delays every write of its cluster.")
+        (firingWith {machine = "m2";} "IdrEtcdDiskStall" "A log write on etcd member idr-etcd-main@alpha on m2 took over eight seconds to reach disk. Clients may have lost their leases.")
+        (firing "IdrEtcdLoginRate" "The etcd member idr-etcd-main@alpha on m1 serves 10 logins a second, each of which costs it a password hash, as when a client logs in for every request.")
+        (firing "IdrEtcdLeaderChanges" "The etcd member idr-etcd-main@alpha on m1 saw 15 leader changes in 15 minutes: its disk, its network or its machine is too slow for the election timeout.")
+        (firing "IdrEtcdQuotaNear" "The database of etcd member idr-etcd-main@alpha on m1 uses 99% of its quota. At the limit etcd stops accepting writes.")
+      ];
+    };
   in {
     checks.etcd-proxy = pkgs.testers.runNixOSTest {
       imports = [
@@ -24,6 +82,7 @@ top: {lib, ...}: {
       nodes.alpha = {
         imports = [collector ./alert-tests.nix ../../secrets/checks/fixtures/alert-tests.nix];
         environment.systemPackages = [pkgs.openssl];
+        system.services."idr-etcd-main@alpha".idr.telemetry.alerts.idr-etcd-member.tests = [memberAlerts];
         system.services."idr-etcd-main@alpha".idr.etcd.settings.auth-token-ttl = 15;
         specialisation = {inherit replaced;};
       };
@@ -57,7 +116,9 @@ top: {lib, ...}: {
           caCert = trust;
         };
       };
-      testScript = ''
+      testScript = {nodes, ...}: let
+        etcdMetrics = nodes.alpha.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources."idr-etcd-main@alpha".metrics.etcd;
+      in ''
         import ipaddress
         import json
         import time
@@ -86,6 +147,20 @@ top: {lib, ...}: {
             assert proxy.succeed(application + "get /application/proxy --print-value-only").strip() == "via-local-proxy"
             proxy.fail(local + "get /application/proxy")
             proxy.fail(application + "put /outside-application denied")
+
+        with subtest("the collector reads etcd's own metrics of the member, on its loopback alone"):
+            alpha.succeed(admin + "get /application/proxy")
+            scrape = "ip netns exec telemetry-collector ${lib.getExe pkgs.curl} --fail --silent --show-error --max-time 5 http://${etcdMetrics.address}${etcdMetrics.path}"
+            metrics = alpha.wait_until_succeeds(scrape, timeout=30).splitlines()
+            assert "etcd_server_has_leader 1" in metrics, metrics
+            assert any(line.startswith("etcd_mvcc_db_total_size_in_bytes ") for line in metrics), metrics
+            assert any(line.startswith("etcd_server_leader_changes_seen_total ") for line in metrics), metrics
+            for bound in ("8.192", "+Inf"):
+                assert any(line.startswith(f'etcd_disk_wal_fsync_duration_seconds_bucket{{le="{bound}"}} ') for line in metrics), metrics
+            assert "etcd_server_quota_backend_bytes 8.589934592e+09" in metrics, metrics
+            logins = [line for line in metrics if line.startswith('grpc_server_handled_total{grpc_code="OK",grpc_method="Authenticate"')]
+            assert len(logins) == 1 and float(logins[0].split()[-1]) > 0, logins
+            assert "127.0.0.1:2381" in alpha.succeed("ip netns exec 'idr-etcd-main@alpha' ss -Hltn 'sport = :2381'")
 
         with subtest("measure when the certificates among a machine's secrets expire"):
             metrics = alpha.wait_until_succeeds("grep -v '^#' /run/idr-telemetry/files/idr-secrets/certificates.prom", timeout=60)
@@ -170,7 +245,7 @@ top: {lib, ...}: {
             alpha.succeed(
                 "${lib.getExe pkgs.openssl} req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -subj /CN=forbidding "
                 "-addext 'nameConstraints=critical,permitted;DNS:other.example.test' -keyout /run/forbidding.key -out /run/forbidding.pem",
-                f"sed -E 's#\"{second}\" (\"[^\"]*\" \"[^\"]*\") \"[^\"]*\"#\"/run/forbidding.pem\" \\1 \"/run/forbidding.key\"#' "
+                f"sed 's#{second}#/run/forbidding.pem#g; s#^LoadCredential=authority:.*#LoadCredential=authority:/run/forbidding.key#' "
                 "'/etc/systemd/system/idr-etcd-tls-renew-main@alpha.service' > /run/systemd/system/forbidden.service",
             )
             alpha.fail("systemctl start forbidden.service")
@@ -264,7 +339,8 @@ top: {lib, ...}: {
             )
 
         def put_watch_value(client, key, value):
-            result = json.loads(proxy.succeed(client + f"put {key} {value} --write-out=json"))
+            # Connecting includes authentication, which can wait for a log write.
+            result = json.loads(proxy.succeed("ETCDCTL_DIAL_TIMEOUT=5s " + client + f"put {key} {value} --write-out=json"))
             return result["header"]["revision"]
 
         def assert_watch_event(name, key, value, revision):

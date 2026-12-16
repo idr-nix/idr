@@ -8,6 +8,7 @@ import Control.Concurrent (threadDelay)
 import Control.Monad (filterM, unless, when)
 import Data.Aeson (FromJSON (..), withObject, (.:))
 import Data.ByteString.Char8 qualified as BS
+import Data.Foldable (toList)
 import Data.List (find)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -24,7 +25,7 @@ import IDR.Mesh.Peers (snapshotVersion)
 import IDR.Mesh.Readiness qualified as R
 import IDR.Mesh.UnitState (UnitState (..), unitRunning, unitStates)
 import System.Directory (createDirectoryIfMissing, doesFileExist)
-import System.FilePath ((<.>), (</>))
+import System.FilePath (stripExtension, (<.>), (</>))
 
 directory, path :: FilePath
 directory = "/run/idr-mesh-roll"
@@ -34,14 +35,17 @@ data Workload = Workload
   { prefix :: MeshPrefix,
     service :: ServiceId,
     checkReplacement :: Bool,
-    dependencies :: [ServiceId],
+    -- Whether any one member of the peer is enough.
+    dependencies :: Map ServiceId Bool,
+    -- Further units that wait for the dependencies.
+    dependents :: [String],
     -- Linked peers are local units, outside the registration snapshot.
     links :: Map String Bool
   }
 
 instance FromJSON Workload where
   parseJSON = withObject "deployment workload" $ \o ->
-    Workload <$> o .: "ipv6Prefix" <*> o .: "id" <*> o .: "verify" <*> o .: "dependencies" <*> o .: "links"
+    Workload <$> o .: "ipv6Prefix" <*> o .: "id" <*> o .: "verify" <*> o .: "dependencies" <*> o .: "dependents" <*> o .: "links"
 
 data Wait = Background | Startup | Ready (Maybe Text)
 
@@ -65,7 +69,11 @@ plan file = do
   -- unavailable properties must not spoil the batch for running members.
   previous <- Set.fromList <$> filterM (doesFileExist . Health.reportPath) (Map.keys services)
   let linked = Map.unions (map links (Map.elems services))
-  units <- unitStates (Set.toList (previous <> Map.keysSet linked))
+  observers <-
+    if all (null . dependencies) services
+      then pure Set.empty
+      else Set.fromList . mapMaybe (stripExtension "json") <$> listIfPresent snapshotDirectory
+  units <- unitStates (Set.toList (previous <> Map.keysSet linked <> observers))
   let running name = case Map.lookup name units of
         Just u | unitRunning u && unitNetworkReady u -> unitInvocation u
         _ -> Nothing
@@ -73,31 +81,52 @@ plan file = do
         Just i -> maybe False Health.ready <$> Health.readReadiness name i
         _ -> pure False
   ready <- Set.fromList <$> filterM fresh (Set.toList (previous <> Map.keysSet (Map.filter id linked)))
+  let up = Map.keysSet (Map.filter unitRunning units)
+      stopped = Map.withoutKeys services up
+      needed = Set.fromList [(prefix w, peer) | w <- Map.elems stopped, peer <- Map.keys (dependencies w)]
+      sources = if null needed then Map.keysSet services else Map.keysSet services <> up
+      readView name = readStateWith snapshotVersion parse (snapshotDirectory </> name <.> "json")
+      parse value = do
+        scope <- withObject "mesh peer snapshot" (.: "ipv6Prefix") value
+        (scope,) <$> parseSnapshot scope value
+  snapshots <- Map.mapMaybe id <$> traverse readView (Map.fromSet id sources)
   let unavailable (name, checked) = running name == Nothing || (checked && not (Set.member name ready))
+      -- Stopped workloads no longer follow their peers. Share the most
+      -- recent observation of each dependency across all such clients.
+      views =
+        Map.fromListWith
+          newer
+          [ ((scope, peer), (snapRevision s, ps))
+          | (n, (scope, s)) <- Map.toList snapshots,
+            Set.member n up,
+            let relevant p = Set.member (scope, peerServiceId p) needed && Set.notMember (peerServiceId p) (snapUnread s),
+            (peer, ps) <- Map.toList (Map.fromListWith (++) [(peerServiceId p, [p]) | p <- toList (snapSelf s) ++ snapPeers s, relevant p])
+          ]
+      newer a b = if fst a > fst b then a else b
       select name workload = do
-        let checkPeers value = do
-              scope <- withObject "mesh peer snapshot" (.: "ipv6Prefix") value
-              if scope /= prefix workload
-                then pure (Left "mesh prefix changed")
-                else do
-                  snapshot <- parseSnapshot scope value
-                  pure $ case snapSelf snapshot of
-                    Just own | peerServiceId own /= service workload -> Left "service ID changed"
-                    _ -> Right snapshot
+        let checkPeers (scope, snapshot)
+              | scope /= prefix workload = Left "mesh prefix changed"
+              | Just own <- snapSelf snapshot, peerServiceId own /= service workload = Left "service ID changed"
+              | otherwise = Right snapshot
             local why = Startup <$ logLine (name ++ " accepts local startup because " ++ why)
             require why = Ready (running name) <$ logLine (name ++ " requires mesh readiness on replacement because " ++ why)
             defer why = Background <$ logLine ("Skipping the deployment wait for " ++ name ++ " because " ++ why)
-        peers <- readStateWith snapshotVersion checkPeers (snapshotDirectory </> name <.> "json")
-        let members = Map.fromListWith (++) [(peerServiceId p, [p]) | Just (Right snapshot) <- [peers], p <- snapPeers snapshot]
-            missing peer =
-              let reason = case Map.lookup peer members of
+            peers = checkPeers <$> Map.lookup name snapshots
+            members = Map.fromListWith (++) [(peerServiceId p, [p]) | Just (Right snapshot) <- [peers], p <- snapPeers snapshot]
+            missing (peer, one) =
+              let lacking ps
+                    | one && any (\p -> peerPresent p && R.eligible (peerReadiness p)) ps = Nothing
+                    | otherwise = unhealthy ps
+                  reason = case Map.lookup peer members of
+                    _ | Map.member name stopped, Just (_, ps) <- Map.lookup (prefix workload, peer) views -> lacking ps
                     Nothing -> Just "has no visible members"
-                    Just ps -> unhealthy ps
+                    Just ps | Set.member name up -> lacking ps
+                    Just _ -> Nothing
                in (("dependency " ++ T.unpack (serviceIdText peer) ++ " ") ++) <$> reason
             siblings = Map.findWithDefault [] (service workload) members
             wasReady = Set.member name ready
         case peers of
-          _ | Just why <- listToMaybe (mapMaybe missing (dependencies workload)) -> defer why
+          _ | Just why <- listToMaybe (mapMaybe missing (Map.toList (dependencies workload))) -> defer why
           _ | Just (link, _) <- find unavailable (Map.toList (links workload)) -> defer ("linked dependency " ++ link ++ " is unavailable")
           _ | not (checkReplacement workload) -> pure Startup
           _ | Set.member name previous && not (Map.member name units) -> local "systemd state is unavailable"
@@ -113,7 +142,7 @@ plan file = do
   createDirectoryIfMissing False directory
   atomicWritePrivate path (encodeState 2 (selected, detached))
   unless (Set.null detached) $
-    atomicWritePrivate "/run/nixos/activation-no-wait-list" (BS.pack (unlines [name ++ ".service" | name <- Set.toList detached]))
+    atomicWritePrivate "/run/nixos/activation-no-wait-list" (BS.pack (unlines [unit ++ ".service" | name <- Set.toList detached, unit <- name : foldMap dependents (Map.lookup name services)]))
 
 -- The systemd unit runs after the local starts. Only a new invocation
 -- needs to pass, and every sample must belong to the running process.

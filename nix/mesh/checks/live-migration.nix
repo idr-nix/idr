@@ -12,7 +12,12 @@ top: {lib, ...}: {
     in {
       imports = [(lib.modules.importApply ./fixture.nix {inherit top;})];
       name = "mesh-live-migration";
+      nodes.alpha.system.services.app.idr.mesh.peers."aaaaaaaaaaaa".psk = meshFixture.secret "psk";
       nodes.beta = {
+        idr.mesh.templates.guest = {
+          id = "aaaaaaaaaaaa";
+          peers.${meshFixture.instances.alpha.id}.psk = meshFixture.secret "psk";
+        };
         virtualisation.vlans = [1 2];
         idr.network.physical.excludedInterfaces = ["eth2"];
         virtualisation.writableStore = true;
@@ -96,6 +101,14 @@ top: {lib, ...}: {
           beta.fail("systemctl cat idr-physical-live-migration.service")
           alpha.wait_until_succeeds(request("beta"))
 
+          # A namespace that a runtime attached moves along too.
+          attached = f"idr-attached-{'a' * 64}-guest"
+          beta.succeed("ip netns add caller", "ip -n caller link set lo up", f"idr-mesh ctl attach guest {'a' * 64} /run/netns/caller")
+          wait_registered(beta, attached)
+          alpha_app = json.loads(alpha.succeed(inside("ip -json -6 address show dev idr-mesh")))[0]["addr_info"][0]["local"]
+          outbound = f"ip netns exec caller curl --noproxy '*' -fsS --connect-timeout 2 http://[{alpha_app}]:8080/"
+          assert beta.wait_until_succeeds(outbound).strip() == "alpha"
+
           # Start the switch over the uplink it will move. tmux keeps it on
           # the guest while the SSH connection's network path changes.
           alpha.succeed("install -m 0600 ${keys.snakeOilEd25519PrivateKey} /tmp/test-key")
@@ -125,6 +138,7 @@ top: {lib, ...}: {
           assert beta.succeed(wg + " listen-port").strip() == port
           alpha.wait_until_succeeds(request("beta"))
           beta.wait_until_succeeds(request("alpha"))
+          assert beta.wait_until_succeeds(outbound, timeout=60).strip() == "alpha"
           alpha.wait_until_succeeds("curl --noproxy '*' -fsS --max-time 3 http://192.168.1.2:8080/")
           alpha.wait_until_succeeds("ssh-keyscan -T 3 192.168.1.2 2>/dev/null | grep ssh-")
 

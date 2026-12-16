@@ -6,6 +6,7 @@ import Data.Text qualified as T
 import IDR.Common.Certificate (parseFingerprint)
 import IDR.Mesh.Addresses qualified as Addresses
 import IDR.Mesh.Agent qualified as Agent
+import IDR.Mesh.Attachment qualified as A
 import IDR.Mesh.Firewall qualified as Firewall
 import IDR.Mesh.Health qualified as Health
 import IDR.Mesh.Inventory qualified as Inventory
@@ -14,6 +15,7 @@ import IDR.Mesh.Netd qualified as Netd
 import IDR.Mesh.Netd.Server qualified as Server
 import IDR.Mesh.Netd.Shared qualified as Shared
 import IDR.Mesh.Port (parsePort)
+import IDR.Mesh.Readiness qualified as R
 import IDR.Mesh.Rolling qualified as Rolling
 import IDR.Mesh.Singleton qualified as Singleton
 import IDR.Mesh.Status qualified as Status
@@ -70,7 +72,19 @@ netd =
 ctl :: Parser (IO ())
 ctl =
   subcommands
-    [ subcommand "up" "Configure a workload's WireGuard transport" $
+    [ subcommand "attach" "Attach a mesh template to a network namespace" $
+        Netd.attach <$> readArg "TEMPLATE" A.parseTemplate <*> token <*> arg "NETNS" <*> optional (readArg "NAME" A.parseLabel),
+      subcommand "detach" "Fence and release an attachment" $
+        Netd.request . Netd.Detach <$> token,
+      subcommand "readiness" "Set an attachment's readiness" $
+        (\k r -> Netd.request (Netd.Readiness k r)) <$> token <*> readArg "STATE" state,
+      subcommand "adopt" "Confirm that an attachment's processes trust the certificates of this generation, and no longer those of an earlier one" $
+        (\k generation -> Netd.request (Netd.Adopt k generation)) <$> token <*> arg "GENERATION",
+      subcommand "detach-all" "Fence and release all runtime mesh namespaces" $
+        pure Server.detachAll,
+      subcommand "refresh-attachments" "Apply attachment policies and fence withdrawn templates" $
+        pure (Netd.requestWithin 900 Netd.RefreshAttachments),
+      subcommand "up" "Configure a workload's WireGuard transport" $
         send Netd.Up,
       subcommand "down" "Remove its WireGuard transport" $
         Netd.requestDown <$> service,
@@ -92,6 +106,10 @@ ctl =
           <*> many (readArg "FINGERPRINT" (parseFingerprint . T.pack))
     ]
   where
+    token = readArg "KEY" A.parseKey
+    state name
+      | name `elem` ["unknown", "unready", "ready", "draining"] = Right (R.Readiness (T.pack name) mempty)
+      | otherwise = Left "Expected unknown, unready, ready or draining"
     service = readArg "SERVICE" NS.parseService
     send request = Netd.request . request <$> service
 

@@ -1,32 +1,33 @@
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- netd's side of convergence for one workload: declarations, routes, key
 -- stores and WireGuard peers. The agent's desired state can only name
 -- instances of declared services; netd derives their addresses and chooses
 -- every secret.
-module IDR.Mesh.Apply (Paths (..), Outcome (..), serving, apply, forwarded) where
+module IDR.Mesh.Apply (Paths (..), Outcome (..), Serving, serving, apply, forwarded) where
 
 import Control.Applicative ((<|>))
 import Control.Monad (forM, forM_, guard, unless)
 import Data.Aeson
-import Data.Aeson.KeyMap qualified as KM
-import Data.Aeson.Types (Parser, parseEither)
 import Data.ByteString (ByteString)
 import Data.Foldable (toList)
-import Data.IP (IP)
+import Data.IP (IP (IPv6))
 import Data.List (find)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe, maybeToList)
+import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe, maybeToList)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time.Clock.POSIX (getPOSIXTime)
+import IDR.Mesh.Attachment qualified as A
 import IDR.Mesh.Common
 import IDR.Mesh.Desired qualified as D
+import IDR.Mesh.Device qualified as Device
 import IDR.Mesh.IP (parseIP)
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.Netd qualified as Netd
@@ -37,6 +38,7 @@ import IDR.Mesh.Readiness qualified as R
 import IDR.Mesh.Transport (Selected (enlarged), isStable)
 import IDR.Mesh.Transport qualified as Transport
 import IDR.Mesh.WireGuard qualified as WG
+import IDR.Netlink qualified as NL
 
 -- Where one workload's declarations, PSK key stores and PSK status live.
 data Paths = Paths {settings, keyStore, pskStatus :: FilePath}
@@ -85,7 +87,9 @@ type Address = (IP, Int)
 -- keeps its tunnel, but gets new work only while no registered instance of
 -- its service is eligible: during an outage of etcd, or of this workload's
 -- own registration, every instance stays.
-serving :: Outcome -> Map ServiceId (Map Text Int)
+type Serving = Map ServiceId (Map Text Int)
+
+serving :: Outcome -> Serving
 serving outcome = Map.map preferRegistered eligible
   where
     eligible =
@@ -255,7 +259,9 @@ install ranges selection ns prefix paths current restart peers = do
   -- idr-networkd gives peers on such a path a smaller route. WireGuard does not
   -- announce a peer, but replacing a route makes idr-networkd look at once.
   forM_ (find (\i -> any (\(_, _, large) -> large) (Map.lookup (D.publicKey (peer i)) routed)) strays) $ \i ->
-    NS.run (NS.Pinned ns) (routeCommand "replace" (serviceRange prefix (D.service (peer i))))
+    if isJust (A.slot (NS.serviceName ns))
+      then A.announce ns
+      else NS.run (NS.Pinned ns) (routeCommand "replace" (serviceRange prefix (D.service (peer i))))
   atomicWrite (pskStatus paths) (encodeState Netd.pskStatusVersion (map report decisions))
   pure (minimum <$> NE.nonEmpty (mapMaybe waits decisions))
 
@@ -347,37 +353,35 @@ renderAddress (ip, port) = bracketed <> ":" <> T.pack (show port)
 
 data RouteChange = AddRoute ServiceId | RemoveRoute Text Int
 
--- One /96 route per declared service. Routes with a gateway, source or
--- nexthop are not ours; a duplicated or zero metric is refused.
-routeChanges :: MeshPrefix -> Set ServiceId -> [Object] -> Parser [RouteChange]
+-- One /96 route per declared service. Routes through a gateway are not
+-- ours; a duplicated or zero metric is refused.
+routeChanges :: MeshPrefix -> Set ServiceId -> [NL.Route] -> Either String [RouteChange]
 routeChanges prefix declared routes = do
-  managed <- catMaybes <$> traverse inspect routes
+  managed <- traverse inspect [(r, network, service) | r <- routes, r.unicast && isNothing r.gateway, r.prefixLength == 96, Just (IPv6 network) <- [r.destination], Just service <- [WG.serviceRoute prefix network]]
   let present = Set.fromList [s | (s, _, _) <- managed]
-      removals = [RemoveRoute dst metric | (s, dst, metric) <- managed, Set.notMember s declared]
+      removals = [RemoveRoute (T.pack (show network) <> "/96") metric | (s, network, metric) <- managed, Set.notMember s declared]
   pure (removals ++ map AddRoute (Set.toList (Set.difference declared present)))
   where
-    routeKey o = (KM.lookup "dst" o, KM.lookup "metric" o)
-    counts = Map.fromListWith (+) [(routeKey o, 1 :: Int) | o <- routes]
-    foreign' o = any (`KM.member` o) ["from", "gateway", "via", "nhid", "nexthops"]
-    inspect o
-      | foreign' o = pure Nothing
-      | otherwise = do
-          dst <- o .:? "dst" .!= ""
-          case WG.serviceRoute prefix dst of
-            Nothing -> pure Nothing
-            Just service -> do
-              metric <- o .: "metric"
-              unless (metric > 0 && Map.lookup (routeKey o) counts == Just 1) $
-                fail "Invalid or ambiguous metric on managed mesh route"
-              pure (Just (service, dst, metric))
+    counts = Map.fromListWith (+) [((r.destination, r.prefixLength, r.metric), 1 :: Int) | r <- routes]
+    inspect (r, network, service) = case r.metric of
+      Just metric
+        | metric > 0 && Map.lookup (r.destination, r.prefixLength, r.metric) counts == Just 1 -> Right (service, network, metric)
+      _ -> Left "Invalid or ambiguous metric on managed mesh route"
 
 reconcileRoutes :: NS.Workload -> MeshPrefix -> Set ServiceId -> IO ()
 reconcileRoutes ns prefix declared = do
-  routes <- NS.json (NS.Pinned ns) (["ip", "-json", "-6", "route", "show"] ++ routeTable ++ ["type", "unicast"])
-  changes <- either fail pure (parseEither (routeChanges prefix declared) routes)
+  routes <- Device.inspect . NL.withRouteIn (NS.path (NS.Pinned ns)) $ \s -> do
+    device <- NL.interfaceIndex s "idr-mesh"
+    found <- NL.routes s NL.ipv6 static
+    pure [r | r <- found, isJust device && r.output == device && r.table == mainTable]
+  changes <- either fail pure (routeChanges prefix declared routes)
   forM_ changes $ \case
     RemoveRoute dst metric -> NS.run (NS.Pinned ns) (routeCommand "del" dst ++ ["metric", show metric])
     AddRoute service -> NS.run (NS.Pinned ns) (routeCommand "add" (serviceRange prefix service))
+  where
+    -- RTPROT_STATIC and RT_TABLE_MAIN.
+    static = 4
+    mainTable = 254
 
 routeTable :: [String]
 routeTable = ["table", "main", "dev", "idr-mesh", "proto", "static"]

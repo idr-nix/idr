@@ -38,6 +38,7 @@ top: {lib, ...}: {
       name = "mesh-link";
 
       defaults = {
+        idr.network.wireguardMTU.enable = true;
         systemd.tmpfiles.rules = [
           "C /run/mesh-test-secrets/etcd-password-other 0440 root root - ${pkgs.writeText "mesh-test-etcd-password" "public-test-other"}"
         ];
@@ -50,6 +51,7 @@ top: {lib, ...}: {
             inherit (meshFixture) leaseTTLSeconds;
           };
         };
+        specialisation.connected.configuration.idr.connectivity.enable = true;
       };
 
       nodes = {
@@ -57,6 +59,19 @@ top: {lib, ...}: {
         # other, on alpha. It reaches edge through gateway.
         alpha = {
           idr.mesh.etcd.other.username = "mesh-alpha-other";
+          idr.mesh.templates.guest = {
+            id = "aaaaaaaaaaaa";
+            peers."333333333333" =
+              psk
+              // {
+                names = ["gateway.example.test"];
+                inbound.http = {
+                  proto = "tcp";
+                  port = 8080;
+                };
+              };
+          };
+          specialisation.unlinked.configuration.idr.mesh.templates = lib.mkForce {};
           idr.etcd.clusters.main.rbac = otherRbac;
           system.services = {
             app.idr.mesh.peers = {
@@ -122,6 +137,7 @@ top: {lib, ...}: {
         # edge reaches gateway over WireGuard in the other cluster.
         beta = {
           idr.mesh.etcd.other.username = "mesh-beta-other";
+          system.services.app.idr.mesh.peers."aaaaaaaaaaaa" = psk;
           system.services.edge = service {
             id = "777777777777";
             body = "edge";
@@ -256,10 +272,148 @@ top: {lib, ...}: {
             linked("gateway", "relay")
             assert alpha.succeed("systemctl show app.service --property=InvocationID --value") == app
 
+        with subtest("attach an existing namespace and preserve the ordinary network"):
+            assert ${toString config.nodes.alpha.idr.mesh.attachmentCapacity} == 32767 - 30000 - 5
+            key = "a" * 64
+            other = "b" * 64
+            name = f"idr-attached-{key}-guest"
+            view = f"/run/idr-mesh-attachments/views/{key}.json"
+            ctl = "idr-mesh ctl "
+            join = ctl + f"attach guest {key} /run/netns/caller example"
+            leave = ctl + f"detach {key}"
+            public = "ip netns exec caller "
+            service = "aaaaaaaaaaaa.mesh"
+            alpha.succeed("ip netns add caller", "ip -n caller link set lo up", "ip -n caller addr add 192.0.2.1/32 dev lo")
+            # Drop large outer packets silently before the first probe.
+            # WireGuard on IPv4 leaves at most 1340 bytes inside the tunnel.
+            beta.succeed(
+                "nft add table ip mesh_test_mtu",
+                "nft 'add chain ip mesh_test_mtu out { type filter hook output priority -60; policy accept; }'",
+                "nft 'add rule ip mesh_test_mtu out udp dport 30000-32767 ip length > 1400 counter drop'",
+            )
+            alpha.succeed("systemd-run --unit=example --property=NetworkNamespacePath=/run/netns/caller ${lib.getExe pkgs.pkgsLinux.busybox} httpd -f -p '[::]:8080' -h ${pkgs.writeTextDir "index.html" "example"}")
+            alpha.fail(ctl + f"attach unknown {key} /run/netns/caller", ctl + f"attach guest {key} /proc/1/ns/net")
+            alpha.succeed(join)
+            wait_registered(alpha, name)
+            alpha.wait_until_succeeds(f"jq -e '.state.address and (.state.aliases[\"gateway.example.test\"] == \"333333333333\") and any(.state.peers[]; .weight != null)' {view}")
+            alpha.fail(ctl + f"attach guest {other} /run/netns/caller example", join.replace("example", "replacement"))
+            initial = alpha.succeed(public + "wg show idr-mesh public-key")
+            # netd's socket restarts without detaching, also while netd is idle.
+            alpha.succeed("systemctl restart idr-mesh-netd", "systemctl stop idr-mesh-netd.service", "timeout 30 systemctl restart idr-mesh-netd.socket")
+            alpha.succeed(join, ctl + f"readiness {key} ready")
+            assert alpha.succeed(public + "wg show idr-mesh public-key") == initial
+            # A record that cannot be read never counts as detached.
+            entry = f"/run/idr-mesh-attachments/{key}.json"
+            alpha.succeed(f"cp -p {entry} /run/entry", f"echo '{{\"version\":9,\"state\":{{}}}}' > {entry}")
+            alpha.fail(leave)
+            alpha.succeed(public + "wg show idr-mesh", f"mv /run/entry {entry}")
+            def guest():
+                return beta.wait_until_succeeds(request("aaaaaaaaaaaa"), timeout=40).strip()
+            assert guest() == "example"
+            address = alpha.succeed(f"jq -er .state.address {view}").strip()
+            # Keep traffic flowing while the network daemon samples the new peer.
+            beta.wait_until_succeeds(
+                request("aaaaaaaaaaaa") + " > /dev/null && "
+                + f"ip -n idr-mesh-app -6 -j route get {address} | jq -e '.[0].metrics[0].mtu | . >= 1280 and . <= 1340'",
+                timeout=90,
+            )
+            assert "counter packets 0 " not in beta.succeed("nft list chain ip mesh_test_mtu out")
+            alpha.succeed("ip -n caller link show dev idr-mesh | grep 'mtu 1420 '")
+            large = request("aaaaaaaaaaaa") + (" -H 'X-Pad: " + "p" * 600 + "'") * 4
+            assert beta.succeed(large).strip() == "example"
+            beta.succeed("nft delete table ip mesh_test_mtu")
+            metrics = "idr-mesh metrics /run/attached.prom && cat /run/attached.prom"
+            sample = alpha.succeed(metrics)
+            labels = 'template="guest",pool="guest",service="aaaaaaaaaaaa"'
+            assert f"idr_mesh_attachments_ready{{{labels}}} 1" in sample and key not in sample, sample
+            assert alpha.succeed(public + f"curl --noproxy '*' --fail --silent --connect-timeout 2 http://[{beta_address}]:8080/").strip() == "beta"
+            alpha.succeed(ctl + f"readiness {key} draining")
+            beta.wait_until_fails(inside("getent ahostsv6 " + service),timeout=30)
+            sample = alpha.succeed(metrics)
+            assert f"idr_mesh_attachments_draining{{{labels}}} 1" in sample and 'reason="readiness"' not in sample
+            alpha.succeed(ctl + f"readiness {key} unready")
+            sample = alpha.succeed(metrics)
+            assert f'idr_mesh_attachment_issues{{reason="readiness",{labels}}} 1' in sample
+            alpha.succeed(leave, leave)
+            alpha.fail("ip -n caller link show idr-mesh")
+            alpha.succeed("ip -n caller address show lo | grep 192.0.2.1", f"test ! -e {view}")
+            alpha.succeed(join.replace(key, other), ctl + f"readiness {other} ready", leave)
+            assert guest() == "example"
+            fresh = alpha.succeed(public + "wg show idr-mesh public-key")
+            assert fresh != initial
+            alpha.succeed("ip -n caller link del idr-mesh")
+            alpha.fail(join)
+            alpha.succeed(ctl + "refresh-attachments")
+            # A thread in another namespace would open the next tunnel's socket there.
+            netd = alpha.succeed("systemctl show idr-mesh-netd -P MainPID").strip()
+            assert len(set(alpha.succeed(f"readlink /proc/{netd}/task/*/ns/net").split())) == 1
+            assert alpha.succeed(public + "wg show idr-mesh public-key") == fresh
+            assert guest() == "example"
+
+        with subtest("a running attached instance follows machine connectivity"):
+            for machine in members.values():
+                machine.succeed("/run/booted-system/specialisation/connected/bin/switch-to-configuration test", timeout=180)
+            route = "ip -n caller -6 -j route get " + beta_address + " | jq -e '.[0].metrics[0].mtu == 1416'"
+            alpha.wait_until_succeeds(public + "wg show idr-mesh endpoints | grep -F '${config.nodes.alpha.idr.connectivity.ipv6Prefix}:'", timeout=90)
+            assert guest() == "example"
+            # Only the port that all of the machines' services share still works.
+            # It leaves less room than the interface has.
+            for machine in members.values():
+                machine.succeed(
+                    "nft add table inet mesh_test_direct",
+                    "nft 'add chain inet mesh_test_direct in { type filter hook input priority -10; policy accept; }'",
+                    "nft 'add rule inet mesh_test_direct in iifname != \"idr-connect\" udp dport 30000-32767 drop'",
+                )
+            assert guest() == "example"
+            alpha.wait_until_succeeds(route, timeout=30)
+            # A new instance finds the same path, with room for its headers.
+            alpha.succeed(
+                "ip netns add second",
+                "ip -n second link set lo up",
+                "systemd-run --property=NetworkNamespacePath=/run/netns/second ${lib.getExe pkgs.pkgsLinux.busybox} httpd -f -p '[::]:8080' -h ${pkgs.writeTextDir "index.html" "second"}",
+                ctl + f"attach guest {key} /run/netns/second second",
+            )
+            alpha.wait_until_succeeds(f"jq -e .state.address {view}", timeout=30)
+            second = request(alpha.succeed(f"jq -r .state.address {view}").strip())
+            beta.wait_until_succeeds(second, timeout=60)
+            alpha.wait_until_succeeds(route.replace("caller", "second"), timeout=10)
+            assert beta.succeed(large.replace(request("aaaaaaaaaaaa"), second)).strip() == "second"
+            assert alpha.succeed(public + "wg show idr-mesh public-key") == fresh
+            alpha.succeed(leave, "test $(ls /run/idr-network/wireguard | wc -l) -eq 1")
+            for machine in members.values():
+                machine.succeed("nft delete table inet mesh_test_direct")
+
+        with subtest("a withdrawn template leaves no attachment behind"):
+            # A deployment that removes the mesh as well stops all of these.
+            alpha.succeed("systemctl stop idr-mesh-attachments-owner idr-mesh-attachments idr-mesh-netd.socket idr-mesh-netd.service idr-mesh-agent", timeout=60)
+            alpha.fail("ip -n caller link show idr-mesh")
+            alpha.fail("systemctl is-failed idr-mesh-attachments-owner")
+            alpha.succeed("sysctl fs.inotify.max_queued_events=16", "systemctl start idr-mesh-netd.socket idr-mesh-agent")
+            # The owner is stopped, as when an attachment arrives after it ended
+            # and before the new configuration.
+            alpha.succeed(join.replace(key, other))
+            wait_registered(alpha, name.replace(key, other))
+
+        with subtest("the agent reads a record only for a change, also one whose notification is lost"):
+            agent = "$(systemctl show idr-mesh-agent --property=MainPID --value)"
+            alpha.wait_until_succeeds("test $(ls /run/idr-mesh-agent/registered | wc -l) -eq 6")
+            opens = alpha.succeed(f"timeout 10 ${lib.getExe pkgs.pkgsLinux.strace} -f -qq -e trace=openat -p {agent} 2>&1 || true")
+            assert "openat" in opens and "idr-mesh-attachments/" not in opens, opens
+            alpha.succeed(
+                f"kill -STOP {agent}",
+                "cd /run/idr-mesh-attachments && touch a && for n in $(seq 20); do mv a b; mv b a; done; rm a",
+                ctl + f"readiness {other} ready",
+                f"kill -CONT {agent}",
+            )
+            alpha.wait_until_succeeds(admin + f"get {scope}aaaaaaaaaaaa/health/ --prefix --print-value-only | grep '\"ready\"'", timeout=20)
+
         with subtest("removing and adding a link restarts no workload"):
             before = invocations()
             alpha.succeed("/run/booted-system/specialisation/unlinked/bin/switch-to-configuration test", timeout=180)
             assert invocations() == before
+            alpha.wait_until_fails("ip -n caller link show idr-mesh", timeout=30)
+            alpha.succeed("ip -n caller address show lo | grep 192.0.2.1", ctl + f"detach {other}")
+            alpha.wait_until_succeeds("test -z \"$(ls /var/lib/idr-mesh-agent | grep idr-attached)\"", timeout=30)
             assert alpha.succeed(links("app")).strip() == "[]"
             alpha.wait_until_fails(get("666666666666.mesh", "app"), timeout=30)
             assert alpha.succeed(links("front")).strip() == "[]"

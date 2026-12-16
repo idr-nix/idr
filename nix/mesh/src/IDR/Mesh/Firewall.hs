@@ -6,7 +6,7 @@
 -- as its comment, which tells them from tables of anyone else, so that no
 -- state is kept: the tables with the alias that are no longer declared go.
 -- One transaction makes a change, so no packet sees half of it.
-module IDR.Mesh.Firewall (apply, unmark, refresh, State (..), state) where
+module IDR.Mesh.Firewall (install, remove, owner, apply, unmark, refresh, State (..), state) where
 
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Monad (forM, unless)
@@ -18,6 +18,7 @@ import Data.List (intercalate, isPrefixOf, stripPrefix)
 import Data.Maybe (catMaybes, mapMaybe)
 import Data.Text qualified as T
 import IDR.Common.State (decodeJson)
+import IDR.Mesh.Attachment qualified as A
 import IDR.Mesh.Common (describe, listIfPresent, logLine, readJson, removeIfExists, touch, trySync)
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.PeerData (lowerHex)
@@ -83,7 +84,7 @@ listed ruleset = do
   forM found $ \t -> (,) <$> (Table <$> t .: "family" <*> t .: "name") <*> t .:? "comment"
 
 profileFile, stepFile :: NS.Workload -> FilePath
-profileFile service = "/etc/idr-mesh/firewall" </> NS.serviceName service <.> "json"
+profileFile service = "/etc/idr-mesh/firewall" </> A.profile (NS.serviceName service) <.> "json"
 -- Tells the workload's start that its firewall is there; see shared.nix.
 stepFile service = "/run/idr-mesh-steps" </> NS.serviceName service </> "firewall"
 
@@ -138,6 +139,21 @@ install lock service = do
       unless ("/nix/store/" `isPrefixOf` file && all (`notElem` ("\"\\\n" :: String)) file) $
         fail "Expected mesh firewall rules from the Nix store"
       pure file
+
+owner :: NS.Workload -> IO String
+owner = fmap alias . readJson . profileFile
+
+-- An attached namespace outlives the tunnel. A removed template no
+-- longer has a profile, so removal checks the recorded owner directly.
+remove :: MVar () -> NS.Workload -> String -> IO ()
+remove lock service expectedOwner = do
+  let pin = NS.Pinned service
+      own = Table "inet" "idr_mesh_firewall"
+  tablesNow <- installed lock pin
+  case lookup own tablesNow of
+    Nothing -> pure ()
+    Just (Just mark') | takeWhile (/= ' ') mark' == expectedOwner -> NS.run pin ("nft" : words ("delete table " ++ shown own))
+    _ -> fail "Unowned firewall in attached namespace"
 
 -- For the status of a workload that is up: whether its tables are not those
 -- of the configuration's rules, and how many packets from the mesh

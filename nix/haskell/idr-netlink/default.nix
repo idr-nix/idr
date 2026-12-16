@@ -16,7 +16,7 @@ mkDerivation {
   version = "0.1.0.0";
   src = lib.fileset.toSource {
     root = ./.;
-    fileset = lib.fileset.unions [./src ./idr-netlink.cabal];
+    fileset = lib.fileset.unions [./cbits ./src ./idr-netlink.cabal];
   };
   libraryHaskellDepends = [async base binary bytestring containers iproute network unix];
   libraryPkgconfigDepends = [nftables];

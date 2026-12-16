@@ -36,7 +36,7 @@ main =
 
 checkCalls :: String -> String -> FilePath -> IO ()
 checkCalls url user passwordFile = do
-  let server = Server url user passwordFile
+  let server = Server url user passwordFile Nothing
       range client = void (unary client (Proxy @(Protobuf P.KV "range")) (defMessage & #key .~ "k"))
       unavailable err = fmap grpcError (fromException err :: Maybe GrpcException) == Just GrpcUnavailable
       cancellation err = isJust (fromException err :: Maybe SomeAsyncException)

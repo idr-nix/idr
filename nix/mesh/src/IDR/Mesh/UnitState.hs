@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
-module IDR.Mesh.UnitState (UnitState (..), ServiceState (..), unitRunning, unitState, unitStates, serviceStates, stopTiming, tryRestart, withUnitQueries) where
+module IDR.Mesh.UnitState (UnitState (..), ServiceState (..), shuttingDown, unitRunning, unitState, unitStates, serviceStates, stopTiming, tryRestart, withUnitQueries) where
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (race)
@@ -10,6 +10,7 @@ import Control.Monad (forM_, forever)
 import DBus
 import DBus.Client (Client, call_, connect, disconnect, getPropertyValue)
 import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BC
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, ord)
 import Data.Either (rights)
 import Data.List (stripPrefix)
@@ -19,6 +20,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Word (Word32, Word64)
+import IDR.Common.Process (ChildStderr (CloseStderr), readProcessBytes)
 import IDR.Mesh.Common (trySync)
 import System.Directory (doesFileExist)
 import System.FilePath ((</>))
@@ -35,6 +37,9 @@ data ServiceState = ServiceState {serviceRestarts :: Int, serviceReload :: Text}
 
 unitRunning :: UnitState -> Bool
 unitRunning unit = unitActive unit `elem` ["active", "reloading", "refreshing"]
+
+shuttingDown :: IO Bool
+shuttingDown = (== ["stopping"]) . BC.words . snd <$> readProcessBytes CloseStderr "systemctl" ["is-system-running"]
 
 unitState :: String -> IO (Maybe UnitState)
 unitState name = Map.lookup name <$> unitStates [name]

@@ -1,4 +1,5 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- The unprivileged host agent. It registers every up workload, discovers its
@@ -29,39 +30,41 @@ import Effectful.Concurrent.Async
     poll,
     withAsync,
   )
-import Effectful.Concurrent.STM (atomically, newTVarIO, readTVarIO, registerDelay)
+import Effectful.Concurrent.STM (atomically, newTVarIO, registerDelay)
 import Effectful.Exception (bracket, trySync)
 import Effectful.Reader.Static (Reader, ask, asks, runReader)
 import IDR.Mesh.Access qualified as Access
 import IDR.Mesh.Addresses qualified as Addresses
+import IDR.Mesh.Attachment qualified as A
 import IDR.Mesh.Common
   ( atomicWrite,
-    decodeJson,
     encodeState,
     listIfPresent,
-    optionalFile,
     readSaved,
     removeIfExists,
   )
+import IDR.Mesh.Common qualified as Common
 import IDR.Mesh.Converge (Scope (..), Shared (..), converge, snapshotDirectory)
 import IDR.Mesh.Effects
+import IDR.Mesh.Etcd qualified as E
+import IDR.Mesh.Etcd.Usage (usageFile, usageVersion)
 import IDR.Mesh.Health qualified as Health
-import IDR.Mesh.Identity (ServiceId, serviceIdText)
+import IDR.Mesh.Identity (ServiceId, meshPrefixText, serviceIdText)
 import IDR.Mesh.Instance qualified as Instance
 import IDR.Mesh.Inventory qualified as Inventory
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.Netd qualified as Netd
+import IDR.Mesh.Peers (newPool)
 import IDR.Mesh.Probe (saveUnhealthy, savedUnhealthy)
 import IDR.Mesh.Transport (Transport)
 import IDR.Mesh.Transport qualified as Transport
 import IDR.Mesh.UnitState (withUnitQueries)
 import IDR.Underlay.Client qualified as Underlay
 import IDR.Underlay.Protocol qualified as Underlay
-import System.Directory (createDirectory, removePathForcibly)
+import System.Directory (createDirectoryIfMissing, listDirectory, removeFile)
 import System.FilePath (dropExtension, takeExtension, (</>))
-import System.INotify (EventVariety (Delete, MoveIn), addWatch, initINotify, killINotify)
+import System.INotify (Event (Deleted, MovedIn), EventVariety (Delete, MoveIn), addWatch, initINotify, killINotify)
 import System.Posix.Signals (Handler (Catch), installHandler, sigHUP)
-import System.Timeout (timeout)
 
 -- The health port, the file that lists the etcd clusters, and the addresses to
 -- advertise instead of discovered ones.
@@ -73,12 +76,23 @@ data Config = Config
     transportFile :: Maybe FilePath
   }
 
-data Signals = Signals
-  { -- Bumped by every event that can change which workloads should run.
-    changes :: TVar Int,
-    -- Set when a retirement pass is due.
-    retiring :: TVar Bool
-  }
+-- A lost notification requests a complete pass. A set coalesces all
+-- ordinary changes to a workload until its next observation.
+data Scan = All | Only (Set.Set String) deriving (Eq)
+
+data Signals = Signals {changes :: TVar Scan, retiring :: TVar Scan, records :: A.Changes}
+
+schedule :: TVar Scan -> Scan -> STM.STM ()
+schedule queue request = modifyTVar' queue $ \prior -> case (prior, request) of
+  (Only a, Only b) -> Only (Set.union a b)
+  _ -> All
+
+takeScan :: TVar Scan -> STM.STM Scan
+takeScan queue = do
+  pending <- readTVar queue
+  check (pending /= Only Set.empty)
+  writeTVar queue (Only Set.empty)
+  pure pending
 
 type Agent es =
   ( Reader Instance.Registrar :> es,
@@ -93,18 +107,18 @@ type Agent es =
 run :: Config -> IO ()
 run config = withUnitQueries $ \query -> do
   inventoryNow <- Inventory.cachedReader
-  registrar <- Instance.Registrar (healthPort config) query inventoryNow <$> Instance.readClusters (clustersFile config)
-  signals <- Signals <$> STM.newTVarIO 0 <*> STM.newTVarIO True
+  attached <- A.newChanges
+  registrar <- Instance.Registrar (healthPort config) query inventoryNow attached <$> Instance.readClusters (clustersFile config)
+  signals <- Signals <$> STM.newTVarIO All <*> STM.newTVarIO (Only Set.empty) <*> pure attached
   reloads <- STM.newTVarIO 0
   -- Only a deployment can change access. Workload status events also
   -- wake the inventory supervisor, without touching the publisher.
-  let reload = STM.atomically $ do
-        modifyTVar' (changes signals) (+ 1)
-        modifyTVar' reloads (+ 1)
+  let reload = wake signals >> STM.atomically (modifyTVar' reloads (+ 1))
   void $ installHandler sigHUP (Catch reload) Nothing
-  -- Registrations of the previous run end with it.
-  removePathForcibly Instance.registeredDirectory
-  createDirectory Instance.registeredDirectory
+  -- Registrations of the previous run end with it. Other programs watch
+  -- the directory, so keep it.
+  createDirectoryIfMissing False Instance.registeredDirectory
+  listDirectory Instance.registeredDirectory >>= mapM_ (removeFile . (Instance.registeredDirectory </>))
   shared <-
     Shared
       <$> STM.newTVarIO Nothing
@@ -112,6 +126,7 @@ run config = withUnitQueries $ \query -> do
       <*> (savedUnhealthy >>= STM.newTVarIO)
       <*> STM.newTVarIO Map.empty
       <*> (maybe (pure Nothing) (const Transport.saved) (transportFile config) >>= STM.newTVarIO)
+      <*> newPool
   let effects =
         runEff
           . runConcurrent
@@ -126,13 +141,15 @@ run config = withUnitQueries $ \query -> do
       ( [ followUnderlay (explicitAddresses config),
           liftIO (Access.follow reloads (Instance.server <$> Instance.clusters registrar)),
           supervise,
-          retireLoop
+          forever (threadDelay 300000000 >> liftIO (wake signals)),
+          retireLoop,
+          recordUsage
         ]
           ++ [followTransport file | Just file <- [transportFile config]]
       )
 
 wake :: Signals -> IO ()
-wake signals = STM.atomically (modifyTVar' (changes signals) (+ 1))
+wake signals = STM.atomically (schedule (changes signals) All >> A.changed (records signals) Nothing)
 
 -- Physical network -----------------------------------------------------------
 
@@ -213,6 +230,24 @@ publishTransport known latest = forever $ do
         pure (if late || found == before then Nothing else Just found)
       mapM_ (`settle` deadline) next
 
+-- Discovery ------------------------------------------------------------------
+
+-- Writes what the agent asked of each etcd cluster, for the metrics, at most
+-- every five seconds and only after it asked for more.
+recordUsage :: (Agent es) => Eff es ()
+recordUsage = do
+  meters <- asks (Map.mapKeys meshPrefixText . Map.map (E.usage . Instance.server) . Instance.clusters)
+  let loop written = do
+        used <- atomically $ do
+          latest <- sequenceA meters
+          latest <$ check (Just latest /= written)
+        outcome <- trySync (liftIO (atomicWrite usageFile (encodeState usageVersion used)))
+        either (logFailure "Could not record the use of etcd") pure outcome
+        threadDelay 5000000
+        loop (either (const written) (const (Just used)) outcome)
+  -- Without a cluster no variable could end the wait.
+  unless (Map.null meters) (loop Nothing)
+
 -- Workloads ------------------------------------------------------------------
 
 -- A thread per workload: what it follows, how to feed it, and the thread.
@@ -227,21 +262,44 @@ type Workers k a = Map String (Worker k a)
 supervise :: (Agent es) => Eff es a
 supervise = bracket (liftIO initINotify) (liftIO . killINotify) $ \inotify -> do
   signals <- ask
-  -- netd replaces status files by rename and deletes them on Down. A queue
-  -- overflow also arrives as an event.
-  let statuses = BS.pack Netd.statusDirectory
-  void . liftIO $ addWatch inotify [MoveIn, Delete] statuses (const (wake signals))
-  loop (Map.empty, Map.empty) Nothing
+  let notify path = do
+        let file = BS.unpack path
+        when (takeExtension file == ".json") $
+          STM.atomically (schedule (changes signals) (Only (Set.singleton (dropExtension file))))
+      record path = do
+        let file = BS.unpack path
+        when (takeExtension file == ".json") $
+          forM_ (A.parseKey (dropExtension file)) (STM.atomically . A.changed (records signals) . Just)
+  void . liftIO $ addWatch inotify [MoveIn, Delete] (BS.pack Netd.statusDirectory) $ \case
+    MovedIn False file _ -> notify file
+    Deleted False file -> notify file
+    _ -> wake signals
+  -- The workers read the records only after this.
+  void . liftIO $ addWatch inotify [MoveIn, Delete] (BS.pack A.root) $ \case
+    MovedIn False file _ -> record file
+    Deleted False file -> record file
+    _ -> wake signals
+  loop (Map.empty, Map.empty) (Nothing, Nothing)
   where
-    loop running seen = do
-      host <- ask >>= atomically . reachable
-      before <- asks changes >>= readTVarIO
-      outcome <- trySync (reconcileWorkloads host running seen)
-      next <- case outcome of
-        Right next -> pure next
-        Left err -> (running, seen) <$ logFailure "Could not reconcile mesh workloads" err
-      waitForChange host before
-      uncurry loop next
+    loop running previous = do
+      shared <- ask
+      queue <- asks changes
+      let different = reachable shared >>= check . (/= previous)
+      atomically (different `orElse` (readTVar queue >>= check . (/= Only Set.empty)))
+      threadDelay 30000
+      (host, scan) <- atomically $ do
+        current <- reachable shared
+        if current /= previous
+          then writeTVar queue (Only Set.empty) >> pure (current, All)
+          else (current,) <$> takeScan queue
+      outcome <- trySync (reconcileWorkloads host running scan)
+      case outcome of
+        Right next -> loop next host
+        Left err -> do
+          logFailure "Could not reconcile mesh workloads" err
+          threadDelay 1000000
+          atomically (schedule queue scan)
+          loop running previous
 
 -- What registrations say of the host: the advertised addresses, once known, and
 -- the machine's transport.
@@ -256,48 +314,54 @@ type Running =
     Workers Scope (TVar (Maybe Integer))
   )
 
--- What retirement depends on: the inventory and which workloads are up.
-type Observed = (Maybe BS.ByteString, Set.Set String)
-
--- Matches the workers to the inventory and the up workloads, and schedules a
--- retirement pass when either changed.
-reconcileWorkloads ::
-  (Agent es) =>
-  Reachable ->
-  Running ->
-  Maybe Observed ->
-  Eff es (Running, Maybe Observed)
-reconcileWorkloads host@(advertised, _) (registrations, controllers) seen = do
-  -- The inventory is a symlink into the current system generation.
-  inventory <- liftIO (optionalFile (BS.readFile Inventory.inventoryFile))
-  let services = fmap Inventory.services . decodeJson Inventory.inventoryFile
-  selected <- liftIO (maybe (pure Map.empty) services inventory)
-  up <- liftIO Netd.upWorkloads
+reconcileWorkloads :: (Agent es) => Reachable -> Running -> Scan -> Eff es Running
+reconcileWorkloads host@(advertised, _) (registrations, controllers) scan = do
+  selected <- asks Instance.inventoryOf >>= liftIO
+  let upOne name = do
+        ns <- either fail pure (NS.parseService name)
+        fmap (ns,) <$> Netd.readStatus name
+  up <- liftIO $ case scan of
+    All -> Netd.upWorkloads
+    Only names -> foldMap (maybe [] pure) <$> traverse upOne (Set.toList names)
   active <-
-    liftIO $
+    liftIO . fmap (Map.mapMaybe id) $
       Map.traverseWithKey
         ( \name (ns, service, status) -> do
-            resolved <- Inventory.resolveName name service
-            pure (ns, resolved, status)
+            -- One that cannot be resolved must not hold up the others.
+            resolved <- Common.trySync (Inventory.activeService name service)
+            either (Common.logLine . ((name ++ ": ") ++) . Common.describe) (const (pure ())) resolved
+            pure (either (const Nothing) (fmap (\entry -> (ns, entry, status))) resolved)
         )
         (wanted selected up)
   let named (_, service, _) = not (Inventory.generated service) || Inventory.instanceName service /= Nothing
       workloads = maybe Map.empty (const (Map.filter named active)) advertised
-  registrations' <-
-    reconcile registrations (registrationOf host <$> workloads) (start Instance.register) feed
-  controllers' <- reconcile controllers (scopeOf <$> workloads) (start converge) feed
-  -- Without an inventory every snapshot stays. The workers already run, so a
-  -- failure here must not undo this pass.
-  forM_ inventory $ \_ -> do
-    swept <- trySync (liftIO (removeStale snapshotDirectory selected))
-    either (logFailure "Could not remove retained peer snapshots") pure swept
-    -- idr-connectivity keeps the paths of the workloads that are up.
-    withdrawn <- trySync (liftIO (removeStale Transport.exportDirectory active))
-    either (logFailure "Could not remove the machine transports of stopped workloads") pure withdrawn
-  -- Retire after a removed or stopped registration has ended.
-  let observed = (inventory, Set.fromList (map (NS.serviceName . fst) up))
-  when (seen /= Just observed) $ asks retiring >>= \due -> atomically (writeTVar due True)
-  pure ((registrations', controllers'), Just observed)
+      split running = case scan of
+        All -> (running, Map.empty)
+        Only names -> (Map.restrictKeys running names, Map.withoutKeys running names)
+      (rs, otherRegs) = split registrations
+      (cs, otherScopes) = split controllers
+  registrations' <- reconcile rs (registrationOf host <$> workloads) (start Instance.register) feed
+  controllers' <- reconcile cs (scopeOf <$> workloads) (start converge) feed
+  -- Retire only after a stopped registration has ended. Do not turn a
+  -- failed cache cleanup into a second set of workers.
+  due <- asks retiring
+  let stopped = Map.keysSet (Map.difference rs registrations')
+      keep = Map.union (Inventory.services selected) (Map.map (\(_, service, _) -> service) active)
+  swept <- trySync $ case scan of
+    All -> do
+      atomically (schedule due All)
+      liftIO (removeStale snapshotDirectory keep)
+      -- idr-connectivity keeps the paths of the workloads that are up.
+      liftIO (removeStale Transport.exportDirectory active)
+    Only names -> do
+      let gone = Set.filter (isJust . A.slot) (names `Set.difference` Map.keysSet keep)
+      atomically (schedule due (Only (Set.union stopped gone)))
+      forM_ (Set.toList gone) $ \name ->
+        liftIO (removeIfExists (snapshotDirectory </> name ++ ".json"))
+      forM_ (Set.toList (names `Set.difference` Map.keysSet active)) $ \name ->
+        liftIO (removeIfExists (Transport.exportFile name))
+  either (logFailure "Could not remove retained peer snapshots or machine transports") pure swept
+  pure (Map.union registrations' otherRegs, Map.union controllers' otherScopes)
   where
     -- A worker follows its value through a variable, so a changed value
     -- updates it in place.
@@ -315,20 +379,9 @@ removeStale directory selected = do
       stale = [f | f <- cached, snapshot f, Map.notMember (dropExtension f) selected]
   mapM_ (removeIfExists . (directory </>)) stale
 
--- Waits until what registrations say of the host or the change counter differ
--- from what the last pass saw, or for five minutes.
-waitForChange :: (Agent es) => Reachable -> Int -> Eff es ()
-waitForChange host before = do
-  shared <- ask
-  counter <- asks changes
-  let changed =
-        (reachable shared >>= check . (/= host))
-          `orElse` (readTVar counter >>= check . (/= before))
-  liftIO (void (timeout 300000000 (STM.atomically changed)))
-
 -- The up workloads whose service is in the inventory.
 wanted ::
-  Map String Inventory.Service ->
+  Inventory.Inventory ->
   [(NS.Workload, Netd.Status)] ->
   Map String (NS.Workload, Inventory.Service, Netd.Status)
 wanted selected up =
@@ -336,7 +389,7 @@ wanted selected up =
     [ (name, (ns, service, status))
     | (ns, status) <- up,
       let name = NS.serviceName ns,
-      Just service <- [Map.lookup name selected]
+      Just service <- [Inventory.lookupService name selected]
     ]
 
 registrationOf ::
@@ -412,7 +465,7 @@ supervised name work = do
   result <- trySync work
   either (\err -> logFailure name err >> threadDelay 5000000) pure result
   signals <- ask
-  liftIO (wake signals)
+  atomically (schedule (changes signals) (Only (Set.singleton name)))
 
 -- Retirement -----------------------------------------------------------------
 
@@ -421,12 +474,13 @@ supervised name work = do
 retireLoop :: (Agent es) => Eff es a
 retireLoop = forever $ do
   due <- asks retiring
-  atomically (readTVar due >>= check >> writeTVar due False)
-  -- Pruning is local, so it does not wait for etcd.
-  (retired, pruned) <-
-    concurrently (trySync Instance.retire) (trySync (liftIO (Netd.request Netd.Prune)))
+  scan <- atomically (takeScan due)
+  let (targets', prune) = case scan of
+        All -> (Nothing, liftIO (Netd.request Netd.Prune))
+        Only names -> (Just (Set.toList names), pure ())
+  (retired, pruned) <- concurrently (trySync (Instance.retire targets')) (trySync prune)
   let results = [retired, pruned]
   unless (null (lefts results)) $ do
     mapM_ (logFailure "Could not retire mesh instances") (lefts results)
     threadDelay 5000000
-    atomically (writeTVar due True)
+    atomically (schedule due scan)

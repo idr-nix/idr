@@ -83,6 +83,8 @@ in {
         # link.nix add theirs.
         sources.idr-mesh = {
           units = [
+            "idr-mesh-attachments.service"
+            "idr-mesh-attachments-owner.service"
             "idr-mesh-agent.service"
             "idr-mesh-clear.service"
             "idr-mesh-firewall-refresh.service"

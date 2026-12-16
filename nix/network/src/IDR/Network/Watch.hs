@@ -1,6 +1,5 @@
--- A socket stays in the network namespace which created it. Enter it
--- only on a dedicated OS thread while opening the route and nftables
--- multicast sockets. Events carry no authority: they request a fresh dump.
+-- Listens to the route and nftables multicast groups of a network namespace.
+-- Events carry no authority: they request a fresh dump.
 module IDR.Network.Watch (watch, Notice (..)) where
 
 import Control.Concurrent.Async (concurrently_)
@@ -9,7 +8,7 @@ import Control.Monad (forever, unless, when)
 import Data.Binary.Get (Get, getByteString, getWord16host, getWord32host, isEmpty, isolate, runGetOrFail, skip)
 import Data.ByteString.Char8 qualified as B
 import Data.ByteString.Lazy qualified as BL
-import IDR.Network.Netlink (inNamespace, subscribe)
+import IDR.Netlink (subscribeIn)
 import Network.Socket (close)
 import Network.Socket.ByteString (recv)
 
@@ -67,7 +66,7 @@ watch path names wake = bracket create release $ \(a, b) ->
       Right True -> wake ManagedTable
       Right False -> wake OtherTable
     release (a, b) = close a `finally` close b
-    create = inNamespace path $
+    create =
       -- Link, address, route and rule changes. NFNLGRP_NFTABLES is group 7.
-      bracketOnError (subscribe 0 2147747281) close $
-        \a -> (a,) <$> subscribe 12 64
+      bracketOnError (subscribeIn path 0 2147747281) close $
+        \a -> (a,) <$> subscribeIn path 12 64

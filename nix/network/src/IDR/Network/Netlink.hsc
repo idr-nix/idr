@@ -3,8 +3,6 @@
 -- Linux rtnetlink dumps. One socket per inspection, with no multicast
 -- subscriptions. A partial dump must never be mistaken for absent devices.
 module IDR.Network.Netlink (
-  inNamespace,
-  subscribe,
   DeviceInfo (..),
   Devices,
   inspect,
@@ -34,14 +32,14 @@ import Data.Map.Strict qualified as M
 import Data.Maybe (catMaybes, fromMaybe, mapMaybe)
 import Data.Set qualified as S
 import Data.Word (Word16, Word32, Word64)
-import IDR.Netlink (address, attributes, dump, inNamespace, number, readAttr, string, subscribe, withRoute)
+import IDR.Netlink (address, attributes, dump, number, readAttr, string, withRouteIn)
 import IDR.Netlink qualified as NL
 import IDR.Network.Config (Address (..), Device (..), Family (..), Namespace (..))
 import Network.Socket (Socket)
 import Text.Printf (printf)
 
 query :: Namespace -> (Socket -> IO a) -> IO a
-query ns action = inNamespace ns.path (withRoute action)
+query ns = withRouteIn ns.path
 
 macAddress :: BS.ByteString -> String
 macAddress = intercalate ":" . map (printf "%02x") . BS.unpack

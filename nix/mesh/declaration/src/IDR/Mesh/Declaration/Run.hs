@@ -25,7 +25,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Builder qualified as B
 import Data.ByteString.Lazy qualified as BL
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -35,7 +35,7 @@ import IDR.Common.File (Durability (..), handOff, private, privateFile, readOpti
 import IDR.Common.Log (describe, logLine, trySync)
 import IDR.Common.MeshValue (Proposal (Proposal), Revision, Stored (Stored), otherVersion, thisVersion)
 import IDR.Common.Process (filterBytes)
-import IDR.Common.State (Held (..), encodeState, readHeld)
+import IDR.Common.State (Held (..), encodeState, readHeld, readJson)
 import IDR.Mesh.Declaration.Types qualified as T
 import MAlonzo.Code.IDR.Mesh.Declaration.Foreign qualified as Kernel
 import System.Directory (createDirectoryIfMissing)
@@ -63,6 +63,8 @@ data Entry = Entry
     -- declaration.
     file :: FilePath,
     secrets :: [FilePath],
+    -- Whether the shared value carries the file's content too.
+    share :: Bool,
     -- When this instance first saw it, kept across boots.
     recordFile :: FilePath,
     -- This instance's declaration, for the workload.
@@ -75,7 +77,7 @@ data Entry = Entry
 
 instance FromJSON Entry where
   parseJSON = withObject "declaration" $ \o ->
-    Entry <$> o .: "name" <*> o .: "file" <*> o .: "secrets" <*> o .: "record" <*> o .: "own" <*> o .: "current" <*> o .: "proposal"
+    Entry <$> o .: "name" <*> o .: "file" <*> o .: "secrets" <*> o .: "share" <*> o .: "record" <*> o .: "own" <*> o .: "current" <*> o .: "proposal"
 
 -- A declaration: the SHA-256 of its file, and with secrets, a digest of
 -- their content.
@@ -89,14 +91,15 @@ parseDeclaration :: Object -> Parser Declaration
 parseDeclaration o = Declaration <$> o .: "declaration" <*> o .:? "secrets"
 
 -- A declaration, and when an instance first saw it, in seconds since the
--- epoch: the record, and the shared value.
-data Noted = Noted {declared :: Declaration, since :: Integer}
+-- epoch: the record, and the shared value, which also carries the content of
+-- a shared declaration.
+data Noted = Noted {declared :: Declaration, since :: Integer, content :: Maybe Value}
 
 instance FromJSON Noted where
-  parseJSON = withObject "noted declaration" $ \o -> Noted <$> parseDeclaration o <*> o .: "since"
+  parseJSON = withObject "noted declaration" $ \o -> Noted <$> parseDeclaration o <*> o .: "since" <*> o .:? "content"
 
 instance ToJSON Noted where
-  toJSON n = object (declarationPairs (declared n) ++ ["since" .= since n])
+  toJSON n = object (declarationPairs (declared n) ++ ["since" .= since n] ++ maybe [] (\c -> ["content" .= c]) (content n))
 
 recordVersion :: Int
 recordVersion = 1
@@ -183,7 +186,9 @@ note path = do
   unless running $ logLine (unit settings ++ " does not run: its declarations are proposed once it starts")
   results <- forM (declarations settings) $ \entry -> do
     outcome <- trySync $ do
-      noted <- settle entry
+      settled <- settle entry
+      shared <- if share entry then Just <$> readJson (file entry) else pure Nothing
+      let noted = settled {content = shared}
       when running (decideOn stage entry (declared noted) noted (3 :: Int))
     either (\err -> False <$ logLine (T.unpack (name entry) ++ ": " ++ describe err)) (const (pure True)) outcome
   unless (and results) $ fail "Some declarations are not settled yet"
@@ -191,7 +196,11 @@ note path = do
     decideOn stage entry mine noted attempts = do
       fresh <- freshBeside (current entry)
       raw <- readOptionalFile (current entry)
-      let (stored, revision') = observe mine raw
+      let (found, revision') = observe mine raw
+          -- Stored without its content, before this declaration shared it.
+          stored = case found of
+            T.Own | share entry && isNothing (raw >>= storedNote >>= content) -> T.Damaged
+            _ -> found
           label = T.unpack (name entry)
       -- A value from before the namespace came up decides nothing; the mark
       -- that it is fresh runs this again.
@@ -229,7 +238,7 @@ ownNote entry mine = do
       let earliest = case held of
             Held n -> 1 + maximum (since n : [since s | Just s <- [shared], declared s == declared n])
             _ -> 0
-          fresh = Noted mine (max earliest now)
+          fresh = Noted mine (max earliest now) Nothing
           directory = takeDirectory (recordFile entry)
       createDirectoryIfMissing True directory
       setFileMode directory 0o700

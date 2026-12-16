@@ -35,15 +35,43 @@
   meshServices;
 
   prepare = "+${setupExe} prepare-zones";
-  file = zone: origin: fall: ''
+  file = zone: origin: ''
     file ${zone} ${origin} {
       reload 1s
-      ${lib.optionalString fall "fallthrough"}
     }
     loadbalance weighted ${zone}.weights {
       reload 1s
     }
   '';
+  privateNames = name: service: let
+    declared = lib.concatLists (lib.mapAttrsToList (id: peer:
+      map (alias: {
+        inherit id alias;
+      })
+      peer.names) (service.peers // service.links));
+    exact = lib.filter (entry: !(lib.hasPrefix "*." entry.alias)) declared;
+    wild =
+      lib.sort (a: b: lib.stringLength a.alias > lib.stringLength b.alias)
+      (lib.filter (entry: lib.hasPrefix "*." entry.alias) declared);
+    suffix = entry: (lib.removePrefix "*" entry.alias) + ".";
+    matchExact = "name() in [${lib.concatMapStringsSep "," (entry: "'${entry.alias}.'") exact}]";
+    matchWild = entry: "name() endsWith '${suffix entry}'";
+    pattern = entry: builtins.replaceStrings ["."] ["[.]"] (suffix entry);
+  in
+    if declared == []
+    then null
+    else {
+      condition = lib.concatStringsSep " || " (lib.optional (exact != []) matchExact ++ map matchWild wild);
+      # Match exact names before wildcards, even when the more specific
+      # service has no available instances. Use a distinct owner for a
+      # wildcard CNAME so weighted answers keep their service's owner.
+      body = ''
+        rewrite continue rcode regex .* NXDOMAIN SERVFAIL
+        ${lib.concatMapStringsSep "\n" (e: "rewrite stop name exact ${e.alias}. ${e.id}.mesh.") exact}
+        ${lib.concatMapStringsSep "\n" (e: "rewrite stop name regex ^.+${pattern e}$ wildcard.${e.id}.mesh. answer auto") wild}
+        ${file services.${name}.namesZone "."}
+      '';
+    };
   inventory = pkgs.writeText "idr-mesh-dns.json" (builtins.toJSON {inherit services routed;});
 in {
   config = lib.mkIf (config.idr.mesh.enable && meshServices != {}) {
@@ -54,10 +82,10 @@ in {
         public = "/run/netns/idr-mesh-${name}";
         reservedTables = ["idr_mesh_firewall" "idr_singleton"];
         protected = lib.mapAttrsToList (_: c: "${c.ipv6Prefix}::/48") config.idr.mesh.etcd;
-        rootZone = file services.${name}.namesZone "." true;
+        privateNames = privateNames name s;
         zones =
-          {mesh = file services.${name}.zone "mesh" false;}
-          // lib.mapAttrs' (id: r: lib.nameValuePair "${id}.mesh" (file r.zone "${id}.mesh" false)) routed.${name};
+          {mesh = file services.${name}.zone "mesh";}
+          // lib.mapAttrs' (id: r: lib.nameValuePair "${id}.mesh" (file r.zone "${id}.mesh")) routed.${name};
       })
       meshServices;
     environment.etc."idr-mesh/dns.json".source = inventory;

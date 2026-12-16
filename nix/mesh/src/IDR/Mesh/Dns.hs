@@ -159,12 +159,13 @@ writeNames nameserver output names peers =
   writeZoneFile "." nameserver output records aliases []
   where
     available = [(name <> ".", meshName service, addresses) | (name, service) <- names, Just addresses <- [Map.lookup service peers]]
-    -- CoreDNS matches weights against the owner of the AAAA record. Wildcard
-    -- answers acquire the query's name, so point them at a fixed owner and
-    -- include its addresses in this view to answer in one lookup.
+    -- CoreDNS matches weights after rewriting an exact answer back to
+    -- the requested name. Wildcard answers keep the service's AAAA owner.
     wildcard = T.isPrefixOf "*."
-    records = Map.fromList [(if wildcard name then target else name, addresses) | (name, target, addresses) <- available]
-    aliases = Map.fromList [(name, target) | (name, target, _) <- available, wildcard name]
+    records =
+      Map.fromList [(target, addresses) | (_, target, addresses) <- available]
+        <> Map.fromList [(name, addresses) | (name, _, addresses) <- available, not (wildcard name)]
+    aliases = Map.fromList [("wildcard." <> target, target) | (name, target, _) <- available, wildcard name]
 
 -- The instances of a peer service that a linked workload forwards, in the
 -- zone of the service's name in a view that reaches it through that workload.

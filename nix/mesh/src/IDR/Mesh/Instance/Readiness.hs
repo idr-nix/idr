@@ -24,6 +24,7 @@ import Effectful
 import Effectful.Concurrent (Concurrent, threadDelay)
 import Effectful.Concurrent.STM (atomically, readTVarIO)
 import IDR.Common.Readiness qualified as Health
+import IDR.Mesh.Attachment qualified as A
 import IDR.Mesh.Etcd qualified as E
 import IDR.Mesh.Etcd.Effect (Etcd, readSnapshot, sameCluster, transaction)
 import IDR.Mesh.Identity qualified as I
@@ -54,8 +55,9 @@ withdrawal a entry = do
 
 -- Polling includes the freshness deadline. Only changes to the result are
 -- published, so a probe heartbeat does not wake every consumer in the mesh.
-observe :: (Monitoring es) => (String -> IO (Maybe Unit.UnitState)) -> String -> J.Attempt -> E.Lease -> Mode -> TVar (Maybe Text) -> Eff es ()
-observe query unit attempt lease mode usable = watch Nothing
+-- An attachment's record has no such deadline and is read when it changes.
+observe :: (Monitoring es) => (String -> IO (Maybe Unit.UnitState)) -> A.Changes -> String -> J.Attempt -> E.Lease -> Mode -> TVar (Maybe Text) -> Eff es ()
+observe query changes unit attempt lease mode usable = watch Nothing
   where
     ownKey = J.publicKey attempt
     ownId = J.instanceId attempt
@@ -64,6 +66,7 @@ observe query unit attempt lease mode usable = watch Nothing
     ownRegistration = I.instanceKey prefix service ownId
     usableAs = atomically . writeTVar usable
     watch previous = do
+      next <- liftIO (traverse (A.follow changes . fst) (A.slot unit))
       current@(h, stopped) <- liftIO (localReport query mode unit ownKey)
       -- Stop campaigning locally before a slow or failed etcd write.
       unless (R.eligible (R.readiness h)) (usableAs Nothing)
@@ -102,7 +105,9 @@ observe query unit attempt lease mode usable = watch Nothing
                   else isJust <$> transaction checks (E.Put key contents (Just (E.leaseId lease)) : map (E.Delete . E.entryKey) retire)
               _ -> pure False
       usableAs (if published && R.eligible (R.readiness h) then R.invocation h else Nothing)
-      threadDelay 1000000
+      case next of
+        Just changed | published -> atomically changed
+        _ -> threadDelay 1000000
       watch (if published then Just current else Nothing)
     owns e = E.entryLease e == Just (E.leaseId lease) && registeredKey e == Just ownKey
 
@@ -113,6 +118,7 @@ registeredKey :: E.Entry -> Maybe PublicKey
 registeredKey e = decodeStrict' (E.entryValue e) >>= parseMaybe (withObject "registration" (.: "publicKey"))
 
 localReport :: (String -> IO (Maybe Unit.UnitState)) -> Mode -> String -> PublicKey -> IO (R.Report, Bool)
+localReport _ _ name key | Just _ <- A.slot name = (,False) <$> A.report name key
 localReport query mode name key = do
   unit <- query name
   let inv = unit >>= Unit.unitInvocation

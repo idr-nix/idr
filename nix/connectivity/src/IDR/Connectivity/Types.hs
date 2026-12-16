@@ -3,6 +3,7 @@
 
 module IDR.Connectivity.Types where
 
+import Control.Applicative ((<|>))
 import Control.Monad (guard, unless)
 import Data.Aeson
 import Data.Aeson.Types (Parser)
@@ -247,11 +248,16 @@ parseAdvert ident cs budget hint = do
   unless (all (\n -> n >= 1280 && n <= 65535) budget) (fail "Invalid relay packet budget")
   pure (Advert ident cs budget (if any ((== Relayed) . (.kind)) cs then hint else Nothing))
 
-data Service = Service {transport :: Advert, port :: Word16, localPort :: Word16, present :: Bool} deriving (Eq, Ord, Show)
+-- The WireGuard peers of one workload on one machine.
+data Service = Service {transport :: Advert, ports :: [Word16], localPort :: Word16, present :: Bool} deriving (Eq, Ord, Show)
 
 instance FromJSON Service where
   parseJSON = withObject "authorized UDP service" $ \o ->
-    Service <$> o .: "transport" <*> o .: "port" <*> o .: "localPort" <*> o .:? "present" .!= True
+    Service <$> o .: "transport" <*> ports o <*> o .: "localPort" <*> o .:? "present" .!= True
+    where
+      -- An agent from before this field left one entry per port. Its file
+      -- lasts until its successor has read etcd.
+      ports o = o .: "ports" <|> (pure <$> o .: "port")
 
 -- Relay addresses can repeat across servers and after reconnects.
 -- The local allocation is part of the path that answered the challenge.

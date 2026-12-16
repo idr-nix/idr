@@ -152,7 +152,7 @@ in {
       }
     ];
     idr.etcd.initialClusterState = lib.mkIf automatic "existing";
-    idr.etcd.settings.listen-metrics-urls = lib.mkIf clustered (lib.mkDefault (metrics.default [cfg.peerPort cfg.clientPort]));
+    idr.etcd.settings.listen-metrics-urls = lib.mkIf (clustered || config.idr.telemetry.collecting) (lib.mkDefault (metrics.default [cfg.peerPort cfg.clientPort]));
     idr.secrets-used = lib.mkIf automatic secrets;
     # Raft streams can remain attached to the old local address long
     # after DNS has changed. Only the member that moved must reconnect.

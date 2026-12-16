@@ -12,10 +12,9 @@ top: {
   # machine's system.
   pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
   declarationPackage = pkgs.callPackage ./declaration {};
-  serviceIdPattern = "[0-9a-f]{12}";
-  sharedName = types.strMatching "[a-z0-9][a-z0-9-]{0,62}";
+  common = import ./common-options.nix {inherit top lib;};
+  inherit (common) serviceIdPattern sharedName;
   names = lib.concatMap (peer: peer.names) (lib.attrValues cfg.peers);
-  inherit (top.idr-lib.types) portOrRange transportProtocol;
   workload = import ./workload.nix;
 in {
   _class = "service";
@@ -26,6 +25,7 @@ in {
   ];
 
   options.idr.mesh = {
+    inherit (common.service) id firewall weight;
     enable = mkOption {
       type = types.bool;
       default = options.idr.mesh.id.isDefined;
@@ -56,12 +56,6 @@ in {
       default = cfg.healthChecks != {} || cfg.rolling.enable || cfg.startupCheck != null;
       defaultText = lib.literalExpression "config.idr.mesh.healthChecks != {} || config.idr.mesh.rolling.enable || config.idr.mesh.startupCheck != null";
       description = "Whether readiness needs a probe report in addition to the running systemd unit.";
-    };
-
-    id = mkOption {
-      type = types.strMatching serviceIdPattern;
-      example = "222222222222";
-      description = "48-bit service ID as twelve lowercase hexadecimal digits. Replicas share this ID.";
     };
 
     instanceName = mkOption {
@@ -163,18 +157,40 @@ in {
       description = "IPv6 /48 prefix of the cluster that this service registers in, which its machine sets. The service's instances have addresses in `<ipv6Prefix>:<id>::/96`.";
     };
 
+    dependencies = mkOption {
+      type = types.listOf (types.strMatching serviceIdPattern);
+      default = [];
+      example = ["333333333333"];
+      description = "Peers whose `dependency` is `\"any\"` by default. A module lists the peers without which its program cannot start.";
+    };
+
+    dependents = mkOption {
+      type = types.listOf (types.strMatching "[A-Za-z0-9_-]+");
+      default = [];
+      example = ["migrate"];
+      description = "Further units of the service, by the names that follow the service's own in their unit names, whose start waits for a peer marked as `dependency`. Its units ordered after them or after the main unit need no entry.";
+    };
+
     peers = mkOption {
       type = types.attrsOf (types.submodule (peer @ {name, ...}: {
         options.dependency = mkOption {
-          type = types.bool;
-          default = false;
+          type = types.either types.bool (types.enum ["any"]);
+          default =
+            if lib.elem name cfg.dependencies
+            then "any"
+            else false;
+          defaultText = lib.literalMD "`\"any\"` for a peer in `idr.mesh.dependencies`, otherwise false.";
           description = ''
-            Whether this service depends on this peer for normal operation.
+            Whether this service depends on this peer for normal operation, and
+            with `"any"`, on any one of its members.
 
             If no member of the peer's cluster is visible before a deployment,
-            or any member is unregistered or unready, the deployment requests
-            the start or restart of this service's main unit without waiting
-            for startup or health checks.
+            or any member is unregistered or unready, with `"any"` all of them,
+            the deployment requests the start or restart of this service's main
+            unit and of its `idr.mesh.dependents` without waiting for startup
+            or health checks. While the service does not run, it does not
+            follow its peers. What another workload on the machine sees of the
+            peer decides then, or whether the service has ever seen it.
 
             The service handles the unavailable peer itself. Rolling restart
             limits and mesh readiness still apply. A directly published port
@@ -198,69 +214,12 @@ in {
           example = ["444444444444"];
           description = "For a peer in another cluster: services that this service or the peer reaches through the other. Each must be a peer of the one that forwards, in its own cluster, and sees the connections as coming from it. List the same services on both.";
         };
-        options.psk = mkOption {
-          type = types.nullOr top.idr-lib.types.secret;
-          default = null;
-          description = "WireGuard preshared key shared by this pair of services, a secret of `idr.secrets` or one written here as a source. Required for a peer in this service's cluster that is not linked.";
-        };
-        options.names = mkOption {
-          type = types.listOf (types.strMatching "(\\*\\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?");
-          default = [];
-          example = ["vault.example.com" "*.example.com"];
-          description = "Domain names that this workload resolves to the peer service's instances. A leading `*.` covers the names below a domain that no other name matches.";
-        };
-        options.maxInstances = mkOption {
-          type = types.ints.positive;
-          default = 4096;
-          description = "Most instances of the peer service that this workload uses; beyond them, it keeps those whose registrations changed least recently.";
-        };
+        imports = [{options = common.peer peer.config;}];
         options.shared = mkOption {
           type = types.listOf sharedName;
           default = [];
           example = ["greeting"];
           description = "For a peer in this service's cluster that is not linked: names from the peer's `idr.mesh.shared` that this workload reads, as `/run/idr-mesh/shared/<peer id>/<name>.json`.";
-        };
-        options.trust = mkOption {
-          type = types.listOf sharedName;
-          default = [];
-          example = ["ca"];
-          description = "For a peer in this service's cluster that is not linked: names from the peer's `idr.mesh.shared`. This workload trusts the PEM certificates in each value's `certificates` list, in addition to the system's: they are added to its `/etc/ssl/certs`, without a restart.";
-        };
-        options.inbound = mkOption {
-          type = types.attrsOf (types.submodule {
-            options = {
-              enable = mkOption {
-                type = types.bool;
-                default = true;
-                description = "Allow connections from this peer on this port or range.";
-              };
-              proto = mkOption {
-                type = transportProtocol;
-                description = "Transport protocol of the connections.";
-              };
-              port = mkOption {
-                type = portOrRange;
-                example = {
-                  from = 50000;
-                  to = 60000;
-                };
-                description = "Port, or range of ports, of this workload that the peer's instances may connect to.";
-              };
-            };
-          });
-          default = {};
-          example.postgresql = {
-            proto = "tcp";
-            port = 5432;
-          };
-          description = "Ports of this workload that the peer's instances may connect to; none when empty. Connections that this workload opens to the peer need the peer's `inbound` instead.";
-        };
-        options.activeInbound = mkOption {
-          type = types.raw;
-          readOnly = true;
-          internal = true;
-          default = top.idr-lib.enabledValues peer.config.inbound;
-          description = "Enabled port grants for this peer.";
         };
         options.module = mkOption {
           type = types.deferredModule;
@@ -512,6 +471,11 @@ in {
               peers that read the value.
             '';
           };
+          share = mkOption {
+            type = types.bool;
+            default = false;
+            description = "Whether the shared value also carries the file's content, which is JSON, as `content`. An instance with another declaration, and a peer that reads the value, can then follow the stored one.";
+          };
           lease = mkOption {
             type = types.nullOr sharedName;
             default = null;
@@ -536,17 +500,6 @@ in {
       '';
     };
 
-    weight = mkOption {
-      type = types.ints.between 1 10000;
-      default = 1;
-      example = 4;
-      description = ''
-        This instance's capacity relative to the service's other instances,
-        for peers that balance load among them. Mesh DNS uses it to choose
-        the first address in an answer. Set it per machine.
-      '';
-    };
-
     ipv4Placeholder = mkOption {
       type = types.bool;
       default = false;
@@ -565,25 +518,6 @@ in {
         Further units of the service, as `systemd.services.<name>`, that run in
         its workload: with its network, DNS view and shared values.
       '';
-    };
-
-    firewall = {
-      input = mkOption {
-        type = types.lines;
-        default = "";
-        example = ''
-          tcp dport 9100 accept
-        '';
-        description = "nftables rules for new mesh connections and every UDP datagram in flows initiated by a peer, before checking the peer's `inbound` ports. What no rule decides and no peer's `inbound` allows is rejected.";
-      };
-      output = mkOption {
-        type = types.lines;
-        default = "";
-        example = ''
-          tcp dport 25 reject
-        '';
-        description = "nftables rules for what this workload sends over the mesh, which is allowed unless a rule decides otherwise.";
-      };
     };
   };
   config = lib.mkIf cfg.enable (lib.mkMerge [

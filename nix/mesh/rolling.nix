@@ -15,16 +15,31 @@
   synchronous = lib.filterAttrs (_: service: service.rolling.wait == null) active;
   deferred = lib.filterAttrs (_: service: service.rolling.wait != null) enabled;
   verified = lib.filterAttrs (_: service: service.rolling.wait != 0) active;
-  required = lib.filterAttrs (_: peer: peer.dependency);
+  required = lib.filterAttrs (_: peer: peer.dependency != false);
   declared = lib.filterAttrs (_: service: required service.peers != {} || required service.links != {}) meshServices;
   consumers = lib.filterAttrs (name: _: config.systemd.services.${name}.enable) declared;
   conditional = removeAttrs declared (lib.attrNames deferred);
-  order = import ./rolling-order.nix {inherit config lib pkgs deferred conditional;};
+  # Units ordered after one that the deployment does not wait for would hold
+  # it up all the same.
+  dependentsOf = name: service: let
+    own = lib.filterAttrs (unit: _: lib.hasPrefix "${name}-" unit) config.systemd.services;
+    units = lib.filterAttrs (_: unit: unit.enable) own;
+    item = key: {inherit key;};
+  in
+    lib.filter (unit: units ? ${unit}) (map (i: i.key) (builtins.genericClosure {
+      startSet = map item ([name] ++ map (unit: "${name}-${unit}") service.dependents);
+      operator = {key}: map item (lib.attrNames (lib.filterAttrs (_: unit: lib.elem "${key}.service" unit.after) units));
+    }));
+  order = import ./rolling-order.nix {
+    inherit config lib pkgs deferred conditional;
+    dependents = lib.concatLists (lib.mapAttrsToList dependentsOf declared);
+  };
   handoff = config.idr.network.enable && lib.any (name: deferred ? ${name}) config.idr.network.publishedUnits;
   verification = pkgs.writeText "idr-mesh-verification.json" (builtins.toJSON (lib.mapAttrs (name: service: {
     inherit (service) ipv6Prefix id;
     verify = verified ? ${name};
-    dependencies = lib.attrNames (required service.peers);
+    dependencies = lib.mapAttrs (_: peer: peer.dependency == "any") (required service.peers);
+    dependents = dependentsOf name service;
     links = lib.mapAttrs' (_: link:
       lib.nameValuePair link.workload meshServices.${link.workload}.healthChecked)
     (required service.links);
@@ -86,13 +101,21 @@
   # All commands in the stable drain unit use the active /etc entry point.
   # A package-only deploy must not independently restart its stop hook.
   turn = "${setupExe} turn";
+  # A private mount namespace would hide the running units' credentials,
+  # which identify their generations.
+  observer = settings:
+    hardening.hostMounts ({
+        Type = "oneshot";
+        CapabilityBoundingSet = "CAP_DAC_READ_SEARCH";
+        RestrictAddressFamilies = ["AF_UNIX"];
+        RestrictNamespaces = true;
+        SystemCallFilter = hardening.systemCallFilter;
+      }
+      // settings);
   template = description: command: {
     inherit description;
     enableDefaultPath = false;
-    serviceConfig = {
-      Type = "oneshot";
-      ExecStart = "${turn} ${command} %i";
-    };
+    serviceConfig = observer {ExecStart = "${turn} ${command} %i";};
   };
   profiles = lib.mapAttrs configFor enabled;
 in {
@@ -199,16 +222,7 @@ in {
         idr-mesh-roll-retry = lib.mkIf (deferred != {}) {
           description = "Apply pending mesh service definitions";
           after = ["idr-mesh-verify.service"];
-          # A private mount namespace would hide the running units'
-          # credentials, which identify their generations.
-          serviceConfig = hardening.hostMounts {
-            Type = "oneshot";
-            ExecStart = "${turn} retry";
-            CapabilityBoundingSet = "CAP_DAC_READ_SEARCH";
-            RestrictAddressFamilies = ["AF_UNIX"];
-            RestrictNamespaces = true;
-            SystemCallFilter = hardening.systemCallFilter;
-          };
+          serviceConfig = observer {ExecStart = "${turn} retry";};
         };
         idr-mesh-verify = lib.mkIf (enabled != {}) {
           description = "Coordinate mesh restarts and verify readiness after deployment";
@@ -228,8 +242,7 @@ in {
             if deferred == {}
             then "/run/idr-mesh-roll/verify.json"
             else "/run/nixos/switch-to-configuration.lock";
-          serviceConfig = {
-            Type = "oneshot";
+          serviceConfig = observer {
             ExecStart = "${turn} verify ${toString timeout}";
             # A fast exit can be followed by a long startup governed by
             # the workload's own TimeoutStartSec.

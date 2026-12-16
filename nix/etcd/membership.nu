@@ -26,6 +26,10 @@ def roster [cfg: record, path: path] {
   $saved
 }
 
+# The mesh can lose its copy of the founding tickets. All members, including
+# later learners, keep the same first quorum beside their own Raft log.
+def formation [] { $env.ETCD_DATA_DIR | path join idr-formation.json }
+
 # Only root writes proposals. Keep a ticket outside etcd's own data, so
 # even the original name on a new disk cannot start another cluster.
 def "main enroll" [parameters: path] {
@@ -40,31 +44,50 @@ def "main enroll" [parameters: path] {
     save-state $cfg.identity {version: 1, name: $name, ticket: (random uuid), joined: false}
   }
   let local = versioned $cfg.identity
-  if $local.name != $name or ($local.joined and not (initialized)) {
+  let returning = initialized
+  if $local.name != $name or ($local.joined and not $returning) {
     error make {msg: "The etcd member lost its WAL or its mesh name. Restore the original state or retire it."}
   }
+  let kept = if (formation | path exists) { (roster $cfg (formation)).value }
+  let founders = $kept.members? | default []
   let file = $"($cfg.enrollment).json"
   let path = $cfg.directory | path join values $cfg.id $file
   loop {
     let saved = if ($path | path exists) { roster $cfg $path } else { {revision: null, value: {members: []}} }
-    let members = $saved.value.members
+    let observed = $saved.value.members
+    if ($founders | is-not-empty) and ($observed | length) >= $cfg.cluster.count and ($observed | first $cfg.cluster.count) != $founders {
+      error make {msg: "The mesh announces a different founding quorum for this etcd cluster."}
+    }
+    # New applicants may already be waiting. They must join as learners.
+    let members = if ($founders | is-empty) {
+      $observed
+    } else {
+      let reserved = $founders | get name
+      for m in ($observed | where {|m| $m.name in $reserved }) {
+        if $m not-in $founders { error make {msg: "Conflicting etcd founding ticket."} }
+      }
+      $founders | append ($observed | where {|m| $m.name not-in $reserved })
+    }
     let assigned = $members | where name == $name
     if ($assigned | is-not-empty) {
       if $assigned.0.ticket != $local.ticket {
         error make {msg: "This mesh name is reserved for a different etcd data directory."}
       }
-      return
-    } else if not $local.joined and not (initialized) {
-      let next = $members | append {name: $name, ticket: $local.ticket}
-      let draft = mktemp --tmpdir-path /var/lib/idr-mesh/drafts "etcd-XXXXXX"
-      try {
-        {replaces: $saved.revision, value: {version: 1, cluster: $cfg.cluster, members: $next}}
-          | to json | ^install -m 0640 -g idr-mesh /dev/stdin $draft
-        mv --force $draft ($cfg.directory | path join proposals $file)
-      } catch {|err|
-        rm --force $draft
-        error make {msg: $err.msg}
-      }
+      if $members == $observed { return }
+    }
+    let next = if ($assigned | is-empty) { $members | append {name: $name, ticket: $local.ticket} } else { $members }
+    # A voter upgrading without a local founding record still has a WAL.
+    # Its presence rules out first bootstrap even if the shared list is lost.
+    let existing = ($saved.value.existing? | default false) or ($kept.existing? | default false) or ($returning and ($observed | length) < $cfg.cluster.count and ($founders | is-empty))
+    let value = {version: 1, cluster: $cfg.cluster, members: $next, existing: $existing}
+    let draft = mktemp --tmpdir-path /var/lib/idr-mesh/drafts "etcd-XXXXXX"
+    try {
+      {replaces: $saved.revision, value: $value}
+        | to json | ^install -m 0640 -g idr-mesh /dev/stdin $draft
+      mv --force $draft ($cfg.directory | path join proposals $file)
+    } catch {|err|
+      rm --force $draft
+      error make {msg: $err.msg}
     }
     sleep 1sec
   }
@@ -211,13 +234,17 @@ def "main run" [parameters: path, etcd: path] {
   let cfg = open $parameters
   let name = (versioned /run/idr-mesh/host/instance.json).state
   let path = $"/run/idr-mesh/shared/($cfg.id)/($cfg.enrollment).json"
-  mut members = (roster $cfg $path).value.members
-  if ($members | length) < $cfg.cluster.count { report-wait }
-  while ($members | length) < $cfg.cluster.count {
+  mut group = (roster $cfg $path).value
+  if ($group.members | length) < $cfg.cluster.count and not ($group.existing? | default false) { report-wait }
+  while ($group.members | length) < $cfg.cluster.count and not ($group.existing? | default false) {
     sleep 1sec
-    $members = (roster $cfg $path).value.members
+    $group = (roster $cfg $path).value
   }
-  let initial = $members | first $cfg.cluster.count | get name
+  let founders = if ($group.existing? | default false) { [] } else { $group.members | first $cfg.cluster.count }
+  if not (formation | path exists) {
+    save-state (formation) {version: 1, value: ($group | update members $founders)}
+  }
+  let initial = $founders | each {|m| $m.name }
   $env.ETCD_NAME = $name
   $env.ETCD_INITIAL_ADVERTISE_PEER_URLS = peer $cfg $name
   $env.ETCD_ADVERTISE_CLIENT_URLS = $"($cfg.clientScheme)://($name).($cfg.id).mesh:($cfg.clientPort)"

@@ -181,6 +181,8 @@ top: {lib, ...}: {
             assert address() != old
             alpha.wait_until_succeeds(ctl("alpha", "put key second"), timeout=60)
             alpha.wait_until_succeeds(ctl("beta", "get key --print-value-only") + " | grep -x second", timeout=60)
+            # DNS can change while the old invocation is still serving.
+            beta.wait_until_succeeds(f"test $({invocation}) != {before['beta'].strip()}", timeout=60)
             beta.wait_for_unit("store.service")
             assert [name for name, machine in members.items() if machine.succeed(invocation) != before[name]] == ["beta"]
             wait_registered(beta, "auto")
@@ -204,7 +206,10 @@ top: {lib, ...}: {
                 assert alpha.succeed(automatic("get sample --print-value-only", identity(machine, unit))).strip() == "first"
             alpha.succeed(automatic("put sample kept"))
 
-        with subtest("both clusters recover after a full outage"):
+        with subtest("both clusters recover after losing the mesh roster and stopping all members"):
+            assert alpha.succeed(f"{admin}del {scope}${automaticId}/shared/etcd-members").strip() == "1"
+            for machine, unit in group:
+                machine.wait_until_succeeds(f"test ! -e {registry.replace('/auto/', f'/{unit}/')}", timeout=60)
             for machine, unit in group:
                 machine.succeed(f"systemctl stop --no-block {unit}")
             for machine in members.values():
@@ -217,13 +222,14 @@ top: {lib, ...}: {
             for machine, unit in group:
                 machine.wait_until_succeeds(f"test $(systemctl show {unit} -P ActiveState) = inactive", timeout=100)
             gamma.succeed("systemctl start --no-block extra")
-            gamma.wait_until_succeeds(f"jq -e '.value.members | length == 6' {registry.replace('/auto/', '/extra/')}", timeout=60)
+            gamma.wait_until_succeeds(f"jq -e '.value.members | length == 1' {registry.replace('/auto/', '/extra/')}", timeout=60)
             waiting(gamma, "extra")
             gamma.fail("test -d /srv/extra/data/member")
             gamma.succeed("systemctl stop extra")
             for machine, unit in group:
                 machine.succeed(f"systemctl start --no-block {unit}")
             assert voting(group) == expanded
+            alpha.wait_until_succeeds(f"jq -e '.value.members | length == 6' {registry}", timeout=60)
             assert alpha.succeed(automatic("get sample --print-value-only")).strip() == "kept"
             for machine in members.values():
                 machine.fail("journalctl -b -u auto -u extra -o cat | grep -E 'too many learner members|ignored streaming request.*ID mismatch'")

@@ -23,6 +23,7 @@ import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.Rolling.Deploy qualified as Deploy
 import IDR.Mesh.Rolling.Turn qualified as Turn
 import IDR.Mesh.Rolling.Verify qualified as Verify
+import IDR.Mesh.UnitState (shuttingDown)
 import Options.Applicative hiding (action)
 import System.Directory (doesFileExist)
 import System.Environment (getEnv, lookupEnv)
@@ -123,13 +124,6 @@ pending ns = do
     [n : name : k : state : _] | name == unitName ns, k `elem` ["stop", "restart", "try-restart"], state == "waiting", Just j <- readMaybe n -> pure (Just (Job j (T.pack k)))
     _ -> pure Nothing
 
--- Normal system shutdown cannot wait for an etcd service being stopped in
--- the same transaction. systemd's regular graceful application stop applies.
-shuttingDown :: IO Bool
-shuttingDown = do
-  (_, out, _) <- ctl ["is-system-running"]
-  pure (words out == ["stopping"])
-
 data Result = Result
   { operation :: Text,
     invocation :: Text,
@@ -222,6 +216,8 @@ superseded ns r = do
 
 drain :: NS.Workload -> IO ()
 drain ns = do
+  -- Normal system shutdown cannot wait for an etcd service being stopped in
+  -- the same transaction. systemd's regular graceful application stop applies.
   stop <- shuttingDown
   unless stop $ do
     asked <- pending ns

@@ -9,6 +9,7 @@
 # marked fresh, and when it changes, as when it was lost. The workload's units
 # ask with the declaration's `check` whether the service follows theirs.
 {
+  hardening,
   meshServices,
   identity,
   shared,
@@ -24,6 +25,19 @@
   systemctl = lib.getExe' config.systemd.package "systemctl";
   exe = lib.getExe (pkgs.callPackage ./declaration {});
   declaring = lib.filterAttrs (_: service: service.declarations != {}) meshServices;
+  records = "/var/lib/idr-mesh-declarations";
+  # A declaration can read a secret kept by another user on the machine.
+  # Keep those paths visible but limit writes to the instance's records.
+  recorder = hardening.local {
+    Type = "oneshot";
+    DynamicUser = false;
+    CapabilityBoundingSet = ["CAP_DAC_READ_SEARCH"];
+    ProtectHome = "read-only";
+    PrivateTmp = false;
+    PrivateDevices = false;
+    TemporaryFileSystem = [];
+    ReadWritePaths = ["${records}/%i" (given "%i")];
+  };
   secretTargets = service: lib.unique (lib.concatMap (declared: map (secret: secret.restartTarget) declared.secrets) (lib.attrValues service.declarations));
   settings = name: service:
     pkgs.writeText "idr-mesh-declarations-${name}.json" (builtins.toJSON {
@@ -35,7 +49,8 @@
           name = declaration;
           file = "${declared.file}";
           secrets = map (secret: toString secret.path) declared.secrets;
-          record = "/var/lib/idr-mesh-declarations/${name}/${identity service}/${declaration}.json";
+          inherit (declared) share;
+          record = "${records}/${name}/${identity service}/${declaration}.json";
           own = "${given name}/${declaration}.json";
           current = value name service declaration;
           proposal = "${shared name service}/proposals/${declaration}.json";
@@ -44,7 +59,15 @@
     });
 in {
   config = lib.mkIf (cfg.enable && declaring != {}) {
-    systemd.tmpfiles.rules = ["d /var/lib/idr-mesh-declarations 0700 root root -"];
+    systemd.tmpfiles.rules =
+      [
+        "d ${records} 0700 root root -"
+        "d /run/idr-mesh-declarations 0710 root idr-mesh -"
+      ]
+      ++ lib.concatMap (name: [
+        "d ${records}/${name} 0700 root root -"
+        "d ${given name} 0755 root root -"
+      ]) (lib.attrNames declaring);
     environment.etc = lib.mapAttrs' (name: service: lib.nameValuePair "idr-mesh/declarations/${name}.json" {source = settings name service;}) declaring;
     # A changed secret is a new declaration.
     idr.secrets-restarts = lib.concatLists (lib.mapAttrsToList (name: service:
@@ -62,19 +85,16 @@ in {
             wants = secretTargets service;
             after = secretTargets service;
             restartTriggers = [(settings name service)];
-            serviceConfig = {
-              Type = "oneshot";
-              RemainAfterExit = true;
-              ExecStartPre = [
-                "${pkgs.coreutils}/bin/install --directory --group=idr-mesh --mode=0710 /run/idr-mesh-declarations"
-                "${pkgs.coreutils}/bin/install --directory --mode=0755 ${given name}"
-              ];
-              ExecStart = [
-                "${exe} record /etc/idr-mesh/declarations/${name}.json"
-                # A start would join a run that has read the previous settings.
-                "${systemctl} --no-block restart idr-mesh-declare@${name}.service"
-              ];
-            };
+            serviceConfig =
+              recorder
+              // {
+                RemainAfterExit = true;
+                ExecStart = [
+                  "${exe} record /etc/idr-mesh/declarations/${name}.json"
+                  # A start would join a run that has read the previous settings.
+                  "${systemctl} --no-block restart idr-mesh-declare@${name}.service"
+                ];
+              };
           };
         }
         # The workload's units start once the machine has recorded its
@@ -100,8 +120,9 @@ in {
           description = "Look at the changed stored declarations of %i";
           after = ["idr-mesh-declare@%i.service"];
           unitConfig.StartLimitIntervalSec = 0;
-          serviceConfig = {
+          serviceConfig = hardening.local {
             Type = "oneshot";
+            DynamicUser = false;
             ExecStart = "${systemctl} --no-block start idr-mesh-declare@%i.service";
           };
         };
@@ -112,18 +133,21 @@ in {
           wants = ["idr-mesh-netd.socket"];
           after = ["idr-mesh-netd.socket" "%i.service"];
           unitConfig.StartLimitIntervalSec = 0;
-          serviceConfig = {
-            Type = "oneshot";
-            ExecStartPre = "/etc/idr-mesh/bin/idr-mesh ctl ensure %i";
-            ExecStart = "${exe} note /etc/idr-mesh/declarations/%i.json";
-            # A restart ends a run that goes on, which is no failure: a
-            # deployment that ends before the next run would report it.
-            SuccessExitStatus = "SIGTERM";
-            # While etcd does not take a proposal.
-            Restart = "on-failure";
-            RestartSec = "30s";
-            TimeoutStartSec = "5min";
-          };
+          serviceConfig =
+            recorder
+            // {
+              # The proposal is renamed from drafts on the same mount.
+              ReadWritePaths = recorder.ReadWritePaths ++ ["/var/lib/idr-mesh"];
+              ExecStartPre = "/etc/idr-mesh/bin/idr-mesh ctl ensure %i";
+              ExecStart = "${exe} note /etc/idr-mesh/declarations/%i.json";
+              # A restart ends a run that goes on, which is no failure: a
+              # deployment that ends before the next run would report it.
+              SuccessExitStatus = "SIGTERM";
+              # While etcd does not take a proposal.
+              Restart = "on-failure";
+              RestartSec = "30s";
+              TimeoutStartSec = "5min";
+            };
         };
       };
     systemd.paths = lib.mapAttrs' (name: service:

@@ -181,8 +181,8 @@ in {
               }
             }
             ${lib.optionalString (config.idr.mesh.enable or false) ''
-              for settings in (glob /etc/idr-mesh/settings/*.json) {
-                let name = ($settings | path parse | get stem)
+              # Attached namespaces take their settings from a template.
+              for name in ((glob /etc/idr-mesh/settings/*.json | path parse | get stem) ++ (glob /run/idr-mesh-netns/idr-attached-* | path basename)) {
                 if ($"/run/idr-mesh-netns/($name)/namespace" | path exists) {
                   ^/etc/idr-mesh/bin/idr-mesh ctl migrate-transport $name
                 }

@@ -363,6 +363,10 @@ instance FromJSON Namespace where
       <*> o .: "protected"
       <*> o .:? "mainTablePrefixes" .!= []
 
+-- A namespace that another program owns and connects.
+bare :: FilePath -> Namespace
+bare path = Namespace path Nothing "::" Nothing M.empty [] [] [] Nothing "" [] [] []
+
 data Origin = Hardware String | Virtual Device String String deriving (Eq, Show)
 
 -- An ipvlan parent shares its mode. A passthrough macvlan needs

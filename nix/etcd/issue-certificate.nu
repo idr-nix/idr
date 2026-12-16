@@ -102,7 +102,6 @@ def main [
   authority: string    # the authority's certificate
   bundle: string       # published chain, or empty for a bare authority
   root: bool           # whether the first certificate is a root
-  key: string          # the authority's key
   group: string        # the group that reads the served key
   keep: int            # cross-certificates to keep
   days: int            # the certificate's validity
@@ -120,7 +119,7 @@ def main [
   ^chmod 0750 $served
   # Check the same key snapshot that will sign the leaf. A deployment
   # may replace the file while this run is in progress.
-  let signing = open --raw $key
+  let signing = open --raw ($env.CREDENTIALS_DIRECTORY | path join authority)
   let pub = $signing | ^openssl pkey -pubout -passin pass: | complete | must "read the authority key"
   if (^openssl x509 -in $authority -noout -pubkey | complete | must "read the authority") != $pub {
     error make {msg: "The signing key does not match the configured etcd authority."}

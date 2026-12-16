@@ -10,6 +10,7 @@ module IDR.Mesh.Etcd
     clusterId,
     Connector,
     prepare,
+    usage,
     withMeshEtcd,
     withSameCluster,
     Revision,
@@ -21,6 +22,10 @@ module IDR.Mesh.Etcd
     point,
     prefix,
     readSnapshot,
+    Index,
+    readIndex,
+    indexRevision,
+    indexValues,
     readPoint,
     readPrefix,
     transaction,
@@ -54,6 +59,8 @@ import Data.ByteString qualified as BS
 import Data.IORef (atomicWriteIORef, newIORef, readIORef)
 import Data.Int (Int64)
 import Data.List (uncons)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe, isNothing, listToMaybe)
 import Data.Monoid (Endo (..))
 import Data.ProtoLens.Labels ()
@@ -62,9 +69,12 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as T
+import GHC.Clock (getMonotonicTimeNSec)
+import IDR.Mesh.Common (trySync)
 import IDR.Mesh.Duration (bootMicros)
 import IDR.Mesh.Etcd.Connection
 import IDR.Mesh.Etcd.Types
+import IDR.Mesh.Etcd.Usage (Usage (..), count)
 import Network.GRPC.Client qualified as G
 import Network.GRPC.Common.Protobuf
 import Proto.API.Etcd qualified as P
@@ -193,14 +203,19 @@ prefix = requestRange . Prefix
 -- | Read every batch at the MVCC revision of the first transaction.
 readSnapshot :: Client -> Reads a -> IO (Revision, a)
 readSnapshot client (Reads requests consume) = do
-  (revision, replies) <- readBatch Nothing (appEndo requests [])
+  let wanted = appEndo requests []
+  (revision, results) <- rangesAt client Nothing [(r, 0) | r <- wanted]
+  replies <- zipWithM (decodeRange revision) wanted results
   case runStateT consume replies of
     Just (value, []) -> pure (revision, value)
     _ -> fail "Wrong number of etcd snapshot replies"
+
+rangesAt :: Client -> Maybe Revision -> [(Range, Int64)] -> IO (Revision, [P.RangeResponse])
+rangesAt client = readBatch
   where
     readBatch pinned rest = do
       let (batch, remaining) = splitAt 128 rest
-          readOp range = defMessage & #requestRange .~ rangeRequest pinned range
+          readOp (range, since) = defMessage & #requestRange .~ (rangeRequest pinned range & #minModRevision .~ since)
       (current, response) <- txn client [] (map readOp batch)
       let revision = fromMaybe current pinned
           rangeOf op =
@@ -208,12 +223,74 @@ readSnapshot client (Reads requests consume) = do
       unless (response ^. #succeeded && current >= revision) $
         fail "Incomplete etcd snapshot"
       ranges <- mapM rangeOf (response ^. #responses)
-      entries <- zipWithM (decodeRange revision) batch ranges
       if null remaining
-        then pure (revision, entries)
+        then pure (revision, ranges)
         else do
           (_, later) <- readBatch (Just revision) remaining
-          pure (revision, entries ++ later)
+          pure (revision, ranges ++ later)
+
+-- Include even unrecognised keys in the count. A replacement of a valid
+-- key with a non-UTF8 key must still expose the deletion.
+data Index a = Index ClusterId Revision (Map Text (Map ByteString (Maybe a)))
+
+indexRevision :: Index a -> Revision
+indexRevision (Index _ revision _) = revision
+
+indexValues :: Index a -> [a]
+indexValues (Index _ _ entries) = concatMap (catMaybes . Map.elems) entries
+
+readIndex :: Client -> [(Text, Entry -> Maybe a)] -> Maybe (Index a) -> IO (Index a)
+readIndex client wanted prior = do
+  started <- getMonotonicTimeNSec
+  -- A read that is cancelled counts neither as done nor as failed.
+  outcome <- trySync (readChanges client wanted prior)
+  finished <- getMonotonicTimeNSec
+  count (clientMeter client) $ \before ->
+    let timed = before {readMicros = readMicros before + fromIntegral ((finished - started) `div` 1000)}
+     in case outcome of
+          Left _ -> timed {failedReads = failedReads timed + 1}
+          Right (_, whole, records)
+            | whole -> received {fullReads = fullReads timed + 1}
+            | otherwise -> received {incrementalReads = incrementalReads timed + 1}
+            where
+              received = timed {readRecords = readRecords timed + records}
+  either throwIO (\(index, _, _) -> pure index) outcome
+
+-- The index, whether any prefix was read whole, and how many records etcd sent.
+--
+-- etcd reports the full prefix count even with min_mod_revision. Overlaying
+-- all surviving writes since the last read gives a superset of the live
+-- keys. Equal size proves equality. On deletion re-read just that prefix
+-- at the same revision, never a mix of revisions from the different watches.
+readChanges :: Client -> [(Text, Entry -> Maybe a)] -> Maybe (Index a) -> IO (Index a, Bool, Int)
+readChanges client wanted prior = do
+  let previous = case prior of
+        Just (Index cluster rev entries) | cluster == clusterId client -> Just (rev, entries)
+        _ -> Nothing
+  since <- maybe (pure 0) (fmap revisionNumber . nextRevision . fst) previous
+  let old = maybe Map.empty snd previous
+      request name = (Prefix name, if Map.member name old then since else 0)
+  (revision, replies) <- rangesAt client Nothing (map (request . fst) wanted)
+  when (any ((> revision) . fst) previous) $ fail "etcd revision went back behind the index"
+  let merge cache (name, decode) reply = do
+        changed <- decodeEntries revision (Prefix name) reply
+        let kept = Map.findWithDefault Map.empty name cache
+            updates = Map.fromList [(raw, value >>= decode) | (raw, value) <- changed]
+            combined = Map.union updates kept
+        pure $ if fromIntegral (Map.size combined) == reply ^. #count then Right (name, combined) else Left (name, decode)
+  first <- zipWithM (merge old) wanted replies
+  let missing = [r | Left r <- first]
+      sent = sum . map (\reply -> length (reply ^. #kvs))
+  (complete, again) <-
+    if null missing
+      then pure ([], 0)
+      else do
+        (_, full) <- rangesAt client (Just revision) [(Prefix name, 0) | (name, _) <- missing]
+        read' <- zipWithM (\r reply -> merge Map.empty r reply >>= either (const (fail "Incomplete etcd prefix")) pure) missing full
+        pure (read', sent full)
+  let index = Index (clusterId client) revision (Map.fromList (complete ++ [r | Right r <- first]))
+      whole = any (`Map.notMember` old) (map fst wanted) || not (null missing)
+  pure (index, whole, sent replies + again)
 
 -- Standalone reads use the unary Range RPC and its shorter command deadline.
 readPoint :: Client -> Text -> IO (Maybe Entry)
@@ -233,13 +310,18 @@ readRange client wanted = do
 
 decodeRange :: Revision -> Range -> P.RangeResponse -> IO [Entry]
 decodeRange revision wanted range = do
-  let entries = range ^. #kvs
-  when (range ^. #more || range ^. #count /= fromIntegral (length entries)) $
+  when (range ^. #count /= fromIntegral (length (range ^. #kvs))) $
     fail "Incomplete etcd range"
+  catMaybes . map snd <$> decodeEntries revision wanted range
+
+decodeEntries :: Revision -> Range -> P.RangeResponse -> IO [(ByteString, Maybe Entry)]
+decodeEntries revision wanted range = do
+  let entries = range ^. #kvs
+  when (range ^. #more) $ fail "Truncated etcd range"
   case (wanted, entries) of
     (Key _, _ : _ : _) -> fail "Multiple entries for one etcd key"
     _ -> pure ()
-  catMaybes <$> mapM entryOf entries
+  mapM entryOf entries
   where
     inRange raw = case wanted of
       Key k -> raw == T.encodeUtf8 k
@@ -249,7 +331,7 @@ decodeRange revision wanted range = do
       modified <- toRevision (kv ^. #modRevision)
       unless (inRange raw && modified <= revision) $ fail "Unexpected etcd snapshot entry"
       let entry key = Entry key (kv ^. #value) modified (leaseFromWire (kv ^. #lease))
-      pure (entry <$> decodeKey raw)
+      pure (raw, entry <$> decodeKey raw)
 
 -- etcd permits arbitrary bytes in keys. Once range membership is checked,
 -- a key outside UTF-8 cannot refer to any mesh record.

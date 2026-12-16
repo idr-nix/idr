@@ -3,6 +3,7 @@
 module IDR.Mesh.PublicKey
   ( PublicKey,
     parsePublicKey,
+    publicKeyFromBytes,
     publicKeyFromHex,
     publicKeyText,
     publicKeyBytes,
@@ -50,7 +51,11 @@ parsePublicKey t = PublicKey t <$> canonicalKeyBytes t
 publicKeyFromHex :: Text -> Either String PublicKey
 publicKeyFromHex t = do
   unless (lowerHex 64 t) (Left "Invalid retired mesh public key")
-  b <- checkedBytes (convertFromBase Base16 (T.encodeUtf8 t))
+  publicKeyFromBytes =<< convertFromBase Base16 (T.encodeUtf8 t)
+
+publicKeyFromBytes :: ByteString -> Either String PublicKey
+publicKeyFromBytes raw = do
+  b <- checkedBytes (Right raw)
   pure (PublicKey (T.decodeUtf8 (Base64.encode b)) b)
 
 instance FromJSON PublicKey where

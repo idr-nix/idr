@@ -5,6 +5,8 @@
 module IDR.Mesh.Inventory
   ( Inventory (..),
     Service (..),
+    Template (..),
+    lookupService,
     Availability (..),
     Limit (..),
     Singleton (..),
@@ -12,6 +14,7 @@ module IDR.Mesh.Inventory
     readInventory,
     cachedReader,
     resolveName,
+    activeService,
     generateName,
     settingsFile,
   )
@@ -30,6 +33,7 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as Text
 import GHC.Generics (Generic)
 import IDR.Common.State (Held (..), readHeld)
+import IDR.Mesh.Attachment qualified as A
 import IDR.Mesh.Common (atomicWriteWithMode, decodeJson, durableWrite, encodeState, readJson, readSaved)
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.PeerData (InstanceName, MeshPrefix, ServiceId, lowerHex)
@@ -52,6 +56,14 @@ instance FromJSON Limit where
     unless (n >= 0) (fail "Expected a non-negative replica count")
     pure (Count n)
 
+instance ToJSON Limit where
+  toJSON (Count n) = toJSON n
+  toJSON (Percentage n) = String (T.pack (show n) <> "%")
+
+instance ToJSON Availability where
+  toJSON (AtLeast value) = object ["minReady" .= value]
+  toJSON (AtMostUnavailable value) = object ["maxUnavailable" .= value]
+
 instance FromJSON Availability where
   parseJSON = withObject "restart budget" $ \o -> do
     limits <- (,) <$> o .:? "minReady" <*> o .:? "maxUnavailable"
@@ -62,10 +74,26 @@ instance FromJSON Availability where
 
 data Inventory = Inventory
   { services :: Map FilePath Service,
+    templates :: Map String Template,
     -- The first and the last port for WireGuard.
     transportPorts :: Maybe (Int, Int)
   }
-  deriving (Generic)
+
+data Template = Template {policy :: Service, pool :: Text, detailedMetrics :: Bool}
+
+instance FromJSON Template where
+  parseJSON value =
+    withObject
+      "mesh template"
+      ( \o ->
+          Template <$> parseJSON value <*> o .: "pool" <*> o .: "detailedMetrics"
+      )
+      value
+
+lookupService :: String -> Inventory -> Maybe Service
+lookupService name inventory = case A.slot name of
+  Nothing -> Map.lookup name (services inventory)
+  Just (_, t) -> policy <$> Map.lookup (A.templateName t) (templates inventory)
 
 -- A service, the prefix of the mesh it registers in, its declared peer
 -- services in that mesh, how many instances of each it uses at most, the
@@ -142,9 +170,11 @@ instance FromJSON Singleton where
     Singleton table <$> o .:? "readyFile" <*> o .:? "readyMaxAgeSeconds" <*> o .: "healthTimeoutSeconds" <*> o .: "units"
 
 instance FromJSON Inventory where
-  parseJSON value = do
-    inventory <- genericParseJSON defaultOptions value
-    either fail (const (pure inventory)) (traverse NS.parseService (Map.keys (services inventory)))
+  parseJSON = withObject "mesh inventory" $ \o -> do
+    inventory <- Inventory <$> o .: "services" <*> o .:? "templates" .!= Map.empty <*> o .:? "transportPorts"
+    _ <- either fail pure (traverse NS.parseService (Map.keys (services inventory)))
+    _ <- either fail pure (traverse A.parseTemplate (Map.keys (templates inventory)))
+    pure inventory
 
 inventoryFile :: FilePath
 inventoryFile = "/etc/idr-mesh/services.json"
@@ -167,7 +197,7 @@ cachedReader = do
 
 -- A workload's ID and declared peers, with the paths of their PSKs.
 settingsFile :: String -> FilePath
-settingsFile name = "/etc/idr-mesh/settings" </> name <.> "json"
+settingsFile name = "/etc/idr-mesh/settings" </> A.profile name <.> "json"
 
 -- The namespace unit runs as root after the data mount. Its copy under
 -- /run lets the unprivileged agent read the name without access to the disk.
@@ -188,6 +218,15 @@ generateName ns path = do
       durableWrite (Just 0o600) path (encodeState 1 n)
       pure n
   atomicWriteWithMode 0o644 (nameFile (NS.serviceName ns)) (encodeState 1 label)
+
+activeService :: String -> Service -> IO (Maybe Service)
+activeService unit service@Service {id = serviceId}
+  | Just _ <- A.slot unit = do
+      active <- A.current unit
+      pure $ case active of
+        Just e | A.service e == serviceId && A.mesh e == ipv6Prefix service -> Just service {instanceName = A.label e}
+        _ -> Nothing
+  | otherwise = Just <$> resolveName unit service
 
 resolveName :: String -> Service -> IO Service
 resolveName unit service

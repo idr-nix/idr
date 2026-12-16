@@ -100,9 +100,11 @@ in {
           ];
           ExecReload = "${lib.getExe' pkgs.coreutils "kill"} -HUP $MAINPID";
           # A stopped agent holds no registration, however it stopped.
-          ExecStopPost = "${lib.getExe' pkgs.coreutils "rm"} -rf /run/idr-mesh-agent/registered";
+          ExecStopPost = "-${lib.getExe pkgs.findutils} /run/idr-mesh-agent/registered -mindepth 1 -delete";
           Restart = "always";
           RestartSec = "5s";
+          # Every workload and attachment holds two connections to etcd.
+          LimitNOFILE = 16384;
           PrivateUsers = true;
           SupplementaryGroups = ["idr-mesh" "idr-underlay"] ++ meshEtcd.groups;
           StateDirectory = state;

@@ -103,7 +103,7 @@ top: {lib, ...}: {
                   beta.config.idr.mesh = {
                     enable = true;
                     etcd.main.access = {
-                      inherit (grant) user;
+                      inherit (grant) user ipv6Prefix;
                       password = config.idr.secrets.application-password;
                       signed = {inherit grant authority;};
                     };

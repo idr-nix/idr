@@ -3,7 +3,7 @@
 
 -- The agent's view of etcd. `withEtcd` opens one authenticated connection and
 -- every operation inside it uses that connection, so no code passes a client
--- around. `keepAlive` and `watch` take effect actions; the threads they need
+-- around. `keepAlive` takes an effect action. The threads it needs
 -- stay inside this module.
 module IDR.Mesh.Etcd.Effect
   ( Etcd,
@@ -11,12 +11,12 @@ module IDR.Mesh.Etcd.Effect
     sameCluster,
     clusterId,
     readSnapshot,
+    readIndex,
     transaction,
     grant,
     revoke,
     revokeLease,
     keepAlive,
-    watch,
   )
 where
 
@@ -55,6 +55,9 @@ clusterId = E.clusterId <$> client
 readSnapshot :: (Etcd :> es) => E.Reads a -> Eff es (E.Revision, a)
 readSnapshot query = client >>= \c -> unsafeEff_ (E.readSnapshot c query)
 
+readIndex :: (Etcd :> es) => [(Text, E.Entry -> Maybe a)] -> Maybe (E.Index a) -> Eff es (E.Index a)
+readIndex requests previous = client >>= \c -> unsafeEff_ (E.readIndex c requests previous)
+
 -- A failed comparison has no write revision.
 transaction :: (Etcd :> es) => [E.Compare] -> [E.Change] -> Eff es (Maybe E.Revision)
 transaction compares changes = client >>= \c -> unsafeEff_ (E.transaction c compares changes)
@@ -74,20 +77,6 @@ keepAlive :: (Etcd :> es, IOE :> es) => E.Lease -> (IO Integer -> Eff es ()) -> 
 keepAlive lease action = do
   c <- client
   withEffToIO concurrently $ \unlift -> E.keepAlive c lease (void . unlift . action)
-
--- Calls the handler with each batch of changed keys, after the checkpoint
--- revision, on the connection the watch currently uses.
-watch ::
-  (Etcd :> es, IOE :> es) =>
-  Eff es E.Revision ->
-  [Text] ->
-  ([(Text, E.Revision)] -> Eff es ()) ->
-  Eff es a
-watch checkpoint prefixes handle = do
-  c <- client
-  withEffToIO concurrently $ \unlift ->
-    E.watch c (unlift checkpoint) prefixes $ \current events ->
-      unlift (localStaticRep (const (Etcd current)) (handle events))
 
 client :: (Etcd :> es) => Eff es E.Client
 client = (\(Etcd c) -> c) <$> getStaticRep

@@ -5,6 +5,7 @@ module IDR.Mesh.Foreign where
 open import Agda.Builtin.Bool using (Bool)
 open import Agda.Builtin.List using (List)
 open import Agda.Builtin.Maybe using (Maybe)
+import IDR.Mesh.Adoption as Adoption
 import IDR.Mesh.Agreement as Agreement
 import IDR.Mesh.Retention as Retention
 import IDR.Mesh.Availability as Availability
@@ -24,3 +25,17 @@ reconcile = Retention.reconcile
 agreed : {K H : Set} → (K → K → Bool) → (H → H → Bool) → K → H → List H → K → H → List H → Maybe H
 agreed before same kx wx ux ky wy uy = Agreement.agreed before same kx (Agreement.advert wx ux) ky (Agreement.advert wy uy)
 {-# COMPILE GHC agreed as agreed #-}
+
+-- An attachment's trust is its current certificates and those that all its
+-- processes have.
+commonAfter : {A : Set} → (A → A → Bool) → List A → List A → List A → List A
+commonAfter same current common next = Adoption.common (Adoption.publish same next (Adoption.state current common))
+{-# COMPILE GHC commonAfter as commonAfter #-}
+
+continues : {A : Set} → (A → A → Bool) → List A → List A → List A → Bool
+continues same current common next = Adoption.continues same next (Adoption.state current common)
+{-# COMPILE GHC continues as continues #-}
+
+adopted : {A : Set} → (A → A → Bool) → List A → List A → Bool
+adopted same current common = Adoption.adopted same (Adoption.state current common)
+{-# COMPILE GHC adopted as adopted #-}

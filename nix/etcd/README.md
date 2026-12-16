@@ -16,7 +16,8 @@ even while it waits for quorum. Check
 `etcdctl endpoint health` before you rely on it. Mesh clients only reach
 members that are ready. If you override `settings.listen-metrics-urls`,
 include an HTTP listener on `127.0.0.1`. Without it, a start waits for
-quorum and host members restart without turns.
+quorum, host members restart without turns, and a
+[telemetry collector](../telemetry/README.md) gets no metrics of the member.
 
 ### Single member
 
@@ -296,7 +297,11 @@ authorities a member signs back to locally (default 4).
 On a machine with a [telemetry collector](../telemetry/README.md), members that
 issue their certificates and proxies with `caBundle` or `caCert` write metrics. They and the
 journal of the host helpers make up the source `idr-etcd`. Each member's
-journal belongs to its modular service, here `store`.
+journal and [etcd's own metrics](https://etcd.io/docs/v3.7/metrics/) belong to
+its modular service, here `store`, also for [mesh members](#mesh-members). Its
+alert group `idr-etcd-member` reports a member that is down or without a
+leader, frequent leader changes, sustained disk latency, individual log
+writes that stall, a high rate of logins and a database near its quota.
 
 NixOS 26.11 moves the default etcd package from 3.6 to 3.7. For an existing
 cluster, verify that every member runs at least 3.6.11, take a snapshot, then
@@ -380,8 +385,9 @@ system.services.app-store = {
 };
 ```
 
-Keep `initialMembers`, the token, peer URLs and the mesh's shared value
-`etcd-members` for the life of the cluster. Instances generate persistent
+Keep `initialMembers`, the token and peer URLs for the life of the cluster.
+Each member keeps the founding tickets with its data so it can restore the
+mesh's `etcd-members` value after losing mesh state. Instances generate persistent
 names. Clients can use `http://aaaaaaaaaaaa.mesh:2379` to reach a ready
 member. With automatic membership, the members reach one another on both
 the peer and client ports. Without etcd authentication every service with
@@ -549,16 +555,23 @@ deployment for changes to an enrolled machine's workloads.
 
 A user's `password` can also be a
 [secret source](../secrets/README.md#secrets-in-module-options), such as a
-SOPS key in another machine's password file. Set `rotate = null` for generated
-etcd passwords, including mesh logins. Each user has only one password.
-To replace an application's password without interrupting service, move
-its clients to a second account before retiring the first.
+SOPS key in another machine's password file. For clients that can use a
+second login, set `overlap.name` on the user. That login has the same
+roles and keeps the previous password for `overlap.retainFor` seconds.
+The [mesh](../../docs/mesh-operations.md#rotate-a-mesh-agents-etcd-password)
+sets this up for SOPS passwords. Set `rotate = null` on a generated
+password for a client with only one login.
 
-A new `rootPassword` changes the root password: the controller logs in with the
-one that last worked, which it remembers until the machine reboots. After a
-reboot straight into a new root password, set it once with
-`etcdctl user passwd root`. Enable RBAC before allowing application clients to
-connect.
+Enable RBAC before allowing application clients to connect. To rotate
+`rootPassword`, change its value and deploy once. As soon as etcd accepts
+the change, the old password stops working.
+
+For a secret that you keep in SOPS yourself, the controller's machine
+[keeps the previous value for a day](../secrets/README.md#keep-the-previous-value-during-rotation)
+after the change, even across a reboot. Keep the same secret name and rotate
+on a machine that already has the old value. For a password in a file that
+IDR does not manage, rotate on the running machine while the controller
+still remembers the password it last used.
 
 A permission's `target` can be an exact key, a string with `prefix = true`, or
 `{ from = "/first"; to = "/last"; }` for an inclusive start and exclusive end.

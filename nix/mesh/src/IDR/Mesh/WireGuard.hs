@@ -1,4 +1,3 @@
-{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 module IDR.Mesh.WireGuard
@@ -14,14 +13,15 @@ module IDR.Mesh.WireGuard
   )
 where
 
-import Control.Monad (forM_, guard, mfilter, unless)
-import Data.Char (isDigit)
-import Data.IP (IP (IPv6), fromIPv6)
+import Control.Monad (forM_, guard, mfilter)
+import Data.ByteString.Base64 qualified as Base64
+import Data.IP (IP (IPv6), IPv6, fromIPv6)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
-import IDR.Mesh.IP (parseIP)
+import Data.Text.Encoding qualified as T
+import IDR.Mesh.Device qualified as D
 import IDR.Mesh.Identity
   ( InstanceId,
     MeshPrefix,
@@ -33,10 +33,9 @@ import IDR.Mesh.Identity
   )
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.PSK.Secret (Secret, parseSecret)
-import IDR.Mesh.PublicKey (PublicKey, parsePublicKey, publicKeyText)
+import IDR.Mesh.PublicKey (PublicKey, publicKeyFromBytes, publicKeyText)
 import Numeric (showHex)
 import System.Exit (ExitCode (..))
-import Text.Read (readMaybe)
 
 data Subnet = Subnet
   { subnetServiceId :: ServiceId,
@@ -45,9 +44,8 @@ data Subnet = Subnet
   }
   deriving (Eq, Show)
 
-meshSubnet :: MeshPrefix -> Text -> Maybe Subnet
-meshSubnet prefix address = do
-  IPv6 host <- parseIP (T.unpack address)
+meshSubnet :: MeshPrefix -> IPv6 -> Maybe Subnet
+meshSubnet prefix host = do
   let groups = map (T.justifyRight 4 '0' . T.pack . flip showHex "") (fromIPv6 host)
       suffix = drop 6 groups
   guard (T.intercalate ":" (take 3 groups) == meshPrefixText prefix)
@@ -55,9 +53,10 @@ meshSubnet prefix address = do
   ident <- either (const Nothing) Just $ parseInstanceId (T.concat suffix)
   pure $ Subnet service ident (T.intercalate ":" groups)
 
-serviceRoute :: MeshPrefix -> Text -> Maybe ServiceId
-serviceRoute prefix cidr = do
-  subnet <- T.stripSuffix "/96" cidr >>= meshSubnet prefix
+-- The service that a /96 route to this network is for.
+serviceRoute :: MeshPrefix -> IPv6 -> Maybe ServiceId
+serviceRoute prefix network = do
+  subnet <- meshSubnet prefix network
   guard (subnetInstanceId subnet == instanceIdFromWord32 0)
   pure (subnetServiceId subnet)
 
@@ -84,37 +83,20 @@ data Peer = Peer
     handshake :: Maybe Integer
   }
 
--- One `wg show dump`. Its first line also holds the private key, which is
--- not kept.
 readInterface :: NS.Workload -> MeshPrefix -> IO Interface
 readInterface ns prefix = do
-  output <- wireguard ns ["show", "idr-mesh", "dump"] ""
-  either fail pure (parseDump prefix (map (T.splitOn "\t") (T.lines output)))
-
-parseDump :: MeshPrefix -> [[Text]] -> Either String Interface
-parseDump prefix = \case
-  [_, key, port, _] : rows -> do
-    own <- parsePublicKey key
-    listening <- maybe (Left "Invalid WireGuard listen port") Right (readMaybe (T.unpack port))
-    entries <- traverse peer rows
-    let table = Map.fromList entries
-    unless (Map.size table == length entries) $ Left "Duplicate peer in WireGuard output"
-    pure (Interface own listening table)
-  _ -> Left "Invalid WireGuard interface output"
+  device <- D.readDevice ns
+  either fail pure $ do
+    own <- publicKeyFromBytes (D.publicKey device)
+    Interface own (D.listenPort device) . Map.fromList <$> traverse peer (Map.toList (D.peers device))
   where
-    peer [key, psk, to, allowed, latest, _, _, _] = do
-      publicKey <- parsePublicKey key
-      secret <- if psk == "(none)" then pure Nothing else Just <$> parseSecret psk
-      at <- seconds latest
-      let instance' = T.stripSuffix "/128" allowed >>= meshSubnet prefix
-      pure (publicKey, Peer instance' secret (endpointHost to) (mfilter (> 0) (Just at)))
-    peer _ = Left "Invalid WireGuard peer output"
-    -- ADDRESS:PORT with brackets around IPv6, which can have a zone, or
-    -- (none).
-    endpointHost = parseIP . T.unpack . T.takeWhile (/= '%') . T.dropAround (`elem` ("[]" :: String)) . T.dropEnd 1 . T.dropWhileEnd (/= ':')
-    seconds value
-      | not (T.null value) && T.all isDigit value = Right (read (T.unpack value) :: Integer)
-      | otherwise = Left "Invalid WireGuard handshake time"
+    peer (key, p) = do
+      publicKey <- publicKeyFromBytes key
+      secret <- traverse (parseSecret . T.decodeUtf8 . Base64.encode) (D.presharedKey p)
+      let instance' = case D.allowedIPs p of
+            [(IPv6 host, 128)] -> meshSubnet prefix host
+            _ -> Nothing
+      pure (publicKey, Peer instance' secret (D.endpoint p) (mfilter (> 0) (Just (D.handshake p))))
 
 removePeers :: NS.Workload -> [PublicKey] -> IO ()
 removePeers _ [] = pure ()

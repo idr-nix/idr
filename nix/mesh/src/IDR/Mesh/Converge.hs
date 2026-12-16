@@ -18,10 +18,10 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Effectful
-import Effectful.Concurrent (Concurrent, forkIO, threadDelay)
-import Effectful.Concurrent.Async (async, cancel, mapConcurrently_, waitCatchSTM)
+import Effectful.Concurrent (Concurrent, threadDelay)
+import Effectful.Concurrent.Async (mapConcurrently_)
 import Effectful.Concurrent.STM (atomically, newTVarIO, registerDelay)
-import Effectful.Exception (finally, mask, onException, throwIO, trySync)
+import Effectful.Exception (finally, trySync)
 import Effectful.Reader.Static (Reader, ask, asks)
 import IDR.Mesh.Common (atomicWriteWithMode, readOptionalFile)
 import IDR.Mesh.Desired qualified as D
@@ -32,7 +32,7 @@ import IDR.Mesh.Netd qualified as Netd
 import IDR.Mesh.PSK qualified as PSK
 import IDR.Mesh.PSK.Secret (PskHash)
 import IDR.Mesh.PeerData
-import IDR.Mesh.Peers (Discovery (Discovery), discover)
+import IDR.Mesh.Peers (Discovery (Discovery), Pool, discover)
 import IDR.Mesh.Probe (Target (..))
 import IDR.Mesh.Proposals (submitProposals)
 import IDR.Mesh.Readiness qualified as R
@@ -53,7 +53,8 @@ data Shared = Shared
     -- The peer addresses each workload initiates to, for the prober.
     targets :: TVar (Map String [[Target]]),
     -- This machine's stable transport, once idr-connectivity provided one.
-    machine :: TVar (Maybe Transport)
+    machine :: TVar (Maybe Transport),
+    discoveries :: Pool
   }
 
 -- What a workload's discovery follows. A change restarts it.
@@ -110,32 +111,11 @@ discovering ns scope snapshot live = forever $ do
   let name = NS.serviceName ns
       cache = snapshotDirectory </> name <.> "json"
       sharing = Set.fromList (map (own scope,) (shares scope) ++ trusts scope ++ reading scope)
-      discovery = Discovery (mesh scope) (key scope) (own scope) (declared scope) sharing cache
   result <- trySync $ do
-    Cluster {server} <- clusterOf (mesh scope)
-    -- The first read of the peers is answered within a minute, or discovery
-    -- starts anew: a request that etcd's proxy took before it reached etcd,
-    -- as right after a machine started, may never be answered, and the
-    -- workload would stay without its peers and their values. The attempt
-    -- that is given up is ended apart from this thread, which does not wait
-    -- for it: it may be closing a connection that does not answer either.
-    answered <- newTVarIO False
-    late <- registerDelay 60000000
-    let overdue = do
-          due <- readTVar late
-          got <- readTVar answered
-          check (due && not got)
-    -- Masked from the attempt's start until its end is awaited, so that a
-    -- worker that is cancelled in between does not leave its attempt behind.
-    (attempt, outcome) <- mask $ \restore -> do
-      attempt <- async (restore (discover server discovery (atomically . writeTVar snapshot . Just) (atomically (writeTVar answered True >> writeTVar live True))))
-      outcome <- restore (atomically ((Just <$> waitCatchSTM attempt) `orElse` (Nothing <$ overdue))) `onException` forkIO (cancel attempt)
-      pure (attempt, outcome)
-    case outcome of
-      Just ended -> either throwIO pure ended
-      Nothing -> do
-        _ <- forkIO (cancel attempt)
-        liftIO (ioError (userError "etcd did not answer the first read of the peers within a minute"))
+    Cluster {server, registrationProof, allowLegacy} <- clusterOf (mesh scope)
+    let discovery = Discovery (mesh scope) (key scope) (own scope) (declared scope) sharing cache (fst <$> registrationProof) allowLegacy
+    pool <- asks discoveries
+    discover pool server discovery (atomically . writeTVar snapshot . Just) (atomically (writeTVar live True))
   -- A failed watch can leave the local declaration behind a deployment.
   -- Keep the peer snapshot, but suspend writes until the next read.
   atomically (writeTVar live False)

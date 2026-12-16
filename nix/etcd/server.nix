@@ -7,6 +7,7 @@ top: {
   ...
 }: let
   inherit (lib) mkOption types;
+  inherit (top.idr-lib) hardening;
   physical = config.idr.network.physical.units;
   manager =
     if physical.enabled
@@ -162,11 +163,14 @@ top: {
     if physical.enabled
     then "${manager}.service"
     else "sys-subsystem-net-devices-${utils.escapeSystemdPath interface}.device";
+  privateKey = "idr-etcd-private-key";
+  peerKey = index: "idr-etcd-peer-${toString index}";
   networkSecrets =
-    {idr-etcd-private-key = cfg.privateNetwork.privKey;}
+    {${privateKey} = cfg.privateNetwork.privKey;}
     // lib.listToAttrs (lib.imap0 (index: peer:
-      lib.nameValuePair "idr-etcd-peer-${toString index}" peer.psk)
+      lib.nameValuePair (peerKey index) peer.psk)
     cfg.privateNetwork.peers);
+  networkCredentials = lib.mapAttrsToList (name: secret: "${name}:${secret.path}") networkSecrets;
   networkTargets = lib.unique (map (secret: secret.restartTarget) (lib.attrValues networkSecrets));
   # A member with a certificate authority issues its own certificate, as root,
   # into a directory whose served files etcd's group reads.
@@ -176,27 +180,35 @@ top: {
   # expiry is still read while issuing fails.
   metricsFile = name: "${tlsState name}.prom";
   issueCertificate = pkgs.writers.writeNu "idr-etcd-issue-certificate" (builtins.readFile ./issue-certificate.nu);
+  issueLock = import ./certificate-lock.nix {inherit lib pkgs;} "tls" (lib.attrNames issuing);
   # One run at a time: at a start or a changed authority, and each day.
   issue = name: instance:
-    utils.escapeSystemdExecArgs [
-      (lib.getExe' pkgs.util-linux "flock")
-      "/run/idr-etcd-tls-${name}.lock"
-      issueCertificate
-      (tlsState name)
-      "${instance.ca.caCert}"
-      (instance.ca.caChain or "")
-      (lib.boolToString (instance.ca.isRoot or false))
-      (toString instance.ca.caKey.path)
-      (tlsGroup name)
-      (toString instance.crossCertificates)
-      (toString instance.certDays)
-      (lib.optionalString collecting (metricsFile name))
-      instance.publicHostname
-    ];
+    utils.escapeSystemdExecArgs (issueLock.command name
+      ++ [
+        issueCertificate
+        (tlsState name)
+        "${instance.ca.caCert}"
+        (instance.ca.caChain or "")
+        (lib.boolToString (instance.ca.isRoot or false))
+        (tlsGroup name)
+        (toString instance.crossCertificates)
+        (toString instance.certDays)
+        (lib.optionalString collecting (metricsFile name))
+        instance.publicHostname
+      ]);
   issueUnit = name: instance: {
     path = [pkgs.openssl pkgs.coreutils];
-    serviceConfig = {
+    serviceConfig = hardening.service {
       Type = "oneshot";
+      # Root owns the signing state. As a member of the reader group it
+      # can give etcd the served files without CAP_CHOWN.
+      DynamicUser = false;
+      SupplementaryGroups = [(tlsGroup name)];
+      SystemCallFilter = hardening.systemCallFilter ++ ["@chown"];
+      PrivateNetwork = true;
+      RestrictAddressFamilies = ["AF_UNIX"];
+      ReadWritePaths = ["/var/lib/idr-etcd-tls"];
+      LoadCredential = ["authority:${instance.ca.caKey.path}"];
       ExecStart = issue name instance;
     };
   };
@@ -408,7 +420,7 @@ in {
         })
         issuing;
       # Members reach their served files below it.
-      systemd.tmpfiles.rules = lib.mkIf (issuing != {}) ["d /var/lib/idr-etcd-tls 0755 root root -"];
+      systemd.tmpfiles.rules = lib.mkIf (issuing != {}) (["d /var/lib/idr-etcd-tls 0755 root root -"] ++ issueLock.files);
     })
     (lib.mkIf raft {
       environment.etc = lib.mapAttrs' (_: instance:
@@ -459,13 +471,13 @@ in {
             MTUBytes = toString fallbackMTU;
           };
           wireguardConfig = {
-            PrivateKey = "@idr-etcd-private-key";
+            PrivateKey = "@${privateKey}";
             ListenPort = cfg.privateNetwork.listenPort;
           };
           wireguardPeers =
             lib.imap0 (index: peer: {
               PublicKey = peer.pubKey;
-              PresharedKey = "@idr-etcd-peer-${toString index}";
+              PresharedKey = "@${peerKey index}";
               AllowedIPs = lib.concatLists (lib.mapAttrsToList (cluster: names:
                 map (name: "${address cfg.privateNetwork.ipv6Prefix cluster name}/128") names)
               peer.etcdPeers);
@@ -502,7 +514,7 @@ in {
             # networkd starts before sysinit, so restart targets alone do not
             # guarantee that SOPS and generated credentials exist yet.
             after = ["sops-install-secrets.service" "idr-secrets.service"] ++ networkTargets;
-            serviceConfig.LoadCredential = lib.mapAttrsToList (name: secret: "${name}:${secret.path}") networkSecrets;
+            serviceConfig.LoadCredential = networkCredentials;
           };
           # New keys apply to the interface in place. Restarting networkd would
           # renew every peer's session, and it reads the keys again when it
@@ -513,7 +525,7 @@ in {
             bindsTo = [deviceUnit];
             wants = networkTargets;
             after = [deviceUnit "${manager}.service"] ++ networkTargets;
-            serviceConfig = {
+            serviceConfig = hardening.network {
               Type = "oneshot";
               RemainAfterExit = true;
               # In the physical namespace there is no systemd device unit.
@@ -522,13 +534,14 @@ in {
               ExecStartPre =
                 lib.mkIf physical.enabled (lib.mkDefault
                   "${config.systemd.package}/lib/systemd/systemd-networkd-wait-online --interface=${interface}:routable --ipv6 --timeout=30");
-              ExecStart = utils.escapeSystemdExecArgs (
-                [(lib.getExe' pkgs.wireguard-tools "wg") "set" interface "private-key" (toString cfg.privateNetwork.privKey.path)]
-                ++ lib.concatMap (peer: ["peer" peer.pubKey "preshared-key" (toString peer.psk.path)]) cfg.privateNetwork.peers
+              LoadCredential = networkCredentials;
+              ExecStart = lib.concatStringsSep " " (
+                ["${lib.getExe' pkgs.wireguard-tools "wg"} set ${interface} private-key %d/${privateKey}"]
+                ++ lib.imap0 (index: peer: "peer ${utils.escapeSystemdExecArg peer.pubKey} preshared-key %d/${peerKey index}") cfg.privateNetwork.peers
               );
               Restart = "on-failure";
               RestartSec = "2s";
-              CapabilityBoundingSet = ["CAP_NET_ADMIN"];
+              AmbientCapabilities = ["CAP_NET_ADMIN"];
             };
           };
         }
