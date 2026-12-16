@@ -73,12 +73,14 @@ in {
       ../kubernetes-addons/checks
       ../kubernetes-api-network/checks
       ../kubernetes-bootstrap/checks
+      ../kubernetes-ceph-csi/checks
       ../kubernetes-control-plane/checks
       ../kubernetes-drain/checks
       ../kubernetes-enrollment/checks
       ../kubernetes-node/checks
       ../kubernetes-pki/checks
       ../kubernetes-state/checks
+      ../kubevirt/checks
       ../kumomta/checks
       ../nginx/checks
       ../secrets/checks

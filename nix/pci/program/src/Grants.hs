@@ -2,7 +2,7 @@ module Grants (install, changedMounts, revoke, permissions, dropins) where
 
 import Control.Monad (forM, forM_, unless, when)
 import Data.ByteString.Char8 qualified as B
-import Data.List (isSuffixOf, nub, sort)
+import Data.List (isPrefixOf, isSuffixOf, nub, sort)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as M
 import Data.Maybe (mapMaybe)
@@ -62,7 +62,10 @@ rules :: Device -> Consumer -> [Access] -> [(String, [String])]
 rules d c nodes =
   [(c.target, allow), (c.unit ++ ".service", supplementary ++ mounts ++ child)]
   where
-    allow = ["DeviceAllow=" ++ n.resolved ++ " " ++ n.mode | n <- nodes]
+    allow = ["DeviceAllow=" ++ n.resolved ++ " " ++ access n | n <- nodes]
+    access n
+      | c.vfioMknod == Just True && "/dev/vfio/" `isPrefixOf` n.path = "rwm"
+      | otherwise = n.mode
     -- An allow list on an otherwise unrestricted child would also deny
     -- unrelated devices which the parent slice permits.
     child = if c.filtered || c.private then allow else []

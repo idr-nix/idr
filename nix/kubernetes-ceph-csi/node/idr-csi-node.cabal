@@ -1,0 +1,86 @@
+cabal-version:      3.0
+name:               idr-csi-node
+version:            0.1.0.0
+build-type:         Custom
+license:            MIT
+synopsis:           CSI node service for Kubernetes workers in a user namespace
+extra-source-files: src/*.agda
+
+custom-setup
+  setup-depends:
+    , base
+    , idr-agda-setup
+
+executable idr-csi-node
+  default-language:   GHC2021
+  default-extensions:
+    DataKinds
+    DeriveAnyClass
+    DerivingStrategies
+    DuplicateRecordFields
+    LambdaCase
+    NoFieldSelectors
+    OverloadedRecordDot
+    OverloadedStrings
+    PartialTypeSignatures
+
+  ghc-options:
+    -Wall -Wno-partial-type-signatures -Wno-missing-signatures
+    -Werror=incomplete-patterns -threaded -rtsopts=none
+
+  hs-source-dirs:     app src
+  main-is:            Main.hs
+  c-sources:          cbits/linux.c
+  cc-options:         -std=gnu17 -Wall -Wextra
+  autogen-modules:
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Builtin.Maybe
+    MAlonzo.Code.Agda.Builtin.Nat
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.ForeignPolicy
+    MAlonzo.Code.Policy
+    MAlonzo.RTE
+
+  other-modules:
+    Api
+    Host
+    Kernel
+    Keys
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Builtin.Maybe
+    MAlonzo.Code.Agda.Builtin.Nat
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.ForeignPolicy
+    MAlonzo.Code.Policy
+    MAlonzo.RTE
+    Metrics
+    Types
+    Volumes
+
+  build-depends:
+    , aeson
+    , async
+    , base
+    , base64-bytestring
+    , bytestring
+    , containers
+    , crypton
+    , directory
+    , filepath
+    , grapesy
+    , grpc-spec
+    , hinotify
+    , idr-common
+    , idr-csi-api
+    , idr-kubernetes
+    , microlens
+    , network
+    , process
+    , proto-lens
+    , stm
+    , text
+    , time
+    , transformers
+    , unix

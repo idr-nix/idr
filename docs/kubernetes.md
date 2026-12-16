@@ -101,9 +101,11 @@ or give containerd access to a registry.
 Use a ClusterIP Service for clients in the cluster. Cilium policies govern
 the Pod network.
 
-For privileged node agents, enable
-`idr.kube-apiserver.flags.allow-privileged` on each API server and limit
-writes to the agents' namespaces to trusted administrators.
+For [Ceph volumes](../nix/kubernetes-ceph-csi/README.md) and
+[KubeVirt](../nix/kubevirt/README.md), add the worker modules and give
+bootstrap the infrastructure declarations. For privileged node agents,
+enable `idr.kube-apiserver.flags.allow-privileged` on each API server and
+limit writes to the agents' namespaces to trusted administrators.
 
 Running Pods can survive a control plane outage. After a reboot, kubelet
 needs the API to learn which Pods to run. Use

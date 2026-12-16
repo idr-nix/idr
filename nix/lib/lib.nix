@@ -1439,6 +1439,16 @@ in
     kubernetesAddons = import ../kubernetes-addons idr-lib;
 
     /**
+    Build the resources and worker configuration for a Ceph CSI driver.
+    */
+    kubernetesCephCSI = import ../kubernetes-ceph-csi {inherit lib idr-lib;};
+
+    /**
+    Build the KubeVirt infrastructure and its worker configuration.
+    */
+    kubevirt = import ../kubevirt;
+
+    /**
     Evaluate the same cluster declaration as a Kubernetes state publisher.
     Use `manifests` for public objects and `command` for a complete apply.
 

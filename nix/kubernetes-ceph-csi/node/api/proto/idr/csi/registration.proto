@@ -1,0 +1,25 @@
+// Kubelet's pluginregistration v1, through which it finds a CSI driver.
+syntax = "proto3";
+
+package pluginregistration;
+
+message PluginInfo {
+  string type = 1;
+  string name = 2;
+  string endpoint = 3;
+  repeated string supported_versions = 4;
+}
+
+message RegistrationStatus {
+  bool plugin_registered = 1;
+  string error = 2;
+}
+
+message RegistrationStatusResponse {}
+
+message InfoRequest {}
+
+service Registration {
+  rpc GetInfo(InfoRequest) returns (PluginInfo) {}
+  rpc NotifyRegistrationStatus(RegistrationStatus) returns (RegistrationStatusResponse) {}
+}

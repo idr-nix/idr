@@ -61,6 +61,7 @@
         description = "Claim named devices. Define the machine's idr.pci.devices settings here or use an empty set to claim an existing definition.";
       };
       owner = optional types.nonEmptyStr "Shared PCI owner. Defaults to the effective service or slice name.";
+      vfioMknod = lib.mkEnableOption "creation of device nodes for the assigned VFIO control, groups and device files";
       scope = mkOption {
         type = types.enum ["service" "slice"];
         default = "service";

@@ -20,7 +20,7 @@ data Change = NONE | RELOAD | RESTART deriving (Generic, FromJSON, ToJSON, Eq, O
 
 data Loss = CONTINUE | STOP deriving (Generic, FromJSON, ToJSON, Eq, Show)
 
-data Consumer = Consumer {unit, target :: String, private, filtered :: Bool}
+data Consumer = Consumer {unit, target :: String, private, filtered :: Bool, vfioMknod :: Maybe Bool}
   deriving (Generic, FromJSON, ToJSON, Eq, Ord, Show)
 
 data Device = Device

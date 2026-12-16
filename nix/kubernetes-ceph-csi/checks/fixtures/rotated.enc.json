@@ -1,0 +1,9 @@
+{
+  "key_generation_unencrypted": {
+    "version": 1,
+    "generation": 1,
+    "loginBase": 0,
+    "retainFor": 2592000
+  },
+  "key_previous_at_unencrypted": 1798431152
+}

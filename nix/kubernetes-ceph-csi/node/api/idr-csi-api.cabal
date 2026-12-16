@@ -1,0 +1,33 @@
+cabal-version:      3.0
+name:               idr-csi-api
+version:            0.1.0.0
+build-type:         Custom
+license:            MIT
+synopsis:           CSI node and kubelet registration messages
+extra-source-files: proto/idr/csi/*.proto
+
+custom-setup
+  setup-depends:
+    , base
+    , Cabal
+    , proto-lens-setup
+
+library
+  default-language:   GHC2021
+  hs-source-dirs:     src
+  build-tool-depends: proto-lens-protoc:proto-lens-protoc
+  build-depends:
+    , base
+    , proto-lens-runtime
+
+  exposed-modules:
+    Proto.API.Csi
+    Proto.API.Registration
+
+  other-modules:
+    Proto.Idr.Csi.Csi
+    Proto.Idr.Csi.Registration
+
+  autogen-modules:
+    Proto.Idr.Csi.Csi
+    Proto.Idr.Csi.Registration

@@ -1,0 +1,70 @@
+{
+  "version": "3.18.2",
+  "source": "sha256-Mnu0NboDn23NeToeXwSFaiCqLGXXhOZGTEkHvUhZxfE=",
+  "charts": {
+    "rbd": "sha256-YuDJNhWmPHpMyRIRAR83jAMY0Aug4DS+XIF8b1LbqJc=",
+    "cephfs": "sha256-VlFvnEPwR89gfY14tXmVo3BPNy6y5rTw305akREPYVs="
+  },
+  "images": {
+    "quay.io/cephcsi/cephcsi:v3.18.2": {
+      "amd64": {
+        "imageDigest": "sha256:1501c99b6090d5e85865206d44b468dbab67451d186d881e54c31ead619f9a82",
+        "hash": "sha256-xI0tA8+y55fYhG3jQ5wdu+/KYkT49zFnWxc1Tw4DUvg="
+      },
+      "arm64": {
+        "imageDigest": "sha256:361ecc2a1b3bd32ae10a6d473197bff44f31c2274150e26658e9b1523f1cbadf",
+        "hash": "sha256-aSwEUP044FgPEcIEl7ufN6PhyB0mYFvwDBU6rGRb4CU="
+      }
+    },
+    "registry.k8s.io/sig-storage/csi-attacher:v4.13.0": {
+      "amd64": {
+        "imageDigest": "sha256:3998c70f02511068e879b2222d7d4943db86fe044dd311f7bbb90812f778ad82",
+        "hash": "sha256-Cl9Q85oaLaHn5qrwLwFG+KZE/xVYZr/B7ZZcSLXFt40="
+      },
+      "arm64": {
+        "imageDigest": "sha256:2995d2d499d06e77e7363b5a910332e12acb4b6c1050de84beaf08e56d56c242",
+        "hash": "sha256-8Tdl2OGMFleabcrjIeaev7s+bua5it+XqbUwQoolQxA="
+      }
+    },
+    "registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.0": {
+      "amd64": {
+        "imageDigest": "sha256:692a30d9f27d32a25ea2784d01251b73e189e9d1156dd43c58f87ad2b70ec1e6",
+        "hash": "sha256-3AJUQwa4Uqf9LyFS9OPnClKYc3lMaASZ/qbjYdk7N6Y="
+      },
+      "arm64": {
+        "imageDigest": "sha256:bd32fdc2e9a1d5f370f4eab3fc4a940367501850532024f1d661fd058f0909e9",
+        "hash": "sha256-s1+tM4ZyzqxXIOFKT7HbxtzoNHlKt8Tuluh35lgKEmM="
+      }
+    },
+    "registry.k8s.io/sig-storage/csi-provisioner:v6.3.0": {
+      "amd64": {
+        "imageDigest": "sha256:54de28a6565647405647b34d092eefb4a51c7be14f29bdafc721773a5ec0600c",
+        "hash": "sha256-nfJuHMvI4jWSK3ujZjAh06v/BlW+mNjpopS6MIuk+kU="
+      },
+      "arm64": {
+        "imageDigest": "sha256:6e755c658dff4f5270a9d0214b41d031b64c3df94d0086c0042287cc46cc0862",
+        "hash": "sha256-6U/4JIvBDKdzy9eGtbgfFC2VHoLWWwlZp/5ARM4Y/mQ="
+      }
+    },
+    "registry.k8s.io/sig-storage/csi-resizer:v2.2.1": {
+      "amd64": {
+        "imageDigest": "sha256:da560f720351d2c5ed1d3f85ad5a03d3935967a0586810eb2c1ea4d3109493fa",
+        "hash": "sha256-xWEBOSAEAd+4yA/WVmIspK1jvwgy+RKLemnyvt/Hs9w="
+      },
+      "arm64": {
+        "imageDigest": "sha256:c604852b1bd10a495a2ad5d8c2843a0280e53048fd3572ac20555d32a64e0b6c",
+        "hash": "sha256-/XpVavj7z/fCPpNToc5OQL60ZAEVUsuF2pL2znUhU1o="
+      }
+    },
+    "registry.k8s.io/sig-storage/csi-snapshotter:v8.6.0": {
+      "amd64": {
+        "imageDigest": "sha256:87a9712e10c3a70b9070ada79611aff48174ce2f4b60f447503481d1d467be70",
+        "hash": "sha256-1/+59aEfFsiJ6unvjWTK4MYFQ5OFaA2O6oUAHbeR13s="
+      },
+      "arm64": {
+        "imageDigest": "sha256:ecf00947532f887671609b91d89b7387c5868083e26e0b515489ba5f45205e72",
+        "hash": "sha256-CLsIOxg1DX9oAoa9FBcNXgoam9W6WMKJcuiaIQVQcG8="
+      }
+    }
+  }
+}

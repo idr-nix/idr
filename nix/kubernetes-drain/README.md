@@ -268,6 +268,52 @@ has to equal its name. Migrate or stop other guests yourself, including
 instances without a VirtualMachine. Allow for the migrations, and for restarted
 guests to shut down and start again, in the drain's timeout.
 
+### Storage drivers and virtual machines
+
+Node plugins of [Ceph CSI](../kubernetes-ceph-csi/README.md) and KubeVirt's
+handler use host paths and devices that the controller has to know. IDR's
+declarations describe them in `managedInfrastructure`. Leave these DaemonSets
+out of `managedDaemonSets`.
+
+```nix
+# In the cluster administration role
+top: {pkgs, ...}: let
+  kv = top.idr-lib.kubevirt pkgs {
+    managedHandler = true;
+    guests.guests.serviceAccounts = ["launcher"];
+  };
+in {
+  system.services.maintenance.idr.kubernetes-drain-controller = {
+    inherit (kv) managedInfrastructure;
+    kubevirtNamespaces = ["guests"];
+  };
+}
+```
+
+Merge the maps of several declarations with `//`. In bootstrap, put the
+controller's `infrastructure` after KubeVirt's, since it protects KubeVirt's
+objects during a migration.
+
+In the namespaces of `kubevirtNamespaces`, a drain live-migrates running
+guests. Only trusted users may write there. A VirtualMachine takes part with
+these settings, made before it starts.
+
+```yaml
+spec:
+  template:
+    metadata:
+      annotations:
+        idr.io/disposable-empty-dir: "true"
+    spec:
+      evictionStrategy: LiveMigrate
+```
+
+KubeVirt has to report the guest as live-migratable, and another Ready worker
+without taints has to run the handler. Each Node's `kubernetes.io/hostname`
+label has to equal its name. The controller never evicts or shuts down a guest.
+Migrate or stop other guests yourself, including instances without a
+VirtualMachine. Allow for the migrations in the drain's timeout.
+
 ### Deploy to a worker
 
 Deploy with [`deploy`](../../docs/deployment.md) as usual. Restarts and

@@ -48,6 +48,8 @@ packages:
   cilium/broker
   containerd/roots
   kubernetes-bootstrap
+  kubernetes-ceph-csi/node
+  kubernetes-ceph-csi/raw-block/program
   kubernetes-drain
   kubernetes-node/runtime
   kubernetes-state

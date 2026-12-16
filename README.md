@@ -149,6 +149,8 @@ and run `nix run "git+https://github.com/idr-nix/idr" -- idr-mk-project .`
 - [Kubernetes control plane](./nix/kubernetes-control-plane/README.md)
 - [Kubernetes API network](./nix/kubernetes-api-network/README.md)
 - [Kubernetes add-ons](./nix/kubernetes-addons/README.md)
+- [Ceph CSI](./nix/kubernetes-ceph-csi/README.md)
+- [KubeVirt](./nix/kubevirt/README.md)
 - [Nix daemons of services](./nix/nix-daemon/README.md)
 - [agentgateway](./nix/agentgateway/README.md)
 - [Authelia](./nix/authelia/README.md)

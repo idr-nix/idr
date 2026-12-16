@@ -88,6 +88,10 @@ policy applies to its entire subtree.
 }
 ```
 
+For a container runtime that creates its own device nodes, also set
+`idr.pci.vfioMknod = true` and give it `CAP_MKNOD`. It can then create
+nodes for its assigned VFIO devices.
+
 Declare a persistent slice policy to keep device restrictions when the
 last claim is removed. Each consuming unit still needs access to the
 device files. A restricted ancestor slice must also permit the devices.

@@ -108,6 +108,7 @@ top: {lib, ...}: {
             worker = name: {
               imports = [top.self.modules.service.preset];
               idr.pci.units = ["manual" "linked" "base"];
+              idr.pci.vfioMknod = name == "west" && name == other;
               systemd.service.requires = ["${name}-linked.service"];
               systemd.service.after = ["${name}-linked.service"];
               systemd.services.linked = {
@@ -269,6 +270,17 @@ top: {lib, ...}: {
             def pid(unit):
                 return get(f"systemctl show {unit}.service -p MainPID --value")
 
+            def create_node(unit, group, permitted):
+                path = f"/dev/vfio/{group}"
+                major, minor = (int(n, 16) for n in get(f"stat -c '%t %T' {path}").split())
+                command = f"systemd-run -q --wait --pipe --slice=system-{unit}.slice ${pkgs.coreutils}/bin/mknod /run/guest-node c {major} {minor}"
+                if permitted:
+                    get(command)
+                    get(f"test -c /run/guest-node && ! test /run/guest-node -ef {path}")
+                    get("rm /run/guest-node")
+                else:
+                    machine.fail(command)
+
             def check(unit, assigned, hidden):
                 machine.wait_for_unit(unit + ".service")
                 root = f"/proc/{pid(unit)}/root/dev/vfio"
@@ -299,6 +311,10 @@ top: {lib, ...}: {
                 assert get(f"basename $(readlink /sys/bus/pci/devices/{address}/driver)") == "vfio-pci"
             machine.wait_for_unit("encoder.service")
             encoder_holds("control", "render")
+            with subtest("a runtime can create its own VFIO nodes only for assigned devices"):
+                create_node("west", second, True)
+                create_node("west", "vfio", True)
+                create_node("west", first, False)
             get("systemctl is-active idr-pci-reconcile.path")
             machine.fail("systemctl is-active idr-pci-retry.timer")
             with subtest("preflight leaves the running consumer in place on an identity mismatch"):
@@ -334,6 +350,7 @@ top: {lib, ...}: {
                 machine.wait_until_fails(f"test $(systemctl show -p MainPID --value east.service) = {before}")
                 check("west", first, second)
                 check("east", second, first)
+                create_node("east", second, False)
                 encoder_holds("control", "extra", "render")
                 assert pid("encoder") == encoder
                 get("systemctl is-active reader.service")

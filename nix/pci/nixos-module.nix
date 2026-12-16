@@ -35,6 +35,7 @@ top: {
   in
     map (unit: {
       inherit unit owner slice;
+      inherit (d.pci) vfioMknod;
       parent = d.name;
       inherit (d) keys;
       target =
@@ -57,6 +58,7 @@ top: {
       target = "${unit}.service";
       private = false;
       filtered = true;
+      vfioMknod = false;
       slice = false;
       enabled = config.systemd.services.${unit}.enable;
     })
@@ -81,7 +83,10 @@ top: {
         else "VFIO";
       onChange = lib.toUpper device.onChange;
       onLoss = lib.toUpper device.onLoss;
-      consumers = map (c: {inherit (c) unit target private filtered;}) (participants key);
+      consumers = map (c:
+        {inherit (c) unit target private filtered;}
+        // lib.optionalAttrs (c.vfioMknod && device.driver == "vfio-pci") {vfioMknod = true;})
+      (participants key);
     })
   devices;
   inventory = pkgs.writeText "idr-pci.json" (builtins.toJSON {
@@ -125,10 +130,11 @@ top: {
   config.system.services));
   triggers = lib.mapAttrs (_: cs:
     map (c:
-      builtins.toJSON {
-        inherit (c) owner target;
-        devices = lib.getAttrs c.keys devices;
-      })
+      builtins.toJSON ({
+          inherit (c) owner target;
+          devices = lib.getAttrs c.keys devices;
+        }
+        // lib.optionalAttrs (c.vfioMknod && lib.any (key: devices.${key}.driver == "vfio-pci") c.keys) {vfioMknod = true;}))
     cs)
   grants;
   provision = c: {
