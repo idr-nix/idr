@@ -22,7 +22,8 @@ top: {lib, ...}: {
       ];
       name = "etcd-proxy";
       nodes.alpha = {
-        imports = [collector ./alert-tests.nix];
+        imports = [collector ./alert-tests.nix ../../secrets/checks/fixtures/alert-tests.nix];
+        environment.systemPackages = [pkgs.openssl];
         system.services."idr-etcd-main@alpha".idr.etcd.settings.auth-token-ttl = 15;
         specialisation = {inherit replaced;};
       };
@@ -85,6 +86,12 @@ top: {lib, ...}: {
             assert proxy.succeed(application + "get /application/proxy --print-value-only").strip() == "via-local-proxy"
             proxy.fail(local + "get /application/proxy")
             proxy.fail(application + "put /outside-application denied")
+
+        with subtest("measure when the certificates among a machine's secrets expire"):
+            metrics = alpha.wait_until_succeeds("grep -v '^#' /run/idr-telemetry/files/idr-secrets/certificates.prom", timeout=60)
+            end = int(alpha.succeed("date -d \"$(openssl x509 -noout -enddate -in /run/secrets/alpha-cert | cut -d= -f2)\" +%s"))
+            assert f'idr_secret_certificate_expiry_seconds{{secret="alpha-cert"}} {end}' in metrics, metrics
+            assert "alpha-cert-key" not in metrics, metrics
 
         with subtest("replace the cluster's certificate authority on members and clients in any order"):
             first, second = "${trust}", "${replacedTrust}"

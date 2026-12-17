@@ -197,6 +197,10 @@ top: moduleArgs @ {
           names = builtins.attrNames template.secrets;
         }
     );
+  certificates = import ./certificates.nix {
+    inherit top lib pkgs;
+    files = lib.mapAttrs (name: source: toString (reference name source).path) sopsSources;
+  };
 in {
   key = toString ./nixos-module.nix;
 
@@ -370,8 +374,13 @@ in {
       # of sources. Claim these names independently of the secrets in use.
       idr.telemetry.sources.idr-secrets = {
         units =
-          ["idr-secrets.service" "idr-secrets-notify.service" "idr-secrets-expire.service"]
+          ["idr-secrets.service" "idr-secrets-notify.service" "idr-secrets-expire.service" "idr-secrets-certificates.service" "idr-secrets-certificates.timer"]
           ++ lib.optional config.sops.useSystemdActivation "sops-install-secrets.service";
+        metrics.certificates = {
+          format = "prometheus";
+          file = certificates.metrics;
+        };
+        alerts.idr-secrets-certificates.rules = lib.mapAttrsRecursive (_: lib.mkDefault) (import ./alerts.nix);
         alerts.idr-secret-history = lib.mkIf (retained != {}) {
           language = "logql";
           rules = lib.mapAttrsRecursive (_: lib.mkDefault) {
@@ -385,6 +394,10 @@ in {
             };
           };
         };
+      };
+      systemd = lib.mkIf config.idr.telemetry.collecting {
+        services.idr-secrets-certificates = certificates.service;
+        timers.idr-secrets-certificates = certificates.timer;
       };
     })
     {
