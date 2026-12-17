@@ -16,9 +16,32 @@
           source = "idr-secrets";
           secret = "web_cert";
         };
-        exp_annotations.summary = "The certificate in the secret web_cert on ${machine} expires in ${left}. Renew it, as with idr-update-certs, and deploy.";
+        exp_annotations.summary = "The certificate in the secret web_cert on ${machine} expires in ${left}. Its service could not renew it, or it waits for idr-update-certs and a deployment.";
       })
       alerts;
+  };
+  # The metrics file as the collector labels its copy.
+  copy = machine: {
+    source = "idr-secrets";
+    job = "idr-secrets";
+    instance = machine;
+    endpoint = "files";
+    file = "/run/idr-telemetry/files/idr-secrets/certificates.prom";
+    inherit machine;
+  };
+  written = machine: values: {
+    series = "node_textfile_mtime_seconds{${lib.concatStringsSep ", " (lib.mapAttrsToList (name: value: "${name}=${builtins.toJSON value}") (copy machine))}}";
+    inherit values;
+  };
+  stale = time: machines: {
+    eval_time = time;
+    alertname = "IdrSecretCertificateMetricsStale";
+    exp_alerts =
+      map (machine: {
+        exp_labels = copy machine;
+        exp_annotations.summary = "${(copy machine).file} on ${machine} has not been written for more than a day.";
+      })
+      machines;
   };
 in {
   idr.telemetry.sources.idr-secrets.alerts.idr-secrets-certificates.tests = [
@@ -38,6 +61,19 @@ in {
           m1 = "28d 0h 0m 0s";
           m2 = "-22d 0h 0m 0s";
         })
+      ];
+    }
+    {
+      interval = "1h";
+      input_series = [
+        # Written last at the start; written at the start and 25 hours later,
+        # the longest gap between daily runs.
+        (written "m1" "0x30")
+        (written "m2" "0x24 90000x6")
+      ];
+      alert_rule_test = [
+        (stale "26h" [])
+        (stale "27h" ["m1"])
       ];
     }
   ];

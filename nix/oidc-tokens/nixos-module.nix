@@ -185,13 +185,11 @@ in {
             path = [config.systemd.package];
             serviceConfig = {
               Type = "oneshot";
-              ExecStart = let
-                files = lib.attrValues entry.token.files;
-              in "${pkgs.writers.writeNu "idr-oidc-renewed" (builtins.readFile ./renewed.nu)} ${pkgs.writers.writeJSON "${entry.part.renewed}.json" {
-                files = map (file: file.path) files;
-                reload = map (file: file.reloadTarget) files;
-                restart = lib.unique (lib.concatMap (file: config.idr.secrets-restarted.${file.restartTarget} or []) files);
-              }}";
+              ExecStart = top.idr-lib.tellSecretFollowers pkgs {
+                name = entry.part.renewed;
+                secrets = lib.attrValues entry.token.files;
+                restarted = config.idr.secrets-restarted;
+              };
             };
           })
         withFiles);

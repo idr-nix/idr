@@ -1,4 +1,4 @@
-# When the certificates among a machine's SOPS secrets expire, as metrics.
+# When the certificates among a machine's secrets expire, as metrics.
 # They are recognized by their content, wherever they were issued.
 {
   top,

@@ -1,7 +1,7 @@
-# Tells the followers of a token's files of a new token, as root: reloads the
-# files' reload targets, and restarts the units listed for their restart
-# targets that began to start before the files were written. One that began
-# since, as a workload's main unit that waited for its first token, read them.
+# Tells the followers of files that a program has written anew, as root:
+# reloads the files' reload targets, and restarts the units listed for their
+# restart targets that began to start before the files were written. One that
+# began since, as a workload's main unit that waited for the first, read them.
 def main [settings: path] {
   let given = open $settings
   # Reloads come first: systemctl fails for a listed unit that is masked or

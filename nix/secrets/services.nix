@@ -51,6 +51,18 @@ top: {
         type = lib.types.listOf lib.types.raw;
         default = [];
       };
+      idr.secrets-issuer-retention = lib.mkOption {
+        description = "As the machine's idr.secrets-issuer-retention.";
+        type = lib.types.listOf lib.types.raw;
+        default = [];
+        internal = true;
+      };
+      idr.secrets-certificates = lib.mkOption {
+        description = "As the machine's idr.secrets-certificates, which the service's name precedes.";
+        type = lib.types.attrsOf lib.types.str;
+        default = {};
+        internal = true;
+      };
       idr.secrets-reloads = lib.mkOption {
         description = ''
           Secret reload targets to follow through a single per-service target.
@@ -100,6 +112,12 @@ top: {
   used = service: service.idr.secrets-used ++ lib.concatMap used (lib.attrValues service.services);
   blocked = service: service.idr.secrets-rotation-blocked ++ lib.concatMap blocked (lib.attrValues service.services);
   recipients = service: service.idr.secrets-recipients ++ lib.concatMap recipients (lib.attrValues service.services);
+  issuers = service: service.idr.secrets-issuer-retention ++ lib.concatMap issuers (lib.attrValues service.services);
+  certificates = parent: name: service: let
+    full = serviceName parent name;
+  in
+    lib.mapAttrs' (certificate: lib.nameValuePair "${full}-${certificate}") service.idr.secrets-certificates
+    // lib.concatMapAttrs (certificates full) service.services;
   # Each service's unit is named as its secrets are.
   subscribers = parent: name: service: let
     full = serviceName parent name;
@@ -150,6 +168,8 @@ in {
     idr.secrets-used = lib.concatMap used (lib.attrValues machine.system.services);
     idr.secrets-rotation-blocked = lib.concatMap blocked (lib.attrValues machine.system.services);
     idr.secrets-recipients = lib.concatMap recipients (lib.attrValues machine.system.services);
+    idr.secrets-issuer-retention = lib.concatMap issuers (lib.attrValues machine.system.services);
+    idr.secrets-certificates = lib.concatMapAttrs (certificates "") machine.system.services;
     idr.secrets-reloads = entries (sub: sub.reloads);
     idr.secrets-restarts = entries (sub: sub.restarts) ++ lib.concatLists (lib.mapAttrsToList (units "") machine.system.services);
     # Changing which secrets Envoy reads changes this target's dependencies,

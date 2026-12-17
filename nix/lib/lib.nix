@@ -776,6 +776,61 @@ in
     };
 
     /**
+    Command for a unit of root that tells the followers of secrets that a
+    program has written anew: it reloads their reload targets and restarts the
+    units listed for their restart targets in `idr.secrets-restarts` that began
+    to start before.
+
+    # Arguments
+
+    pkgs
+    : Packages for the machine
+
+    name
+    : The unit's name
+
+    secrets
+    : The secrets that the program writes
+
+    restarted
+    : The machine's `config.idr.secrets-restarted`
+    */
+    tellSecretFollowers = pkgs: {
+      name,
+      secrets,
+      restarted,
+    }: "${pkgs.writers.writeNu "idr-secrets-renewed" (builtins.readFile ../secrets/renewed.nu)} ${pkgs.writers.writeJSON "${name}.json" {
+      files = map (secret: secret.path) secrets;
+      reload = map (secret: secret.reloadTarget) secrets;
+      restart = lib.unique (lib.concatMap (secret: restarted.${secret.restartTarget} or []) secrets);
+    }}";
+
+    /**
+    What a service that issues certificates or tokens with the key of an
+    authority of `idr.secrets` lists in its `idr.secrets-issuer-retention`:
+    verifiers then trust a replaced authority for as long as what the service
+    issued with it can be in use. Empty for a key that `idr-update-certs`
+    does not keep.
+
+    # Arguments
+
+    key
+    : The authority's key, as a secret
+
+    seconds
+    : The longest life of what the service issues
+    */
+    issuerRetention = key: seconds: let
+      kept = key.source.rotationKey or null;
+    in
+      lib.optional (kept != null) {
+        inherit (kept) file key;
+        # The last machine can issue until its deployment, a day by default,
+        # and two days cover delays of the deployment.
+        seconds = seconds + 3 * 86400;
+      };
+
+    /**
     Whether a source is a file of its own, which the machine does not write:
     one with a path but no SOPS file. Deciding it does not evaluate a
     generator, which may read other options.

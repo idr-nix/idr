@@ -136,6 +136,7 @@ in {
     (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
     top.self.modules.service.envoy-gateways
+    (lib.modules.importApply ./certificates.nix top)
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
   ];
 
@@ -244,6 +245,8 @@ in {
       exec = "${render} ${template}";
     };
     idr.secrets-used = secrets ++ settingsSecrets;
+    # Nothing that it signs outlives its own certificate.
+    idr.secrets-certificates.issuing = certificates.crt;
     # A reload keeps the key's password and the database of step-ca's start.
     idr.secrets-reloads = [configFile.reloadTarget cfg.key.reloadTarget];
     idr.secrets-restarts =
@@ -252,7 +255,9 @@ in {
 
     process.argv =
       [(lib.getExe cfg.package) (toString configFile.path)]
-      ++ lib.optionals (cfg.password != null) ["--password-file" (toString cfg.password.path)];
+      ++ lib.optionals (cfg.password != null) ["--password-file" (toString cfg.password.path)]
+      # step-ca takes another port only for tests, as public authorities use 80.
+      ++ lib.optionals (cfg.challengePort != 80) ["--insecure" "--acme-http-port" (toString cfg.challengePort)];
 
     # Reload only replaces listeners that were already running.
     # insecureAddress has one only while there is a CRL or SCEP to serve.

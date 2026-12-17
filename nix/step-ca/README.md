@@ -101,6 +101,10 @@ With `authority.enableAdmin`, restart the service after you add the first
 or delete the last SCEP provisioner through the admin API: the plain
 listener opens and closes only at a start.
 
+After `idr-update-certs` replaces the intermediate, deploy once. The machines
+can follow in any order. step-ca signs with the new intermediate after a
+reload, and the certificates that it issued before stay valid.
+
 Peers reach the authority at `ca.example.com` with
 `idr.mesh.peers.<id>.names`, and trust `s."root-${id}".certificate.caBundle`, as its clients check
 step-ca's own certificate against it.
@@ -147,14 +151,14 @@ idr.step-ca.settings.authority.provisioners = [{
   clientID = "step";
   configurationEndpoint = "https://auth.example.com/.well-known/openid-configuration";
   listenAddress = "127.0.0.1:10000";
-  claims = {defaultTLSCertDuration = "12h"; maxTLSCertDuration = "12h";};
+  claims = {defaultTLSCertDuration = "12h"; maxTLSCertDuration = "12h"; disableRenewal = true;};
   options.x509.template = ''
     {{- $sans := .SANs }}
     {{- range .Token.groups }}{{ $sans = append $sans (dict "type" "uri" "value" (printf "urn:idr:group:%s" .)) }}{{ end }}
     {"subject": {{ toJson .Subject }}, "sans": {{ toJson $sans }}, "keyUsage": ["digitalSignature"], "extKeyUsage": ["clientAuth"]}
   '';
 }];
-# The provider's keys, behind the ingress.
+# The provider's keys, behind the ingress below. `config` is the service's.
 idr.mesh.peers.${config.idr.envoy.gateways.public.id}.names = ["auth.example.com"];
 ```
 
@@ -179,7 +183,7 @@ The ingress lets step-ca reach its HTTPS port, for the provider's keys, with
 in `system.services.ingress`.
 
 A person trusts the root once, then logs in in the browser for each
-certificate:
+certificate, here through the [ingress](#through-an-ingress):
 
 ```console
 $ step ca bootstrap --ca-url https://ca.example.com --fingerprint <SHA-256 of the root certificate>
@@ -187,21 +191,116 @@ $ step ca certificate alice@example.com alice.crt alice.key --provisioner people
 ```
 
 The certificate expires on its own; removing someone from a group stops the
-next one.
+next one. Without `disableRenewal`, a person could renew it without a login.
 
 ### Services' certificates
 
-The ACME provisioner validates the requested names at the service itself.
-On the mesh, declare the service's `names` on its peer entry in step-ca.
-Mesh workloads ask for their certificates with any ACME client, as
-`step ca certificate`, Caddy or lego. A certificate that `idr-update-certs`
-keeps in SOPS comes from step-ca with
+A mesh service declares the certificates that it needs. It gets them from step-ca
+while it runs, and the next ones when a third of their life has passed:
+
+```nix
+# nix/role/orders/nixos-module.nix
+imports = [top.inputs.idr.modules.nixos.certificates];
+config = lib.mkIf cfg.enable {
+  system.services.orders = {config, ...}: let
+    inherit (config.idr.certificates.internal) issue;
+  in {
+    imports = [top.inputs.idr.modules.service.certificates];
+    idr.mesh.id = "0d0d0d0d0d0d";
+    idr.certificates.internal = {
+      id = "5c5c5c5c5c5c";
+      psk = {sopsFile = ./ca-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+      rootCertificate = top.config.idr.secrets."root-<id>".certificate.caBundle;
+      issue = {
+        https.domains = ["0d0d0d0d0d0d.mesh" "orders.example.com"];
+        reports.client = {commonName = "orders"; organizations = ["readers"];};
+      };
+    };
+    process.argv = [orders "--cert" issue.https.cert.path "--key" issue.https.certKey.path];
+    systemd.service.serviceConfig.SupplementaryGroups = [issue.https.cert.group];
+    idr.secrets-used = [issue.https.cert issue.https.certKey];
+    idr.secrets-restarts = [issue.https.cert.restartTarget];
+  };
+};
+```
+
+step-ca imports the service's module, which declares the peer and what it may
+get. Import it on every machine that runs step-ca:
+
+```nix
+# nix/role/ca/nixos-module.nix, in system.services.ca
+imports = [
+  top.self.nixosConfigurations.alpha.config.system.services.orders.idr.certificates.internal.module
+];
+```
+
+step-ca issues each certificate to this service alone and with exactly these
+names, as it checks the mesh address of who asks. The files `cert`, `certKey`
+and `certPem` are [secrets](../secrets/README.md) like any other, with a
+`path`, a `group` and targets. An option that takes a certificate takes
+`issue.<name>` itself. A service that reads the files only at its start is
+restarted for new ones, as here. One that reads them again needs no
+`secrets-restarts`.
+
+Certificates are valid for `validDays`, by default 30, and stay on the machine.
+step-ca can be down for the rest of that time before a service notices. Several
+instances of step-ca need no shared database for these certificates, only the same
+intermediate.
+
+List the files a program reads in its `idr.secrets-used`, also when another
+service in the same network requests them. Deploy step-ca and a service
+started by `multi-user.target` in any order. If a file is missing, the
+deployment can finish and the program starts by itself when its files
+arrive. A job that a deployment runs explicitly still needs its files by
+its own deadline. With [telemetry](../telemetry/README.md), an alert names
+a requested certificate that is still missing after 15 minutes.
+
+`idr.step-ca.allowed` limits what a service can declare, for one that others
+maintain:
+
+```nix
+# nix/role/ca/nixos-module.nix, in system.services.ca
+idr.step-ca.allowed."0d0d0d0d0d0d" = {
+  commonNames = ["orders"];
+  organizations = ["readers"];
+  domains = ["0d0d0d0d0d0d.mesh" "*.example.com"];
+};
+```
+
+### Other ACME clients
+
+An ACME provisioner of your own in `settings` validates the names that a client
+asks for at the client itself. On the mesh, step-ca resolves them by the `names`
+of its peers. Any ACME client works, as `step ca certificate`, Caddy or lego, and gets
+any name that resolves to it. Each side lets the other in: step-ca on its own
+port, the client on port 80, where step-ca asks for the proof:
+
+```nix
+# nix/role/app/nixos-module.nix, in system.services.app
+idr.mesh.id = "a9a9a9a9a9a9";
+idr.mesh.peers."5c5c5c5c5c5c" = {
+  psk = {sopsFile = ./ca-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  names = ["ca.example.com"];
+  inbound.challenge = {proto = "tcp"; port = 80;};
+};
+
+# nix/role/ca/nixos-module.nix, in system.services.ca
+imports = [
+  top.self.nixosConfigurations.alpha.config.system.services.app.idr.mesh.peers."5c5c5c5c5c5c".module
+];
+idr.mesh.peers."a9a9a9a9a9a9" = {
+  names = ["app.example.com"];
+  inbound.acme = {proto = "tcp"; port = 9000;};
+};
+```
+
+A certificate that `idr-update-certs` keeps in SOPS comes from step-ca with
 [`acmeServer`](../idr/certs/README.md#issue-and-update). For its DNS
 challenge step-ca looks up the public record itself, which needs
 `idr.network.dns.upstream = "physical";` in `system.services.ca`. The
-example issues 90-day certificates for the updater's 30-day renewal
-interval. Use a separate provisioner for clients that renew short-lived
-certificates.
+provisioner of the [first example](#an-authority) issues 90-day certificates
+for the updater's 30-day renewal interval. Use a separate provisioner for
+clients that renew short-lived certificates.
 
 ### Through an ingress
 

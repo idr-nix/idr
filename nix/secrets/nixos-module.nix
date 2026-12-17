@@ -199,7 +199,9 @@ top: moduleArgs @ {
     );
   certificates = import ./certificates.nix {
     inherit top lib pkgs;
-    files = lib.mapAttrs (name: source: toString (reference name source).path) sopsSources;
+    files =
+      lib.mapAttrs (name: source: toString (reference name source).path) sopsSources
+      // config.idr.secrets-certificates;
   };
 in {
   key = toString ./nixos-module.nix;
@@ -256,6 +258,12 @@ in {
         then null
         else "/var/lib/${stateDirectory}";
       defaultText = "The secret history directory when a previous value is retained.";
+    };
+    secrets-certificates = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = {};
+      internal = true;
+      description = "Further files with certificates whose expiry the machine measures with that of the SOPS secrets, by a name for the alert. A unit that replaces such a file wants idr-secrets-certificates.service.";
     };
     secrets-sops-groups = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
