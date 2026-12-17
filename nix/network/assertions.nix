@@ -18,16 +18,17 @@
   checks = attrs: f: lib.concatLists (lib.mapAttrsToList f attrs);
   known = name: members ? ${resolve name};
   distinct = xs: lib.allUnique (lib.filter (x: x != null) xs);
-  permits = v6: p: let
-    matches = lib.hasInfix ":";
-  in
-    (p.address == null || matches p.address == v6) && (p.sources == [] || lib.any (s: matches s == v6) p.sources);
+  # Other CIDR intersections are checked at build time.
+  coversFamily = a: b:
+    lib.any (network:
+      lib.elem network a.sources
+      && lib.any (s: lib.hasInfix ":" s == lib.hasInfix ":" network) b.sources)
+    top.idr-lib.allNetworks;
   conflict = a: b:
     (a.interface == null || b.interface == null || a.interface == b.interface)
     && (a.address == null || b.address == null || a.address == b.address)
-    && (a.sources == [] || b.sources == [] || lib.intersectLists a.sources b.sources != [])
     && portsOverlap a b
-    && lib.any (v6: permits v6 a && permits v6 b) [true false];
+    && (lib.intersectLists a.sources b.sources != [] || coversFamily a b || coversFamily b a);
   disjoint = xs: xs == [] || (!lib.any (conflict (lib.head xs)) (lib.tail xs) && disjoint (lib.tail xs));
   # Only selectors of the same rank can tie. IP spellings and CIDR
   # intersections are checked after normalization at build time.

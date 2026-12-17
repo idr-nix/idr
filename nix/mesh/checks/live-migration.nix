@@ -6,6 +6,7 @@ top: {lib, ...}: {
         publish = [
           {
             proto = "tcp";
+            sources = top.idr-lib.allNetworks;
             port = 8081;
           }
         ];
@@ -32,6 +33,7 @@ top: {lib, ...}: {
         system.services.app.idr.network.links.physical.publish = [
           {
             proto = "tcp";
+            sources = top.idr-lib.allNetworks;
             port = 8080;
           }
         ];
@@ -63,6 +65,7 @@ top: {lib, ...}: {
             namespaces.gateway.links.physical.publish = [
               {
                 proto = "tcp";
+                sources = top.idr-lib.allNetworks;
                 port = 8888;
               }
             ];

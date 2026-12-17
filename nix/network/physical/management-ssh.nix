@@ -1,6 +1,6 @@
 # Management SSH with a physical namespace: physical forwards its ports to
 # OpenSSH in root, or a socket in physical starts OpenSSH for each connection.
-{
+top: {
   config,
   lib,
   options,
@@ -24,6 +24,7 @@
     map (port: {
       inherit port;
       proto = "tcp";
+      sources = top.idr-lib.allNetworks;
     })
     cfg.ports;
 in {

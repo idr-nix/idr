@@ -121,7 +121,7 @@ top: {
   '';
 in {
   key = toString ./physical.nix;
-  imports = [./exporters.nix (lib.modules.importApply ./firewall.nix top) ./management-ssh.nix];
+  imports = [./exporters.nix (lib.modules.importApply ./firewall.nix top) (lib.modules.importApply ./management-ssh.nix top)];
   options.idr.network.physical = {
     units = lib.mkOption {
       type = lib.types.raw;

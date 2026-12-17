@@ -10,13 +10,26 @@ top: {lib, ...}: {
       proto = "tcp";
       port = n;
     };
+    publicPort = n: port n // {sources = top.idr-lib.allNetworks;};
     published = map (address: {
       inherit address;
+      sources =
+        if lib.hasInfix ":" address
+        then ["::/0"]
+        else ["0.0.0.0/0"];
       interface = "external";
       proto = "tcp";
       port = 10080;
       targetPort = 9080;
     }) ["10.88.0.1" "2001:db8:88::1"];
+    publishedUDP = sources: {
+      inherit sources;
+      proto = "udp";
+      address = "10.88.0.1";
+      interface = "external";
+      port = 10082;
+      targetPort = 9055;
+    };
     echo = lib.getExe guest.socat;
     udpProxy = {
       proto = "udp";
@@ -77,7 +90,7 @@ top: {lib, ...}: {
                         };
                       })
                   ];
-                  publish = [(port 8443)];
+                  publish = [(publicPort 8443)];
                   proxies.wildcard = {
                     listen = "0.0.0.0:9080";
                     target = "127.0.0.1:9080";
@@ -103,8 +116,8 @@ top: {lib, ...}: {
                 ];
               };
               b.dns.zones."example.test".upstream = "a";
-              c.links.root.publish = [(port 1234)];
-              c.links.b.publish = [(port 8443)];
+              c.links.root.publish = [(publicPort 1234)];
+              c.links.b.publish = [(publicPort 8443)];
               c.links.disabled.routes = [{destinations = ["10.0.0.0/8"];}];
             };
           }
@@ -177,17 +190,12 @@ top: {lib, ...}: {
                     {
                       proto = "tcp";
                       address = "2001:db8:88::1";
+                      sources = ["::/0"];
                       interface = "external";
                       port = 10081;
                       targetPort = 9056;
                     }
-                    {
-                      proto = "udp";
-                      address = "10.88.0.1";
-                      interface = "external";
-                      port = 10082;
-                      targetPort = 9055;
-                    }
+                    (publishedUDP ["10.88.0.2"])
                   ];
                 proxies = {
                   v6 = {
@@ -340,9 +348,10 @@ top: {lib, ...}: {
             mirror = {
               idr.network.join = "worker";
               idr.network.links.root.publish = [
-                (port 9056)
+                (publicPort 9056)
                 {
                   proto = "udp";
+                  sources = top.idr-lib.allNetworks;
                   port = 9055;
                 }
               ];
@@ -394,6 +403,7 @@ top: {lib, ...}: {
           specialisation.udpOnly.configuration.system.services.mirror.idr.network.links.root.publish = lib.mkForce [
             {
               proto = "udp";
+              sources = top.idr-lib.allNetworks;
               port = 9055;
             }
           ];
@@ -411,7 +421,7 @@ top: {lib, ...}: {
               };
             };
             idr.network.namespaces.worker.links.storage = {
-              publish = lib.mkForce [(lib.head published)];
+              publish = lib.mkForce [(lib.head published) (publishedUDP [])];
               routes = lib.mkForce (udpRoutes false ++ [{destinations = ["10.45.0.0/16"];}]);
             };
             idr.network.interfaces.left.match.macAddress = lib.mkForce "52:54:00:12:06:01";
@@ -763,7 +773,7 @@ top: {lib, ...}: {
               machine.succeed(nat_flow(9123))
               machine.succeed("touch /run/udp-moved")
               machine.wait_until_succeeds("test -e /run/udp-ok", timeout=12)
-              with subtest("a withdrawn UDP listener can still receive replies on an allowed route"):
+              with subtest("removing the last allowed UDP source withdraws the listener and preserves outbound replies"):
                   machine.fail("echo call | " + incoming + " | grep -Fx call")
                   machine.succeed("systemctl stop mirror",
                                   "systemd-run --unit=peer ip netns exec idr-caller ${echo} UDP4-RECVFROM:9123 EXEC:${guest.coreutils}/bin/cat")

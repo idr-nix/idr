@@ -75,6 +75,7 @@ in {
             {
               proto = "tcp";
               inherit port;
+              sources = top.idr-lib.allNetworks;
             }
           ];
           ssh =

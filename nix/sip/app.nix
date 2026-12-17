@@ -7,7 +7,10 @@ top: {
   ...
 }: let
   inherit (lib) mkOption types;
-  common = import ./options.nix {inherit lib;};
+  common = import ./options.nix {
+    inherit lib;
+    inherit (top.idr-lib) ip;
+  };
   app = config.idr.sip;
   meshId = config.idr.mesh.id;
   meshPrefix = config.idr.mesh.ipv6Prefix;
@@ -152,8 +155,9 @@ top: {
           Called numbers of inbound calls that go to this application, and
           prefixes of them that end in `*`; all of the trunk's calls when
           empty. A number wins over prefixes, and a longer prefix over a
-          shorter one. Trunks with the same `sources`, or without sources and
-          with the same `host`, must not share numbers or prefixes.
+          shorter one. Trunks with the same sources must not share numbers
+          or prefixes. With `sources = "auto"`, the host or registered
+          account identifies the source.
         '';
       };
       outboundNumbers = mkOption {
@@ -184,7 +188,7 @@ top: {
           gets it in the Request-URI.
         '';
       };
-      sources = common.sources "the provider";
+      sources = common.sources {trunk = true;};
       mediaEncryption = common.mediaEncryption "the provider";
       codecs = common.codecs "the provider";
       t38 = common.t38 "the provider";
@@ -230,8 +234,8 @@ top: {
           A registration that the gateway keeps up at the provider's `host`, for
           providers that send calls only to a registered address. One instance
           of the gateway registers at a time, and another takes over when it
-          stops. Calls to the registered address come from any source, unless
-          the trunk has `sources`. Trunks with the same provider account must
+          stops. With `sources = "auto"`, calls to the registered address
+          can come from any source. Trunks with the same provider account must
           have the same registration.
         '';
       };
@@ -306,7 +310,7 @@ top: {
           share their origins: any, when one of them lists none.
         '';
       };
-      sources = common.sources "the client group";
+      sources = common.sources {trunk = false;};
       mediaEncryption = common.mediaEncryption "the client group";
       codecs = common.codecs "the client group";
       t38 = common.t38 "the client group's phones";
@@ -517,11 +521,13 @@ in {
           trunks = mkOption {
             type = types.attrsOf trunk;
             default = {};
+            apply = lib.filterAttrs (_: t: t.sources != []);
             description = "SIP trunks that the gateway connects the application to, by names of letters, digits, `-` and `_`.";
           };
           clients = mkOption {
             type = types.attrsOf client;
             default = {};
+            apply = lib.filterAttrs (_: c: c.sources != []);
             description = "Groups of phones and softphones that call the application through the gateway, by names of letters, digits, `-` and `_`.";
           };
         }

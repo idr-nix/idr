@@ -144,7 +144,9 @@ The gateway takes the mail of whole domains for a client:
 
 ```nix
 # nix/role/mail/nixos-module.nix, in system.services.mail
-idr.network.links.physical.publish = [{proto = "tcp"; port = 25;}];
+idr.network.links.physical.publish = [
+  {proto = "tcp"; port = 25; sources = top.idr-lib.allNetworks;}
+];
 idr.kumomta = {
   clients.billing.receive = {
     domains = ["billing.example.com" "*.billing.example.com"];

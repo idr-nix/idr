@@ -16,7 +16,10 @@ top: {
   inherit (systemdPackage.stdenv.hostPlatform) system;
   pkgs = top.inputs.nixpkgs.legacyPackages.${system};
   meshId = config.idr.mesh.id;
-  common = import ./options.nix {inherit lib;};
+  common = import ./options.nix {
+    inherit lib;
+    inherit (top.idr-lib) ip;
+  };
 
   # The service manager names the unit after the service's full name.
   directory = dirOf config.configData."gateway.json".path;
@@ -151,10 +154,10 @@ top: {
   # set, and the numbers of its inbound trunks choose the trunk of a call. A
   # set's number, from 1000, follows from its sources, so that it stays the
   # same while other sets come and go.
-  # Trunks that register without sources are recognized by their registered
+  # Trunks that register with automatic sources are recognized by their registered
   # address instead, one set for each provider account.
   sourceKey = trunk:
-    if trunk.sources != []
+    if trunk.sources != "auto"
     then "s:" + lib.concatStringsSep "," (lib.sort lib.lessThan trunk.sources)
     else if trunk.registration != null
     then "r:" + accountOf trunk
@@ -164,6 +167,13 @@ top: {
   isOutbound = trunk: trunk.direction != "inbound";
   setKeys = lib.unique (lib.mapAttrsToList (_: sourceKey) trunks);
   setId = key: toString (1000 + lib.fromHexString (builtins.substring 0 7 (builtins.hashString "sha256" key)));
+  # Kamailio's permissions table interprets a zero mask as a single host.
+  permissionRanges = network:
+    if !lib.hasSuffix "/0" network
+    then [network]
+    else if ipv6 network
+    then ["::/1" "8000::/1"]
+    else ["0.0.0.0/1" "128.0.0.0/1"];
   sets = lib.listToAttrs (map (key: let
     members = lib.filterAttrs (_: trunk: sourceKey trunk == key) trunks;
     inboundMembers = lib.filterAttrs (_: isInbound) members;
@@ -172,7 +182,7 @@ top: {
     lib.nameValuePair (setId key) {
       sources =
         if lib.hasPrefix "s:" key
-        then first.sources
+        then lib.concatMap permissionRanges first.sources
         else [];
       host =
         if lib.hasPrefix "h:" key
@@ -310,7 +320,7 @@ top: {
         identityDomain = top.idr-lib.normalizeHost trunk.identityDomain;
         # For requests in the trunk's calls, which an outbound trunk has no
         # set for.
-        sources = lib.concatStringsSep ";" trunk.sources;
+        sources = lib.optionalString (trunk.sources != "auto") (lib.concatStringsSep ";" trunk.sources);
         port =
           if trunk.port == null
           then ""
@@ -451,8 +461,7 @@ top: {
       if client.transports == null
       then transport != "wss" && offers transport
       else lib.elem transport client.transports) (lib.attrValues clients);
-  # A port for each transport that a party uses, open to those parties'
-  # sources, or to any address when one of them has none.
+  # Kamailio checks automatic sources at runtime, after DNS or registration.
   publicPorts = lib.concatMap ({
     transport,
     proto,
@@ -463,8 +472,8 @@ top: {
     lib.optional (port != null && parties != []) {
       inherit proto port;
       sources =
-        if lib.any (party: party.sources == []) parties
-        then []
+        if lib.any (party: party.sources == "auto") parties
+        then top.idr-lib.allNetworks
         else lib.unique (lib.concatMap (party: party.sources) parties);
     }) [
     {
@@ -543,9 +552,8 @@ top: {
       else "ip";
     allowed = entry: let
       sources = lib.filter (source: ipv6 source == ipv6 local) entry.sources;
-      from = lib.optionalString (sources != []) "${family} saddr { ${lib.concatStringsSep ", " sources} } ";
     in
-      lib.optionalString (sources != [] || entry.sources == []) "${from}meta l4proto ${entry.proto} ct original proto-dst ${toString entry.port} accept\n";
+      lib.optionalString (sources != []) "${family} saddr { ${lib.concatStringsSep ", " sources} } meta l4proto ${entry.proto} ct original proto-dst ${toString entry.port} accept\n";
   in ''
     chain private_${family} {
       ct state established,related accept
@@ -1281,7 +1289,7 @@ in {
       requestsPerSecond = mkOption {
         type = types.ints.positive;
         default = 30;
-        description = "SIP request rate limit per source IP. The gateway drops excess requests. Trunks' `sources`, and the addresses of `host` and its SRV targets for trunks without `sources` or `registration`, are exempt.";
+        description = "SIP request rate limit per source IP. The gateway drops excess requests. Trunks' explicit sources and the resolved addresses of unregistered trunks with automatic sources are exempt.";
       };
       authFailures = mkOption {
         type = types.ints.positive;
@@ -1422,7 +1430,7 @@ in {
       }
       {
         assertion = lib.all (set: lib.length (lib.unique (map (trunk: trunks.${trunk}.calledNumber) set.inbound)) <= 1) (lib.attrValues sets);
-        message = "SIP trunks with the same sources, or without sources the same registered account or, unregistered, the same host, must take the called number from the same header (calledNumber).";
+        message = "SIP trunks with the same sources must take the called number from the same header (calledNumber). Automatic sources group trunks by registered account or, without registration, by host.";
       }
       {
         assertion = let
@@ -1439,7 +1447,7 @@ in {
           sets);
         in
           lib.allUnique claims;
-        message = "SIP trunks with the same sources, or without sources the same registered account or, unregistered, the same host, must not share numbers or prefixes, and at most one of them may take all numbers.";
+        message = "SIP trunks with the same sources must not share numbers or prefixes, and at most one may take all numbers. Automatic sources group trunks by registered account or, without registration, by host.";
       }
       {
         assertion = lib.allUnique (lib.concatMap (client:
@@ -1540,7 +1548,7 @@ in {
         in
           lib.length (lib.unique (map (trunk: {
               registration = trunk.registration // {domain = lib.toLower trunk.registration.domain;};
-              sources = lib.sort lib.lessThan trunk.sources;
+              sources = sourceKey trunk;
             })
             members))
           == 1) (lib.unique (map accountOf (lib.attrValues registering)));
@@ -1590,7 +1598,7 @@ in {
       # Both Kamailio and rtpengine bind the workload's mesh address.
       restartOnAddressChange = lib.mkDefault true;
       restartUnitsOnAddressChange = ["rtpengine"];
-      links.physical.publish = lib.optionals (!private) (publicPorts ++ [mediaRule]);
+      links.physical.publish = lib.optionals (!private) (publicPorts ++ [(mediaRule // {sources = top.idr-lib.allNetworks;})]);
       nftables.tables.sip_private = lib.mkIf private {
         family = "inet";
         content =

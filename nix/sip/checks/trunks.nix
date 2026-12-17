@@ -202,6 +202,7 @@ top: {lib, ...}: {
           psk.exec = "printf %s ${meshFixture.psk}";
           trunks.carrier = {
             host = "edge.carrier.example";
+            sources = "auto";
             domain = "carrier.test";
             port = null;
             fromUser = "+4930999";
@@ -216,6 +217,7 @@ top: {lib, ...}: {
           # The carrier's numbers of a prefix, through a trunk of one call.
           trunks.limited = {
             host = "edge.carrier.example";
+            sources = "auto";
             port = null;
             domain = "limited.test";
             numbers = ["+4930222*"];
@@ -229,23 +231,29 @@ top: {lib, ...}: {
           # Phones of one call at a time.
           clients.phones = {
             domain = "phones.test";
+            sources = top.idr-lib.allNetworks;
             maxCalls = 1;
           };
           # Phones whose users authenticate.
           clients.staff = {
             domain = "staff.test";
+            sources = top.idr-lib.allNetworks;
             authentication.users.alice.password.exec = "printf %s alice-secret";
+          };
+          clients.closed = {
+            domain = "closed.test";
+            sources = [];
           };
         };
       };
       process.argv = [(lib.getExe pkgsLinux.baresip) "-f" app];
       systemd.service = {
+        imports = [(import ./mesh-address.nix {pkgs = pkgsLinux;})];
         wantedBy = lib.mkOverride 900 [];
         wants = ["voice-health.service"];
         serviceConfig = {
           DynamicUser = true;
           WorkingDirectory = "/tmp";
-          ExecStartPre = import ./mesh-address.nix {pkgs = pkgsLinux;};
           Restart = "always";
           RestartSec = 2;
         };
@@ -407,6 +415,8 @@ top: {lib, ...}: {
               for machine in [alpha, beta]:
                   assert count(machine, "voice", f"provider@{address}:{port}") == 0, machine.name
 
+          # A different group on the same listener admits this address.
+          unanswered("192.168.1.12", "closed.test", "${phoneUac}", "1001", 5102)
           unanswered("192.168.1.11", "phones.test", "${phoneUac}", "1001", 5094)
           before = calls()
           run("emergency-call", f"{phone} -i 192.168.1.11 -key domain phones.test -sf ${phoneUac} -s 112 -p 5095 -d 10000")

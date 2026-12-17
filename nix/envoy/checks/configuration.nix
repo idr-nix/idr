@@ -758,10 +758,16 @@
     idr.network.links.physical.publish = [
       {
         proto = "tcp";
+        sources = top.idr-lib.allNetworks;
         port = {
           from = 8080;
           to = 8082;
         };
+      }
+      {
+        proto = "tcp";
+        port = staticPort;
+        sources = [];
       }
     ];
   };
@@ -779,6 +785,7 @@
       idr.network.links.physical.publish = [
         {
           proto = "tcp";
+          sources = top.idr-lib.allNetworks;
           port = {
             from = partnerGrant.port - 1;
             to = partnerGrant.port + 1;
@@ -786,6 +793,7 @@
         }
         {
           proto = "tcp";
+          sources = top.idr-lib.allNetworks;
           port = staticPort;
         }
       ];

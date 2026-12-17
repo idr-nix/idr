@@ -653,8 +653,8 @@ in {
       ];
       idr.mesh.id = "b2b2b2b2b2b2";
       idr.network.links.physical.publish = [
-        {proto = "tcp"; port = 443;}
-        {proto = "udp"; port = 443;}
+        {proto = "tcp"; port = 443; sources = top.idr-lib.allNetworks;}
+        {proto = "udp"; port = 443; sources = top.idr-lib.allNetworks;}
       ];
       idr.secrets.wildcard-tls = {sopsFile = ./tls.enc.json; key = "wildcard_pem";};
 

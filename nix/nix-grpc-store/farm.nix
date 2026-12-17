@@ -983,22 +983,15 @@ top: {
           inherit (cfg.meshClients) port;
           clients = cfg.meshClients.services;
         });
-    publish =
-      map (listener: {
+    publish = let
+      publishPort = port: {
         proto = "tcp";
-        inherit (listener) port;
-      })
-      (lib.filter (listener: listener.publish) frontends)
-      ++ lib.optionals (cfg.tunnel.port != null) [
-        {
-          proto = "tcp";
-          inherit (cfg.tunnel) port;
-        }
-        {
-          proto = "tcp";
-          port = cfg.tunnel.nodesPort;
-        }
-      ];
+        inherit port;
+        sources = top.idr-lib.allNetworks;
+      };
+    in
+      map (listener: publishPort listener.port) (lib.filter (listener: listener.publish) frontends)
+      ++ lib.optionals (cfg.tunnel.port != null) (map publishPort [cfg.tunnel.port cfg.tunnel.nodesPort]);
   };
 
   built = lib.attrValues (lib.mapAttrs farmOf farms);

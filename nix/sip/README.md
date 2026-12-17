@@ -127,7 +127,7 @@ gateway replies `488 Not Acceptable Here`.
 | `outboundNumbers` | Numbers the application may dial or transfer calls to through this trunk. Use exact numbers or prefixes ending in `*`, such as `"+4930*"`. The default `[]` allows any number. Configured emergency numbers are always allowed. |
 | `maxCalls` | Maximum concurrent calls through this trunk per gateway instance, counting inbound and outbound calls together. The default `null` sets no trunk limit. When either the trunk or application limit is reached, new calls receive `503`. Calls to configured emergency numbers still go through and count toward both limits. |
 | `calledNumber` | SIP field the gateway reads to match an inbound call against `numbers`. The default is `"requestUri"` (Request-URI), or `"to"` (`To` header) when `registration` is configured. Use `"pCalledPartyId"` if the provider sends the number in `P-Called-Party-ID`. The application receives the selected number in the Request-URI. |
-| `sources` | IP addresses or CIDR ranges the provider may send SIP from. With the default `[]`, a registered trunk accepts calls to its registered contact from any source IP. For an unregistered trunk, the gateway matches the source IP against the addresses of `host` and, when `port = null`, its DNS SRV targets. |
+| `sources` | IP addresses or CIDR ranges the provider may send SIP from. Omitting `sources` or setting it to `[]` disables the trunk. Set `sources = "auto";` to match the addresses of `host` and, when `port = null`, its DNS SRV targets. With `registration`, `"auto"` accepts calls to the registered contact from any source IP. |
 | `authentication` | By default, the gateway forwards the provider’s authentication challenges to the application. Set `username` and `password` for the gateway to answer SIP Digest challenges on outbound calls. Optionally set `realm` to restrict the credentials to that realm. |
 | `registration` | If the provider requires registration for incoming calls, set `registration = {};` to register at `host` using the trunk’s `authentication` credentials. Set `registration.authentication` if the registrar requires different credentials. One gateway instance maintains the registration at a time, and another takes over if it stops. Registration is disabled by default. |
 | `requestUriDomain`, `identityDomain` | The host of the Request-URI that the provider gets, and the host in `From` and `P-Asserted-Identity`. Both default to `host`, which the gateway still connects to. |
@@ -159,7 +159,10 @@ application. For example, `users = ["1001" "support"];` routes calls to
 default `users = [];`, the group handles any destination at this domain that
 no other group lists.
 
-Client groups support the same `sources`, `mediaEncryption`, `codecs`, `dtmf`,
+Set `sources` to the phones' addresses or networks. Use `top.idr-lib.allNetworks`
+to accept any source IP. Omitting `sources` or setting it to `[]` disables the group.
+
+Client groups support the same `mediaEncryption`, `codecs`, `dtmf`,
 `t38`, `pings` and `maxCalls` settings described under [Trunks](#trunks). On
 each gateway instance, `maxCalls` limits concurrent calls across all phones in
 the group.
@@ -243,10 +246,11 @@ top: {...}: {
 | `idr.sip.gateway.cdrs`, `idr.sip.gateway.captures`, `idr.sip.gateway.recordings` | `cdrs` configures call detail records. `captures` configures packet captures of SIP signaling and, optionally, media. `recordings` configures audio files for calls recorded by an application or trunk. See [Records](#records). |
 | `idr.sip.gateway.packages.kamailio`, `idr.sip.gateway.packages.rtpengine`, `idr.sip.gateway.packages.valkey` | Override the packages used by the gateway. The defaults are IDR’s builds of Kamailio and rtpengine, and `pkgs.valkey` from Nixpkgs. Valkey stores active call state so rtpengine can restore calls after a restart. |
 
-The gateway exempts addresses in a trunk’s `sources` from rate limiting and
-authentication bans. For trunks with neither `sources` nor `registration`,
-it exempts the addresses resolved from `host`, including DNS SRV targets
-when `port = null`.
+The gateway checks incoming calls against trunk addresses before client
+domains. A trunk with `sources = top.idr-lib.allNetworks;` therefore treats
+every source IP as a provider. The gateway exempts a trunk's listed sources
+from rate limiting and authentication bans. With `sources = "auto";` and no
+registration, it exempts the addresses of `host` and any DNS SRV targets.
 
 Phones can still place emergency calls from a rate-limited or banned IP. The
 group’s authentication requirements still apply. If authentication fails
@@ -255,8 +259,10 @@ the rest of the ban.
 
 A public gateway publishes a SIP listener only when at least one trunk or client
 group uses its transport. It opens that listener to the combined `sources` of
-those trunks and groups. If any of them leaves `sources` empty, the listener
-is open to every source IP. The UDP media port range is open to every source IP.
+those trunks and groups. A trunk with `sources = "auto";` opens its listener
+to every source IP. The gateway then checks each request against the trunk's
+current addresses or registered contact. The UDP media port range is open to
+every source IP.
 
 At startup, a public gateway uses the first public IPv4 address and the first public
 IPv6 address that the service mesh reports for the host. If the mesh reports
@@ -318,6 +324,7 @@ top: {...}: {
         # ...
         trunks.carrier = {
           host = "sip.carrier.example";
+          sources = "auto";
           transport = "tls";
           tlsProfile = "carrier";
         };

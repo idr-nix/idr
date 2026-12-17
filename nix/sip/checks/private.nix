@@ -93,10 +93,10 @@ top: {lib, ...}: {
         };
         process.argv = [(lib.getExe pkgsLinux.baresip) "-f" app];
         systemd.service = {
+          imports = [(import ./mesh-address.nix {pkgs = pkgsLinux;})];
           wantedBy = lib.mkOverride 900 [];
           serviceConfig.DynamicUser = true;
           serviceConfig.WorkingDirectory = "/tmp";
-          serviceConfig.ExecStartPre = import ./mesh-address.nix {pkgs = pkgsLinux;};
         };
       };
       nodes.beta = {

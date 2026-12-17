@@ -112,6 +112,7 @@ top: {
     })
   listeners);
   listenerPorts = lib.unique (map (entry: entry.port) listenerEntries);
+  publicListeners = cfg.public.enable && cfg.public.sources != [];
   relayPorts = {
     from = get "min-port" 20000;
     to = get "max-port" 29999;
@@ -267,7 +268,7 @@ top: {
   data = {
     inherit (cfg) relay slots drainLimit privateAddresses privateListeners;
     inherit listeners;
-    public = cfg.public.enable;
+    public = publicListeners;
     slotPorts = cfg.slotPorts.from;
     maxLifetime = get "max-allocate-lifetime" 3600;
     cli = set "cli";
@@ -405,7 +406,7 @@ in {
         type = types.listOf types.nonEmptyStr;
         default = [];
         example = ["203.0.113.0/24" "2001:db8::/32"];
-        description = "Addresses or networks that may reach the listening ports from the internet; any when empty.";
+        description = "Addresses or networks that may reach the listening ports from the internet. An empty list disables public listeners.";
       };
     };
 
@@ -720,14 +721,14 @@ in {
     idr.network = {
       nftables.tables.coturn_private = lib.mkIf (cfg.privateAddresses != []) {content = privateFirewall;};
       links.physical.publish =
-        lib.optionals cfg.public.enable (map (entry: entry // {inherit (cfg.public) sources;}) listenerEntries)
-        ++ lib.optionals (cfg.relay == "internet") relayEntries;
+        lib.optionals publicListeners (map (entry: entry // {inherit (cfg.public) sources;}) listenerEntries)
+        ++ lib.optionals (cfg.relay == "internet") (map (entry: entry // {sources = top.idr-lib.allNetworks;}) relayEntries);
       # Relays send to any port that peers use, from 1024 up. A mesh-mode gateway
       # with public listeners sends UDP to its clients' ports, when it sends
       # first after a silence that outlasted the flow; its relays are on the
       # mesh.
-      dns.upstream = lib.mkIf (cfg.relay == "internet" || cfg.public.enable) "physical";
-      links.physical.routes = lib.mkIf (cfg.relay == "internet" || cfg.public.enable) (top.idr-lib.uplinkRoutes (
+      dns.upstream = lib.mkIf (cfg.relay == "internet" || publicListeners) "physical";
+      links.physical.routes = lib.mkIf (cfg.relay == "internet" || publicListeners) (top.idr-lib.uplinkRoutes (
         map (entry:
           entry
           // {
@@ -738,7 +739,7 @@ in {
           })
         (
           if cfg.relay == "internet"
-          then lib.unique (map (entry: {inherit (entry) proto;}) relayEntries ++ lib.optional (cfg.public.enable && (listeners.udp != null || listeners.dtls != null)) {proto = "udp";})
+          then lib.unique (map (entry: {inherit (entry) proto;}) relayEntries ++ lib.optional (publicListeners && (listeners.udp != null || listeners.dtls != null)) {proto = "udp";})
           else [{proto = "udp";}]
         )
       ));

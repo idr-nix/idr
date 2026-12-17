@@ -54,14 +54,17 @@ top: {lib, ...}: {
             idr.network.links.physical.publish = [
               {
                 proto = "tcp";
+                sources = top.idr-lib.allNetworks;
                 port = 8445;
               }
               {
                 proto = "tcp";
+                sources = top.idr-lib.allNetworks;
                 port = 8443;
               }
               {
                 proto = "udp";
+                sources = top.idr-lib.allNetworks;
                 port = 8443;
               }
               # Only for beta's IPv4 address.
@@ -69,6 +72,10 @@ top: {lib, ...}: {
                 proto = "udp";
                 port = 8444;
                 sources = ["192.168.1.2/32"];
+              }
+              {
+                proto = "tcp";
+                port = 8444;
               }
             ];
             idr.mesh = {
@@ -162,6 +169,7 @@ top: {lib, ...}: {
             ipv6.configuration.system.services.front.idr.network.links.physical.publish = lib.mkForce [
               {
                 proto = "tcp";
+                sources = ["::/0"];
                 port = 8445;
                 address = "2001:db8:1::1";
               }
@@ -171,6 +179,7 @@ top: {lib, ...}: {
               front.idr.network.links.physical.publish = lib.mkForce [
                 {
                   proto = "tcp";
+                  sources = top.idr-lib.allNetworks;
                   port = {
                     from = 8443;
                     to = 8444;
@@ -182,6 +191,7 @@ top: {lib, ...}: {
                 links.physical.publish = [
                   {
                     proto = "tcp";
+                    sources = top.idr-lib.allNetworks;
                     port = 8080;
                   }
                 ];

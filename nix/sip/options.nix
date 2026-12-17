@@ -1,6 +1,10 @@
 # Options that applications and gateways share.
-{lib}: let
+{
+  lib,
+  ip,
+}: let
   inherit (lib) mkOption types;
+  sourceList = types.listOf (types.addCheck types.str ip.isNetwork);
 in rec {
   meshId = types.strMatching "[0-9a-f]{12}";
   # Names of trunks and client groups, which appear in keys and logs.
@@ -107,17 +111,27 @@ in rec {
       '';
     };
 
-  sources = what:
+  sources = {trunk}:
     mkOption {
-      type = types.listOf (types.strMatching "([0-9]{1,3}(\\.[0-9]{1,3}){3}|[0-9a-fA-F:]*:[0-9a-fA-F:.]*)(/[0-9]{1,3})?");
+      type =
+        if trunk
+        then types.either (types.enum ["auto"]) sourceList
+        else sourceList;
       default = [];
       example = ["192.0.2.0/27" "2001:db8:5::/48"];
-      description = ''
-        Addresses or networks that ${what} sends SIP from. When there are
-        any, a request must come from one of them to be ${what}'s, even with
-        valid credentials. The gateway's SIP ports are open only to the sources of
-        its trunks and client groups, or to any address when one of them has
-        none.
-      '';
+      description =
+        ''
+          Addresses or networks allowed to send SIP requests. The gateway
+          checks the source even with valid credentials. An empty list
+          disables this ${
+            if trunk
+            then "trunk"
+            else "client group"
+          }.
+        ''
+        + lib.optionalString trunk ''
+          Use `"auto"` to match the provider's host addresses or, with
+          registration, accept calls to the registered contact from any address.
+        '';
     };
 }

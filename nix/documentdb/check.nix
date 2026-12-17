@@ -63,6 +63,7 @@ top: {lib, ...}: {
           idr.network.links.physical.publish = [
             {
               proto = "tcp";
+              sources = top.idr-lib.allNetworks;
               port = 27017;
             }
           ];

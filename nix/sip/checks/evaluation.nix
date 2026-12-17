@@ -47,6 +47,11 @@
                 domain = "carrier.test";
                 sources = ["192.0.2.1"];
               };
+              trunks.disabled.host = "disabled.test";
+              clients.disabled = {
+                domain = "closed.test";
+                sources = [];
+              };
               authentication = {
                 username = "voice";
                 password = source "password";
@@ -72,6 +77,7 @@
     .config;
   listed = map (entry: {inherit (entry) file recipientMachines;}) config.idr.secrets-recipients;
   inherit (config.system.services) calls gateway;
+  app = gateway.idr.sip.gateway.apps."222222222222";
 in
   lib.assertMsg (listed
     == [
@@ -80,6 +86,7 @@ in
         file = (source "password").sopsFile;
       }
     ]) "An application must list its gateways' secret files with their machines of other projects."
+  && lib.assertMsg (lib.attrNames app.trunks == ["carrier"] && app.clients == {}) "Missing or empty sources must disable the SIP party even on a shared listener."
   && lib.assertMsg (lib.any (entry: entry.proto == "udp" && entry.port == 506) config.system.services.gateway.idr.network.links.physical.routes) "A gateway must reach a UDP trunk on a port below 1024."
   && lib.assertMsg
   (gateway.idr.mesh.singleton.enable

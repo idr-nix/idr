@@ -102,7 +102,7 @@
     || lib.any (p: lib.any (s: !lib.hasInfix ":" s) p.localAddresses) e.inbound
     || lib.any (r: lib.any (s: !lib.hasInfix ":" s) r.destinations) e.routes
     || lib.any (p:
-      (p.address == null || !lib.hasInfix ":" p.address) && (p.sources == [] || lib.any (s: !lib.hasInfix ":" s) p.sources))
+      (p.address == null || !lib.hasInfix ":" p.address) && lib.any (s: !lib.hasInfix ":" s) p.sources)
     e.publish;
   pairs = lib.unique (lib.concatLists (lib.mapAttrsToList (name: space:
     lib.mapAttrsToList (peer: _: lib.sort lib.lessThan [name peer]) (lib.filterAttrs (peer: e: wire e && spaces ? ${peer} && name != peer) space.links))

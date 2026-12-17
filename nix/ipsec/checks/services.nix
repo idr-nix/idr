@@ -236,12 +236,11 @@ top: {lib, ...}: {
                 };
                 process.argv = [(lib.getExe guestPkgs.baresip) "-f" voice];
                 systemd.service = {
+                  imports = [(import ../../sip/checks/mesh-address.nix {pkgs = guestPkgs;})];
                   wantedBy = lib.mkOverride 900 [];
                   serviceConfig = {
                     DynamicUser = true;
                     WorkingDirectory = "/tmp";
-                    RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
-                    ExecStartPre = import ../../sip/checks/mesh-address.nix {pkgs = guestPkgs;};
                   };
                 };
               };

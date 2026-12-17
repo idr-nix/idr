@@ -1753,6 +1753,7 @@ in {
         {
           proto = "tcp";
           port = cfg.httpRedirect.port;
+          sources = top.idr-lib.allNetworks;
         }
       ];
 

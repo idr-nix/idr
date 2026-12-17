@@ -40,7 +40,12 @@
     options =
       port
       // {
-        sources = option ipList [] "Client addresses or networks. Empty accepts any source.";
+        sources = mkOption {
+          type = ipList;
+          default = [];
+          example = top.idr-lib.allNetworks;
+          description = "Client addresses or networks allowed to connect. An empty list disables this publication.";
+        };
         interface = optional interface "Receiving interface in the publishing namespace.";
         address = optional types.nonEmptyStr "Destination address in the publishing namespace, by default all local addresses.";
         targetPort = optional types.port "Port on the receiver for a single published port. Defaults to the original destination port.";
@@ -150,7 +155,14 @@
         ipv6.peerAddress = address "ipv6";
         names = option (types.listOf types.nonEmptyStr) [] "Additional names resolving to the peer inside this namespace.";
         routes = option (types.listOf route) [] "Allow traffic through the peer to these destinations.";
-        publish = option (types.listOf publish) [] "Forward externally received ports on the peer into this namespace.";
+        publish = mkOption {
+          type = types.listOf publish;
+          default = [];
+          # Remove empty grants before deriving links and receiver ports. The
+          # daemon's v1 journals use an empty list for unrestricted access.
+          apply = lib.filter (entry: entry.sources != []);
+          description = "Forward externally received ports on the peer into this namespace.";
+        };
         proxies = option (types.attrsOf proxy) {} "Socket proxies listening here and connecting in the peer namespace.";
         symmetric = option types.bool true "Send replies to published connections back through the incoming link.";
         firewall.input = option types.lines "" "nftables rules for new connections from the peer before checking inbound grants.";

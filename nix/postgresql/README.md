@@ -337,7 +337,9 @@ system.services.ingress = {lib, ...}: let
   typed = type: {"@type" = "type.googleapis.com/envoy.extensions.${type}";};
 in {
   imports = [top.self.nixosConfigurations.db-1.config.system.services.shop-db.idr.envoy.gateways.public.module];
-  idr.network.links.physical.publish = [{proto = "tcp"; port = 5432;}];
+  idr.network.links.physical.publish = [
+    {proto = "tcp"; port = 5432; sources = top.idr-lib.allNetworks;}
+  ];
   idr.envoy.resources.listeners = [{
     name = "postgresql";
     address.socket_address = {address = "::"; port_value = 5432; ipv4_compat = true;};

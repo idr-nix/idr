@@ -33,18 +33,18 @@ top: {lib, ...}: {
           host = "192.168.1.1";
           port = 5080;
           domain = "provider.test";
-          sources = ["192.168.1.1"];
+          sources = top.idr-lib.allNetworks;
           numbers = ["+4930111"];
           dtmf = "inband";
         };
       };
       process.argv = [(lib.getExe pkgsLinux.baresip) "-f" app];
       systemd.service = {
+        imports = [(import ./mesh-address.nix {pkgs = pkgsLinux;})];
         wantedBy = lib.mkOverride 900 [];
         serviceConfig = {
           DynamicUser = true;
           WorkingDirectory = "/tmp";
-          ExecStartPre = import ./mesh-address.nix {pkgs = pkgsLinux;};
           Restart = "always";
           RestartSec = 2;
         };
@@ -78,7 +78,7 @@ top: {lib, ...}: {
           trunks.provider = {
             host = "192.168.1.1";
             domain = "provider.test";
-            sources = ["192.168.1.1"];
+            sources = top.idr-lib.allNetworks;
             direction = "inbound";
             numbers = ["+4930333"];
           };

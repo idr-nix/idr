@@ -171,13 +171,21 @@ on the original ports.
       port = 8443;
       targetPort = 443;
     }
-    {proto = "udp"; port = {from = 50000; to = 50100;};}
+    {
+      proto = "udp";
+      port = {from = 50000; to = 50100;};
+      sources = ["0.0.0.0/0" "::/0"];
+    }
   ];
 }
 ```
 
-By default a publication accepts any client on the uplinks. It preserves
-the client address. Replies use the same link unless you set
+Omitting `sources` or setting it to `[]` disables the publication.
+Use `"0.0.0.0/0"` for all IPv4 clients, `"::/0"` for all IPv6 clients, or
+`top.idr-lib.allNetworks` for both. If you set `address`, use only sources
+of the same address family.
+
+The receiver sees the client address. Replies use the same link unless you set
 `symmetric = false`. A process in the publishing namespace needs
 [`inbound`](#connect-two-namespaces) to reach the receiver locally.
 

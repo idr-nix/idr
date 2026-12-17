@@ -113,7 +113,7 @@ top: {
       then "net.ipv6.conf.all.forwarding"
       else "net.ipv4.ip_forward";
     enabled = lib.elem (config.boot.kernel.sysctl.${key} or null) [true 1 "1"];
-    publishes = p: (p.address == null || matches p.address) && (p.sources == [] || lib.any matches p.sources);
+    publishes = p: (p.address == null || matches p.address) && lib.any matches p.sources;
   in
     lib.any (s:
       lib.any (route: lib.any matches route.destinations) (s.links.root.routes or [])

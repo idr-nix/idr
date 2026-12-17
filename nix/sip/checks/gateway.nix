@@ -424,6 +424,7 @@ top: {lib, ...}: {
                   };
                   # Registrars over TLS, likewise.
                   trunks.secureRegistrar = {
+                    sources = "auto";
                     host = "192.168.1.1";
                     port = 5094;
                     transport = "tls";
@@ -436,6 +437,7 @@ top: {lib, ...}: {
                     };
                   };
                   trunks.impostorRegistrar = {
+                    sources = "auto";
                     host = "192.168.1.1";
                     port = 5095;
                     transport = "tls";
@@ -450,6 +452,7 @@ top: {lib, ...}: {
                   # A provider that sends calls to the address that the gateway
                   # registers.
                   trunks.registered = {
+                    sources = "auto";
                     host = "192.168.1.1";
                     port = 5080;
                     domain = "registrar.test";
@@ -462,6 +465,7 @@ top: {lib, ...}: {
                   };
                   clients.phones = {
                     domain = "sip.example.test";
+                    sources = top.idr-lib.allNetworks;
                     users = ["1001"];
                     authentication.users.phone.password.exec = "printf %s phone-secret";
                     authentication.users.phone.numbers = ["2001"];
@@ -475,12 +479,14 @@ top: {lib, ...}: {
                   # Phones whose media is encrypted.
                   clients.srtp = {
                     domain = "srtp.example.test";
+                    sources = top.idr-lib.allNetworks;
                     users = ["1001"];
                     mediaEncryption = ["sdes" "dtls"];
                   };
                   # Browsers, from one page only.
                   clients.browsers = {
                     domain = "web.example.test";
+                    sources = top.idr-lib.allNetworks;
                     transports = ["wss"];
                     origins = ["https://phone.example.test"];
                     mediaEncryption = ["dtls"];
@@ -1065,9 +1071,10 @@ top: {lib, ...}: {
                 gateway = mesh_address(alpha, "gateway", "${gatewayId}")
                 holder = mesh_address(beta, "gateway", "${gatewayId}")
                 voice = mesh_address(alpha, "voice", "${voiceId}")
+                # UDP can deliver the phone's 180 Ringing after the 200 OK.
                 alpha.succeed(
                     f"nsenter --net=/run/idr-mesh-netns/voice/namespace ${sipp} -sf ${appUac} [{gateway}]:5060 -s phone -key domain sip.example.test"
-                    + f" -i {voice} -p 5090 -m 1 -d 2000 -timeout 30 -timeout_error -trace_err -nostdin -trace_msg -message_file /tmp/replica.log"
+                    + f" -i {voice} -p 5090 -m 1 -d 2000 -pause_msg_ign -timeout 30 -timeout_error -trace_err -nostdin -trace_msg -message_file /tmp/replica.log"
                 )
                 alpha.succeed(f"grep -q 'Record-Route: <sip:\\[{holder}\\]' /tmp/replica.log")
                 alpha.succeed("systemctl stop gateway.service")

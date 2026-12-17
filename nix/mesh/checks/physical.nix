@@ -125,10 +125,12 @@ top: {lib, ...}: {
             publish = [
               {
                 proto = "tcp";
+                sources = top.idr-lib.allNetworks;
                 port = 8084;
               }
               {
                 proto = "udp";
+                sources = top.idr-lib.allNetworks;
                 port = 8085;
               }
             ];
@@ -136,10 +138,12 @@ top: {lib, ...}: {
           system.services.app.idr.network.links.physical.publish = [
             {
               proto = "tcp";
+              sources = top.idr-lib.allNetworks;
               port = 8083;
             }
             {
               proto = "udp";
+              sources = top.idr-lib.allNetworks;
               port = 8086;
             }
           ];
@@ -151,10 +155,12 @@ top: {lib, ...}: {
             publish = [
               {
                 proto = "tcp";
+                sources = top.idr-lib.allNetworks;
                 port = 8080;
               }
               {
                 proto = "udp";
+                sources = top.idr-lib.allNetworks;
                 port = 8086;
               }
             ];
@@ -193,6 +199,7 @@ top: {lib, ...}: {
               }
               {
                 proto = "udp";
+                sources = top.idr-lib.allNetworks;
                 port = {
                   from = 8085;
                   to = 8086;
@@ -205,6 +212,7 @@ top: {lib, ...}: {
             publish = [
               {
                 proto = "tcp";
+                sources = top.idr-lib.allNetworks;
                 port = 8082;
               }
             ];

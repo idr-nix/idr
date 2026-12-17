@@ -340,6 +340,11 @@ in
       && (b.port.from or b.port) <= (a.port.to or a.port);
 
     /**
+    All IPv4 and IPv6 networks, for example for the sources of a public listener.
+    */
+    allNetworks = ["0.0.0.0/0" "::/0"];
+
+    /**
     Route selected traffic through an uplink and use its source address.
     A grant without destinations applies to both IP families.
 
@@ -363,7 +368,7 @@ in
     uplinkRoutes = grants:
       map (grant:
         {
-          destinations = ["0.0.0.0/0" "::/0"];
+          destinations = allNetworks;
         }
         // grant // {masquerade = true;})
       grants;

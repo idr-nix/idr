@@ -119,15 +119,16 @@ top: {
       listen = loopback;
       target = loopback;
     };
-    publish =
-      lib.optional (instance.allowedIPs != []) (client // {sources = instance.allowedIPs;})
-      ++ lib.optional (peers != []) {
+    publish = [
+      (client // {sources = instance.allowedIPs;})
+      {
         inherit interface;
         address = instance.address;
         sources = peers;
         proto = "tcp";
         port = peerPort;
-      };
+      }
+    ];
     routes =
       lib.optional (peers != []) {
         inherit interface;

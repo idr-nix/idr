@@ -55,6 +55,7 @@ in {
       idr.coturn = {
         relay = "mesh";
         relayTo = [mediaId];
+        public.sources = top.idr-lib.allNetworks;
         settings = {
           realm = cfg.realm;
           listening-port = cfg.listeningPort;
@@ -210,9 +211,9 @@ of every service in `relayTo`. Use separate gateways for different sets of peers
 | `tls-listening-port` | 5349, TLS over TCP and optional DTLS over UDP | The same clients, when both `cert` and `pkey` are set. Set `dtls = true` to enable DTLS. |
 | `min-port`, `max-port` | 20000–29999, UDP and TCP | Peers allowed by the [relay mode](#turn-and-stun-gateways). |
 
-Public listeners accept any public source by default. Restrict them with
-`idr.coturn.public.sources` or turn them off with
-`idr.coturn.public.enable = false`. Keep at least one listener enabled and
+Set `idr.coturn.public.sources` to the client networks or `top.idr-lib.allNetworks`.
+Omitting the list, setting it to `[]` or setting `idr.coturn.public.enable = false`
+disables public listeners. Keep at least one listener enabled and
 choose listening ports outside the relay range of the same transport. With
 `no-tcp-relay = true`, the gateway opens only UDP relay ports, and with
 `no-udp-relay = true` only TCP ones. Clients can still allocate a UDP relay

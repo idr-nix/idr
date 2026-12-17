@@ -44,6 +44,7 @@ top: {lib, ...}: {
         publish = port: [
           {
             proto = "tcp";
+            sources = top.idr-lib.allNetworks;
             inherit port;
           }
         ];

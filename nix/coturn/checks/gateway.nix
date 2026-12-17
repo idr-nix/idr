@@ -77,6 +77,7 @@ top: {lib, ...}: {
               id = turnId;
               peers.${mediaId}.psk = meshFixture.secret "psk";
             };
+            idr.coturn.public.sources = top.idr-lib.allNetworks;
             idr.coturn.settings = {
               realm = "turn.test";
               use-auth-secret = true;
@@ -104,6 +105,7 @@ top: {lib, ...}: {
             idr.coturn = {
               relay = "mesh";
               relayTo = [mediaId];
+              public.sources = top.idr-lib.allNetworks;
               settings = {
                 realm = "turn.test";
                 use-auth-secret = true;
@@ -267,14 +269,18 @@ top: {lib, ...}: {
             beta.succeed("grep --recursive --quiet --fixed-strings dh-file=/run/idr-coturn-turn/secrets/ /run/idr-coturn-turn")
             beta.succeed("cp ${dhParameters "two"} /run/turn-dh/parameters.pem")
             beta.wait_until_succeeds(f"test $({reread}) -gt {seen}", timeout=30)
+            # The supervisor logs the change before it answers the reload.
+            beta.wait_until_succeeds("systemctl show turn-renewal.service -p ActiveState --value | grep -Fx inactive", timeout=30)
             assert current("turn")["pid"] == before["pid"], status("turn")
 
         with subtest("a restarted supervisor finds its generation again, which goes on serving"):
             before = current("turn")
             main = beta.succeed("systemctl show turn.service --property=MainPID --value").strip()
             beta.succeed("systemctl kill --kill-whom=main --signal=SIGKILL turn.service")
-            beta.wait_until_succeeds(f"test \"$(systemctl show turn.service --property=MainPID --value)\" != {main} && systemctl is-active turn.service", timeout=30)
-            beta.wait_until_succeeds("test $(jq '.content.time' /run/idr-coturn-turn/status.json) -gt $(( $(date +%s) - 3 ))", timeout=30)
+            stopped = int(beta.succeed("date +%s"))
+            beta.wait_until_succeeds(f"test $(jq '.content.time' /run/idr-coturn-turn/status.json) -gt {stopped}", timeout=30)
+            beta.succeed("systemctl is-active turn.service")
+            assert beta.succeed("systemctl show turn.service --property=MainPID --value").strip() not in ["0", main]
             assert current("turn")["pid"] == before["pid"], status("turn")
             lossless(client("-W north2 -u restarted -e 192.168.1.1 -r 3480 -n 20 -z 20"))
 
