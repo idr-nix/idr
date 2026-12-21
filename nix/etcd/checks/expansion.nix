@@ -12,6 +12,11 @@ top: {lib, ...}: {
               instances.alpha.peers = lib.mkForce {};
               rbac.endpoints = lib.mkForce [{domain = "etcd-alpha.example.test";}];
             };
+            specialisation.previous.configuration.system.services."idr-etcd-main@alpha".idr.etcd = {
+              name = lib.mkForce "previous";
+              membershipCoordinator = lib.mkForce "previous";
+              initialClusterState = lib.mkForce "existing";
+            };
             specialisation.expand.configuration.idr.etcd.clusters.main.instances.alpha = {
               peers = lib.mkOverride 40 {
                 beta = {};
@@ -46,12 +51,20 @@ top: {lib, ...}: {
         assert len(first["members"]) == 1
         alpha.succeed(admin + "put /application/item retained")
 
-        with subtest("two concurrent starts before the coordinator upgrade"):
+        def admission_listener():
+            listeners = alpha.succeed("ip netns exec physical ss -6Hltn 'sport = :1022'").splitlines()
+            assert len(listeners) == 1, listeners
+            return listeners[0].split()[3]
+
+        with subtest("two concurrent starts across a coordinator rename"):
+            alpha.succeed("/run/booted-system/specialisation/previous/bin/switch-to-configuration test", timeout=timedelta(seconds=120))
+            previous = admission_listener()
             beta.start()
             gamma.start()
             for vm in (beta, gamma):
                 vm.wait_for_unit("idr-etcd-wg-keys.service")
-            alpha.succeed("/run/current-system/specialisation/expand/bin/switch-to-configuration test", timeout=timedelta(seconds=120))
+            alpha.succeed("/run/booted-system/specialisation/expand/bin/switch-to-configuration test", timeout=timedelta(seconds=120))
+            assert admission_listener() != previous
             beta.wait_for_unit("idr-etcd-main@beta.service", timeout=timedelta(seconds=90))
             gamma.wait_for_unit("idr-etcd-main@gamma.service", timeout=timedelta(seconds=90))
             live = json.loads(alpha.succeed(admin + "member list -w json"))

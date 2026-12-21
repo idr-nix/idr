@@ -60,7 +60,11 @@ top: {
   inherit (host) peerPort membershipPort tlsGroup tlsState tlsUnit;
   coordinates = instance: instance.membershipCoordinator == instance.name && instance.initialClusterState == "existing";
   coordinators = lib.filterAttrs (_: instance: coordinates instance) instances;
-  admissionUnit = instance: "idr-etcd-admit-${instance.cluster}";
+  admissionListener = instance: "[${instance.address}]:${toString membershipPort}";
+  # NixOS leaves active sockets bound to their old address on a switch.
+  admissionUnit = instance: let
+    binding = builtins.toJSON [physical.enabled (admissionListener instance)];
+  in "idr-etcd-admit-${instance.cluster}-${top.idr-lib.shortHash 16 binding}";
   admission = pkgs.writers.writeNu "idr-etcd-admit" (builtins.readFile ./membership.nu);
   deviceUnit =
     if physical.enabled
@@ -261,7 +265,7 @@ in {
       systemd.sockets = lib.mapAttrs' (_: instance:
         lib.nameValuePair (admissionUnit instance) (physical.socket {
           wantedBy = ["sockets.target"];
-          listenStreams = ["[${instance.address}]:${toString membershipPort}"];
+          listenStreams = [(admissionListener instance)];
           socketConfig = {
             FreeBind = true;
             Accept = true;
