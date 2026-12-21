@@ -62,18 +62,21 @@ system.services."222222222222" = {
 };
 ```
 
-The other service, `333333333333`, declares `222222222222` as its peer with the
-same PSK. To give the PSK once, as a secret source, let it import the module
-that this service has for it:
+To share the PSK, import the module that `222222222222` provides for
+`333333333333`. The PSK must have a [secret source](../secrets/README.md#secrets-in-module-options)
+that both machines can read.
 
 ```nix
 system.services."333333333333" = {
   imports = [
     config.system.services."222222222222".idr.mesh.peers."333333333333".module
   ];
-  idr.mesh.id = "333333333333";
 };
 ```
+
+The module sets `idr.mesh.id` to `333333333333` by default. This enables
+the mesh workload. Use the same ID in all peer declarations for this
+service and in any explicit `idr.mesh.id` setting.
 
 For a service on another machine, take the module from that machine's
 configuration. The PSK's SOPS file needs the machines of other projects that

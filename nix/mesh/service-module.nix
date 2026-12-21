@@ -121,7 +121,7 @@ in {
     };
 
     peers = mkOption {
-      type = types.attrsOf (types.submodule (peer: {
+      type = types.attrsOf (types.submodule (peer @ {name, ...}: {
         options.etcd = mkOption {
           type = types.nullOr types.str;
           default = null;
@@ -197,18 +197,19 @@ in {
           type = types.deferredModule;
           readOnly = true;
           description = ''
-            Module for the peer service to import, for a peer in this service's
-            cluster that is not linked: it declares this service as its peer, with the same PSK,
-            and trusts the certificates of `idr.mesh.tls`,
-            so that the PSK is given once. The PSK must then be a secret
-            source, which both services' machines read.
+            A WireGuard peer in the same mesh cluster can import this module.
+            The module sets the importing service's `idr.mesh.id` to `<id>`
+            by default. It configures the peer to use the same PSK and trust
+            certificates from this service's `idr.mesh.tls`. Both machines
+            need access to the PSK's secret source.
           '';
         };
         config.module = {
+          idr.mesh.id = lib.mkDefault name;
           assertions = [
             {
               assertion = peer.config.psk != null && peer.config.psk ? source;
-              message = "idr.mesh.peers.${peer.name}.module of service ${cfg.id} needs a psk that carries its source, as the secrets of idr.secrets do: the peer's machine provides it too.";
+              message = "idr.mesh.peers.${name}.module of service ${cfg.id} needs a psk that carries its source, as the secrets of idr.secrets do: the peer's machine provides it too.";
             }
           ];
           idr.mesh.peers.${cfg.id} = {

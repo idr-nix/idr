@@ -22,6 +22,7 @@
             process.argv = ["/bin/true"];
             services.nested = {
               idr.mesh.id = "444444444444";
+              idr.mesh.peers."333333333333" = {inherit psk;};
               idr.preset.enable = false;
             };
           };
@@ -39,8 +40,10 @@
             process.argv = ["/bin/true"];
           };
           system.services.second = {
-            imports = [config.system.services.first.idr.mesh.peers."333333333333".module];
-            idr.mesh.id = "333333333333";
+            imports = [
+              config.system.services.first.idr.mesh.peers."333333333333".module
+              config.system.services.plain.services.nested.idr.mesh.peers."333333333333".module
+            ];
             process.argv = ["/bin/true"];
           };
         })
@@ -67,6 +70,7 @@ in
   && lib.assertMsg (!services.plain.idr.mesh.enable && !services.plain.idr.preset.enable && !(given.systemd.services.plain.serviceConfig ? Slice)) "An ordinary service must retain its defaults."
   && lib.assertMsg (services.first.idr.preset.enable && services.plain.services.nested.idr.mesh.enable && !services.plain.services.nested.idr.preset.enable) "Mesh IDs activate nested workloads and permit preset overrides."
   && lib.assertMsg (!services.off.idr.preset.enable && services.off.idr.network.units == [] && !(given.systemd.services ? off-worker)) "A disabled mesh must not change service placement or add helpers."
-  && lib.assertMsg (lib.attrNames reverse == ["222222222222"]) "The peer's module must declare the service as the peer's peer."
+  && lib.assertMsg (services.second.idr.mesh.enable && services.second.idr.mesh.id == "333333333333") "The imported peers must supply the receiving service's mesh ID."
+  && lib.assertMsg (lib.attrNames reverse == ["222222222222" "444444444444"]) "The imported peers must declare both services as peers."
   && lib.assertMsg (reverse."222222222222".psk.source.key == "password" && failed given == []) "The peer's module must pass the service's PSK on."
   && lib.assertMsg (failed reference != []) "The peer's module must refuse a PSK that carries no source."

@@ -104,7 +104,6 @@ top: {
     config.module = {config, ...}: {
       imports = [top.self.modules.service.mesh mesh.peers.${name}.module routing];
       config = {
-        idr.mesh.id = lib.mkDefault name;
         idr.mesh.singleton.enable = lib.mkIf a.failover true;
         idr.ipsecRouting.attachments.${mesh.id} = spec a;
         assertions = [

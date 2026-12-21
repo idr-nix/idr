@@ -3,9 +3,9 @@
 # machine log in through the mesh as their roles, with the environment that
 # their client module gives them, each to its own database; the cluster
 # refuses other logins, and a role that it no longer declares loses its
-# login. A person on alpha logs in through beta's ingress with an access
-# token, as the role of the token's group. A backup brings a dropped database
-# back.
+# login. Goose migrates a database through its client module alone. A person
+# on alpha logs in through beta's ingress with an access token, as the role of
+# the token's group. A backup brings a dropped database back.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: {
     checks.yugabytedb = pkgs.testers.runNixOSTest ({
@@ -60,6 +60,12 @@ top: {lib, ...}: {
             inherit psk;
             ycql = true;
           };
+          clients.migrator = {
+            meshId = "99aa99aa99aa";
+            inherit psk;
+            database = "events";
+          };
+          ysql.databases.events.owner = "migrator";
           ysql.roles.report = {
             options."CONNECTION LIMIT" = 5;
             password = {exec = "printf %s report-password";};
@@ -99,6 +105,19 @@ top: {lib, ...}: {
         system.services = {
           shop = application ids.shop [database.clients.shop.module] sleeping;
           events = application ids.events [database.clients.events.module] sleeping;
+          migrate = {
+            imports = [top.self.modules.service.goose database.clients.migrator.module];
+            idr.goose.migrationsDirs = [
+              (pkgs.writeTextDir "001_topics.sql" ''
+                -- +goose Up
+                CREATE TABLE topics (name text PRIMARY KEY);
+                GRANT SELECT ON topics TO events;
+                INSERT INTO topics VALUES ('orders');
+                -- +goose Down
+                DROP TABLE topics;
+              '')
+            ];
+          };
           # The ingress.
           gateway = {
             imports = [top.self.modules.service.envoy nodes.alpha.system.services.db-1.idr.envoy.gateways.public.module];
@@ -187,6 +206,11 @@ top: {lib, ...}: {
           with subtest("YCQL for the client that may reach it"):
               beta.succeed(inside("${python}/bin/python ${ycql} " + host, "events"))
               beta.fail(inside(f"timeout 5 ${pkgs.pkgsLinux.python3}/bin/python -c 'import socket; socket.create_connection((\"{host}\", 9042), 3)'", "shop"))
+
+          with subtest("Goose migrates YSQL at boot through the imported client"):
+              beta.wait_for_unit("migrate.service")
+              beta.succeed(sql("events", "SELECT name || ':' || tableowner FROM topics, pg_tables WHERE tablename = 'topics'") + " | grep -x orders:migrator")
+              alpha.succeed("idr-yugabytedb db-1 ysqlsh -At -d events -c 'SELECT array_agg(version_id) FROM goose_db_version WHERE version_id > 0 AND is_applied' | grep -Fx '{1}'")
 
           with subtest("the cluster refuses other logins"):
               def login(service, variables, statement="SELECT 1"):
