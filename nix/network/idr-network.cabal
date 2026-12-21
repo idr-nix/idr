@@ -27,6 +27,7 @@ executable idr-network
     MAlonzo.Code.Agda.Builtin.Bool
     MAlonzo.Code.Agda.Builtin.Equality
     MAlonzo.Code.Agda.Builtin.List
+    MAlonzo.Code.Agda.Builtin.Nat
     MAlonzo.Code.Agda.Primitive
     MAlonzo.RTE
 
@@ -38,14 +39,18 @@ executable idr-network
     IDR.Network.Kernel
     IDR.Network.Link
     IDR.Network.Metrics
+    IDR.Network.MTU
     IDR.Network.Netlink
     IDR.Network.Performance
+    IDR.Network.Probe
     IDR.Network.Proxy
     IDR.Network.Routing
     IDR.Network.Watch
+    IDR.Network.WireGuard
     MAlonzo.Code.Agda.Builtin.Bool
     MAlonzo.Code.Agda.Builtin.Equality
     MAlonzo.Code.Agda.Builtin.List
+    MAlonzo.Code.Agda.Builtin.Nat
     MAlonzo.Code.Agda.Primitive
     MAlonzo.Code.IDR.Network.Foreign
     MAlonzo.Code.IDR.Network.Policy

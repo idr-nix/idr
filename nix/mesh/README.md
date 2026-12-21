@@ -40,6 +40,10 @@ idr.etcd.clusters.main.rbac = lib.mkMerge [
 Leave `publicAddresses` empty (the default) to discover publicly routable
 addresses on the uplink. On machines using the default `physical` namespace,
 WireGuard keeps its UDP socket there and its interface in the workload.
+For changing uplinks, set `idr.network.wireguardMTU.enable = true` on
+both machines to [adjust the MTU per peer](../network/README.md#adapt-wireguard-to-the-path-mtu).
+This also lets the workload firewall accept tagged probe requests on
+WireGuard after the workload's own input rules.
 
 `portRange` defaults to `30000`-`32767`. The first port is reserved for UDP health
 checks; WireGuard instances use the remaining ports.

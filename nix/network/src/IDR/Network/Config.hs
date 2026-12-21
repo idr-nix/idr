@@ -35,8 +35,18 @@ data Config = Config
     excludedInterfaces :: [Device],
     proxies :: Map String String,
     units :: Map String Requirements,
+    wireguardMTU :: [WireGuardMTU],
     interval :: Int
   }
+
+data WireGuardMTU = WireGuardMTU
+  { namespace :: Name,
+    interface :: Device,
+    transportNamespace :: Name,
+    fallbackMTU :: Maybe Int,
+    maxPathMTU :: Int
+  }
+  deriving (Eq, Ord, Show, Generic, FromJSON)
 
 data Requirements = Requirements {namespace :: Name, requiredLinks :: [Name], interfaces :: [Device]} deriving (Generic, FromJSON)
 
@@ -426,6 +436,7 @@ instance FromJSON Config where
         <*> o .:? "excludedInterfaces" .!= []
         <*> o .:? "proxies" .!= M.empty
         <*> o .: "units"
+        <*> o .:? "wireguardMTU" .!= []
         <*> o .: "interval"
     validate cfg
     pure cfg
@@ -462,6 +473,14 @@ validate cfg = do
   distinct "namespace address" (map (.ipv6) (M.elems spaces) ++ mapMaybe (.ipv4) (M.elems spaces))
   distinct "namespace path" (map (.path) (M.elems spaces))
   distinct "public name" (mapMaybe (.public) (M.elems spaces))
+  distinct "WireGuard MTU interface" [(wg.namespace, wg.interface) | wg <- cfg.wireguardMTU]
+  forM_ cfg.wireguardMTU $ \wg -> do
+    unless (M.member wg.namespace spaces && M.member wg.transportNamespace spaces) $
+      fail ("Unknown namespace for WireGuard MTU management: " ++ show wg)
+    unless (wg.maxPathMTU >= 1280 && wg.maxPathMTU <= 65535) $
+      fail ("Invalid maximum path MTU for " ++ show wg.interface)
+    unless (all (\mtu -> mtu >= 1280 && mtu <= 65455) wg.fallbackMTU) $
+      fail ("Invalid WireGuard fallback MTU for " ++ show wg.interface)
   forM_ cfg.devices $ \d ->
     unless (M.member d.namespace spaces) $
       fail ("Unknown destination namespace for " ++ d.nic.device)

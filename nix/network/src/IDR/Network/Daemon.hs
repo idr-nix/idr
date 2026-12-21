@@ -29,11 +29,12 @@ import IDR.Common.Log (describe, logLine, trySync)
 import IDR.Common.NetworkNamespace qualified as NS
 import IDR.Common.Process (callChild, limitDescriptors)
 import IDR.Common.State (decodeJson, encodeState, readJson, readSaved)
-import IDR.Network.Config
+import IDR.Network.Config as Config
 import IDR.Network.Firewall qualified as Firewall
 import IDR.Network.Handoff qualified as Handoff
 import IDR.Network.Kernel
 import IDR.Network.Link qualified as Link
+import IDR.Network.MTU qualified as MTU
 import IDR.Network.Metrics qualified as Metrics
 import IDR.Network.Netlink (inspect, neighbours)
 import IDR.Network.Performance qualified as Perf
@@ -69,6 +70,8 @@ data Report = Report
     duration :: Double,
     reconciliations :: Integer,
     performance :: Maybe Perf.Stats,
+    wireguardMTU :: Maybe MTU.Stats,
+    wireguardMTUErrors :: Maybe (Map String String),
     failures :: Integer
   }
   deriving (Generic, FromJSON, ToJSON)
@@ -124,9 +127,13 @@ journal except = do
 releaseHosts :: IO ()
 releaseHosts = do
   old <- journal Nothing
+  mtuFaults <- newIORef M.empty
+  let hosts = [Name "root", Name "physical"]
   forM_ old $ \(_, cfg) -> do
     let spaces = cfg.namespaces
-    forM_ [Name "root", Name "physical"] $ \name ->
+        targets = filter (\t -> t.namespace `elem` hosts) cfg.wireguardMTU
+    void (MTU.retire (observe mtuFaults) Nothing cfg {Config.wireguardMTU = targets})
+    forM_ hosts $ \name ->
       forM_ (M.lookup name spaces) $ \ns -> do
         present <- NS.available (NS.Pin ns.path "")
         when present $ do
@@ -134,6 +141,14 @@ releaseHosts = do
           Routing.removeRoutes ns
           Link.clear ns
           Firewall.retireTables name ns
+  checkRetirement mtuFaults
+
+-- With no daemon left to retry, report MTU failures after releasing
+-- the rest of the network. Leave the journal available for a retry.
+checkRetirement :: Faults -> IO ()
+checkRetirement faults = do
+  errors <- readIORef faults
+  unless (M.null errors) (fail ("WireGuard MTU cleanup failed: " ++ show errors))
 
 -- Only a switch that disables the module requests this. Stopping or
 -- restarting the daemon must leave running workloads connected.
@@ -142,7 +157,9 @@ retire = do
   active <- doesFileExist configFile
   when active (fail "Cannot retire an enabled network configuration")
   old <- journal Nothing
+  mtuFaults <- newIORef M.empty
   forM_ old $ \(path, cfg) -> do
+    cleaned <- MTU.retire (observe mtuFaults) Nothing cfg
     Handoff.retire Nothing cfg []
     forM_ (M.toList cfg.namespaces) $ \(name, ns) -> do
       let receipt = runtime </> udpReceipt name
@@ -152,12 +169,16 @@ retire = do
         previous <- readSaved 1 receipt
         Handoff.prune ns previous (Firewall.DatagramPolicy [] [] [] (Just M.empty) (Just []))
       File.removeIfExists receipt
-    File.removeIfExists path
+    when cleaned (File.removeIfExists path)
   File.listIfPresent readyDir >>= mapM_ (File.removeIfExists . (readyDir </>))
+  forM_ ["status.json", "applied.json", "switch.json"] $ \file -> File.removeIfExists (runtime </> file)
+  -- The retire unit is conditioned on the root pin and needs it to
+  -- retry any host routes still recorded in the journal.
+  checkRetirement mtuFaults
   let root = runtime </> "root"
   pinned <- NS.available (NS.Pin root "")
   when pinned (callChild "umount" [root])
-  forM_ ["root", "status.json", "applied.json", "switch.json"] $ \file -> File.removeIfExists (runtime </> file)
+  File.removeIfExists root
 
 udpReceipt :: Name -> String
 udpReceipt name = "udp-" ++ digest name.label
@@ -223,8 +244,8 @@ mergeScan :: Scan -> Scan -> Scan
 mergeScan (Changed a) (Changed b) = Changed (S.union a b)
 mergeScan _ _ = Full
 
-reconcile :: Maybe (Int, Int) -> Maybe Report -> Map String Int -> String -> Scan -> IO (Report, Config, Bool)
-reconcile workspaceId previous notices trigger requested = do
+reconcile :: MTU.Tracker -> Maybe (Int, Int) -> Maybe Report -> Map String Int -> String -> Scan -> IO (Report, Config, Bool)
+reconcile mtu workspaceId previous notices trigger requested = do
   started <- getMonotonicTime
   (mark, samples) <- Perf.start started
   raw <- BS.readFile configFile
@@ -307,6 +328,19 @@ reconcile workspaceId previous notices trigger requested = do
     Routing.install paths name
     pure (guards M.! name)
   mark "routing"
+  -- An interrupted peer dump or a disappearing route must not hold up
+  -- publication and handoff. Preserve faults across unrelated partial scans.
+  let prior = case scope of
+        Full -> M.empty
+        Changed _ -> fromMaybe M.empty (previous >>= (.wireguardMTUErrors))
+  mtuFaults <- newIORef prior
+  let observeMTU resource action = do
+        result <- observe mtuFaults resource action
+        when (M.member resource prior && isJust result) $
+          atomicModifyIORef' mtuFaults (\m -> (M.delete resource m, ()))
+        pure result
+  MTU.reconcile mtu observeMTU cfg touched (M.map (\(_, ds, _) -> ds) ends)
+  mark "wireguardMTU"
   let active = M.union reused (M.intersection ns routed)
       checked = S.fromList [(l.here, l.there) | l <- wired]
       good =
@@ -354,22 +388,25 @@ reconcile workspaceId previous notices trigger requested = do
         managed <- doesFileExist ("/run" </> unit </> "previous.conf")
         when managed (callChild "systemctl" ["--no-block", "--job-mode=fail", "stop", unit ++ ".service"])
     when finished $ forM_ stale $ \(path, old) -> void . observe faults ("retire/" ++ old.generation) $ do
+      cleaned <- MTU.retire observeMTU (Just cfg) old
       Handoff.retire (Just cfg) old (map snd drains)
       unless (any ((== old.namespaces) . fst) drains) $ do
         forM_ (M.keys (M.difference old.namespaces ns)) $ \name ->
           File.removeIfExists (runtime </> udpReceipt name)
-        File.removeIfExists path
+        when cleaned (File.removeIfExists path)
   errors <- readIORef faults
+  mtuErrors <- readIORef mtuFaults
   mark "retire"
   end <- getMonotonicTime
   times <- samples
   let kind = if scope == Full then "full" else if null names then "unchanged" else "partial"
   stats <- Perf.record (previous >>= (.performance)) notices trigger kind (end - started) times
+  work <- MTU.stats mtu
   let count = maybe 0 (.reconciliations) previous + 1
       failures = maybe 0 (.failures) previous + if null errors then 0 else 1
       complete = commit && null errors && null blocked
       missing = [d.namespace.label ++ "/" ++ d.nic.device | d <- absent]
-      report = Report cfg.generation (M.keys active) (Just names) (length good `div` 2) devices missing blocked errors (length drains) complete started (end - started) count (Just stats) failures
+      report = Report cfg.generation (M.keys active) (Just names) (length good `div` 2) devices missing blocked errors (length drains) complete started (end - started) count (Just stats) (Just work) (Just mtuErrors) failures
       tags = [("trigger", trigger), ("scope", kind), ("namespaces", show (length names)), ("links", show (length pairs))]
   Perf.enqueue "reconcile" count (end - started) (not (failure report)) tags times
   pure (report, cfg, scope == Full)
@@ -427,13 +464,13 @@ serve = do
                 Just (Left err) -> logEvent "monitor" (path ++ ": " ++ describe err) >> start
                 _ -> start
         writeIORef watches new
-      loop previous deadline trigger requested = do
+      loop mtu previous deadline trigger requested = do
         result <- trySync $ do
           watching <- and <$> (readIORef watches >>= mapM valid . M.toList)
           counts <- readTVarIO notices
-          (current, cfg, full) <- reconcile workspaceId previous counts trigger (if watching then requested else Full)
+          (current, cfg, full) <- reconcile mtu workspaceId previous counts trigger (if watching then requested else Full)
           state "status.json" current
-          let summary r = (r.generation, r.committed, r.pending, r.blocked, r.errors, r.draining)
+          let summary r = (r.generation, r.committed, r.pending, r.blocked, r.errors, r.wireguardMTUErrors, r.draining)
           when (fmap summary previous /= Just (summary current)) (logEvent "reconcile" current)
           when full (refresh cfg)
           now <- getMonotonicTime
@@ -447,7 +484,7 @@ serve = do
           Right ok -> pure ok
           Left err -> do
             logEvent "failure" (describe err)
-            let failed = Report "" [] Nothing 0 [] [] [] (M.singleton "daemon" (describe err)) 0 False 0 0 (maybe 0 (.reconciliations) previous + 1) (previous >>= (.performance)) (maybe 0 (.failures) previous + 1)
+            let failed = Report "" [] Nothing 0 [] [] [] (M.singleton "daemon" (describe err)) 0 False 0 0 (maybe 0 (.reconciliations) previous + 1) (previous >>= (.performance)) (previous >>= (.wireguardMTU)) (previous >>= (.wireguardMTUErrors)) (maybe 0 (.failures) previous + 1)
             state "status.json" failed
             now <- getMonotonicTime
             pure (failed, now + 5)
@@ -462,8 +499,9 @@ serve = do
               | next == Full = "resync"
               | next == Changed S.empty = "request"
               | otherwise = "notification"
-        loop (Just saved) due reason (if start >= due then Full else next)
-  loop Nothing 0 "startup" Full `finally` (readIORef watches >>= mapM_ cancel)
+        loop mtu (Just saved) due reason (if start >= due then Full else next)
+  MTU.withTracker (wake . Changed . S.singleton) $ \mtu ->
+    loop mtu Nothing 0 "startup" Full `finally` (readIORef watches >>= mapM_ cancel)
 
 currentStatus :: IO Report
 currentStatus = readSaved 1 statusFile >>= maybe (fail "Network daemon has no status") pure
@@ -541,5 +579,8 @@ metrics file = do
   waits <- Perf.deploymentMetrics
   extra <- either (const (pure [])) Metrics.collect config
   dest <- File.privateFile file
-  File.write File.Atomic (Just 0o644) dest (B.pack (unlines (["idr_network_" ++ metric ++ " " ++ val | (metric, val) <- values] ++ maybe [] Perf.render s.performance ++ waits ++ extra)))
+  let general = ["idr_network_" ++ metric ++ " " ++ val | (metric, val) <- values]
+      phases = maybe [] Perf.render s.performance
+      mtu = maybe [] (MTU.metrics s.wireguardMTUErrors) s.wireguardMTU
+  File.write File.Atomic (Just 0o644) dest (B.pack (unlines (general ++ phases ++ mtu ++ waits ++ extra)))
   Perf.flush

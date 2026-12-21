@@ -37,6 +37,16 @@
       expr = ''time() - idr_network_last_slow_reconcile_timestamp_seconds{source="network"} < 300'';
       annotations.summary = "A network scan took at least 10 seconds on {{ $labels.machine }}. Inspect network.reconcile traces.";
     };
+    IdrNetworkMTUErrors = {
+      expr = ''idr_network_wireguard_mtu_errors{source="network"} > 0'';
+      for = "5m";
+      annotations.summary = "WireGuard MTU adjustment is failing on {{ $labels.machine }}. Check observed.wireguardMTUErrors in idr-network status.";
+    };
+    IdrNetworkSlowMTUProbes = {
+      expr = ''rate(idr_network_wireguard_mtu_answered_seconds_total{source="network"}[5m]) > 30 * rate(idr_network_wireguard_mtu_answered_rounds_total{source="network"}[5m])'';
+      for = "5m";
+      annotations.summary = "Answered WireGuard MTU probe rounds on {{ $labels.machine }} average over 30 seconds including queue time.";
+    };
     IdrNetworkSlowSwitch = {
       expr = ''(idr_network_last_wait_seconds{source="network"} > 10 or idr_network_last_wait_success{source="network"} == 0) and (time() - idr_network_last_wait_timestamp_seconds{source="network"} < 600)'';
       annotations.summary = "Network {{ $labels.action }} failed or waited over 10 seconds on {{ $labels.machine }}.";

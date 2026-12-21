@@ -137,6 +137,12 @@ top: {
     version = 1;
     inherit (cfg.physical) excludedInterfaces;
     interval = cfg.reconcileSeconds;
+    wireguardMTU = lib.optionals cfg.wireguardMTU.enable (map (device: {
+        inherit (device) interface maxPathMTU fallbackMTU;
+        namespace = resolve device.namespace;
+        transportNamespace = resolve device.transportNamespace;
+      })
+      cfg.wireguardMTU.interfaces);
     namespaces = dns.augment (lib.mapAttrs (name: s: let
       netdevs = lib.concatMap (d:
         lib.optional (d.enable && d.netdevConfig ? Name) {
@@ -268,6 +274,47 @@ in {
       type = types.ints.positive;
       default = 30;
       description = "Maximum seconds between full network scans, in addition to kernel notifications.";
+    };
+    wireguardMTU = {
+      enable = lib.mkEnableOption "per-peer WireGuard MTU adjustment using uplink routes and in-tunnel probes";
+      maxPathMTU = mkOption {
+        type = types.ints.between 1280 65535;
+        default = 1500;
+        description = "Upper limit in bytes for the outer IP packet, before subtracting WireGuard, UDP and IP headers. The route and its uplink can impose smaller limits.";
+      };
+      interfaces = mkOption {
+        default = [];
+        description = "WireGuard interfaces whose host routes IDR adapts to their transport paths. The mesh and host etcd register their interfaces automatically.";
+        type = types.listOf (types.submodule {
+          options = {
+            interface = mkOption {
+              type = types.strMatching "[a-zA-Z0-9_.-]{1,15}";
+              description = "WireGuard device name.";
+            };
+            namespace = mkOption {
+              type = types.str;
+              default = "root";
+              description = "Network namespace that holds the WireGuard interface.";
+            };
+            transportNamespace = mkOption {
+              type = types.str;
+              default = "physical";
+              description = "Namespace where the interface was created and its UDP socket routes encrypted traffic.";
+            };
+            fallbackMTU = mkOption {
+              type = types.nullOr (types.ints.between 1280 65455);
+              default = null;
+              description = "Allow IDR to raise the device MTU above this value for larger paths and restore it on retirement. With null, keep the device MTU as an additional ceiling.";
+            };
+            maxPathMTU = mkOption {
+              type = types.ints.between 1280 65535;
+              default = cfg.wireguardMTU.maxPathMTU;
+              defaultText = lib.literalExpression "config.idr.network.wireguardMTU.maxPathMTU";
+              description = "Outer IP packet size limit for this interface, in bytes.";
+            };
+          };
+        });
+      };
     };
     dns = {
       nameservers = mkOption {

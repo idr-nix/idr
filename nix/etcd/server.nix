@@ -56,6 +56,7 @@ top: {
     });
   };
   interface = "idr-etcd-wg";
+  fallbackMTU = 1420;
   inherit (host) peerPort membershipPort tlsGroup tlsState tlsUnit;
   coordinates = instance: instance.membershipCoordinator == instance.name && instance.initialClusterState == "existing";
   coordinators = lib.filterAttrs (_: instance: coordinates instance) instances;
@@ -198,6 +199,10 @@ in {
     }
     (lib.mkIf (cfg.enable && hasMembers) {
       idr.secrets-used = lib.attrValues networkSecrets;
+      idr.network.wireguardMTU.interfaces = lib.optional (cfg.privateNetwork.peers != []) {
+        inherit interface fallbackMTU;
+        namespace = "physical";
+      };
       assertions =
         lib.mapAttrsToList (name: instance: {
           assertion = (cfg.clusters.${instance.cluster}.rbac or null) != null;
@@ -270,7 +275,7 @@ in {
           netdevConfig = {
             Kind = "wireguard";
             Name = interface;
-            MTUBytes = "1420";
+            MTUBytes = toString fallbackMTU;
           };
           wireguardConfig = {
             PrivateKey = "@idr-etcd-private-key";

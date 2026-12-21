@@ -321,6 +321,78 @@ On assigned interfaces and networkd devices, allow incoming connections
 with `firewall.uplinkInput`. IDR permits replies, DHCP responses and IPv6
 neighbor discovery by default.
 
+### Adapt WireGuard to the path MTU
+
+By default, WireGuard uses the configured interface MTU. On machines with
+changing uplinks, enable per-peer adjustment in the machine configuration.
+The mesh and host etcd supply their interfaces automatically.
+
+```nix
+{
+  idr.network.wireguardMTU.enable = true;
+}
+```
+
+Enable it at both ends of a mesh connection for active probes. With a
+1500-byte LAN path, the inner IP packet can use 1440 bytes over IPv4 or
+1420 over IPv6. If one peer's IPv6 path drops to 1400, only that peer
+drops to 1320. Leave the machine-wide cap at 1500 in this example.
+
+To register another interface, name the namespace holding the interface
+and the one where WireGuard opened its UDP socket.
+
+```nix
+{
+  idr.network.wireguardMTU = {
+    enable = true;
+    maxPathMTU = 1500;
+    interfaces = [
+      {
+        interface = "wg-office";
+        namespace = "jobs";
+        transportNamespace = "physical";
+        fallbackMTU = 1420;
+      }
+    ];
+  };
+}
+```
+
+Use individual `/32` or `/128` allowed IPs and direct main-table routes
+through the interface. A route can cover several peers. Give an existing
+host route a metric above 1 so IDR can add its own route alongside it.
+Omit `fallbackMTU` to keep the existing device MTU as a ceiling. Set it
+to the device's usual MTU to let IDR raise it when all peers have such
+routes. For IPv4, IDR raises it only for peers on the uplink's own subnet
+reached directly over ARP. A router can silently fragment packets.
+IDR keeps the device MTU when changing it could alter an existing IPv6
+route limit. Use `mtu lock` on that route to let other peers grow independently.
+Override `maxPathMTU` on an interface to use a different outer limit.
+
+IDR follows route and uplink changes. WireGuard can add a peer or learn a
+new endpoint without a route change. Until the next full scan (normally
+within 30 seconds), a new peer can inherit the larger device MTU and a
+roaming peer can keep its previous MTU. At startup and after an endpoint
+change, probes wait for fresh incoming traffic. A smaller limit learned
+by probing follows the peer until a larger packet gets through.
+
+IDR sends tagged ICMP echoes through active tunnels to discover smaller
+upstream limits. It rechecks a reduced path after a minute and gradually
+increases the interval to at most 30 minutes for persistent limits or
+unanswered probes. Allow echo requests and replies inside a custom tunnel
+for this check. If the peer never answers, the kernel limits still apply.
+A path that cannot carry the inner IPv6 minimum of 1280 bytes plus the
+tunnel headers may need outer fragmentation.
+
+Inspect the effective route with `ip -n idr-mesh-app -6 route get <peer>`
+for a workload named `app`. A route without an MTU uses the device MTU.
+`idr-network status` reports lookups, changes and probe rounds under
+`observed.wireguardMTU`. IDR reports MTU failures separately under
+`observed.wireguardMTUErrors` and retries them while the network operates.
+Set `idr.network.wireguardMTU.enable = false` to
+remove the managed routes. IDR restores each fallback MTU when the
+device can change without altering another route's limit.
+
 ### Filter traffic and confine services
 
 Use link rules to refine access. Use a table for rules that apply across
@@ -409,5 +481,6 @@ between scrapes. In Tempo, search for service `idr-networkd` and operation
 
 The default rules flag scans of at least 10 seconds, failed waits or waits
 over 10 seconds, and sustained use of more than half a core or 65% of
-wall time. Adjust them under
+wall time. They also flag answered WireGuard probe rounds averaging over
+30 seconds including queue time. Adjust them under
 `idr.telemetry.sources.network.alerts.idr-network.rules`.

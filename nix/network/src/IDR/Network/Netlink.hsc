@@ -33,7 +33,7 @@ import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as M
 import Data.Maybe (catMaybes, fromMaybe, mapMaybe)
 import Data.Set qualified as S
-import Data.Word (Word16, Word64)
+import Data.Word (Word16, Word32, Word64)
 import IDR.Netlink (address, attributes, dump, inNamespace, number, readAttr, string, subscribe, withRoute)
 import IDR.Netlink qualified as NL
 import IDR.Network.Config (Address (..), Device (..), Family (..), Namespace (..))
@@ -52,6 +52,8 @@ protocolTag = 178
 data DeviceInfo = DeviceInfo
   { nic :: Device,
     index :: Int,
+    mtu :: Int,
+    usesARP :: Bool,
     peer :: Maybe Int,
     kind :: String,
     parent :: Maybe String,
@@ -75,10 +77,12 @@ data Path = Path
   }
   deriving (Eq, Show)
 
-linkInfo :: Int -> Bool -> Map Word16 BS.ByteString -> Get (Int, Maybe Int, DeviceInfo)
-linkInfo index up attrs = do
+linkInfo :: Int -> Word32 -> Map Word16 BS.ByteString -> Get (Int, Maybe Int, DeviceInfo)
+linkInfo index flags attrs = do
   let name = string #{const IFLA_IFNAME} attrs
+      has flag = flags .&. flag /= 0
   when (null name) (fail "Link without name")
+  Just mtu <- number #{const IFLA_MTU} attrs
   link <- number #{const IFLA_LINK} attrs
   group <- fromMaybe 0 <$> number #{const IFLA_GROUP} attrs
   info <- fromMaybe M.empty <$> readAttr attributes #{const IFLA_LINKINFO} attrs
@@ -117,6 +121,8 @@ linkInfo index up attrs = do
       DeviceInfo
         (Device name)
         index
+        mtu
+        (has #{const IFF_BROADCAST} && not (has #{const IFF_POINTOPOINT} || has #{const IFF_NOARP}))
         peer
         kind
         Nothing
@@ -124,7 +130,7 @@ linkInfo index up attrs = do
         mac
         permanent
         alias
-        up
+        (has #{const IFF_UP})
         (show group)
         []
         []
@@ -134,7 +140,7 @@ type Devices = Map Device DeviceInfo
 
 inspect :: Namespace -> IO Devices
 inspect ns = query ns $ \s -> do
-  links <- NL.linkRows s linkInfo
+  links <- NL.linkRowsWithFlags s linkInfo
   addresses <- NL.addresses s
   let entry a =
         let addr = Address a.local a.prefixLength

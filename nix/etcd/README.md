@@ -69,6 +69,9 @@ declared peers over WireGuard and permits admission requests to the
 coordinator. Members need no general internet route. For the example above,
 inspect the member with `ip -n idr-etcd-main@alpha route show table all`
 and WireGuard with `ip netns exec physical wg show idr-etcd-wg`.
+For changing uplinks, set `idr.network.wireguardMTU.enable = true` on the
+member machines to [adjust the MTU per peer](../network/README.md#adapt-wireguard-to-the-path-mtu).
+Each cluster keeps its source address on the shared interface.
 
 IDR publishes the HTTPS client port to `allowedIPs` and keeps local access
 through loopback and the host's static addresses for `publicHostname`.

@@ -5,6 +5,7 @@ module IDR.Network.Policy where
 open import Agda.Builtin.Bool using (Bool; true; false)
 open import Agda.Builtin.List using (List; []; _∷_)
 open import Agda.Builtin.Equality using (_≡_; refl)
+open import Agda.Builtin.Nat using (Nat; zero; suc; _+_; _-_)
 
 -- A failed kernel table lookup falls through to the next rule. Always
 -- follow a lookup with an unreachable rule with the identical selector.
@@ -66,3 +67,24 @@ active true true = refl
 @0 idempotent : ∀ owner busy → retire owner true busy ≡ false
 idempotent false _ = refl
 idempotent true _ = refl
+
+-- Never advertise less than the inner protocol permits. When a full
+-- minimum packet fits, spend exactly the remaining space on payload.
+tunnelMTU : Nat → Nat → Nat → Nat
+tunnelMTU headers minimum outer = minimum + (outer - (headers + minimum))
+
+private
+  @0 cancel : ∀ n x → (n + x) - n ≡ x
+  cancel zero _ = refl
+  cancel (suc n) x = cancel n x
+
+  @0 exhausted : ∀ n x → n - (n + x) ≡ zero
+  exhausted zero zero = refl
+  exhausted zero (suc _) = refl
+  exhausted (suc n) x = exhausted n x
+
+@0 exact : ∀ h m x → tunnelMTU h m ((h + m) + x) ≡ m + x
+exact h m x rewrite cancel (h + m) x = refl
+
+@0 at-minimum : ∀ h m n x → h + m ≡ n + x → tunnelMTU h m n ≡ m + zero
+at-minimum h m n x eq rewrite eq | exhausted n x = refl

@@ -59,6 +59,9 @@
     chain "mesh_input" (
       lines service.firewall.input
       ++ lib.concatMap allowed (sources service)
+      # Only tagged MTU echoes addressed to this service, inside WireGuard.
+      ++ lib.optional (config.idr.network.enable && config.idr.network.wireguardMTU.enable)
+      ''iifname "idr-mesh" ip6 daddr ${local} icmpv6 type echo-request @th,64,64 0x6964722d6d747531 accept''
       # Counted, for whoever looks for a refused connection.
       ++ ["meta l4proto tcp counter reject with tcp reset" "counter reject with icmpx admin-prohibited"]
     )

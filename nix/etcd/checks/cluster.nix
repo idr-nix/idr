@@ -10,6 +10,7 @@ top: {lib, ...}: {
             virtualisation.writableStore = true;
             specialisation.join.configuration.idr.etcd.clusters.main.instances.gamma.initialClusterState = "existing";
           };
+          idr.network.wireguardMTU.enable = true;
           idr.etcd.clusters.main.instances.${name} = {
             allowedIPs = lib.mkForce ["192.168.1.0/30" "2001:db8:1::/126"];
             autoCompactionRetention = "5s";
@@ -128,6 +129,32 @@ top: {lib, ...}: {
                         f"ETCDCTL_ENDPOINTS=https://etcd-{name}.example.test:{port} etcdctl "
                         "get /application/persistent --print-value-only"
                     ).strip() == expected
+
+        with subtest("adapt both clusters to one smaller path and keep their source addresses"):
+            def verify_routes(peer, expected):
+                for cluster in (listing, test_listing):
+                    hosts = {m["name"]: urllib.parse.urlsplit(m["peerURLs"][0]).hostname for m in cluster}
+                    lookup = f"ip -j -6 route get {hosts[peer]}"
+                    alpha.wait_until_succeeds(
+                        f"({lookup}; ip -j link show dev idr-etcd-wg) | "
+                        f"jq -es '(.[0][0].metrics[0].mtu // .[1][0].mtu) == {expected}'",
+                        timeout=45,
+                    )
+                    assert json.loads(alpha.succeed(lookup))[0]["prefsrc"] == hosts["alpha"]
+
+            verify_routes("gamma", 1420)
+            alpha.succeed("ip -6 route add 2001:db8:1::3/128 dev eth1 mtu 1400")
+            verify_routes("gamma", 1320)
+            verify_routes("beta", 1440)
+            alpha.succeed("head -c 32768 /dev/zero | etcdctl put /application/mtu", test_client + "endpoint health --cluster")
+            for machine in (beta, gamma):
+                machine.wait_until_succeeds(
+                    "test $(etcdctl get /application/mtu --consistency=s --print-value-only | wc -c) -eq 32769",
+                    timeout=30,
+                )
+            alpha.succeed("ip -6 route del 2001:db8:1::3/128 dev eth1")
+            verify_routes("gamma", 1420)
+            verify_routes("beta", 1440)
 
         with subtest("starting a member mounts the filesystem containing its data"):
             alpha.succeed("systemctl stop /p1/etcd-test-alpha")

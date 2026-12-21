@@ -292,6 +292,11 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
+    idr.network.wireguardMTU.interfaces = lib.mapAttrsToList (namespace: _: {
+      inherit namespace;
+      interface = "idr-mesh";
+      fallbackMTU = 1420;
+    }) (lib.filterAttrs (name: _: config.systemd.services.${name}.enable) meshServices);
     idr.network.reservedPorts = [
       {
         proto = "udp";

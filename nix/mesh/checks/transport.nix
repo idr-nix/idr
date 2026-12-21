@@ -11,6 +11,7 @@ top: {lib, ...}: {
       nodes =
         lib.mapAttrs (name: publicAddresses: {
           idr.network.physical.enable = name == "beta";
+          idr.network.wireguardMTU.enable = true;
           idr.mesh.publicAddresses = lib.mkForce [];
           # Discovery excludes documentation prefixes; these aliases stay on the test LAN.
           networking.interfaces.eth1 = {
@@ -103,6 +104,74 @@ top: {lib, ...}: {
                   for name, machine in members.items()
               }
 
+          def peer_route(machine):
+              peer = machine.succeed("ip netns exec idr-mesh-app wg show idr-mesh allowed-ips").split()[1].split("/")[0]
+              return f"ip -n idr-mesh-app -j -6 route get {peer}"
+
+          def wait_size(machine, lookup, condition, timeout=30, traffic=None):
+              transfer = f"{traffic} > /dev/null && " if traffic else ""
+              machine.wait_until_succeeds(
+                  f"{transfer}({lookup}; ip -n idr-mesh-app -j link show dev idr-mesh) | "
+                  f"jq -es '(.[0][0].metrics[0].mtu // .[1][0].mtu) | {condition}'",
+                  timeout=timeout,
+              )
+
+          with subtest("follow the physical uplink without changing the workload interface"):
+              remote = peer_route(beta)
+              underlay(beta, "ip link set dev eth1 mtu 1400")
+              wait_size(beta, remote, ". == 1320")
+              beta.succeed("ip -n idr-mesh-app link show dev idr-mesh | grep 'mtu 1420 '")
+              peer = json.loads(beta.succeed(remote))[0]["dst"]
+
+              def repair_without_uplink_lookup(_):
+                  before = json.loads(beta.succeed("idr-network status"))["observed"]["wireguardMTU"]
+                  beta.succeed(f"ip -n idr-mesh-app -6 route del {peer} dev idr-mesh metric 1")
+                  wait_size(beta, remote, ". == 1320")
+                  after = json.loads(beta.succeed("idr-network status"))["observed"]["wireguardMTU"]
+                  return after["changes"] == before["changes"] + 1 and after["lookups"] == before["lookups"]
+
+              # A periodic full scan can coincide with the repair.
+              retry(repair_without_uplink_lookup, timeout_seconds=20)
+              underlay(beta, "ip link set dev eth1 mtu 1500")
+              wait_size(beta, remote, ". == 1420")
+
+          with subtest("detect a silent upstream limit and restore the direct path"):
+              route = peer_route(client)
+              outer = addresses[server_name][0]
+              host_route = f"{outer}/128 dev eth1"
+              large = request(server_name) + (" -H 'X-Pad: " + "p" * 600 + "'") * 4
+              underlay(client, f"ip -6 route add {host_route} mtu 1440")
+              wait_size(client, route, ". == 1360")
+              assert client.succeed(request(server_name)).strip() == server_name
+              # The upstream drops outer packets over 1400 bytes without
+              # sending Packet Too Big. IPv6 length excludes its 40-byte header.
+              underlay(client,
+                  "nft add table ip6 mesh_test_mtu",
+                  "nft 'add chain ip6 mesh_test_mtu out { type filter hook output priority -60; policy accept; }'",
+                  f"nft 'add rule ip6 mesh_test_mtu out ip6 daddr {outer} udp dport {port} ip6 length > 1360 counter drop'",
+                  f"ip -6 route del {host_route}",
+              )
+              wait_size(client, route, ". >= 1280 and . <= 1320", timeout=45)
+              learned = json.loads(client.succeed(route))[0]["metrics"][0]["mtu"]
+              # A temporarily tighter local route must not erase the upstream limit.
+              underlay(client, f"ip -6 route add {host_route} mtu 1360")
+              wait_size(client, route, ". == 1280")
+              underlay(client, f"ip -6 route del {host_route}")
+
+              def retained_limit(_):
+                  current = json.loads(client.succeed(route))[0]["metrics"][0]["mtu"]
+                  assert current <= learned, (current, learned)
+                  return current == learned
+
+              retry(retained_limit, timeout_seconds=30)
+              client.succeed("systemctl restart idr-networkd.service")
+              assert json.loads(client.succeed(route))[0]["metrics"][0]["mtu"] == learned
+              assert client.succeed(large).strip() == server_name
+              assert "counter packets 0 " not in underlay(client, "nft list chain ip6 mesh_test_mtu out")
+              underlay(client, "nft delete table ip6 mesh_test_mtu")
+              wait_size(client, route, ". == 1420", timeout=110)
+              assert client.succeed(large).strip() == server_name
+
           with subtest("fail over established traffic when the preferred address fails its UDP health check"):
               underlay(server,
                   "nft flush chain inet mesh_test_transport input",
@@ -110,7 +179,36 @@ top: {lib, ...}: {
               )
               client.wait_until_succeeds(request(server_name), timeout=60)
               assert packets("ipv4") > ipv4_before
+              # One scan observes the move and another sees fresh traffic on it.
+              wait_size(client, route, ". == 1440", timeout=70, traffic=request(server_name))
               assert json.loads(base64.b64decode(registration(server_name)["value"]))["publicAddresses"] == addresses[server_name]
+
+          with subtest("probe the larger IPv4 transport even when its uplink also has a smaller route"):
+              host_route = f"{addresses[server_name][1]}/32 dev eth1"
+              underlay(client,
+                  "nft add table ip mesh_test_mtu",
+                  "nft 'add chain ip mesh_test_mtu out { type filter hook output priority -60; policy accept; }'",
+                  f"nft 'add rule ip mesh_test_mtu out udp dport {port} ip length > 1400 drop'",
+                  f"ip route add {host_route} mtu 1492",
+              )
+              wait_size(client, route, ". >= 1280 and . <= 1340")
+              assert client.succeed(large).strip() == server_name
+              underlay(client, "nft delete table ip mesh_test_mtu", f"ip route del {host_route}")
+              wait_size(client, route, ". == 1440")
+
+          with subtest("preserve an independent IPv6 route limit when the uplink grows"):
+              underlay(client, f"ip route add {host_route} mtu 1460")
+              wait_size(client, route, ". == 1400")
+              ip = "ip -n idr-mesh-app -6 route"
+              other = "fd00:ffff::2/128"
+              client.succeed(f"{ip} add {other} dev idr-mesh mtu 1420")
+              underlay(client, f"ip route del {host_route}")
+              wait_size(client, route, ". == 1420")
+              client.succeed(f"{ip} show exact {other} | grep 'mtu 1420'")
+              client.succeed(f"{ip} change {other} dev idr-mesh mtu lock 1420")
+              wait_size(client, route, ". == 1440")
+              client.succeed(f"{ip} show exact {other} | grep 'mtu lock 1420'", f"{ip} del {other} dev idr-mesh")
+              assert client.succeed(large).strip() == server_name
 
           with subtest("refresh discovery after an uplink disconnects and reconnects"):
               underlay(server, "ip link set eth1 down")
@@ -214,6 +312,11 @@ top: {lib, ...}: {
 
           with subtest("establish traffic with fixed advertisements and a private source address"):
               client.wait_until_succeeds(request(server_name), timeout=90)
+              for machine in members.values():
+                  machine.succeed(
+                      "jq -e '.wireguardMTU == []' /etc/idr-network/config.json",
+                      "idr-network status | jq -e '.observed.wireguardMTU | .devices == 0 and .rounds == 0'",
+                  )
               server.wait_until_succeeds(
                   "ip netns exec idr-mesh-app wg show idr-mesh endpoints | grep -F " + shlex.quote(old_source + ":"),
                   timeout=60,

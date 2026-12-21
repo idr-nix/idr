@@ -10,6 +10,8 @@ module IDR.Netlink (
   decode,
   dump,
   exchange,
+  RouteLookup,
+  withRouteLookups,
   attributes,
   attributeList,
   readAttr,
@@ -20,14 +22,19 @@ module IDR.Netlink (
   addresses,
   addressesOn,
   linkRows,
+  linkRowsWithFlags,
+  wireGuardDevice,
   Route (..),
   routes,
+  routeTable,
   ipv4,
   ipv6,
 ) where
 
 #include <sys/socket.h>
 #include <linux/rtnetlink.h>
+#include <linux/genetlink.h>
+#include <linux/wireguard.h>
 #include <linux/if_link.h>
 #include <linux/if.h>
 #include <linux/if_addr.h>
@@ -38,7 +45,7 @@ import Control.Exception (bracket, bracketOnError)
 import Control.Monad (unless, when)
 import Data.Binary.Get
 import Data.Binary.Put
-import Data.Bits ((.&.), (.|.))
+import Data.Bits (testBit, (.&.), (.|.))
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as B
 import Data.ByteString.Lazy qualified as BL
@@ -49,10 +56,11 @@ import Data.Maybe (catMaybes, fromMaybe)
 import Data.Word (Word16, Word32, Word8)
 import Foreign.C.Error (throwErrnoIfMinus1_)
 import Foreign.C.Types (CInt (..))
+import Foreign.ForeignPtr (mallocForeignPtrBytes, withForeignPtr)
 import Foreign.Storable (peekByteOff, pokeByteOff)
 import Network.Socket (Socket, SocketType (Raw), close, socket)
 import Network.Socket qualified as Socket
-import Network.Socket.Address (SocketAddress (..), bind, recvFrom, sendTo)
+import Network.Socket.Address (SocketAddress (..), bind, recvBufFrom, recvFrom, sendTo)
 import System.Posix.IO (OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
 import System.Posix.Types (Fd (..))
 import System.Timeout (timeout)
@@ -97,7 +105,25 @@ dump :: Socket -> Word16 -> Word16 -> Word8 -> Get a -> IO [a]
 dump s request reply af = exchange s request reply True (BS.pack [af, 0, 0, 0])
 
 exchange :: Socket -> Word16 -> Word16 -> Bool -> BS.ByteString -> Get a -> IO [a]
-exchange s request reply multipart payload parse = do
+exchange s = exchangeWith s (recvFrom s datagramSize)
+
+datagramSize :: Int
+datagramSize = 65536
+
+type RouteLookup a = BS.ByteString -> Get a -> IO [a]
+
+-- Reuse one receive buffer for sequential lookups. A fresh 64 KiB
+-- buffer per endpoint allocates 256 MiB per scan of 4096 peers.
+withRouteLookups :: (RouteLookup a -> IO b) -> IO b
+withRouteLookups use = withRoute $ \s -> do
+  buffer <- mallocForeignPtrBytes datagramSize
+  let receive = withForeignPtr buffer $ \ptr -> do
+        (n, sender) <- recvBufFrom s ptr datagramSize
+        (,sender) <$> BS.packCStringLen (ptr, n)
+  use (exchangeWith s receive #{const RTM_GETROUTE} #{const RTM_NEWROUTE} False)
+
+exchangeWith :: Socket -> IO (BS.ByteString, Endpoint) -> Word16 -> Word16 -> Bool -> BS.ByteString -> Get a -> IO [a]
+exchangeWith s readDatagram request reply multipart payload parse = do
   let packet = BL.toStrict . runPut $ do
         putWord32host (fromIntegral (16 + BS.length payload))
         putWord16host request
@@ -110,9 +136,9 @@ exchange s request reply multipart payload parse = do
   timeout 5000000 (receive []) >>= maybe (fail "Timed out reading netlink dump") pure
  where
   receive chunks = do
-    (bytes, Endpoint sender groups) <- recvFrom s 65536
+    (bytes, Endpoint sender groups) <- readDatagram
     unless
-      (sender == 0 && groups == 0 && not (BS.null bytes) && BS.length bytes < 65536)
+      (sender == 0 && groups == 0 && not (BS.null bytes) && BS.length bytes < datagramSize)
       (fail "Invalid netlink sender or datagram size")
     (rows, done) <- decode messages bytes
     if done || not multipart then pure (concat (reverse (rows : chunks))) else receive (rows : chunks)
@@ -123,7 +149,7 @@ exchange s request reply multipart payload parse = do
     seqno <- getWord32host
     skip 4
     unless
-      (n >= 16 && n <= 65536 && seqno == 1 && flags .&. #{const NLM_F_DUMP_INTR} == 0)
+      (n >= 16 && n <= datagramSize && seqno == 1 && flags .&. #{const NLM_F_DUMP_INTR} == 0)
       (fail "Interrupted or malformed dump")
     if kind == #{const NLMSG_DONE}
       then do
@@ -229,12 +255,38 @@ addressesOn name =
     Just index -> filter (\a -> a.interface == index) <$> withRoute addresses
 
 linkRows :: Socket -> (Int -> Bool -> Attributes -> Get a) -> IO [a]
-linkRows s parse = dump s #{const RTM_GETLINK} #{const RTM_NEWLINK} 0 $ do
+linkRows s parse = linkRowsWithFlags s $ \index flags -> parse index (flags .&. #{const IFF_UP} /= 0)
+
+linkRowsWithFlags :: Socket -> (Int -> Word32 -> Attributes -> Get a) -> IO [a]
+linkRowsWithFlags s parse = dump s #{const RTM_GETLINK} #{const RTM_NEWLINK} 0 $ do
   skip 4
   index <- fromIntegral <$> getWord32host
   flags <- getWord32host
   skip 4
-  attributes >>= parse index (flags .&. #{const IFF_UP} /= 0)
+  attributes >>= parse index flags
+
+genericRequest :: Word8 -> Word8 -> Word16 -> String -> BS.ByteString
+genericRequest cmd version key name = BL.toStrict . runPut $ do
+  putWord8 cmd
+  putWord8 version
+  putWord16host 0
+  let size = length name + 5
+  putWord16host (fromIntegral size)
+  putWord16host key
+  putByteString (B.pack name)
+  putByteString (BS.replicate (1 + mod (-size) 4) 0)
+
+-- The kernel may split a single peer across several dump messages. Let each
+-- reader decode just the public fields it needs before leaving the namespace.
+wireGuardDevice :: String -> Get a -> IO [a]
+wireGuardDevice interface parse =
+  bracket (subscribe #{const NETLINK_GENERIC} 0) close $ \s -> do
+    let lookupFamily = genericRequest #{const CTRL_CMD_GETFAMILY} 1 #{const CTRL_ATTR_FAMILY_NAME} #{const_str WG_GENL_NAME}
+    [Just family] <-
+      exchange s #{const GENL_ID_CTRL} #{const GENL_ID_CTRL} False lookupFamily $
+        skip 4 >> attributes >>= readAttr getWord16host #{const CTRL_ATTR_FAMILY_ID}
+    let device = genericRequest #{const WG_CMD_GET_DEVICE} #{const WG_GENL_VERSION} #{const WGDEVICE_A_IFNAME} interface
+    exchange s family family True device (skip 4 >> parse)
 
 data Route = Route
   { table :: Int,
@@ -244,23 +296,31 @@ data Route = Route
     preferredSource :: Maybe IP,
     gateway :: Maybe IP,
     metric :: Maybe Int,
+    protocol :: Int,
+    mtu :: Maybe Int,
+    mtuLocked :: Bool,
+    direct :: Bool,
     unicast :: Bool
   }
 
 routes :: Socket -> Word8 -> Int -> IO [Route]
-routes s familyNumber protocolTag = catMaybes <$> dump s #{const RTM_GETROUTE} #{const RTM_NEWROUTE} familyNumber route
+routes s familyNumber protocolTag = routeTable s familyNumber (== protocolTag)
+
+routeTable :: Socket -> Word8 -> (Int -> Bool) -> IO [Route]
+routeTable s familyNumber include = catMaybes <$> dump s #{const RTM_GETROUTE} #{const RTM_NEWROUTE} familyNumber route
  where
   route = do
     af <- getWord8
     bits <- fromIntegral <$> getWord8
-    skip 2
+    from <- getWord8
+    tos <- getWord8
     table <- getWord8
     proto <- getWord8
     skip 1
     kind <- getWord8
     flags <- getWord32host
     attrs <- attributes
-    if af /= familyNumber || fromIntegral proto /= protocolTag || flags .&. #{const RTM_F_CLONED} /= 0
+    if af /= familyNumber || not (include (fromIntegral proto)) || flags .&. #{const RTM_F_CLONED} /= 0
       then pure Nothing
       else do
         via <- number #{const RTA_OIF} attrs
@@ -269,4 +329,10 @@ routes s familyNumber protocolTag = catMaybes <$> dump s #{const RTM_GETROUTE} #
         src <- readAttr (address af) #{const RTA_PREFSRC} attrs
         gw <- readAttr (address af) #{const RTA_GATEWAY} attrs
         metric <- number #{const RTA_PRIORITY} attrs
-        pure (Just (Route tid via dst bits src gw metric (kind == #{const RTN_UNICAST})))
+        metrics <- fromMaybe M.empty <$> readAttr attributes #{const RTA_METRICS} attrs
+        mtu <- number #{const RTAX_MTU} metrics
+        locks <- fromMaybe 0 <$> number #{const RTAX_LOCK} metrics
+        let mtuLocked = testBit locks #{const RTAX_MTU}
+            direct = from == 0 && tos == 0 && all (`M.notMember` attrs)
+              [#{const RTA_GATEWAY}, #{const RTA_VIA}, #{const RTA_MULTIPATH}, #{const RTA_NH_ID}, #{const RTA_ENCAP}]
+        pure (Just (Route tid via dst bits src gw metric (fromIntegral proto) mtu mtuLocked direct (kind == #{const RTN_UNICAST})))
