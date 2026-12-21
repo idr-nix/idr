@@ -318,12 +318,10 @@ in {
         MEDIA_ROOT = mkDefault "/var/lib/${instance}";
       };
       idr.mesh.peers = lib.mkMerge (map (g: {
-          ${g.id}.inbound = [
-            {
-              proto = "tcp";
-              inherit (c) port;
-            }
-          ];
+          ${g.id}.inbound.http = {
+            proto = "tcp";
+            inherit (c) port;
+          };
         })
         ingress);
       idr.mesh.rolling.enable = mkDefault (!config.idr.mesh.singleton.enable);

@@ -93,16 +93,16 @@ in {
 
     idr.mesh.peers = lib.mapAttrs' (name: _:
       lib.nameValuePair (gateway name).id {
-        inbound = [
-          {
+        inbound = {
+          postgresql = {
             proto = "tcp";
             inherit (cfg) port;
-          }
-          {
+          };
+          patroni = {
             proto = "tcp";
             port = import ./api-port.nix;
-          }
-        ];
+          };
+        };
       })
     cfg.gateways;
 

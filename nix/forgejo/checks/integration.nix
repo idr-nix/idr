@@ -132,19 +132,15 @@ top: {lib, ...}: {
           nodes.beta.system.services.forge.idr.envoy.gateways.public.module
           {
             idr.forwardProxy.enable = true;
-            idr.mesh.peers.${id}.inbound = [
-              {
-                proto = "tcp";
-                port = 443;
-              }
-            ];
-            idr.network.links.physical.publish = [
-              {
-                proto = "tcp";
-                sources = top.idr-lib.allNetworks;
-                port = 2223;
-              }
-            ];
+            idr.mesh.peers.${id}.inbound.https = {
+              proto = "tcp";
+              port = 443;
+            };
+            idr.network.links.physical.publish.ssh = {
+              proto = "tcp";
+              sources = top.idr-lib.allNetworks;
+              port = 2223;
+            };
           }
         ];
       };

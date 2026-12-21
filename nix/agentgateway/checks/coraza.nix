@@ -190,10 +190,16 @@ in {
         id = originId;
         peers.${gatewayId} = {
           psk = meshFixture.secret "psk";
-          inbound = map (port: {
-            proto = "tcp";
-            inherit port;
-          }) [8080 8081];
+          inbound = {
+            http = {
+              proto = "tcp";
+              port = 8080;
+            };
+            alternate = {
+              proto = "tcp";
+              port = 8081;
+            };
+          };
         };
       };
       process.argv = [(lib.getExe python) "${origin}"];

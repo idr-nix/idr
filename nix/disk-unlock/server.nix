@@ -71,13 +71,11 @@ in {
     idr =
       {
         network.namespaces.disk-unlock.links.physical = {
-          publish = [
-            {
-              proto = "tcp";
-              inherit port;
-              sources = top.idr-lib.allNetworks;
-            }
-          ];
+          publish.notify = {
+            proto = "tcp";
+            inherit port;
+            sources = top.idr-lib.allNetworks;
+          };
           ssh =
             lib.mapAttrsToList (_: target: {
               inherit (target) host port;

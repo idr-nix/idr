@@ -62,13 +62,14 @@
         then port
         else lib.toIntBase10 override;
     };
+  named = f: entries: lib.listToAttrs (map (e: lib.nameValuePair "ssh-${e.host}-${toString e.port}" (f e)) entries);
   endpoints = lib.partition (e: top.idr-lib.isIPv4 e.host || top.idr-lib.isIPv6 e.host) (lib.unique (map endpoint targets));
 in {
-  routes = top.idr-lib.uplinkRoutes (map (e: {
+  routes = top.idr-lib.uplinkRoutes (named (e: {
       proto = "tcp";
       inherit (e) port;
       destinations = [e.host];
     })
     endpoints.right);
-  proxies = lib.listToAttrs (map (e: lib.nameValuePair "ssh-${e.host}-${toString e.port}" e) endpoints.wrong);
+  proxies = named lib.id endpoints.wrong;
 }

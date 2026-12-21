@@ -226,7 +226,7 @@ top: {lib, ...}: {
       # Only the modules of the ruler and of Grafana's data source make
       # Alertmanager reachable, by these two; the collector is no peer.
       assert lib.all (id:
-        (service single).idr.mesh.peers.${id}.inbound
+        (service single).idr.mesh.peers.${id}.activeInbound
         == [
           {
             proto = "tcp";
@@ -249,7 +249,7 @@ top: {lib, ...}: {
       == lib.init (lib.tail (service single).process.argv) ++ ["--cluster.peer=${alertmanagerId}.mesh:9094"];
       assert lib.attrNames replica.idr.mesh.peers == [mimirId grafanaId alertmanagerId];
       assert replica.idr.mesh.peers.${alertmanagerId}.psk == replicaPsk;
-      assert replica.idr.mesh.peers.${alertmanagerId}.inbound
+      assert replica.idr.mesh.peers.${alertmanagerId}.activeInbound
       == [
         {
           proto = "tcp";

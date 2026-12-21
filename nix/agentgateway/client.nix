@@ -263,12 +263,11 @@ in {
       idr.mesh.peers = lib.mkIf (chosen gateway.config) {
         ${meshId} = {
           inherit (cfg) psk;
-          inbound =
-            map (port: {
+          inbound = top.idr-lib.portRules (map (port: {
               proto = "tcp";
               inherit port;
             })
-            (listeners gateway.config.idr.agentgateway-server).ports;
+            (listeners gateway.config.idr.agentgateway-server).ports);
         };
       };
       idr.secrets = lib.mkIf (chosen gateway.config) (lib.listToAttrs (map (entry: lib.nameValuePair (named entry.path) (builtins.removeAttrs entry.source ["asPath"])) sources));

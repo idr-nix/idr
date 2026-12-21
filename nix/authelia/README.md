@@ -311,7 +311,7 @@ top: {
   in {
     imports = [top.inputs.idr.modules.service.envoy-gateways];
     # ... the application's process, listening on port 8080
-    idr.mesh.peers.${config.idr.envoy.gateways.public.id}.inbound = [{proto = "tcp"; port = 8080;}];
+    idr.mesh.peers.${config.idr.envoy.gateways.public.id}.inbound.http = {proto = "tcp"; port = 8080;};
     idr.envoy.gateways.public.ingress.envoy.resources = {
       routes = [{
         name = config.idr.envoy.gateways.public.ingress.routes;
@@ -491,7 +491,7 @@ system.services.gateway = {config, ...}: {
 ```
 
 In the ingress role, add
-`idr.mesh.peers."<gateway mesh id>".inbound = [{proto = "tcp"; port = 443;}];`
+`idr.mesh.peers."<gateway mesh id>".inbound.https = {proto = "tcp"; port = 443;};`
 to `system.services.ingress`. agentgateway fetches the issuer's discovery
 document and keys when it loads the policy, so Authelia and the ingress must
 answer then.

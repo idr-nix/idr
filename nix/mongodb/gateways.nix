@@ -75,12 +75,10 @@ in {
   };
   config = {
     idr.mesh.peers = lib.mkMerge (lib.mapAttrsToList (n: _: {
-        ${(gateway n).id}.inbound = [
-          {
-            proto = "tcp";
-            inherit port;
-          }
-        ];
+        ${(gateway n).id}.inbound.mongodb = {
+          proto = "tcp";
+          inherit port;
+        };
       })
       cfg.gateways);
     idr.envoy.gateways =

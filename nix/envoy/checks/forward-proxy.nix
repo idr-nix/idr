@@ -142,24 +142,20 @@ top: {lib, ...}: {
             }
           ];
         };
-        idr.network.links.physical.publish = [
-          {
-            proto = "tcp";
-            sources = top.idr-lib.allNetworks;
-            port = ingressPort;
-          }
-        ];
+        idr.network.links.physical.publish.https = {
+          proto = "tcp";
+          sources = top.idr-lib.allNetworks;
+          port = ingressPort;
+        };
         idr.mesh = {
           id = gatewayId;
           peers.${outsiderId} = {
             psk = meshFixture.secret "psk";
             # Admit the outsider to the port to exercise Envoy's source check.
-            inbound = [
-              {
-                proto = "tcp";
-                inherit port;
-              }
-            ];
+            inbound.http = {
+              proto = "tcp";
+              inherit port;
+            };
           };
         };
         systemd.service.wantedBy = lib.mkOverride 900 [];
@@ -436,12 +432,10 @@ top: {lib, ...}: {
             };
             idr.mesh.peers.${workerId} = {
               inherit psk;
-              inbound = [
-                {
-                  proto = "tcp";
-                  port = 9000;
-                }
-              ];
+              inbound.http = {
+                proto = "tcp";
+                port = 9000;
+              };
             };
           };
           outsider = {

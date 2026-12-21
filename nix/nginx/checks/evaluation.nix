@@ -311,7 +311,7 @@ top: {lib, ...}: {
       }
     ];
     assert backend.psk.source.exec == peer.psk.source.exec && backend.psk.path != peer.psk.path;
-    assert map (grant: grant.port) backend.inbound == [9000 9001] && peer.inbound == [];
+    assert map (grant: grant.port) backend.activeInbound == [9000 9001] && peer.activeInbound == [];
     assert lib.hasInfix "listen [::]:8080;" (text gateway) && !(lib.hasInfix "upstream other" (text gateway));
     assert gateway.idr.network.resolver == resolver;
     assert lib.hasInfix "upstream application {\n    server ${appId}.mesh:9000 resolve;\n    resolver [${resolver}] ipv4=off valid=2s;\n    zone custom 64k;" (text gateway);

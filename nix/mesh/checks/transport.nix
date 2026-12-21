@@ -11,7 +11,12 @@ top: {lib, ...}: {
       nodes =
         lib.mapAttrs (name: publicAddresses: {
           idr.network.physical.enable = name == "beta";
-          idr.network.wireguardMTU.enable = true;
+          idr.network.wireguardMTU = {
+            enable = true;
+            maxPathMTU = 1460;
+            interfaces.mesh-app.maxPathMTU = 1500;
+            interfaces.unused.enable = false;
+          };
           idr.mesh.publicAddresses = lib.mkForce [];
           # Discovery excludes documentation prefixes; these aliases stay on the test LAN.
           networking.interfaces.eth1 = {
@@ -117,6 +122,7 @@ top: {lib, ...}: {
               )
 
           with subtest("follow the physical uplink without changing the workload interface"):
+              beta.succeed("jq -e '[.wireguardMTU[] | [.namespace, .maxPathMTU]] == [[\"app\", 1500]]' /etc/idr-network/config.json")
               remote = peer_route(beta)
               underlay(beta, "ip link set dev eth1 mtu 1400")
               wait_size(beta, remote, ". == 1320")

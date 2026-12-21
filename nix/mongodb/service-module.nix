@@ -243,23 +243,19 @@ in {
       };
       peers = lib.mkMerge ([
           (lib.mkIf replicated {
-            ${id}.inbound = [
-              {
-                proto = "tcp";
-                inherit port;
-              }
-            ];
+            ${id}.inbound.mongodb = {
+              proto = "tcp";
+              inherit port;
+            };
           })
         ]
         ++ lib.mapAttrsToList (_: c: {
           ${c.meshId} = {
             inherit (c) psk;
-            inbound = [
-              {
-                proto = "tcp";
-                inherit port;
-              }
-            ];
+            inbound.mongodb = {
+              proto = "tcp";
+              inherit port;
+            };
           };
         })
         cfg.clients);

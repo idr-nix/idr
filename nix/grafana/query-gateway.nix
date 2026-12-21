@@ -221,7 +221,7 @@ in {
     ];
     idr.mesh.peers.${cfg.id} = {
       link = true;
-      inbound = [(tcp store.port)];
+      inbound.query = tcp store.port;
     };
     services.query-gateway = {
       imports = [top.self.modules.service.envoy];
@@ -232,7 +232,7 @@ in {
           ++ map (client: {
             ${client.id} = {
               inherit (client) psk;
-              inbound = [(tcp client.port)];
+              inbound."query-${toString client.port}" = tcp client.port;
             };
           })
           clients);

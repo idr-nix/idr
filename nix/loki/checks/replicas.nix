@@ -34,12 +34,10 @@ top: {lib, ...}: {
                 ${s3Id} = {inherit psk;};
                 ${meshFixture.instances.alpha.id} = {
                   inherit psk;
-                  inbound = [
-                    {
-                      proto = "tcp";
-                      inherit port;
-                    }
-                  ];
+                  inbound.http = {
+                    proto = "tcp";
+                    inherit port;
+                  };
                 };
               };
             };

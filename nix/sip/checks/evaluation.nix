@@ -87,13 +87,13 @@ in
       }
     ]) "An application must list its gateways' secret files with their machines of other projects."
   && lib.assertMsg (lib.attrNames app.trunks == ["carrier"] && app.clients == {}) "Missing or empty sources must disable the SIP party even on a shared listener."
-  && lib.assertMsg (lib.any (entry: entry.proto == "udp" && entry.port == 506) config.system.services.gateway.idr.network.links.physical.routes) "A gateway must reach a UDP trunk on a port below 1024."
+  && lib.assertMsg (lib.any (entry: entry.proto == "udp" && entry.port == 506) (top.idr-lib.enabledValues config.system.services.gateway.idr.network.links.physical.routes)) "A gateway must reach a UDP trunk on a port below 1024."
   && lib.assertMsg
   (gateway.idr.mesh.singleton.enable
     && calls.idr.mesh.id == "555555555555"
     && calls.idr.sip.callStore.gatewayAddress == gateway.idr.mesh.singleton.address
     && top.idr-lib.secretSourceOf gateway.idr.mesh.peers."555555555555".psk == top.idr-lib.secretSourceOf calls.idr.mesh.peers."444444444444".psk
-    && calls.idr.mesh.peers."444444444444".inbound
+    && calls.idr.mesh.peers."444444444444".activeInbound
     == [
       {
         proto = "tcp";

@@ -34,12 +34,10 @@ top: {lib, ...}: {
           id = ids.${name};
           peers = lib.genAttrs (lib.attrValues ids) (_: {
             inherit psk;
-            inbound = [
-              {
-                proto = "tcp";
-                port = 27017;
-              }
-            ];
+            inbound.mongodb = {
+              proto = "tcp";
+              port = 27017;
+            };
           });
         };
         idr.mongodb = {
@@ -143,13 +141,11 @@ top: {lib, ...}: {
         ingress = {
           imports = [top.self.modules.service.envoy nodes.gamma.system.services.router.idr.mongodb.gateways.team.module];
           idr.mesh.id = gatewayId;
-          idr.network.links.physical.publish = [
-            {
-              proto = "tcp";
-              sources = top.idr-lib.allNetworks;
-              port = 27017;
-            }
-          ];
+          idr.network.links.physical.publish.mongodb = {
+            proto = "tcp";
+            sources = top.idr-lib.allNetworks;
+            port = 27017;
+          };
           idr.envoy.resources.listeners = [
             {
               name = "mongodb";

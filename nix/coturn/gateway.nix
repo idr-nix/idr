@@ -102,15 +102,18 @@ top: {
       then get "tls-listening-port" 5349
       else null;
   };
-  listenerEntries = lib.concatLists (lib.mapAttrsToList (kind: port:
-    lib.optional (port != null) {
-      proto =
-        if kind == "udp" || kind == "dtls"
-        then "udp"
-        else "tcp";
-      inherit port;
+  listenerRules = lib.concatMapAttrs (kind: port:
+    lib.optionalAttrs (port != null) {
+      "coturn-${kind}" = {
+        proto =
+          if kind == "udp" || kind == "dtls"
+          then "udp"
+          else "tcp";
+        inherit port;
+      };
     })
-  listeners);
+  listeners;
+  listenerEntries = lib.attrValues listenerRules;
   listenerPorts = lib.unique (map (entry: entry.port) listenerEntries);
   publicListeners = cfg.public.enable && cfg.public.sources != [];
   relayPorts = {
@@ -716,19 +719,21 @@ in {
       # Every peer may use the gateway over the mesh, as a client.
       firewall.input = lib.concatMapStrings (entry: "meta l4proto ${entry.proto} ct original proto-dst ${toString entry.port} accept\n") listenerEntries;
       # Those that relays reach also send to the relay ports.
-      peers = lib.genAttrs cfg.relayTo (_: {inbound = relayEntries;});
+      peers = lib.genAttrs cfg.relayTo (_: {inbound = top.idr-lib.portRules relayEntries;});
     };
     idr.network = {
       nftables.tables.coturn_private = lib.mkIf (cfg.privateAddresses != []) {content = privateFirewall;};
       links.physical.publish =
-        lib.optionals publicListeners (map (entry: entry // {inherit (cfg.public) sources;}) listenerEntries)
-        ++ lib.optionals (cfg.relay == "internet") (map (entry: entry // {sources = top.idr-lib.allNetworks;}) relayEntries);
+        lib.optionalAttrs publicListeners (lib.mapAttrs (_: entry: entry // {inherit (cfg.public) sources;}) listenerRules)
+        // lib.optionalAttrs (cfg.relay == "internet") (lib.listToAttrs (map (entry:
+          lib.nameValuePair "coturn-relay-${entry.proto}" (entry // {sources = top.idr-lib.allNetworks;}))
+        relayEntries));
       # Relays send to any port that peers use, from 1024 up. A mesh-mode gateway
       # with public listeners sends UDP to its clients' ports, when it sends
       # first after a silence that outlasted the flow; its relays are on the
       # mesh.
       dns.upstream = lib.mkIf (cfg.relay == "internet" || publicListeners) "physical";
-      links.physical.routes = lib.mkIf (cfg.relay == "internet" || publicListeners) (top.idr-lib.uplinkRoutes (
+      links.physical.routes = lib.mkIf (cfg.relay == "internet" || publicListeners) (top.idr-lib.uplinkRoutes (top.idr-lib.portRules (
         map (entry:
           entry
           // {
@@ -742,7 +747,7 @@ in {
           then lib.unique (map (entry: {inherit (entry) proto;}) relayEntries ++ lib.optional (publicListeners && (listeners.udp != null || listeners.dtls != null)) {proto = "udp";})
           else [{proto = "udp";}]
         )
-      ));
+      )));
     };
 
     idr.telemetry.metrics.coturn = {

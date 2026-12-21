@@ -136,12 +136,10 @@ top: {lib, ...}: {
                 id = postgresId;
                 peers.${grafanaId} = {
                   inherit psk;
-                  inbound = [
-                    {
-                      proto = "tcp";
-                      port = postgresPort;
-                    }
-                  ];
+                  inbound.postgresql = {
+                    proto = "tcp";
+                    port = postgresPort;
+                  };
                 };
                 healthChecks.ready.tcp.port = postgresPort;
               };

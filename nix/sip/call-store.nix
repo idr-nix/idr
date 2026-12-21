@@ -43,12 +43,10 @@ in {
     };
   };
   config = {
-    idr.mesh.peers.${cfg.gatewayId}.inbound = [
-      {
-        proto = "tcp";
-        inherit (cfg) port;
-      }
-    ];
+    idr.mesh.peers.${cfg.gatewayId}.inbound.valkey = {
+      proto = "tcp";
+      inherit (cfg) port;
+    };
     # Only the elected gateway may write to these databases, including on
     # established connections. Other instances of its mesh ID have their
     # own authenticated WireGuard addresses.

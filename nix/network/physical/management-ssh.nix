@@ -71,7 +71,8 @@ in {
     })
     (lib.optionalAttrs (options ? idr.network.namespaces) (lib.mkIf cfg.routed {
       services.openssh.settings.PerSourceMaxStartups = lib.mkDefault 10;
-      idr.network.namespaces.root.links.physical.publish = map (entry: entry // {early = true;}) entries;
+      idr.network.namespaces.root.links.physical.publish =
+        lib.listToAttrs (map (entry: lib.nameValuePair "openssh-${toString entry.port}" (entry // {early = true;})) entries);
       # NixOS opens the configured ports on every host interface. Guard
       # excluded interfaces even before the namespace manager starts.
       networking.nftables.tables.idr_ssh = {

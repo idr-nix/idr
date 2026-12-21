@@ -60,13 +60,11 @@ top: {lib, ...}: {
         system.services.ingress = {
           imports = [top.self.modules.service.envoy nodes.alpha.system.services.orders.idr.documentdb.gateways.team.module];
           idr.mesh.id = gatewayId;
-          idr.network.links.physical.publish = [
-            {
-              proto = "tcp";
-              sources = top.idr-lib.allNetworks;
-              port = 27017;
-            }
-          ];
+          idr.network.links.physical.publish.documentdb = {
+            proto = "tcp";
+            sources = top.idr-lib.allNetworks;
+            port = 27017;
+          };
           idr.envoy.resources.listeners = [
             {
               name = "mongodb";

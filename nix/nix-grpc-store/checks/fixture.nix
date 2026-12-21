@@ -81,13 +81,13 @@
     public = "farm-test-1:RkClDwvfixdOwourBI4UD9hudE3xfU5EBQcMFUVuRV8=";
   };
 
-  issuerRoutes = [
-    {
+  issuerRoutes = {
+    issuer = {
       proto = "tcp";
       port = 8443;
       destinations = [hosts.beta];
-    }
-  ];
+    };
+  };
 
   # A niks3 cache on alpha, on PostgreSQL and Garage, whose API is at port
   # 5751 and whose reads need a password, at port 5752.
@@ -107,21 +107,21 @@
     # rules: the API, the reads, and Garage on 9000, where uploads go. Not
     # through a forward proxy, as the guide's are: it refuses these private
     # addresses.
-    access = [
-      {
+    access = {
+      cache = {
         proto = "tcp";
         port = {
           from = 5751;
           to = 5752;
         };
         destinations = [hosts.alpha];
-      }
-      {
+      };
+      garage = {
         proto = "tcp";
         port = 9000;
         destinations = [hosts.alpha];
-      }
-    ];
+      };
+    };
     module = {
       services.postgresql = {
         enable = true;
@@ -267,13 +267,11 @@
     typed = type: {"@type" = "type.googleapis.com/envoy.extensions.${type}";};
   in {
     imports = [top.self.modules.service.envoy] ++ modules;
-    idr.network.links.physical.publish = [
-      {
-        proto = "tcp";
-        sources = top.idr-lib.allNetworks;
-        port = 443;
-      }
-    ];
+    idr.network.links.physical.publish.grpc = {
+      proto = "tcp";
+      sources = top.idr-lib.allNetworks;
+      port = 443;
+    };
     idr.mesh = {
       inherit id;
     };

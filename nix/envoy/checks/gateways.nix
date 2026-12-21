@@ -80,7 +80,7 @@
     && serverPeer.psk.source.exec == link.psk.exec
     && clientPeer.names == [domain]
     && clientPeer.trust == lib.optional (name == "partner") "ca"
-    && serverPeer.inbound
+    && serverPeer.activeInbound
     == [
       {
         proto = "tcp";

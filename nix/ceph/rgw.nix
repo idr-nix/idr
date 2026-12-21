@@ -112,12 +112,10 @@ in {
       else lib.toInt (lib.head ports);
 
     # The monitors' machines make the declared buckets through the gateway.
-    idr.mesh.peers.${client.meshId}.inbound = [
-      {
-        proto = "tcp";
-        inherit (cfg) port;
-      }
-    ];
+    idr.mesh.peers.${client.meshId}.inbound.rgw = {
+      proto = "tcp";
+      inherit (cfg) port;
+    };
 
     # The gateway starts once the service has its ceph.conf.
     process.argv = [node "await" client.static client.conf (lib.getExe' cfg.package "radosgw") "-f" "--name" client.entity "-c" client.conf "--run-dir" "/run/${runtime}"];

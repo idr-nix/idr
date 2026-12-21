@@ -120,12 +120,12 @@ top: {lib, ...}: {
               config.system.services.orders.idr.envoy.gateways.s3.module
             ];
             idr.network.dns.upstream = "physical";
-            idr.network.links.physical.routes = top.idr-lib.uplinkRoutes [
-              {
+            idr.network.links.physical.routes = top.idr-lib.uplinkRoutes {
+              https = {
                 proto = "tcp";
                 port = 443;
-              }
-            ];
+              };
+            };
             idr.mesh = {
               id = egressId;
             };

@@ -112,12 +112,10 @@ top: {lib, ...}: {
               idr.mesh.id = gateway;
               idr.mesh.peers.${consumer} = {
                 psk = common.key "client-psk";
-                inbound = [
-                  {
-                    proto = "tcp";
-                    inherit (config.idr.ceph-rgw) port;
-                  }
-                ];
+                inbound.rgw = {
+                  proto = "tcp";
+                  inherit (config.idr.ceph-rgw) port;
+                };
               };
               idr.ceph-rgw.client = "rgw-a";
             };
@@ -126,12 +124,10 @@ top: {lib, ...}: {
               idr.mesh.id = nfs;
               idr.mesh.peers.${consumer} = {
                 psk = common.key "client-psk";
-                inbound = [
-                  {
-                    proto = "tcp";
-                    port = 2049;
-                  }
-                ];
+                inbound.nfs = {
+                  proto = "tcp";
+                  port = 2049;
+                };
               };
               idr.ceph-nfs = {
                 user = "ganesha";

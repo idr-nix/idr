@@ -97,13 +97,11 @@
   };
   ingress = authorizeByDefault: port: modules: {config, ...}: {
     imports = [top.self.modules.service.envoy] ++ modules;
-    idr.network.links.physical.publish = [
-      {
-        proto = "tcp";
-        sources = top.idr-lib.allNetworks;
-        inherit port;
-      }
-    ];
+    idr.network.links.physical.publish.https = {
+      proto = "tcp";
+      sources = top.idr-lib.allNetworks;
+      inherit port;
+    };
     idr.mesh = {
       id = ingressId;
     };
@@ -154,12 +152,10 @@
     process.argv = [(lib.getExe pkgs.whoami) "-port" "8080"];
     systemd.service.serviceConfig.DynamicUser = true;
     # Only the ingress reaches it.
-    idr.mesh.peers.${config.idr.envoy.gateways.public.id}.inbound = [
-      {
-        proto = "tcp";
-        port = 8080;
-      }
-    ];
+    idr.mesh.peers.${config.idr.envoy.gateways.public.id}.inbound.http = {
+      proto = "tcp";
+      port = 8080;
+    };
     idr.envoy.gateways.public.ingress.envoy.resources = {
       routes = [
         {

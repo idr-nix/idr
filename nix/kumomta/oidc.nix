@@ -15,9 +15,6 @@ top: {
     port = cfg.httpPort;
   };
   inherit (top.idr-lib) portsOverlap;
-  exposesHttp = link:
-    lib.any (portsOverlap http) link.inbound
-    || lib.any (entry: portsOverlap http (entry // lib.optionalAttrs (entry.targetPort != null) {port = entry.targetPort;})) link.publish;
   pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
   issuerHost = lib.head (lib.splitString ":" (lib.head (lib.splitString "/" (lib.removePrefix "https://" oidc.issuer))));
   # Authelia determines its issuer from the HTTPS request at the ingress.
@@ -220,12 +217,13 @@ in {
     assertions = [
       {
         assertion =
-          !lib.any exposesHttp (lib.attrValues config.idr.network.links)
-          && lib.all (id: id == ingress.id || !lib.any (portsOverlap http) mesh.peers.${id}.inbound) (lib.attrNames mesh.peers);
+          !lib.any (portsOverlap http) config.idr.network.published
+          && !lib.any (link: lib.any (portsOverlap http) (top.idr-lib.enabledValues link.inbound)) (lib.attrValues config.idr.network.links)
+          && lib.all (id: id == ingress.id || !lib.any (portsOverlap http) mesh.peers.${id}.activeInbound) (lib.attrNames mesh.peers);
         message = "Only the OIDC ingress may reach Mailpit HTTP.";
       }
     ];
-    idr.mesh.peers.${ingress.id}.inbound = [http];
+    idr.mesh.peers.${ingress.id}.inbound.mailpit = http;
     idr.envoy.gateways.${oidc.gateway}.ingress = {
       secrets = {
         "${name}-client" = oidc.clientSecret;

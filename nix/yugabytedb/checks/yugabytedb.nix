@@ -121,13 +121,11 @@ top: {lib, ...}: {
           # The ingress.
           gateway = {
             imports = [top.self.modules.service.envoy nodes.alpha.system.services.db-1.idr.envoy.gateways.public.module];
-            idr.network.links.physical.publish = [
-              {
-                proto = "tcp";
-                sources = top.idr-lib.allNetworks;
-                port = 5432;
-              }
-            ];
+            idr.network.links.physical.publish.ysql = {
+              proto = "tcp";
+              sources = top.idr-lib.allNetworks;
+              port = 5432;
+            };
             idr.mesh = {
               id = gatewayId;
             };

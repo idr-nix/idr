@@ -103,10 +103,16 @@ in {
       })
     cfg.ingress.gateways);
     idr.mesh.peers = lib.mkMerge (map (n: {
-        ${(gateway n).id}.inbound = map (port: {
-          inherit port;
-          proto = "tcp";
-        }) (lib.optional (http n) server.HTTP_PORT ++ lib.optional (tcp n) server.SSH_LISTEN_PORT);
+        ${(gateway n).id}.inbound = {
+          http = lib.mkIf (http n) {
+            proto = "tcp";
+            port = server.HTTP_PORT;
+          };
+          ssh = lib.mkIf (tcp n) {
+            proto = "tcp";
+            port = server.SSH_LISTEN_PORT;
+          };
+        };
       })
       gateways);
     idr.envoy.gateways = lib.genAttrs gateways (n: {

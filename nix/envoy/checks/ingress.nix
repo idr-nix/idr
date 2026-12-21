@@ -72,12 +72,10 @@ top: {lib, ...}: {
         };
 
         # The ingress connects to the service's port.
-        idr.mesh.peers.${config.idr.envoy.gateways.public.id}.inbound = [
-          {
-            proto = "tcp";
-            inherit (cfg) port;
-          }
-        ];
+        idr.mesh.peers.${config.idr.envoy.gateways.public.id}.inbound.http = {
+          proto = "tcp";
+          inherit (cfg) port;
+        };
         idr.mesh.healthChecks.admission = {
           exec = ["${lib.getExe' guestPkgs.coreutils "test"}" "!" "-e" "/run/pause-vaultwarden"];
           intervalSeconds = 1;
@@ -200,18 +198,18 @@ top: {lib, ...}: {
                 top.self.modules.service.envoy
                 nodes.beta.system.services.vaultwarden.idr.envoy.gateways.public.module
               ];
-              idr.network.links.physical.publish = [
-                {
+              idr.network.links.physical.publish = {
+                https = {
                   proto = "tcp";
                   sources = top.idr-lib.allNetworks;
                   port = 443;
-                }
-                {
+                };
+                http3 = {
                   proto = "udp";
                   sources = top.idr-lib.allNetworks;
                   port = 443;
-                }
-              ];
+                };
+              };
               idr.mesh = {
                 id = ingressId;
               };

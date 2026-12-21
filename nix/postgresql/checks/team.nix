@@ -152,20 +152,18 @@ top: {lib, ...}: {
               top.self.modules.service.envoy
               config.system.services.orders.idr.envoy.gateways.team.module
             ];
-            idr.network.links.physical.publish = [
-              {
-                proto = "tcp";
-                sources = top.idr-lib.allNetworks;
-                port = 5432;
-              }
-            ];
+            idr.network.links.physical.publish.postgresql = {
+              proto = "tcp";
+              sources = top.idr-lib.allNetworks;
+              port = 5432;
+            };
             idr.network.dns.upstream = "physical";
-            idr.network.links.physical.routes = top.idr-lib.uplinkRoutes [
-              {
+            idr.network.links.physical.routes = top.idr-lib.uplinkRoutes {
+              https = {
                 proto = "tcp";
                 port = 8443;
-              }
-            ];
+              };
+            };
             idr.mesh = {
               id = gatewayId;
             };

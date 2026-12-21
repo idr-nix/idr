@@ -232,7 +232,7 @@ in {
     });
     idr.network = lib.mkIf (scenario == "storage-raw") {
       physical.enable = true;
-      namespaces.root.links.physical.routes = top.idr-lib.uplinkRoutes [{}];
+      namespaces.root.links.physical.routes = top.idr-lib.uplinkRoutes {internet = {};};
       namespaces.physical.links.root.firewall.input = "ip protocol icmp accept";
     };
     networking.hostId = "c0decafe";

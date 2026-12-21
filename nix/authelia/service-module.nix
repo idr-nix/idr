@@ -715,12 +715,10 @@ in {
     # The ingress reaches the portal, which it serves at the hosts of the
     # cookies' authelia_url.
     idr.mesh.peers = lib.genAttrs ingressIds (_: {
-      inbound = [
-        {
-          proto = "tcp";
-          inherit (cfg) port;
-        }
-      ];
+      inbound.http = {
+        proto = "tcp";
+        inherit (cfg) port;
+      };
     });
   };
 }

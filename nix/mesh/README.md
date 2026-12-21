@@ -472,15 +472,16 @@ On the receiving workload, list the TCP or UDP destination ports the peer's
 instances may address, individually or as ranges.
 
 ```nix
-idr.mesh.peers."222222222222".inbound = [
-  {proto = "tcp"; port = 5432;}
-  {proto = "udp"; port = {from = 50000; to = 60000;};}
-];
+idr.mesh.peers."222222222222".inbound = {
+  postgresql = {proto = "tcp"; port = 5432;};
+  media = {proto = "udp"; port = {from = 50000; to = 60000;};};
+};
 ```
 
 By default the workload refuses connections to unlisted ports at once, so
 omitting `inbound` opens no ports to that peer. The workload may connect to
-any port its peer accepts.
+any port its peer accepts. To withdraw only the media ports from an
+imported module, set `idr.mesh.peers."222222222222".inbound.media.enable = false;`.
 
 Use the service's own ID for connections between replicas. The same setting
 applies to [linked peers](#links) in another cluster.

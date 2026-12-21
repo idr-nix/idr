@@ -66,27 +66,23 @@ top: {lib, ...}: {
           specialisation = lib.mkIf (name == "beta") {
             named.configuration.system.services.tlsd.idr.mesh.tls.certificates.server.names = lib.mkForce ["tls.example.test" "more.example.test"];
             firewall.configuration.system.services.app.idr.mesh = {
-              peers.${meshFixture.instances.alpha.id}.inbound = [
-                {
-                  proto = "tcp";
-                  port = {
-                    from = 8081;
-                    to = 8082;
-                  };
-                }
-              ];
+              peers.${meshFixture.instances.alpha.id}.inbound.extra = {
+                proto = "tcp";
+                port = {
+                  from = 8081;
+                  to = 8082;
+                };
+              };
               firewall.input = lib.mkForce "";
             };
             firewall.configuration.system.services.app.idr.network.nftables.tables = lib.mkForce {};
             # A deployment that changes a workload's rules and restarts it:
             # its start finds the new rules.
             firewall.configuration.system.services.tlsd = {
-              idr.mesh.peers."666666666666".inbound = [
-                {
-                  proto = "tcp";
-                  port = 8444;
-                }
-              ];
+              idr.mesh.peers."666666666666".inbound.extra = {
+                proto = "tcp";
+                port = 8444;
+              };
               systemd.service.serviceConfig.ExecStartPre = "+${lib.getExe pkgsLinux.bash} -c '${lib.getExe' pkgsLinux.util-linux "nsenter"} --net=/run/idr-mesh-netns/tlsd/namespace ${lib.getExe pkgsLinux.nftables} list chain inet idr_mesh_firewall mesh_input | ${lib.getExe pkgsLinux.gnugrep} -q 8444'";
             };
           };
@@ -102,12 +98,10 @@ top: {lib, ...}: {
                   body = "tlsd";
                 })
                 {
-                  idr.mesh.peers."666666666666".inbound = [
-                    {
-                      proto = "tcp";
-                      port = 8443;
-                    }
-                  ];
+                  idr.mesh.peers."666666666666".inbound.https = {
+                    proto = "tcp";
+                    port = 8443;
+                  };
                   idr.mesh.tls = {
                     caSecret = meshFixture.secret "psk";
                     certificates.server.names = ["tls.example.test"];

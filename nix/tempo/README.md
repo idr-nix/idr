@@ -48,7 +48,7 @@ system.services.s3 = {config, ...}: {
   idr.mesh.id = "b2b2b2b2b2b2";
   idr.mesh.peers = lib.genAttrs ["7e3900000001" "7e3900000002"] (_: {
     psk = {sopsFile = ./tempo-psk.enc.json; key = "psk";};
-    inbound = [{proto = "tcp"; inherit (config.idr.ceph-rgw) port;}];
+    inbound.rgw = {proto = "tcp"; inherit (config.idr.ceph-rgw) port;};
   });
 };
 ```

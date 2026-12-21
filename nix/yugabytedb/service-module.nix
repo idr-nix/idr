@@ -683,15 +683,26 @@ in {
       units = ["master" "reconcile"] ++ lib.optional collecting "metrics" ++ lib.optional backups "backup";
       leases = lib.optional backups "backup";
       peers = lib.mkMerge (
-        [{${mesh.id}.inbound = map tcp [7000 7100 9100];}]
+        [
+          {
+            ${mesh.id}.inbound = {
+              master-http = tcp 7000;
+              master = tcp 7100;
+              tablet = tcp 9100;
+            };
+          }
+        ]
         ++ lib.mapAttrsToList (_: client: {
           ${client.meshId} = {
             inherit (client) psk;
-            inbound = [(tcp 5433)] ++ lib.optional client.ycql (tcp 9042);
+            inbound = {
+              ysql = tcp 5433;
+              ycql = lib.mkIf client.ycql (tcp 9042);
+            };
           };
         })
         cfg.clients
-        ++ lib.mapAttrsToList (name: _: {${config.idr.envoy.gateways.${name}.id}.inbound = [(tcp 5433)];}) cfg.gateways
+        ++ lib.mapAttrsToList (name: _: {${config.idr.envoy.gateways.${name}.id}.inbound.ysql = tcp 5433;}) cfg.gateways
       );
       healthChecks =
         {

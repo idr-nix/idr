@@ -166,12 +166,10 @@
       (lib.mkIf (selected && !gated) {
         idr.mesh.peers.${mesh.id} = {
           inherit (datasource) psk;
-          inbound = [
-            {
-              proto = "tcp";
-              inherit (datasource) port;
-            }
-          ];
+          inbound."grafana-${toString datasource.port}" = {
+            proto = "tcp";
+            inherit (datasource) port;
+          };
         };
       })
       (lib.optionalAttrs (gated && supportsGateway) (lib.mkIf selected {

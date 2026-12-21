@@ -157,7 +157,7 @@ in {
       idr.mesh.peers = lib.mkMerge (map (mesh: {
           ${mesh.id} = {
             inherit (mesh) psk;
-            inbound = lib.unique (lib.mapAttrsToList (_: backend: {
+            inbound = top.idr-lib.portRules (lib.mapAttrsToList (_: backend: {
                 proto = "tcp";
                 inherit (backend) port;
               })

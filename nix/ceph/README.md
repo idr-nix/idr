@@ -953,7 +953,7 @@ in {
       idr.mesh.id = "b2b2b2b2b2b2";
       idr.mesh.peers."a1a1a1a1a1a1" = {
         psk = {sopsFile = ./app-psk.enc.json; key = "psk";};
-        inbound = [{proto = "tcp"; inherit (config.idr.ceph-rgw) port;}];
+        inbound.rgw = {proto = "tcp"; inherit (config.idr.ceph-rgw) port;};
       };
       idr.ceph-rgw.client = "rgw-a";
     };
@@ -1169,7 +1169,7 @@ in {
       idr.mesh.id = "d4d4d4d4d4d4";
       idr.mesh.peers."a1a1a1a1a1a1" = {
         psk = {sopsFile = ./app-psk.enc.json; key = "psk";};
-        inbound = [{proto = "tcp"; port = 2049;}];
+        inbound.nfs = {proto = "tcp"; port = 2049;};
       };
       idr.ceph-nfs = {
         user = "ganesha";
@@ -1360,7 +1360,7 @@ HTTPS or 8080 for HTTP) in the peer's `inbound` on the cluster service.
 system.services.ceph = {
   idr.mesh.peers."a7a7a7a7a7a7" = {
     psk = {sopsFile = ./console-psk.enc.json; key = "psk";};
-    inbound = [{proto = "tcp"; port = 8443;}];
+    inbound.https = {proto = "tcp"; port = 8443;};
   };
   idr.ceph.cluster.mgr.dashboard = {
     users.operator = {

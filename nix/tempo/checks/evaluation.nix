@@ -47,6 +47,7 @@ top: {lib, ...}: {
       system.services.alloy = {
         imports = [top.self.modules.service.alloy];
         idr.mesh.id = collector;
+        idr.alloy.routes = [{to = ["traces"];}];
         idr.alloy.sinks.traces = {
           kind = "tempo";
           id = "7e3900000001";
@@ -98,18 +99,18 @@ top: {lib, ...}: {
     s3Key = (service fed).idr.secrets.s3-key;
     # Tempo behind its gateway, which takes the traces over gRPC.
     gatewayId = "7e3900000011";
-    gated = machine "tempo-test" [
-      (traces ([{idr.tempo.gateway.id = gatewayId;}]
-        ++ top.idr-lib.alloy.sinkModules {
-          service = "alloy";
-          sink = "traces";
-        } {
-          other.config = machine "app-1" [
-            (sending "1h")
-            {system.services.alloy.idr.alloy.sinks.traces.id = lib.mkForce gatewayId;}
-          ];
-        }))
-    ];
+    throughGateway =
+      [{idr.tempo.gateway.id = gatewayId;}]
+      ++ top.idr-lib.alloy.sinkModules {
+        service = "alloy";
+        sink = "traces";
+      } {
+        other.config = machine "app-1" [
+          (sending "1h")
+          {system.services.alloy.idr.alloy.sinks.traces.id = lib.mkForce gatewayId;}
+        ];
+      };
+    gated = machine "tempo-test" [(traces throughGateway)];
     gateway = (service gated).services.gateway;
     # The name under which the unit loads it.
     credential = lib.head (lib.splitString ":" (lib.head (unit fed).serviceConfig.LoadCredential));
@@ -165,7 +166,7 @@ top: {lib, ...}: {
       ];
     ha = replicated [];
     # Its gateway, ready while the distributor takes pushes.
-    gatedHa = replicated [{idr.tempo.gateway.id = gatewayId;}];
+    gatedHa = replicated throughGateway;
     broken = replicated [
       {
         idr.tempo.settings = {
@@ -267,7 +268,7 @@ top: {lib, ...}: {
       assert lib.sort lib.lessThan (service fed).idr.tempo.collectors.${collector}.buffers == [3600 21600];
       assert (service fed).idr.tempo.settings.live_store.wal.ingestion_time_range_slack == "23400s";
       assert lib.attrNames (service fed).idr.mesh.peers == [collector];
-      assert lib.unique (service fed).idr.mesh.peers.${collector}.inbound
+      assert lib.unique (service fed).idr.mesh.peers.${collector}.activeInbound
       == [
         {
           proto = "tcp";
@@ -284,19 +285,14 @@ top: {lib, ...}: {
       assert refuses refused "Listeners of service traces share a port, so Tempo cannot start: idr.tempo.port and the internal server on 3101; idr.telemetry.otlp.grpcPort and idr.tempo.otlpPort on 4317.";
       # The gateway reaches the OTLP port, and the HTTP port for readiness.
       assert failed gated == [];
-      assert map (entry: entry.port) (service gated).idr.mesh.peers.${gatewayId}.inbound == [4317 3200];
+      assert map (entry: entry.port) (service gated).idr.mesh.peers.${gatewayId}.activeInbound == [3200 4317];
       assert gateway.idr.mesh.healthChecks.backend.http.port == 3200;
       assert (lib.head gateway.idr.envoy.resources.clusters).typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions".explicit_http_config == {http2_protocol_options = {};};
       assert map (route: route.match.path) (lib.filter (route: route ? route) (lib.head (lib.head gateway.idr.envoy.resources.routes).virtual_hosts).routes) == ["/opentelemetry.proto.collector.trace.v1.TraceService/Export"];
       assert (lib.head (lib.head (lib.head gateway.idr.envoy.resources.routes).virtual_hosts).routes).match.grpc == {};
-      assert refuses (replicated [
-        {
-          idr.tempo.gateway.id = gatewayId;
-          idr.tempo.settings.multitenancy_enabled = null;
-        }
-      ]) "idr.tempo.settings.multitenancy_enabled must be enabled";
+      assert refuses (replicated (throughGateway ++ [{idr.tempo.settings.multitenancy_enabled = null;}])) "idr.tempo.settings.multitenancy_enabled must be enabled";
       assert failed gatedHa == [];
-      assert map (entry: entry.port) (service gatedHa).idr.mesh.peers.${gatewayId}.inbound == [4317];
+      assert map (entry: entry.port) (service gatedHa).idr.mesh.peers.${gatewayId}.activeInbound == [4317];
       assert (service gatedHa).services.gateway.idr.mesh.healthChecks.backend.http == null;
       assert (service gatedHa).services.gateway.idr.mesh.healthChecks.backend.tcp
       == {
@@ -309,13 +305,14 @@ top: {lib, ...}: {
       assert lib.elem haService.idr.tempo.replicas.psk haService.idr.secrets-used;
       assert let
         replica = haService.idr.mesh;
-        gossip = map tcp [7959 7957 7956 7958];
+        gossip = map tcp [7956 7957 7958 7959];
+        inbound = peer: lib.sort (x: y: x.port < y.port) peer.activeInbound;
       in
         lib.attrNames replica.peers
         == [kafkaId replica.id backendId]
-        && replica.peers.${replica.id}.inbound == [(tcp 9095)] ++ gossip
-        && replica.peers.${backendId}.inbound == gossip
-        && backend.idr.mesh.peers.${replica.id}.inbound == map tcp [9095 7956]
+        && inbound replica.peers.${replica.id} == gossip ++ [(tcp 9095)]
+        && inbound replica.peers.${backendId} == gossip
+        && inbound backend.idr.mesh.peers.${replica.id} == map tcp [7956 9095]
         && lib.attrNames replica.healthChecks == ["backend-worker" "distributor" "live-store" "querier" "ready"]
         && lib.attrNames backend.idr.mesh.healthChecks == ["block-builder" "ready"];
       assert let

@@ -219,11 +219,11 @@ top: {lib, ...}: {
     assert lib.hasSuffix "/share/java/idr-kafka.jar" alpha.systemd.services.kafka.environment.CLASSPATH;
     assert lib.any (argument: lib.hasPrefix "+" argument && lib.hasInfix " propose " argument) (unit alpha).ExecStartPre;
     assert !lib.any (lib.hasInfix " propose ") (unit beta).ExecStartPre;
-    assert (mesh alpha).peers.${kafkaId}.inbound == [(tcp 19092) (tcp 19093)];
-    assert (mesh alpha).peers.${clientId}.inbound == [(tcp 19092)];
+    assert (mesh alpha).peers.${kafkaId}.activeInbound == [(tcp 19092) (tcp 19093)];
+    assert (mesh alpha).peers.${clientId}.activeInbound == [(tcp 19092)];
     assert (service alpha).idr.kafka.bootstrapServers == "${kafkaId}.mesh:19092";
     assert (client clientId 19092).system.services.tempo.idr.mesh.peers.${kafkaId}.psk.source.exec == "printf client";
-    assert (client clientId 19092).system.services.tempo.idr.mesh.peers.${kafkaId}.inbound == [];
+    assert (client clientId 19092).system.services.tempo.idr.mesh.peers.${kafkaId}.activeInbound == [];
     assert (settings alpha)."default.replication.factor" == 3 && (settings alpha)."min.insync.replicas" == 2;
     assert (settings alpha)."offsets.topic.replication.factor" == 3 && (settings alpha)."transaction.state.log.min.isr" == 2;
     assert (unit alpha).DynamicUser && (unit alpha).NetworkNamespacePath == "/run/idr-mesh-netns/kafka/namespace";

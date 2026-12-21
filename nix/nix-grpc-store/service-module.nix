@@ -187,7 +187,7 @@ top: {
   proxyGrants = lib.filter (proxy:
     proxy.proto == "tcp" && lib.hasSuffix ":${toString listening.port}" proxy.target)
   config.idr.network.proxyTargets;
-  opened = lib.attrNames (lib.filterAttrs (_: peer: covers peer.inbound) (removeAttrs config.idr.mesh.peers (lib.optional (cfg.farm != null) gatewayId)));
+  opened = lib.attrNames (lib.filterAttrs (_: peer: covers peer.activeInbound) (removeAttrs config.idr.mesh.peers (lib.optional (cfg.farm != null) gatewayId)));
 
   # A farm's member knows its balancer and the other members by their mesh
   # certificates, or, without them, by the mesh alone, which lets nobody
@@ -197,6 +197,11 @@ top: {
   # The farm's gateway, as `idr.envoy.gateways` has it.
   gatewayId = config.idr.envoy.gateways.${cfg.farm.gateway}.id;
   gatewayIdentity = "spiffe://${gatewayId}.mesh/${cfg.farm.spiffe}";
+  enabledRules = top.idr-lib.enabledValues cfg.accessRules;
+  priorities = lib.groupBy (rule: toString rule.priority) enabledRules;
+  clientRules =
+    map (rule: {inherit (rule) cn role;})
+    (lib.sort (a: b: a.priority < b.priority) enabledRules);
   # The farm's own rules come first, so that no broader one decides for them:
   # the balancer reads the farm's builders as itself, and the nodes join as
   # builders through the balancer, as do tunnelled builders by their
@@ -214,10 +219,10 @@ top: {
         ++ lib.optional (cfg.farm.tunnel.spiffeId != null) "${cfg.farm.tunnel.spiffeId}*"
       )
     )
-    ++ cfg.accessRules
+    ++ clientRules
     # Without rules of the operator's, the farm's own would refuse every
     # other caller: they keep the role that they have without rules.
-    ++ lib.optional (certified && cfg.accessRules == []) {
+    ++ lib.optional (certified && clientRules == []) {
       cn = "*";
       role =
         if cfg.trustClients
@@ -361,7 +366,8 @@ top: {
         tls.mesh.enable = cfg.tls.mesh.enable;
         # Without the files of a provider, whose paths are each service's own.
         memberAccess.${meshId} = builtins.hashString "sha256" (builtins.toJSON {
-          inherit (cfg) accessRules anonymousRole networkTrust trustClients;
+          inherit (cfg) anonymousRole networkTrust trustClients;
+          accessRules = clientRules;
           oidc = lib.mapNullable (settings: settings // {providers = lib.mapAttrs (_: provider: removeAttrs provider (lib.attrNames oidcFiles)) settings.providers;}) cfg.oidc;
         });
         memberSpiffe = cfg.tls.mesh.spiffe;
@@ -492,7 +498,9 @@ in {
             else "nothing tells its callers apart, so each would have write access: set tls.clientCaFile, tls.clientSpiffeBundlesFile, tls.mesh.enable or oidc, or networkTrust for peers that are all trusted alike."
           ))
           (check (!cfg.networkTrust || !published) "networkTrust and a published port exclude each other: every machine that reaches the port would have write access.")
-          (check (authenticates || (cfg.accessRules == [] && cfg.anonymousRole == null)) "accessRules and anonymousRole need tls.clientCaFile, tls.clientSpiffeBundlesFile, tls.mesh.enable or oidc.")
+          (check (lib.length (lib.attrNames priorities) == lib.length enabledRules) "enabled accessRules need distinct priorities. The first matching rule determines access.")
+          (check (cfg.accessRules == {} || enabledRules != []) "disabling every access rule would give all verified clients write or trusted access. To use that default, set accessRules = lib.mkForce {}.")
+          (check (authenticates || (clientRules == [] && cfg.anonymousRole == null)) "accessRules and anonymousRole need tls.clientCaFile, tls.clientSpiffeBundlesFile, tls.mesh.enable or oidc.")
           (check (cfg.trustedProxies == [] || verifiesClients) "trustedProxies needs tls.clientCaFile or tls.clientSpiffeBundlesFile: a proxy is told by its certificate.")
           (check (cfg.ingress.gateways == [] || cfg.ingress.domains != []) "ingress.gateways needs ingress.domains, the host names that the gateways serve the store under.")
           (check (cfg.ingress.gateways == [] || !tls) "ingress.gateways reach the daemon without TLS in the mesh: leave its certificate out, or declare the gateway's cluster and routes yourself.")
@@ -507,7 +515,7 @@ in {
           (check (!tunnelled || cfg.advertise == null) "tunnel.balancers and advertise exclude each other: a tunnelled builder is reached by its certificate's name and workerName.")
           (check (!tunnelled || schedulerAddress != null) "a tunnelled builder needs scheduler.")
           (check (!tunnelled || !cfg.networkTrust) "tunnel.balancers and networkTrust exclude each other: the gateway forwards to a tunnelled builder everyone who calls the farm, whatever their token. Tell them apart by oidc, or by certificates with the gateway in trustedProxies.")
-          (check (!tunnelled || !verifiesClients || cfg.trustedProxies != [] || cfg.accessRules != []) "a tunnelled builder that verifies certificates needs the gateway in trustedProxies, or accessRules: otherwise the gateway's own certificate is the caller, whose role everyone it forwards would have.")
+          (check (!tunnelled || !verifiesClients || cfg.trustedProxies != [] || clientRules != []) "a tunnelled builder that verifies certificates needs the gateway in trustedProxies, or accessRules: otherwise the gateway's own certificate is the caller, whose role everyone it forwards would have.")
           (check (!tunnelled || cfg.workerName == null || builtins.match "[A-Za-z0-9._/-]{1,253}" cfg.workerName != null) "workerName of a tunnelled builder consists of letters, digits and -._/, as the tunnel protocol carries it.")
           (check (cfg.advertise == null || builder) "advertise is for a builder.")
           (check (builder || (cfg.maxJobs == null && cfg.extraSystems == [])) "maxJobs and extraSystems are for a builder.")
@@ -515,7 +523,7 @@ in {
           (check ((cfg.farm == null && cfg.ingress.gateways == []) || !(lib.elem listening.host ["::1" "localhost"] || builtins.match "[0-9.]+" listening.host != null)) "a farm's member, or a store behind ingress.gateways, listens where its gateway connects, on its mesh IPv6 address: listen takes [::] or that address, not ${listening.host}.")
           (check (cfg.farm == null || cfg.tls.certFile == null) "a farm's member has the mesh's certificate, with tls.mesh.enable, or none: its gateway verifies no other.")
           (check (cfg.farm == null || scheduler || (cfg.farm.domains == [] && cfg.farm.systems == null && cfg.farm.meshClients.port == null && cfg.farm.meshClients.services == [])) "farm.domains, farm.systems and farm.meshClients describe the farm to its gateway, which takes them from the service with the scheduler role.")
-          (check (!plain || (cfg.accessRules == [] && cfg.anonymousRole == null)) "a farm's member without tls.mesh.enable sees no certificate, and takes a caller without a token for the farm's own, trusted: accessRules and anonymousRole have no place there. Tell clients by oidc, or set tls.mesh.enable.")
+          (check (!plain || (clientRules == [] && cfg.anonymousRole == null)) "a farm's member without tls.mesh.enable sees no certificate, and takes a caller without a token for the farm's own, trusted: accessRules and anonymousRole have no place there. Tell clients by oidc, or set tls.mesh.enable.")
           (check (!plain || cfg.oidc != null || cfg.trustClients) "a farm's member without tls.mesh.enable and oidc tells no callers apart, and its builders need trusted: set networkTrust and trustClients to give every caller of the farm that role, without farm.domains, or tell clients by oidc.")
           (check (!plain || proxyGrants == []) "a farm member without tls.mesh.enable trusts tokenless callers. A socket proxy targeting its port can bypass its gateway.")
           (check (!plain || localGrants == []) "a farm member without tls.mesh.enable trusts tokenless callers. Local inbound grants from ${lib.concatStringsSep ", " localGrants} bypass its gateway.")
@@ -628,12 +636,10 @@ in {
           ${gatewayId} = {
             # The gateway's certificates, and its identity among callers.
             trust = lib.mkIf certified ["ca"];
-            inbound = [
-              {
-                proto = "tcp";
-                inherit (listening) port;
-              }
-            ];
+            inbound.grpc = {
+              proto = "tcp";
+              inherit (listening) port;
+            };
           };
         };
       };

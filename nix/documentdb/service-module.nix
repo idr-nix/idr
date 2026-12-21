@@ -253,17 +253,16 @@ in {
         peers = lib.mkMerge (lib.mapAttrsToList (_: c: {
             ${c.meshId} = {
               inherit (c) psk;
-              inbound =
-                [
-                  {
-                    proto = "tcp";
-                    inherit port;
-                  }
-                ]
-                ++ lib.optional pg {
+              inbound = {
+                documentdb = {
+                  proto = "tcp";
+                  inherit port;
+                };
+                patroni = lib.mkIf pg {
                   proto = "tcp";
                   port = patroniPort;
                 };
+              };
             };
           })
           cfg.clients);

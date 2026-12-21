@@ -593,7 +593,7 @@
     idr.envoy.gateways.outbound = proxyPeer // {egress = {listeners = [];} // egress;};
   };
   bypass = fromService: let
-    routes = [{destinations = ["0.0.0.0/0"];}];
+    routes.direct.destinations = ["0.0.0.0/0"];
     host =
       meshMachineWith {
         idr.mesh.enable = true;
@@ -755,21 +755,14 @@
         }
       ];
     };
-    idr.network.links.physical.publish = [
-      {
-        proto = "tcp";
-        sources = top.idr-lib.allNetworks;
-        port = {
-          from = 8080;
-          to = 8082;
-        };
-      }
-      {
-        proto = "tcp";
-        port = staticPort;
-        sources = [];
-      }
-    ];
+    idr.network.links.physical.publish.ingress = {
+      proto = "tcp";
+      sources = top.idr-lib.allNetworks;
+      port = {
+        from = 8080;
+        to = 8082;
+      };
+    };
   };
   combinedGateway = forwardGatewayFor {
     clients = [multiWorker.idr.envoy.gateways.outbound.module (staticClient true)];
@@ -782,21 +775,21 @@
     clients = [multiWorker.idr.envoy.gateways.outbound.module (staticClient false)];
     gateway = {
       imports = [sharedGateway];
-      idr.network.links.physical.publish = [
-        {
+      idr.network.links.physical.publish = {
+        partner = {
           proto = "tcp";
           sources = top.idr-lib.allNetworks;
           port = {
             from = partnerGrant.port - 1;
             to = partnerGrant.port + 1;
           };
-        }
-        {
+        };
+        static = {
           proto = "tcp";
           sources = top.idr-lib.allNetworks;
           port = staticPort;
-        }
-      ];
+        };
+      };
     };
   };
   wrongProxyGateway = forwardGatewayFor {
@@ -836,7 +829,7 @@
     (lib.filter (header: header.name == ":authority") route.match.headers);
   connectAuthorities = gateway: lib.concatMap authorityValues (lib.filter (route: route.match ? connect_matcher) (destinationRoutes gateway));
   httpAuthorities = gateway: lib.concatMap authorityValues (lib.filter (route: route.match ? prefix) (destinationRoutes gateway));
-  internetPorts = gateway: map (entry: entry.port) gateway.idr.network.links.physical.routes;
+  internetPorts = gateway: map (entry: entry.port) (top.idr-lib.enabledValues gateway.idr.network.links.physical.routes);
   customPortGrant = forwardClient "worker" {
     allowPublic = true;
     ports = [8443 9443];
@@ -1472,7 +1465,7 @@ in
     == [proxyPeer.id]
     && multiWorker.idr.mesh.peers.${proxyPeer.id}.psk.source.exec == proxyPeer.psk.exec
     && multiGateway.idr.mesh.peers.${workerId}.psk.source.exec == proxyPeer.psk.exec
-    && lib.sort lib.lessThan (lib.unique (map (entry: entry.port) multiGateway.idr.mesh.peers.${workerId}.inbound)) == [3128 partnerGrant.port]) "One mesh peer PSK must grant both named listener ports."
+    && lib.sort lib.lessThan (lib.unique (map (entry: entry.port) multiGateway.idr.mesh.peers.${workerId}.activeInbound)) == [3128 partnerGrant.port]) "One mesh peer PSK must grant both named listener ports."
   && lib.assertMsg (lib.attrNames proxyPolicies
     == ["3128" (toString partnerGrant.port)]
     && proxyPolicies."3128".allowPublic

@@ -56,7 +56,10 @@ top: {lib, ...}: {
                   ${s3Id} = {inherit psk;};
                   ${client} = {
                     inherit psk;
-                    inbound = map tcp [3200 4317];
+                    inbound = {
+                      http = tcp 3200;
+                      otlp = tcp 4317;
+                    };
                   };
                 };
               };

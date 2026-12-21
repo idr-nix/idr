@@ -3,13 +3,11 @@ top: {lib, ...}: {
     checks.mesh-live-migration = pkgs.testers.runNixOSTest ({meshFixture, ...}: let
       keys = import "${top.inputs.nixpkgs}/nixos/tests/ssh-keys.nix" pkgs;
       rootLink = {
-        publish = [
-          {
-            proto = "tcp";
-            sources = top.idr-lib.allNetworks;
-            port = 8081;
-          }
-        ];
+        publish.web = {
+          proto = "tcp";
+          sources = top.idr-lib.allNetworks;
+          port = 8081;
+        };
       };
     in {
       imports = [(lib.modules.importApply ./fixture.nix {inherit top;})];
@@ -30,13 +28,11 @@ top: {lib, ...}: {
           wantedBy = ["multi-user.target"];
           serviceConfig.ExecStart = "${lib.getExe pkgs.busybox} httpd -f -p [::]:8081 -h ${pkgs.writeTextDir "index.html" "host"}";
         };
-        system.services.app.idr.network.links.physical.publish = [
-          {
-            proto = "tcp";
-            sources = top.idr-lib.allNetworks;
-            port = 8080;
-          }
-        ];
+        system.services.app.idr.network.links.physical.publish.web = {
+          proto = "tcp";
+          sources = top.idr-lib.allNetworks;
+          port = 8080;
+        };
         specialisation.live.configuration.idr.network = {
           physical.enable = true;
           physical.liveMigration = true;
@@ -62,13 +58,11 @@ top: {lib, ...}: {
             physical.enable = true;
             activationTimeoutSeconds = 10;
             namespaces.root.links.physical = rootLink;
-            namespaces.gateway.links.physical.publish = [
-              {
-                proto = "tcp";
-                sources = top.idr-lib.allNetworks;
-                port = 8888;
-              }
-            ];
+            namespaces.gateway.links.physical.publish.web = {
+              proto = "tcp";
+              sources = top.idr-lib.allNetworks;
+              port = 8888;
+            };
             interfaces.missing = {
               namespace = "gateway";
               match.macAddress = "02:00:00:aa:bb:cc";

@@ -24,13 +24,11 @@ top: {lib, ...}: {
       };
       gateway = name: {
         imports = [top.self.modules.service.kumomta];
-        idr.network.links.physical.publish = lib.mkIf (name == "mail") [
-          {
-            proto = "tcp";
-            sources = top.idr-lib.allNetworks;
-            port = 25;
-          }
-        ];
+        idr.network.links.physical.publish.smtp = lib.mkIf (name == "mail") {
+          proto = "tcp";
+          sources = top.idr-lib.allNetworks;
+          port = 25;
+        };
         idr.mesh = {
           id = gatewayId;
           rolling = {

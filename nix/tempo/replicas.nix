@@ -275,12 +275,12 @@
     proto = "tcp";
     inherit port;
   };
-  replicaGossip = lib.filter (component: component ? gossip) (lib.attrValues replicaComponents);
-  replicaGossipInbound = map (component: tcp component.gossip) replicaGossip;
+  replicaGossip = lib.filterAttrs (_: component: component ? gossip) replicaComponents;
+  replicaGossipInbound = lib.mapAttrs (_: component: tcp component.gossip) replicaGossip;
   occupied =
     [cfg.port cfg.otlpPort grpcPort]
     ++ map (component: component.metrics) (lib.attrValues replicaComponents)
-    ++ map (component: component.gossip) replicaGossip;
+    ++ map (component: component.gossip) (lib.attrValues replicaGossip);
 in {
   inherit kafkaClients;
   assertions = [
@@ -398,7 +398,7 @@ in {
     peers = {
       ${mesh.id} = {
         inherit (cfg.replicas) psk;
-        inbound = [(tcp grpcPort)] ++ replicaGossipInbound;
+        inbound = replicaGossipInbound // {grpc = tcp grpcPort;};
       };
       ${backendId} = {
         inherit (cfg.replicas) psk;
@@ -423,7 +423,10 @@ in {
           singleton.enable = true;
           peers.${mesh.id} = {
             inherit (cfg.replicas) psk;
-            inbound = [(tcp grpcPort) (tcp gossipBase)];
+            inbound = {
+              grpc = tcp grpcPort;
+              gossip = tcp gossipBase;
+            };
           };
         };
       }

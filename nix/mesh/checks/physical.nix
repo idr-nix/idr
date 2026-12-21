@@ -110,60 +110,58 @@ top: {lib, ...}: {
           process.argv = ["${pkgs.coreutils}/bin/sleep" "infinity"];
           systemd.service.serviceConfig.DynamicUser = true;
         };
-        system.services.app.idr.network.links.physical.publish = [
-          {
-            proto = "tcp";
-            port = {
-              from = 8080;
-              to = 8081;
-            };
-            sources = ["192.168.1.1/32" "2001:db8:1::1/128"];
-          }
-        ];
+        system.services.app.idr.network.links.physical.publish.web = {
+          proto = "tcp";
+          port = {
+            from = 8080;
+            to = 8081;
+          };
+          sources = ["192.168.1.1/32" "2001:db8:1::1/128"];
+        };
         specialisation.ingressOnly.configuration = {
           idr.network.namespaces.root.links.physical = {
-            publish = [
-              {
+            publish = {
+              web = {
                 proto = "tcp";
                 sources = top.idr-lib.allNetworks;
                 port = 8084;
-              }
-              {
+              };
+              datagrams = {
                 proto = "udp";
                 sources = top.idr-lib.allNetworks;
                 port = 8085;
-              }
-            ];
+              };
+            };
           };
-          system.services.app.idr.network.links.physical.publish = [
-            {
+          system.services.app.idr.network.links.physical.publish = {
+            extra = {
               proto = "tcp";
               sources = top.idr-lib.allNetworks;
               port = 8083;
-            }
-            {
+            };
+            datagrams = {
               proto = "udp";
               sources = top.idr-lib.allNetworks;
               port = 8086;
-            }
-          ];
+            };
+          };
         };
         specialisation.drainLast.configuration = {
           system.services.probe.idr.network.placement = "root";
-          system.services.app.idr.network.links.physical.publish = lib.mkForce [];
+          system.services.app.idr.network.links.physical.publish.web.enable = false;
           idr.network.namespaces.root.links.physical = {
-            publish = [
-              {
+            publish = {
+              web = {
                 proto = "tcp";
                 sources = top.idr-lib.allNetworks;
                 port = 8080;
-              }
-              {
+              };
+              datagrams = {
                 proto = "udp";
                 sources = top.idr-lib.allNetworks;
                 port = 8086;
-              }
-            ];
+              };
+            };
           };
         };
         specialisation.migration.configuration = {
@@ -178,52 +176,45 @@ top: {lib, ...}: {
           idr.network.namespaces.root.dns.upstream = "physical";
           idr.network.namespaces.physical.dns.zones."split.physical.test".nameservers = ["192.168.1.1"];
           idr.network.namespaces.root.mainTablePrefixes = ["198.18.0.0/24"];
-          idr.network.namespaces.root.links.physical.natSources = [
-            {
-              interface = "guests";
-              sources = ["198.18.0.2"];
-            }
-          ];
+          idr.network.namespaces.root.links.physical.natSources.guests.sources = ["198.18.0.2"];
           idr.network.namespaces.root.links.physical = {
-            routes = [
-              {
+            routes = {
+              internet = {
                 destinations = ["0.0.0.0/0" "::/0"];
                 masquerade = true;
-              }
-            ];
-            publish = [
-              {
+              };
+            };
+            publish = {
+              web = {
                 proto = "tcp";
                 port = 8083;
                 sources = ["192.168.1.1/32" "2001:db8:1::1/128"];
-              }
-              {
+              };
+              datagrams = {
                 proto = "udp";
                 sources = top.idr-lib.allNetworks;
                 port = {
                   from = 8085;
                   to = 8086;
                 };
-              }
-            ];
+              };
+            };
           };
           system.services.app.idr.network.dns.upstream = "physical";
           system.services.app.idr.network.links.physical = {
-            publish = [
-              {
-                proto = "tcp";
-                sources = top.idr-lib.allNetworks;
-                port = 8082;
-              }
-            ];
-            routes = [
-              {
+            publish.extra = {
+              proto = "tcp";
+              sources = top.idr-lib.allNetworks;
+              port = 8082;
+            };
+            routes = {
+              etcd = {
                 masquerade = true;
                 destinations = ["0.0.0.0/0" "::/0"];
                 proto = "tcp";
                 port = 2379;
-              }
-              {
+              };
+              media = {
                 proto = "udp";
                 port = {
                   from = 60006;
@@ -231,8 +222,8 @@ top: {lib, ...}: {
                 };
                 destinations = ["192.168.1.1"];
                 masquerade = true;
-              }
-            ];
+              };
+            };
           };
         };
         systemd.services.root-keepalive = {

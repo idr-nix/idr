@@ -44,17 +44,16 @@ in {
   };
   config = {
     idr.mesh.peers = lib.mkMerge (lib.mapAttrsToList (n: _: {
-        ${(gateway n).id}.inbound =
-          [
-            {
-              proto = "tcp";
-              inherit port;
-            }
-          ]
-          ++ lib.optional (patroniPort != null) {
+        ${(gateway n).id}.inbound = {
+          documentdb = {
+            proto = "tcp";
+            inherit port;
+          };
+          patroni = lib.mkIf (patroniPort != null) {
             proto = "tcp";
             port = patroniPort;
           };
+        };
       })
       cfg.gateways);
     idr.envoy.gateways =

@@ -39,12 +39,12 @@ in {
         id = "cccccccccccc";
         peers."aaaaaaaaaaaa" = {
           psk = config.idr.secrets.app-psk;
-          inbound = [{proto = "tcp"; port = 80;}];
+          inbound.llm = {proto = "tcp"; port = 80;};
         };
       };
       idr.network = {
         dns.upstream = "physical";
-        links.physical.routes = top.idr-lib.uplinkRoutes [{proto = "tcp"; port = 443;}];
+        links.physical.routes = top.idr-lib.uplinkRoutes {https = {proto = "tcp"; port = 443;};};
       };
       idr.agentgateway-server = {
         gateways.llm.port = 80;
@@ -89,7 +89,7 @@ MCP server, so the MCP server's service lists the port in its own entry for
 the gateway. The gateway's entry for the MCP server needs no `inbound`.
 
 ```nix
-idr.mesh.peers."cccccccccccc".inbound = [{proto = "tcp"; port = 8000;}];
+idr.mesh.peers."cccccccccccc".inbound.http = {proto = "tcp"; port = 8000;};
 ```
 
 Add these settings inside `system.services.gateway` in the same role. They
@@ -98,7 +98,7 @@ also open the new gateway's port to the application.
 ```nix
 idr.secrets.tools-psk = {sopsFile = ./tools-psk.enc.json; key = "psk";};
 idr.mesh.peers."bbbbbbbbbbbb".psk = config.idr.secrets.tools-psk;
-idr.mesh.peers."aaaaaaaaaaaa".inbound = [{proto = "tcp"; port = 8080;}];
+idr.mesh.peers."aaaaaaaaaaaa".inbound.mcp = {proto = "tcp"; port = 8080;};
 idr.agentgateway-server = {
   gateways.mcp.port = 8080;
   mcp = {
@@ -303,7 +303,7 @@ those peers or an ingress sees the UI.
 ```nix
 # nix/role/llm-gateway/nixos-module.nix, in system.services.gateway
 # A peer whose users open the UI.
-idr.mesh.peers."dddddddddddd".inbound = [{proto = "tcp"; port = 8081;}];
+idr.mesh.peers."dddddddddddd".inbound.ui = {proto = "tcp"; port = 8081;};
 idr.agentgateway-server = {
   htpasswd.ui.users.admin = {sopsFile = ./ui.enc.json; key = "admin";};
   gateways.ui.port = 8081;
@@ -377,7 +377,7 @@ imports = [
 ];
 idr.secrets.partner-key = {sopsFile = ./partner.enc.json; key = "key";};
 # Allow the ingress to connect to the public gateway's port.
-idr.mesh.peers.${config.idr.envoy.gateways.public.id}.inbound = [{proto = "tcp"; port = 8082;}];
+idr.mesh.peers.${config.idr.envoy.gateways.public.id}.inbound.http = {proto = "tcp"; port = 8082;};
 idr.agentgateway-server = {
   gateways.public = {
     port = 8082;

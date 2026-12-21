@@ -29,25 +29,29 @@ top: {lib, ...}: {
           };
           idr.nix-grpc-store.egress = "outbound";
         };
-        accessRules = [
-          {
+        accessRules = {
+          ci = {
+            priority = 10;
             cn = "ci-*";
             role = "trusted";
-          }
-          {
+          };
+          dev = {
+            priority = 20;
             cn = "dev-*";
             role = "write";
-          }
-          {
+          };
+          mirrors = {
+            priority = 30;
             cn = "mirror-*";
             role = "read-only";
-          }
-          # Never reached: mirror-* comes first.
-          {
+          };
+          # Sorts first by name, but mirror-* must take precedence.
+          exception = {
+            priority = 40;
             cn = "mirror-special";
             role = "trusted";
-          }
-        ];
+          };
+        };
         # A token whose issuer a provider takes, as Kubernetes' service
         # account tokens are: the daemon reads only its claims.
         clusterToken = pkgs.runCommand "cluster-token" {} ''
@@ -107,13 +111,11 @@ top: {lib, ...}: {
           };
           system.services.store = {
             imports = [top.self.modules.service.nix-grpc-store egress];
-            idr.network.links.physical.publish = [
-              {
-                proto = "tcp";
-                sources = top.idr-lib.allNetworks;
-                port = 50051;
-              }
-            ];
+            idr.network.links.physical.publish.grpc = {
+              proto = "tcp";
+              sources = top.idr-lib.allNetworks;
+              port = 50051;
+            };
             idr.mesh = {
               id = "111111111111";
             };
@@ -214,7 +216,7 @@ top: {lib, ...}: {
             };
           };
           # A deployment that takes write access from dev-*.
-          specialisation.restricted.configuration.system.services.store.idr.nix-grpc-store.accessRules = lib.mkForce (lib.filter (rule: rule.cn != "dev-*") accessRules);
+          specialisation.restricted.configuration.system.services.store.idr.nix-grpc-store.accessRules.dev.enable = false;
         };
 
         nodes.beta = {

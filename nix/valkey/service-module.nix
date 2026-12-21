@@ -66,10 +66,10 @@ top: {
   # Ports that are open: a port of 0 is off, and the assertions refuse one
   # out of range.
   inbound = ports:
-    map (p: {
+    top.idr-lib.portRules (map (p: {
       proto = "tcp";
       port = p;
-    }) (lib.filter (p: lib.isInt p && p > 0 && p <= 65535) ports);
+    }) (lib.filter (p: lib.isInt p && p > 0 && p <= 65535) ports));
 
   # What the exporters' user may run at the server and at the Sentinel:
   # statistics, not the configuration, which holds passwords.

@@ -97,7 +97,7 @@ top: {lib, ...}: {
               idr.mesh.peers."333333333333" = {
                 link = true;
                 names = ["backend.example.test"];
-                inbound = lib.mkForce [];
+                inbound.http.enable = false;
               };
             };
             backend = {

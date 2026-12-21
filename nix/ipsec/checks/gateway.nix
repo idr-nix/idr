@@ -121,7 +121,7 @@ top: {lib, ...}: {
               };
               # Give the application a working default route and an allowed
               # public port so tunnel-down checks exercise a real fallback.
-              idr.network.links.physical.routes = top.idr-lib.uplinkRoutes (rule permitted);
+              idr.network.links.physical.routes = top.idr-lib.uplinkRoutes (top.idr-lib.portRules (rule permitted));
             })
           sites;
         };

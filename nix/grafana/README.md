@@ -114,7 +114,7 @@ database, configure it in `settings.database`:
 The ingress role imports
 `top.self.nixosConfigurations.grafana-1.config.system.services.grafana.idr.envoy.gateways.public.module`.
 It also lets Grafana reach its HTTPS port, for Authelia, with
-`idr.mesh.peers."9a9a9a9a9a9a".inbound = [{proto = "tcp"; port = 443;}];`
+`idr.mesh.peers."9a9a9a9a9a9a".inbound.https = {proto = "tcp"; port = 443;};`
 in `system.services.ingress`.
 
 The ingress balances requests across healthy replicas at `server.root_url`. It

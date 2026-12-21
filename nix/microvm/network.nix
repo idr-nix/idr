@@ -134,12 +134,7 @@ in {
         # DHCPv6 replies use the guest's link-local address before it has a lease.
         mainTablePrefixes = [cfg.ipv4Subnet ipv6Subnet "fe80::/64"];
         links.physical = mkIf (cfg.nat && config.idr.network.physical.enable) {
-          natSources = [
-            {
-              interface = cfg.bridgeName;
-              sources = lib.concatMap (n: [n.ipv4Address n.ipv6Address]) networks;
-            }
-          ];
+          natSources.${cfg.bridgeName}.sources = lib.concatMap (n: [n.ipv4Address n.ipv6Address]) networks;
         };
       };
     }))

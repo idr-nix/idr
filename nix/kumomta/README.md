@@ -88,8 +88,8 @@ The gateway signs the mail of its clients whose From domain has an entry under
 machine reads it too; list machines of other projects in its
 `recipientMachines`.
 
-The gateway reaches the internet on ports 25 and 443, for MTA-STS policies;
-setting `idr.network.links.physical.routes` replaces both. Its spool and logs live on
+The gateway uses the `smtp` route for delivery on port 25 and the `mta-sts`
+route for policies on port 443. Its spool and logs live on
 the `p1/mail` dataset, in `/p1/mail/data`. Without `idr.dataDirs.default`, IDR keeps
 `/var/lib/private/kumomta-mail` across root resets with Impermanence.
 The gateway keeps the logs' completed segments for `logRetentionDays`, 30 by
@@ -144,9 +144,7 @@ The gateway takes the mail of whole domains for a client:
 
 ```nix
 # nix/role/mail/nixos-module.nix, in system.services.mail
-idr.network.links.physical.publish = [
-  {proto = "tcp"; port = 25; sources = top.idr-lib.allNetworks;}
-];
+idr.network.links.physical.publish.smtp = {proto = "tcp"; port = 25; sources = top.idr-lib.allNetworks;};
 idr.kumomta = {
   clients.billing.receive = {
     domains = ["billing.example.com" "*.billing.example.com"];
@@ -205,7 +203,16 @@ To deliver through a provider, and to post delivery events to billing:
 
 ```nix
 # nix/role/mail/nixos-module.nix, in system.services.mail
-idr.network.links.physical.routes = top.idr-lib.uplinkRoutes [{proto = "tcp"; port = 587;}];
+idr.network.links.physical.routes = {
+  smtp.enable = false;
+  mta-sts.enable = false;
+  submission = {
+    proto = "tcp";
+    port = 587;
+    destinations = top.idr-lib.allNetworks;
+    masquerade = true;
+  };
+};
 idr.kumomta = {
   queues.queue.default.routing_domain = "smtp.provider.example";
   shaping."smtp.provider.example" = {
@@ -243,7 +250,7 @@ idr.kumomta = {
 
 ```nix
 # nix/role/billing/nixos-module.nix, in system.services.billing
-idr.mesh.peers.${(lib.importJSON ../mail/meta.json).id}.inbound = [{proto = "tcp"; port = 8080;}];
+idr.mesh.peers.${(lib.importJSON ../mail/meta.json).id}.inbound.http = {proto = "tcp"; port = 8080;};
 ```
 
 All mail goes to the provider on port 587 with SMTP AUTH, except the mail of
@@ -381,7 +388,7 @@ the inbox's [peer module](../mesh/README.md) and opens
 ```nix
 system.services.inbox.idr.mesh.peers."cccccccccccc" = {
   psk = {sopsFile = ./viewer.enc.json; key = "psk";};
-  inbound = [{proto = "tcp"; port = 8025;}];
+  inbound.mailpit = {proto = "tcp"; port = 8025;};
 };
 ```
 

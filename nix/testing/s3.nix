@@ -35,12 +35,10 @@ in {
     id = meshId;
     peers = lib.genAttrs clients (_: {
       inherit psk;
-      inbound = [
-        {
-          proto = "tcp";
-          inherit port;
-        }
-      ];
+      inbound.s3 = {
+        proto = "tcp";
+        inherit port;
+      };
     });
     healthChecks.ready.tcp.port = port;
   };

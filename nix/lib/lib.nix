@@ -316,6 +316,29 @@ in
     types.unicastAddress = lib.types.addCheck lib.types.str idr-lib.ip.isUnicast // {description = "unicast IPv4 or IPv6 address";};
 
     /**
+    The enabled entries of a named collection, without the enable flag.
+    */
+    enabledValues = entries:
+      lib.concatMap (entry: lib.optional entry.enable (removeAttrs entry ["enable"])) (lib.attrValues entries);
+
+    /**
+    Name generated TCP and UDP grants by protocol and port or range.
+    Identical grants share a name, for example `tcp-443` or `udp-5000-5099`.
+    */
+    portRules = rules:
+      lib.listToAttrs (map (rule @ {
+        proto,
+        port,
+      }: let
+        number =
+          if lib.isInt port
+          then toString port
+          else "${toString port.from}-${toString port.to}";
+      in
+        lib.nameValuePair "${proto}-${number}" rule)
+      rules);
+
+    /**
     Whether two selectors share a protocol and at least one port.
     Each takes `proto` and `port`, where `port` is a number or an inclusive
     range. Other fields such as source addresses are ignored.
@@ -351,13 +374,13 @@ in
     # Example
 
     ```nix
-    uplinkRoutes [{proto = "tcp"; port = 443;}]
+    uplinkRoutes {https = {proto = "tcp"; port = 443;};}
     ```
 
     # Type
 
     ```
-    uplinkRoutes :: [ AttrSet ] -> [ AttrSet ]
+    uplinkRoutes :: AttrSet -> AttrSet
     ```
 
     # Arguments
@@ -365,13 +388,13 @@ in
     grants
     : Traffic selectors for the uplink.
     */
-    uplinkRoutes = grants:
-      map (grant:
+    uplinkRoutes = lib.mapAttrs (_:
+      lib.modules.mapDefinitionValue (grant:
         {
-          destinations = allNetworks;
+          destinations = lib.mkDefault allNetworks;
+          masquerade = lib.mkDefault true;
         }
-        // grant // {masquerade = true;})
-      grants;
+        // grant));
 
     /**
     Generate a deterministic IPv6 address using a prefix and some entropy text.

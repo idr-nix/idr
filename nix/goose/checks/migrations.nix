@@ -61,12 +61,10 @@ top: {lib, ...}: {
           };
           idr.mesh.peers.${standalone} = {
             inherit psk;
-            inbound = [
-              {
-                proto = "tcp";
-                port = 5432;
-              }
-            ];
+            inbound.postgresql = {
+              proto = "tcp";
+              port = 5432;
+            };
           };
         };
         # Connect without the PostgreSQL client module, racing the nested job.

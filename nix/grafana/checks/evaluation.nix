@@ -628,14 +628,14 @@ top: {lib, ...}: {
     assert lib.assertMsg (service.idr.telemetry.metrics.grafana.tcp.port == 3000 && service.idr.telemetry.metrics.grafana.format == "prometheus") "Grafana must declare its metrics.";
     # The mesh: Grafana's peers, the ingress's port, and the ingress's route table.
     assert lib.assertMsg (lib.all (id: service.idr.mesh.peers ? ${id}) (lib.attrValues ids)
-      && service.idr.mesh.peers."999999999999".inbound
+      && service.idr.mesh.peers."999999999999".activeInbound
       == [
         {
           proto = "tcp";
           port = 3000;
         }
       ]) "Grafana must peer with its backends, and open its port to the ingress only.";
-    assert lib.assertMsg (lib.all (id: service.idr.mesh.peers.${id}.inbound == []) (lib.attrValues ids)) "No backend may reach Grafana.";
+    assert lib.assertMsg (lib.all (id: service.idr.mesh.peers.${id}.activeInbound == []) (lib.attrValues ids)) "No backend may reach Grafana.";
     assert lib.assertMsg (failed gateway == []) "An ingress that imports Grafana's module must evaluate: ${lib.concatStringsSep "; " (failed gateway)}";
     assert lib.assertMsg (
       let
@@ -689,7 +689,7 @@ top: {lib, ...}: {
     ]) "Replicas must use a shared database and their own mesh addresses for gossip.";
     assert lib.assertMsg (builtins.match ".*\npassword = \\$__file\\{${credentials}/grafana-[0-9a-f]{16}}\n.*" replicaIni != null && !(lib.hasInfix (marker "database-password") replicaIni)) "Grafana must read the database password from a credential.";
     assert lib.assertMsg (
-      replica.idr.mesh.peers.${grafanaId}.inbound
+      replica.idr.mesh.peers.${grafanaId}.activeInbound
       == gossipPorts 9094
       && lib.elem replica.idr.mesh.peers.${grafanaId}.psk replica.idr.secrets-used
       && replica.idr.mesh.rolling.enable
@@ -704,8 +704,8 @@ top: {lib, ...}: {
       in
         cluster.type == "EDS" && (lib.head cluster.health_checks).http_health_check.path == "/grafana/api/health"
     ) "The ingress must health-check the discovered replicas under their serving path.";
-    assert lib.assertMsg (failed replicaViaUrl == [] && lib.hasInfix "type = postgres\n" replicaViaUrlIni && lib.hasInfix "ha_peers = ${grafanaId}.mesh:19094\n" replicaViaUrlIni && replicaViaUrl.idr.mesh.peers.${grafanaId}.inbound == gossipPorts 19094) "The database URL and an override of the gossip port must flow into the defaults.";
-    assert lib.assertMsg (failed replicaWithoutAlerting == [] && replicaWithoutAlerting.idr.mesh.peers.${grafanaId}.inbound == []) "Disabling unified alerting must leave the gossip ports closed.";
+    assert lib.assertMsg (failed replicaViaUrl == [] && lib.hasInfix "type = postgres\n" replicaViaUrlIni && lib.hasInfix "ha_peers = ${grafanaId}.mesh:19094\n" replicaViaUrlIni && replicaViaUrl.idr.mesh.peers.${grafanaId}.activeInbound == gossipPorts 19094) "The database URL and an override of the gossip port must flow into the defaults.";
+    assert lib.assertMsg (failed replicaWithoutAlerting == [] && replicaWithoutAlerting.idr.mesh.peers.${grafanaId}.activeInbound == []) "Disabling unified alerting must leave the gossip ports closed.";
     assert lib.assertMsg (refusesReplica "requires a shared PostgreSQL or MySQL database" {} && refusesReplica "requires a shared PostgreSQL or MySQL database" {idr.grafana.settings.database.type = "sqlite3";}) "The implicit and explicit SQLite database must fail evaluation for replicas.";
     assert lib.assertMsg (refusesReplica "requires a shared PostgreSQL or MySQL database" {
       idr.grafana.settings.database = {
@@ -742,7 +742,7 @@ top: {lib, ...}: {
     # The backend's side.
     assert lib.assertMsg (failed loki.system.services.logs
       == []
-      && loki.system.services.logs.idr.mesh.peers.${grafanaId}.inbound
+      && loki.system.services.logs.idr.mesh.peers.${grafanaId}.activeInbound
       == [
         {
           proto = "tcp";

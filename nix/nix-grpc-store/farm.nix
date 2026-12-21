@@ -957,12 +957,10 @@ top: {
     peers =
       [
         (lib.genAttrs cfg.members (_: {
-          inbound = [
-            {
-              proto = "tcp";
-              port = cfg.nodesPort;
-            }
-          ];
+          inbound.${named "nodes"} = {
+            proto = "tcp";
+            port = cfg.nodesPort;
+          };
           # The nodes' authorities, by which the gateway verifies them.
           trust = lib.mkIf mesh ["ca"];
           # Read too, so that a new authority reloads Envoy.
@@ -971,16 +969,15 @@ top: {
       ]
       ++ map (listener:
         lib.genAttrs listener.clients (_: {
-          inbound = [
-            {
-              proto = "tcp";
-              inherit (listener) port;
-            }
-          ];
+          inbound.${listener.listenerName} = {
+            proto = "tcp";
+            inherit (listener) port;
+          };
         }))
       (frontends
         ++ lib.optional (cfg.meshClients.port != null) {
           inherit (cfg.meshClients) port;
+          listenerName = named "mesh-clients";
           clients = cfg.meshClients.services;
         });
     publish = let
@@ -990,8 +987,11 @@ top: {
         sources = top.idr-lib.allNetworks;
       };
     in
-      map (listener: publishPort listener.port) (lib.filter (listener: listener.publish) frontends)
-      ++ lib.optionals (cfg.tunnel.port != null) (map publishPort [cfg.tunnel.port cfg.tunnel.nodesPort]);
+      lib.listToAttrs (map (listener: lib.nameValuePair listener.listenerName (publishPort listener.port)) (lib.filter (listener: listener.publish) frontends))
+      // lib.optionalAttrs (cfg.tunnel.port != null) {
+        ${named "tunnels"} = publishPort cfg.tunnel.port;
+        ${named "tunnel-nodes"} = publishPort cfg.tunnel.nodesPort;
+      };
   };
 
   built = lib.attrValues (lib.mapAttrs farmOf farms);
@@ -1333,7 +1333,7 @@ in {
       # A peer may be a member and a client too: its ports add up.
       peers = lib.mkMerge (gather "peers");
     };
-    idr.network.links.physical.publish = gather "publish";
+    idr.network.links.physical.publish = lib.mkMerge (map (farm: farm.publish) built);
 
     idr.envoy = {
       # The nodes know the gateway by its mesh certificate.

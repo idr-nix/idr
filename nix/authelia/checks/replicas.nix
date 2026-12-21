@@ -16,12 +16,10 @@ top: {lib, ...}: {
       serving = port: {
         ${autheliaId} = {
           inherit psk;
-          inbound = [
-            {
-              proto = "tcp";
-              inherit port;
-            }
-          ];
+          inbound.http = {
+            proto = "tcp";
+            inherit port;
+          };
         };
       };
       authelia = {

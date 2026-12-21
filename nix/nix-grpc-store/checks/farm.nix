@@ -180,12 +180,10 @@ top: {lib, ...}: {
             # the farm with separate mesh identities.
             idr.mesh.peers = lib.mkMerge [
               (lib.genAttrs [nodeId hostId] (_: {
-                inbound = [
-                  {
-                    proto = "tcp";
-                    port = 443;
-                  }
-                ];
+                inbound.https = {
+                  proto = "tcp";
+                  port = 443;
+                };
               }))
               {
                 ${ciId}.psk = secret "Ju9LWIXXFv+NqeYQSeqy88vS/0sz0zQi3+jXbJQuugc=";
@@ -329,7 +327,7 @@ top: {lib, ...}: {
             ];
             idr.mesh.id = egressId;
             idr.network.dns.upstream = "physical";
-            idr.network.links.physical.routes = top.idr-lib.uplinkRoutes (grpcFixture.issuerRoutes ++ grpcFixture.cache.access);
+            idr.network.links.physical.routes = top.idr-lib.uplinkRoutes (grpcFixture.issuerRoutes // grpcFixture.cache.access);
             idr.forwardProxy.enable = true;
           };
           networking.interfaces.eth1.ipv4.routes = [

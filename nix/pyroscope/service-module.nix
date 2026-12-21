@@ -441,10 +441,10 @@ in {
         instanceName = mkDefault {generate = true;};
         peers.${mesh.id} = {
           inherit (cfg.replicas) psk;
-          inbound = map (port: {
+          inbound = top.idr-lib.portRules (map (port: {
             proto = "tcp";
             inherit port;
-          }) (lib.filter isPort internalPorts);
+          }) (lib.filter isPort internalPorts));
         };
       })
     ];

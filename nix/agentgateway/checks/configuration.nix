@@ -459,12 +459,10 @@
       gateway = {config, ...}: {
         imports = [top.self.modules.service.agentgateway-server top.self.modules.service.envoy-gateways];
         idr.mesh.id = "222222222222";
-        idr.mesh.peers.${config.idr.envoy.gateways.public.id}.inbound = [
-          {
-            proto = "tcp";
-            port = 8082;
-          }
-        ];
+        idr.mesh.peers.${config.idr.envoy.gateways.public.id}.inbound.http = {
+          proto = "tcp";
+          port = 8082;
+        };
         idr.agentgateway-server = {
           gateways.public = {
             port = 8082;
@@ -665,7 +663,7 @@
       .system
       .services;
   in
-    map (allowed: allowed.port) services.gateway.idr.mesh.peers."333333333333".inbound;
+    lib.sort lib.lessThan (map (allowed: allowed.port) services.gateway.idr.mesh.peers."333333333333".activeInbound);
 in
   # A model merges by its id, and one without stays as it is.
   assert map (model: model.provider) config.llm.models == ["openAI" "anthropic" "gemini"];
@@ -829,8 +827,8 @@ in
   assert lib.attrNames hub.idr.mesh.peers == ["333333333333"];
   # The application reaches the ports that LLM and MCP serve on, a listener's
   # by its gateway's, and not the UI's.
-  assert map (allowed: allowed.port) hub.idr.mesh.peers."333333333333".inbound == [80 8080];
-  assert lib.all (allowed: allowed.proto == "tcp") hub.idr.mesh.peers."333333333333".inbound;
+  assert map (allowed: allowed.port) hub.idr.mesh.peers."333333333333".activeInbound == [80 8080];
+  assert lib.all (allowed: allowed.proto == "tcp") hub.idr.mesh.peers."333333333333".activeInbound;
   # A reference given with `asPath` is a path where agentgateway takes text;
   # the same one without is that text.
   assert (lib.head markingConfig.mcp.targets).stdio.env.TOKEN_FILE == "@IDR_SECRETS@/${credential "token"}";
@@ -877,13 +875,13 @@ in
   # A second instance, on another machine, serves the application alike.
   assert file replica "config.json" == file hub "config.json";
   assert file replica "settings.json" == file hub "settings.json";
-  assert replica.idr.mesh.peers."333333333333".inbound == hub.idr.mesh.peers."333333333333".inbound;
+  assert replica.idr.mesh.peers."333333333333".activeInbound == hub.idr.mesh.peers."333333333333".activeInbound;
   assert lib.attrNames replica.idr.secrets == lib.attrNames hub.idr.secrets;
   assert failed replica == [];
   # On a public domain: the ingress reaches the gateway's port, and forwards
   # there without a limit for a response; the key is a text of the
   # configuration.
-  assert public.gateway.idr.mesh.peers."555555555555".inbound
+  assert public.gateway.idr.mesh.peers."555555555555".activeInbound
   == [
     {
       proto = "tcp";
@@ -924,7 +922,7 @@ in
     routes = null;
     tcpRoutes = [{name = "t";}];
   }
-  == [9000 82];
+  == [82 9000];
   assert opened {
     gateways.default.port = 83;
     llm.tls = {

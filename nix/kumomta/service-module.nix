@@ -292,12 +292,10 @@ in {
           key = "${toString ./service-module.nix}#capture#${meshId}";
           imports = [top.self.modules.service.mailpit (peerModule capture.meshId)];
           idr.mesh.id = capture.meshId;
-          idr.mesh.peers.${meshId}.inbound = [
-            {
-              proto = "tcp";
-              inherit (capture) port;
-            }
-          ];
+          idr.mesh.peers.${meshId}.inbound.smtp = {
+            proto = "tcp";
+            inherit (capture) port;
+          };
           idr.mailpit.smtpPort = capture.port;
         };
       });
@@ -381,12 +379,10 @@ in {
               message = "The service with mesh ID ${config.idr.mesh.id} imports idr.kumomta.clients.${name}.module of the gateway ${meshId}, whose meshId is ${client.meshId}.";
             }
           ];
-          idr.mesh.peers.${meshId}.inbound = lib.mkIf (client.receive.domains != []) [
-            {
-              proto = "tcp";
-              inherit (client.receive) port;
-            }
-          ];
+          idr.mesh.peers.${meshId}.inbound.smtp = lib.mkIf (client.receive.domains != []) {
+            proto = "tcp";
+            inherit (client.receive) port;
+          };
           idr.kumomta-client.${name} = {
             host = "${meshId}.mesh";
             port = 25;
@@ -553,12 +549,10 @@ in {
         ++ lib.mapAttrsToList (_: client: {
           ${client.meshId} = {
             inherit (client) psk;
-            inbound = [
-              {
-                proto = "tcp";
-                port = 25;
-              }
-            ];
+            inbound.smtp = {
+              proto = "tcp";
+              port = 25;
+            };
           };
         })
         cfg.clients);
@@ -572,16 +566,16 @@ in {
     idr.network = lib.mkIf (!local) {
       # Deliveries to MX hosts, and MTA-STS policies over HTTPS.
       dns.upstream = lib.mkDefault "physical";
-      links.physical.routes = lib.mkDefault (top.idr-lib.uplinkRoutes [
-        {
+      links.physical.routes = top.idr-lib.uplinkRoutes {
+        smtp = {
           proto = "tcp";
           port = 25;
-        }
-        {
+        };
+        mta-sts = {
           proto = "tcp";
           port = 443;
-        }
-      ]);
+        };
+      };
       onResolversChange = "restart";
     };
 

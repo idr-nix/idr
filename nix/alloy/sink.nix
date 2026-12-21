@@ -325,12 +325,10 @@ in {
       (lib.mkIf (selected && direct) {
         idr.mesh.peers.${peer} = {
           inherit (sink) psk;
-          inbound = [
-            {
-              proto = "tcp";
-              inherit (sink) port;
-            }
-          ];
+          inbound."alloy-${toString sink.port}" = {
+            proto = "tcp";
+            inherit (sink) port;
+          };
         };
       })
       (lib.optionalAttrs (options ? idr.${sink.kind}.gateway.id) (lib.mkIf (selected && gated) {

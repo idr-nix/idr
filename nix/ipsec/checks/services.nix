@@ -250,7 +250,7 @@ top: {lib, ...}: {
                   id = mediaId;
                   peers.${turnInId} = {
                     psk = meshKey;
-                    inbound = [(udp 3480)];
+                    inbound.media = udp 3480;
                   };
                   peers.${turnOutId}.psk = meshKey;
                 };

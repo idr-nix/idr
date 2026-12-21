@@ -62,12 +62,10 @@ top: {lib, ...}: {
             nodes.beta.system.services.gateway.idr.envoy.gateways.public.module
             # The gateway reaches the portal through the ingress.
             {
-              idr.mesh.peers.${gatewayId}.inbound = [
-                {
-                  proto = "tcp";
-                  port = 443;
-                }
-              ];
+              idr.mesh.peers.${gatewayId}.inbound.https = {
+                proto = "tcp";
+                port = 443;
+              };
             }
           ];
         };
@@ -228,12 +226,10 @@ top: {lib, ...}: {
               peers.${ingressId} = {
                 # The issuer's name leads to the ingress.
                 names = ["auth.example.test"];
-                inbound = [
-                  {
-                    proto = "tcp";
-                    port = 8081;
-                  }
-                ];
+                inbound.http = {
+                  proto = "tcp";
+                  port = 8081;
+                };
               };
             };
             idr.secrets = {

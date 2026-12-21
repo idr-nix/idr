@@ -78,7 +78,7 @@ in {
             sshOpts = target.sshOptions;
           })
           targets;
-        routes = map workspaceRoute (lib.filter (t: t.networkPrefix != null) (lib.attrValues targets));
+        routes = lib.mapAttrs (_: workspaceRoute) (lib.filterAttrs (_: t: t.networkPrefix != null) targets);
       };
       # Without a physical namespace, the jobs' routes pass through root.
       networking = lib.mkIf (!config.idr.network.physical.enable) {

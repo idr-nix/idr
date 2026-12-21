@@ -99,7 +99,7 @@ in {
         top.self.nixosConfigurations.turn-1.config.system.services.turn.idr.mesh.peers.${id}.module
       ];
       idr.mesh.id = id;
-      idr.mesh.peers.${gatewayId}.inbound = [{proto = "udp"; port = cfg.mediaPort;}];
+      idr.mesh.peers.${gatewayId}.inbound.media = {proto = "udp"; port = cfg.mediaPort;};
       # Configure the media server here to listen on cfg.mediaPort.
     };
   };

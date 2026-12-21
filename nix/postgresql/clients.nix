@@ -78,16 +78,16 @@ in {
           inherit (client) psk;
           # PostgreSQL, and Patroni's API, which tells the client's Envoy
           # the primary.
-          inbound = [
-            {
+          inbound = {
+            postgresql = {
               proto = "tcp";
               inherit (cfg) port;
-            }
-            {
+            };
+            patroni = {
               proto = "tcp";
               port = import ./api-port.nix;
-            }
-          ];
+            };
+          };
         };
       })
       cfg.clients);

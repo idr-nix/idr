@@ -134,12 +134,10 @@ in {
       peers = lib.mkMerge (lib.mapAttrsToList (_: client: {
           ${client.meshId} = {
             inherit (client) psk;
-            inbound = [
-              {
-                proto = "tcp";
-                inherit (cfg) port;
-              }
-            ];
+            inbound.ldap = {
+              proto = "tcp";
+              inherit (cfg) port;
+            };
           };
         })
         cfg.clients);

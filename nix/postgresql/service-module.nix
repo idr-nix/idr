@@ -367,16 +367,16 @@ in {
       # Replication, rewinds and Patroni's API among the members, with the
       # PSK that the role gives them.
       peers.${id} = {
-        inbound = [
-          {
+        inbound = {
+          postgresql = {
             proto = "tcp";
             inherit (cfg) port;
-          }
-          {
+          };
+          patroni = {
             proto = "tcp";
             port = apiPort;
-          }
-        ];
+          };
+        };
       };
       # Ready once it leads, or replicates within the lag: peers resolve the
       # service to the primary and the replicas that are close to it.

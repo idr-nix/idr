@@ -173,17 +173,16 @@ in {
       shared = lib.optional automatic enrollment;
       reloadOnShared = lib.mkIf automatic (lib.mkDefault false);
       peers.${mesh.id} = lib.mkIf clustered {
-        inbound =
-          [
-            {
-              proto = "tcp";
-              port = cfg.peerPort;
-            }
-          ]
-          ++ lib.optional automatic {
+        inbound = {
+          peer = {
+            proto = "tcp";
+            port = cfg.peerPort;
+          };
+          client = lib.mkIf automatic {
             proto = "tcp";
             port = cfg.clientPort;
           };
+        };
       };
       healthChecks.ready =
         if scheme "" == "https"

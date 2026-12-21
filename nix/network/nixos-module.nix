@@ -16,6 +16,7 @@ top: {
   declarations = lib.mapAttrsToList (name: n: n // {namespace = resolve name;}) cfg.namespaces ++ lib.attrValues selected;
   topology = import ./topology.nix {
     inherit lib config;
+    inherit (top.idr-lib) enabledValues;
     services = lib.filterAttrs (name: _: config.systemd.services.${name}.enable) selected;
   };
   inherit (topology) spaces addresses connected resolve uplink;
@@ -142,7 +143,7 @@ top: {
         namespace = resolve device.namespace;
         transportNamespace = resolve device.transportNamespace;
       })
-      cfg.wireguardMTU.interfaces);
+      (top.idr-lib.enabledValues cfg.wireguardMTU.interfaces));
     namespaces = dns.augment (lib.mapAttrs (name: s: let
       netdevs = lib.concatMap (d:
         lib.optional (d.enable && d.netdevConfig ? Name) {
@@ -283,10 +284,15 @@ in {
         description = "Upper limit in bytes for the outer IP packet, before subtracting WireGuard, UDP and IP headers. The route and its uplink can impose smaller limits.";
       };
       interfaces = mkOption {
-        default = [];
+        default = {};
         description = "WireGuard interfaces whose host routes IDR adapts to their transport paths. The mesh and host etcd register their interfaces automatically.";
-        type = types.listOf (types.submodule {
+        type = types.attrsOf (types.submodule {
           options = {
+            enable = mkOption {
+              type = types.bool;
+              default = true;
+              description = "Adjust this interface when WireGuard MTU management is enabled.";
+            };
             interface = mkOption {
               type = types.strMatching "[a-zA-Z0-9_.-]{1,15}";
               description = "WireGuard device name.";

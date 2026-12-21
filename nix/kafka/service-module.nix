@@ -525,13 +525,16 @@ in {
       peers =
         (lib.mapAttrs (_: client: {
             inherit (client) psk;
-            inbound = [(tcp cfg.port)];
+            inbound.broker = tcp cfg.port;
           })
           cfg.clients)
         // lib.optionalAttrs cfg.replicas.enable {
           ${mesh.id} = {
             inherit (cfg.replicas) psk;
-            inbound = [(tcp cfg.port) (tcp cfg.controllerPort)];
+            inbound = {
+              broker = tcp cfg.port;
+              controller = tcp cfg.controllerPort;
+            };
           };
         };
       healthChecks.kafka = {

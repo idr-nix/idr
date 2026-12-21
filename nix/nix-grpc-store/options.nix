@@ -195,8 +195,17 @@ in {
     '';
   };
   accessRules = mkOption {
-    type = types.listOf (types.submodule {
+    type = types.attrsOf (types.submodule {
       options = {
+        enable = mkOption {
+          type = types.bool;
+          default = true;
+          description = "Use this rule when assigning callers a role.";
+        };
+        priority = mkOption {
+          type = types.int;
+          description = "Order of this rule. Lower numbers come first. Each enabled rule needs a distinct priority.";
+        };
         cn = mkOption {
           type = pattern;
           example = "ci-*";
@@ -212,25 +221,24 @@ in {
         };
       };
     });
-    default = [];
-    example = [
-      {
+    default = {};
+    example = {
+      ci = {
+        priority = 10;
         cn = "ci-*";
         role = "trusted";
-      }
-      {
+      };
+      others = {
+        priority = 20;
         cn = "*";
         role = "read-only";
-      }
-    ];
+      };
+    };
     description = ''
-      Roles of callers with a certificate, in order: the first rule whose
-      pattern matches decides, and a caller that matches none is refused.
-      Definitions concatenate in the order of their modules; use
-      `lib.mkBefore` and `lib.mkAfter` to place a rule before or after the
-      others. A broad pattern hides every rule after it. Without rules,
-      every caller with a certificate has `write`, or `trusted` with
-      `trustClients`.
+      The first matching rule in order of increasing priority sets the
+      certificate holder's role. A caller that matches none is refused.
+      With an empty set, every caller with a certificate has `write`, or
+      `trusted` with `trustClients`.
     '';
   };
   anonymousRole = mkOption {

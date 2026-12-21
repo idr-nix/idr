@@ -69,12 +69,10 @@ top: {
       (lib.mkIf selected {
         idr.mesh.peers.${ruler.id} = {
           inherit (alertmanager) psk;
-          inbound = [
-            {
-              proto = "tcp";
-              inherit (alertmanager) port;
-            }
-          ];
+          inbound.alertmanager = {
+            proto = "tcp";
+            inherit (alertmanager) port;
+          };
         };
       })
     ];

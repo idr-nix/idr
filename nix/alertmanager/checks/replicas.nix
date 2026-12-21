@@ -44,12 +44,10 @@ top: {lib, ...}: {
               id = alertmanagerId;
               peers.${recorderId} = {
                 inherit psk;
-                inbound = [
-                  {
-                    proto = "tcp";
-                    port = 9093;
-                  }
-                ];
+                inbound.http = {
+                  proto = "tcp";
+                  port = 9093;
+                };
               };
             };
             idr.alertmanager = {
@@ -87,12 +85,10 @@ top: {lib, ...}: {
               id = recorderId;
               peers.${alertmanagerId} = {
                 inherit psk;
-                inbound = [
-                  {
-                    proto = "tcp";
-                    port = recorderPort;
-                  }
-                ];
+                inbound.http = {
+                  proto = "tcp";
+                  port = recorderPort;
+                };
               };
               healthChecks.ready.tcp.port = recorderPort;
             };

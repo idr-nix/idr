@@ -8,6 +8,8 @@
   ...
 }: let
   cfg = config.idr.mesh;
+  mtu = config.idr.network.wireguardMTU;
+  probing = lib.groupBy (d: d.namespace) (lib.filter (d: d.enable && d.interface == "idr-mesh") (lib.attrValues mtu.interfaces));
   # The addresses of a service's instances.
   range = prefix: id: "${prefix}:${lib.concatMapStringsSep ":" (offset: builtins.substring offset 4 id) [0 4 8]}::/96";
   # A port, or a range of ports, in nftables.
@@ -24,13 +26,13 @@
     lib.filter (source: source.prefix != null && source.inbound != []) (
       lib.mapAttrsToList (id: peer: {
         inherit id;
-        inherit (peer) inbound;
+        inbound = peer.activeInbound;
         prefix = service.ipv6Prefix;
       })
       service.peers
       ++ lib.mapAttrsToList (id: link: {
         inherit id;
-        inherit (link) inbound;
+        inbound = link.activeInbound;
         prefix = cfg.etcd.${link.cluster}.ipv6Prefix or null;
       })
       service.links
@@ -53,14 +55,14 @@
   # own: WireGuard and the links' firewalls take no other source from it. What
   # a link forwards is the link's firewall's to decide. The workload sends
   # what its own rules do not refuse.
-  mesh = service: let
+  mesh = name: service: let
     local = range service.ipv6Prefix service.id;
   in
     chain "mesh_input" (
       lines service.firewall.input
       ++ lib.concatMap allowed (sources service)
       # Only tagged MTU echoes addressed to this service, inside WireGuard.
-      ++ lib.optional (config.idr.network.enable && config.idr.network.wireguardMTU.enable)
+      ++ lib.optional (config.idr.network.enable && mtu.enable && probing ? ${name})
       ''iifname "idr-mesh" ip6 daddr ${local} icmpv6 type echo-request @th,64,64 0x6964722d6d747531 accept''
       # Counted, for whoever looks for a refused connection.
       ++ ["meta l4proto tcp counter reject with tcp reset" "counter reject with icmpx admin-prohibited"]
@@ -93,7 +95,7 @@
       # Each table's comment tells whose it is and of which rules, so that tables
       # of the same rules stay as they are.
       text = mark:
-        table mark "inet" "idr_mesh_firewall" (mesh service)
+        table mark "inet" "idr_mesh_firewall" (mesh name service)
         + lib.concatMapStrings (entry: table mark entry.family entry.name (lines entry.content)) own;
       version = builtins.substring 0 32 (builtins.hashString "sha256" (text alias));
     in {

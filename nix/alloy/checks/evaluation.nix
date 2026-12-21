@@ -1748,7 +1748,7 @@ top: {lib, ...}: {
     assert let
       logs = collecting.system.services.logs.idr;
     in
-      logs.mesh.peers.${alloyId}.inbound
+      logs.mesh.peers.${alloyId}.activeInbound
       == [
         {
           proto = "tcp";
@@ -1762,14 +1762,14 @@ top: {lib, ...}: {
         buffers = [86400];
         labels = ["environment" "machine" "source" "team"];
       };
-    assert collecting.system.services.tsdb.idr.mesh.peers.${alloyId}.inbound
+    assert collecting.system.services.tsdb.idr.mesh.peers.${alloyId}.activeInbound
     == [
       {
         proto = "tcp";
         port = 8080;
       }
     ];
-    assert other.system.services.logs.idr.mesh.peers.${alloyId}.inbound
+    assert other.system.services.logs.idr.mesh.peers.${alloyId}.activeInbound
     == [
       {
         proto = "tcp";
@@ -1783,7 +1783,7 @@ top: {lib, ...}: {
     in
       lib.attrNames shop.mesh.peers
       == [linkId]
-      && shop.mesh.peers.${linkId}.inbound
+      && shop.mesh.peers.${linkId}.activeInbound
       == [
         {
           proto = "tcp";

@@ -1749,13 +1749,11 @@ in {
           ];
         }
       ];
-      idr.network.links.physical.publish = lib.mkIf cfg.httpRedirect.enable [
-        {
-          proto = "tcp";
-          port = cfg.httpRedirect.port;
-          sources = top.idr-lib.allNetworks;
-        }
-      ];
+      idr.network.links.physical.publish.httpRedirect = lib.mkIf cfg.httpRedirect.enable {
+        proto = "tcp";
+        port = cfg.httpRedirect.port;
+        sources = top.idr-lib.allNetworks;
+      };
 
       # These helpers control the host service manager or enter the workload namespace.
       idr.preset.units.certificates.enable = false;

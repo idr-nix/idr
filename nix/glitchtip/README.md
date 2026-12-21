@@ -112,7 +112,7 @@ system.services.ingress = {
   imports = [
     top.self.nixosConfigurations.errors-1.config.system.services.errors.idr.envoy.gateways.public.module
   ];
-  idr.mesh.peers."aaaaaaaaaaaa".inbound = [{proto = "tcp"; port = 443;}];
+  idr.mesh.peers."aaaaaaaaaaaa".inbound.https = {proto = "tcp"; port = 443;};
 };
 ```
 

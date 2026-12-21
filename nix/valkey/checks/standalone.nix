@@ -78,13 +78,11 @@ top: {lib, ...}: {
           networking.firewall.filterForward = true;
           system.services.gateway = {
             imports = [top.self.modules.service.envoy nodes.beta.system.services.orders.idr.envoy.gateways.public.module];
-            idr.network.links.physical.publish = [
-              {
-                proto = "tcp";
-                sources = top.idr-lib.allNetworks;
-                port = 443;
-              }
-            ];
+            idr.network.links.physical.publish.https = {
+              proto = "tcp";
+              sources = top.idr-lib.allNetworks;
+              port = 443;
+            };
             idr.mesh = {
               id = gatewayId;
             };

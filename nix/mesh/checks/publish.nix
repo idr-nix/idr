@@ -51,33 +51,29 @@ top: {lib, ...}: {
           ];
           system.services.front = lib.mkIf (name == "alpha") {
             imports = [top.self.modules.service.mesh];
-            idr.network.links.physical.publish = [
-              {
+            idr.network.links.physical.publish = {
+              handoff = {
                 proto = "tcp";
                 sources = top.idr-lib.allNetworks;
                 port = 8445;
-              }
-              {
+              };
+              https = {
                 proto = "tcp";
                 sources = top.idr-lib.allNetworks;
                 port = 8443;
-              }
-              {
+              };
+              http3 = {
                 proto = "udp";
                 sources = top.idr-lib.allNetworks;
                 port = 8443;
-              }
+              };
               # Only for beta's IPv4 address.
-              {
+              restricted = {
                 proto = "udp";
                 port = 8444;
                 sources = ["192.168.1.2/32"];
-              }
-              {
-                proto = "tcp";
-                port = 8444;
-              }
-            ];
+              };
+            };
             idr.mesh = {
               id = "555555555555";
               ipv4Placeholder = true;
@@ -126,15 +122,15 @@ top: {lib, ...}: {
             idr.network.onResolversChange = "restart";
             imports = [top.self.modules.service.mesh];
             idr.network.dns.upstream = "physical";
-            idr.network.links.physical.routes = top.idr-lib.uplinkRoutes [
-              {
+            idr.network.links.physical.routes = top.idr-lib.uplinkRoutes {
+              web = {
                 proto = "tcp";
                 port = {
                   from = 8080;
                   to = 8081;
                 };
-              }
-            ];
+              };
+            };
             idr.mesh = {
               id = "777777777777";
             };
@@ -166,41 +162,40 @@ top: {lib, ...}: {
               idr.mesh.id = "888888888888";
               systemd.service.wantedBy = lib.mkOverride 900 [];
             };
-            ipv6.configuration.system.services.front.idr.network.links.physical.publish = lib.mkForce [
-              {
-                proto = "tcp";
-                sources = ["::/0"];
-                port = 8445;
+            ipv6.configuration.system.services.front.idr.network.links.physical.publish = {
+              https.enable = false;
+              http3.enable = false;
+              restricted.enable = false;
+              handoff = {
+                sources = lib.mkForce ["::/0"];
                 address = "2001:db8:1::1";
-              }
-            ];
+              };
+            };
             ports.configuration.idr.network.dns.nameservers = lib.mkForce ["2001:db8:1::2" "192.168.1.2"];
             ports.configuration.system.services = {
-              front.idr.network.links.physical.publish = lib.mkForce [
-                {
+              front.idr.network.links.physical.publish = lib.mkForce {
+                range = {
                   proto = "tcp";
                   sources = top.idr-lib.allNetworks;
                   port = {
                     from = 8443;
                     to = 8444;
                   };
-                }
-              ];
+                };
+              };
               app.idr.network = {
                 dns.upstream = "physical";
-                links.physical.publish = [
-                  {
-                    proto = "tcp";
-                    sources = top.idr-lib.allNetworks;
-                    port = 8080;
-                  }
-                ];
-                links.physical.routes = top.idr-lib.uplinkRoutes [
-                  {
+                links.physical.publish.web = {
+                  proto = "tcp";
+                  sources = top.idr-lib.allNetworks;
+                  port = 8080;
+                };
+                links.physical.routes = top.idr-lib.uplinkRoutes {
+                  web = {
                     proto = "tcp";
                     port = 8081;
-                  }
-                ];
+                  };
+                };
               };
             };
           };

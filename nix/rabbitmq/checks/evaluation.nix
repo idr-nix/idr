@@ -112,21 +112,21 @@ in
   assert !(cli.environment ? RABBITMQ_NODENAME);
   assert (single {}).system.services.rabbitmq.idr.mesh.initialInstance == null;
   # The members reach each other; the client reaches AMQP and AMQPS.
-  assert map (entry: entry.port) service.idr.mesh.peers.${brokerId}.inbound
-  == [
-    4369
-    25672
-    {
+  assert lib.mapAttrs (_: entry: entry.port) service.idr.mesh.peers.${brokerId}.inbound
+  == {
+    epmd = 4369;
+    distribution = 25672;
+    replication = {
       from = 6000;
       to = 6500;
-    }
-    {
+    };
+    cli = {
       from = 35672;
       to = 35682;
-    }
-  ];
-  assert map (entry: entry.port) service.idr.mesh.peers.${ordersId}.inbound == [5672 5671];
-  assert map (entry: entry.port) (single {idr.rabbitmq.plugins = ["rabbitmq_stream"];}).system.services.rabbitmq.idr.mesh.peers.${ordersId}.inbound == [5672 5552];
+    };
+  };
+  assert map (entry: entry.port) service.idr.mesh.peers.${ordersId}.activeInbound == [5671 5672];
+  assert map (entry: entry.port) (single {idr.rabbitmq.plugins = ["rabbitmq_stream"];}).system.services.rabbitmq.idr.mesh.peers.${ordersId}.activeInbound == [5552 5672];
   assert !((single {}).system.services.rabbitmq.idr.mesh.peers ? ${brokerId});
   assert service.idr.mesh.healthChecks.amqp.tcp.port == 5672;
   # One broker role, independent of the machine's host name.
@@ -286,7 +286,7 @@ in
     && ingress.tlsListeners == ["https" "http3"]
     && lib.all (listener: listener.name != "amqps") envoy.resources.listeners
     && lib.attrNames envoy.meshClusters == ["${brokerId}-management"]
-    && map (entry: entry.port) management.idr.mesh.peers.${gatewayId}.inbound == [15672];
+    && map (entry: entry.port) management.idr.mesh.peers.${gatewayId}.activeInbound == [15672];
   assert let
     rotated = first {
       idr.rabbitmq.clients.orders = {

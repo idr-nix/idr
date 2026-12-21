@@ -23,6 +23,7 @@
   interface = types.strMatching "[a-zA-Z0-9_.-]{1,15}";
   ipList = types.listOf types.nonEmptyStr;
   port = {
+    enable = option types.bool true "Allow connections on this port or range.";
     proto = mkOption {
       type = transportProtocol;
       description = "Transport protocol.";
@@ -36,15 +37,26 @@
       description = "Destination port or inclusive range.";
     };
   };
-  publish = types.submodule {
+  inbound = types.submodule {
+    options =
+      port
+      // {
+        localAddresses = option ipList [] "Destination addresses on which local clients in the peer namespace can also reach this port.";
+      };
+  };
+  publish = types.submodule ({name, ...}: {
     options =
       port
       // {
         sources = mkOption {
           type = ipList;
-          default = [];
+          # Check the merged list after mkIf removes conditional sources.
+          # The daemon's v1 format interprets an empty list as unrestricted.
+          apply = sources:
+            assert lib.assertMsg (sources != [])
+            "Network publication '${name}' needs at least one source. Set enable = false to disable it."; sources;
           example = top.idr-lib.allNetworks;
-          description = "Client addresses or networks allowed to connect. An empty list disables this publication.";
+          description = "One or more client addresses or networks allowed to connect.";
         };
         interface = optional interface "Receiving interface in the publishing namespace.";
         address = optional types.nonEmptyStr "Destination address in the publishing namespace, by default all local addresses.";
@@ -56,9 +68,10 @@
           description = "Install this management TCP publication during network preparation.";
         };
       };
-  };
+  });
   route = types.submodule {
     options = {
+      enable = option types.bool true "Allow traffic through this route.";
       destinations = mkOption {
         type = types.nonEmptyListOf types.nonEmptyStr;
         description = "Addresses or networks reached through the peer.";
@@ -78,6 +91,7 @@
   };
   proxy = types.submodule {
     options = {
+      enable = option types.bool true "Run this socket proxy.";
       proto = option transportProtocol "tcp" "Transport protocol.";
       listenOnPeer = lib.mkEnableOption "listening on the peer and connecting in this namespace";
       listen = optional types.nonEmptyStr "Local listener, as address:port or an absolute Unix stream socket path.";
@@ -149,29 +163,25 @@
           default = options.required.highestPrio < (lib.mkOptionDefault null).priority;
           description = "Whether this declaration requests a link even without traffic grants.";
         };
-        inbound = option (types.listOf (types.submodule {options = port // {localAddresses = option ipList [] "Destination addresses on which local clients in the peer namespace can also reach this port.";};})) [] "Connections this namespace accepts from the peer.";
+        inbound = option (types.attrsOf inbound) {} "Named ports or port ranges this namespace accepts from the peer.";
         ipv4.enable = option types.bool false "Request IPv4 addresses on both ends in addition to IPv6.";
         ipv4.peerAddress = address "ipv4";
         ipv6.peerAddress = address "ipv6";
         names = option (types.listOf types.nonEmptyStr) [] "Additional names resolving to the peer inside this namespace.";
-        routes = option (types.listOf route) [] "Allow traffic through the peer to these destinations.";
-        publish = mkOption {
-          type = types.listOf publish;
-          default = [];
-          # Remove empty grants before deriving links and receiver ports. The
-          # daemon's v1 journals use an empty list for unrestricted access.
-          apply = lib.filter (entry: entry.sources != []);
-          description = "Forward externally received ports on the peer into this namespace.";
-        };
+        routes = option (types.attrsOf route) {} "Allow traffic through the peer to these destinations.";
+        publish = option (types.attrsOf publish) {} "Named ports or port ranges to forward from the peer into this namespace.";
         proxies = option (types.attrsOf proxy) {} "Socket proxies listening here and connecting in the peer namespace.";
         symmetric = option types.bool true "Send replies to published connections back through the incoming link.";
         firewall.input = option types.lines "" "nftables rules for new connections from the peer before checking inbound grants.";
         firewall.output = option types.lines "" "nftables rules for traffic to the peer, after source validation.";
         natSources = mkOption {
-          type = types.listOf (types.submodule {
+          type = types.attrsOf (types.submodule ({name, ...}: {
             options = {
+              enable = option types.bool true "Translate traffic from these sources.";
               interface = mkOption {
                 type = interface;
+                default = name;
+                defaultText = lib.literalMD "the entry name";
                 description = "Incoming interface.";
               };
               sources = mkOption {
@@ -179,8 +189,8 @@
                 description = "Source addresses or networks on that interface.";
               };
             };
-          });
-          default = [];
+          }));
+          default = {};
           description = "Attached sources that can use this link's routes with the namespace's source address.";
         };
         channel = mkOption {
@@ -327,20 +337,19 @@ in {
               type = types.listOf types.raw;
               readOnly = true;
               default = let
-                links =
+                publications =
                   if machine.providers ? ${name} || config.join != null || config.placement != null
-                  then spaces.${config.namespace}.links or {}
-                  else config.links;
+                  then lib.concatMap (l: l.publish) (lib.attrValues (spaces.${config.namespace}.links or {}))
+                  else lib.concatMap (l: top.idr-lib.enabledValues l.publish) (lib.attrValues config.links);
               in
-                lib.concatMap (l:
-                  map (p: {
-                    inherit (p) proto;
-                    port =
-                      if p.targetPort == null
-                      then p.port
-                      else p.targetPort;
-                  })
-                  l.publish) (lib.attrValues links);
+                map (p: {
+                  inherit (p) proto;
+                  port =
+                    if p.targetPort == null
+                    then p.port
+                    else p.targetPort;
+                })
+                publications;
               defaultText = lib.literalMD "ports exposed by publications in this namespace";
               description = "Receiver ports that other namespaces publish, after any port translation.";
             };

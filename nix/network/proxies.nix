@@ -59,7 +59,7 @@
         if p.listenOnPeer
         then published (resolve peer) name key p
         else published name (resolve peer) key p)
-      l.proxies)
+      (lib.filterAttrs (_: p: p.enable) l.proxies))
     links);
   # Reserve unit names before systemd evaluates enable. Only the
   # effective links can create sockets, redirects and host entries.

@@ -693,24 +693,23 @@ in {
     idr.mesh.peers = lib.mkMerge (lib.mapAttrsToList (_: gateway: {
         ${gateway.id} = {
           inherit (gateway) psk;
-          inbound =
-            [
-              {
-                proto =
-                  if gateway.transport == "udp"
-                  then "udp"
-                  else "tcp";
-                inherit (gateway) port;
-              }
-              {
-                proto = "udp";
-                port = app.mediaPorts;
-              }
-            ]
-            ++ lib.optional (gateway.health != null) {
+          inbound = {
+            signalling = {
+              proto =
+                if gateway.transport == "udp"
+                then "udp"
+                else "tcp";
+              inherit (gateway) port;
+            };
+            media = {
+              proto = "udp";
+              port = app.mediaPorts;
+            };
+            health = lib.mkIf (gateway.health != null) {
               proto = "tcp";
               inherit (gateway.health) port;
             };
+          };
           names =
             lib.unique (lib.mapAttrsToList (_: trunk: trunk.domain) (lib.filterAttrs (_: trunk: trunk.direction != "inbound") gateway.trunks)
               ++ lib.mapAttrsToList (_: client: client.domain) gateway.clients);

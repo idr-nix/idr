@@ -21,12 +21,10 @@ top: {lib, ...}: {
           peers.${automaticId} = {inherit psk;};
           peers.${client} = {
             inherit psk;
-            inbound = [
-              {
-                proto = "tcp";
-                port = 2379;
-              }
-            ];
+            inbound.etcd = {
+              proto = "tcp";
+              port = 2379;
+            };
           };
         };
         idr.etcd = {
@@ -57,12 +55,10 @@ top: {lib, ...}: {
               peers.${id} = {inherit psk;};
               peers.${client} = {
                 inherit psk;
-                inbound = [
-                  {
-                    proto = "tcp";
-                    port = 2379;
-                  }
-                ];
+                inbound.etcd = {
+                  proto = "tcp";
+                  port = 2379;
+                };
               };
             };
             idr.etcd = {

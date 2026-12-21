@@ -118,35 +118,36 @@ top: {
     config.networking.hosts);
   in {
     ipv4.enable = true;
-    inbound = [(client // {localAddresses = lib.unique (["127.0.0.1"] ++ localHosts);})];
+    inbound.client = client // {localAddresses = lib.unique (["127.0.0.1"] ++ localHosts);};
     proxies.client = {
       listenOnPeer = true;
       listen = loopback;
       target = loopback;
     };
-    publish = [
-      (client // {sources = instance.allowedIPs;})
-      {
+    publish = {
+      client = lib.mkIf (instance.allowedIPs != []) (client // {sources = instance.allowedIPs;});
+      peer = lib.mkIf (peers != []) {
         inherit interface;
         address = instance.address;
         sources = peers;
         proto = "tcp";
         port = peerPort;
-      }
-    ];
-    routes =
-      lib.optional (peers != []) {
+      };
+    };
+    routes = {
+      peer = lib.mkIf (peers != []) {
         inherit interface;
         proto = "tcp";
         port = peerPort;
         destinations = peers;
-      }
-      ++ lib.optional (instance.membershipCoordinator != null && instance.peers ? ${instance.membershipCoordinator} && instance.initialClusterState == "existing") {
+      };
+      membership = lib.mkIf (instance.membershipCoordinator != null && instance.peers ? ${instance.membershipCoordinator} && instance.initialClusterState == "existing") {
         inherit interface;
         proto = "tcp";
         port = membershipPort;
         destinations = [instance.peers.${instance.membershipCoordinator}.address];
       };
+    };
   };
   # A shared WireGuard interface can have several source addresses. The
   # remote coordinator must see the address belonging to this member.
@@ -203,7 +204,7 @@ in {
     }
     (lib.mkIf (cfg.enable && hasMembers) {
       idr.secrets-used = lib.attrValues networkSecrets;
-      idr.network.wireguardMTU.interfaces = lib.optional (cfg.privateNetwork.peers != []) {
+      idr.network.wireguardMTU.interfaces.etcd = lib.mkIf (cfg.privateNetwork.peers != []) {
         inherit interface fallbackMTU;
         namespace = "physical";
       };

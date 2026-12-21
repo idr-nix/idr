@@ -886,20 +886,18 @@ in {
       ++ lib.optional cfg.replicas.enable {
         ${meshId} = {
           inherit (cfg.replicas) psk;
-          inbound = lib.optionals (gossip && validGossipPort) (map (proto: {
+          inbound = lib.mkIf (gossip && validGossipPort) (lib.genAttrs ["tcp" "udp"] (proto: {
             inherit proto;
             port = gossipPort;
-          }) ["tcp" "udp"]);
+          }));
         };
       }
       # The ingress reaches Grafana.
       ++ map (id: {
-        ${id}.inbound = [
-          {
-            proto = "tcp";
-            inherit (cfg) port;
-          }
-        ];
+        ${id}.inbound.http = {
+          proto = "tcp";
+          inherit (cfg) port;
+        };
       })
       ingressIds
     );

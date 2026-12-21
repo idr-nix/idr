@@ -294,7 +294,7 @@ top: {lib, ...}: {
       assert replicaSettings.storage.s3.secret_access_key == "secret";
       assert lib.attrNames replicaMesh.peers == ["aaaaaaaaaaaa"];
       assert replicaMesh.peers.aaaaaaaaaaaa.psk.path == "/run/test-secrets/replica-psk";
-      assert replicaMesh.peers.aaaaaaaaaaaa.inbound
+      assert replicaMesh.peers.aaaaaaaaaaaa.activeInbound
       == [
         {
           proto = "tcp";
@@ -323,7 +323,7 @@ top: {lib, ...}: {
           };
         };
       in
-        (service movedReplica).idr.mesh.peers.aaaaaaaaaaaa.inbound
+        (service movedReplica).idr.mesh.peers.aaaaaaaaaaaa.activeInbound
         == [
           {
             proto = "tcp";

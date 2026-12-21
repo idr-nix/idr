@@ -120,12 +120,10 @@ top: {lib, ...}: {
       idr.mesh.id = id;
       idr.mesh.peers = lib.genAttrs peers (_: {
         psk = common.key "client-psk";
-        inbound = [
-          {
-            proto = "tcp";
-            port = 80;
-          }
-        ];
+        inbound.http = {
+          proto = "tcp";
+          port = 80;
+        };
       });
       idr.ceph-rgw.client = client;
     };

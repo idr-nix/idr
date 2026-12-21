@@ -217,10 +217,10 @@ in {
     idr.mesh.peers = lib.mkIf cfg.replicas.enable {
       ${config.idr.mesh.id} = {
         inherit (cfg.replicas) psk;
-        inbound = map (proto: {
+        inbound = lib.genAttrs ["tcp" "udp"] (proto: {
           inherit proto;
           port = gossipPort;
-        }) ["tcp" "udp"];
+        });
       };
     };
     idr.network.restartOnAddressChange = lib.mkDefault cfg.replicas.enable;

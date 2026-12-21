@@ -2080,7 +2080,7 @@ in {
               psk = cfg.psk;
               # The daemons reach each other, and the managers serve their
               # modules to the machines' other instances.
-              inbound = daemonPorts ++ managerPorts;
+              inbound = top.idr-lib.portRules (daemonPorts ++ managerPorts);
             };
           }
         ]
@@ -2088,7 +2088,7 @@ in {
         ++ lib.mapAttrsToList (_: client: {
           ${client.meshId} = {
             inherit (client) psk;
-            inbound = daemonPorts;
+            inbound = top.idr-lib.portRules daemonPorts;
           };
         })
         cfg.clients

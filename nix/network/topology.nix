@@ -2,6 +2,7 @@
   lib,
   config,
   services,
+  enabledValues,
 }: let
   cfg = config.idr.network;
   uplink =
@@ -45,16 +46,17 @@
     };
     combined = peer: entries: let
       ends = map (e: e.settings) entries;
-      lists = field: lib.unique (lib.concatMap (e: e.${field}) ends);
+      rules = field: lib.unique (lib.concatMap (e: enabledValues e.${field}) ends);
+      proxies = e: lib.filterAttrs (_: proxy: proxy.enable) e.proxies;
     in {
-      bare = lib.any (e: e.explicitRequirement && e.proxies == {}) ends;
+      bare = lib.any (e: e.explicitRequirement && proxies e == {}) ends;
       required = lib.any (n: lib.any (v: resolve v == peer && n.links.${v}.required) (lib.attrNames n.links)) (lib.attrValues named);
-      inbound = lists "inbound";
-      routes = lists "routes";
-      natSources = lists "natSources";
-      publish = lists "publish";
-      names = lists "names";
-      proxies = together "proxy on the link to ${peer}" (map (e: e.proxies) ends);
+      inbound = rules "inbound";
+      routes = rules "routes";
+      natSources = rules "natSources";
+      publish = rules "publish";
+      names = lib.unique (lib.concatMap (e: e.names) ends);
+      proxies = together "proxy on the link to ${peer}" (map proxies ends);
       ipv4 = lib.any (e: e.ipv4.enable) ends;
       symmetric = lib.all (e: e.symmetric) ends;
       input = lib.concatStringsSep "\n" (lib.filter (s: s != "") (map (e: e.firewall.input) ends));

@@ -323,7 +323,7 @@ top: {lib, ...}: {
     assert (service alerting).idr.mimir.settings.limits.ruler_alertmanager_client_config.alertmanager_url == "dns+http://${alertmanagerId}.mesh:9093";
     assert (service alerting).idr.mesh.peers.${alertmanagerId}.psk.source.exec == "printf synthetic-psk";
     assert lib.attrNames alerting.system.services."alerts-${alertmanagerId}".idr.mesh.peers == ["cccccccccccc"];
-    assert alerting.system.services."alerts-${alertmanagerId}".idr.mesh.peers.cccccccccccc.inbound
+    assert alerting.system.services."alerts-${alertmanagerId}".idr.mesh.peers.cccccccccccc.activeInbound
     == [
       {
         proto = "tcp";
@@ -350,7 +350,7 @@ top: {lib, ...}: {
     assert (service fleet).idr.mimir.settings.limits.out_of_order_time_window == "23400s";
     assert (service fleet).idr.mimir.settings.limits.max_global_series_per_user == 2000000;
     # Each machine's module lists the port; the mesh's firewall takes it once.
-    assert lib.unique (service fleet).idr.mesh.peers.${collectors}.inbound
+    assert lib.unique (service fleet).idr.mesh.peers.${collectors}.activeInbound
     == [
       {
         proto = "tcp";
@@ -367,15 +367,15 @@ top: {lib, ...}: {
     assert lib.attrNames replica.idr.mesh.peers == ["cccccccccccc"];
     assert replica.idr.mesh.peers.cccccccccccc.psk == secret "replicas";
     assert lib.elem (secret "replicas") replica.idr.secrets-used;
-    assert replica.idr.mesh.peers.cccccccccccc.inbound
+    assert replica.idr.mesh.peers.cccccccccccc.activeInbound
     == [
       {
         proto = "tcp";
-        port = 9095;
+        port = 7946;
       }
       {
         proto = "tcp";
-        port = 7946;
+        port = 9095;
       }
     ];
     assert replica.idr.mimir.settings.memberlist
@@ -399,15 +399,15 @@ top: {lib, ...}: {
     assert (unit replicated).TimeoutStopSec == "15min";
     assert failed remoteRules == [];
     assert (service remoteRules).idr.mimir.settings.memberlist.join_members == ["dns+cccccccccccc.mesh:7948"];
-    assert (service remoteRules).idr.mesh.peers.cccccccccccc.inbound
+    assert (service remoteRules).idr.mesh.peers.cccccccccccc.activeInbound
     == [
       {
         proto = "tcp";
-        port = 9195;
+        port = 7948;
       }
       {
         proto = "tcp";
-        port = 7948;
+        port = 9195;
       }
     ];
     assert refuses incompatible "idr.mimir.settings.blocks_storage of service metrics must use object storage";

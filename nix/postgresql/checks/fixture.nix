@@ -83,12 +83,10 @@ in {
       instanceName = "alpha";
       peers."666666666666" = {
         inherit psk;
-        inbound = [
-          {
-            proto = "tcp";
-            port = storePort;
-          }
-        ];
+        inbound.s3 = {
+          proto = "tcp";
+          port = storePort;
+        };
       };
     };
     idr.etcd = {

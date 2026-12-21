@@ -382,7 +382,7 @@ in {
         message = "The egress for service ${meshId} must set idr.forwardProxy.port to ${toString forwardProxy.port} to serve ${path}.forwardProxy.";
       }
     ];
-    idr.mesh.peers.${meshId}.inbound = inbound ++ map proxyInbound proxies;
+    idr.mesh.peers.${meshId}.inbound = top.idr-lib.portRules (inbound ++ map proxyInbound proxies);
     idr.forwardProxy.clients = lib.mkIf (proxies != []) {
       ${meshId} = lib.listToAttrs (map (proxy:
         lib.nameValuePair (toString proxy.port) (proxyGrant proxy

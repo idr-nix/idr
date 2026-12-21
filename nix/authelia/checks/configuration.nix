@@ -313,11 +313,11 @@ in
   && lib.assertMsg (lib.head vhost.routes).typed_per_filter_config."envoy.filters.http.ext_authz".disabled "The portal must stay reachable through an ingress with authorization enabled by default."
   && lib.assertMsg (failed guarding == [] && lib.any (cluster: cluster.name == "aaaaaaaaaaaa-authelia") guarding.idr.envoy.resources.clusters) "An ingress that imports the portal's module and has the authorization filter must evaluate."
   && lib.assertMsg (lib.any (lib.hasInfix "which Envoy then skips") (failed (ingress []))) "A protected route on an ingress without the authorization filter must fail evaluation."
-  && lib.assertMsg (oidc.idr.mesh.peers.${staffId}.inbound
-    == oidc.idr.mesh.peers.cccccccccccc.inbound
+  && lib.assertMsg (oidc.idr.mesh.peers.${staffId}.activeInbound
+    == oidc.idr.mesh.peers.cccccccccccc.activeInbound
     && lib.any (table: table.name == "staff-portal" && (lib.head table.virtual_hosts).domains == vhost.domains) staff.idr.envoy.resources.routes
     && !(lib.any (table: table.name == "staff-portal") guarding.idr.envoy.resources.routes)) "A named Authelia ingress must get its own portal route table and access to the portal port."
-  && lib.assertMsg (oidc.idr.mesh.peers.cccccccccccc.inbound
+  && lib.assertMsg (oidc.idr.mesh.peers.cccccccccccc.activeInbound
     == [
       {
         proto = "tcp";

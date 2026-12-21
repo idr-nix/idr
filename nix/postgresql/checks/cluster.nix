@@ -50,12 +50,10 @@ top: {lib, ...}: {
             # A peer that reaches the port, but is no client.
             idr.mesh.peers.${otherId} = {
               inherit psk;
-              inbound = [
-                {
-                  proto = "tcp";
-                  port = 5432;
-                }
-              ];
+              inbound.postgresql = {
+                proto = "tcp";
+                port = 5432;
+              };
             };
           };
           specialisation = let

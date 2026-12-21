@@ -26,12 +26,10 @@ top: {lib, ...}: {
               peers.${s3Id} = {inherit psk;};
               peers.${appId} = {
                 inherit psk;
-                inbound = [
-                  {
-                    proto = "tcp";
-                    port = 8080;
-                  }
-                ];
+                inbound.http = {
+                  proto = "tcp";
+                  port = 8080;
+                };
               };
             };
             idr.secrets.s3-key.template = "public-test-secret";

@@ -192,7 +192,7 @@ in {
 
     idr.mesh.peers.${cfg.id} = {
       link = true;
-      inbound = map tcp (lib.unique [pushPort check.${protocol}.port]);
+      inbound = top.idr-lib.portRules (map tcp (lib.unique [pushPort check.${protocol}.port]));
     };
 
     services.gateway = {
@@ -204,7 +204,7 @@ in {
           {${backend.id}.link = true;}
           // lib.mapAttrs (_: collector: {
             inherit (collector) psk;
-            inbound = map (listener: tcp listener.port) collector.listeners;
+            inbound = top.idr-lib.portRules (map (listener: tcp listener.port) collector.listeners);
           })
           cfg.collectors;
         # A link always counts as ready, so the gateway is ready only while

@@ -168,8 +168,13 @@ in {
           description = "For a peer in this service's cluster that is not linked: names from the peer's `idr.mesh.shared`. This workload trusts the PEM certificates in each value's `certificates` list, in addition to the system's: they are added to its `/etc/ssl/certs`, without a restart.";
         };
         options.inbound = mkOption {
-          type = types.listOf (types.submodule {
+          type = types.attrsOf (types.submodule {
             options = {
+              enable = mkOption {
+                type = types.bool;
+                default = true;
+                description = "Allow connections from this peer on this port or range.";
+              };
               proto = mkOption {
                 type = transportProtocol;
                 description = "Transport protocol of the connections.";
@@ -184,14 +189,19 @@ in {
               };
             };
           });
-          default = [];
-          example = [
-            {
-              proto = "tcp";
-              port = 5432;
-            }
-          ];
+          default = {};
+          example.postgresql = {
+            proto = "tcp";
+            port = 5432;
+          };
           description = "Ports of this workload that the peer's instances may connect to; none when empty. Connections that this workload opens to the peer need the peer's `inbound` instead.";
+        };
+        options.activeInbound = mkOption {
+          type = types.raw;
+          readOnly = true;
+          internal = true;
+          default = top.idr-lib.enabledValues peer.config.inbound;
+          description = "Enabled port grants for this peer.";
         };
         options.module = mkOption {
           type = types.deferredModule;
@@ -544,7 +554,7 @@ in {
           message = "idr.mesh.peers keys must be twelve lowercase hexadecimal digits.";
         }
         {
-          assertion = lib.all (entry: lib.isInt entry.port || entry.port.from <= entry.port.to) (lib.concatMap (peer: peer.inbound) (lib.attrValues cfg.peers));
+          assertion = lib.all (entry: lib.isInt entry.port || entry.port.from <= entry.port.to) (lib.concatMap (peer: peer.activeInbound) (lib.attrValues cfg.peers));
           message = "Port ranges of idr.mesh.peers.<id>.inbound must not end before they start.";
         }
         {

@@ -211,7 +211,7 @@ system.services.app-store = {
     peers."aaaaaaaaaaaa".psk = {sopsFile = ./members.enc.json; key = "psk";};
     peers."bbbbbbbbbbbb" = {
       psk = {sopsFile = ./client.enc.json; key = "psk";};
-      inbound = [{proto = "tcp"; port = 2379;}];
+      inbound.client = {proto = "tcp"; port = 2379;};
     };
   };
   idr.etcd = {
@@ -273,7 +273,7 @@ system.services.app-store = {
     };
     peers."bbbbbbbbbbbb" = {
       psk = { sopsFile = ./client.enc.json; key = "psk"; };
-      inbound = [{ proto = "tcp"; port = 2379; }];
+      inbound.client = { proto = "tcp"; port = 2379; };
     };
   };
   idr.etcd = {

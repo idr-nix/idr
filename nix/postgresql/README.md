@@ -46,7 +46,7 @@ in {
         peers.${storeId}.psk = {sopsFile = ./store-members.enc.json; key = "psk";};
         peers.${id} = {
           psk = storeKey;
-          inbound = [{proto = "tcp"; port = 2379;}];
+          inbound.client = {proto = "tcp"; port = 2379;};
         };
       };
       idr.etcd = {
@@ -337,9 +337,7 @@ system.services.ingress = {lib, ...}: let
   typed = type: {"@type" = "type.googleapis.com/envoy.extensions.${type}";};
 in {
   imports = [top.self.nixosConfigurations.db-1.config.system.services.shop-db.idr.envoy.gateways.public.module];
-  idr.network.links.physical.publish = [
-    {proto = "tcp"; port = 5432; sources = top.idr-lib.allNetworks;}
-  ];
+  idr.network.links.physical.publish.postgresql = {proto = "tcp"; port = 5432; sources = top.idr-lib.allNetworks;};
   idr.envoy.resources.listeners = [{
     name = "postgresql";
     address.socket_address = {address = "::"; port_value = 5432; ipv4_compat = true;};
@@ -470,7 +468,7 @@ system.services.egress = {
   idr.mesh.id = "c3c3c3c3c3c3";
   idr.network = {
     dns.upstream = "physical";
-    links.physical.routes = top.idr-lib.uplinkRoutes [{proto = "tcp"; port = 443;}];
+    links.physical.routes = top.idr-lib.uplinkRoutes {https = {proto = "tcp"; port = 443;};};
   };
   idr.envoy.resources.listeners = [{
     name = "s3";

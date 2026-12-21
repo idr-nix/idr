@@ -415,10 +415,16 @@ in {
     idr.mesh.peers = lib.mkIf cfg.replicas.enable {
       ${mesh.id} = {
         inherit (cfg.replicas) psk;
-        inbound = map (port: {
-          proto = "tcp";
-          inherit port;
-        }) [grpcPort gossipPort];
+        inbound = {
+          grpc = {
+            proto = "tcp";
+            port = grpcPort;
+          };
+          gossip = {
+            proto = "tcp";
+            port = gossipPort;
+          };
+        };
       };
     };
 

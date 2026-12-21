@@ -27,7 +27,7 @@ Add Mimir as a peer of the RADOS gateway's service.
 system.services.s3 = {config, ...}: {
   idr.mesh.peers.cccccccccccc = {
     psk = {sopsFile = ./mimir-peer.enc.json; key = "psk";};
-    inbound = [{proto = "tcp"; inherit (config.idr.ceph-rgw) port;}];
+    inbound.rgw = {proto = "tcp"; inherit (config.idr.ceph-rgw) port;};
   };
 };
 ```

@@ -119,7 +119,7 @@ top: {
     links = lib.mapAttrs (id: peer: {
       cluster = peerCluster peer;
       workload = localService id (peerCluster peer);
-      inherit (peer) names routes trust shared inbound psk;
+      inherit (peer) names routes trust shared activeInbound psk;
       # Of the routes, this service forwards its own peers for the linked
       # workload, and reaches the others through it.
       forwards = lib.filter (route: peers ? ${route}) peer.routes;
@@ -292,11 +292,12 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
-    idr.network.wireguardMTU.interfaces = lib.mapAttrsToList (namespace: _: {
-      inherit namespace;
-      interface = "idr-mesh";
-      fallbackMTU = 1420;
-    }) (lib.filterAttrs (name: _: config.systemd.services.${name}.enable) meshServices);
+    idr.network.wireguardMTU.interfaces = lib.mapAttrs' (namespace: _:
+      lib.nameValuePair "mesh-${namespace}" {
+        inherit namespace;
+        interface = "idr-mesh";
+        fallbackMTU = 1420;
+      }) (lib.filterAttrs (name: _: config.systemd.services.${name}.enable) meshServices);
     idr.network.reservedPorts = [
       {
         proto = "udp";

@@ -41,13 +41,13 @@ top: {lib, ...}: {
           keyFile = file "store.key";
           clientCaFile = "${pki}/client-ca.pem";
         };
-        publish = port: [
-          {
+        publish = port: {
+          grpc = {
             proto = "tcp";
             sources = top.idr-lib.allNetworks;
             inherit port;
-          }
-        ];
+          };
+        };
         inherit (top.self.packages.${system}) nix-grpc nix-grpc-tools;
         # The command as a development shell has it, with a profile of its own.
         shellCommand = top.self.packages.${system}.nix-grpc-store-cli.withProfiles {
@@ -68,20 +68,23 @@ top: {lib, ...}: {
               };
               idr.nix-grpc-store = {
                 inherit tls;
-                accessRules = [
-                  {
+                accessRules = {
+                  ci = {
+                    priority = 10;
                     cn = "ci-*";
                     role = "trusted";
-                  }
-                  {
+                  };
+                  dev = {
+                    priority = 20;
                     cn = "dev-*";
                     role = "write";
-                  }
-                  {
+                  };
+                  mirrors = {
+                    priority = 30;
                     cn = "mirror-*";
                     role = "read-only";
-                  }
-                ];
+                  };
+                };
                 metricsListen = "127.0.0.1:9464";
                 workerName = "local-builder";
               };
@@ -102,12 +105,13 @@ top: {lib, ...}: {
                   units = ["custom-nix-daemon.socket"];
                   nixConfDir = "/etc/custom-nix";
                 };
-                accessRules = [
-                  {
+                accessRules = {
+                  ci = {
+                    priority = 10;
                     cn = "ci-*";
                     role = "trusted";
-                  }
-                ];
+                  };
+                };
               };
             };
             # A store for the mesh's own services, which need no credential:
@@ -118,12 +122,10 @@ top: {lib, ...}: {
                 id = sharedId;
                 peers.${ciId} = {
                   psk = {exec = "printf %s ${meshFixture.psk}";};
-                  inbound = [
-                    {
-                      proto = "tcp";
-                      port = 50051;
-                    }
-                  ];
+                  inbound.grpc = {
+                    proto = "tcp";
+                    port = 50051;
+                  };
                 };
               };
               idr.nix-grpc-store = {
@@ -149,12 +151,13 @@ top: {lib, ...}: {
                 listen = "[::]:50052";
                 backend.daemon = "ci-builds";
                 maxJobs = 1;
-                accessRules = [
-                  {
+                accessRules = {
+                  ci = {
+                    priority = 10;
                     cn = "ci-*";
                     role = "trusted";
-                  }
-                ];
+                  };
+                };
                 stopTimeout = 5;
                 # Less than the daemon's root has, and than /nix has.
                 minFree = "64M";

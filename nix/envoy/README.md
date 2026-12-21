@@ -64,7 +64,7 @@ top: {config, ...}: {
       };
     };
   };
-  idr.mesh.peers.${config.idr.envoy.gateways.public.id}.inbound = [{proto = "tcp"; port = 8080;}];
+  idr.mesh.peers.${config.idr.envoy.gateways.public.id}.inbound.http = {proto = "tcp"; port = 8080;};
   systemd.service.environment = {
     HTTPS_PROXY = config.idr.envoy.gateways.public.egress.forwardProxy.url;
     PARTNER_PROXY_URL = config.idr.envoy.gateways.partner.egress.forwardProxy.url;
@@ -481,7 +481,7 @@ top: {
       };
 
       # Allow the ingress to connect to the dashboard port.
-      idr.mesh.peers.${config.idr.envoy.gateways.public.id}.inbound = [{proto = "tcp"; port = cfg.port;}];
+      idr.mesh.peers.${config.idr.envoy.gateways.public.id}.inbound.http = {proto = "tcp"; port = cfg.port;};
 
       # For the ingress: a virtual host in its route table, and a cluster.
       idr.envoy.gateways.public.ingress.envoy.resources = {
@@ -652,10 +652,10 @@ in {
         top.self.nixosConfigurations.monitor-1.config.system.services.public-status.idr.envoy.gateways.public.module
       ];
       idr.mesh.id = "b2b2b2b2b2b2";
-      idr.network.links.physical.publish = [
-        {proto = "tcp"; port = 443; sources = top.idr-lib.allNetworks;}
-        {proto = "udp"; port = 443; sources = top.idr-lib.allNetworks;}
-      ];
+      idr.network.links.physical.publish = {
+        https = {proto = "tcp"; port = 443; sources = top.idr-lib.allNetworks;};
+        http3 = {proto = "udp"; port = 443; sources = top.idr-lib.allNetworks;};
+      };
       idr.secrets.wildcard-tls = {sopsFile = ./tls.enc.json; key = "wildcard_pem";};
 
       idr.envoy.resources = {
@@ -1002,7 +1002,7 @@ in {
       idr.mesh.id = "c3c3c3c3c3c3";
       idr.network = {
         dns.upstream = "physical";
-        links.physical.routes = top.idr-lib.uplinkRoutes [{proto = "tcp"; port = 443;}];
+        links.physical.routes = top.idr-lib.uplinkRoutes {https = {proto = "tcp"; port = 443;};};
       };
       idr.secrets.egress-ca = {sopsFile = ./egress-ca.enc.json; key = "passphrase";};
       idr.envoy = {

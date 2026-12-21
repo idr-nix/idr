@@ -121,8 +121,8 @@ top: {lib, ...}: {
           {
             assertion =
               gateway.idr.network.links.physical.publish
-              == []
-              && (gateway.idr.network.links.physical.routes or []) == []
+              == {}
+              && (gateway.idr.network.links.physical.routes or {}) == {}
               && gateway.idr.sip.gateway.ipsecRules
               == {
                 inbound = [sip media];

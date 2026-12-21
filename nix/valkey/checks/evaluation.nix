@@ -133,7 +133,7 @@ top: {lib, ...}: {
     disabled = (evaluate {orders = orders {exporter.enable = false;};}).orders.idr.telemetry;
     given = lib.listToAttrs (map (directive: lib.nameValuePair directive.name directive.arguments) (declaration standalone).directives);
     client = application.idr.valkey-client.shop;
-    ports = service: peer: map (entry: entry.port) service.idr.mesh.peers.${peer}.inbound;
+    ports = service: peer: lib.sort lib.lessThan (map (entry: entry.port) service.idr.mesh.peers.${peer}.activeInbound);
   in {
     checks.valkey-evaluation =
       # Settings become lines of arguments; a secret gives a file's path or

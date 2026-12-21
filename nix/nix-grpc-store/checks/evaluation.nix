@@ -104,28 +104,28 @@ top: {lib, ...}: {
           {
             idr.mesh.id = "111111111111";
             idr.mesh.tls.caSecret = secret "ca";
-            idr.network.links.physical.publish = [
-              {
-                proto = "tcp";
-                sources = top.idr-lib.allNetworks;
-                port = 50051;
-              }
-            ];
+            idr.network.links.physical.publish.grpc = {
+              proto = "tcp";
+              sources = top.idr-lib.allNetworks;
+              port = 50051;
+            };
             idr.nix-grpc-store = {
               listen = "0.0.0.0:50051";
               metricsListen = "[::]:9464";
               tls.mesh.enable = true;
               tls.clientCaFile = clientCa;
-              accessRules = [
-                {
+              accessRules = {
+                ci = {
+                  priority = 10;
                   cn = "ci-*";
                   role = "trusted";
-                }
-                {
+                };
+                release = {
+                  priority = 20;
                   cn = "Release Engineering *";
                   role = "read-only";
-                }
-              ];
+                };
+              };
             };
           }
         ];
@@ -555,13 +555,11 @@ top: {lib, ...}: {
           system.services.s = store [
             {
               idr.mesh.id = "555555555555";
-              idr.network.links.physical.publish = [
-                {
-                  proto = "tcp";
-                  sources = top.idr-lib.allNetworks;
-                  port = 50051;
-                }
-              ];
+              idr.network.links.physical.publish.grpc = {
+                proto = "tcp";
+                sources = top.idr-lib.allNetworks;
+                port = 50051;
+              };
               idr.nix-grpc-store = {
                 networkTrust = true;
               };
@@ -781,6 +779,31 @@ top: {lib, ...}: {
           };
         }
       ];
+      "enabled accessRules need distinct priorities" = [
+        {
+          system.services.s = memberOf "aaaaaaaaaaaa" ["builder" "scheduler"] {
+            idr.nix-grpc-store.accessRules = {
+              ci = {
+                priority = 10;
+                cn = "ci-*";
+                role = "trusted";
+              };
+              others = {
+                priority = 10;
+                cn = "*";
+                role = "read-only";
+              };
+            };
+          };
+        }
+      ];
+      "disabling every access rule" = [
+        {
+          system.services.s = memberOf "aaaaaaaaaaaa" ["builder" "scheduler"] {
+            idr.nix-grpc-store.accessRules.ci.enable = false;
+          };
+        }
+      ];
       "accessRules and anonymousRole have no place there" = [
         {
           system.services.s = memberOf "aaaaaaaaaaaa" ["builder" "scheduler"] {
@@ -796,12 +819,10 @@ top: {lib, ...}: {
       "Local inbound grants from jobs bypass its gateway" = [
         {
           idr.network.namespaces.jobs = {};
-          idr.network.namespaces.s.links.jobs.inbound = [
-            {
-              proto = "tcp";
-              port = 50051;
-            }
-          ];
+          idr.network.namespaces.s.links.jobs.inbound.grpc = {
+            proto = "tcp";
+            port = 50051;
+          };
           system.services.s = memberOf "aaaaaaaaaaaa" ["builder" "scheduler"] {
             idr.mesh.tls.caSecret = lib.mkForce null;
             idr.nix-grpc-store = {
@@ -820,12 +841,10 @@ top: {lib, ...}: {
                 exec = "printf psk";
                 secrets = {};
               };
-              inbound = [
-                {
-                  proto = "tcp";
-                  port = 50051;
-                }
-              ];
+              inbound.grpc = {
+                proto = "tcp";
+                port = 50051;
+              };
             };
             idr.nix-grpc-store = {
               tls.mesh.enable = lib.mkForce false;
@@ -844,12 +863,13 @@ top: {lib, ...}: {
               (machine [
                 {
                   system.services.worker = memberOf "bbbbbbbbbbbb" ["builder"] {
-                    idr.nix-grpc-store.accessRules = [
-                      {
+                    idr.nix-grpc-store.accessRules = {
+                      ci = {
+                        priority = 10;
                         cn = "ci-*";
                         role = "trusted";
-                      }
-                    ];
+                      };
+                    };
                   };
                 }
               ]).system.services.worker.idr.nix-grpc-store.farm.module
@@ -1438,7 +1458,7 @@ top: {lib, ...}: {
           proto = "tcp";
           port = 50061;
         }
-        plainGateway.system.services.farm-gateway.idr.mesh.peers.bbbbbbbbbbbb.inbound) "plain farm: clients' routes ${builtins.toJSON (plainRoutes "nix-grpc-main-clients")}")
+        plainGateway.system.services.farm-gateway.idr.mesh.peers.bbbbbbbbbbbb.activeInbound) "plain farm: clients' routes ${builtins.toJSON (plainRoutes "nix-grpc-main-clients")}")
       # A second farm beside the first, with resources and a port of its own.
       (lib.assertMsg (let
         nodes = lib.filter (listener: listener.name == "nix-grpc-other-nodes") (resources "listeners");
@@ -1453,13 +1473,13 @@ top: {lib, ...}: {
           proto = "tcp";
           port = 50062;
         }
-        gateway.system.services.farm-gateway.idr.mesh.peers.dddddddddddd.inbound) "gateway: a second farm")
+        gateway.system.services.farm-gateway.idr.mesh.peers.dddddddddddd.activeInbound) "gateway: a second farm")
       # A listener's `clients` reach its port over the mesh.
       (lib.assertMsg (lib.elem {
           proto = "tcp";
           port = 50443;
         }
-        gateway.system.services.farm-gateway.idr.mesh.peers.bbbbbbbbbbbb.inbound) "gateway: a listener's mesh clients")
+        gateway.system.services.farm-gateway.idr.mesh.peers.bbbbbbbbbbbb.activeInbound) "gateway: a listener's mesh clients")
     ];
 
     # Envoy reads the balancer's configuration as the machine gives it,

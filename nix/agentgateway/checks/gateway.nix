@@ -169,12 +169,10 @@ top: {lib, ...}: {
                   peers.${gatewayId} = {
                     psk = meshFixture.secret "psk";
                     # The gateway calls the MCP server.
-                    inbound = [
-                      {
-                        proto = "tcp";
-                        port = 8000;
-                      }
-                    ];
+                    inbound.http = {
+                      proto = "tcp";
+                      port = 8000;
+                    };
                   };
                 };
                 process.argv = [(lib.getExe python) "${tools}"];
@@ -221,13 +219,13 @@ top: {lib, ...}: {
               imports = [nodes.alpha.system.services.chat.idr.agentgateway.module];
               idr.mesh.tls.caSecret = meshFixture.secret "gateway-ca";
               idr.network.dns.upstream = "physical";
-              idr.network.links.physical.routes = top.idr-lib.uplinkRoutes [
-                {
+              idr.network.links.physical.routes = top.idr-lib.uplinkRoutes {
+                https = {
                   proto = "tcp";
                   port = 443;
                   destinations = [hosts.alpha.address];
-                }
-              ];
+                };
+              };
               idr.mesh = {
                 id = gatewayId;
                 peers = let
@@ -240,12 +238,15 @@ top: {lib, ...}: {
                   # only.
                   ${otherId} = {
                     psk = meshFixture.secret "psk";
-                    inbound = [(tcp 80)];
+                    inbound.http = tcp 80;
                   };
                   ${toolsId}.psk = meshFixture.secret "psk";
                   # chat stands in for the users of the UI and for a scraper
                   # of the statistics; its module opens the gateways it uses.
-                  ${chatId}.inbound = [(tcp 8081) (tcp 15020)];
+                  ${chatId}.inbound = {
+                    http = tcp 8081;
+                    metrics = tcp 15020;
+                  };
                 };
               };
               idr.agentgateway-server = {
@@ -729,12 +730,10 @@ top: {lib, ...}: {
               imports = [top.self.modules.service.agentgateway-server top.self.modules.service.envoy-gateways];
               idr.mesh = {
                 id = gatewayId;
-                peers.${config.idr.envoy.gateways.public.id}.inbound = [
-                  {
-                    proto = "tcp";
-                    port = 8082;
-                  }
-                ];
+                peers.${config.idr.envoy.gateways.public.id}.inbound.http = {
+                  proto = "tcp";
+                  port = 8082;
+                };
               };
               idr.agentgateway-server = {
                 gateways.public = {

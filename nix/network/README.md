@@ -42,10 +42,10 @@ Storage can reply. It needs a grant on `jobs` to start a connection there.
 
 ```nix
 {
-  idr.network.namespaces.storage.links.jobs.inbound = [
-    {proto = "tcp"; port = 9080; localAddresses = ["192.0.2.8"];}
-    {proto = "udp"; port = {from = 8100; to = 8109;};}
-  ];
+  idr.network.namespaces.storage.links.jobs.inbound = {
+    api = {proto = "tcp"; port = 9080; localAddresses = ["192.0.2.8"];};
+    media = {proto = "udp"; port = {from = 8100; to = 8109;};};
+  };
   system.services.worker.idr.network = {
     join = "jobs";
     links.storage = {
@@ -55,6 +55,12 @@ Storage can reply. It needs a grant on `jobs` to start a connection there.
   };
 }
 ```
+
+Entries in `inbound`, `routes`, `publish`, `proxies` and `natSources` have
+names. Modules that set the same name on the same service and link
+configure one entry. To disable an imported entry, set its `enable` to
+`false`, for example
+`idr.network.namespaces.storage.links.jobs.inbound.media.enable = false;`.
 
 The worker can use `assets.example.com` or `storage.link.idr`. A namespace
 name that fits in one DNS label gets this second name automatically.
@@ -98,23 +104,25 @@ upstreams through the uplink.
 top: {...}: {
   system.services.egress.idr.network = {
     dns.upstream = "physical";
-    links.physical.routes = top.idr-lib.uplinkRoutes [
-      {proto = "tcp"; port = 443;}
-      {proto = "tcp"; port = 8443; destinations = ["192.0.2.0/24"]; interface = "eth1";}
-    ];
+    links.physical.routes = top.idr-lib.uplinkRoutes {
+      https = {proto = "tcp"; port = 443;};
+      mirror = {proto = "tcp"; port = 8443; destinations = ["192.0.2.0/24"]; interface = "eth1";};
+    };
   };
 }
 ```
 
-`uplinkRoutes` sets `masquerade = true` to use the outgoing interface's
-address. Without `destinations` it selects both IP families. For a routed
-network with a return path, give `routes` directly.
+`uplinkRoutes` defaults to `masquerade = true` to use the outgoing
+interface's address. By default, it allows all IPv4 and IPv6 destinations.
+Set `destinations` to restrict a route. For a routed network with a return
+path, give `routes` directly.
 
 ```nix
 {
-  idr.network.namespaces.jobs.links.router.routes = [
-    {destinations = ["10.17.0.0/16"]; priority = 500;}
-  ];
+  idr.network.namespaces.jobs.links.router.routes.office = {
+    destinations = ["10.17.0.0/16"];
+    priority = 500;
+  };
 }
 ```
 
@@ -141,8 +149,8 @@ top: {...}: {
   idr.network.namespaces.root = {
     mainTablePrefixes = ["10.128.0.0/12"];
     links.physical = {
-      routes = top.idr-lib.uplinkRoutes [{}];
-      natSources = [{interface = "guests"; sources = ["10.128.0.0/12"];}];
+      routes = top.idr-lib.uplinkRoutes {internet = {};};
+      natSources.guests.sources = ["10.128.0.0/12"];
     };
   };
 }
@@ -150,7 +158,8 @@ top: {...}: {
 
 `mainTablePrefixes` checks the main routing table for a non-default route
 before selecting a gateway. `natSources` translates the listed sources to
-the namespace address for traffic allowed through the peer. IDR MicroVM
+the namespace address for traffic allowed through the peer. The entry name
+selects the incoming interface unless you set `interface`. IDR MicroVM
 hosts declare both for their private bridge when guest NAT is enabled.
 
 ### Publish ports
@@ -162,28 +171,41 @@ on the original ports.
 
 ```nix
 {
-  system.services.ingress.idr.network.links.physical.publish = [
-    {
+  system.services.ingress.idr.network.links.physical.publish = {
+    https = {
       proto = "tcp";
       address = "192.0.2.10";
       interface = "eth1";
       sources = ["198.51.100.0/24"];
       port = 8443;
       targetPort = 443;
-    }
-    {
+    };
+    media = {
       proto = "udp";
       port = {from = 50000; to = 50100;};
       sources = ["0.0.0.0/0" "::/0"];
-    }
-  ];
+    };
+  };
 }
 ```
 
-Omitting `sources` or setting it to `[]` disables the publication.
+Each enabled publication needs at least one address or network in `sources`.
 Use `"0.0.0.0/0"` for all IPv4 clients, `"::/0"` for all IPv6 clients, or
 `top.idr-lib.allNetworks` for both. If you set `address`, use only sources
 of the same address family.
+
+Nix combines source lists for the same publication. If a module supplies
+the example above, you can replace the HTTPS sources and disable the media
+ports.
+
+```nix
+{lib, ...}: {
+  system.services.ingress.idr.network.links.physical.publish = {
+    https.sources = lib.mkForce ["192.0.2.44"];
+    media.enable = false;
+  };
+}
+```
 
 The receiver sees the client address. Replies use the same link unless you set
 `symmetric = false`. A process in the publishing namespace needs
@@ -346,14 +368,12 @@ and the one where WireGuard opened its UDP socket.
   idr.network.wireguardMTU = {
     enable = true;
     maxPathMTU = 1500;
-    interfaces = [
-      {
-        interface = "wg-office";
-        namespace = "jobs";
-        transportNamespace = "physical";
-        fallbackMTU = 1420;
-      }
-    ];
+    interfaces.office = {
+      interface = "wg-office";
+      namespace = "jobs";
+      transportNamespace = "physical";
+      fallbackMTU = 1420;
+    };
   };
 }
 ```
@@ -368,6 +388,9 @@ reached directly over ARP. A router can silently fragment packets.
 IDR keeps the device MTU when changing it could alter an existing IPv6
 route limit. Use `mtu lock` on that route to let other peers grow independently.
 Override `maxPathMTU` on an interface to use a different outer limit.
+The mesh registers `interfaces.mesh-<service name>` and host etcd registers
+`interfaces.etcd`. To exclude the workload `app`, set
+`idr.network.wireguardMTU.interfaces.mesh-app.enable = false;`.
 
 IDR follows route and uplink changes. WireGuard can add a peer or learn a
 new endpoint without a route change. Until the next full scan (normally

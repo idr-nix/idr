@@ -61,12 +61,10 @@
       {
         options.idr.mesh.peers = lib.mkOption {
           type = lib.types.attrsOf (lib.types.submodule {
-            inbound = [
-              {
-                proto = "tcp";
-                port = 8080;
-              }
-            ];
+            inbound.http = {
+              proto = "tcp";
+              port = 8080;
+            };
           });
         };
       }

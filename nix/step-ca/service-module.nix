@@ -251,12 +251,10 @@ in {
 
     idr.mesh.peers = lib.listToAttrs (map (name:
       lib.nameValuePair config.idr.envoy.gateways.${name}.id {
-        inbound = [
-          {
-            proto = "tcp";
-            inherit (cfg) port;
-          }
-        ];
+        inbound.https = {
+          proto = "tcp";
+          inherit (cfg) port;
+        };
       })
     cfg.gateways);
     idr.envoy.gateways = lib.genAttrs cfg.gateways (_: {

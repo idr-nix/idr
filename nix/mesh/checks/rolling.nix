@@ -81,12 +81,10 @@ top: {lib, ...}: {
             rollback.configuration = rollback;
             firewall.configuration.systemd.services.idr-network-dns.environment.IDR_MESH_TEST_GENERATION = "firewall";
             firewall.configuration.system.services = lib.genAttrs ["rolling" "rolling-2"] (_: {
-              idr.mesh.peers."333333333333".inbound = [
-                {
-                  proto = "tcp";
-                  port = 18080;
-                }
-              ];
+              idr.mesh.peers."333333333333".inbound.health = {
+                proto = "tcp";
+                port = 18080;
+              };
               systemd.service.environment.ROLLING_TEST_VERSION = "firewall";
             });
             # After it, only the secret changes: of the instance whose

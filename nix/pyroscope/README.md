@@ -93,7 +93,7 @@ system.services.s3 = {config, ...}: {
   idr.mesh.id = "b2b2b2b2b2b2";
   idr.mesh.peers.aaaaaaaaaaaa = {
     psk = {sopsFile = ./profiles.enc.json; key = "gateway-psk";};
-    inbound = [{proto = "tcp"; inherit (config.idr.ceph-rgw) port;}];
+    inbound.rgw = {proto = "tcp"; inherit (config.idr.ceph-rgw) port;};
   };
 };
 ```

@@ -47,12 +47,11 @@ top: {lib, ...}: {
       '';
       peer = ports: {
         inherit psk;
-        inbound =
-          map (port: {
+        inbound = top.idr-lib.portRules (map (port: {
             proto = "tcp";
             inherit port;
           })
-          ports;
+          ports);
       };
       waiting = {
         process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
@@ -170,13 +169,11 @@ top: {lib, ...}: {
           networking.firewall.filterForward = true;
           system.services.gateway = {
             imports = [top.self.modules.service.envoy nodes.alpha.system.services.ca.idr.envoy.gateways.public.module];
-            idr.network.links.physical.publish = [
-              {
-                proto = "tcp";
-                sources = top.idr-lib.allNetworks;
-                port = 443;
-              }
-            ];
+            idr.network.links.physical.publish.https = {
+              proto = "tcp";
+              sources = top.idr-lib.allNetworks;
+              port = 443;
+            };
             idr.mesh = {
               id = gatewayId;
             };

@@ -134,6 +134,23 @@ describes. Treat the `trusted` role as infrastructure access.
 niks3 reads the same format. But in niks3, `write` publishes any path under
 the cache's key. Give niks3 an audience of its own.
 
+### Client certificates
+
+When the store verifies client certificates, assign roles by common name
+or SPIFFE ID. Each enabled rule needs a distinct priority. The first match
+wins, starting with the lowest number.
+
+```nix
+system.services.builder.idr.nix-grpc-store.accessRules = {
+  ci = {priority = 10; cn = "ci-*"; role = "write";};
+  readers = {priority = 20; cn = "*"; role = "read-only";};
+};
+```
+
+Set `accessRules.ci.enable = false;` to give CI clients the reader role
+too. With rules, unmatched callers are refused. An empty set gives every
+verified client `write`, or `trusted` with `trustClients`.
+
 ### Clients
 
 A client machine's nix-daemon sends its builds to the store, with a
@@ -177,7 +194,7 @@ config = lib.mkIf cfg.enable {
 ```
 
 The ingress role declares `c1c1c1c1c1c1` as its peer, with the same PSK and
-`inbound = [{proto = "tcp"; port = 443;}];`. The issuer signs the client's
+`inbound.https = {proto = "tcp"; port = 443;};`. The issuer signs the client's
 access tokens and gives them the store's audience, as the
 [token's guide](../oidc-tokens/README.md#a-machines-token) shows. The
 store's rule for `ci-*` gives the client `write`. The build hook uploads

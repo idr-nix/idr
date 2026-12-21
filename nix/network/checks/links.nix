@@ -11,25 +11,21 @@ top: {lib, ...}: {
       port = n;
     };
     publicPort = n: port n // {sources = top.idr-lib.allNetworks;};
-    published = map (address: {
-      inherit address;
-      sources =
-        if lib.hasInfix ":" address
-        then ["::/0"]
-        else ["0.0.0.0/0"];
-      interface = "external";
-      proto = "tcp";
-      port = 10080;
-      targetPort = 9080;
-    }) ["10.88.0.1" "2001:db8:88::1"];
-    publishedUDP = sources: {
-      inherit sources;
-      proto = "udp";
-      address = "10.88.0.1";
-      interface = "external";
-      port = 10082;
-      targetPort = 9055;
-    };
+    published =
+      lib.mapAttrs (_: address: {
+        inherit address;
+        sources =
+          if lib.hasInfix ":" address
+          then ["::/0"]
+          else ["0.0.0.0/0"];
+        interface = "external";
+        proto = "tcp";
+        port = 10080;
+        targetPort = 9080;
+      }) {
+        web4 = "10.88.0.1";
+        web6 = "2001:db8:88::1";
+      };
     echo = lib.getExe guest.socat;
     udpProxy = {
       proto = "udp";
@@ -43,14 +39,13 @@ top: {lib, ...}: {
       };
       vrfConfig.Table = table;
     };
-    udpRoutes = translate:
-      map (port: {
-        inherit port;
-        proto = "udp";
-        destinations = ["10.88.0.2"];
-        interface = "external";
-        masquerade = translate || port == 9123;
-      }) [9053 9123];
+    udpRoute = port: {
+      inherit port;
+      proto = "udp";
+      destinations = ["10.88.0.2"];
+      interface = "external";
+      masquerade = true;
+    };
     resolvers = lib.genList (i: "192.0.2.${toString (i + 1)}") 16;
     invalid =
       (top.inputs.nixpkgs.lib.nixosSystem {
@@ -63,7 +58,14 @@ top: {lib, ...}: {
             idr.network.enable = true;
             system.services.worker = lib.mkMerge [
               (serve "missing" "invalid")
-              {idr.network.links.disabled.inbound = [(port 9080)];}
+              {idr.network.links.disabled.inbound.http = port 9080;}
+              {
+                idr.network.links.root.routes = top.idr-lib.uplinkRoutes {
+                  https = lib.mkIf true (port 443);
+                  http = lib.mkIf false (port 80);
+                };
+              }
+              {idr.network.links.root.routes.https.destinations = ["192.0.2.5"];}
             ];
             idr.network.providers.disabled.enabled = false;
             system.services.resolver = lib.mkMerge [
@@ -81,16 +83,15 @@ top: {lib, ...}: {
               a = {
                 dns.upstream = "b";
                 links.b = {
-                  routes = [
-                    (rule
-                      // {
-                        port = {
-                          from = 8000;
-                          to = 8010;
-                        };
-                      })
-                  ];
-                  publish = [(publicPort 8443)];
+                  routes.test =
+                    rule
+                    // {
+                      port = {
+                        from = 8000;
+                        to = 8010;
+                      };
+                    };
+                  publish.https = publicPort 8443;
                   proxies.wildcard = {
                     listen = "0.0.0.0:9080";
                     target = "127.0.0.1:9080";
@@ -105,28 +106,48 @@ top: {lib, ...}: {
                     listen = "127.0.0.1:443";
                   };
                 };
-                links.c.routes = [
-                  (rule
-                    // {
-                      port = {
-                        from = 8002;
-                        to = 8012;
-                      };
-                    })
-                ];
+                links.c.routes.test =
+                  rule
+                  // {
+                    port = {
+                      from = 8002;
+                      to = 8012;
+                    };
+                  };
               };
               b.dns.zones."example.test".upstream = "a";
-              c.links.root.publish = [(publicPort 1234)];
-              c.links.b.publish = [(publicPort 8443)];
-              c.links.disabled.routes = [{destinations = ["10.0.0.0/8"];}];
+              c.links.root.publish.test = publicPort 1234;
+              c.links.b.publish.https = publicPort 8443;
+              c.links.disabled.routes = {private = {destinations = ["10.0.0.0/8"];};};
             };
           }
         ];
       }).config;
     errors = map (a: a.message) (lib.filter (a: !a.assertion) invalid.assertions);
     rejects = fragment: lib.assertMsg (lib.any (lib.hasInfix fragment) errors) "Expected a network error containing ${fragment}";
+    acceptsPublication = fields: let
+      receiver =
+        (top.inputs.nixpkgs.lib.nixosSystem {
+          inherit (guest.stdenv.hostPlatform) system;
+          modules = [
+            top.self.modules.nixos.network
+            {idr.network.namespaces.receiver.links.root.publish.https = port 8443 // fields;}
+          ];
+        }).config.idr.network.namespaces.receiver;
+    in
+      (builtins.tryEval (builtins.deepSeq (top.idr-lib.enabledValues receiver.links.root.publish) true)).success;
   in {
-    checks.network-links = assert lib.all rejects ["Two network proxies share" "networking.enableIPv6" "filterForward" "join of worker" "Required links of worker" "required link from c to disabled" "Routes of equal" "Published addresses" "DNS forwarding in b" "Each network proxy" "15 forwarders for . in merged, got 16" "15 forwarders for large.test in merged, got 16"];
+    checks.network-links = assert let
+      routes = invalid.system.services.worker.idr.network.links.root.routes;
+    in
+      lib.attrNames routes == ["https"] && routes.https.masquerade && routes.https.destinations == ["192.0.2.5"];
+    assert lib.all rejects ["Two network proxies share" "networking.enableIPv6" "filterForward" "join of worker" "Required links of worker" "required link from c to disabled" "Routes of equal" "Published addresses" "DNS forwarding in b" "Each network proxy" "15 forwarders for . in merged, got 16" "15 forwarders for large.test in merged, got 16"];
+    assert lib.assertMsg (acceptsPublication {sources = top.idr-lib.allNetworks;}
+      && !lib.any acceptsPublication [
+        {}
+        {sources = [];}
+        {sources = [(lib.mkIf false "192.0.2.1")];}
+      ]) "A publication requires at least one source after evaluation.";
       pkgs.testers.runNixOSTest {
         name = "network-links";
         imports = with top.self.modules.nixosTest; [disk-storage kvm-clock];
@@ -156,47 +177,54 @@ top: {lib, ...}: {
               };
               worker.links.disabled = {
                 required = false;
-                inbound = [(port 9080)];
+                inbound.http = port 9080;
               };
               storage.links.worker = {
                 required = false;
                 names = ["proxy.test"];
-                inbound = [
-                  (port 9080 // {localAddresses = ["127.0.0.1" "2001:db8:99::3" "10.89.0.1"];})
-                  {
+                inbound = {
+                  http = port 9080 // {localAddresses = ["127.0.0.1" "2001:db8:99::3" "10.89.0.1"];};
+                  datagrams = {
                     proto = "udp";
                     port = 9060;
                     localAddresses = ["127.0.0.1"];
-                  }
-                ];
+                  };
+                };
               };
               worker.links.storage = {
                 names = ["assets.example.test"];
-                routes =
-                  udpRoutes true
-                  ++ [
-                    {destinations = ["10.45.0.0/16"];}
-                    {
-                      destinations = ["10.88.0.2" "2001:db8:88::2"];
-                      interface = "external";
-                      proto = "tcp";
-                      port = 9080;
-                      masquerade = true;
-                    }
-                  ];
+                routes = {
+                  dns = udpRoute 9053;
+                  ntp = udpRoute 9123;
+                  private.destinations = ["10.45.0.0/16"];
+                  web = {
+                    destinations = ["10.88.0.2" "2001:db8:88::2"];
+                    interface = "external";
+                    proto = "tcp";
+                    port = 9080;
+                    masquerade = true;
+                  };
+                };
                 publish =
                   published
-                  ++ [
-                    {
+                  // {
+                    stream = {
                       proto = "tcp";
                       address = "2001:db8:88::1";
                       sources = ["::/0"];
                       interface = "external";
                       port = 10081;
                       targetPort = 9056;
-                    }
-                    (publishedUDP ["10.88.0.2"])
-                  ];
+                    };
+                    datagrams = {
+                      proto = "udp";
+                      address = "10.88.0.1";
+                      sources = ["10.88.0.2"];
+                      interface = "external";
+                      port = 10082;
+                      targetPort = 9055;
+                    };
+                  };
                 proxies = {
                   v6 = {
                     listen = "[::1]:9998";
@@ -215,25 +243,25 @@ top: {lib, ...}: {
                   };
                 };
               };
-              worker.links.other.routes = [
-                {
+              worker.links.other.routes = {
+                https = {
                   destinations = ["10.45.0.0/16"];
                   proto = "tcp";
                   port = 443;
-                }
-                {
+                };
+                subnet = {
                   destinations = ["10.45.1.0/24"];
                   priority = 900;
-                }
-                {
+                };
+                high = {
                   destinations = ["10.45.0.0/16"];
                   proto = "tcp";
                   port = {
                     from = 65532;
                     to = 65535;
                   };
-                }
-              ];
+                };
+              };
               other.networkd = {
                 networks."20-virtual" = {
                   matchConfig.Name = "virtual";
@@ -347,12 +375,14 @@ top: {lib, ...}: {
             caller = serve "caller" "caller";
             mirror = {
               idr.network.join = "worker";
-              idr.network.links.root.publish = [
-                (publicPort 9056)
+              imports = [
+                {idr.network.links.root.publish.stream = publicPort 9056;}
                 {
-                  proto = "udp";
-                  sources = top.idr-lib.allNetworks;
-                  port = 9055;
+                  idr.network.links.root.publish.datagrams = {
+                    proto = "udp";
+                    sources = top.idr-lib.allNetworks;
+                    port = 9055;
+                  };
                 }
               ];
               process.argv = [echo "UDP4-RECVFROM:9055,fork" "EXEC:${guest.coreutils}/bin/cat"];
@@ -389,7 +419,7 @@ top: {lib, ...}: {
           };
           specialisation.renumber.configuration.idr.network.namespaces.worker.ipv4.address = "10.204.0.87";
           specialisation.incomplete.configuration = {
-            idr.network.namespaces.worker.links.storage.publish = lib.mkForce [];
+            idr.network.namespaces.worker.links.storage.publish = lib.mkForce {};
             idr.network.interfaces.missing.namespace = lib.mkForce "other";
             system.services.other.idr.network = {
               interfaces.missing.required = true;
@@ -400,17 +430,11 @@ top: {lib, ...}: {
             v6.listen = lib.mkForce "[::1]:9997";
             udp.listen = lib.mkForce "0.0.0.0:9054";
           };
-          specialisation.udpOnly.configuration.system.services.mirror.idr.network.links.root.publish = lib.mkForce [
-            {
-              proto = "udp";
-              sources = top.idr-lib.allNetworks;
-              port = 9055;
-            }
-          ];
+          specialisation.udpOnly.configuration.system.services.mirror.idr.network.links.root.publish.stream.enable = false;
           specialisation.restricted.configuration = {
             networking.hosts."192.0.2.77" = ["new-root.test"];
             idr.network.namespaces.caller.firewall.uplinkInput = ''iifname "client" ip saddr 10.88.0.1 udp dport 9123 accept'';
-            idr.network.namespaces.caller.links.storage.proxies = lib.mkForce {};
+            idr.network.namespaces.caller.links.storage.proxies.original.enable = false;
             idr.network.namespaces.caller.links.worker.proxies.moved = udpProxy;
             idr.network.namespaces.isolated.networkd.netdevs = lib.mkForce {};
             idr.network.namespaces.other.networkd.netdevs = lib.mkForce {
@@ -421,8 +445,13 @@ top: {lib, ...}: {
               };
             };
             idr.network.namespaces.worker.links.storage = {
-              publish = lib.mkForce [(lib.head published) (publishedUDP [])];
-              routes = lib.mkForce (udpRoutes false ++ [{destinations = ["10.45.0.0/16"];}]);
+              publish = {
+                web6.enable = false;
+                stream.enable = false;
+                datagrams.enable = false;
+              };
+              routes.dns.masquerade = lib.mkForce false;
+              routes.web.enable = false;
             };
             idr.network.interfaces.left.match.macAddress = lib.mkForce "52:54:00:12:06:01";
             idr.network.interfaces.right.match.macAddress = lib.mkForce "52:54:00:12:05:01";
@@ -432,27 +461,30 @@ top: {lib, ...}: {
               kind = "macvlan";
               parent = "eth4";
             };
-            idr.network.namespaces.caller.links.other.routes = [
-              {
+            idr.network.namespaces.caller.links.other.routes = {
+              virtual = {
                 destinations = ["fd12:1234::/64"];
                 interface = "virtual";
-              }
-            ];
-            system.services.mirror.idr.network.links.root.publish = lib.mkForce [];
+              };
+            };
+            system.services.mirror.idr.network.links.root.publish = lib.mkForce {};
             system.services.echo.systemd.service.enable = false;
-            idr.network.namespaces.storage.links.worker.inbound = lib.mkForce [];
+            idr.network.namespaces.storage.links.worker.inbound = {
+              http.enable = false;
+              datagrams.enable = false;
+            };
             idr.network.namespaces.spare = {};
             idr.network.namespaces.other.ipv6.address = "fd12:3456::87";
-            idr.network.namespaces.worker.links.other.routes = [
-              {
+            idr.network.namespaces.worker.links.other.routes = {
+              http = {
                 destinations = ["10.45.0.0/16"];
                 proto = "tcp";
                 port = 80;
-              }
-            ];
+              };
+            };
             idr.network.interfaces.data.name = "secondary";
             idr.network.interfaces.data.addresses = lib.mkForce ["10.89.0.2/24"];
-            system.services.worker.idr.network.links.storage.inbound = [(port 9080)];
+            system.services.worker.idr.network.links.storage.inbound.http = port 9080;
             # The new unit starts before the commit that hands off ingress.
             system.services.request = {
               idr.network = {
@@ -472,14 +504,14 @@ top: {lib, ...}: {
                   host = "proxy.test";
                   port = 9080;
                 };
-                links.storage.routes = [
-                  {
+                links.storage.routes = {
+                  web = {
                     proto = "tcp";
                     port = 9080;
                     destinations = ["10.88.0.2"];
                     masquerade = true;
-                  }
-                ];
+                  };
+                };
               };
               process.argv = [(lib.getExe guest.curl) "-fsS" "--max-time" "3" "http://10.88.0.2:9080/"];
               systemd.service.serviceConfig = {
@@ -734,6 +766,9 @@ top: {lib, ...}: {
               assert machine.succeed(request("caller", "10.88.0.1", 10080)).strip() == "worker"
               machine.succeed("/run/booted-system/specialisation/udpOnly/bin/switch-to-configuration test",
                               "idr-network status | jq -e '.observed.draining > 0'")
+              with subtest("disabling one imported publication preserves the other"):
+                  machine.fail("echo new | ip netns exec sender socat -T2 - TCP4:198.18.0.1:9056,connect-timeout=2 | grep -Fx new")
+                  assert machine.succeed("echo udp | ip netns exec sender socat -T2 - UDP4:198.18.0.1:9055,shut-none,readbytes=4").strip() == "udp"
               check_listeners(9997, 9054)
               caller_pid = machine.succeed("systemctl show caller -p MainPID --value")
               lookup_proxy = lookup("caller", "getent ahostsv4 datagrams.test")
@@ -773,7 +808,7 @@ top: {lib, ...}: {
               machine.succeed(nat_flow(9123))
               machine.succeed("touch /run/udp-moved")
               machine.wait_until_succeeds("test -e /run/udp-ok", timeout=12)
-              with subtest("removing the last allowed UDP source withdraws the listener and preserves outbound replies"):
+              with subtest("a withdrawn UDP listener can still receive replies on an allowed route"):
                   machine.fail("echo call | " + incoming + " | grep -Fx call")
                   machine.succeed("systemctl stop mirror",
                                   "systemd-run --unit=peer ip netns exec idr-caller ${echo} UDP4-RECVFROM:9123 EXEC:${guest.coreutils}/bin/cat")

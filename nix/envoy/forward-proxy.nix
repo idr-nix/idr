@@ -624,7 +624,7 @@ in {
     ];
 
     idr.network.dns.upstream = lib.mkDefault "physical";
-    idr.network.links.physical.routes = top.idr-lib.uplinkRoutes (
+    idr.network.links.physical.routes = top.idr-lib.uplinkRoutes (top.idr-lib.portRules (
       lib.optional (grants != []) {
         proto = "tcp";
         port = 443;
@@ -644,7 +644,7 @@ in {
         proto = "tcp";
         inherit port;
       }) (lib.unique (lib.concatMap (grant: grant.client.ports) grants))
-    );
+    ));
 
     idr.envoy = _: {
       # Both stay while the proxy is on: adding them later to the bootstrap

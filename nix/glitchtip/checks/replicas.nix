@@ -133,12 +133,10 @@ top: {lib, ...}: {
             idr.mesh.id = "eeeeeeeeeeee";
             idr.mesh.peers.${id} = {
               inherit psk;
-              inbound = [
-                {
-                  proto = "tcp";
-                  port = 8080;
-                }
-              ];
+              inbound.http = {
+                proto = "tcp";
+                port = 8080;
+              };
             };
             systemd.service.serviceConfig.DynamicUser = true;
             process.argv = [
@@ -164,12 +162,10 @@ top: {lib, ...}: {
             idr.mesh.id = "bbbbbbbbbbbb";
             idr.mesh.peers.${id} = {
               inherit psk;
-              inbound = [
-                {
-                  proto = "tcp";
-                  port = 9000;
-                }
-              ];
+              inbound.http = {
+                proto = "tcp";
+                port = 9000;
+              };
             };
             process.argv = [(lib.getExe pkgs.rustfs) "--address" "[::]:9000" "/var/lib/test-s3"];
             systemd.service = {
@@ -190,12 +186,10 @@ top: {lib, ...}: {
           system.services.ingress = autheliaFixture.ingress ([
               nodes.beta.system.services.errors.idr.envoy.gateways.public.module
               {
-                idr.mesh.peers.${id}.inbound = [
-                  {
-                    proto = "tcp";
-                    port = 443;
-                  }
-                ];
+                idr.mesh.peers.${id}.inbound.https = {
+                  proto = "tcp";
+                  port = 443;
+                };
               }
             ]
             ++ lib.optional oidc nodes.beta.system.services.auth.idr.envoy.gateways.public.module);

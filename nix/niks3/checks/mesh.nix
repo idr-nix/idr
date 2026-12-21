@@ -134,42 +134,34 @@ top: {lib, ...}: {
           config.system.services.cache.idr.envoy.gateways.public.module
           nodes.beta.system.services.auth.idr.envoy.gateways.public.module
           {
-            idr.mesh.peers.${cacheId}.inbound = [
-              {
-                proto = "tcp";
-                port = 443;
-              }
-            ];
+            idr.mesh.peers.${cacheId}.inbound.https = {
+              proto = "tcp";
+              port = 443;
+            };
             idr.mesh.peers.${publisherId} = {
               inherit psk;
-              inbound = [
-                {
-                  proto = "tcp";
-                  port = 443;
-                }
-              ];
+              inbound.https = {
+                proto = "tcp";
+                port = 443;
+              };
             };
           }
         ];
         system.services.objects = {
           imports = [top.self.modules.service.mesh];
-          idr.network.links.physical.publish = [
-            {
-              proto = "tcp";
-              sources = top.idr-lib.allNetworks;
-              port = storePort;
-            }
-          ];
+          idr.network.links.physical.publish.store = {
+            proto = "tcp";
+            sources = top.idr-lib.allNetworks;
+            port = storePort;
+          };
           idr.mesh = {
             id = storeId;
             peers.${cacheId} = {
               psk = meshFixture.secret "psk";
-              inbound = [
-                {
-                  proto = "tcp";
-                  port = storePort;
-                }
-              ];
+              inbound.s3 = {
+                proto = "tcp";
+                port = storePort;
+              };
             };
           };
           process.argv = [(lib.getExe pkgs.rustfs) "--address" "[::]:${toString storePort}" "/var/lib/niks3-test-s3"];

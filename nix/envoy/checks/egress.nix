@@ -124,13 +124,13 @@ top: {lib, ...}: {
       };
       internet = {
         dns.upstream = "physical";
-        links.physical.routes = top.idr-lib.uplinkRoutes [
-          {
+        links.physical.routes = top.idr-lib.uplinkRoutes {
+          https = {
             proto = "tcp";
             port = 443;
             destinations = [hosts.alpha.address];
-          }
-        ];
+          };
+        };
       };
       peer = id: {
         inherit id;
@@ -335,12 +335,10 @@ top: {lib, ...}: {
                 # takes it.
                 peers."999999999999" = {
                   psk = meshFixture.secret "psk";
-                  inbound = [
-                    {
-                      proto = "tcp";
-                      port = 80;
-                    }
-                  ];
+                  inbound.http = {
+                    proto = "tcp";
+                    port = 80;
+                  };
                 };
               };
               idr.network = internet;

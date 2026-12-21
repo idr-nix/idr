@@ -134,7 +134,7 @@ system.services.cache.idr.mesh.peers.${ingressId}.names = ["auth.example.com"];
 ```
 
 In the ingress role, add
-`idr.mesh.peers."<cache mesh id>".inbound = [{proto = "tcp"; port = 443;}];`
+`idr.mesh.peers."<cache mesh id>".inbound.https = {proto = "tcp"; port = 443;};`
 to `system.services.ingress`.
 
 The read proxy serves everyone who reaches the cache until a rule grants

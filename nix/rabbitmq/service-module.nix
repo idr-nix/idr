@@ -643,16 +643,22 @@ in {
       peers = lib.mkMerge (lib.mapAttrsToList (_: client: {
           ${client.meshId} = {
             inherit (client) psk;
-            inbound = clientPorts;
+            inbound = top.idr-lib.portRules clientPorts;
           };
         })
         cfg.clients
         # Gateways reach AMQP and the management plugin.
         ++ lib.mapAttrsToList (name: gateway: {
-          ${config.idr.envoy.gateways.${name}.id}.inbound = map (port: {
-            proto = "tcp";
-            inherit port;
-          }) (lib.optional gateway.amqp (lib.head amqpPorts) ++ lib.optional (gateway.management != []) managementPort);
+          ${config.idr.envoy.gateways.${name}.id}.inbound = {
+            amqp = lib.mkIf gateway.amqp {
+              proto = "tcp";
+              port = lib.head amqpPorts;
+            };
+            management = lib.mkIf (gateway.management != []) {
+              proto = "tcp";
+              port = managementPort;
+            };
+          };
         })
         cfg.gateways
         ++ [
@@ -660,19 +666,27 @@ in {
           # and the distribution of RabbitMQ's programs, which other members
           # answer when a command, such as list_queues, asks all of them.
           (lib.mkIf clustered {
-            ${mesh.id}.inbound =
-              map (port: {
+            ${mesh.id}.inbound = {
+              epmd = {
                 proto = "tcp";
-                inherit port;
-              }) [
-                4369
-                25672
-                replicationPorts
-                {
+                port = 4369;
+              };
+              distribution = {
+                proto = "tcp";
+                port = 25672;
+              };
+              replication = {
+                proto = "tcp";
+                port = replicationPorts;
+              };
+              cli = {
+                proto = "tcp";
+                port = {
                   from = 35672;
                   to = 35682;
-                }
-              ];
+                };
+              };
+            };
           })
         ]);
     };

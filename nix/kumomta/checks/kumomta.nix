@@ -126,23 +126,20 @@ top: {lib, ...}: {
               idr.mesh.id = gatewayId;
               idr.dataDirs.default.path = "/data/mail";
               idr.dataDirs.tsa.path = "/data/tsa";
-              idr.network.links.physical.publish = [
-                {
-                  proto = "tcp";
-                  sources = top.idr-lib.allNetworks;
-                  port = 25;
-                }
-              ];
-              idr.network.links.physical.routes = top.idr-lib.uplinkRoutes [
-                {
-                  proto = "tcp";
-                  port = 25;
-                }
-                {
+              idr.network.links.physical.publish.smtp = {
+                proto = "tcp";
+                sources = top.idr-lib.allNetworks;
+                port = 25;
+              };
+              idr.network.links.physical.routes = {
+                mta-sts.enable = false;
+                submission = {
                   proto = "tcp";
                   port = 587;
-                }
-              ];
+                  masquerade = true;
+                  destinations = top.idr-lib.allNetworks;
+                };
+              };
               idr.secrets = {
                 dkim = {
                   exec = "cat ${keys}/dkim.pem";
@@ -236,12 +233,10 @@ top: {lib, ...}: {
             billing = {
               imports = [top.self.modules.service.mesh mail.billing.module application];
               idr.mesh.id = billingId;
-              idr.mesh.peers.${gatewayId}.inbound = [
-                {
-                  proto = "tcp";
-                  port = 8080;
-                }
-              ];
+              idr.mesh.peers.${gatewayId}.inbound.http = {
+                proto = "tcp";
+                port = 8080;
+              };
               idr.mesh.units = ["events"];
               process.argv = ["${python}/bin/python3" "${./sink.py}" "--port" "2525" "--store" "/var/lib/billing/mail" "--cert" "${keys}/billing.pem" "--key" "${keys}/billing.key"];
               systemd.service.serviceConfig.StateDirectory = "billing";

@@ -46,15 +46,13 @@ top: {lib, ...}: {
               peers.${privateTurnId}.psk = meshFixture.secret "psk";
               peers.${meshTurnId} = {
                 psk = meshFixture.secret "psk";
-                inbound = [
-                  {
-                    proto = "udp";
-                    port = {
-                      from = 3480;
-                      to = 3481;
-                    };
-                  }
-                ];
+                inbound.relay = {
+                  proto = "udp";
+                  port = {
+                    from = 3480;
+                    to = 3481;
+                  };
+                };
               };
             };
             process.argv = [(lib.getExe' coturn "turnutils_peer") "-p" "3480"];

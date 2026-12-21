@@ -39,7 +39,7 @@ system.services.s3 = {config, ...}: {
   idr.mesh.id = "b2b2b2b2b2b2";
   idr.mesh.peers."10c100000001" = {
     psk = {sopsFile = ./loki-psk.enc.json; key = "psk";};
-    inbound = [{proto = "tcp"; inherit (config.idr.ceph-rgw) port;}];
+    inbound.rgw = {proto = "tcp"; inherit (config.idr.ceph-rgw) port;};
   };
 };
 ```

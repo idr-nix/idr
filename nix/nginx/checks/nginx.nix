@@ -66,12 +66,10 @@ top: {lib, ...}: {
               id = web;
               peers.${meshFixture.instances.alpha.id} = {
                 inherit psk;
-                inbound = [
-                  {
-                    proto = "tcp";
-                    port = 80;
-                  }
-                ];
+                inbound.http = {
+                  proto = "tcp";
+                  port = 80;
+                };
               };
             };
             idr.nginx.settings.http.server.site = {

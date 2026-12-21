@@ -42,12 +42,10 @@ in {
   config = lib.mkIf (cfg.ingress.gateways != []) {
     idr.mesh.peers = lib.listToAttrs (map (name:
       lib.nameValuePair config.idr.envoy.gateways.${name}.id {
-        inbound = [
-          {
-            proto = "tcp";
-            inherit port;
-          }
-        ];
+        inbound.grpc = {
+          proto = "tcp";
+          inherit port;
+        };
       })
     cfg.ingress.gateways);
     idr.envoy.gateways = lib.genAttrs cfg.ingress.gateways (name: {

@@ -49,32 +49,35 @@ top: {lib, ...}: {
           names = ["worker-*"];
           spiffeId = "spiffe://tunnel.test/farm/worker/";
         };
-        clientRules = [
-          {
+        clientRules = {
+          ci = {
+            priority = 10;
             cn = "ci-*";
             role = "trusted";
-          }
-          {
+          };
+          dev = {
+            priority = 20;
             cn = "dev-*";
             role = "write";
-          }
-          {
+          };
+          clients = {
+            priority = 30;
             cn = "spiffe://clients.test/*";
             role = "write";
-          }
-        ];
+          };
+        };
         cacheAccess = extra: {
           dns.upstream = "physical";
           links.physical.routes = top.idr-lib.uplinkRoutes (
             grpcFixture.cache.access
-            ++ [
-              {
+            // {
+              issuer = {
                 proto = "tcp";
                 port = 8443;
                 destinations = [hosts.alpha];
-              }
-            ]
-            ++ extra
+              };
+            }
+            // extra
           );
         };
         # A gateway of the farm, on alpha and on delta, each with clients of
@@ -113,18 +116,18 @@ top: {lib, ...}: {
         # A tunnelled builder of gamma.
         tunnelled = id: certificate: {config, ...}: {
           imports = [top.self.modules.service.nix-grpc-store];
-          idr.network = cacheAccess [
-            {
+          idr.network = cacheAccess {
+            balancer = {
               proto = "tcp";
               port = 9443;
               destinations = [hosts.alpha hosts.delta];
-            }
-            {
+            };
+            scheduler = {
               proto = "tcp";
               port = 50053;
               destinations = [hosts.alpha hosts.delta];
-            }
-          ];
+            };
+          };
           idr.mesh = {
             inherit id;
           };
@@ -185,7 +188,7 @@ top: {lib, ...}: {
           system.services.node = {config, ...}: {
             imports = [top.self.modules.service.nix-grpc-store];
             idr.secrets.node-ca = secret "public-test-node-ca-passphrase";
-            idr.network = cacheAccess [];
+            idr.network = cacheAccess {};
             idr.mesh = {
               id = nodeId;
               tls.caSecret = config.idr.secrets.node-ca;
@@ -230,7 +233,7 @@ top: {lib, ...}: {
             };
             named-builds = {
               imports = [top.self.modules.service.nix-daemon];
-              idr.network = cacheAccess [];
+              idr.network = cacheAccess {};
               idr.mesh = {
                 id = "eeeeeeeeeeee";
               };

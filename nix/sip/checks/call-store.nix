@@ -21,12 +21,10 @@ top: {lib, ...}: {
             # workload access to the SIP databases.
             idr.mesh.peers.${otherId} = {
               psk = key;
-              inbound = [
-                {
-                  proto = "tcp";
-                  port = 6381;
-                }
-              ];
+              inbound.valkey = {
+                proto = "tcp";
+                port = 6381;
+              };
             };
           };
         };

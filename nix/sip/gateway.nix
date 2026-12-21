@@ -462,41 +462,24 @@ top: {
       then transport != "wss" && offers transport
       else lib.elem transport client.transports) (lib.attrValues clients);
   # Kamailio checks automatic sources at runtime, after DNS or registration.
-  publicPorts = lib.concatMap ({
-    transport,
-    proto,
-    port,
-  }: let
+  signallingPorts = lib.concatMapAttrs (transport: port: let
     parties = partiesOver transport;
   in
-    lib.optional (port != null && parties != []) {
-      inherit proto port;
-      sources =
-        if lib.any (party: party.sources == "auto") parties
-        then top.idr-lib.allNetworks
-        else lib.unique (lib.concatMap (party: party.sources) parties);
-    }) [
-    {
-      transport = "udp";
-      proto = "udp";
-      port = cfg.udp.port;
-    }
-    {
-      transport = "tcp";
-      proto = "tcp";
-      port = cfg.tcp.port;
-    }
-    {
-      transport = "tls";
-      proto = "tcp";
-      port = tlsPort;
-    }
-    {
-      transport = "wss";
-      proto = "tcp";
-      port = wssPort;
-    }
-  ];
+    lib.optionalAttrs (port != null && parties != []) {
+      "sip-${transport}" = {
+        inherit port;
+        proto =
+          if transport == "udp"
+          then "udp"
+          else "tcp";
+        sources =
+          if lib.any (party: party.sources == "auto") parties
+          then top.idr-lib.allNetworks
+          else lib.unique (lib.concatMap (party: party.sources) parties);
+      };
+    })
+  data.listeners;
+  publicPorts = lib.attrValues signallingPorts;
   mediaRule = {
     proto = "udp";
     port = cfg.mediaPorts;
@@ -1606,13 +1589,12 @@ in {
         (lib.mkIf (cfg.replicas.psk != null) {
           ${config.idr.mesh.id} = {
             inherit (cfg.replicas) psk;
-            inbound = signalling;
+            inbound = top.idr-lib.portRules signalling;
           };
         })
         # The applications' modules give their keys.
         (lib.genAttrs appIds (_: {
-          inbound =
-            signalling ++ [mediaRule];
+          inbound = top.idr-lib.portRules (signalling ++ [mediaRule]);
         }))
       ];
       units = ["rtpengine" "valkey" "recording"];
@@ -1622,7 +1604,10 @@ in {
       # Both Kamailio and rtpengine bind the workload's mesh address.
       restartOnAddressChange = lib.mkDefault true;
       restartUnitsOnAddressChange = ["rtpengine"];
-      links.physical.publish = lib.optionals (!private) (publicPorts ++ [(mediaRule // {sources = top.idr-lib.allNetworks;})]);
+      links.physical.publish = lib.optionalAttrs (!private) (signallingPorts
+        // {
+          sip-media = mediaRule // {sources = top.idr-lib.allNetworks;};
+        });
       nftables.tables.sip_private = lib.mkIf private {
         family = "inet";
         content =
@@ -1643,7 +1628,7 @@ in {
       # Media goes to any address and port that a party offers, and the gateway
       # reaches trunks and resolves their names.
       dns.upstream = lib.mkIf (!private) "physical";
-      links.physical.routes = lib.mkIf (!private) (top.idr-lib.uplinkRoutes (
+      links.physical.routes = lib.mkIf (!private) (top.idr-lib.uplinkRoutes (top.idr-lib.portRules (
         [
           {
             proto = "udp";
@@ -1668,7 +1653,7 @@ in {
         }
         ++ map trunkDestination (lib.filter (trunk: trunk.transport != "udp") (lib.attrValues trunks))
         ++ clientDestinations
-      ));
+      )));
     };
 
     # Written with the status.

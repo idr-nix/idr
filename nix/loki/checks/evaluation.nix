@@ -461,7 +461,7 @@ top: {lib, ...}: {
         }
         entries;
       assert (settings fleet).limits_config.reject_old_samples_max_age == "${toString (8 * 86400 + 1800)}s";
-      assert lib.unique (service fleet).idr.mesh.peers.${collectorId}.inbound
+      assert lib.unique (service fleet).idr.mesh.peers.${collectorId}.activeInbound
       == [
         {
           proto = "tcp";
@@ -478,7 +478,7 @@ top: {lib, ...}: {
       assert lib.attrNames (service replicas).idr.mesh.peers == [lokiId];
       assert (service replicas).idr.mesh.peers.${lokiId}.psk == (service replicas).idr.loki.replicas.psk;
       assert lib.elem (service replicas).idr.loki.replicas.psk (service replicas).idr.secrets-used;
-      assert (service replicas).idr.mesh.peers.${lokiId}.inbound
+      assert (service replicas).idr.mesh.peers.${lokiId}.activeInbound
       == [
         {
           proto = "tcp";
@@ -492,7 +492,7 @@ top: {lib, ...}: {
       assert (settings replicaPorts).memberlist.join_members == ["dns+${lokiId}.mesh:7947"];
       assert (settings replicaPorts).memberlist.advertise_port == 7947;
       assert (settings replicaPorts).frontend_worker.frontend_address == "[::1]:9195";
-      assert (service replicaPorts).idr.mesh.peers.${lokiId}.inbound
+      assert (service replicaPorts).idr.mesh.peers.${lokiId}.activeInbound
       == [
         {
           proto = "tcp";
@@ -523,7 +523,7 @@ top: {lib, ...}: {
       # tenant, takes only the pushes and is ready while Loki is.
       assert failed gated == [];
       assert lib.attrNames (service gated).idr.mesh.peers == [gatewayId] && (service gated).idr.mesh.peers.${gatewayId}.link;
-      assert (service gated).idr.mesh.peers.${gatewayId}.inbound
+      assert (service gated).idr.mesh.peers.${gatewayId}.activeInbound
       == [
         {
           proto = "tcp";
@@ -533,7 +533,7 @@ top: {lib, ...}: {
       assert (service gated).idr.loki.collectors.${collectorId}.ports == [];
       assert (gateway gated).idr.mesh.id == gatewayId && (gateway gated).idr.mesh.peers.${lokiId}.link;
       assert (gateway gated).idr.mesh.peers.${collectorId}.psk.source.exec == "printf synthetic-psk";
-      assert lib.sort lib.lessThan (map (entry: entry.port) (gateway gated).idr.mesh.peers.${collectorId}.inbound) == [3100 3102];
+      assert lib.sort lib.lessThan (map (entry: entry.port) (gateway gated).idr.mesh.peers.${collectorId}.activeInbound) == [3100 3102];
       assert (gateway gated).idr.mesh.healthChecks.backend.http
       == {
         host = "${lokiId}.mesh";
@@ -604,7 +604,7 @@ top: {lib, ...}: {
       assert refuses unpatched "needs a Loki package with AAAA discovery";
       assert (service alerting).idr.mesh.peers.${alertmanagerId}.psk.source.exec == "printf synthetic-psk";
       assert lib.attrNames alerting.system.services.alerts.idr.mesh.peers == [lokiId];
-      assert alerting.system.services.alerts.idr.mesh.peers.${lokiId}.inbound
+      assert alerting.system.services.alerts.idr.mesh.peers.${lokiId}.activeInbound
       == [
         {
           proto = "tcp";

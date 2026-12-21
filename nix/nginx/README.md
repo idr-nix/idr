@@ -142,7 +142,7 @@ top: {config, ...}: {
       config.system.services.application.idr.nginx.gateways.frontend.module
     ];
     idr.mesh.id = "bbbbbbbbbbbb";
-    idr.mesh.peers."aaaaaaaaaaaa".inbound = [{proto = "tcp"; port = 8080;}];
+    idr.mesh.peers."aaaaaaaaaaaa".inbound.http = {proto = "tcp"; port = 8080;};
     idr.nginx.settings.http.server.website = {
       listen = "[::]:8080";
       server_name = "example.com";
