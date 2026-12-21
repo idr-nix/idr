@@ -415,9 +415,10 @@ and signing-key endpoints.
 ### Records
 
 The gateway stores call detail records in `cdrs/`, packet captures in
-`captures/`, and audio recordings in `recordings/`, all under
-`/var/lib/idr-sip-<unit>/`. For the `gateway` service in this example, that
-directory is `/var/lib/idr-sip-gateway/`.
+`captures/`, and finished audio in `recordings/ready/` under
+`/var/lib/idr-sip/<unit>/`. Use a filesystem with POSIX ACLs. With
+[Impermanence](../preset/README.md#persistent-data), preserve this directory
+to keep local records across reboots.
 
 This example uploads completed call detail records to the `voice-records`
 S3 bucket with an access key, and audio recordings to the same bucket with
@@ -466,15 +467,16 @@ top: {...}: {
 | `cdrs.enable` | Write a call detail record when a forwarded call ends, including calls that go unanswered. Each record is one line of JSON. Calls the gateway rejects before forwarding have no record. Disabled by default. |
 | `captures.enable`, `captures.media` | Set `captures.enable = true` to write SIP messages to pcap files. Messages are readable even when the connection uses TLS or WSS. Set `captures.media = true` to also capture media packets in separate files. Both options default to `false`. SIP captures can contain credentials and bearer tokens, so restrict access to the files and their upload's remote. |
 | `cdrs.rotation`, `captures.rotation` | Set how often the gateway starts a new CDR file or packet capture file, respectively. Each interval defaults to `3600` seconds (one hour). |
-| `recordings.fileName` | Path template for audio recordings, relative to `recordings/` and without the file extension. Defaults to `%Y-%m-%d/%H%M%S-%{party}-%c-%t`. |
+| `recordings.fileName` | Path template for audio recordings, relative to `recordings/ready/` and without the file extension. Defaults to `%Y-%m-%d/%H%M%S-%{party}-%c-%t`. |
 | `recordings.format` | Audio file format. Defaults to `"wav"`. Set to `"mp3"` for MP3 recordings. |
 | `cdrs.upload`, `captures.upload`, `recordings.upload` | Upload completed files of this kind through an [rclone remote](https://rclone.org/docs/): `remote` takes the backend's `type` and its options, where an option that is a secret, such as `secret_access_key`, takes a [secret](../secrets/README.md#secrets-in-module-options); `path` is the destination in the remote, such as a bucket. |
 | `cdrs.s3`, `captures.s3`, `recordings.s3` | The short form for S3: upload completed files of this kind to an existing S3 bucket. Set `endpoint`, `bucket`, `accessKeyId` (a string), and `secretAccessKey` (a [secret reference or source](../secrets/README.md#secrets-in-module-options)). `region` defaults to `"us-east-1"` and `prefix` to `""`. The example above stores CDR files under `cdrs/gateway-1/gateway/` in the `voice-records` bucket. |
 
-Uploads require IDR’s systemd NixOS module and use the host’s network.
-Every 30 seconds, the uploader checks for completed files. CDR and capture
-files become eligible one rotation interval plus 15 seconds after their last
-change. Finalized audio recordings are eligible on the next run.
+Each configured uploader runs as a separate user on the host’s network.
+It receives only the directory and credentials for its kind of record.
+Every 30 seconds, it checks for completed files. CDR and capture files
+become eligible one rotation interval plus 15 seconds after their last
+change. Finished audio recordings are eligible on the next run.
 
 After a successful upload, the gateway removes the local file. Failed uploads
 are retried while the file remains on disk, even if collection has been

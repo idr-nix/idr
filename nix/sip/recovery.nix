@@ -149,7 +149,6 @@ in {
         units = ["${unit}-switch"] ++ lib.optional (gateway.captures.enable && gateway.captures.media) "${unit}-capture";
       };
     };
-    idr.secrets.sip-recovery-key = recovery.key;
     systemd.services.valkey = {
       description = "Connection to the shared SIP call store";
       serviceConfig = {

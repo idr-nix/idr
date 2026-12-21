@@ -90,7 +90,11 @@ top: {lib, ...}: {
         };
         # The gateway, with records that go to S3 every ten seconds: CDRs and
         # captures by the short form, recordings through rclone's own options.
-        beta = {nodes, ...}: {
+        beta = {
+          nodes,
+          config,
+          ...
+        }: {
           # The gateway resolves no names of the internet.
           idr.network.dns.nameservers = ["192.168.1.1"];
           system.services.gateway = {
@@ -99,6 +103,7 @@ top: {lib, ...}: {
               nodes.alpha.system.services.voice.idr.sip.gateways.main.module
             ];
             idr.mesh.id = gatewayId;
+            idr.secrets.sip-upload.exec = "printf %s records-secret";
             idr.sip.gateway = {
               cdrs = {
                 enable = true;
@@ -120,13 +125,24 @@ top: {lib, ...}: {
                     provider = "Other";
                     endpoint = "http://192.168.1.1:9000";
                     access_key_id = "records";
-                    secret_access_key.exec = "printf %s records-secret";
+                    secret_access_key = config.system.services.gateway.idr.secrets.sip-upload;
                     no_check_bucket = true;
                   };
                 };
               };
             };
             systemd.service.wantedBy = lib.mkOverride 900 [];
+            # Run the checks with each uploader's UID, groups and mounts.
+            systemd.services = lib.mapAttrs' (kind: denied:
+              lib.nameValuePair "upload-${kind}" {
+                serviceConfig.ExecStartPre =
+                  map (dir: "${pkgsLinux.coreutils}/bin/test ! -x ${dir}")
+                  (["/run/idr-sip-gateway" "/var/lib/idr-sip-gateway"] ++ map (dir: "/var/lib/idr-sip/gateway/${dir}") denied);
+              }) {
+              cdrs = ["captures" "recordings/ready"];
+              captures = ["cdrs" "recordings/ready"];
+              recordings = ["cdrs" "captures" "recordings/.partial"];
+            };
           };
           # A changed setting of Kamailio, which a new generation takes.
           specialisation.changed.configuration.system.services.gateway.idr.sip.gateway.protection.banTime = 7200;
@@ -138,6 +154,7 @@ top: {lib, ...}: {
         import json
         import re
         metrics = "/run/idr-sip-gateway/metrics.prom"
+        records = "/var/lib/idr-sip/gateway"
 
         def app(line):
             return alpha.succeed(inside(f"sh -c \"echo '{line}' | nc -u -w1 127.0.0.1 5600\"", "voice"))
@@ -189,6 +206,14 @@ top: {lib, ...}: {
         beta.wait_until_succeeds("test $(${lib.getExe' top.self.packages.${pkgsLinux.stdenv.hostPlatform.system}.kamailio "kamcmd"} -s unix:/run/idr-sip-gateway/kamailio.ctl rtpengine.ping all | grep -c success) -gt 0", timeout=60)
         alpha.wait_for_open_port(9000)
         alpha.succeed(f"{s3} mb s3://records")
+
+        with subtest("the gateway, recorders and uploaders use distinct dynamic users"):
+            beta.succeed("test ! -e /run/idr-sip-gateway/secrets/sip-upload")
+            units = ["gateway", "gateway-capture", "gateway-recording", "gateway-upload-cdrs", "gateway-upload-captures", "gateway-upload-recordings"]
+            services = " ".join(f"{unit}.service" for unit in units)
+            users = beta.succeed(f"systemctl show -p User --value {services}").split()
+            assert len(set(users)) == len(units), users
+            assert beta.succeed(f"systemctl show -p DynamicUser --value {services}").split() == ["yes"] * len(units)
 
         with subtest("calls through a trunk that records them, in both directions"):
             talk(lambda: app("/dial sip:+4930555@carrier.test"), lambda: app("/hangup"))
@@ -272,7 +297,7 @@ top: {lib, ...}: {
 
         with subtest("each call has exactly one CDR in S3"):
             # Once the gateway has uploaded all of them.
-            beta.wait_until_succeeds("test $(find /var/lib/idr-sip-gateway/cdrs -type f -size +0c | wc -l) -eq 0", timeout=120)
+            beta.wait_until_succeeds(f"test $(find {records}/cdrs -type f -size +0c | wc -l) -eq 0", timeout=120)
             found = cdrs()
             assert sorted(record["callId"] for record in found) == sorted(ids.values()), (found, ids)
             for number in numbers:
@@ -312,21 +337,28 @@ top: {lib, ...}: {
                         frequency = int(alpha.succeed(f"sox {wav} -n remix {channel} stat 2>&1 | awk '/Rough/ {{print $3}}'").strip())
                         assert abs(frequency - tone) < tone * 0.1, (wav, channel, frequency)
             # What went to S3 left the gateway.
-            beta.wait_until_succeeds("test $(find /var/lib/idr-sip-gateway/recordings -name '*.wav' | wc -l) -eq 0", timeout=60)
+            beta.wait_until_succeeds(f"test $(find {records}/recordings -name '*.wav' | wc -l) -eq 0", timeout=60)
+
+        with subtest("the recorder recovers audio left by a different UID"):
+            partial = f"{records}/recordings/.partial/inbound"
+            beta.succeed(f"sox -n -r 8000 -c 2 {partial}/recovered.wav synth 1 sine 1000")
+            beta.succeed(f"chgrp --reference={partial} {partial}/recovered.wav && chown -R 65534 {partial}")
+            beta.succeed("systemctl restart gateway-recording.service && systemctl start gateway-upload-recordings.service")
+            alpha.wait_until_succeeds(f"{s3} ls s3://records/recordings/beta/gateway/inbound/recovered.wav | grep -q recovered.wav", timeout=60)
 
         with subtest("the gateway keeps room on its filesystem: its oldest records go, unfinished recordings stay"):
             # Records that S3 does not take, as while it is down.
             alpha.succeed("systemctl stop s3.service")
-            old = ["/var/lib/idr-sip-gateway/cdrs/old.jsonl", "/var/lib/idr-sip-gateway/recordings/old-mix.wav"]
-            unfinished = "/var/lib/idr-sip-gateway/recordings/.partial/unfinished-mix.wav"
+            old = [f"{records}/cdrs/old.jsonl", f"{records}/recordings/ready/old-mix.wav"]
+            unfinished = f"{records}/recordings/.partial/unfinished-mix.wav"
             for name in [*old, unfinished]:
                 beta.succeed(f"head -c 4096 /dev/urandom > {name} && touch -d '2 hours ago' {name}")
             # Less than the 10% that the gateway keeps free.
-            size, available = map(int, beta.succeed("df --output=size,avail --block-size=1 /var/lib/private | tail -1").split())
+            size, available = map(int, beta.succeed(f"df --output=size,avail --block-size=1 {records} | tail -1").split())
             beta.succeed(f"fallocate -l {available - size // 20} /var/lib/filler")
             beta.wait_until_succeeds(" && ".join(f"test ! -e {name}" for name in old), timeout=60)
             beta.succeed(f"test -e {unfinished}")
-            beta.succeed("journalctl -u gateway.service | grep -q 'less than 10% free: /var/lib/idr-sip-gateway/cdrs/old.jsonl goes'")
+            beta.succeed(f"journalctl -u gateway.service | grep -q 'less than 10% free: {records}/cdrs/old.jsonl goes'")
             beta.wait_until_succeeds(f"grep -q '^idr_sip_records_deleted_total{{gateway=\"gateway\"}} [1-9]' {metrics}", timeout=15)
             beta.succeed("rm /var/lib/filler")
       '';

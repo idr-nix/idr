@@ -4,6 +4,7 @@
 -- calls' media.
 module IDR.Sip.Records
   ( upload,
+    record,
     finished,
     recover,
     capture,
@@ -22,20 +23,16 @@ import Foreign.C.String (CString, withCString)
 import Foreign.C.Types (CInt (..), CUInt (..))
 import IDR.Common.File (removeIfExists)
 import IDR.Common.Log (logLine, trySync)
-import IDR.Common.Process (filterBytes)
+import IDR.Common.Process (filterBytes, limitDescriptors)
 import System.Directory (createDirectoryIfMissing, doesPathExist, getCurrentDirectory, listDirectory, removeDirectory, renameFile)
 import System.Environment (getEnv, getEnvironment, setEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (dropExtension, joinPath, makeRelative, splitDirectories, takeDirectory, takeExtension, takeFileName, (<.>), (</>))
-import System.Posix.Files (fileSize, getSymbolicLinkStatus, isDirectory, isRegularFile, modificationTimeHiRes)
+import System.Posix.Files (fileGroup, fileSize, getFileStatus, getSymbolicLinkStatus, isDirectory, isRegularFile, modificationTimeHiRes, setFileMode, setOwnerAndGroup)
 import System.Posix.Process (executeFile)
+import System.Posix.Resource (Resource (ResourceOpenFiles), getResourceLimit, setResourceLimit)
 import System.Posix.Unistd (getSystemID, nodeName)
 import System.Process (CreateProcess (env), proc, readCreateProcessWithExitCode)
-
--- Directories below a kind's directory that hold no finished files: the
--- recording daemon's .partial and recordings that are .unrepaired.
-unfinished :: [FilePath]
-unfinished = [".partial", ".unrepaired"]
 
 data Entry = Entry {path :: FilePath, file :: Bool, size :: Integer, modified :: Double}
 
@@ -52,20 +49,11 @@ below directory = do
         | isDirectory status -> (Entry entry False 0 0 :) <$> below entry
         | otherwise -> pure [Entry entry (isRegularFile status) (fromIntegral (fileSize status)) (realToFrac (modificationTimeHiRes status))]
 
--- Whether a path below the root is outside the root's unfinished directories.
-finishedPath :: FilePath -> FilePath -> Bool
-finishedPath root entry = take 1 (splitDirectories (makeRelative root entry)) `notElem` map pure unfinished
-
--- The files below a directory, none in its unfinished directories.
-files :: FilePath -> IO [Entry]
-files directory = filter (\entry -> file entry && finishedPath directory (path entry)) <$> below directory
-
--- Removes the empty directories below a root, deepest first, but the root and
--- its unfinished directories and below.
+-- Removes the empty directories below a root, deepest first.
 prune :: FilePath -> IO ()
 prune root = do
   entries <- below root
-  let directories = sortOn (Down . length) [path entry | entry <- entries, not (file entry), finishedPath root (path entry)]
+  let directories = sortOn (Down . length) [path entry | entry <- entries, not (file entry)]
   directories' <- filterM (fmap (either (const False) isDirectory) . trySync . getSymbolicLinkStatus) directories
   -- Only an empty one goes.
   forM_ directories' (void . trySync . removeDirectory)
@@ -92,13 +80,13 @@ instance FromJSON Upload where
 -- in the remote `records`, which the unit's environment configures; and
 -- credentials, the rclone variables whose values the uploader reads from the
 -- files of the same names in $CREDENTIALS_DIRECTORY. Files go to
--- <path>/<host name>/<unit>/<path in directory>, unique to this gateway. Those
--- of the recording daemon in .partial wait until it has finished them.
+-- <path>/<host name>/<unit>/<path in directory>, unique to this gateway.
 upload :: FilePath -> IO ()
 upload settings = do
+  limitDescriptors
   to <- eitherDecodeFileStrict' settings >>= either fail pure
   time <- realToFrac <$> getPOSIXTime
-  complete <- filter (\entry -> time - modified entry >= minAge to) <$> files (directory to)
+  complete <- filter (\entry -> file entry && time - modified entry >= minAge to) <$> below (directory to)
   let dropped entry = size entry == 0 || any (`isSuffixOf` path entry) (drop' to)
   forM_ (filter dropped complete) (removeIfExists . path)
   let kept = filter (not . dropped) complete
@@ -176,12 +164,30 @@ atCwd = -100
 noReplace :: CUInt
 noReplace = 1
 
--- The recording daemon's notice of a finished recording, a file in the
--- directory's .partial, which goes to the same path in the directory.
+-- The next invocation may have a different UID. rtpengine creates its
+-- subdirectories with mode 0700 and changing that mode clears setgid.
+record :: FilePath -> FilePath -> FilePath -> IO ()
+record root daemon config = do
+  -- Recovery limits descriptors for ffmpeg. The daemon needs one per stream.
+  limits <- getResourceLimit ResourceOpenFiles
+  recover root
+  setResourceLimit ResourceOpenFiles limits
+  group <- fileGroup <$> getFileStatus root
+  executeFile daemon False ["--config-file=" ++ config, "--output-chgrp=" ++ show group] Nothing
+
+-- A rename preserves the source group and mode. Give the uploader read
+-- access before the finished file appears in its directory.
 finished :: FilePath -> FilePath -> IO ()
 finished to recording = do
   present <- doesPathExist recording
-  when present $ target to (to </> ".partial") recording >>= mapM_ (move recording)
+  let ready = to </> "ready"
+  when present $ do
+    destination <- target ready (to </> ".partial") recording
+    forM_ destination $ \name -> do
+      group <- fileGroup <$> getFileStatus ready
+      setOwnerAndGroup recording (-1) group
+      setFileMode recording 0o640
+      move recording name
 
 -- A recording that the daemon did not finish, with the lengths in its header
 -- as the file has them, in place; false when the file holds no audio that
@@ -204,12 +210,15 @@ repair recording = do
 -- uploaded. The calls go on in new recordings.
 recover :: FilePath -> IO ()
 recover to = do
+  limitDescriptors
   let partial = to </> ".partial"
   createDirectoryIfMissing True partial
   left <- filter file <$> below partial
   forM_ left $ \entry -> do
     audio <- repair (path entry)
-    target (if audio then to else to </> ".unrepaired") partial (path entry) >>= mapM_ (move (path entry))
+    if audio
+      then finished to (path entry)
+      else target (to </> ".unrepaired") partial (path entry) >>= mapM_ (move (path entry))
   prune partial
 
 -- Captures the media on a range of ports in files of the directory that

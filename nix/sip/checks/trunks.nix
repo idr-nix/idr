@@ -605,14 +605,15 @@ top: {lib, ...}: {
           # A complete record, older than its kind's wait for an upload, which
           # takes more of the gateway's small filesystem than the limit of the
           # deployment below allows.
-          beta.succeed("install -d /var/lib/idr-sip-gateway/cdrs && dd if=/dev/zero of=/var/lib/idr-sip-gateway/cdrs/old.jsonl bs=1M count=1 status=none && touch -d '1 day ago' /var/lib/idr-sip-gateway/cdrs/old.jsonl && chown -R $(stat -c %u:%g /var/lib/idr-sip-gateway/) /var/lib/idr-sip-gateway/cdrs")
+          cdr = "/var/lib/idr-sip/gateway/cdrs/old.jsonl"
+          beta.succeed(f"dd if=/dev/zero of={cdr} bs=1M count=1 status=none && touch -d '1 day ago' {cdr}")
           # It hears no signal but the last one.
           beta.succeed(f"kill -STOP {old['pid']}")
           beta.succeed("/run/booted-system/specialisation/limited/bin/switch-to-configuration test", timeout=180)
           beta.wait_until_succeeds("test $(journalctl -u gateway | grep -c 'did not stop and is ended') -gt 0", timeout=120)
           beta.wait_until_succeeds(f"jq -e '.content | length == 1' {generations}", timeout=30)
           beta.fail(f"kill -0 {old['pid']}")
-          beta.wait_until_fails("test -e /var/lib/idr-sip-gateway/cdrs/old.jsonl", timeout=60)
+          beta.wait_until_fails(f"test -e {cdr}", timeout=60)
           beta.wait_until_succeeds("grep -q '^idr_sip_records_deleted_total{gateway=\"gateway\"} [1-9]' /run/idr-sip-gateway/metrics.prom", timeout=30)
           beta.succeed("systemctl is-active gateway.service")
     '';
@@ -665,12 +666,11 @@ top: {lib, ...}: {
           # The gateway, which finds the carrier by DNS.
           beta = {nodes, ...}: {
             idr.network.dns.nameservers = ["192.168.1.1"];
-            # The gateway's state on a small filesystem of its own, of which one
-            # record is a share that counts.
-            virtualisation.fileSystems."/var/lib/private/idr-sip-gateway" = {
+            # One record takes a measurable share of this small filesystem.
+            virtualisation.fileSystems."/var/lib/idr-sip/gateway" = {
               device = "tmpfs";
               fsType = "tmpfs";
-              options = ["size=32m" "mode=0700"];
+              options = ["size=32m" "mode=0755"];
             };
             system.services.gateway = {
               imports = [

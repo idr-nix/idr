@@ -620,10 +620,10 @@ top: {
   # takes to count its failures, as each check takes up to tm's 8 seconds.
   checksExpire = (cfg.trunkChecks.failures + 2) * (cfg.trunkChecks.interval + 10);
 
-  # Records of calls: CDRs, captures and recordings, each in a directory in
-  # the gateway's state directory, and from there on the remote if it uploads
-  # them. Units other than the gateway's own write and read them as the gateway's
-  # user, with its state directory.
+  recordsRoot = "/var/lib/idr-sip/${unit}";
+  recordingWork = "/run/idr-sip/recordings";
+  uploadDirectory = "/run/idr-sip/upload";
+  captureMedia = cfg.captures.enable && cfg.captures.media;
 
   # Whether a part of a recording's name between slashes is never . or ..:
   # its placeholders that may yield dots, as the Call-ID and numbers do, share
@@ -708,7 +708,7 @@ top: {
   recordsPackage = pkgs.callPackage ./records {};
   records = program "idr-sip-records" recordsPackage [pkgs.rclone pkgs.tcpdump pkgs.ffmpeg-headless] [];
   # The recording daemon's command for each finished recording.
-  recorded = program "idr-sip-recorded" recordsPackage [] ["finished" cfg.recordings.directory];
+  recorded = program "idr-sip-recorded" recordsPackage [] ["finished" recordingWork];
   recordingConfig = pkgs.writeText "rtpengine-recording.conf" (lib.generators.toINI {} {
     rtpengine-recording =
       {
@@ -716,7 +716,8 @@ top: {
         spool-dir = recordingSpool;
         # Finished recordings move out of here, without the end of their
         # names here, which keeps them apart.
-        output-dir = "${cfg.recordings.directory}/.partial";
+        output-dir = "${recordingWork}/.partial";
+        output-chmod-dir = "0770";
         output-pattern = "${cfg.recordings.fileName}~%S%u";
         output-format = cfg.recordings.format;
         output-mixed = true;
@@ -783,17 +784,35 @@ top: {
   uploads = lib.filterAttrs (_: kind: kind.upload != null) kinds;
   remoteVariable = key: "RCLONE_CONFIG_RECORDS_${lib.toUpper key}";
   remoteSecrets = upload: lib.filterAttrs (_: top.idr-lib.isSecret) upload.remote;
-  # The units of records, as the gateway has them: the recording daemon, the
-  # media capture, and an uploader for each kind of records that goes to a
-  # remote, every 30 seconds with idr's systemd NixOS module, in the host's
-  # network, as the gateway's user.
+  # Each uploader has its own user and access to just one kind of records.
+  # The recorder needs one mount for atomic renames from .partial to ready.
+  # Only ready is shared with the uploader.
+  recordMounts =
+    lib.mapAttrs' (kind: entry:
+      lib.nameValuePair "sip-${unit}-${kind}" {
+        source = entry.directory;
+        create.enable = true;
+        units =
+          lib.optionalAttrs (kind == "captures" && captureMedia) {capture = {};}
+          // lib.optionalAttrs (kind == "recordings") {recording = {};}
+          // lib.optionalAttrs (uploads ? ${kind}) {"upload-${kind}".target = uploadDirectory;};
+      })
+    kinds
+    // {
+      "sip-${unit}-recording-work" = {
+        source = dirOf cfg.recordings.directory;
+        target = recordingWork;
+        create.enable = true;
+        units.recording = {};
+      };
+    };
   recordUnits = {options, ...}: {
     config = lib.mkMerge [
       {
         assertions = [
           {
-            assertion = uploads == {} || options ? systemd.timers;
-            message = "The uploads of idr.sip.gateway's cdrs, captures and recordings need idr's systemd NixOS module, for their timers.";
+            assertion = options ? idr.sharedMounts;
+            message = "idr.sip.gateway needs IDR's systemd NixOS module to share call records.";
           }
         ];
         idr.secrets-used = lib.concatMap (entry: lib.attrValues (remoteSecrets entry.upload)) (lib.attrValues uploads);
@@ -801,23 +820,21 @@ top: {
           {
             # rtpengine's recorded calls as audio files, from its spool, which
             # goes with it, and their media, which it sends over the
-            # workload's Unix sockets; as the gateway's user, whose records they
-            # are. It runs with rtpengine, also while no trunk or application
-            # records, as calls that are recorded may go on.
+            # workload's Unix sockets. It runs with rtpengine even when no new
+            # call needs recording, as recorded calls can still be in progress.
             recording = {
               description = "Call recording of the SIP gateway ${unit}";
               bindsTo = ["${unit}-rtpengine.service"];
               after = ["${unit}-rtpengine.service"];
               wantedBy = ["${unit}-rtpengine.service"];
               serviceConfig = {
-                User = unit;
-                StateDirectory = stateDirectory;
+                DynamicUser = true;
+                SystemCallFilter = config.idr.preset.systemCallFilter ++ ["@chown"];
                 # It reads rtpengine's spool as one of its group.
                 SupplementaryGroups = ["${unit}-rtpengine"];
                 # What a recording daemon that stopped left unfinished.
-                ExecStartPre = "${lib.getExe records} recover ${cfg.recordings.directory}";
-                ExecStopPost = "${lib.getExe records} recover ${cfg.recordings.directory}";
-                ExecStart = "${lib.getExe' cfg.packages.rtpengine "rtpengine-recording"} --config-file=${recordingConfig}";
+                ExecStopPost = "${lib.getExe records} recover ${recordingWork}";
+                ExecStart = "${lib.getExe records} record ${recordingWork} ${lib.getExe' cfg.packages.rtpengine "rtpengine-recording"} ${recordingConfig}";
                 RestrictAddressFamilies = ["AF_UNIX"];
                 # Each stream of a recorded call is a socket.
                 LimitNOFILE = 65536;
@@ -828,7 +845,7 @@ top: {
               };
             };
           }
-          // lib.optionalAttrs (cfg.captures.enable && cfg.captures.media) {
+          // lib.optionalAttrs captureMedia {
             # The calls' media on the workload's interfaces, outside the
             # workload as the switch is, which may capture.
             capture = {
@@ -839,8 +856,7 @@ top: {
               serviceConfig = {
                 ExecStart = "${lib.getExe records} capture ${cfg.captures.directory} ${toString cfg.captures.rotation} ${toString cfg.mediaPorts.from} ${toString cfg.mediaPorts.to}";
                 NetworkNamespacePath = "/run/idr-mesh-netns/${unit}/namespace";
-                User = unit;
-                StateDirectory = stateDirectory;
+                DynamicUser = true;
                 AmbientCapabilities = ["CAP_NET_RAW"];
                 RestrictAddressFamilies = ["AF_UNIX" "AF_NETLINK" "AF_PACKET" "AF_INET" "AF_INET6"];
                 Restart = "always";
@@ -853,7 +869,8 @@ top: {
             secrets = lib.mapAttrs' (key: lib.nameValuePair (remoteVariable key)) (remoteSecrets upload);
             targets = lib.unique (map (secret: secret.restartTarget) (lib.attrValues secrets));
             settings = pkgs.writeText "idr-sip-upload-${kind}.json" (builtins.toJSON {
-              inherit (entry) directory minAge drop;
+              directory = uploadDirectory;
+              inherit (entry) minAge drop;
               inherit unit;
               inherit (upload) path;
               credentials = lib.attrNames secrets;
@@ -873,19 +890,16 @@ top: {
                     else lib.replaceStrings ["%"] ["%%"] (toString value)
                   ))
                 (removeAttrs upload.remote (lib.attrNames (remoteSecrets upload)));
-              # As the gateway's user, which owns the files that it removes once
-              # they are uploaded; the gateway's other processes, Kamailio's too,
-              # could read the credentials of a running upload.
               serviceConfig = {
                 Type = "oneshot";
-                User = unit;
-                StateDirectory = stateDirectory;
+                DynamicUser = true;
                 LoadCredential = lib.mapAttrsToList (variable: secret: "${variable}:${secret.path}") secrets;
                 ExecStart = "${lib.getExe records} upload ${settings}";
               };
             })
           uploads;
       }
+      (lib.optionalAttrs (options ? idr.sharedMounts) {idr.sharedMounts = recordMounts;})
       (lib.optionalAttrs (options ? systemd.timers) {
         systemd.timers = lib.mapAttrs' (kind: _:
           lib.nameValuePair "upload-${kind}" {
@@ -901,13 +915,13 @@ top: {
     ];
   };
 
-  # Options of records, in the gateway's state directory, which a running
-  # Kamailio writes in, also after a change of the settings.
-  recordsDirectory = kind:
+  recordsDirectory = kind: let
+    path = kind + lib.optionalString (kind == "recordings") "/ready";
+  in
     mkOption {
       type = types.str;
-      default = "/var/lib/${stateDirectory}/${kind}";
-      defaultText = "/var/lib/idr-sip-<unit>/${kind}";
+      default = "${recordsRoot}/${path}";
+      defaultText = "/var/lib/idr-sip/<unit>/${path}";
       readOnly = true;
       description = "Directory of the ${kind}.";
     };
@@ -1049,8 +1063,18 @@ top: {
   # TLS profiles' secrets are used, not declared: which fields hold one
   # depends on their values.
   profileSecrets = tlsSecrets "client" clientProfiles // tlsSecrets "server" serverProfiles;
-  # The secrets that the gateway copies to its runtime directory, by file name.
-  staged = lib.filterAttrs (name: _: lib.hasPrefix "sip-" name) config.idr.secrets // profileSecrets;
+  # Only the gateway's own secrets belong in its runtime directory. Upload
+  # credentials can have any name, including one starting with "sip-".
+  gatewaySecrets =
+    lib.concatMapAttrs (_: app: app.secrets) apps
+    // lib.optionalAttrs (cfg.recovery != null) {sip-recovery-key = cfg.recovery.key;}
+    // lib.mapAttrs' (name: sopsFile:
+      lib.nameValuePair "sip-tls-${name}" {
+        inherit sopsFile;
+        key = "${name}_cert_pem";
+      })
+    cfg.tls.certificates;
+  staged = lib.getAttrs (lib.attrNames gatewaySecrets) config.idr.secrets // profileSecrets;
   references = lib.attrValues staged;
 
   # Alerts on the gateway's metrics. Each names the gateway's source: the
@@ -1306,7 +1330,7 @@ in {
       type = types.ints.between 0 99;
       default = 10;
       description = ''
-        Percent of the filesystem of the gateway's state directory that the gateway
+        Percent of the filesystem holding the call records that the gateway
         keeps free for its records, as while their remote does not take them or
         none is set: below it, the oldest complete CDR files, captures and
         recordings go, also those not uploaded, each with a line in the
@@ -1654,13 +1678,7 @@ in {
     };
     idr.telemetry.alerts.idr-sip.rules = lib.mapAttrsRecursive (_: lib.mkDefault) alerts;
 
-    # Each certificate and its key in one file, as on an Envoy ingress.
-    idr.secrets = lib.mapAttrs' (name: sopsFile:
-      lib.nameValuePair "sip-tls-${name}" {
-        inherit sopsFile;
-        key = "${name}_cert_pem";
-      })
-    cfg.tls.certificates;
+    idr.secrets = gatewaySecrets;
     idr.secrets-used = lib.attrValues profileSecrets;
 
     configData = {
@@ -1680,7 +1698,7 @@ in {
       # Every change reloads: the supervisor applies it to the running gateway.
       reloadIfChanged = true;
       restartTriggers = publicBindings ++ [config.configData."gateway.json".text config.configData."gateway.cfg".text config.configData.secrets.text (builtins.hashFile "sha256" ./kamailio.cfg)];
-      wants = targets ++ ["${unit}-switch.service"] ++ lib.optional (cfg.captures.enable && cfg.captures.media) "${unit}-capture.service";
+      wants = targets ++ ["${unit}-switch.service"] ++ lib.optional captureMedia "${unit}-capture.service";
       after = targets ++ ["${unit}-rtpengine.service"];
       unitConfig.ReloadPropagatedFrom = targets;
       # Lookups give up after a second for each resolver: Kamailio's workers

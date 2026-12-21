@@ -38,7 +38,7 @@ import IDR.Sip.Supervisor.Rpc
 import IDR.Sip.Valkey qualified as Valkey
 import System.Directory (doesPathExist, listDirectory, removeDirectory, removeFile)
 import System.DiskSpace (DiskUsage (..), getDiskUsage)
-import System.FilePath (makeRelative, splitDirectories, takeDirectory, takeFileName, (</>))
+import System.FilePath (takeDirectory, takeFileName, (</>))
 import System.Posix.Files (fileSize, getSymbolicLinkStatus, isDirectory, isRegularFile, modificationTimeHiRes)
 import Text.Read (readMaybe)
 
@@ -71,8 +71,7 @@ below directory' = do
         | isRegularFile status -> pure [(file, fromIntegral (fileSize status), realToFrac (modificationTimeHiRes status))]
       _ -> pure []
 
--- The complete files of the records, oldest first: unchanged for their
--- kind's minAge, but recordings that the daemon has not finished.
+-- The complete records, oldest first. The recorder publishes only finished files.
 recordFiles :: Records -> IO [Record]
 recordFiles of' = do
   time <- realToFrac <$> getPOSIXTime :: IO Double
@@ -81,12 +80,11 @@ recordFiles of' = do
     pure
       [ Record kind' file bytes' changed
       | (file, bytes', changed) <- listed,
-        take 1 (splitDirectories (makeRelative (kindDirectory kind') file)) `notElem` [[".partial"], [".unrepaired"]],
         time - changed >= fromIntegral (minAge kind')
       ]
   pure (sortOn modified (concat found))
 
--- Keeps keepFree percent of the state directory's filesystem free, as df
+-- Keeps keepFree percent of the records' filesystem free, as df
 -- counts it, without the blocks that only root may use: below it, the oldest
 -- complete records go, also those that the upload did not take yet, as while
 -- its remote is down or none is set. Only those that waited two minutes more
@@ -96,17 +94,16 @@ keepFree at' of' = do
   found <- recordFiles of'
   time <- realToFrac <$> getPOSIXTime :: IO Double
   let candidates = [record | record <- found, time - modified record >= fromIntegral (minAge (kind record)) + 120]
-  gone <-
-    if keepFree' <= 0 || null candidates
-      then pure 0
-      else do
-        usage <- trySync (getDiskUsage (state at'))
-        case usage of
-          Right space -> do
-            let used = diskTotal space - diskFree space
-                available = diskAvail space
-            snd <$> foldM remove ((used + available) * keepFree' `div` 100 - available, 0) candidates
-          Left _ -> pure 0
+  gone <- case candidates of
+    first : _ | keepFree' > 0 -> do
+      usage <- trySync (getDiskUsage (kindDirectory (kind first)))
+      case usage of
+        Right space -> do
+          let used = diskTotal space - diskFree space
+              available = diskAvail space
+          snd <$> foldM remove ((used + available) * keepFree' `div` 100 - available, 0) candidates
+        Left _ -> pure 0
+    _ -> pure 0
   now' <- seconds
   -- When records last went, in the state directory: the metric keeps it
   -- also through a restart before Prometheus saw it.

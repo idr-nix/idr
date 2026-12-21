@@ -4,23 +4,22 @@ module Main (main) where
 import Control.Exception (SomeException, fromException, handle, throwIO)
 import GHC.IO.Encoding (mkTextEncoding, setFileSystemEncoding, setForeignEncoding, setLocaleEncoding)
 import IDR.Common.Log (describe)
-import IDR.Common.Process (limitDescriptors)
-import IDR.Sip.Records (capture, finished, recover, upload)
+import IDR.Sip.Records (capture, finished, record, recover, upload)
 import System.Environment (getArgs)
 import System.Exit (ExitCode, die)
 import Text.Read (readMaybe)
 
 main :: IO ()
 main = reported $ do
-  limitDescriptors
   arguments <- getArgs
   case arguments of
     ["upload", settings] -> upload settings
+    ["record", directory, daemon, config] -> record directory daemon config
     "finished" : directory : file : _ -> finished directory file
     ["recover", directory] -> recover directory
     ["capture", directory, rotation, from, to]
       | Just every <- readMaybe rotation, Just first <- readMaybe from, Just last' <- readMaybe to -> capture directory every first last'
-    _ -> die "Usage: idr-sip-records upload SETTINGS | finished DIRECTORY FILE [ID] | recover DIRECTORY | capture DIRECTORY ROTATION FROM TO"
+    _ -> die "Usage: idr-sip-records upload SETTINGS | record DIRECTORY DAEMON CONFIG | finished DIRECTORY FILE [ID] | recover DIRECTORY | capture DIRECTORY ROTATION FROM TO"
 
 -- A failure as its own message, without the backtrace that GHC attaches.
 reported :: IO () -> IO ()

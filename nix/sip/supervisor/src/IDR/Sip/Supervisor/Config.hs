@@ -362,7 +362,7 @@ prepareSlot context slot previous = do
   -- The table of the tables' versions, which never changes.
   BS.writeFile (registrations' </> "version") "id(int,auto) table_name(str) table_version(int)\n1:location:9\n"
   callProcess "chmod" ["--recursive", "go-rwx", registrations']
-  -- Where it writes CDRs and captures, in the gateway's state directory.
+  -- Where it writes CDRs and captures.
   mapM_ (createDirectoryIfMissing True) (catMaybes [cdrsDirectory <$> cdrs gateway, captures gateway])
 
 -- Whether a process listens on a port of a slot's ten, over UDP or TCP.
