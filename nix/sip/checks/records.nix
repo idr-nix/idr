@@ -197,6 +197,8 @@ top: {lib, ...}: {
         with subtest("a call that a new Kamailio takes over and ends"):
             generations = "/run/idr-sip-gateway/generations.json"
             slot = beta.succeed(f"jq -r '.content[0].slot' {generations}").strip()
+            old_pid_file = f"/run/idr-sip-gateway/kamailio-{slot}/kamailio.pid"
+            old_pid = int(beta.succeed(f"cat {old_pid_file}"))
             def switch():
                 beta.succeed("/run/booted-system/specialisation/changed/bin/switch-to-configuration test", timeout=180)
                 beta.wait_until_succeeds(f"jq -e 'any(.content[]; .state == \"current\" and .slot != {slot})' {generations}", timeout=60)
@@ -288,6 +290,11 @@ top: {lib, ...}: {
                 assert record["status"] == 200 and record["endedBy"] == "public" and record["duration"] >= 3, record
             failed = by_called(found, "+4930556")[0]
             assert failed["status"] == 408 and failed["answer"] is None and failed["endedBy"] == "gateway" and failed["reason"] == "timeout", failed
+
+        with subtest("the retired Kamailio finishes CDR cleanup"):
+            beta.wait_until_succeeds(f"test ! -e /proc/{old_pid}", timeout=120)
+            # Kamailio removes its PID file only after all module destructors return.
+            beta.succeed(f"test ! -e {old_pid_file}")
 
         with subtest("the recordings in S3 have the provider in the first channel and the application in the second"):
             def recordings():

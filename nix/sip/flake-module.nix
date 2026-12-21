@@ -26,6 +26,10 @@ top: {lib, ...}: {
         the context whose drop flag it checks).
       - nix/sip/kamailio-topoh-ipv6.patch: topoh's per-socket mask encloses
         IPv6 hosts in brackets in Via, Contact and Record-Route headers.
+      - nix/sip/kamailio-file-out.patch: drop this when the parent no longer
+        closes the writer process's stream on shutdown (upstream 5f5b6847b).
+        With the multi-worker version, also replace the timer_interval
+        parameter in kamailio.cfg and check CDR rotation in sip-records.
       - nix/sip/rtpengine-restore.patch: calls restored from Redis keep the
         SRTP indexes of what they send (the commented-out out_srtp_index in
         daemon/redis.c), the SRTP keys of their DTLS handshakes instead of
