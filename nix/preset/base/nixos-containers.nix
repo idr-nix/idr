@@ -11,11 +11,15 @@ top: moduleArgs @ {
   localFiles = config.idr.secrets-local-files;
   inheritable = secret:
     !(lib.elem (toString secret.path) localFiles)
-    && ((secret.source.sopsFile or null) != null || lib.all inheritable (lib.attrValues (secret.source.secrets or {})));
+    && lib.all inheritable (top.idr-lib.secretInputs (secret.source or {}));
   inheritedSecrets = lib.filterAttrs (_: inheritable) config.idr.secrets;
   containers = lib.filterAttrs (name: container: container.privateUsers == "no" && !container.privateNetwork) config.containers;
   journalRoot = "/var/log/idr-containers";
   journalDirs = lib.mapAttrs (name: _: "${journalRoot}/${name}") config.containers;
+  # A container observes changes at its own deployments. Keep its history
+  # outside both the container root and the host's own secret history.
+  history = container: container.config.idr.secrets-history-directory or null;
+  historyDir = name: "/var/lib/nixos/idr-container-secrets/${name}";
   # Machines may share a host name, not an identifier.
   machineId = name: builtins.substring 0 32 (builtins.hashString "sha256" "idr.nixos-container:${lib.defaultTo config.networking.hostName (cfg.base.id or null)}:${name}");
 in {
@@ -47,6 +51,12 @@ in {
               hostPath = path;
             })
           hostSSHKeyPaths)
+          // lib.optionalAttrs (history config != null) {
+            "${history config}${idmap}" = {
+              hostPath = historyDir name;
+              isReadOnly = false;
+            };
+          }
           // {
             "/var/log/journal${idmap}" = {
               hostPath = journalDirs.${name};
@@ -118,6 +128,13 @@ in {
 
   config = lib.mkIf cfg.base.enable (lib.mkMerge [
     {
+      systemd.tmpfiles.settings.idr-container-secrets = lib.mapAttrs' (name: container:
+        lib.nameValuePair (historyDir name) (
+          if history container == null
+          then {R = {};}
+          else {d.mode = "0700";}
+        ))
+      config.containers;
       # Keep containers running during activation and restart them afterwards.
       systemd.services = lib.mapAttrs' (name: _:
         lib.nameValuePair "container@${name}" {stopIfChanged = false;})

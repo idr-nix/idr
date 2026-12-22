@@ -211,6 +211,9 @@ Containers inherit the host's SOPS secrets and `idr.secrets` definitions.
 The host's [OIDC token files](../oidc-tokens/README.md), their aliases
 and secrets generated from them stay on the host. Declare a token in
 the container if it needs one.
+Each container keeps its own [previous values](../secrets/README.md#keep-the-previous-value-during-rotation)
+under `/var/lib/nixos/idr-container-secrets/<name>` on the host. When
+removing or renaming a container, remove its history directory too.
 The host's private SSH keys from `sops.age.sshKeyPaths` are mounted read-only into
 each container to decrypt those secrets. See [runtime secrets](../secrets/README.md)
 for configuration.

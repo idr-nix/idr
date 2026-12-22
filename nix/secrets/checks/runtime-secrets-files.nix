@@ -41,15 +41,29 @@ top: {lib, ...}: {
             '';
           };
           api-token-alias = config.idr.secrets.api-token;
+          # Put the reader first alphabetically to exercise dependency order.
+          before.previousOf = config.idr.secrets.binary;
+          binary.exec = pkgs.writers.writeNu "binary-secret" ''
+            0x[00 41 FF 0A 0A] | save --force $env.out
+          '';
           # Files that an application keeps, one in a directory owned by an
           # unprivileged user, and a public file in the store.
           carrier-key.path = "/var/lib/carrier/tls/key.pem";
+          carrier-previous = {
+            # The writer exposes a reference and signals its own target.
+            previousOf = {
+              inherit (config.idr.secrets.carrier-key) path group restartTarget;
+              reloadTarget = "carrier-published.target";
+            };
+            retainFor = 5;
+          };
           carrier-ca = {
             path = "/var/lib/carrier/ca.pem";
             group = "my-app";
           };
           owned-key.path = "/var/lib/carrier-owned/tls/key.pem";
           public-file.path = ../../testing/fixtures/runtime-secrets/initial.enc.json;
+          previous-public.previousOf = config.idr.secrets.public-file;
           nested = {
             secrets = {
               TOKEN = config.idr.secrets.api-token-alias;
@@ -103,6 +117,24 @@ top: {lib, ...}: {
               systemd.service.serviceConfig = oneshot;
             };
           };
+
+        systemd.targets.carrier-published.wantedBy = ["multi-user.target"];
+        systemd.services.late-reader = let
+          secret = config.idr.secrets.carrier-previous;
+        in {
+          wantedBy = ["multi-user.target"];
+          wants = [secret.reloadTarget];
+          after = [secret.reloadTarget];
+          unitConfig.ReloadPropagatedFrom = [secret.reloadTarget];
+          serviceConfig = {
+            DynamicUser = true;
+            RuntimeDirectory = "late-reader";
+            RuntimeDirectoryMode = "0700";
+            SupplementaryGroups = [secret.group];
+            ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
+            ExecReload = "${pkgs.coreutils}/bin/cp -f ${secret.path} /run/late-reader/value";
+          };
+        };
 
         systemd.services.my-app = let
           secret = config.idr.secrets.app-config;
@@ -161,6 +193,11 @@ top: {lib, ...}: {
                 "test ! -e /run/idr-secrets/api-token-alias",
             )
 
+        with subtest("retain a generated binary value without text conversion"):
+            machine.succeed("test $(stat -c %s /run/idr-secrets/binary) -eq 5",
+                            "cmp /run/idr-secrets/binary /run/idr-secrets/before",
+                            "cmp ${secrets.public-file.path} /run/idr-secrets/previous-public")
+
         with subtest("provide a modular service's references and sources under its unit name"):
             machine.wait_for_unit("report.service")
             machine.succeed(
@@ -184,6 +221,8 @@ top: {lib, ...}: {
                 "/run/idr-secrets/nested",
                 "/run/secrets/svc-report--document",
                 "/run/secrets/svc-report-child--token",
+                "/run/idr-secrets/binary",
+                "/run/idr-secrets/before",
             ]:
                 owner, group, mode = machine.succeed(f"stat -Lc '%U %g %a' {path}").split()
                 assert owner == "root" and mode == "440"
@@ -205,6 +244,21 @@ top: {lib, ...}: {
                 "getent group ${secrets.public-file.group}",
             )
             machine.fail("grep -F /nix/store /etc/tmpfiles.d/idr-secrets.conf")
+
+        with subtest("follow a late file through its writer's reload and expire without another reload"):
+            old = "/run/idr-secrets/carrier-previous"
+            current = "/var/lib/carrier/tls/key.pem"
+            value = "/run/late-reader/value"
+            reload_key = "systemctl reload carrier-published.target"
+            machine.wait_for_unit("late-reader.service")
+            machine.fail(f"test -e {old}", f"test -e {value}")
+            machine.succeed(reload_key)
+            machine.wait_until_succeeds(f"cmp {value} {current}", timeout=10)
+            machine.succeed(f"echo next > {current}", reload_key)
+            machine.wait_for_unit("idr-secrets-expire.service", timeout=10)
+            machine.succeed(f"grep -Fx key {old}", f"cmp {value} {old}")
+            machine.wait_until_succeeds(f"cmp {value} {current}", timeout=20)
+            machine.wait_until_fails("systemctl is-active idr-secrets-expire.service", timeout=10)
 
         with subtest("give kept files their group at a deployment, but leave existing directories"):
             machine.succeed(

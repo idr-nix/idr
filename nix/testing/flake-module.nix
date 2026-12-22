@@ -22,6 +22,7 @@ in {
     ../idr/search/checks
     ../idr/sops/checks
     ../nginx/checks
+    ../secrets/checks
   ];
 
   flake.modules.nixosTest = {

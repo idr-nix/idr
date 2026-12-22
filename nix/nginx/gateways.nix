@@ -13,16 +13,7 @@ top: {
 
   # The application project owns the SOPS rules even when only the
   # gateway's machine reads a file, including inputs of generated secrets.
-  recipients = secret: let
-    source = secret.source or {};
-  in
-    if (source.sopsFile or null) == null
-    then lib.concatMap recipients (lib.attrValues (source.secrets or {}))
-    else
-      lib.optional (source.recipientMachines != []) {
-        file = source.sopsFile;
-        inherit (source) recipientMachines;
-      };
+  recipients = secrets: lib.filter (entry: entry.recipientMachines != []) (idr-lib.secretSopsFiles secrets);
 
   # Keep definitions until the receiving service merges them. A reference
   # names a file on the application's machine, so carry only its source.
@@ -142,7 +133,7 @@ in {
   config = lib.mkMerge [
     (lib.optionalAttrs (options ? idr.secrets-recipients) {
       idr.secrets-recipients = lib.concatMap (gateway:
-        lib.concatMap recipients (settings.generate gateway.settings).secrets)
+        recipients (settings.generate gateway.settings).secrets)
       (lib.attrValues gateways);
     })
     {

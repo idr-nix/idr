@@ -34,6 +34,55 @@ that read one file must give the same `format`.
 For a SOPS source, `path` changes the runtime file location, and `restartUnits`
 and `reloadUnits` add systemd units to notify when the secret changes.
 
+### Keep the previous value during rotation
+
+For a service that accepts two passwords, give it the current password
+and a second secret with `previousOf`. This modular service reads two
+systemd credentials.
+
+```nix
+system.services.gateway = {config, ...}: let
+  inherit (config.idr.secrets) password previous;
+in {
+  idr.secrets = {
+    password = {sopsFile = ./gateway.enc.json; key = "password";};
+    previous = {
+      previousOf = password;
+      retainFor = 86400;
+    };
+  };
+  idr.secrets-restarts = [password.restartTarget previous.restartTarget];
+  systemd.service.serviceConfig.LoadCredential = [
+    "password:${password.path}"
+    "previous:${previous.path}"
+  ];
+};
+```
+
+Initially both files hold the current value. Change only the current
+password and deploy once. Each machine keeps its last value for
+`retainFor` seconds from the change, one day by default. When the time
+is up, the second file matches the current one again. Its reload and
+restart targets follow changes to that file. Redeploying unchanged
+bytes leaves the deadline alone. A new `retainFor` applies to the next
+rotation.
+
+Another rotation, including a rollback, replaces the oldest value.
+Wait until all users have switched before rotating again. A newly
+provisioned machine starts with only the current value.
+
+`previousOf` takes a secret or a source, including a generated one.
+Passing its source to another project carries the recipe. Each machine
+keeps its own history under `/var/lib/nixos/idr-secret-history`. This
+root-only file contains the current and any retained value without
+encryption. Protect that directory and its backups like the secrets
+themselves. IDR preserves it across root resets.
+
+With [telemetry](../telemetry/README.md), the `idr-secrets` source reports
+how many files each phase handles and its elapsed and CPU time. The
+`idr-secret-history` LogQL rules flag repeated failures and phases over
+10 seconds or one CPU second, excluding the wait for expiry.
+
 ### Generate files from secrets
 
 To generate a file, list its input secrets under `secrets`. They can

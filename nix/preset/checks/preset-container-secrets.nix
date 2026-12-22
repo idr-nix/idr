@@ -28,6 +28,7 @@ top: {lib, ...}: {
             secrets.TOKEN = config.idr.secrets.api-token;
             template = "Authorization: Bearer $TOKEN";
           };
+          previous-token.previousOf = config.idr.secrets.api-token;
         };
 
         containers.example.config = {
@@ -95,6 +96,7 @@ top: {lib, ...}: {
             files.token.template = "$ACCESS_TOKEN";
           };
           idr.secrets.alias = config.idr.oidc-tokens.ci.files.token;
+          idr.secrets.previous.previousOf = config.idr.secrets.alias;
           idr.secrets.authorization = {
             secrets.TOKEN = config.idr.secrets.alias;
             template = "Bearer $TOKEN";
@@ -109,7 +111,7 @@ top: {lib, ...}: {
               assertion = let
                 inherited = config.containers.example.config.idr.secrets;
               in
-                lib.all (name: !(inherited ? ${name})) ["oidc-token-ci-token" "alias" "authorization" "request"];
+                lib.all (name: !(inherited ? ${name})) ["oidc-token-ci-token" "alias" "previous" "authorization" "request"];
               message = "A container inherited a host token or a secret that needs it.";
             }
           ];
@@ -180,6 +182,17 @@ top: {lib, ...}: {
                          container + "test -e /run/idr-secrets/request",
                          container + "getent group keys_oidc-token-ci",
                          container + "getent group keys_oidc-writer-ci")
+
+        with subtest("a fresh container root retains the old credential over the host's rotation"):
+            previous = "/run/idr-secrets/previous-token"
+            old = hashlib.sha256(b"container-first-value").hexdigest()
+            assert machine.succeed(container + "sha256sum " + previous).split()[0] == old
+            machine.succeed("systemctl stop container@example.service",
+                            "mv /var/lib/nixos-containers/example /var/lib/former-example",
+                            "systemctl start container@example.service")
+            machine.wait_until_succeeds(container + "systemctl is-active my-app.service")
+            assert machine.succeed(container + "sha256sum " + previous).split()[0] == old
+            machine.fail(container + "cmp " + previous + " /run/secrets/api-token")
       '';
     };
   };

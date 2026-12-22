@@ -6,8 +6,15 @@ top: moduleArgs @ {
   options,
   ...
 }: let
-  inherit (top.idr-lib) isSecret isFileSource;
+  inherit (top.idr-lib) isFileSource secretInputs;
   isSopsSecret = source: source.sopsFile != null;
+  isPrevious = source: (source.previousOf or null) != null;
+  retained = lib.filterAttrs (_: isPrevious) sources;
+  history = lib.getExe (pkgs.callPackage ./history {});
+  stateDirectory = "nixos/idr-secret-history";
+  invalidPrevious = lib.attrNames (lib.filterAttrs (_: source:
+    isSopsSecret source || isFileSource source || source.exec != null || source.template != null || source.secrets != {})
+  retained);
   # Those that idr-secrets.service generates.
   isGenerated = source: !(isSopsSecret source) && !(isFileSource source);
   groupOf = name: (reference name sources.${name}).group;
@@ -62,6 +69,10 @@ top: moduleArgs @ {
       }
       else if isFileSource source
       then {inherit (source) path;}
+      # Rotation changes the current secret immediately. Only a change to
+      # the retained bytes should reach a consumer of the previous value.
+      else if isPrevious source
+      then {previous = true;}
       else {
         generator = toString (generator source);
         # Each input by its file, and what that is made from.
@@ -81,12 +92,16 @@ top: moduleArgs @ {
   # use, and of the inputs of generated ones. A secret that only names a
   # file provides nothing. Nothing is read back from these by name, so
   # which there are may depend on the values of options.
-  provided = secret:
-    lib.optionals (secret ? source) (
-      [secret.source]
-      # A source read from SOPS uses no inputs.
-      ++ lib.optionals (secret.source.sopsFile == null) (lib.concatMap provided (lib.attrValues secret.source.secrets))
-    );
+  provided = let
+    visit = parents: secret:
+      lib.optionals (secret ? source) (let
+        inherit (secret.source) identity;
+      in
+        if lib.elem identity parents
+        then throw "idr.secrets contains a dependency cycle at ${identity}"
+        else [secret.source] ++ lib.concatMap (visit ([identity] ++ parents)) (secretInputs secret.source));
+  in
+    visit [];
   # A secret declared under its own name is the machine's own, and its
   # declaration decides what it is made from. An entry that is another
   # secret is an alias of it. Like a secret that a module uses, an alias is
@@ -104,6 +119,11 @@ top: moduleArgs @ {
     builtins.toJSON (
       if isFileSource source
       then {inherit (source) path group;}
+      else if isPrevious source
+      then {
+        previousOf = toString source.previousOf.path;
+        inherit (source) retainFor group;
+      }
       else {
         inherit (source) key format path exec template group;
         sopsFile = toString source.sopsFile;
@@ -182,6 +202,17 @@ in {
       default = [];
       internal = true;
       description = "Secret files published only on this machine. Containers cannot inherit them or generators that need them.";
+    };
+    secrets-history-directory = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      internal = true;
+      readOnly = true;
+      description = "The private history directory that a container's host preserves across root resets.";
+      default =
+        if retained == {}
+        then null
+        else "/var/lib/${stateDirectory}";
+      defaultText = "The secret history directory when a previous value is retained.";
     };
     secrets-sops-groups = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
@@ -280,8 +311,21 @@ in {
       # of sources. Claim these names independently of the secrets in use.
       idr.telemetry.sources.idr-secrets = {
         units =
-          ["idr-secrets.service" "idr-secrets-notify.service"]
+          ["idr-secrets.service" "idr-secrets-notify.service" "idr-secrets-expire.service"]
           ++ lib.optional config.sops.useSystemdActivation "sops-install-secrets.service";
+        alerts.idr-secret-history = lib.mkIf (retained != {}) {
+          language = "logql";
+          rules = lib.mapAttrsRecursive (_: lib.mkDefault) {
+            IdrSecretHistoryFailed = {
+              expr = ''sum by (machine, phase) (count_over_time({source="idr-secrets"} |= "idr-secret-history" | json | event="idr-secret-history" | success="false" | __error__="" [5m])) > 1'';
+              annotations.summary = "Secret rotation failed repeatedly on {{ $labels.machine }}. A previous credential may still be in use.";
+            };
+            IdrSecretHistorySlow = {
+              expr = ''sum by (machine, phase) (count_over_time({source="idr-secrets"} |= "idr-secret-history" | json | event="idr-secret-history" | phase!="wait" | seconds > 10 or cpu > 1 | __error__="" [5m])) > 0'';
+              annotations.summary = "Secret rotation phase {{ $labels.phase }} on {{ $labels.machine }} took over 10 seconds or used over one CPU second.";
+            };
+          };
+        };
       };
     })
     {
@@ -302,7 +346,12 @@ in {
           migrateOnBoot = config.idr.migrateSecretGroupsOnBoot && !isFileSource source;
         }) (removeAttrs privateSources (lib.attrNames sopsSources));
 
-      systemd.tmpfiles.rules = lib.optional (sources == {}) "R /run/idr-secrets - - - -";
+      systemd.tmpfiles.rules =
+        lib.optional (sources == {}) "R /run/idr-secrets - - - -"
+        ++ lib.optionals (retained == {}) [
+          "R /var/lib/${stateDirectory} - - - -"
+          "r /run/idr-secrets-expiry.json - - - -"
+        ];
 
       assertions = lib.optionals (sources != {}) [
         {
@@ -319,6 +368,10 @@ in {
         {
           assertion = conflicting == [];
           message = "idr.secrets: these names are given to different secrets; a nested source is named <parent>-<variable>: ${lib.concatStringsSep ", " conflicting}";
+        }
+        {
+          assertion = invalidPrevious == [];
+          message = "idr.secrets: previousOf is a source by itself. Remove sopsFile, path, exec, template and secrets from: ${lib.concatStringsSep ", " invalidPrevious}";
         }
         {
           assertion = invalidInputs == [];
@@ -375,18 +428,85 @@ in {
         })
         sources;
 
+      # One sleeper for the earliest outstanding deadline. Only root can
+      # ask the system manager to regenerate secrets when it expires.
+      systemd.services.idr-secrets-expire = lib.mkIf (retained != {}) {
+        description = "Expire retained secrets";
+        after = ["idr-secrets-notify.service"];
+        unitConfig.ConditionPathExists = "/run/idr-secrets-expiry.json";
+        path = [config.systemd.package];
+        serviceConfig = {
+          Type = "exec";
+          ExecStart = "${history} wait";
+          Restart = "on-failure";
+          RestartSec = "5s";
+          NoNewPrivileges = true;
+          CapabilityBoundingSet = "";
+          PrivateTmp = true;
+          ProtectSystem = "strict";
+          RestrictAddressFamilies = ["AF_UNIX"];
+        };
+      };
+
       systemd.services.idr-secrets = let
         templateSecrets = lib.filterAttrs (_: isGenerated) sources;
         templateNames = builtins.attrNames templateSecrets;
-        isDependency = producer: consumer:
-          lib.any
-          (secret: toString secret.path == toString (reference producer templateSecrets.${producer}).path)
-          (builtins.attrValues templateSecrets.${consumer}.secrets);
+        outputPaths = lib.mapAttrs (name: source: (reference name source).path) templateSecrets;
+        # Only the dependency index uses paths as attribute names. Keep
+        # store references on the paths passed to the generators.
+        inputPaths = lib.mapAttrs (_: source: map (s: builtins.unsafeDiscardStringContext (toString s.path)) (secretInputs source)) templateSecrets;
+        isDependency = producer: consumer: lib.elem outputPaths.${producer} inputPaths.${consumer};
         templateOrder = lib.toposort isDependency templateNames;
         orderedTemplateNames =
           if lib.any (name: isDependency name name) templateNames || templateOrder ? cycle
           then throw "idr.secrets contains a dependency cycle"
           else templateOrder.result;
+        # Alternate ordinary generators with history batches. A dependency
+        # can stay in the same batch because it already comes first there.
+        # Independent services then share one history read and durable write.
+        phases = lib.mapAttrs' (name: source: let
+          earliest = lib.foldl' lib.max 0 (map (path: phases.${path} or 0) inputPaths.${name});
+          same = (lib.mod earliest 2 == 1) == isPrevious source;
+        in
+          lib.nameValuePair outputPaths.${name} (
+            if same
+            then earliest
+            else earliest + 1
+          ))
+        templateSecrets;
+        batches = lib.groupBy (name: toString phases.${outputPaths.${name}}) orderedTemplateNames;
+        steps =
+          if retained == {}
+          then orderedTemplateNames
+          else
+            lib.concatMap (phase: let
+              names = batches.${phase};
+            in
+              if retained ? ${lib.head names}
+              then [names]
+              else names)
+            (lib.naturalSort (lib.attrNames batches));
+        retain = names: let
+          plan = pkgs.writeText "idr-secret-history.json" (builtins.toJSON {
+            active = map (name: outputPaths.${name}) (lib.attrNames retained);
+            jobs =
+              map (name: let
+                source = retained.${name};
+                parent = source.previousOf;
+              in {
+                input = parent.path;
+                output = outputPaths.${name};
+                origin = parent.reloadTarget;
+                group = groupOf name;
+                inherit (source) retainFor;
+                optional = (parent.source.sopsFile or null) == null;
+              })
+              names;
+          });
+        in ''
+          printf '%s\n' ${lib.escapeShellArgs (map (name: "/${name}") names)} >> "$RUNTIME_DIRECTORY/.ignore"
+          ${history} apply ${plan}
+        '';
       in rec {
         wantedBy =
           ["sysinit.target" "sysinit-reactivation.target"]
@@ -405,21 +525,29 @@ in {
           RuntimeDirectory = "idr-secrets";
           RuntimeDirectoryMode = "0751";
           RuntimeDirectoryPreserve = true;
+          StateDirectory = lib.mkIf (retained != {}) stateDirectory;
+          StateDirectoryMode = lib.mkIf (retained != {}) "0700";
           UMask = "0077";
           Group = config.users.groups.keys.name;
         };
         unitConfig = {
           DefaultDependencies = "no";
-          ReloadPropagatedFrom = lib.mapAttrsToList (name: _: "op-key-${name}-reload.target") sources;
+          # A writer can supply a reference with its own target and no
+          # declared source. Observe it here, without reloading readers
+          # of the previous file at every change of the current one.
+          ReloadPropagatedFrom =
+            lib.mapAttrsToList (name: _: "op-key-${name}-reload.target") sources
+            ++ lib.unique (lib.filter (target: !(byTarget ? ${target}))
+              (lib.mapAttrsToList (_: source: source.previousOf.reloadTarget) retained));
         };
         path = with pkgs; [gettext bash ripgrep findutils diffutils coreutils];
         restartIfChanged = true;
         script = ''
           set -euo pipefail
-          # A notification that runs has read some secrets already, and systemd
-          # takes no second request for it: what this run changes would wait
-          # for the next run.
-          while [[ "$(${config.systemd.package}/bin/systemctl show --property=ActiveState --value idr-secrets-notify.service)" == activating ]]; do
+          # Wait for a running notification, which has already read some
+          # secrets. A queued retry is also "activating" but ordered after
+          # this service, so waiting for it would deadlock the switch.
+          while [[ "$(${config.systemd.package}/bin/systemctl show --property=SubState --value idr-secrets-notify.service)" == start* ]]; do
             sleep 0.1
           done
           trap 'rm -rf "$RUNTIME_DIRECTORY/.out" "$RUNTIME_DIRECTORY/.secret"' EXIT
@@ -428,7 +556,10 @@ in {
           rm -f "$RUNTIME_DIRECTORY/.ignore" "$RUNTIME_DIRECTORY/.input-hashes/.ignore"
           touch "$RUNTIME_DIRECTORY/.ignore" "$RUNTIME_DIRECTORY/.input-hashes/.ignore"
 
-          ${lib.concatStringsSep "\n" (map (templateName: let
+          ${lib.concatStringsSep "\n" (map (templateName:
+            if lib.isList templateName
+            then retain templateName
+            else let
               template = templateSecrets.${templateName};
               group = groupOf templateName;
               mkSecret = generator template;
@@ -495,7 +626,7 @@ in {
               chmod 0440 "$RUNTIME_DIRECTORY/${templateName}"
               fi
             '')
-            orderedTemplateNames)}
+          steps)}
 
            if rg --hidden --glob '!.ignore' "$RUNTIME_DIRECTORY" --files; then
              rg --hidden --glob '!.ignore' "$RUNTIME_DIRECTORY" --files | xargs --no-run-if-empty rm
@@ -516,13 +647,18 @@ in {
         notified = lib.filterAttrs (_: source: isGenerated source || isSopsSecret source && config.sops.useSystemdActivation) sources;
       in {
         after = ["idr-secrets.service"];
-        path = [pkgs.coreutils];
+        path = [pkgs.coreutils] ++ lib.optional (retained != {}) config.systemd.package;
         serviceConfig = {
           Type = "oneshot";
           RuntimeDirectory = "idr-secrets-notify";
           RuntimeDirectoryMode = "0700";
           RuntimeDirectoryPreserve = true;
           UMask = "0077";
+          # Until every generator has succeeded and systemd has the jobs,
+          # leave a due deadline in place for the waiter's retry.
+          ExecStartPost = lib.mkIf (retained != {}) ["${history} schedule /var/lib/${stateDirectory}"];
+          Restart = lib.mkIf (retained != {}) "on-failure";
+          RestartSec = lib.mkIf (retained != {}) "5s";
         };
         # Each secret's record, of its hash, its generator and what it is made
         # from, changes as one and only once systemd has the jobs, so that a
@@ -538,7 +674,7 @@ in {
               # Changed inputs reach a generated secret's consumers through
               # their own targets, which these follow; only a changed
               # generator, or inputs bound anew, need notifying here.
-              generated = !(isSopsSecret source);
+              generated = !(isSopsSecret source) && !(isPrevious source);
               identity = builtins.toJSON {
                 generator = toString (generator source);
                 inputs = lib.mapAttrs (_: input: toString input.path) source.secrets;
@@ -547,15 +683,15 @@ in {
               # does not has an input that the machine does not make: no
               # deployment restarts the secret's services then, so its writer
               # does.
-              services = lib.optionals generated (config.idr.secrets-restarted.${(reference name source).restartTarget} or []);
+              services = lib.optionals (isGenerated source) (config.idr.secrets-restarted.${(reference name source).restartTarget} or []);
               made = lib.optionalString (services != []) (builtins.hashString "sha256" (madeFrom name));
             in ''
+              record="$RUNTIME_DIRECTORY/"${lib.escapeShellArg "${name}.record"}
               if [[ -f ${lib.escapeShellArg file} ]]; then
                 inputs_hash=$(sha256sum < ${lib.escapeShellArg file})
                 previous_inputs_hash=""
                 previous_identity=""
                 previous_made=""
-                record="$RUNTIME_DIRECTORY/"${lib.escapeShellArg "${name}.record"}
                 if [[ -f "$record" ]]; then
                   { IFS= read -r previous_inputs_hash || true; IFS= read -r previous_identity || true; IFS= read -r previous_made || true; } < "$record"
                 fi
@@ -574,10 +710,17 @@ in {
                   if [[ -n "$changed" ]]; then
                     restart_targets+=(${lib.escapeShellArg "op-key-${name}-restart.target"})
                     reload_targets+=(${lib.escapeShellArg "op-key-${name}-reload.target"})
-                  elif [[ -n "$made" && "$previous_made" == "$made" ]]; then
+                  fi
+                  if [[ -n "$made" && "$previous_made" == "$made" ]]; then
                     restarted+=(${lib.escapeShellArgs services})
                   fi
                 fi
+              ${lib.optionalString (isPrevious source) ''
+                else
+                  # A late first value needs its own notification. Its target
+                  # deliberately does not follow every write to the input.
+                  records+=("$record" absent "" ${lib.escapeShellArg made})
+              ''}
               fi
             '')
             notified)}

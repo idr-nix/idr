@@ -10,7 +10,7 @@ top: {lib, ...}: {
 
       name = "runtime-secrets-generator-change";
 
-      defaults = {
+      defaults = machine @ {
         config,
         pkgs,
         ...
@@ -26,9 +26,40 @@ top: {lib, ...}: {
             secrets = {
               HEADER = config.idr.secrets.auth-header;
               SALT = config.idr.secrets.salt;
+              PREVIOUS = config.system.services.holder.idr.secrets.previous;
             };
-            exec = ''
-              ${pkgs.jq}/bin/jq -n '{authorization: env.HEADER, salt: env.SALT}'
+            exec = pkgs.writers.writeNu "generate-app-config" ''
+              if ("/run/refuse-once" | path exists) {
+                mv /run/refuse-once /run/refused
+                exit 1
+              }
+              {authorization: $env.HEADER, salt: $env.SALT, previous: $env.PREVIOUS} | to json
+            '';
+          };
+          # Another machine can provide the same source under its own
+          # name, with an independent lifetime and a local input.
+          copy = removeAttrs (top.idr-lib.secretSourceOf config.system.services.holder.idr.secrets.previous) ["retainFor"];
+        };
+        # Fail after queuing a restart of the generator but before arming
+        # the next deadline. Both jobs must still be able to finish.
+        systemd.services.idr-secrets-notify.serviceConfig.ExecStartPost =
+          lib.mkBefore ["${pkgs.coreutils}/bin/test ! -f /run/refuse-notifier"];
+        system.services.holder = {config, ...}: let
+          secret = config.idr.secrets.previous;
+        in {
+          idr.secrets.previous = {
+            previousOf = machine.config.idr.secrets.api-token;
+            retainFor = 3600;
+          };
+          idr.secrets-restarts = [secret.restartTarget];
+          process.argv = ["${pkgs.coreutils}/bin/sleep" "infinity"];
+          systemd.service.serviceConfig = {
+            DynamicUser = true;
+            RuntimeDirectory = "holder";
+            Environment = "HOME=/run/holder";
+            LoadCredential = "token:${secret.path}";
+            ExecStartPre = pkgs.writers.writeNu "read-retained-token" ''
+              open --raw ($env.CREDENTIALS_DIRECTORY | path join token) | hash sha256 | save --force /run/holder/digest
             '';
           };
         };
@@ -79,11 +110,19 @@ top: {lib, ...}: {
             lib.mkForce "X-API-Token: $TOKEN";
           generator-updated.configuration.idr.secrets = generator;
           root-updated.configuration.idr.secrets = generator // {salt.exec = lib.mkForce "echo two";};
+          rotated.configuration.idr.secrets.api-token.sopsFile = lib.mkForce ../../testing/fixtures/runtime-secrets/updated.enc.json;
+          retired.configuration = {
+            idr.secrets.copy = lib.mkForce {template = "retired";};
+            system.services.holder.idr.secrets.previous = lib.mkForce {template = "retired";};
+          };
         };
       };
 
       testScript = ''
+        import json
+
         start_all()
+        base = machine.succeed("readlink -f /run/current-system").strip()
         machine.wait_for_unit("my-app.service")
         machine.wait_until_succeeds("test -s /run/my-app/config.sha256")
 
@@ -138,6 +177,86 @@ top: {lib, ...}: {
                 "test \"$(cat /run/my-app/config.sha256)\" = " + root_hash, timeout=60
             )
             assert machine.succeed("systemctl show my-app -p MainPID --value").strip() == original_pid
+
+        previous = "/run/idr-secrets/svc-holder--previous"
+        copy = "/run/idr-secrets/copy"
+        history = "/var/lib/nixos/idr-secret-history/history.json"
+        waiter = "idr-secrets-expire.service"
+
+        def switch(path):
+            machine.succeed(path + "/bin/switch-to-configuration test", timeout=120)
+            machine.wait_until_succeeds('test -z "$(systemctl list-jobs --no-legend)"')
+
+        def started():
+            return machine.succeed("systemctl show holder -p InvocationID --value").strip()
+
+        def deadline():
+            return json.loads(machine.succeed("cat /run/idr-secrets-expiry.json"))["state"]
+
+        def check_consumers(digest):
+            machine.wait_until_succeeds("test \"$(cat /run/holder/digest)\" = " + digest, timeout=20)
+            machine.wait_until_succeeds(
+                "test \"$(cat /run/my-app/config.sha256)\" = "
+                "\"$(sha256sum < /run/idr-secrets/app-config | cut -d' ' -f1)\"", timeout=20
+            )
+            assert machine.succeed(f"sha256sum < {previous}").split()[0] == digest
+
+        with subtest("install the current value once and hold it through a SOPS rotation"):
+            switch(base)
+            machine.succeed(f"cmp {previous} /run/secrets/api-token", f"cmp {copy} /run/secrets/copy-current")
+            machine.fail("systemctl is-active " + waiter, f"runuser -u untrusted -- test -r {history}")
+            assert machine.succeed(f"stat -c '%U %a' {history}").strip() == "root 600"
+            check_consumers(original_token_hash)
+            original = started()
+            switch(base + "/specialisation/rotated")
+            updated = application_state()[0]
+            assert updated != original_token_hash
+            assert started() == original
+            check_consumers(original_token_hash)
+            machine.succeed(f"cmp {previous} {copy}")
+            machine.wait_for_unit(waiter)
+            due = deadline()
+            machine.succeed("systemctl stop " + waiter)
+            machine.succeed("systemctl reload idr-secrets")
+            machine.wait_for_unit(waiter)
+            assert deadline() == due and started() == original
+
+        with subtest("expiry restarts the credential reader and reloads the generated file without a deployment"):
+            before = application_state()
+            machine.succeed("touch /run/refuse-once /run/refuse-notifier", f"date -s @{due // 10**9 + 2}")
+            machine.wait_until_succeeds("test -e /run/refused", timeout=10)
+            machine.wait_until_succeeds("systemctl show -P SubState idr-secrets-notify | grep auto-restart", timeout=20)
+            machine.succeed("rm /run/refuse-notifier")
+            retry(lambda _: deadline() > due, timeout_seconds=20)
+            check_consumers(updated)
+            assert started() != original
+            after = application_state()
+            assert after[1] != before[1] and after[3] == before[3]
+            assert machine.succeed(f"sha256sum < {copy}").split()[0] == original_token_hash
+            assert 82790 <= (deadline() - due) // 10**9 <= 82810
+
+        with subtest("a second rotation retains only the immediate predecessor across reboot"):
+            switch(base)
+            check_consumers(updated)
+            machine.succeed(f"cmp {previous} {copy}")
+            due = deadline()
+            machine.shutdown()
+            machine.start()
+            machine.wait_for_unit("holder.service")
+            machine.wait_for_unit(waiter)
+            assert deadline() == due
+            check_consumers(updated)
+            # A stopped generation unit cannot be reloaded.
+            machine.succeed("systemctl stop idr-secrets.service")
+            machine.succeed(f"date -s @{due // 10**9 + 86400}")
+            check_consumers(original_token_hash)
+            machine.succeed("systemctl is-active idr-secrets.service")
+            machine.wait_until_fails("systemctl is-active " + waiter, timeout=20)
+            machine.succeed(f"cmp {previous} {copy}")
+
+        with subtest("retiring the last declaration removes its private history"):
+            switch(base + "/specialisation/retired")
+            machine.fail(f"test -e {history}")
       '';
     };
   };

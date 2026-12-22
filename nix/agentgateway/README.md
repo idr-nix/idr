@@ -173,7 +173,9 @@ here, omitting `recipientMachines`. For a SOPS source, give `sopsFile`
 (the file path) with `key`. A source takes `asPath = true` as well, with the
 same effect as on a [reference](#secrets). For a generated secret, give `exec` or
 `template` with its inputs in `secrets`. The inputs may be empty, as in
-`{exec = "printf example"; secrets = {};}`.
+`{exec = "printf example"; secrets = {};}`. For the
+[previous value](../secrets/README.md#keep-the-previous-value-during-rotation),
+give `previousOf` the source of the current value.
 The gateway's machine reads these secrets. The application's process never
 receives them. IDR refuses references such as `config.idr.secrets.<name>`
 here, including in the inputs (`secrets`) of a generated source, because

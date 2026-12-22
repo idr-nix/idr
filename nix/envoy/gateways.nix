@@ -46,19 +46,6 @@ top: {
     if certificate ? sopsFile
     then certificate.sopsFile
     else certificate;
-  # The SOPS files of sources, also nested ones, with the machines of other
-  # projects that read them. A source read from SOPS has no inputs.
-  sopsFiles = sources:
-    lib.concatMap (source:
-      if source.sopsFile != null
-      then [
-        {
-          file = source.sopsFile;
-          inherit (source) recipientMachines;
-        }
-      ]
-      else sopsFiles (lib.attrValues source.secrets))
-    sources;
 
   directionOptions = direction: {
     coraza = policyOption direction;
@@ -183,8 +170,7 @@ top: {
     inherit id assertions;
     peer = {inherit psk;} // lib.optionalAttrs (egress != null) outbound.peer;
     recipients =
-      lib.concatMap (secrets: sopsFiles (lib.attrValues secrets)) secretSets
-      ++ sopsFiles passwords
+      top.idr-lib.secretSopsFiles (lib.concatMap lib.attrValues secretSets ++ passwords)
       ++ lib.optionals (ingress != null) (lib.mapAttrsToList (_: certificate: {
           file = sopsFileOf certificate;
           recipientMachines = certificate.recipientMachines or [];

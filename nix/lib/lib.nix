@@ -101,6 +101,21 @@ top @ {lib, ...}: let
           type = lib.types.nullOr lib.types.str;
           default = null;
         };
+        previousOf = lib.mkOption {
+          description = ''
+            Keep this secret's previous value for retainFor seconds after its
+            bytes change. Before the first change and after expiry the file
+            holds its current value.
+          '';
+          type = lib.types.nullOr inputType;
+          default = null;
+          visible = "shallow";
+        };
+        retainFor = lib.mkOption {
+          description = "Seconds to keep the previous value of previousOf, measured from the change on this machine.";
+          type = lib.types.ints.unsigned;
+          default = 86400;
+        };
         secrets = lib.mkOption {
           description = ''
             Inputs available to the exec script or template.
@@ -112,6 +127,12 @@ top @ {lib, ...}: let
         };
       };
     });
+  # Projects may deploy different IDR revisions. Only a source that uses
+  # retention requires its receiver to understand retention options.
+  exportedSource = source:
+    if (source.previousOf or null) == null
+    then removeAttrs source ["previousOf" "retainFor"]
+    else source;
   # A secret as an option takes it: one that is resolved already stays as it
   # is, and a source becomes the secret of the name that `identityOf` gives
   # the option's location. So do several definitions that are not one and the
@@ -531,6 +552,10 @@ in
         if file
         then fileIdentity source.path
         else given;
+      resolve = variable: input:
+        if idr-lib.isSecret input
+        then input
+        else idr-lib.secretAt "${identity}-${variable}" input;
     in {
       path =
         if file
@@ -550,11 +575,8 @@ in
         source
         // {
           inherit identity;
-          secrets = lib.mapAttrs (variable: input:
-            if idr-lib.isSecret input
-            then input
-            else idr-lib.secretAt "${identity}-${variable}" input)
-          source.secrets;
+          secrets = lib.mapAttrs resolve source.secrets;
+          previousOf = lib.mapNullable (resolve "current") (source.previousOf or null);
         };
     };
 
@@ -590,18 +612,61 @@ in
 
 
     How a secret is derived, as in `idr.secrets.<name>`: a key in a SOPS
-    file, or a file generated from other sources. Every declared input of a
-    generator is itself a source, so another machine can resolve the same tree.
+    file, a previous value, or a file generated from other sources. Each
+    input is itself a source, so another machine can resolve the same tree.
     */
-    types.secretSource = secretSourceWith idr-lib.types.secretSource;
+    types.secretSource = let
+      source = secretSourceWith idr-lib.types.secretSource;
+    in
+      lib.mkOptionType {
+        name = "secretSource";
+        description = "secret source";
+        descriptionClass = "noun";
+        inherit (source) check getSubOptions;
+        merge = loc: defs: exportedSource (source.merge loc defs);
+      };
 
     /**
     The source that a secret was made from, for another machine to provide
     it under a name of its own. A secret that only names a file has none.
     */
     secretSourceOf = secret:
-      removeAttrs secret.source ["identity"]
-      // {secrets = lib.mapAttrs (_: idr-lib.secretSourceOf) secret.source.secrets;};
+      exportedSource (
+        removeAttrs secret.source ["identity"]
+        // {
+          secrets = lib.mapAttrs (_: idr-lib.secretSourceOf) secret.source.secrets;
+          previousOf = lib.mapNullable idr-lib.secretSourceOf (secret.source.previousOf or null);
+        }
+      );
+
+    /**
+    The inputs a machine reads to provide a secret, whether resolved or
+    still declared as sources for another machine.
+    */
+    secretInputs = source:
+      if (source.sopsFile or null) != null
+      then []
+      else if (source.previousOf or null) != null
+      then [source.previousOf]
+      else lib.attrValues (source.secrets or {});
+
+    /**
+    The SOPS files of secrets or sources given to another machine, including
+    their inputs. Leave recipient machines unevaluated.
+    */
+    secretSopsFiles = values:
+      lib.concatMap (value: let
+        source = value.source or value;
+      in
+        if (source.sopsFile or null) != null
+        then [
+          {
+            file = source.sopsFile;
+            recipientMachines = source.recipientMachines or [];
+          }
+        ]
+        else idr-lib.secretSopsFiles (idr-lib.secretInputs source))
+      values;
 
     /**
     # Type
@@ -1110,11 +1175,11 @@ in
 
     /**
     A secret in place of a value in settings that are otherwise free-form:
-    one that is resolved already, or a source that reads a SOPS file, which
-    `sopsFile` tells from the settings around it. A module lists those it
+    one that is resolved already, or a source that `sopsFile` or `previousOf`
+    tells from the settings around it. A module lists those it
     finds in `idr.secrets-used`.
     */
-    types.settingsSecret = lib.types.addCheck idr-lib.types.secret (value: idr-lib.isSecret value || (builtins.isAttrs value && value ? sopsFile));
+    types.settingsSecret = lib.types.addCheck idr-lib.types.secret (value: idr-lib.isSecret value || (builtins.isAttrs value && (value ? sopsFile || builtins.isAttrs (value.previousOf or null))));
 
     /**
     Check whether a value is a resolved secret: one with the fields that tell

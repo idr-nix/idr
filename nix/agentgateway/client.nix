@@ -30,13 +30,13 @@ top: {
   # fields have other names, and the maps that it takes hold text.
   # `asPath = true` asks for its file's path wherever it is, as of a
   # reference.
-  fields = ["key" "sopsFile" "format" "path" "restartUnits" "reloadUnits" "exec" "template" "secrets" "asPath"];
+  fields = ["key" "sopsFile" "format" "path" "restartUnits" "reloadUnits" "exec" "template" "secrets" "previousOf" "retainFor" "asPath"];
   isFile = value: lib.isPath value || value ? outPath || (lib.isString value && lib.hasPrefix "/" value);
   isSource = value:
     isObject value
     && !(isSecret value)
     && lib.all (field: lib.elem field fields) (lib.attrNames value)
-    && ((value ? sopsFile && isFile value.sopsFile) || ((value ? exec || value ? template) && lib.isAttrs (value.secrets or null)));
+    && ((value ? sopsFile && isFile value.sopsFile) || isObject (value.previousOf or null) || ((value ? exec || value ? template) && lib.isAttrs (value.secrets or null)));
   # The sources with where they are: a list's element by its `id`, which
   # tells it, or else by its position.
   step = position: element:
@@ -49,7 +49,7 @@ top: {
   almost = value:
     if isObject value && !(isSecret value)
     then
-      lib.optional (!(isSource value) && lib.all (field: lib.elem field fields) (lib.attrNames value) && (value ? sopsFile || (lib.length (lib.attrNames value) > 1 && (value ? exec || value ? template)))) value
+      lib.optional (!(isSource value) && lib.all (field: lib.elem field fields) (lib.attrNames value) && (value ? sopsFile || value ? previousOf || (lib.length (lib.attrNames value) > 1 && (value ? exec || value ? template)))) value
       ++ lib.optionals (!(isSource value)) (lib.concatMap almost (lib.attrValues value))
     else if lib.isList value
     then lib.concatMap almost value
@@ -90,20 +90,6 @@ top: {
     else if lib.isList value
     then lib.imap0 (position: element: replace secrets (path ++ [(step position element)]) element) value
     else value;
-
-  # The SOPS files of sources, also nested ones, with the machines of other
-  # projects that read them. A source read from SOPS has no inputs.
-  sopsFiles = added: found:
-    lib.concatMap (source:
-      if (source.sopsFile or null) != null
-      then [
-        {
-          file = source.sopsFile;
-          recipientMachines = (source.recipientMachines or []) ++ added;
-        }
-      ]
-      else sopsFiles added (lib.filter isObject (lib.attrValues (source.secrets or {}))))
-    found;
 
   # What this service's own evaluation refuses, and the gateway's too: the
   # two may be on different machines.
@@ -157,8 +143,8 @@ in {
       agentgateway's own format, as in the gateway's
       `idr.agentgateway-server`: typically a model or an MCP target. Where
       the gateway takes a secret reference, give a secret source: `sopsFile`
-      with `key`, or `exec` or `template` with `secrets`, which may be
-      empty. The gateway's machine reads it.
+      with `key`, `exec` or `template` with `secrets`, which may be
+      empty, or `previousOf` with a source. The gateway's machine reads it.
     '';
     default = {};
     type = types.submodule {
@@ -240,7 +226,11 @@ in {
 
     # The gateway reads these files, which only this service's project can
     # give it access to.
-    idr.secrets-recipients = lib.optionals (cfg.id != null) (sopsFiles [] [cfg.psk] ++ sopsFiles cfg.recipientMachines (map (entry: entry.source) sources));
+    idr.secrets-recipients = lib.optionals (cfg.id != null) (
+      top.idr-lib.secretSopsFiles [cfg.psk]
+      ++ map (entry: entry // {recipientMachines = entry.recipientMachines ++ cfg.recipientMachines;})
+      (top.idr-lib.secretSopsFiles (map (entry: entry.source) sources))
+    );
 
     idr.mesh.peers = lib.mkIf (cfg.id != null) {
       ${cfg.id} = {

@@ -15,19 +15,6 @@ top: {
   meshId = config.idr.mesh.id;
   meshPrefix = config.idr.mesh.ipv6Prefix;
   secretSource = top.idr-lib.types.secretSource;
-  # The SOPS files of sources, also of those that a source is made from, with
-  # the machines of other projects that read them.
-  sopsFiles = sources:
-    lib.concatMap (source:
-      if source.sopsFile != null
-      then [
-        {
-          file = source.sopsFile;
-          inherit (source) recipientMachines;
-        }
-      ]
-      else sopsFiles (lib.attrValues source.secrets))
-    sources;
   defaultSipPort = transport:
     if transport == "tls"
     then 5061
@@ -677,7 +664,7 @@ in {
 
     # The gateways read these files, which only this service's project can give
     # them access to.
-    idr.secrets-recipients = lib.concatMap (gateway: sopsFiles (lib.attrValues gateway.secrets)) (lib.attrValues config.idr.sip.gateways);
+    idr.secrets-recipients = lib.concatMap (gateway: top.idr-lib.secretSopsFiles (lib.attrValues gateway.secrets)) (lib.attrValues config.idr.sip.gateways);
 
     # Probe the application's own mesh address, just as its gateways do. An
     # gateway-specific override describes that gateway's view of the application.

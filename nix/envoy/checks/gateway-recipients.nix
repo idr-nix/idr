@@ -64,7 +64,7 @@
             template = "Bearer $KEY";
             secrets.KEY = {
               template = "$RAW";
-              secrets.RAW =
+              secrets.RAW.previousOf =
                 {
                   sopsFile = role + "/api-key.enc.json";
                   key = "key";
@@ -119,8 +119,12 @@
   };
   rules = rulesFor (appHost {recipientMachines = [gateway];});
   keyRule = rule "api-key.enc.json";
+  plain = source: !(source ? previousOf || source ? retainFor);
 in
-  lib.assertMsg (builtins.elem (rule "certs.enc.json" [(key ./fixtures/gateway-host.json)]) rules) "A gateway's certificate must be readable by the machines its declaration lists, and only them."
+  lib.assertMsg (plain unlisted.system.services.app.idr.envoy.gateways.external.psk
+    && plain (top.idr-lib.secretSourceOf localGateway.system.services.egress.idr.mesh.peers."222222222222".psk))
+  "An ordinary shared PSK must not require the other project to understand retention."
+  && lib.assertMsg (builtins.elem (rule "certs.enc.json" [(key ./fixtures/gateway-host.json)]) rules) "A gateway's certificate must be readable by the machines its declaration lists, and only them."
   && lib.assertMsg (builtins.elem (keyRule [(key ./fixtures/gateway-host.json)]) rules) "A nested gateway input must be readable by an explicitly listed machine of another project."
   && lib.assertMsg (lib.all (entry: entry.rule.path_regex != (keyRule []).rule.path_regex) (rulesFor unlisted)) "An unlisted external gateway must not add a sharing rule for the nested input."
   && lib.assertMsg (builtins.elem (keyRule [(key (project + "/nix/machine/app-host/secrets.enc.json"))]) (rulesFor localGateway)) "A gateway in the source project must be a recipient of a nested input without listing recipientMachines."
