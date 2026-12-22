@@ -1,5 +1,5 @@
 top: {lib, ...}: {
-  imports = top.idr-lib.importApplyAll top [./checks/cluster.nix ./checks/operations.nix ./checks/gateways.nix ./checks/tenants.nix ./checks/recovery.nix ./checks/declarations.nix ./checks/disks.nix ./checks/realm.nix ./checks/clients.nix ./checks/managers.nix ./checks/data.nix ./checks/dashboard.nix ./checks/mirror.nix ./checks/multisite.nix];
+  imports = top.idr-lib.importApplyAll top [./checks/cluster.nix ./checks/operations.nix ./checks/gateways.nix ./checks/tenants.nix ./checks/recovery.nix ./checks/declarations.nix ./checks/disks.nix ./checks/realm.nix ./checks/clients.nix ./checks/managers.nix ./checks/data.nix ./checks/dashboard.nix ./checks/mirror.nix ./checks/multisite.nix ./checks/single.nix];
 
   flake.modules.service = {
     ceph = lib.modules.importApply ./service-module.nix top;

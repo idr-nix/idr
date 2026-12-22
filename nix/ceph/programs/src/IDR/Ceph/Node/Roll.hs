@@ -6,12 +6,12 @@
 -- package, one at a time in the whole cluster, under the mesh turn and the
 -- shared lock that older deployments use. Each restarts once Ceph says it
 -- can do without it. A deployment so changes all machines at once, and the
--- cluster keeps serving.
+-- cluster keeps serving, but for what it keeps no second copy of.
 module IDR.Ceph.Node.Roll (roll, stopRoll) where
 
 import Control.Monad (forM_, forever, unless, when)
-import Data.Aeson (FromJSON (..), ToJSON (..), Value, eitherDecodeStrict', object, withObject, (.:), (.=))
-import Data.Aeson.Types (parseMaybe)
+import Data.Aeson (FromJSON (..), Object, ToJSON (..), Value, eitherDecodeStrict', object, withObject, (.!=), (.:), (.:?), (.=))
+import Data.Aeson.Types (Parser, parseEither, parseMaybe)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
@@ -20,6 +20,7 @@ import Data.Map.Strict qualified as M
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
+import Data.Text.Read qualified as T (decimal)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import IDR.Ceph.Command (command)
 import IDR.Ceph.Mesh
@@ -151,18 +152,51 @@ activeNow :: Daemon -> IO Bool
 activeNow this = (== ExitSuccess) . fst <$> systemctl ["is-active", "--quiet", unit this ++ ".service"]
 
 -- Automatic OSDs use the bootstrap principal for roll checks. Their
--- generated OSD profile lacks permission to ask ok-to-stop.
-ceph :: Settings -> Daemon -> [String] -> IO (Maybe String)
-ceph settings' this arguments = do
+-- generated OSD profile lacks permission to ask ok-to-stop. The answer's
+-- output, and the reason when it is no.
+question :: Settings -> Daemon -> [String] -> IO (Maybe String, BS.ByteString)
+question settings' this arguments = do
   -- A monitor asks with the key that it runs with.
   let held = if kind this == Mon then storeKeyring settings' this else keyring this
-  (status, _, errors) <-
+  (status, shown, errors) <-
     command
       "ceph"
       (cephArguments settings' ++ ["--name", principal this, "--keyring", held, "--connect-timeout", "20"] ++ arguments)
   -- The last line: before it, the command warns that the daemon has its socket.
   let said = filter (not . T.null) (map T.strip (T.lines (TE.decodeUtf8Lenient errors)))
-  pure (if status == ExitSuccess then Nothing else Just (T.unpack (if null said then "no answer" else last said)))
+  pure (if status == ExitSuccess then Nothing else Just (T.unpack (if null said then "no answer" else last said)), shown)
+
+ceph :: Settings -> Daemon -> [String] -> IO (Maybe String)
+ceph settings' this arguments = fst <$> question settings' this arguments
+
+-- Whether Ceph refuses to do without an OSD only for pools that never can:
+-- those that need every copy that they keep, as pools of one copy. Their
+-- placement groups wait for the OSD whenever it restarts, and no time is
+-- better than another. One that is not active now, or of a pool that has a
+-- copy to spare but lacks it now, is worth the wait.
+spareless :: Settings -> Daemon -> BS.ByteString -> IO Bool
+spareless settings' this answer = case eitherDecodeStrict' answer >>= parseEither refused of
+  Right (groups@(_ : _), []) -> do
+    (failure, shown) <- question settings' this ["osd", "dump", "--format", "json"]
+    let tight = either (const []) id (eitherDecodeStrict' shown >>= parseEither pools)
+    pure (null failure && all ((`elem` map Just tight) . poolOf) groups)
+  _ -> pure False
+  where
+    refused = withObject "ok-to-stop" $ \o -> do
+      let groups field = o .:? field .!= [] :: Parser [Text]
+      waited <- mapM groups ["unknown_pgs", "bad_no_pool_pgs", "bad_already_inactive"]
+      (,concat waited) <$> groups "bad_become_inactive"
+    pools = withObject "OSD map" $ \o -> do
+      listed <- o .: "pools"
+      concat <$> mapM (withObject "pool" tightest) (listed :: [Value])
+    tightest :: Object -> Parser [Integer]
+    tightest p = do
+      (number, kept, needed) <- (,,) <$> p .: "pool" <*> p .: "size" <*> p .: "min_size"
+      pure [number | kept <= (needed :: Integer)]
+    -- A placement group is named <pool>.<hexadecimal number>.
+    poolOf group = case T.decimal group of
+      Right (number, rest) | "." `T.isPrefixOf` rest -> Just number
+      _ -> Nothing
 
 -- Ceph's order for a new release: the monitors first, then the managers, the
 -- OSDs, and the metadata servers. A daemon waits while one of a kind before
@@ -216,7 +250,9 @@ cluster settings' this = case kind this of
         unless (not (BS.null raw) && BC.all (\c -> c >= '0' && c <= '9') raw) $ fail "Invalid OSD number"
         pure (BC.unpack raw)
       _ -> pure (nameString (name this))
-    ceph settings' this ["osd", "ok-to-stop", number]
+    (refusal, answer) <- question settings' this ["osd", "ok-to-stop", number, "--format", "json"]
+    alone <- if null refusal then pure False else spareless settings' this answer
+    pure (if alone then Nothing else refusal)
   -- A mirror serves no data: it catches up once it runs again.
   _ -> ceph settings' this ["fsid"]
 

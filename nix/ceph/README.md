@@ -159,8 +159,10 @@ after creation.
 Changing a daemon's startup settings restarts the affected daemons one at
 a time across the cluster. Monitors and OSDs wait until Ceph says they
 can stop. With fewer than three monitors, a monitor restarts without that
-answer, and the cluster pauses until it is back. Managers and metadata
-servers can restart without a standby.
+answer, and the cluster pauses until it is back. An OSD also restarts when
+only pools with a `size` no larger than their `min_size` need it, such as
+pools with one copy. Their data on that OSD is unavailable until it is back.
+Managers and metadata servers can restart without a standby.
 For an immediate manual restart, run
 `systemctl restart ceph-osd-0.service` on the machine that runs `osd.0`.
 

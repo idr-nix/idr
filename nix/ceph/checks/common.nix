@@ -137,7 +137,7 @@
   };
 
   # The administrator's `ceph`, for a check's script.
-  script = ''
+  tools = ''
     # A command that was asked before the monitors had a quorum may wait long
     # for them: it is given up and asked again.
     admin = "timeout 30 idr-ceph ceph ceph "
@@ -171,33 +171,39 @@
         except Exception:
             mesh_state(machine, service)
             raise
-
-    def switch(specialisation, machines=None):
-        # On every machine at once, as a deployment reaches them.
-        targets = machines or [alpha, beta, gamma]
-        unit = f"switch-{specialisation}"
-        for machine in targets:
-            machine.succeed(f"systemd-run --unit={unit} /run/booted-system/specialisation/{specialisation}/bin/switch-to-configuration test")
-        for machine in targets:
-            machine.wait_until_succeeds(f"systemctl show {unit}.service --property=ActiveState --value | grep -Eq '^(inactive|failed)$'", timeout=180)
-            machine.succeed(f"test \"$(systemctl show {unit}.service --property=Result --value)\" = success")
-
-    def form_cluster(*others):
-        start_all()
-        alpha.wait_for_unit("idr-etcd-rbac-main.service")
-        for machine in [alpha, beta, gamma]:
-            machine.succeed("systemctl start --no-block ceph.service")
-        for machine, service in others:
-            machine.succeed(f"systemctl start --no-block {service}.service")
-        for machine in [alpha, beta, gamma]:
-            machine.wait_for_unit("ceph.service", timeout=180)
-            # The mesh has registered the workload, which then has its address.
-            try:
-                machine.wait_until_succeeds("test -e /run/idr-mesh-agent/registered/ceph", timeout=120)
-            except Exception:
-                mesh_state(machine, "ceph")
-                raise
-        alpha.wait_until_succeeds(admin + "quorum_status --format json | jq -e '.quorum_names | length == 3'", timeout=180)
-        alpha.wait_until_succeeds(admin + "osd dump --format json | jq -e '[.osds[] | select(.up == 1)] | length == 3'", timeout=240)
   '';
+
+  # The same, and what the checks do on all three machines.
+  script =
+    tools
+    + ''
+
+      def switch(specialisation, machines=None):
+          # On every machine at once, as a deployment reaches them.
+          targets = machines or [alpha, beta, gamma]
+          unit = f"switch-{specialisation}"
+          for machine in targets:
+              machine.succeed(f"systemd-run --unit={unit} /run/booted-system/specialisation/{specialisation}/bin/switch-to-configuration test")
+          for machine in targets:
+              machine.wait_until_succeeds(f"systemctl show {unit}.service --property=ActiveState --value | grep -Eq '^(inactive|failed)$'", timeout=180)
+              machine.succeed(f"test \"$(systemctl show {unit}.service --property=Result --value)\" = success")
+
+      def form_cluster(*others):
+          start_all()
+          alpha.wait_for_unit("idr-etcd-rbac-main.service")
+          for machine in [alpha, beta, gamma]:
+              machine.succeed("systemctl start --no-block ceph.service")
+          for machine, service in others:
+              machine.succeed(f"systemctl start --no-block {service}.service")
+          for machine in [alpha, beta, gamma]:
+              machine.wait_for_unit("ceph.service", timeout=180)
+              # The mesh has registered the workload, which then has its address.
+              try:
+                  machine.wait_until_succeeds("test -e /run/idr-mesh-agent/registered/ceph", timeout=120)
+              except Exception:
+                  mesh_state(machine, "ceph")
+                  raise
+          alpha.wait_until_succeeds(admin + "quorum_status --format json | jq -e '.quorum_names | length == 3'", timeout=180)
+          alpha.wait_until_succeeds(admin + "osd dump --format json | jq -e '[.osds[] | select(.up == 1)] | length == 3'", timeout=240)
+    '';
 }
