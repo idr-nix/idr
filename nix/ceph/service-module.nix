@@ -798,8 +798,8 @@ in {
   options.idr.ceph = {
     package = mkOption {
       type = types.package;
-      default = pkgs.ceph;
-      defaultText = lib.literalExpression "pkgs.ceph";
+      default = pkgs.callPackage ./package.nix {};
+      defaultText = lib.literalMD "nixpkgs' Ceph with the patches that `nix/ceph/package.nix` in IDR explains, the flake's package `ceph`";
       description = "The Ceph package.";
     };
 

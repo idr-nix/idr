@@ -16,6 +16,7 @@ top: {lib, ...}: {
     available = lib.meta.availableOn pkgs.stdenv.hostPlatform pkgs.ceph;
   in {
     packages = lib.optionalAttrs available {
+      ceph = pkgs.callPackage ./package.nix {};
       idr-ceph = pkgs.callPackage ./programs {};
       idr-ceph-admin = pkgs.callPackage ./admin.nix {};
     };
@@ -24,6 +25,22 @@ top: {lib, ...}: {
       ceph-evaluation = assert import ./checks/evaluation.nix {inherit top lib system;};
         pkgs.runCommand "ceph-evaluation" {} "touch $out";
     };
+  };
+
+  idr.reminders.ceph-initial-read-lease = {
+    description = ''
+      Check whether nixpkgs' Ceph sets the length of read leases when an OSD
+      creates a placement group: PeeringState's constructor assigns
+      `readable_interval` (https://tracker.ceph.com/issues/81851, merged into
+      main as https://github.com/ceph/ceph/pull/72799).
+
+      Once it does, remove nix/ceph/ceph-initial-read-lease.patch with
+      nix/ceph/package.nix, make `idr.ceph.package` default to `pkgs.ceph`,
+      which is not compiled here then, and run the ceph-single check, which
+      moves placement groups between OSDs.
+    '';
+    lastReviewedAt = 1797897600; # 2026-12-22 UTC
+    reviewIntervalSec = 60 * 24 * 60 * 60;
   };
 
   idr.reminders.ceph-release = {

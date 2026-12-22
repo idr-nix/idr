@@ -176,6 +176,30 @@ top: {lib, ...}: {
               assert placed == {(True, 0), (True, 1), (False, 2)}, placed
               alpha.wait_until_succeeds(healthy, timeout=120)
 
+          with subtest("placement groups serve on the OSD that they moved to"):
+              epoch = admin + "osd dump --format json | jq .epoch"
+
+              def quiet():
+                  # The manager resizes pools in steps, each with a new map.
+                  alpha.wait_until_succeeds(f"before=$({epoch}); sleep 8; test $({epoch}) = $before", timeout=180)
+
+              # osd.0 hands over its groups late, on the newest map: osd.2 has
+              # announced itself for those of osd.1, and no other map follows.
+              alpha.succeed(admin + "osd pool set noautoscale", admin + "osd pool create moving 8 8 replicated slow")
+              alpha.wait_until_succeeds(admin + "pg ls-by-pool moving --format json | jq -e '.pg_stats | (map(.acting[0]) | unique) == [0, 1] and all(.state == \"active+clean\")'", timeout=60)
+              # Its next beacon says that it has looked at removed snapshots since
+              # it started, and that makes a map as well.
+              alpha.succeed(admin + "osd set nodown", admin + "tell osd.0 config set osd_beacon_report_interval 1")
+              quiet()
+              # Without a connection to the monitor, osd.0 gets the maps
+              # together afterwards, and not one by one.
+              alpha.succeed("systemctl kill --signal=STOP ceph-osd-0", "systemctl restart ceph-mon-a")
+              alpha.wait_until_succeeds(admin + "osd pool set moving crush_rule fast", timeout=60)
+              alpha.wait_until_succeeds(admin + "osd dump --format json | jq -e '(.pools[] | select(.pool_name == \"moving\").last_change | tonumber) as $moved | .osds[] | select(.osd == 2).up_thru >= $moved'", timeout=60)
+              quiet()
+              alpha.succeed("systemctl kill --signal=CONT ceph-osd-0")
+              alpha.succeed("timeout 20 idr-ceph ceph rados --pool moving ls", admin + "osd unset nodown")
+
           with subtest("a changed setting restarts every OSD, and their only copies are served again"):
               alpha.fail(admin + "osd ok-to-stop 0")
               before = invocations()
