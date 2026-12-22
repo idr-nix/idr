@@ -42,27 +42,17 @@ in {
                   mountOptions = ["noatime" "umask=177"];
                 };
               };
-              p1 = {
+              lvm = {
                 priority = 3;
-                # left 6.94G for swap.
-                size = "470G";
+                size = "100%";
                 content = {
                   inherit passwordFile;
                   type = "luks";
-                  name = "disk-1-p1";
+                  name = "disk-1-lvm";
                   content = {
-                    type = "zfs";
-                    pool = "p1";
+                    type = "lvm_pv";
+                    vg = "vg1";
                   };
-                };
-              };
-              swap = {
-                priority = 4;
-                size = "100%";
-                content = {
-                  type = "swap";
-                  discardPolicy = "both";
-                  randomEncryption = true;
                 };
               };
             };
@@ -93,33 +83,44 @@ in {
                   mountOptions = ["noatime" "umask=177"];
                 };
               };
-              p1 = {
+              lvm = {
                 priority = 3;
-                # left 6.94G for swap.
-                size = "470G";
+                size = "100%";
                 content = {
                   inherit passwordFile;
                   type = "luks";
-                  name = "disk-2-p1";
+                  name = "disk-2-lvm";
                   content = {
-                    type = "zfs";
-                    pool = "p1";
+                    type = "lvm_pv";
+                    vg = "vg2";
                   };
-                };
-              };
-              swap = {
-                priority = 4;
-                size = "100%";
-                content = {
-                  type = "swap";
-                  discardPolicy = "both";
-                  randomEncryption = true;
                 };
               };
             };
           };
         };
       };
+      # A volume group per disk: LVM does not activate a group at boot while one
+      # of its disks is missing, which would take the mirror's other half along.
+      lvm_vg = lib.genAttrs ["vg1" "vg2"] (_: {
+        type = "lvm_vg";
+        lvs = {
+          p1 = {
+            size = "400G";
+            content = {
+              type = "zfs";
+              pool = "p1";
+            };
+          };
+          swap = {
+            size = "8G";
+            content = {
+              type = "swap";
+              randomEncryption = true;
+            };
+          };
+        };
+      });
       zpool.p1 = {
         options.ashift = "12";
         mountpoint = "/p1";
@@ -134,8 +135,8 @@ in {
               {
                 mode = "mirror";
                 members = [
-                  "/dev/mapper/disk-1-p1"
-                  "/dev/mapper/disk-2-p1"
+                  "/dev/vg1/p1"
+                  "/dev/vg2/p1"
                 ];
               }
             ];

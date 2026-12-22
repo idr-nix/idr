@@ -27,11 +27,11 @@ module IDR.Ceph.Node.Run
   )
 where
 
-import Control.Monad (forM_, forever, unless, when)
+import Control.Monad (filterM, forM_, forever, unless, when)
 import Crypto.Hash (SHA256 (..), hashWith)
 import Data.Aeson (FromJSON (..), Value, eitherDecodeStrict', encode, object, withObject, (.:), (.:?), (.=))
 import Data.Aeson.KeyMap qualified as KM
-import Data.Aeson.Types (Parser, parseMaybe)
+import Data.Aeson.Types (Parser, parseEither, parseMaybe)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy qualified as BL
@@ -355,6 +355,17 @@ label disk' target = do
     -- The OSD marks its label ready when its making has finished.
     labels = withObject "labels" $ \o -> mapM (withObject "label" (\l -> (,,) <$> l .:? "osd_uuid" <*> l .:? "ready" <*> l .:? "description")) (KM.elems o) :: Parser [(Maybe Text, Maybe Text, Maybe Text)]
 
+-- Whether the device is larger than BlueStore's label on it says, by more
+-- than BlueStore rounds the size down.
+extended :: FilePath -> IO Bool
+extended target = do
+  shown <- output "ceph-bluestore-tool" ["show-label", "--dev", target]
+  bytes <- output "blockdev" ["--getsize64", target]
+  let sizes = withObject "labels" $ \o -> mapM (withObject "label" (.: "size")) (KM.elems o) :: Parser [Integer]
+  pure $ case (eitherDecodeStrict' shown >>= parseEither sizes, BC.readInteger bytes) of
+    (Right labelled, Just (actual, _)) -> any (<= actual - 1048576) labelled
+    _ -> False
+
 -- Whether the device has no signature that blkid knows.
 blank :: FilePath -> IO Bool
 blank target = do
@@ -464,6 +475,10 @@ prepareOsd settings this disk' directory commissioned extraArgs = do
               logLine ("Attached " ++ extra ++ " to osd." ++ nameString (name this))
             _ -> fail (extra ++ " holds other data than osd." ++ nameString (name this) ++ ": not used")
       links
+      grown <- filterM extended (block disk' : catMaybes [db disk', wal disk'])
+      unless (null grown) $ do
+        callChild "ceph-bluestore-tool" ["bluefs-bdev-expand", "--path", directory]
+        logLine ("Extended osd." ++ nameString (name this) ++ " on " ++ unwords grown)
     Format -> do
       -- Its other devices are written too: each holds nothing, or, when the
       -- main device has this OSD's unfinished label, what that making left.

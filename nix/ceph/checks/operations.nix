@@ -66,10 +66,9 @@ top: {lib, ...}: {
             system.services =
               {ceph = common.service declaration local;}
               // lib.optionalAttrs (name == "alpha") {probe = writer config.system.services.ceph;};
-            specialisation.changed.configuration.system.services = lib.mkForce ({
-                ceph = common.service changed daemons.${name};
-              }
-              // lib.optionalAttrs (name == "alpha") {probe = writer config.specialisation.changed.configuration.system.services.ceph;});
+            specialisation.changed.configuration.system.services =
+              {ceph = lib.mkForce (common.service changed daemons.${name});}
+              // lib.optionalAttrs (name == "alpha") {probe = lib.mkForce (writer config.specialisation.changed.configuration.system.services.ceph);};
           })
           common.daemons;
 

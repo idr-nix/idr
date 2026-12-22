@@ -471,6 +471,9 @@ RocksDB (`db`) or its write-ahead log (`wal`). Declared for an OSD that
 already exists, the device is attached when the OSD restarts in its turn.
 Taking such a device away again is done with Ceph's own tools.
 
+Each device can be an LVM logical volume, such as `/dev/vg1/osd0`. An OSD
+whose volume was extended takes the added space when it restarts.
+
 For encryption at rest, put a secret containing random key material in
 `encryption.key`.
 The module creates LUKS on a blank `device` and uses that key to reopen it.

@@ -777,8 +777,10 @@ top: {
           ++ map (site: "${lib.getExe' pkgs.coreutils "ln"} -sfn /run/${peerRuntime site}/ceph.conf /run/${runtime}-${daemon.name}/${site}.conf") (lib.attrNames cfg.peers);
       }
       // lib.optionalAttrs (sealed daemon) {
-        # Root opens the OSD's encrypted volume.
+        # Root opens the OSD's encrypted volume. cryptsetup then waits on a
+        # semaphore for the host's udev, which has to see it.
         ExecStartPre = ["+${node} unlock ${directory}/node.json ${daemon.id}"];
+        PrivateIPC = false;
         # A stopped OSD leaves its device: free for a disk that is retired.
         ExecStopPost = ["+-${lib.getExe pkgs.cryptsetup} close ${runtime}-osd-${daemon.id}"];
       };

@@ -11,7 +11,7 @@ top: {lib, ...}: {
       testImages = pkgs.writeText "test-images.nix" ''
         {lib, ...}: {
           disko.devices.disk = lib.genAttrs ["disk-1" "disk-2"] (_: {
-            content.partitions.p1.content.extraFormatArgs = ["--pbkdf" "pbkdf2" "--pbkdf-force-iterations" "1000"];
+            content.partitions.lvm.content.extraFormatArgs = ["--pbkdf" "pbkdf2" "--pbkdf-force-iterations" "1000"];
           });
           disko.devices.zpool.p1 = {
             rootFsOptions.compression = lib.mkForce "lz4";

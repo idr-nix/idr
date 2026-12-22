@@ -160,9 +160,10 @@ See [server presets](../nix/preset/README.md) for base settings and persistence.
 
 Set the disk layout in `config/disko.nix` and networking in `config/network.nix`.
 
-The default Disko layout in `config/disko.nix` uses two disks with LUKS-encrypted
-partitions forming a ZFS mirror vdev, plus boot partitions and encrypted swap on
-each disk.
+The default Disko layout in `config/disko.nix` uses two disks, each with boot
+partitions and a LUKS-encrypted LVM volume group. A ZFS pool mirrors one
+volume of each group, another one holds swap, and the rest of the groups is
+left unallocated for later volumes.
 
 Replace the example disk IDs and sizes for your hardware. Use stable
 `/dev/disk/by-id/` paths so disk selection does not depend on discovery order.

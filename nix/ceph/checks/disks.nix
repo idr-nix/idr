@@ -1,7 +1,7 @@
 # Disks and daemons: a daemon's crash report reaches the cluster; an OSD
 # that is declared out is marked out, and stays out; an encrypted OSD's
-# volume gets a new key in place of its old one; an OSD that exists takes a
-# device for its RocksDB.
+# volume gets a new key in place of its old one; an OSD on a logical volume
+# takes another one for its RocksDB, and the space that both are extended by.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
     common = import ./common.nix {inherit top lib;};
@@ -14,10 +14,13 @@ top: {lib, ...}: {
     };
     declaration = common.cluster changes;
     drained = common.cluster (lib.recursiveUpdate changes {idr.ceph.cluster.osds."2".out = true;});
-    daemons = lib.recursiveUpdate common.daemons {gamma.osd."2".encryption.key = common.key "luks";};
-    drainedDaemons = lib.recursiveUpdate common.daemons {
+    daemons = lib.recursiveUpdate common.daemons {
+      beta.osd."1".device = "/dev/vg1/osd1";
+      gamma.osd."2".encryption.key = common.key "luks";
+    };
+    drainedDaemons = lib.recursiveUpdate daemons {
       # A device for an OSD's RocksDB, which the OSD that exists did not have.
-      beta.osd."1".db = "/dev/vdc";
+      beta.osd."1".db = "/dev/vg2/db1";
       gamma.osd."2".encryption = {
         key = common.key "psk";
         previousKey = common.key "luks";
@@ -41,6 +44,10 @@ top: {lib, ...}: {
       in
         common.script
         + ''
+          beta.succeed(
+              "vgcreate vg1 /dev/vdb && lvcreate --yes --size 1500M --name osd1 vg1",
+              "vgcreate vg2 /dev/vdc && lvcreate --yes --size 1G --name db1 vg2",
+          )
           form_cluster()
           alpha.wait_until_succeeds(admin + "fs ls --format json | jq -e '.[0].name == \"shared\"'", timeout=240)
           alpha.wait_until_succeeds(healthy, timeout=240)
@@ -82,11 +89,17 @@ top: {lib, ...}: {
               alpha.wait_until_succeeds(admin + "osd dump --format json | jq -e '[.osds[] | select(.up == 1)] | length == 3'", timeout=120)
 
           with subtest("an OSD that exists takes a device for its RocksDB"):
-              beta.wait_until_succeeds("journalctl --no-pager | grep -F 'Attached /dev/vdc to osd.1'", timeout=240)
+              beta.wait_until_succeeds("journalctl --no-pager | grep -F 'Attached /dev/vg2/db1 to osd.1'", timeout=240)
               alpha.wait_until_succeeds(admin + "osd metadata 1 --format json | jq -e '.bluefs_dedicated_db == \"1\"'", timeout=180)
               alpha.wait_until_succeeds(admin + "osd dump --format json | jq -e '[.osds[] | select(.up == 1)] | length == 3'", timeout=120)
-              # The OSD starts again with the device that it now has.
+
+          with subtest("an OSD that starts again takes the space that its volumes were extended by"):
+              beta.succeed("lvextend --size 1900M vg1/osd1", "lvextend --size 1300M vg2/db1")
               beta.succeed("systemctl restart ceph-osd-1.service")
+              alpha.wait_until_succeeds(
+                  admin + f"osd metadata 1 --format json | jq -e '.bluestore_bdev_size == \"{1900 << 20}\" and .bluefs_db_size == \"{1300 << 20}\"'",
+                  timeout=180,
+              )
               beta.succeed("sleep 20")
               beta.succeed("systemctl is-active ceph-osd-1.service")
               beta.fail("journalctl --no-pager --since -30s | grep -F 'holds other data'")
