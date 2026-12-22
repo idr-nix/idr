@@ -378,4 +378,6 @@ idr.etcd.proxy.application = {
 The proxy binds to its own local IPv6 address and connects to the HTTPS
 endpoints. Clients still supply their etcd credentials. The endpoint and
 `caCert` options are the same as for RBAC; `extraArgs` accepts additional
-`etcd grpc-proxy start` arguments.
+`etcd grpc-proxy start` arguments. When a member's machine loses its power,
+the proxy gives up its connection after 5 to 15 seconds and uses the other
+members.

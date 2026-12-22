@@ -300,10 +300,16 @@ top: {lib, ...}: {
             proxy.wait_until_succeeds("grep -qF 'progress notify:' /tmp/etcd-watch-progress.log", timeout=30)
             proxy.succeed("systemctl stop etcd-watch-progress.service")
 
-        with subtest("keep the local endpoint usable when an upstream member stops"):
-            alpha.shutdown()
-            proxy.wait_until_succeeds(application + "put /application/proxy after-member-stop")
-            assert proxy.succeed(application + "get /application/proxy --print-value-only").strip() == "after-member-stop"
+        with subtest("give up an upstream member that loses its power"):
+            # The proxy has a connection to each member and takes them in turn.
+            proxy.succeed(*[application + "get /application/proxy" for _ in range(6)])
+            alpha.crash()
+            proxy.wait_until_succeeds(application + "put /application/proxy after-member-loss", timeout=30)
+            time.sleep(15)
+            for _ in range(6):
+                assert proxy.succeed(
+                    "timeout 10 " + application + "get /application/proxy --print-value-only"
+                ).strip() == "after-member-loss"
 
         with subtest("keep the local endpoint from unprivileged processes while the proxy is stopped"):
             proxy.succeed("systemctl stop idr-etcd-proxy-application.service")

@@ -89,6 +89,10 @@ in {
                   "[${address name}]:${port}"
                   "--advertise-client-url"
                   "http://${name}.etcd.internal:${port}"
+                  # A member that loses its power or network closes no
+                  # connection. Give it up soon, not when TCP does.
+                  "--dial-keepalive-time=10s"
+                  "--dial-keepalive-timeout=5s"
                 ]
                 ++ proxy.extraArgs);
             };
