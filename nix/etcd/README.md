@@ -380,4 +380,5 @@ endpoints. Clients still supply their etcd credentials. The endpoint and
 `caCert` options are the same as for RBAC; `extraArgs` accepts additional
 `etcd grpc-proxy start` arguments. When a member's machine loses its power,
 the proxy gives up its connection after 5 to 15 seconds and uses the other
-members.
+members. A client whose watch that member served can get the watch canceled:
+the client then watches again, from the revision after its last event.

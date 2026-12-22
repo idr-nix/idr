@@ -53,4 +53,19 @@ top: {lib, ...}: {
     lastReviewedAt = 1796300772; # 2026-12-03 UTC
     reviewIntervalSec = 30 * 24 * 60 * 60;
   };
+
+  idr.reminders.etcd-proxy-watch-ended = {
+    description = ''
+      Review the temporary etcd gRPC proxy fix for watches that end.
+      Check whether upstream tells the clients when the proxy's own watch ends:
+      https://github.com/etcd-io/etcd/blob/main/server/proxy/grpcproxy/watch_broadcast.go
+
+      Run the etcd-proxy regression test with only this patch removed. Once the
+      watches of a lost member end and new ones of the same keys work, remove
+      nix/etcd/grpc-proxy-watch-ended.patch and its entry in
+      nix/etcd/options.nix. Keep the regression tests.
+    '';
+    lastReviewedAt = 1797977461; # 2026-12-23 UTC
+    reviewIntervalSec = 30 * 24 * 60 * 60;
+  };
 }

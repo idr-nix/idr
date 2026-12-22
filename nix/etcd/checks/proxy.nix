@@ -254,10 +254,10 @@ top: {lib, ...}: {
                 timeout=30,
             )
 
-        def start_watch(client, name, key):
+        def start_watch(client, name, key, options=""):
             revision = put_watch_value(client, key, "seed")
             proxy.succeed(
-                f"systemd-run --unit=etcd-watch-{name} --property=Type=exec "
+                f"systemd-run --unit=etcd-watch-{name} --property=Type=exec {options} "
                 "--setenv=PATH=/run/current-system/sw/bin "
                 f"--property=StandardOutput=append:/tmp/etcd-watch-{name}.json "
                 "env ETCDCTL_DIAL_TIMEOUT=30s "
@@ -300,6 +300,17 @@ top: {lib, ...}: {
             proxy.wait_until_succeeds("grep -qF 'progress notify:' /tmp/etcd-watch-progress.log", timeout=30)
             proxy.succeed("systemctl stop etcd-watch-progress.service")
 
+        # Each has a token and a stream of its own, to one of the members. The
+        # other members forget the token after 15 seconds.
+        shared = [f"shared-{n}" for n in range(9)]
+        for n, name in enumerate(shared):
+            start_watch(application, name, f"/application/{name}")
+            # The proxy takes the members in turn. Steps of one length could
+            # always bring the watch to the same one, so use two lengths.
+            if n < 5:
+                proxy.succeed(application + "get /application/proxy")
+        time.sleep(17)
+
         with subtest("give up an upstream member that loses its power"):
             # The proxy has a connection to each member and takes them in turn.
             proxy.succeed(*[application + "get /application/proxy" for _ in range(6)])
@@ -310,6 +321,18 @@ top: {lib, ...}: {
                 assert proxy.succeed(
                     "timeout 10 " + application + "get /application/proxy --print-value-only"
                 ).strip() == "after-member-loss"
+
+        with subtest("end the watches that the lost member served, and serve new ones of the same keys"):
+            ended = []
+            for name in shared:
+                revision = put_watch_value(application, f"/application/{name}", "after-member-loss")
+                if proxy.execute(f"systemctl is-active --quiet etcd-watch-{name}.service")[0] == 0:
+                    assert_watch_event(name, f"/application/{name}", "after-member-loss", revision)
+                else:
+                    ended.append(name)
+                # A member can also refuse a token that it has not received yet.
+                start_watch(application, f"{name}-again", f"/application/{name}", "--property=Restart=on-failure --property=RestartSec=1")
+            assert ended, "the lost member served none of the watches"
 
         with subtest("keep the local endpoint from unprivileged processes while the proxy is stopped"):
             proxy.succeed("systemctl stop idr-etcd-proxy-application.service")

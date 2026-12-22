@@ -205,6 +205,7 @@ in {
                     ./grpc-proxy-forward-lease-keepalive.patch
                     ./grpc-proxy-reconnect-backoff.patch
                     ./grpc-proxy-watch-auth.patch
+                    ./grpc-proxy-watch-ended.patch
                   ];
               });
               defaultText = "pkgs.etcd with gRPC proxy patches";

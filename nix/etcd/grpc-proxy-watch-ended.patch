@@ -1,0 +1,130 @@
+End a client's watch when the proxy's own watch behind it ends.
+
+The proxy shares one watch on etcd between client watches of the same keys, and
+keeps the token of the client that came first. An etcd token expires after 5
+minutes on the members that don't serve it. So when a member is lost later than
+that, the member that takes its watches over refuses them. The proxy dropped
+that answer: clients waited for events forever, and new watches of the same
+keys joined the dead one.
+
+--- a/server/proxy/grpcproxy/watch_broadcast.go
++++ b/server/proxy/grpcproxy/watch_broadcast.go
+@@ -37,6 +37,8 @@
+ 	nextrev int64
+ 	// receivers contains all the client-side watchers to serve.
+ 	receivers map[*watcher]struct{}
++	// ended is set once the server watcher has ended by itself.
++	ended bool
+ 	// responses counts the number of responses
+ 	responses int
+ 	lg        *zap.Logger
+@@ -53,7 +55,13 @@
+ 	}
+ 	wb.add(w)
+ 	go func() {
+-		defer close(wb.donec)
++		end := &pb.WatchResponse{Canceled: true, CancelReason: "etcdserver: the proxy's watch ended"}
++		defer func() {
++			close(wb.donec)
++			if cctx.Err() == nil {
++				wb.end(end)
++			}
++		}()
+ 
+ 		opts := []clientv3.OpOption{
+ 			clientv3.WithRange(w.wr.end),
+@@ -69,6 +77,14 @@
+ 		wp.lg.Debug("watch", zap.String("key", w.wr.key))
+ 
+ 		for wr := range wch {
++			if wr.Canceled {
++				// The last response, before ch closes.
++				end.CompactRevision = wr.CompactRevision
++				if err := wr.Err(); err != nil {
++					end.CancelReason = err.Error()
++				}
++				continue
++			}
+ 			wb.bcast(wr)
+ 			update(wb)
+ 		}
+@@ -92,11 +108,31 @@
+ 	}
+ }
+ 
++// end cancels the client watchers after the server watcher ended by itself, for
++// example because the member that took it over refused its token. The clients
++// then know that they have to watch again.
++func (wb *watchBroadcast) end(resp *pb.WatchResponse) {
++	wb.mu.Lock()
++	wb.ended = true
++	resp.Created = wb.responses == 0
++	receivers := make([]*watcher, 0, len(wb.receivers))
++	for w := range wb.receivers {
++		receivers = append(receivers, w)
++	}
++	wb.mu.Unlock()
++	for _, w := range receivers {
++		w.wps.end(w, resp)
++	}
++}
++
+ // add puts a watcher into receiving a broadcast if its revision at least
+ // meets the broadcast revision. Returns true if added.
+ func (wb *watchBroadcast) add(w *watcher) bool {
+ 	wb.mu.Lock()
+ 	defer wb.mu.Unlock()
++	if wb.ended {
++		return false
++	}
+ 	if wb.nextrev > w.nextrev || (wb.nextrev == 0 && w.nextrev != 0) {
+ 		// wb is too far ahead, w will miss events
+ 		// or wb is being established with a current watcher
+--- a/server/proxy/grpcproxy/watch_broadcasts.go
++++ b/server/proxy/grpcproxy/watch_broadcasts.go
+@@ -64,7 +64,7 @@
+ 		// 1. check if wbswb is behind wb so it won't skip any events in wb
+ 		// 2. ensure wbswb started; nextrev == 0 may mean wbswb is waiting
+ 		// for a current watcher and expects a create event from the server.
+-		if wb.nextrev >= wbswb.nextrev && wbswb.responses > 0 {
++		if !wb.ended && !wbswb.ended && wb.nextrev >= wbswb.nextrev && wbswb.responses > 0 {
+ 			for w := range wb.receivers {
+ 				wbswb.receivers[w] = struct{}{}
+ 				wbs.watchers[w] = wbswb
+--- a/server/proxy/grpcproxy/watch.go
++++ b/server/proxy/grpcproxy/watch.go
+@@ -330,3 +330,34 @@
+ 	}
+ 	wps.watchCh <- resp
+ }
++
++// end removes a watcher whose server watcher has ended and tells the client so,
++// in the way etcd does.
++func (wps *watchProxyStream) end(w *watcher, end *pb.WatchResponse) {
++	wps.mu.Lock()
++	defer wps.mu.Unlock()
++
++	if wps.watchers[w.id] != w {
++		return
++	}
++	wps.ranges.delete(w)
++	delete(wps.watchers, w.id)
++	resp := &pb.WatchResponse{
++		Header:          &pb.ResponseHeader{},
++		WatchId:         w.id,
++		Created:         end.Created,
++		Canceled:        true,
++		CancelReason:    end.CancelReason,
++		CompactRevision: end.CompactRevision,
++	}
++	if w.lastHeader != nil {
++		resp.Header = w.lastHeader.Clone()
++	}
++	if resp.Created {
++		resp.WatchId = clientv3.InvalidWatchID
++	}
++	select {
++	case wps.watchCh <- resp:
++	case <-wps.ctx.Done():
++	}
++}
