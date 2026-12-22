@@ -34,9 +34,15 @@ top: {lib, ...}: {
       idr.coturn = settings;
     };
     failed = config: map (assertion: assertion.message) (lib.filter (assertion: !assertion.assertion) (config.assertions ++ lib.concatMap (service: service.assertions or []) (lib.attrValues config.system.services)));
+    missingRelay = settings:
+      lib.any (lib.hasInfix "Set idr.coturn.relay to") (failed (evaluate {
+        turn = gateway ({settings.no-auth = true;} // settings);
+      }));
+    stun = (evaluate {turn = gateway {settings.stun-only = true;};}).system.services.turn;
     internet =
       (evaluate {
         turn = gateway {
+          relay = "internet";
           public.sources = ["203.0.113.0/24"];
           settings = {
             realm = "turn.example.com";
@@ -80,7 +86,20 @@ top: {lib, ...}: {
       relay = "mesh";
       public.sources = [];
     };
+    mixed = privateGateway {
+      relay = "mesh";
+      privateAddresses = ["10.80.0.10"];
+      public.sources = ["203.0.113.0/24"];
+    };
+    missingSources = failed (evaluate {
+      turn = gateway {
+        relay = "mesh";
+        public.enable = true;
+        settings.no-auth = true;
+      };
+    });
     private = privateGateway {
+      relay = "private";
       privateAddresses = ["10.80.0.10" "fdad:40::10"];
       privatePeers = ["10.81.2.0/24" "fdad:41::42"];
       settings = {
@@ -94,12 +113,14 @@ top: {lib, ...}: {
       privateAddresses = ["10.80.0.10"];
     };
     onlyRelay = privateGateway {
+      relay = "private";
       privateAddresses = ["fdad:40::10"];
       privatePeers = ["fdad:41::/64"];
       privateListeners = false;
     };
     refusing = failed (evaluate {
       turn = gateway {
+        relay = "internet";
         relayTo = ["555555555555"];
         settings = {
           realm = "turn.example.com";
@@ -113,6 +134,7 @@ top: {lib, ...}: {
     userdb = settings:
       (evaluate {
         turn = gateway {
+          relay = "internet";
           inherit settings;
           userdbPassword = secret "postgres";
         };
@@ -128,6 +150,7 @@ top: {lib, ...}: {
     overlap = allow:
       failed (evaluate {
         turn = gateway {
+          relay = "internet";
           settings = {
             listening-port = 443;
             min-port = 443;
@@ -141,7 +164,10 @@ top: {lib, ...}: {
     # A machine with a collector, which checks the gateway's alerts while it
     # is built.
     collecting = evaluateWith [(lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})] {
-      turn = gateway {settings.no-auth = true;};
+      turn = gateway {
+        relay = "internet";
+        settings.no-auth = true;
+      };
     };
     data = builtins.fromJSON (builtins.unsafeDiscardStringContext turn.configData."coturn.json".text);
     # A certificate that an application of the machine renews.
@@ -150,6 +176,7 @@ top: {lib, ...}: {
         turn = {config, ...}: {
           imports = [
             (gateway {
+              relay = "internet";
               settings = {
                 no-auth = true;
                 cert = config.idr.secrets.renewed;
@@ -165,6 +192,7 @@ top: {lib, ...}: {
     renewedData = builtins.fromJSON (builtins.unsafeDiscardStringContext renewed.configData."coturn.json".text);
     plainFile = failed (evaluate {
       turn = gateway {
+        relay = "internet";
         settings = {
           no-auth = true;
           cert = "/var/lib/acme/turn/full.pem";
@@ -173,9 +201,10 @@ top: {lib, ...}: {
       };
     });
     # Without a credential mechanism, coturn would relay for anyone.
-    open = failed (evaluate {turn = gateway {};});
+    open = failed (evaluate {turn = gateway {relay = "internet";};});
     tokens = failed (evaluate {
       turn = gateway {
+        relay = "internet";
         settings = {
           realm = "turn.example.com";
           oauth = true;
@@ -187,6 +216,7 @@ top: {lib, ...}: {
     realmPeers = settings:
       failed (evaluate {
         turn = gateway {
+          relay = "private";
           privateAddresses = ["10.80.0.10"];
           privatePeers = ["10.81.2.0/24"];
           settings = {no-auth = true;} // settings;
@@ -207,7 +237,15 @@ top: {lib, ...}: {
       };
     });
   in {
-    checks.coturn-evaluation = assert lib.assertMsg (lib.sort lib.lessThan (map (entry: "${entry.proto}/${toString (
+    checks.coturn-evaluation = assert lib.assertMsg (missingRelay {}
+      && missingRelay {public.sources = top.idr-lib.allNetworks;}
+      && missingRelay {
+        privateAddresses = ["10.80.0.10"];
+        privatePeers = ["10.81.2.0/24"];
+      }) "Every TURN gateway needs an explicit relay mode, including one with private addresses.";
+    assert lib.assertMsg (stun.idr.network.published == [] && stun.idr.network.dns.upstream == null && stun.idr.network.links.physical.routes == {}) "STUN alone needs no relay ports or internet access.";
+    assert lib.assertMsg (lib.attrNames renewed.idr.network.links.physical.publish == ["coturn-relay-tcp" "coturn-relay-udp"]) "An internet relay publishes its relay ports even with mesh-only listeners.";
+    assert lib.assertMsg (lib.sort lib.lessThan (map (entry: "${entry.proto}/${toString (
           if lib.isInt entry.port
           then entry.port
           else entry.port.from
@@ -223,8 +261,10 @@ top: {lib, ...}: {
     assert lib.assertMsg (internet.idr.network.dns.upstream == "physical" && lib.all (entry: entry.port.from == 1024) (top.idr-lib.enabledValues internet.idr.network.links.physical.routes)) "An internet gateway's relays reach the internet from port 1024 up.";
     assert lib.assertMsg (lib.elem "192.168.0.0-192.168.255.255" internet.idr.coturn.settings.denied-peer-ip) "An internet gateway denies private peers by default.";
     assert lib.assertMsg (!(lib.any (lib.hasInfix "distinct on the same transport") (overlap true)) && lib.any (lib.hasInfix "distinct on the same transport") (overlap false)) "A TCP listener overlaps only a TCP relay.";
-    assert lib.assertMsg (turn.idr.network.links.physical.publish == {} && (turn.idr.network.links.physical.routes or {}) == {}) "A mesh gateway without public listeners publishes nothing and has no internet.";
-    assert lib.assertMsg (noSources.idr.network.published == [] && noSources.idr.network.links.physical.routes == {} && noSources.idr.network.dns.upstream == null) "An empty list of TURN clients must withdraw public listeners and their uplink access.";
+    assert lib.assertMsg (!data.public && turn.idr.network.links.physical.publish == {} && (turn.idr.network.links.physical.routes or {}) == {}) "Explicitly disabling public listeners overrides the source list.";
+    assert lib.assertMsg (!renewed.idr.coturn.public.enable && !noSources.idr.coturn.public.enable && noSources.idr.network.published == [] && noSources.idr.network.links.physical.routes == {} && noSources.idr.network.dns.upstream == null) "Omitted or empty sources leave public listeners disabled.";
+    assert lib.assertMsg (mixed.idr.coturn.privateListeners && mixed.idr.coturn.public.enable && mixed.idr.network.links.physical.publish.coturn-udp.sources == ["203.0.113.0/24"]) "Public and private listeners can run together.";
+    assert lib.assertMsg (lib.any (lib.hasInfix "idr.coturn.public.enable requires") missingSources) "Enabling public listeners requires a source.";
     assert lib.assertMsg (private.idr.coturn.relay == "private" && private.idr.network.links.physical.publish == {} && (private.idr.network.links.physical.routes or {}) == {}) "The private gateway binds its attachment without publishing on the host.";
     assert lib.assertMsg (private.idr.coturn.settings.allowed-peer-ip == ["10.81.2.0-10.81.2.255" "fdad:41:0:0:0:0:0:42-fdad:41:0:0:0:0:0:42"]) "Private peers include the entire IPv4 CIDR and the single permitted IPv6 endpoint.";
     assert lib.assertMsg (map (entry: entry.port) onlyListener.idr.coturn.ipsecRules.inbound == [3478 3478]) "A private listener with mesh relays opens only listener ports on its attachment.";

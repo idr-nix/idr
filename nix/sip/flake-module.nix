@@ -42,6 +42,10 @@ top: {lib, ...}: {
         the daemon takes the calls already in its spool when it starts, and
         writes out a finished recording before it notifies of it and frees
         the stream's buffer after fclose() (it freed it before).
+
+      Remove `open = false` from the trunk sets in nix/sip/gateway.nix
+      once all deployed SIP supervisors can read gateway.json without
+      the open field during a reload.
     '';
     lastReviewedAt = 1795765000; # 2026-11-27 UTC
     reviewIntervalSec = 365 * 24 * 60 * 60;

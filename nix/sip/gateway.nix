@@ -16,10 +16,7 @@ top: {
   inherit (systemdPackage.stdenv.hostPlatform) system;
   pkgs = top.inputs.nixpkgs.legacyPackages.${system};
   meshId = config.idr.mesh.id;
-  common = import ./options.nix {
-    inherit lib;
-    inherit (top.idr-lib) ip;
-  };
+  common = import ./options.nix {inherit lib;};
 
   # The service manager names the unit after the service's full name.
   directory = dirOf config.configData."gateway.json".path;
@@ -154,8 +151,8 @@ top: {
   # set, and the numbers of its inbound trunks choose the trunk of a call. A
   # set's number, from 1000, follows from its sources, so that it stays the
   # same while other sets come and go.
-  # Trunks that register with automatic sources are recognized by their registered
-  # address instead, one set for each provider account.
+  # A registered contact selects its provider account before the gateway
+  # checks the source address. Accounts can share a registrar.
   sourceKey = trunk:
     if trunk.sources != "auto"
     then "s:" + lib.concatStringsSep "," (lib.sort lib.lessThan trunk.sources)
@@ -188,9 +185,10 @@ top: {
         if lib.hasPrefix "h:" key
         then first.host
         else null;
-      # Any source may call the registered address. The provider's host is
-      # where the gateway answers challenges with the account's credentials.
-      open = lib.hasPrefix "r:" key;
+      # Older supervisors read this flag before handing over on reload.
+      open = false;
+      # Keep these addresses out of the general permissions table. They
+      # identify the provider only within the registered account.
       provider =
         if lib.hasPrefix "r:" key
         then first.host

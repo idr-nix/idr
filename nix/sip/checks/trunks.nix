@@ -202,7 +202,6 @@ top: {lib, ...}: {
           psk.exec = "printf %s ${meshFixture.psk}";
           trunks.carrier = {
             host = "edge.carrier.example";
-            sources = "auto";
             domain = "carrier.test";
             port = null;
             fromUser = "+4930999";

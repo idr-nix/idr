@@ -150,7 +150,7 @@ render at directory network = do
     -- which its OPTIONS find up while one has an instance that takes calls.
     let applications = catMaybes [appSet <$> Map.lookup app (apps gateway) | app <- nub (catMaybes [trunkApp <$> Map.lookup trunk (trunks gateway) | trunk <- inbound set])]
     pure $
-      entriesOf Parties ("set:" <> named <> ":") [("calledNumber", calledNumber set), ("open", one (open set)), ("provider", provided), ("apps:n", Just (shown (length applications)))]
+      entriesOf Parties ("set:" <> named <> ":") [("calledNumber", calledNumber set), ("provider", provided), ("apps:n", Just (shown (length applications)))]
         ++ [Entry' Routes ("in:" <> named <> ":" <> number) (Just trunk) | (number, trunk) <- Map.toList (numbers set)]
         ++ [Entry' Parties ("set:" <> named <> ":apps:" <> shown position) (Just application) | (position, application) <- zip [0 :: Int ..] applications]
   ofClients <- forM (Map.toList (clients gateway)) $ \(named, client) -> do

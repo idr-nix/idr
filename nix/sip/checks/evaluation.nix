@@ -26,7 +26,11 @@
             endpoint = "http://localhost:2379";
           };
           system.services.voice = {
-            imports = [top.self.modules.service.mesh top.self.modules.service.sip];
+            imports = [
+              top.self.modules.service.mesh
+              top.self.modules.service.sip
+              {idr.sip.gateways.main.trunks.disabled.host = "disabled.test";}
+            ];
             idr.mesh.id = "222222222222";
             # The stand-ins also send SIP from other ports than the application's,
             # where the gateway's later answers reach them.
@@ -47,7 +51,11 @@
                 domain = "carrier.test";
                 sources = ["192.0.2.1"];
               };
-              trunks.disabled.host = "disabled.test";
+              trunks.provider = {
+                host = "sip.provider.example";
+                direction = "outbound";
+              };
+              trunks.disabled.enable = false;
               clients.disabled = {
                 domain = "closed.test";
                 sources = [];
@@ -86,7 +94,13 @@ in
         file = (source "password").sopsFile;
       }
     ]) "An application must list its gateways' secret files with their machines of other projects."
-  && lib.assertMsg (lib.attrNames app.trunks == ["carrier"] && app.clients == {}) "Missing or empty sources must disable the SIP party even on a shared listener."
+  && lib.assertMsg (lib.attrNames app.trunks
+    == ["carrier" "provider"]
+    && app.trunks.carrier.sources == ["192.0.2.1"]
+    && app.trunks.provider.sources == "auto"
+    && config.system.services.voice.idr.mesh.peers."444444444444".names == ["carrier.test" "sip.provider.example"])
+  "An outbound trunk uses automatic sources by default. Explicit sources replace them, and a disabled trunk contributes no route or name."
+  && lib.assertMsg (app.clients == {}) "An empty source list disables the client group even on a shared listener."
   && lib.assertMsg (lib.any (entry: entry.proto == "udp" && entry.port == 506) (top.idr-lib.enabledValues config.system.services.gateway.idr.network.links.physical.routes)) "A gateway must reach a UDP trunk on a port below 1024."
   && lib.assertMsg
   (gateway.idr.mesh.singleton.enable

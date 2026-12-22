@@ -2,7 +2,8 @@
 
 A TURN gateway runs coturn on the [service mesh](../mesh/README.md). Clients
 use STUN to discover their public address and TURN to allocate a relay.
-Choose `idr.coturn.relay` for the peer the client needs to reach.
+Set `idr.coturn.relay` on each TURN gateway for the peers its clients reach.
+For STUN alone, set `idr.coturn.settings.stun-only = true` and omit `relay`.
 
 | Relay mode | Address returned to the client | Reachable peers |
 |---|---|---|
@@ -10,7 +11,6 @@ Choose `idr.coturn.relay` for the peer the client needs to reach.
 | `"mesh"` | Gateway's mesh IPv6 address | Services in `relayTo` |
 | `"private"` | Assigned private address | Hosts or networks in `privatePeers` |
 
-The default is `"internet"`, or `"private"` when `privateAddresses` is set.
 Mesh and IPv6-only private relays default to IPv6 when clients omit the
 address family. Give each relay mode its own gateway service and mesh ID.
 Use different listening ports for gateways that publish listeners on the same
@@ -26,8 +26,8 @@ SOPS files.
 See [roles](../../docs/mk-role.md) and [certificates](../idr/certs/README.md#use-a-certificate).
 
 Import `inputs.idr.modules.service.coturn` in the gateway service. For an
-internet gateway, omit `relay` and `relayTo` and declare mesh peers only for
-services that use the gateway over the mesh.
+internet gateway, set `relay = "internet"`, omit `relayTo` and declare mesh
+peers only for services that use the gateway over the mesh.
 
 ```nix
 # nix/role/turn/nixos-module.nix
@@ -136,6 +136,7 @@ system.services.turn = {config, ...}: {
   ];
   idr.secrets.rest = {sopsFile = ./turn-rest.enc.json; key = "rest";};
   idr.coturn = {
+    relay = "private";
     privateAddresses = config.idr.ipsecAttachment.addresses;
     privatePeers = ["10.81.2.0/24"];
     settings = {
@@ -148,10 +149,9 @@ system.services.turn = {config, ...}: {
 };
 ```
 
-Private addresses enable private listeners and disable public listeners by
-default. Give customer clients a TURN URI such as `turn:10.80.0.10:3478`
-or use a DNS name for that address. Set `privateListeners = false` to
-serve clients through the mesh listener alone.
+Private addresses enable private listeners by default. Give customer clients
+a TURN URI such as `turn:10.80.0.10:3478` or use a DNS name for that address.
+Set `privateListeners = false` to turn off the private listeners.
 
 Every realm may relay to all of `privatePeers` by default. To give each
 realm its own peers among them, set `settings.allowed-peer-ip = []` and
@@ -198,7 +198,7 @@ For long-term passwords, set `lt-cred-mech = true` and supply users in
 `database.users` or `settings.user`. Set `settings.realm` for either
 credential mechanism. Use separate gateways if you offer both. TURN requires
 credentials unless you explicitly allow anonymous relaying with
-`no-auth = true`. Set `stun-only = true` for STUN alone.
+`no-auth = true`.
 
 On the example gateway, any valid credential grants access to the media ports
 of every service in `relayTo`. Use separate gateways for different sets of peers.
@@ -211,13 +211,20 @@ of every service in `relayTo`. Use separate gateways for different sets of peers
 | `tls-listening-port` | 5349, TLS over TCP and optional DTLS over UDP | The same clients, when both `cert` and `pkey` are set. Set `dtls = true` to enable DTLS. |
 | `min-port`, `max-port` | 20000–29999, UDP and TCP | Peers allowed by the [relay mode](#turn-and-stun-gateways). |
 
-Set `idr.coturn.public.sources` to the client networks or `top.idr-lib.allNetworks`.
-Omitting the list, setting it to `[]` or setting `idr.coturn.public.enable = false`
-disables public listeners. Keep at least one listener enabled and
+Set `idr.coturn.public.sources` to the client networks or `top.idr-lib.allNetworks`
+to enable public listeners, even on a gateway with private addresses.
+The list defaults to empty. Set `idr.coturn.public.enable = false` to
+disable public listeners while keeping an imported source list.
+
+Keep at least one listener enabled and
 choose listening ports outside the relay range of the same transport. With
 `no-tcp-relay = true`, the gateway opens only UDP relay ports, and with
 `no-udp-relay = true` only TCP ones. Clients can still allocate a UDP relay
 through a TCP or TLS listener.
+
+With `relay = "internet"`, IDR publishes the relay range for peers on any
+network, even when only mesh clients can allocate a relay. The client
+list in `public.sources` applies only to the listening ports.
 
 Each allocation uses a relay port, so an instance holds at most 10000
 allocations at once by default. Widen the range or add instances for more

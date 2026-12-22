@@ -115,12 +115,13 @@ top: {
   listeners;
   listenerEntries = lib.attrValues listenerRules;
   listenerPorts = lib.unique (map (entry: entry.port) listenerEntries);
-  publicListeners = cfg.public.enable && cfg.public.sources != [];
+  hasPublicSources = cfg.public.sources != [];
+  stunOnly = set "stun-only";
   relayPorts = {
     from = get "min-port" 20000;
     to = get "max-port" 29999;
   };
-  relayEntries = lib.optionals (!(set "stun-only")) (
+  relayEntries = lib.optionals (!stunOnly) (
     lib.optional (!(set "no-udp-relay")) {
       proto = "udp";
       port = relayPorts;
@@ -269,9 +270,15 @@ top: {
     };
 
   data = {
-    inherit (cfg) relay slots drainLimit privateAddresses privateListeners;
+    inherit (cfg) slots drainLimit privateAddresses privateListeners;
+    # The supervisor needs an address for relay-ip even when stun-only
+    # disables allocations. The mesh address needs no uplink.
+    relay =
+      if cfg.relay == null
+      then "mesh"
+      else cfg.relay;
     inherit listeners;
-    public = publicListeners;
+    public = cfg.public.enable;
     slotPorts = cfg.slotPorts.from;
     maxLifetime = get "max-allocate-lifetime" 3600;
     cli = set "cli";
@@ -345,20 +352,15 @@ in {
     };
 
     relay = mkOption {
-      type = types.enum ["internet" "mesh" "private"];
-      default =
-        if cfg.privateAddresses == []
-        then "internet"
-        else "private";
-      defaultText = "private when privateAddresses are set, otherwise internet";
+      type = types.nullOr (types.enum ["internet" "mesh" "private"]);
+      default = null;
       description = ''
-        Where the gateway's relays are. With `"internet"`, on the host's public
-        addresses, for peers on the internet: clients there, and mesh
-        services that allocate over the mesh. With `"mesh"`, on the gateway's mesh
-        address, for clients on the internet that reach the mesh services of
-        `relayTo`; allocations without an address family are IPv6 then.
-        With `"private"`, on the workload's `privateAddresses`, for
-        the networks in `privatePeers`. Each gateway has one relay mode.
+        Relay mode, required unless `settings.stun-only` is true.
+        `"internet"` publishes the relay ports on the host's public addresses,
+        including for clients that allocate over the mesh. `"mesh"` relays to
+        the services in `relayTo` from the gateway's mesh IPv6 address.
+        `"private"` relays to the networks in `privatePeers` from the workload's
+        `privateAddresses`.
       '';
     };
 
@@ -401,15 +403,15 @@ in {
     public = {
       enable = mkOption {
         type = types.bool;
-        default = cfg.privateAddresses == [];
-        defaultText = "true when privateAddresses are empty";
+        default = hasPublicSources;
+        defaultText = lib.literalMD "true when `public.sources` is nonempty";
         description = "Whether the host's addresses forward the listening ports to the gateway.";
       };
       sources = mkOption {
         type = types.listOf types.nonEmptyStr;
         default = [];
         example = ["203.0.113.0/24" "2001:db8::/32"];
-        description = "Addresses or networks that may reach the listening ports from the internet. An empty list disables public listeners.";
+        description = "Client addresses or networks allowed to reach the public listening ports.";
       };
     };
 
@@ -577,7 +579,7 @@ in {
       }
       {
         # Without a credential mechanism, coturn relays for anyone.
-        assertion = rest || set "lt-cred-mech" || settings ? user || set "no-auth" || set "stun-only";
+        assertion = rest || set "lt-cred-mech" || settings ? user || set "no-auth" || stunOnly;
         message = "idr.coturn.settings needs use-auth-secret or lt-cred-mech: without them, coturn relays for anyone. Set no-auth to mean that, or stun-only for a gateway without TURN.";
       }
       {
@@ -604,8 +606,16 @@ in {
         message = "idr.coturn.settings.denied-peer-ip denies every peer, as it does by default with a mesh or private relay, so database.deniedPeerIps cannot take effect: limit a private relay's realms with allowedPeerIps, and use a gateway for each set of mesh peers.";
       }
       {
+        assertion = stunOnly || cfg.relay != null;
+        message = ''Set idr.coturn.relay to "internet", "mesh" or "private" for TURN, or set idr.coturn.settings.stun-only = true for STUN alone.'';
+      }
+      {
         assertion = cfg.relayTo == [] || cfg.relay == "mesh";
         message = "idr.coturn.relayTo needs relay = \"mesh\".";
+      }
+      {
+        assertion = cfg.public.enable -> hasPublicSources;
+        message = "idr.coturn.public.enable requires at least one client address or network in idr.coturn.public.sources.";
       }
       {
         assertion = (privateRelay || cfg.privateListeners) == (cfg.privateAddresses != []);
@@ -616,7 +626,7 @@ in {
         message = "Addresses in idr.coturn.privateAddresses must be distinct.";
       }
       {
-        assertion = (privateRelay || cfg.privatePeers == []) && (!privateRelay || set "stun-only" || cfg.privatePeers != []);
+        assertion = (privateRelay || cfg.privatePeers == []) && (!privateRelay || stunOnly || cfg.privatePeers != []);
         message = "A private coturn relay needs its allowed privatePeers, and privatePeers need a private relay.";
       }
       {
@@ -724,7 +734,8 @@ in {
     idr.network = {
       nftables.tables.coturn_private = lib.mkIf (cfg.privateAddresses != []) {content = privateFirewall;};
       links.physical.publish =
-        lib.optionalAttrs publicListeners (lib.mapAttrs (_: entry: entry // {inherit (cfg.public) sources;}) listenerRules)
+        # Report missing sources at public.enable before validating individual publications.
+        lib.optionalAttrs (cfg.public.enable && hasPublicSources) (lib.mapAttrs (_: entry: entry // {inherit (cfg.public) sources;}) listenerRules)
         // lib.optionalAttrs (cfg.relay == "internet") (lib.listToAttrs (map (entry:
           lib.nameValuePair "coturn-relay-${entry.proto}" (entry // {sources = top.idr-lib.allNetworks;}))
         relayEntries));
@@ -732,8 +743,8 @@ in {
       # with public listeners sends UDP to its clients' ports, when it sends
       # first after a silence that outlasted the flow; its relays are on the
       # mesh.
-      dns.upstream = lib.mkIf (cfg.relay == "internet" || publicListeners) "physical";
-      links.physical.routes = lib.mkIf (cfg.relay == "internet" || publicListeners) (top.idr-lib.uplinkRoutes (top.idr-lib.portRules (
+      dns.upstream = lib.mkIf (cfg.relay == "internet" || cfg.public.enable) "physical";
+      links.physical.routes = lib.mkIf (cfg.relay == "internet" || cfg.public.enable) (top.idr-lib.uplinkRoutes (top.idr-lib.portRules (
         map (entry:
           entry
           // {
@@ -743,8 +754,8 @@ in {
             };
           })
         (
-          if cfg.relay == "internet"
-          then lib.unique (map (entry: {inherit (entry) proto;}) relayEntries ++ lib.optional (publicListeners && (listeners.udp != null || listeners.dtls != null)) {proto = "udp";})
+          if cfg.relay == "internet" || cfg.relay == null
+          then lib.unique (map (entry: {inherit (entry) proto;}) relayEntries ++ lib.optional (cfg.public.enable && (listeners.udp != null || listeners.dtls != null)) {proto = "udp";})
           else [{proto = "udp";}]
         )
       )));

@@ -9,6 +9,7 @@ top: {lib, ...}: {
     turnId = "777777777777";
     meshTurnId = "888888888888";
     privateTurnId = "999999999999";
+    stunId = "666666666666";
     mediaId = "555555555555";
     certificate = name:
       pkgsLinux.runCommand "coturn-test-${name}.pem" {nativeBuildInputs = [pkgsLinux.openssl];} ''
@@ -44,6 +45,7 @@ top: {lib, ...}: {
               id = mediaId;
               peers.${turnId}.psk = meshFixture.secret "psk";
               peers.${privateTurnId}.psk = meshFixture.secret "psk";
+              peers.${stunId}.psk = meshFixture.secret "psk";
               peers.${meshTurnId} = {
                 psk = meshFixture.secret "psk";
                 inbound.relay = {
@@ -75,6 +77,7 @@ top: {lib, ...}: {
               id = turnId;
               peers.${mediaId}.psk = meshFixture.secret "psk";
             };
+            idr.coturn.relay = "internet";
             idr.coturn.public.sources = top.idr-lib.allNetworks;
             idr.coturn.settings = {
               realm = "turn.test";
@@ -125,6 +128,7 @@ top: {lib, ...}: {
               peers.${mediaId}.psk = meshFixture.secret "psk";
             };
             idr.coturn = {
+              relay = "private";
               privateAddresses = ["172.29.0.1" "fdad:29::1"];
               # The realm's own peers, among those of the network.
               privatePeers = ["172.29.0.0/24" "fdad:29::/64"];
@@ -137,6 +141,13 @@ top: {lib, ...}: {
                 no-tcp-relay = true;
               };
             };
+            systemd.service.wantedBy = lib.mkOverride 900 [];
+          };
+          system.services.stun = {
+            imports = [top.self.modules.service.coturn];
+            idr.mesh.id = stunId;
+            idr.mesh.peers.${mediaId}.psk = meshFixture.secret "psk";
+            idr.coturn.settings.stun-only = true;
             systemd.service.wantedBy = lib.mkOverride 900 [];
           };
         };
@@ -168,12 +179,17 @@ top: {lib, ...}: {
 
         setup_mesh()
         alpha.succeed("systemctl start media.service")
-        beta.succeed("systemctl start turn.service turnmesh.service")
-        for machine, service in [(alpha, "media"), (beta, "turn"), (beta, "turnmesh")]:
+        beta.succeed("systemctl start turn.service turnmesh.service stun.service")
+        for machine, service in [(alpha, "media"), (beta, "turn"), (beta, "turnmesh"), (beta, "stun")]:
             wait_registered(machine, service)
         for unit in ["turn", "turnmesh"]:
             beta.wait_until_succeeds(f"test -s /run/idr-coturn-{unit}/status.json", timeout=60)
         alpha.succeed("systemd-run --unit=peer turnutils_peer -L 192.168.1.1 -p 3480")
+
+        with subtest("a STUN-only gateway answers on the mesh without a relay mode"):
+            server = mesh_address(beta, "stun")
+            media = mesh_address(alpha, "media")
+            alpha.wait_until_succeeds(inside(f"${lib.getExe' coturn "turnutils_stunclient"} {server} 2>&1 | grep -F {media}", "media"), timeout=60)
 
         with subtest("private TURN allocates on the attached interface for both address families"):
             # A private client and media peer on an isolated link. The IPsec

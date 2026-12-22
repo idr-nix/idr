@@ -452,7 +452,6 @@ top: {lib, ...}: {
                   # A provider that sends calls to the address that the gateway
                   # registers.
                   trunks.registered = {
-                    sources = "auto";
                     host = "192.168.1.1";
                     port = 5080;
                     domain = "registrar.test";
@@ -834,6 +833,16 @@ top: {lib, ...}: {
                 retry(registered, timeout_seconds=60)
                 user = found["user"]
                 alpha.succeed(f"grep -q 'Contact: <sip:{user}@192.168.1.2:5060>' /tmp/registrar.log")
+                # The same registered contact on the same listener from a
+                # source outside this provider's addresses.
+                alpha.succeed("ip address add 192.168.1.14/24 dev eth1")
+                alpha.fail(
+                    f"${sipp} -sf ${./provider-uac.xml} 192.168.1.2:5060 -s {user} -key to +4930222 -i 192.168.1.14 -p 5078"
+                    + " -mi 192.168.1.14 -m 1 -timeout 3 -timeout_error -nostdin -trace_msg -message_file /tmp/unlisted.log"
+                )
+                alpha.succeed("grep -q 'message sent' /tmp/unlisted.log")
+                alpha.fail("grep -q 'message received' /tmp/unlisted.log")
+                alpha.succeed("ip address del 192.168.1.14/24 dev eth1")
                 alpha.succeed(
                     f"${sipp} -sf ${./provider-uac.xml} 192.168.1.2:5060 -s {user} -key to +4930222 -i 192.168.1.1 -p 5071"
                     + " -mi 192.168.1.1 -rtp_echo -m 1 -d 2000 -timeout 60 -timeout_error -trace_err -nostdin"

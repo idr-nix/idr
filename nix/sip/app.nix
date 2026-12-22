@@ -7,10 +7,8 @@ top: {
   ...
 }: let
   inherit (lib) mkOption types;
-  common = import ./options.nix {
-    inherit lib;
-    inherit (top.idr-lib) ip;
-  };
+  common = import ./options.nix {inherit lib;};
+  sourceList = types.listOf (types.addCheck types.str top.idr-lib.ip.isNetwork);
   app = config.idr.sip;
   meshId = config.idr.mesh.id;
   meshPrefix = config.idr.mesh.ipv6Prefix;
@@ -81,6 +79,11 @@ top: {
 
   trunk = types.submodule ({config, ...}: {
     options = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Connect this trunk to the application through the gateway.";
+      };
       host = mkOption {
         type = types.strMatching "[A-Za-z0-9.:-]+";
         example = "sip.provider.example";
@@ -143,8 +146,8 @@ top: {
           prefixes of them that end in `*`; all of the trunk's calls when
           empty. A number wins over prefixes, and a longer prefix over a
           shorter one. Trunks with the same sources must not share numbers
-          or prefixes. With `sources = "auto"`, the host or registered
-          account identifies the source.
+          or prefixes. With `sources = "auto"`, registration groups trunks
+          by provider account and other trunks share a group by host.
         '';
       };
       outboundNumbers = mkOption {
@@ -175,7 +178,17 @@ top: {
           gets it in the Request-URI.
         '';
       };
-      sources = common.sources {trunk = true;};
+      sources = mkOption {
+        type = types.either (types.enum ["auto"]) sourceList;
+        default = "auto";
+        example = ["192.0.2.0/27" "2001:db8:5::/48"];
+        description = ''
+          Addresses or networks the provider may send SIP requests from,
+          including requests during a call. `"auto"` uses the addresses of
+          `host` and, with `port = null`, its DNS SRV targets. A nonempty
+          list replaces those addresses.
+        '';
+      };
       mediaEncryption = common.mediaEncryption "the provider";
       codecs = common.codecs "the provider";
       t38 = common.t38 "the provider";
@@ -221,9 +234,9 @@ top: {
           A registration that the gateway keeps up at the provider's `host`, for
           providers that send calls only to a registered address. One instance
           of the gateway registers at a time, and another takes over when it
-          stops. With `sources = "auto"`, calls to the registered address
-          can come from any source. Trunks with the same provider account must
-          have the same registration.
+          stops. The gateway checks the source of calls to the registered
+          contact too. Trunks with the same provider account must have the
+          same registration.
         '';
       };
       pings = common.pings "the provider";
@@ -297,7 +310,16 @@ top: {
           share their origins: any, when one of them lists none.
         '';
       };
-      sources = common.sources {trunk = false;};
+      sources = mkOption {
+        type = sourceList;
+        default = [];
+        example = ["192.0.2.0/27" "2001:db8:5::/48"];
+        description = ''
+          Addresses or networks allowed to send SIP requests. The gateway
+          checks the source even with valid credentials. An empty list
+          disables this client group.
+        '';
+      };
       mediaEncryption = common.mediaEncryption "the client group";
       codecs = common.codecs "the client group";
       t38 = common.t38 "the client group's phones";
@@ -508,7 +530,7 @@ in {
           trunks = mkOption {
             type = types.attrsOf trunk;
             default = {};
-            apply = lib.filterAttrs (_: t: t.sources != []);
+            apply = lib.filterAttrs (_: t: t.enable);
             description = "SIP trunks that the gateway connects the application to, by names of letters, digits, `-` and `_`.";
           };
           clients = mkOption {
@@ -566,7 +588,7 @@ in {
             then null
             else gateway.authentication.username;
           trunks = lib.mapAttrs (_: trunk:
-            builtins.removeAttrs trunk ["authentication" "registration"]
+            builtins.removeAttrs trunk ["enable" "authentication" "registration"]
             // {
               authUser =
                 if trunk.authentication == null
@@ -636,6 +658,10 @@ in {
       {
         assertion = lib.all (gateway: lib.all lib.id (lib.mapAttrsToList (name: _: builtins.match "[A-Za-z0-9_-]{1,40}" name != null) (gateway.trunks // gateway.clients))) (lib.attrValues config.idr.sip.gateways);
         message = "Names of idr.sip.gateways.<name>.trunks and clients may only contain letters, digits, - and _, at most 40.";
+      }
+      {
+        assertion = lib.all (gateway: lib.all (trunk: trunk.sources != []) (lib.attrValues gateway.trunks)) (lib.attrValues config.idr.sip.gateways);
+        message = ''A SIP trunk needs sources = "auto" or a nonempty source list. Set enable = false to disable the trunk.'';
       }
       {
         assertion = lib.all (gateway: lib.all (trunk: builtins.match "[0-9.]+|.*:.*" trunk.host == null || trunk.domain != trunk.host) (lib.attrValues gateway.trunks)) (lib.attrValues config.idr.sip.gateways);

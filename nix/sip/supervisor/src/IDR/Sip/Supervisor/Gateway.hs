@@ -100,7 +100,6 @@ instance FromJSON Trunk where
 data Set = Set
   { sources :: [Text],
     setHost :: Maybe Text,
-    open :: Bool,
     provider :: Maybe Text,
     srv :: [Text],
     calledNumber :: Maybe Text,
@@ -110,7 +109,7 @@ data Set = Set
 
 instance FromJSON Set where
   parseJSON = withObject "set" $ \o ->
-    Set <$> o .: "sources" <*> o .:? "host" <*> o .: "open" <*> o .:? "provider" <*> o .: "srv" <*> (fmap scalar' (o .:? "calledNumber")) <*> o .: "inbound" <*> o .: "numbers"
+    Set <$> o .: "sources" <*> o .:? "host" <*> o .:? "provider" <*> o .: "srv" <*> (fmap scalar' (o .:? "calledNumber")) <*> o .: "inbound" <*> o .: "numbers"
     where
       scalar' :: Maybe Value -> Maybe Text
       scalar' = (>>= scalar)
