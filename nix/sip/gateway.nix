@@ -1625,7 +1625,7 @@ in {
       };
       # Media goes to any address and port that a party offers, and the gateway
       # reaches trunks and resolves their names.
-      dns.upstream = lib.mkIf (!private) "physical";
+      dns.upstream = lib.mkIf (!private) (lib.mkDefault "physical");
       links.physical.routes = lib.mkIf (!private) (top.idr-lib.uplinkRoutes (top.idr-lib.portRules (
         [
           {

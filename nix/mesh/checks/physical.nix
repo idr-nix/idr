@@ -20,8 +20,20 @@ top: {lib, ...}: {
             interface = "eth1";
             bind-interfaces = true;
             address = "/physical.test/192.168.1.1";
+            log-queries = true;
           };
         };
+        # Answer for every DNS server on the internet, to count all queries.
+        networking.nftables.tables.internet = {
+          family = "ip";
+          content = ''
+            chain prerouting {
+              type nat hook prerouting priority dstnat; policy accept;
+              iifname "eth1" meta l4proto { tcp, udp } th dport 53 redirect
+            }
+          '';
+        };
+        networking.firewall.allowedTCPPorts = [53];
         networking.firewall.allowedUDPPorts = [53 60006 60007];
       };
       nodes.beta = {
@@ -53,6 +65,7 @@ top: {lib, ...}: {
         systemd.network.networks."05-test-bridge" = {
           matchConfig.Name = "uplink0";
           address = ["192.168.1.2/24" "2001:db8:1::2/64"];
+          gateway = ["192.168.1.1"];
           dns = ["192.168.1.1"];
         };
         boot.initrd = {
@@ -150,6 +163,8 @@ top: {lib, ...}: {
           system.services.probe.idr.network.placement = "root";
           system.services.app.idr.network.links.physical.publish.web.enable = false;
           idr.network.namespaces.root.links.physical = {
+            # A way to every DNS server, without an upstream.
+            routes = top.idr-lib.uplinkRoutes {internet = {};};
             publish = {
               web = {
                 proto = "tcp";
@@ -238,6 +253,8 @@ top: {lib, ...}: {
       testScript =
         meshFixture.script
         + ''
+          import re
+
           setup_mesh()
 
           def check_probe(namespace):
@@ -265,6 +282,31 @@ top: {lib, ...}: {
           beta.succeed("ip -n idr-mesh-app link show idr-mesh")
           alpha.wait_until_succeeds(request("beta"))
           beta.wait_until_succeeds(request("alpha"))
+
+          def queries(name=""):
+              log = alpha.succeed("journalctl -u dnsmasq -o cat --no-pager")
+              return [line for line in log.splitlines()
+                      if re.search(rf"query\[\w+\] \S*{re.escape(name)} from (192\.168\.1\.2|2001:db8:1::2)$", line)]
+
+          def lookup(name, service=None):
+              command = f"getent ahosts {name}"
+              return inside(command, service) if service else command
+
+          with subtest("without a declared upstream, only local names resolve and no query leaves the machine"):
+              beta.succeed(lookup("beta"), lookup("root-http.test"), lookup("main.etcd.internal"),
+                           lookup("app.link.idr", "idr-etcd-proxy-main"), lookup("root-http.test", "idr-etcd-proxy-main"),
+                           lookup("physical.link.idr", "app"), lookup(f"{instances['alpha']['id']}.mesh", "app"))
+              for service in (None, "app", "probe"):
+                  beta.fail(lookup("undeclared.physical.test", service))
+              assert queries() == [], queries()
+              for service in (None, "idr-physical-resolved"):
+                  command = "resolvectl status"
+                  status = beta.succeed(inside(command, service) if service else command)
+                  assert "Fallback" not in status, status
+              # Gateways resolve with the servers of the uplink.
+              beta.succeed(lookup("uplink.physical.test", "idr-etcd-proxy-main") + " | grep 192.168.1.1")
+              assert queries("uplink.physical.test")
+
           def fetch(port):
               return f"curl -fsS --max-time 3 http://192.168.1.2:{port}/"
           alpha.succeed(fetch(8080), "curl -gfsS --max-time 3 http://[2001:db8:1::2]:8080/")
@@ -424,7 +466,10 @@ top: {lib, ...}: {
               beta.wait_until_succeeds("getent ahostsv4 repaired.physical.test | grep 192.168.1.1")
               beta.wait_until_succeeds(inside("getent ahostsv4 repaired.split.physical.test | grep 192.168.1.1", "probe"))
               assert beta.succeed(resolvers) == resolver_ids
-          beta.succeed(inside("getent ahostsv4 physical.test | grep 192.168.1.1"))
+          with subtest("a gateway and root resolve external names through their declared upstream"):
+              for name, service in [("gateway.physical.test", "app"), ("host.physical.test", None)]:
+                  beta.succeed(lookup(name, service) + " | grep 192.168.1.1")
+                  assert queries(name)
           assert beta.succeed("systemctl show -p InvocationID --value app") == pid
           # Move one published port to a ready workload. Keep an HTTP/1.1
           # connection to the host listener open until new clients reach mesh.
@@ -476,6 +521,10 @@ top: {lib, ...}: {
           beta.fail(inside("ip link show idr-mesh", "probe"))
           assert alpha.succeed(fetch(8080)).strip() == "root"
           assert udp() == "root-packet"
+          with subtest("root with a route but no upstream sends no query"):
+              beta.succeed("ping -c1 192.168.1.1")
+              beta.fail(lookup("routed.physical.test"))
+              assert queries("routed.physical.test") == []
           alpha.succeed("touch /run/end-continuity")
           alpha.wait_until_fails("systemctl is-active --quiet continuity")
           alpha.succeed("test $(systemctl show continuity --property=Result --value) = success")

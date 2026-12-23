@@ -226,7 +226,9 @@ guest ID.
 With a separate physical namespace, guest NAT follows the host's
 `idr.network.namespaces.root.links.physical.routes`. Only traffic allowed by
 those routes can use that uplink. Set `idr.microvm.network.nat = false`
-to manage address translation yourself.
+to manage address translation yourself. The host's root namespace answers the
+guests' DNS queries. For external names, give it a
+[DNS upstream](../nix/network/README.md#resolve-names).
 
 The host filters guest traffic to its assigned MAC and IP addresses. Guests can
 use host DHCP and DNS, but otherwise cannot initiate connections to the host or

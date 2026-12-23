@@ -87,7 +87,8 @@ in {
 Use the hostname in the chat webhook URL for the first entry in `egress.hosts`.
 Import `alertmanager.idr.envoy.gateways.outbound.module` on the
 [Envoy egress](../envoy/README.md#gateways) and give the gateway a
-[route](../network/README.md#route-traffic) to both hosts on TCP port 443.
+[route](../network/README.md#route-traffic) to both hosts on TCP port 443 and a
+[DNS upstream](../network/README.md#resolve-names).
 
 The rulers and Grafana each have a PSK for Alertmanager.
 

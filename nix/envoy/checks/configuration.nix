@@ -566,6 +566,15 @@
   };
   withFilters = chain: {filters = [direct];} // chain;
   # A machine with a mesh, whose services have a prefix.
+  meshEnabled.idr.mesh = {
+    enable = true;
+    etcd.main.password = {
+      path = "/run/test-secrets/mesh";
+      group = "root";
+      restartTarget = "mesh-password.target";
+      reloadTarget = "mesh-password.target";
+    };
+  };
   meshMachine = meshMachineWithPrefix "fdb4:cb46:0ef1";
   meshMachineWithPrefix = meshMachineWith {};
   meshMachineWith = extra: ipv6Prefix: services:
@@ -596,13 +605,7 @@
     routes.direct.destinations = ["0.0.0.0/0"];
     host =
       meshMachineWith {
-        idr.mesh.enable = true;
-        idr.mesh.etcd.main.password = {
-          path = "/run/test-secrets/mesh";
-          group = "root";
-          restartTarget = "mesh-password.target";
-          reloadTarget = "mesh-password.target";
-        };
+        imports = [meshEnabled];
         idr.network.physical.enable = false;
         idr.network.namespaces.worker.links.root.routes = lib.mkIf (!fromService) routes;
       } "fdb4:cb46:0ef1" {
@@ -625,8 +628,9 @@
     port ? 3128,
     clients,
     gateway ? {},
+    machine ? {},
   }:
-    (meshMachine {
+    (meshMachineWith machine "fdb4:cb46:0ef1" {
       proxy = {
         imports = [top.self.modules.service.envoy gateway] ++ clients;
         idr.mesh.id = id;
@@ -643,6 +647,15 @@
       };
     }).system.services.proxy;
   forwardGateway = clients: forwardGatewayFor {inherit clients;};
+  unresolvedHosts = gateway:
+    lib.filter (lib.hasInfix "DNS upstream") (failed (forwardGatewayFor {
+      machine = meshEnabled;
+      clients = [(forwardWorker "worker" {hosts = ["auth.example.test:443" "192.0.2.7:8443"];}).idr.envoy.gateways.outbound.module];
+      gateway = {
+        imports = [gateway];
+        idr.network.dns.upstream = null;
+      };
+    }));
   grant = forwardClient "worker" {hostnames = ["api.example.test"];};
   forwardReplica = forwardClient "replica" {hostnames = ["API.example.test"];};
   differentGrant = forwardClient "replica" {hostnames = ["other.example.test"];};
@@ -1526,6 +1539,12 @@ in
     && httpAuthorities hostnameAllPortsGateway
     == [''(?i:api\.example\.test)(?::[0-9]{1,5})?'']) "Hostname grants with allPorts must match their name on any port."
   && lib.assertMsg (lib.any (message: lib.hasInfix "destination port" message && lib.hasInfix "ports" message) (failed (forwardGateway [duplicateDestinationPorts]))) "A grant must refuse duplicate destination ports."
+  && lib.assertMsg (map (lib.hasInfix "DNS upstream for auth.example.test. ") (unresolvedHosts {}) == [true]) "An egress must refuse a host name that it cannot resolve."
+  && lib.assertMsg (lib.all (gateway: unresolvedHosts gateway == []) [
+    {idr.network.dns.zones."example.test".nameservers = ["192.0.2.53"];}
+    {idr.mesh.peers."444444444444".names = ["*.example.test"];}
+    {idr.network.placement = "root";}
+  ]) "An egress must accept hosts that a DNS zone or a mesh peer's names resolve."
   && lib.assertMsg (failed blockedGateway
     == []
     && lib.any (range:

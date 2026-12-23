@@ -229,8 +229,12 @@ and expire. Clients can switch immediately by using a new source port.
 
 ### Resolve names
 
-Local names work without an external resolver. Select an upstream for other
-names, or a resolver for a single DNS suffix.
+By default a namespace, `root` included, resolves only local names and sends no
+DNS query. Resolve external names where the traffic leaves: give the gateway
+that forwards it an upstream. The modules for gateways with destinations of
+their own, such as Envoy's forward proxy, KumoMTA and the SIP gateway, use
+`physical` unless you set another one. Declare an upstream for all other names,
+or for a single DNS suffix.
 
 ```nix
 {
@@ -249,11 +253,25 @@ names, or a resolver for a single DNS suffix.
 }
 ```
 
-An upstream uses that namespace's resolver. Explicit `nameservers` send
-queries to those addresses from the upstream namespace, by default
-`physical`. For root and physical, IDR uses `idr.network.dns.nameservers`
-(default `networking.nameservers`) or the local systemd-resolved when the
-list is empty. DNS access grants no route to the resolved addresses.
+An upstream uses that namespace's resolver. The one in `physical` queries the
+DNS servers of the uplinks: static `dns`, DHCP and router advertisements.
+Explicit `nameservers` send queries to those addresses instead, from the
+upstream namespace, by default `physical`. To give all namespaces with the
+upstream `physical` or `root` the same servers, set the machine's
+`idr.network.dns.nameservers` (default `networking.nameservers`). DNS access
+grants no route to the resolved addresses.
+
+For host processes that need external names, declare an upstream for `root`:
+
+```nix
+{
+  idr.network.namespaces.root.dns.upstream = "physical";
+}
+```
+
+`networking.nameservers` also gives `root` and `physical` these servers
+directly. Programs placed in `physical` use its resolver. Without a separate
+`physical`, root holds the uplinks and uses their servers.
 
 For programs that query DNS directly, `idr.network.resolver` gives the
 private namespace's resolver IPv6 address. It is null in the host namespaces

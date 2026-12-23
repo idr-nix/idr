@@ -743,7 +743,7 @@ in {
       # with public listeners sends UDP to its clients' ports, when it sends
       # first after a silence that outlasted the flow; its relays are on the
       # mesh.
-      dns.upstream = lib.mkIf (cfg.relay == "internet" || cfg.public.enable) "physical";
+      dns.upstream = lib.mkIf (cfg.relay == "internet" || cfg.public.enable) (lib.mkDefault "physical");
       links.physical.routes = lib.mkIf (cfg.relay == "internet" || cfg.public.enable) (top.idr-lib.uplinkRoutes (top.idr-lib.portRules (
         map (entry:
           entry

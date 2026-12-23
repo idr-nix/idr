@@ -1110,6 +1110,7 @@ top: {lib, ...}: {
                 client.system.services.s.idr.envoy.gateways.outbound.module
               ];
               idr.mesh.id = "999999999999";
+              idr.network.dns.upstream = "physical";
             };
           }
         ];

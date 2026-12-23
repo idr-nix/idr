@@ -309,17 +309,20 @@
     && (spaces.${t.dest}.provider.enabled or true)
     && (top.idr-lib.isIPv4 t.ip || top.idr-lib.isIPv6 t.ip))
   targets;
-  # A cycle can start in a default route and return through a more
-  # specific zone. Check each suffix with its longest matching rule.
-  acyclic = domain: visited: name: let
-    current = clients.${name}.dns;
+  # The longest matching rule for a name.
+  rule = domain: current: let
     matches = lib.filter (zone: domain == zone || lib.hasSuffix ".${zone}" domain) (lib.attrNames current.zones);
     best = lib.foldl' (a: b:
       if lib.stringLength a > lib.stringLength b
       then a
       else b) ""
     matches;
-    choice = current.zones.${best} or current;
+  in
+    current.zones.${best} or current;
+  # A cycle can start in a default route and return through a more
+  # specific zone, so check each suffix.
+  acyclic = domain: visited: name: let
+    choice = rule domain clients.${name}.dns;
     dest = via choice;
   in
     !(clients ? ${name})
@@ -364,6 +367,9 @@
     ];
 in {
   inherit serverName serverPath serverAddress augment profiles proxies proxyNames validName links;
+  # The resolver of a host namespace can know servers that evaluation does
+  # not see, such as those of the uplinks.
+  forwards = name: domain: spaces ? ${name} && (spaces.${name}.host || hasUpstream (rule domain spaces.${name}.dns));
   hostService = name:
     lib.mkIf config.services.resolved.enable (let
       resolvers = ["${resolverUnit name}.service" "idr-network-dns.service"];

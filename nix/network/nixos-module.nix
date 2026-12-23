@@ -23,7 +23,7 @@ top: {
   schema = import ./options.nix {
     inherit top;
     inherit lib addresses resolve spaces liveLinks;
-    inherit (dns) serverAddress;
+    inherit (dns) serverAddress forwards;
     linkNames = dns.links;
     machine = cfg;
     # The standalone option reference evaluates IDR without NixOS.
@@ -327,7 +327,11 @@ in {
         type = types.listOf types.nonEmptyStr;
         default = config.networking.nameservers;
         defaultText = lib.literalExpression "config.networking.nameservers";
-        description = "Fallback upstream resolvers for host namespaces without systemd-resolved.";
+        description = ''
+          DNS servers for namespaces whose `dns.upstream` is `physical` or
+          `root`. When empty, they use that namespace's systemd-resolved, which
+          in `physical` queries the servers of the uplinks.
+        '';
       };
       ipv6Prefix = mkOption {
         type = types.strMatching "fd[0-9a-f]{2}(:[0-9a-f]{4}){2}";
@@ -373,6 +377,9 @@ in {
       environment.etc."idr-network/bin/idr-network".source = lib.getExe pkg;
       environment.systemPackages = [pkg];
       systemd.services = lib.mapAttrs (key: entry: {...}: service key entry) entries;
+      # Without this, a resolver that knows no server sends every name to the
+      # public resolvers that systemd lists by default.
+      services.resolved.settings.Resolve.FallbackDNS = lib.mkDefault [];
       networking.dhcpcd.denyInterfaces = ["idr-local" "idr-dns" "idrn*" "idrp*" "idr-physical" "idr-root" "idrv*"];
     })
     (lib.mkIf (cfg.enable && (connected.root != {} || rootFiltered)) {

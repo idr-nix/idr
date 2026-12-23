@@ -81,9 +81,10 @@ config = lib.mkIf cfg.enable {
       top.inputs.idr.modules.service.envoy
       top.self.nixosConfigurations.builder-1.config.system.services.builder.idr.envoy.gateways.outbound.module
     ];
-    idr.mesh = {
-      id = "e2e2e2e2e2e2";
-      internet.enable = true;
+    idr.mesh.id = "e2e2e2e2e2e2";
+    idr.network = {
+      dns.upstream = "physical";
+      links.physical.routes = top.idr-lib.uplinkRoutes {https = {proto = "tcp"; port = 443;};};
     };
   };
 };

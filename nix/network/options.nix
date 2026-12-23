@@ -8,6 +8,7 @@
   liveLinks,
   linkNames,
   serverAddress,
+  forwards,
   resolve,
 }: let
   inherit (lib) mkOption types;
@@ -105,8 +106,8 @@
     };
   };
   dns = {
-    nameservers = option ipList [] "External resolver addresses. Without an upstream, use them in the physical namespace.";
-    upstream = optional types.nonEmptyStr "Namespace in which to resolve queries, using its own resolver by default.";
+    nameservers = option ipList [] "DNS servers to query, from the `upstream` namespace or, without one, from `physical`.";
+    upstream = optional types.nonEmptyStr "Namespace that resolves names that are not local here, with its own resolver unless `nameservers` is set. Without an upstream or `nameservers`, only local names resolve.";
   };
   tables = types.attrsOf (types.submodule {
     options = {
@@ -304,6 +305,13 @@ in {
               internal = true;
               default = spaces.${config.namespace}.links.${resolve "physical"}.routes or [];
               description = "Direct routes through the physical uplink from this namespace.";
+            };
+            forwardsDNS = mkOption {
+              type = types.raw;
+              readOnly = true;
+              internal = true;
+              default = forwards config.namespace;
+              description = "Whether this namespace can have a DNS upstream for a given name.";
             };
             localDestinations = mkOption {
               type = types.raw;

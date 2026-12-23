@@ -262,8 +262,8 @@ To rotate the example's S3 credential:
 3. Remove the old key after all replicas use the new one.
 
 For an external object store, give the [egress](../envoy/README.md#gateways)
-the endpoint in `egress.hosts` and a [route](../network/README.md#route-traffic)
-to its port.
+the endpoint in `egress.hosts`, a [route](../network/README.md#route-traffic)
+to its port and a [DNS upstream](../network/README.md#resolve-names).
 
 ### Deployments
 

@@ -128,7 +128,8 @@ The following options are relative to `idr.envoy.gateways.<name>`.
 The application can use plain HTTP to reach the egress even when the egress
 uses HTTPS to reach the upstream host. In the egress role, give Envoy
 [routes](../network/README.md#route-traffic) to each upstream port, including
-those in `egress.hosts`. Keep the listeners private. The egress opens the listener ports listed in the
+those in `egress.hosts`, and a [DNS upstream](../network/README.md#resolve-names)
+for hosts that it reaches by name. Keep the listeners private. The egress opens the listener ports listed in the
 workload's `egress.listeners` for that gateway. A listener also carries
 other TCP protocols with a chain of Envoy's `tcp_proxy`. `egress.hosts` makes such
 chains, and their listeners, for hosts that the application names.
@@ -242,9 +243,10 @@ in {
 }
 ```
 
-Enable each role on its machine using the ID in its `meta.json`. Configure
-reachable [DNS resolvers](../network/README.md#resolve-names) on the gateway
-machine. `idr.forwardProxy` sets up the routes for the grants' ports.
+Enable each role on its machine using the ID in its `meta.json`.
+`idr.forwardProxy` sets up the routes for the grants' ports and resolves names
+with the uplinks' DNS servers. For others, set `idr.network.dns.nameservers` on
+the gateway's service. [Resolve names](../network/README.md#resolve-names)
 
 Envoy filters IPv4 and IPv6 addresses before admitting them to the
 forward-proxy DNS cache. The filter covers IP literals and refreshed DNS

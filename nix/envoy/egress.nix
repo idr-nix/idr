@@ -336,6 +336,12 @@ in {
     # address.
     listenerNames = map (listener: listener.name or null) (lib.filter (listener: listener ? address) config.idr.envoy.resources.listeners);
     missing = lib.subtractLists listenerNames egress.listeners;
+    unresolved = lib.filter (host:
+      !(config.idr.network.forwardsDNS host
+        || top.idr-lib.isIPv4 host
+        || top.idr-lib.mesh.inMesh config.idr.mesh.peers host
+        || lib.any (local: local.host == host) config.idr.network.localDestinations))
+    hostNames;
     used = egress.listeners ++ map hostListener (lib.attrNames byPort);
     # The ports of the listeners that this service uses, which it may
     # connect to on the egress.
@@ -372,6 +378,10 @@ in {
       {
         assertion = missing == [];
         message = "The egress lacks listeners required by service ${meshId}: ${lib.concatStringsSep ", " missing}.";
+      }
+      {
+        assertion = unresolved == [];
+        message = "The egress for service ${meshId} has no DNS upstream for ${lib.concatStringsSep ", " unresolved}. Set its idr.network.dns.upstream, such as to \"physical\", or idr.network.dns.nameservers.";
       }
       {
         assertion = proxies == [] || config.idr.forwardProxy.enable;

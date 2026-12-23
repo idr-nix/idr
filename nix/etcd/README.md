@@ -357,7 +357,8 @@ Without `to`, the range has no end.
 `access` accepts `read`, `write`, or `readwrite` and defaults to `read`.
 
 Endpoint ports default to `2379`. An endpoint's optional `ip` adds a local hosts
-entry for its `domain`. For a private authority, set `caCert` to its public
+entry for its `domain`. Without it, the clients in `physical` resolve the
+`domain` with the uplinks' DNS servers. For a private authority, set `caCert` to its public
 certificate file. For an authority declared in `idr.certs`, use
 `top.config.idr.certs.<name>.caCert`. Omit `caCert` to use system trust.
 
