@@ -17,7 +17,8 @@ in {
     device = lib.mkOption {
       description = ''
         Serial console device. The aarch64 default is the PL011 UART used by
-        QEMU's virt machine and many ARM servers.
+        QEMU's virt machine and many ARM servers. Its login prompt starts
+        only on a machine where the kernel finds a UART behind the device.
       '';
       type = lib.types.str;
       default =
@@ -33,6 +34,17 @@ in {
     boot.kernelParams = lib.mkAfter [
       "console=tty0"
       "console=${cfg.base.serialConsole.device},115200n8"
+    ];
+
+    # The kernel accepts a console on a legacy port that the machine does not
+    # have. Its type is 0 then, and agetty would fail and restart forever.
+    # NixOS names its drop-ins overrides.conf: one of that name for the instance
+    # would hide the template's.
+    systemd.packages = [
+      (pkgs.writeTextDir "etc/systemd/system/serial-getty@${cfg.base.serialConsole.device}.service.d/idr-uart.conf" ''
+        [Service]
+        ExecCondition=${lib.getExe pkgs.gnugrep} -qvx 0 /sys/class/tty/%I/type
+      '')
     ];
   };
 }
