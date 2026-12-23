@@ -2,7 +2,8 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- What a cluster's machines share through the mesh: the monitors' addresses,
--- and the workload's own address.
+-- and the workload's own address. And how the programs wait for it, and for
+-- the cluster.
 module IDR.Ceph.Mesh
   ( Mons (..),
     Keys (..),
@@ -17,11 +18,12 @@ module IDR.Ceph.Mesh
     propose,
     ownAddress,
     pause,
+    awaiting,
   )
 where
 
 import Control.Concurrent (threadDelay)
-import Control.Monad (unless)
+import Control.Monad (unless, when)
 import Data.Aeson (FromJSON (..), ToJSON (..), eitherDecodeStrict', encode, object, withObject, (.:), (.=))
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString.Lazy qualified as BL
@@ -33,8 +35,10 @@ import Data.Map.Strict qualified as M
 import Data.Maybe (listToMaybe, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
+import GHC.Clock (getMonotonicTime)
 import IDR.Ceph.Types
 import IDR.Common.File (Private, handOff, readOptionalFile)
+import IDR.Common.Log (logLine)
 import IDR.Common.MeshValue (Proposal (Proposal), Revision, Stored (Stored))
 import IDR.Common.State qualified as State
 import IDR.Netlink qualified as NL
@@ -65,13 +69,18 @@ instanceName path = do
 workloadName :: FilePath
 workloadName = "/run/idr-mesh/host/instance.json"
 
-assigned :: Text -> FilePath -> FilePath -> IO Name
+-- The monitor ID that the mesh keeps for the instance, or what it still
+-- waits for.
+assigned :: Text -> FilePath -> FilePath -> IO (Either String Name)
 assigned expected source file = do
   owner <- instanceName source
   found <- readShared file
   case found of
-    Set _ (Control cluster owners) | cluster == expected, [member] <- M.keys (M.filter (== owner) owners) -> pure member
-    _ -> fail ("No Ceph monitor assigned to " ++ nameString owner)
+    Set _ (Control cluster owners)
+      | cluster /= expected -> fail "The mesh has the monitor IDs of a cluster with another FSID"
+      | [member] <- M.keys (M.filter (== owner) owners) -> pure (Right member)
+    Other _ -> fail "Invalid Ceph control assignments"
+    _ -> pure (Left ("the mesh to assign a monitor ID to " ++ nameString owner))
 
 -- {"mons": {"a": "fdb4:…"}}: the mesh address of each monitor.
 newtype Mons = Mons (Map Name Address)
@@ -119,6 +128,25 @@ ownAddress = do
 
 pause :: Int -> IO ()
 pause seconds = threadDelay (seconds * 1000000)
+
+-- Waits for what another machine or unit provides, which is no failure:
+-- tries every so many seconds until there is a result. Tells what it waits
+-- for when that changes, and every five minutes.
+awaiting :: Int -> IO (Either String a) -> IO a
+awaiting seconds attempt = go Nothing
+  where
+    go told = do
+      outcome <- attempt
+      case outcome of
+        Right found -> pure found
+        Left reason -> do
+          time <- getMonotonicTime
+          let due = case told of
+                Just (before, at) | before == reason -> time - at >= 300
+                _ -> True
+          when due $ logLine ("Waiting for " ++ reason)
+          pause seconds
+          go (if due then Just (reason, time) else told)
 
 -- {"keys": {"a": "<hash>"}}: for each monitor, the hash of the key of the
 -- monitors that its machine has been given.

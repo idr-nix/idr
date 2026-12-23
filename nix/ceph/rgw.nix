@@ -12,7 +12,12 @@ top: {
   inherit (systemdPackage.stdenv.hostPlatform) system;
   pkgs = top.inputs.nixpkgs.legacyPackages.${system};
   client = config.idr.ceph-client.${cfg.client};
-  node = lib.getExe' (pkgs.callPackage ./programs {}) "idr-ceph-node";
+  node = lib.getExe (pkgs.runCommand "idr-ceph-node" {
+      nativeBuildInputs = [pkgs.makeWrapper];
+      meta.mainProgram = "idr-ceph-node";
+    } ''
+      makeWrapper ${lib.getExe' (pkgs.callPackage ./programs {}) "idr-ceph-node"} $out/bin/idr-ceph-node --prefix PATH : ${lib.makeBinPath [cfg.package]}
+    '');
   # The service manager names the unit after the service's full name.
   unit = baseNameOf (dirOf config.configData."rgw".path);
   runtime = "idr-ceph-rgw-${unit}";
@@ -25,29 +30,6 @@ top: {
       zone = section.rgw_zone;
     }
     else null;
-  zoned = pkgs.writers.writeNu "idr-ceph-rgw-zoned" ''
-    # Waits up to a minute for the zone to be in the current period of its
-    # realm, and fails if it is not: the unit then starts anew.
-    def main [conf: string, entity: string, realm: string, zone: string] {
-      let deadline = (date now) + 1min
-      loop {
-        let told = (^${lib.getExe' cfg.package "radosgw-admin"} -c $conf --name $entity --client-mount-timeout=20 period get --rgw-realm $realm | complete)
-        let zones = if $told.exit_code == 0 {
-          $told.stdout | from json | get period_map.zonegroups | each {|group| $group.zones | get name} | flatten
-        } else {
-          []
-        }
-        if $zone in $zones {
-          return
-        }
-        if (date now) > $deadline {
-          let why = if $told.exit_code == 0 { "" } else { $": ($told.stderr | str trim)" }
-          error make {msg: $"The zone ($zone) is not in the current period of the realm ($realm) yet($why)"}
-        }
-        sleep 10sec
-      }
-    }
-  '';
 in {
   _class = "service";
   key = toString ./rgw.nix;
@@ -117,31 +99,26 @@ in {
       inherit (cfg) port;
     };
 
-    # The gateway starts once the service has its ceph.conf.
-    process.argv = [node "await" client.static client.conf (lib.getExe' cfg.package "radosgw") "-f" "--name" client.entity "-c" client.conf "--run-dir" "/run/${runtime}"];
+    # The gateway starts once the cluster serves it.
+    idr.ceph-client.${cfg.client}.awaited = true;
+    process.argv =
+      [node "await" client.static client.conf client.entity "osds"]
+      ++ lib.optionals (site != null) ["zone" site.realm site.zone]
+      ++ ["--" (lib.getExe' cfg.package "radosgw") "-f" "--name" client.entity "-c" client.conf "--run-dir" "/run/${runtime}"];
 
     systemd.service = {
       description = "Ceph RADOS gateway ${client.entity}";
       # The gateway reads its settings when it starts.
       restartTriggers = [client.generation];
-      serviceConfig =
-        {
-          RuntimeDirectory = runtime;
-          LimitNOFILE = 1048576;
-          TasksMax = "infinity";
-          AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
-          RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
-          Restart = "always";
-          RestartSec = 5;
-          # The wait for the ceph.conf and for the zone, which takes a minute
-          # at most and fails then itself.
-          TimeoutStartSec = 180;
-        }
-        // lib.optionalAttrs (site != null) {
-          # A gateway that starts before its zone is in the realm's period
-          # serves without syncing with the other zones: it waits.
-          ExecStartPre = lib.mkAfter ["${zoned} ${client.conf} ${client.entity} ${site.realm} ${site.zone}"];
-        };
+      serviceConfig = {
+        RuntimeDirectory = runtime;
+        LimitNOFILE = 1048576;
+        TasksMax = "infinity";
+        AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
+        RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
+        Restart = "always";
+        RestartSec = 5;
+      };
     };
   };
 }

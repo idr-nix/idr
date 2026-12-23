@@ -184,22 +184,23 @@ readSettings = readJson
 
 -- Unit names and runtime directories stay local. Ceph, the monitor store
 -- and the rolling controller all use the ID committed by the mesh.
-resolve :: (Placement -> FilePath) -> (Placement -> FilePath) -> Settings -> IO Settings
+-- Until the mesh has assigned an ID, what that waits for.
+resolve :: (Placement -> FilePath) -> (Placement -> FilePath) -> Settings -> IO (Either String Settings)
 resolve identity view settings = case control settings of
-  Nothing -> pure settings
-  Just placement -> do
-    member <- assigned (fsid settings) (identity placement) (view placement)
-    let choose d = case kind d of
-          Mon -> [d {name = member}]
-          Mgr -> [d {name = member, keyring = key} | Just key <- [M.lookup member (managers placement)]]
-          Mds | name d `elem` autoMds placement -> [d | name d == member]
-          _ -> [d]
-    pure settings {mons = (mons settings) {local = [member]}, daemons = concatMap choose (daemons settings)}
+  Nothing -> pure (Right settings)
+  Just placement -> fmap as <$> assigned (fsid settings) (identity placement) (view placement)
+    where
+      as member = settings {mons = (mons settings) {local = [member]}, daemons = concatMap (choose member) (daemons settings)}
+      choose member d = case kind d of
+        Mon -> [d {name = member}]
+        Mgr -> [d {name = member, keyring = key} | Just key <- [M.lookup member (managers placement)]]
+        Mds | name d `elem` autoMds placement -> [d | name d == member]
+        _ -> [d]
 
-readDaemonSettings :: FilePath -> IO Settings
+readDaemonSettings :: FilePath -> IO (Either String Settings)
 readDaemonSettings path = readSettings path >>= resolve (const workloadName) controlValue
 
-readHostSettings :: FilePath -> IO Settings
+readHostSettings :: FilePath -> IO (Either String Settings)
 readHostSettings path = readSettings path >>= resolve controlInstance controlStored
 
 -- The shared value of the monitors' keys: as the workload reads it, and as

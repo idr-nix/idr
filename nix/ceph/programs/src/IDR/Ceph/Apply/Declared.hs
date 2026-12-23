@@ -49,7 +49,7 @@ import Data.Map.Strict qualified as M
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Read (decimal)
-import IDR.Ceph.Mesh (assigned, workloadName)
+import IDR.Ceph.Mesh (assigned, awaiting, workloadName)
 import IDR.Ceph.Types
 import IDR.Common.State (decodeJson, readJson)
 import System.FilePath ((</>))
@@ -292,13 +292,14 @@ instance FromJSON OsdSlot where
       then OsdSlot found <$> o .: "out" <*> o .:? "device_class"
       else fail "not a UUID"
 
+-- Once this machine's monitor has its ID, when the mesh assigns it.
 readDeclared :: FilePath -> IO Declared
 readDeclared path = do
   declaration <- readJson path
   case control declaration of
     Nothing -> pure declaration
     Just (ControlStore file stores) -> do
-      member <- assigned (fsid declaration) workloadName file
+      member <- awaiting 1 (assigned (fsid declaration) workloadName file)
       pure $
         if member `elem` mons declaration
           then declaration {keyring = stores </> nameString member </> "keyring"}

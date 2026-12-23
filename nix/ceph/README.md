@@ -94,6 +94,8 @@ In this example, give `storage-b` the daemons `mon.b`, `mgr.b` and
 OSD its own blank block device. The machines publish their monitors' mesh
 addresses. A new monitor waits until it knows the addresses of **all** IDs in
 `mons` before it initializes its store. The monitors can then form a quorum.
+The other daemons wait for it and for their keys, so deploy the machines
+together or in turns. The journal of a waiting unit says what it waits for.
 
 When a monitor moves to another mesh address, the remaining monitors
 must still have quorum to update its address. Move one monitor at a
@@ -578,7 +580,7 @@ also set `daemons.autoOsd.data.device` and supply the
 Keep the [mesh instance name](../mesh/README.md#named-instances) and the
 service state together. The assignment survives an outage. To move the
 instance, stop the original before moving both to the new VM.
-`journalctl -u ceph` shows the assigned ID.
+`journalctl -u ceph-roll` shows the assigned ID.
 
 To grow the control group or replace a lost VM, add a fresh ID to
 `mons` and its manager key to `cluster.auth`. Start another copy and

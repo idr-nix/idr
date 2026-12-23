@@ -5,13 +5,14 @@
 -- monitors have a quorum, the next one does.
 module IDR.Ceph.Apply.Run (run) where
 
-import Control.Monad (forM, forever, unless, when)
+import Control.Monad (forM, forever, unless, void, when)
 import Data.Aeson (FromJSON (..), eitherDecodeStrict', object, withObject, (.:), (.=))
+import Data.ByteString qualified as BS
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (sort)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict qualified as M
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -19,6 +20,7 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import IDR.Ceph.Apply.Cluster
 import IDR.Ceph.Apply.Declared
 import IDR.Ceph.Apply.Plan
+import IDR.Ceph.Command (answered, consult)
 import IDR.Ceph.Mesh (pause)
 import IDR.Ceph.Types
 import IDR.Common.File (Durability (..), privateFile, readOptionalFile, write)
@@ -48,8 +50,8 @@ holdsLease declared = do
 -- nothing back. Fails with the mesh's answer otherwise.
 following :: Declared -> IO ()
 following declared = do
-  let command :| arguments = check declared
-  (status, answer) <- readProcessBytes CloseStderr command arguments
+  let command :| rest = check declared
+  (status, answer) <- readProcessBytes CloseStderr command rest
   unless (status == ExitSuccess) $
     fail ("This machine's declaration is not applied: " ++ T.unpack (T.strip (TE.decodeUtf8Lenient answer)))
 
@@ -85,7 +87,8 @@ run :: FilePath -> IO ()
 run path = do
   limitDescriptors
   reported <- newIORef []
-  failed <- newIORef ""
+  -- What the last pass failed with. The first one is as after a failure.
+  failed <- newIORef (Just "")
   -- How many passes in a row changed something.
   streak <- newIORef (0 :: Int)
   forever $ do
@@ -94,18 +97,24 @@ run path = do
     if not leader
       then pause 5
       else do
-        outcome <- trySync (pass declared)
+        before <- readIORef failed
+        outcome <- fmap (either (Left . describe) id) . trySync $ do
+          -- Unless the last pass succeeded, the monitors may have no quorum,
+          -- as while the cluster forms.
+          reached <- if isNothing before then pure (Right ()) else void . answered "mon." <$> consult (arguments declared ++ ["fsid"]) BS.empty
+          case reached of
+            Left reason -> pure (Left ("waiting for " ++ reason))
+            Right () -> Right <$> pass declared
         time <- floor <$> getPOSIXTime :: IO Integer
         (ok, changed) <- case outcome of
           -- What keeps failing the same way is told once.
-          Left failure -> do
-            before <- readIORef failed
-            when (describe failure /= before) $ do
-              writeIORef failed (describe failure)
-              logLine ("Ceph: " ++ describe failure)
+          Left reason -> do
+            when (Just reason /= before) $ do
+              writeIORef failed (Just reason)
+              logLine ("Ceph: " ++ reason)
             pure (False, 0 :: Int)
           Right (ok, changed, left) -> do
-            writeIORef failed ""
+            writeIORef failed Nothing
             previous <- readIORef reported
             let listed = [(kind, names) | (kind, names) <- left, not (null names)]
             when (listed /= previous) $ do

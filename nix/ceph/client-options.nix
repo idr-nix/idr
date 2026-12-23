@@ -35,6 +35,12 @@ in {
           internal = true;
           description = "The part of ceph.conf that the service's configuration sets.";
         };
+        awaited = mkOption {
+          type = types.bool;
+          default = false;
+          internal = true;
+          description = "Whether the service's own program waits for ceph.conf, so that its start does not.";
+        };
         generation = mkOption {
           type = types.str;
           readOnly = true;

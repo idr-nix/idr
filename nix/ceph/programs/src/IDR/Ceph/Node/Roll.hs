@@ -1,8 +1,8 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- Root's part on a machine, beside the workload: it tells the mesh the
--- addresses of the machine's monitors, and it
--- restarts the machine's daemons that run with an older configuration or
+-- Root's part on a machine, beside the workload: it reserves the machine's
+-- monitor ID where the mesh assigns them, tells the mesh the addresses of the
+-- machine's monitors, and restarts the machine's daemons that run with an older configuration or
 -- package, one at a time in the whole cluster, under the mesh turn and the
 -- shared lock that older deployments use. Each restarts once Ceph says it
 -- can do without it. A deployment so changes all machines at once, and the
@@ -24,7 +24,7 @@ import Data.Text.Read qualified as T (decimal)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import IDR.Ceph.Command (command)
 import IDR.Ceph.Mesh
-import IDR.Ceph.Node.Run (agreed, cephArguments, declaredKey, privateStage, proposeMons, rekeyDue, sealNote, sealStamp, stamp, storeKeyring)
+import IDR.Ceph.Node.Run (agreed, cephArguments, declaredKey, place, privateStage, proposeMons, rekeyDue, sealNote, sealStamp, stamp, storeKeyring)
 import IDR.Ceph.Node.Settings
 import IDR.Ceph.Node.Turn qualified as Turn
 import IDR.Ceph.Types
@@ -399,11 +399,12 @@ pendingRestart settings' = case meshTurn (lock settings') of
 -- this operation. An unresolved restart still reserves its turn.
 stopRoll :: FilePath -> IO ()
 stopRoll path = do
-  settings' <- readHostSettings path
-  pending <- pendingRestart settings'
+  -- Without a restart to resume, a machine may have no ID to resolve yet.
+  pending <- readSettings path >>= pendingRestart
   case pending of
     Nothing -> pure ()
     Just (cfg, attempt) -> do
+      settings' <- readHostSettings path >>= either fail pure
       let name' = Turn.daemonUnit attempt
       observed <- observe name'
       safe <- case find ((== name') . unit) (daemons settings') of
@@ -444,11 +445,12 @@ roll path = do
   limitDescriptors
   first <- readSettings path
   staged <- privateStage (drafts first)
+  place path staged
   waiting <- newIORef []
   released <- newIORef Nothing
   forever $ do
     outcome <- trySync $ do
-      settings' <- readHostSettings path
+      settings' <- readHostSettings path >>= either fail pure
       address <- ownAddress
       case address of
         Nothing -> do

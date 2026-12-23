@@ -127,7 +127,13 @@ in {
 
     configData."ganesha.conf".text = renderBlock "" cfg.settings;
 
-    process.argv = [node "await" client.static client.conf (lib.getExe' cfg.package "ganesha.nfsd") "-F" "-x" "-L" "STDERR" "-f" "${directory}/ganesha.conf" "-p" "/run/${state}/ganesha.pid"];
+    # Ganesha reads its exports when it starts, and keeps none that the
+    # cluster does not serve it then.
+    idr.ceph-client.${cfg.client}.awaited = true;
+    process.argv =
+      [node "await" client.static client.conf client.entity "key"]
+      ++ lib.concatMap (fs: ["filesystem" fs]) exported
+      ++ ["--" (lib.getExe' cfg.package "ganesha.nfsd") "-F" "-x" "-L" "STDERR" "-f" "${directory}/ganesha.conf" "-p" "/run/${state}/ganesha.pid"];
 
     systemd.service = {
       description = "NFS server of ${unit} for Ceph";
@@ -149,11 +155,6 @@ in {
         StateDirectoryMode = "0700";
         RuntimeDirectory = state;
         RuntimeDirectoryMode = "0700";
-        # Ganesha reads its exports when it starts, and keeps none that the
-        # cluster does not serve it then.
-        ExecStartPre = [(lib.escapeShellArgs ([node "ready" client.conf client.entity] ++ exported))];
-        # A start that waits too long is tried again.
-        TimeoutStartSec = 300;
         LimitNOFILE = 1048576;
         RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
         Restart = "always";

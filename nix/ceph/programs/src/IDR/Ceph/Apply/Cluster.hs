@@ -4,7 +4,8 @@
 -- The cluster, through Ceph's command line: what it
 -- has, and the commands of each step.
 module IDR.Ceph.Apply.Cluster
-  ( observe,
+  ( arguments,
+    observe,
     observeServices,
     execute,
   )

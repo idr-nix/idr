@@ -305,7 +305,7 @@ in {
         # The service starts with its mounts, or again later.
         ExecStartPre =
           # Once ceph.conf is there, with what the configuration sets in it.
-          ["${node} wait ${static} /run/${runtime}/ceph.conf"]
+          lib.optional (!own.awaited) "${node} wait ${static} /run/${runtime}/ceph.conf"
           ++ lib.optional attaches "${lib.getExe' pkgs.coreutils "test"} -e /run/${hostRuntime}/attached"
           ++ map (path: "${lib.getExe' pkgs.util-linux "mountpoint"} --quiet ${path}") paths
           ++ map (path: "${lib.getExe' pkgs.coreutils "test"} -b ${path}") rawPaths;

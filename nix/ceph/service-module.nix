@@ -2194,11 +2194,10 @@ in {
       description = "Ceph on ${unit}";
       wants = ["${unit}-roll.service"];
       serviceConfig = {
-        # Recreate the DynamicUser state link before placement checks for a
-        # monitor store on a machine whose root was reset at boot.
+        # Recreate the DynamicUser state link before the unit `roll` checks
+        # for a monitor store on a machine whose root was reset at boot.
         StateDirectory = lib.mkIf autoControl runtime;
         StateDirectoryMode = lib.mkIf autoControl "0750";
-        ExecStartPre = lib.optional autoControl "+${node} place ${directory}/node.json ${unit}";
         User = runtime;
         RuntimeDirectory = runtime;
         RuntimeDirectoryMode = "0755";
@@ -2235,7 +2234,8 @@ in {
       cfg.peers
       // {
         # Root in the workload's network namespace, outside the workload:
-        # restarts the machine's daemons that run an older configuration.
+        # reserves the machine's monitor ID, for which its daemons wait, and
+        # restarts the daemons that run an older configuration.
         roll = {
           description = "Restarts of the Ceph daemons of ${unit}";
           requires = ["idr-mesh-netns@${unit}.service"];
