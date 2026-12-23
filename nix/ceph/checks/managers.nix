@@ -74,6 +74,10 @@ top: {lib, ...}: {
               # The trash's schedule left the declaration.
               alpha.wait_until_succeeds(purges + " | jq -e '[.[] | .schedule[]] == []'", timeout=120)
               settled()
+
+          with subtest("the managers record no module crashes"):
+              alpha.succeed(admin + "crash ls --format json | jq -e 'map(select(.entity_name | startswith(\"mgr.\"))) == []'")
+              alpha.succeed(admin + "health detail --format json | jq -e '.checks | has(\"RECENT_MGR_MODULE_CRASH\") | not'")
         '';
     };
   };

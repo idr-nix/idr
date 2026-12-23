@@ -233,6 +233,7 @@ top: {
       };
       mon.mon_data = "${state}/mon/$id";
       mgr.mgr_data = "${state}/mgr/$id";
+      mgr.mgr_module_path = "${pkgs.callPackage ./mgr-modules.nix {ceph = cfg.package;}}";
       osd.osd_data = "${state}/osd/$id";
       mds.mds_data = "${state}/mds/$id";
       # Commands have no socket of their own.

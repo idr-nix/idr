@@ -27,6 +27,20 @@ top: {lib, ...}: {
     };
   };
 
+  idr.reminders.ceph-mgr-notify-types = {
+    description = ''
+      Check whether the base class MgrModule in nixpkgs' Ceph defines
+      NOTIFY_TYPES, or whether the manager no longer records a module without
+      it as crashed.
+
+      Once it does, remove nix/ceph/mgr-modules.nix and the default of
+      mgr_module_path in nix/ceph/service-module.nix, and run the
+      ceph-managers check, which finds no module crashes.
+    '';
+    lastReviewedAt = 1797984000; # 2026-12-23 UTC
+    reviewIntervalSec = 60 * 24 * 60 * 60;
+  };
+
   idr.reminders.ceph-initial-read-lease = {
     description = ''
       Check whether nixpkgs' Ceph sets the length of read leases when an OSD
