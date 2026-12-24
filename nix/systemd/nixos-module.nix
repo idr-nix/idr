@@ -9,13 +9,15 @@ top: moduleArgs @ {
 in {
   key = toString ./nixos-module.nix;
 
-  imports = map (path: lib.modules.importApply path top) [
-    ./providers.nix
-    ./modular-units.nix
-    ./preset.nix
-    ./data-directories.nix
-    ./shared-mounts.nix
-  ];
+  imports =
+    [top.self.modules.nixos.secrets]
+    ++ top.idr-lib.importApplyAll top [
+      ./providers.nix
+      ./modular-units.nix
+      ./preset.nix
+      ./data-directories.nix
+      ./shared-mounts.nix
+    ];
 
   options.idr.systemd.services = lib.mkOption {
     default = {};

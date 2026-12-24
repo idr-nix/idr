@@ -291,20 +291,13 @@ Configure the shared policy under `idr.microvm.memory`.
 
 ### Clock
 
-A guest can take the time from its host without a network connection or a time
-server. Import the [time service](../nix/time/README.md) in the guest.
+The base preset's [time service](../nix/time/README.md) takes the time from
+the host without a network connection. The guest inherits any error in the
+host's clock, so synchronize the host as well.
 
-```nix
-top: {...}: {
-  system.services.host-clock.imports = [top.inputs.idr.modules.service.time];
-}
-```
-
-Deploy the host, which gives the VM a clock device, and
-[restart the VM](#updates-and-restarts). Until the restart, a running guest does
-not have the host's clock. The guest repeats any error of the host's clock, so
-synchronize the host as well. Set `idr.time.hostClock = false` in the guest's
-time service to use network time alone.
+For an existing guest, deploy the host and [restart the VM](#updates-and-restarts)
+to attach the clock device. To use network time alone, set
+`system.services.clock.idr.time.hostClock = false` in the guest.
 
 ### PCI passthrough
 

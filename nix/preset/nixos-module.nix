@@ -10,7 +10,7 @@ in {
   key = toString ./nixos-module.nix;
 
   imports =
-    [top.self.modules.nixos.network]
+    [top.self.modules.nixos.network top.self.modules.nixos.time]
     ++ top.idr-lib.importApplyAll top [
       ./impermanence/impermanence.nix
       ./loopback/loopback.nix

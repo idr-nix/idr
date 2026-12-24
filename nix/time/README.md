@@ -1,8 +1,8 @@
 ## Time synchronization
 
-Import the time service in a role to run Chrony. The automatic machine
-module leaves the existing time client in place until a service takes
-over the clock.
+The [base preset](../preset/README.md#base-preset) runs Chrony as
+`system.services.clock` on hosts and microVMs. The examples below configure
+that service. Without the base preset, import the time service in the role.
 
 ```nix
 top: {...}: {
@@ -10,15 +10,19 @@ top: {...}: {
 }
 ```
 
-On a host, this uses NTP server IP addresses from networkd, including
-those accepted from DHCP. There is no default pool. In a
+On a host, the service uses NTP server IP addresses from networkd, including
+those accepted from DHCP. There is no default pool. Without an advertised
+or configured source, the clock runs unsynchronized. In a
 [microVM](../../docs/microvm.md#clock) the service takes time from the host
-instead.
+instead. At boot, units ordered after `time-sync.target` wait up to 30
+seconds for the first correction. Chrony keeps trying after that.
 
-By default `idr.time.setClock = true`. Only one service per machine can set
-its clock. Set `idr.time.setClock = false` on each additional service. It
-can still serve time from its own sources. Each instance has its own
-namespace and state.
+By default `idr.time.setClock = true`. The service that sets the clock
+disables `systemd-timesyncd`. Only one service per machine can set its
+clock. If an existing role does this under a different service name, set
+`idr.preset.base.clock.enable = false`. Set `idr.time.setClock = false`
+on each additional service. It can still serve time from its own sources.
+Each instance has its own namespace and state.
 
 ### Choose sources
 
@@ -29,14 +33,11 @@ these entries. Put other directives in `extraConfig`. This service can
 reach the private servers before the mesh is available.
 
 ```nix
-top: {...}: {
-  system.services.clock = {
-    imports = [top.inputs.idr.modules.service.time];
-    idr.time = {
-      servers = ["10.20.0.10" "10.20.0.11"];
-      fallbackDelaySeconds = 60;
-      extraConfig = "maxdistance 1";
-    };
+{
+  system.services.clock.idr.time = {
+    servers = ["10.20.0.10" "10.20.0.11"];
+    fallbackDelaySeconds = 60;
+    extraConfig = "maxdistance 1";
   };
 }
 ```
@@ -60,9 +61,8 @@ identity and declare the clients allowed to use it. Both sides need access
 to the [PSK source](../secrets/README.md#secrets-in-module-options).
 
 ```nix
-top: {...}: {
+{
   system.services.clock = {
-    imports = [top.inputs.idr.modules.service.time];
     idr.mesh.id = "111111111111";
     idr.time = {
       servers = ["time.cloudflare.com nts"];
@@ -83,17 +83,14 @@ The upstream name enables DNS for this service. Network Time Security
 (`nts`) uses TCP 4460 for key exchange and UDP 123 for NTP. It needs a
 clock close enough to validate the server's certificate.
 
-Import both the service and the gateway's client declaration on each client.
+On each client, import the gateway's client declaration into `clock`.
 
 ```nix
 top: {...}: let
   gateway = top.self.nixosConfigurations.tardis.config.system.services.clock;
 in {
-  system.services.host-clock = {
-    imports = [
-      top.inputs.idr.modules.service.time
-      gateway.idr.time.clients.cluster.module
-    ];
+  system.services.clock = {
+    imports = [gateway.idr.time.clients.cluster.module];
     idr.time = {
       servers = ["10.20.0.10"];
       uplink = false;
@@ -102,8 +99,8 @@ in {
 }
 ```
 
-The first import runs Chrony. The second sets the client's mesh ID, peers
-it with the gateway and sets `idr.time.meshServers."111111111111".port`
+The client declaration sets the client's mesh ID, peers it with the
+gateway and sets `idr.time.meshServers."111111111111".port`
 from the gateway. To add replicas, run the same gateway role on more
 machines. The client follows all ready instances of that ID.
 
@@ -120,7 +117,7 @@ Inspect a service as root with `chronyc` from the Chrony package. A star
 marks the selected source.
 
 ```sh
-chronyc -n -h /run/idr-time-host-clock/control sources
+chronyc -n -h /run/idr-time-clock/control sources
 ```
 
 With a [telemetry collector](../telemetry/README.md), `idr_time_selected`

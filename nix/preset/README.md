@@ -22,6 +22,14 @@ gateways. OpenSSH allows 30 seconds to authenticate and 10 unauthenticated
 connections per source IP (`services.openssh.settings.LoginGraceTime` and
 `PerSourceMaxStartups`). Authenticated sessions run in root.
 
+The preset runs the [time service](../time/README.md) as
+`system.services.clock`. It disables `systemd-timesyncd` and uses NTP
+servers from networkd, including DHCP. If the network provides none,
+configure `system.services.clock.idr.time.servers` or a mesh gateway.
+MicroVMs take time from their host by default. NixOS containers share the
+host clock. Set `idr.preset.base.clock.enable = false` if another service
+manages the clock.
+
 Set `services.openssh.startWhenNeeded = true` to listen directly in
 `physical`, for example if the link from root uses asymmetric routing.
 IDR also uses socket activation for explicit `services.openssh.listenAddresses`,

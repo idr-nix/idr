@@ -52,6 +52,12 @@ top: {lib, ...}: {
         leader = machine.succeed("machinectl show example -p Leader --value").strip()
         assert leader not in ["", "0"]
 
+        with subtest("the host keeps time for itself and its containers"):
+            machine.wait_for_unit("clock.service")
+            machine.wait_for_unit("clock-sources.service")
+            machine.fail("systemctl is-active systemd-timesyncd.service")
+            machine.succeed("nixos-container run example -- test ! -e /etc/systemd/system/clock.service")
+
         ${lib.optionalString legacySerial ''
           with subtest("run a getty on a serial port that exists"):
               machine.wait_until_succeeds("pgrep -xa agetty | grep -F ttyS1")
@@ -69,6 +75,8 @@ top: {lib, ...}: {
 
         ${lib.optionalString legacySerial ''
           with subtest("skip the getty of a serial port that does not exist"):
+              # Type=idle can report active before ExecCondition has run.
+              machine.wait_until_succeeds("systemctl show serial-getty@ttyS2.service -p Result --value | grep -Fx exec-condition")
               getty = machine.succeed(
                   "systemctl show serial-getty@ttyS2.service -p ActiveState,ConditionResult,NRestarts,Result"
               )

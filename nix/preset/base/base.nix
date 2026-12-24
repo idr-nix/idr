@@ -49,6 +49,12 @@ in {
       default = cfg.base.id != null;
       defaultText = lib.literalExpression "config.idr.preset.base.id != null";
     };
+    clock.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = !config.boot.isContainer;
+      defaultText = lib.literalExpression "!config.boot.isContainer";
+      description = "Run the time service as system.services.clock. Disable it to give another service control of the machine's clock.";
+    };
     id = lib.mkOption {
       description = ''
         Machine identifier, 12 hexadecimal digits.
@@ -97,6 +103,10 @@ in {
         message = "idr.preset.base.id must be set when idr.preset.base.enable is true.";
       }
     ];
+
+    system.services.clock = lib.mkIf cfg.base.clock.enable {
+      imports = [top.self.modules.service.time];
+    };
 
     users.mutableUsers = lib.mkDefault false;
     # Containers are administered through the host and can keep root locked.

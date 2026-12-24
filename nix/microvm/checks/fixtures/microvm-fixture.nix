@@ -114,11 +114,6 @@
           };
         })
         {
-          imports = lib.optionals mixedStorage [
-            top.self.modules.nixos.secrets
-            top.self.modules.nixos.time
-            {system.services.host-clock.imports = [top.self.modules.service.time];}
-          ];
           networking.hostName = "worker";
           system.stateVersion = "26.11";
           boot.loader.timeout = 0;
@@ -625,7 +620,7 @@ in {
           check_host_partition()
 
       def wait_for_host_clock():
-          invocation = host.succeed(ssh("systemctl show host-clock.service -p InvocationID --value")).strip()
+          invocation = host.succeed(ssh("systemctl show clock.service -p InvocationID --value")).strip()
           host.wait_until_succeeds(ssh(f"journalctl _SYSTEMD_INVOCATION_ID={invocation} | grep -F 'Selected source PHC0'"), timeout=60)
 
       with subtest("the guest's time service follows the host's clock from boot"):
@@ -634,19 +629,19 @@ in {
 
       with subtest("the time service starts without the clock device and uses it once it is there"):
           driver = "/sys/bus/virtio/drivers/virtio_rtc"
-          host.succeed(ssh(f"systemctl stop host-clock.service && basename {driver}/virtio* > {driver}/unbind && test ! -e /dev/ptp_virtio"))
-          host.succeed(ssh("timeout 10 systemctl start host-clock.service && test ! -e /dev/ptp_virtio"))
-          host.succeed(ssh("systemctl stop host-clock.service && modprobe -r virtio_rtc"))
-          host.succeed(ssh("systemctl start host-clock.service && test -c /dev/ptp_virtio"))
+          host.succeed(ssh(f"systemctl stop clock.service && basename {driver}/virtio* > {driver}/unbind && test ! -e /dev/ptp_virtio"))
+          host.succeed(ssh("timeout 10 systemctl start clock.service && test ! -e /dev/ptp_virtio"))
+          host.succeed(ssh("systemctl stop clock.service && modprobe -r virtio_rtc"))
+          host.succeed(ssh("systemctl start clock.service && test -c /dev/ptp_virtio"))
           wait_for_host_clock()
 
       with subtest("the time service corrects the guest's clock from the host's"):
           # chronyd corrects a clock that is behind without a source, from the
           # modification time of its drift file.
-          host.succeed(ssh("systemctl stop host-clock.service && date --set='1 hour'"))
+          host.succeed(ssh("systemctl stop clock.service && date --set='1 hour'"))
           skew = int(host.succeed(ssh("date +%s"))) - int(host.succeed("date +%s"))
           assert skew > 3500, skew
-          host.succeed(ssh("systemctl start host-clock.service"))
+          host.succeed(ssh("systemctl start clock.service"))
           wait_for_host_clock()
           skew = int(host.succeed(ssh("date +%s"))) - int(host.succeed("date +%s"))
           assert abs(skew) < 3, skew
