@@ -20,6 +20,7 @@ packages:
   sip/valkey-loaded
   ceph/programs
   telemetry/follow
+  time/sources
   coturn/supervisor
   oidc-tokens/login
   valkey/programs

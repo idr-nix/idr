@@ -4,8 +4,10 @@ top: {lib, ...}: {
       meshFixture,
       nodes,
       ...
-    }: {
-      imports = [(lib.modules.importApply ./fixture.nix {inherit top;})];
+    }: let
+      time = import ../../time/checks/physical.nix {inherit top lib pkgs meshFixture nodes;};
+    in {
+      imports = [(lib.modules.importApply ./fixture.nix {inherit top;}) time.fixture];
       name = "mesh-physical";
       nodes.alpha = {
         networking.interfaces.eth1.ipv6.addresses = [
@@ -256,6 +258,7 @@ top: {lib, ...}: {
           import re
 
           setup_mesh()
+          ${time.start}
 
           def check_probe(namespace):
               beta.wait_for_unit("probe.service")
@@ -416,6 +419,7 @@ top: {lib, ...}: {
           resolvers = "systemctl show -p InvocationID --value systemd-resolved idr-physical-resolved"
           resolver_ids = beta.succeed(resolvers)
           beta.succeed("/run/booted-system/specialisation/migration/bin/switch-to-configuration test")
+          ${time.switched}
           beta.wait_for_unit("sshd.service")
           beta.fail("systemctl is-active sshd.socket")
           alpha.succeed("ssh-keyscan -T 3 -t ed25519 192.168.1.2 2>/dev/null | grep ssh-")

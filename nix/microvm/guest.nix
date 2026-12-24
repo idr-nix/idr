@@ -12,6 +12,9 @@ top: {
     else if platform.isx86
     then "ttyS0,115200n8"
     else "hvc0";
+  hostClockUnits = top.idr-lib.concatMapServices (unit: service:
+    lib.optional (service.idr.time.hostClock or false) "${unit}.service")
+  config.system.services;
 in {
   key = toString ./guest.nix;
 
@@ -52,6 +55,14 @@ in {
     };
 
     nvidia.enable = lib.mkEnableOption "headless NVIDIA drivers for CUDA workloads";
+
+    hostClock = lib.mkOption {
+      type = lib.types.bool;
+      internal = true;
+      readOnly = true;
+      default = hostClockUnits != [];
+      description = "Whether a service of this guest takes the time from the MicroVM host. The host then gives the VM a clock device.";
+    };
 
     network.ipv4Address = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
@@ -202,6 +213,30 @@ in {
           "--prefer"
           "^(cc1|cc1plus|rustc|ld|ld.lld|lto1)$"
         ];
+      };
+    })
+
+    (lib.mkIf cfg.hostClock {
+      services.udev.extraRules = ''
+        SUBSYSTEM=="ptp", ATTR{clock_name}=="Virtio PTP *", SYMLINK+="ptp_virtio"
+      '';
+      # chronyd ignores a reference clock that is missing when it starts. A boot
+      # may not have probed the device yet, and a guest updated after its VM's
+      # restart has the device without the symlink. Without the device, neither
+      # command waits.
+      systemd.services.idr-host-clock = {
+        description = "Provide the MicroVM host's clock";
+        wantedBy = hostClockUnits;
+        before = hostClockUnits;
+        after = ["systemd-udevd.service"];
+        serviceConfig = {
+          Type = "oneshot";
+          TimeoutStartSec = 10;
+          ExecStart = [
+            "-${lib.getExe' pkgs.kmod "modprobe"} --quiet virtio_rtc"
+            "${lib.getExe' config.systemd.package "udevadm"} trigger --settle --subsystem-match=ptp"
+          ];
+        };
       };
     })
 

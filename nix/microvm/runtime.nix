@@ -15,6 +15,7 @@
   diskList = builtins.attrValues disks;
   storagePaths = map (disk: disk.path) diskList;
   managementEnabled = (vm.machine.config.idr.microvmGuest.enable or false) && (vm.machine.config.idr.microvmGuest.deployment.enable or false);
+  hostClock = vm.machine.config.idr.microvmGuest.hostClock or false;
   shares = import ./virtiofs.nix {
     inherit lib;
     runtimeDirectory = privateDirectory;
@@ -133,6 +134,8 @@
       "--vsock"
       "cid=${toString vm.deployment.vsockCid},socket=${vsockSocket}"
     ]
+    # A fixed slot keeps the PCI addresses of the other devices.
+    ++ lib.optionals hostClock ["--rtc" "pci_device_id=30"]
     ++ lib.concatMap (share: ["--fs" "tag=${share.tag},socket=${share.socket}"]) shares
     ++ lib.optionals vm.pci.enable (lib.concatMap (address: ["--device" "path=/sys/bus/pci/devices/${lib.toLower address},iommu=virtio"]) vm.pci.devices);
 

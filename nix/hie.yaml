@@ -16,3 +16,5 @@ cradle:
       component: "exe:idr-mesh-readiness"
     - path: "forgejo/programs"
       component: "exe:idr-forgejo"
+    - path: "time/sources"
+      component: "exe:idr-time-sources"

@@ -36,6 +36,7 @@
 - [Envoy](./nix/envoy/README.md)
 - [Nginx](./nix/nginx/README.md)
 - [Network namespaces](./nix/network/README.md)
+- [Time synchronization](./nix/time/README.md)
 - [PCI device assignments](./nix/pci/README.md)
 - [Nix daemons of services](./nix/nix-daemon/README.md)
 - [agentgateway](./nix/agentgateway/README.md)
