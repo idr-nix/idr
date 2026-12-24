@@ -101,6 +101,8 @@ in {
         // lib.optionalAttrs physical.enabled ({
             idr-etcd-proxy-addresses = physical.service {
               description = "Local etcd proxy addresses in physical";
+              # A stop takes every proxy down with it.
+              stopIfChanged = false;
               serviceConfig = {
                 Type = "oneshot";
                 RemainAfterExit = true;

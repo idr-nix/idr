@@ -3,6 +3,7 @@ top: {lib, ...}: {
     guestPkgs = pkgs.pkgsLinux;
     domain = "vault.example.test";
     statusDomain = "status.example.test";
+    externalDomain = "external.example.test";
     # Certificates as idr-update-certs saves them, told apart by subject:
     # first and rotated for Vaultwarden, status for the ingress itself.
     fixtures = ./fixtures;
@@ -156,6 +157,19 @@ top: {lib, ...}: {
             systemd.tmpfiles.rules = [
               "C /run/mesh-test-secrets/ticket-keys 0440 root root - ${guestPkgs.runCommand "ticket-keys" {} "head -c 80 /dev/urandom > $out"}"
             ];
+            # The DNS server of the machine's network.
+            services.dnsmasq = {
+              enable = true;
+              resolveLocalQueries = false;
+              settings = {
+                listen-address = "::1";
+                bind-interfaces = true;
+                no-resolv = true;
+                no-hosts = true;
+                address = "/${externalDomain}/${hosts.beta.address}";
+              };
+            };
+            idr.network.dns.nameservers = ["::1"];
             system.services.ingress = {
               config,
               lib,
@@ -212,6 +226,10 @@ top: {lib, ...}: {
               };
               idr.mesh = {
                 id = ingressId;
+                tls = {
+                  caSecret = meshFixture.secret "psk";
+                  certificates.first.names = ["ingress.example.test"];
+                };
               };
               idr.envoy.resources = {
                 listeners = [
@@ -301,10 +319,21 @@ top: {lib, ...}: {
               };
               systemd.service.wantedBy = lib.mkOverride 900 [];
             };
+            # A deployment starts reloads in the order of the names: this one
+            # before the resolver's.
+            system.services.client = {
+              idr.network.join = "ingress";
+              process.argv = [(lib.getExe' guestPkgs.coreutils "sleep") "infinity"];
+              systemd.service = {
+                wantedBy = lib.mkOverride 900 [];
+                serviceConfig.ExecReload = lib.mkDefault (lib.getExe' guestPkgs.coreutils "true");
+              };
+            };
             # Deployments: one adds a domain with its route and the ingress's
-            # own certificate, one renews Vaultwarden's certificate, one
-            # changes a bootstrap argument, one routes to a missing cluster
-            # and renews the certificate too.
+            # own certificate, and an outside server with what reaching it
+            # takes, one renews Vaultwarden's certificate, one changes a
+            # bootstrap argument, one routes to a missing cluster and renews
+            # the certificate too.
             specialisation = let
               # The role's file once idr-update-certs renews the certificate.
               renewal.system.services.ingress.idr.secrets.tls-vault.sopsFile =
@@ -351,9 +380,52 @@ top: {lib, ...}: {
                     };
                   })
                 ];
+                system.services.client.systemd.service = {
+                  reloadTriggers = [externalDomain];
+                  serviceConfig.ExecReload = "${lib.getExe guestPkgs.getent} ahostsv6 ${externalDomain}";
+                };
                 system.services.ingress = {config, ...}: let
                   sopsFile = fixtures + "/status.enc.json";
+                  client = config.idr.mesh.tls.certificates.second;
                 in {
+                  # The reload needs both, new with it, for the external cluster.
+                  idr.network.dns.upstream = "physical";
+                  idr.mesh.tls.certificates.second.names = ["ingress.example.test"];
+                  idr.envoy.resources.clusters = [
+                    {
+                      name = "external";
+                      type = "STRICT_DNS";
+                      dns_lookup_family = "V6_ONLY";
+                      load_assignment = {
+                        cluster_name = "external";
+                        endpoints = [
+                          {
+                            lb_endpoints = [
+                              {
+                                endpoint.address.socket_address = {
+                                  address = externalDomain;
+                                  port_value = 443;
+                                };
+                              }
+                            ];
+                          }
+                        ];
+                      };
+                      transport_socket = {
+                        name = "envoy.transport_sockets.tls";
+                        typed_config =
+                          typed "transport_sockets.tls.v3.UpstreamTlsContext"
+                          // {
+                            common_tls_context.tls_certificates = [
+                              {
+                                certificate_chain.filename = client.cert;
+                                private_key.filename = client.key;
+                              }
+                            ];
+                          };
+                      };
+                    }
+                  ];
                   idr.secrets.tls-status = {
                     inherit sopsFile;
                     key = "tls-status_cert_pem";
@@ -479,6 +551,7 @@ top: {lib, ...}: {
           beta.succeed("systemctl start vaultwarden.service")
           alpha.succeed("systemctl start ingress.service")
           alpha.wait_for_unit("ingress.service")
+          alpha.succeed("systemctl start client.service")
           wait_registered(beta, "vaultwarden")
           wait_registered(alpha, "ingress")
 
@@ -640,6 +713,12 @@ top: {lib, ...}: {
 
           before = invocation()
           processes = envoys()
+          lookup = inside("getent ahostsv6 ${externalDomain}", "ingress")
+          alpha.fail(lookup)
+          def resolver_reloads():
+              return int(alpha.succeed("(journalctl --unit=idr-network-dns.service --output=cat --grep='Reloading complete' || true) | wc -l"))
+
+          resolver_reloaded = resolver_reloads()
           beta.succeed(
               "mkfifo /tmp/connection.in; (sleep infinity 1<> /tmp/connection.in 2> /dev/null < /dev/null &)",
               "(openssl s_client -quiet -connect '[2001:db8:1::1]:443' -servername ${domain} -CAfile /tmp/ca.pem"
@@ -649,16 +728,29 @@ top: {lib, ...}: {
           responses_on_connection(1)
 
           with subtest("a deployment of a domain and its certificate updates the running Envoy"):
-              alpha.succeed("/run/booted-system/specialisation/updated/bin/switch-to-configuration test", timeout=180)
+              output = alpha.succeed("/run/booted-system/specialisation/updated/bin/switch-to-configuration test 2>&1", timeout=180)
+              reloaded = next(line for line in output.splitlines() if line.startswith("reloading the following units:"))
+              assert "client.service" in reloaded and "ingress.service" in reloaded, output
+              assert resolver_reloads() == resolver_reloaded + 1
               for http3 in [False, True]:
                   reply = beta.wait_until_succeeds(get("2001:db8:1::1", host="${statusDomain}", path="/", http3=http3), timeout=60)
                   assert reply == "updated", reply
               assert subject("-servername ${statusDomain}") == "subject=CN=status"
+              assert alpha.succeed("systemctl list-units --failed --no-legend") == ""
+              # The reload found the resolver's new upstream: no lookup failed.
+              external = alpha.succeed("curl -fsS --unix-socket /run/idr-envoy-ingress/admin 'http://localhost/stats?filter=^cluster.external.update_failure'")
+              assert external.strip() == "cluster.external.update_failure: 0", external
+              alpha.succeed(
+                  "curl -fsS --unix-socket /run/idr-envoy-ingress/admin http://localhost/clusters | grep -F 'external::[${hosts.beta.address}]:443::'",
+                  lookup,
+              )
               # The added filter chain leaves Vaultwarden's connection alone.
               request_on_connection()
               responses_on_connection(2)
               assert invocation() == before
               assert envoys() == processes
+              # A switch passes over a unit that is reloading when it starts.
+              alpha.wait_until_succeeds("! systemctl list-jobs | grep --quiet ingress.service", timeout=60)
 
           with subtest("a renewed certificate updates the running Envoy"):
               assert subject() == "subject=CN=first", subject()
@@ -667,6 +759,7 @@ top: {lib, ...}: {
               retry(lambda _: subject() == "subject=CN=rotated", timeout_seconds=60)
               retry(lambda _: subject_http3() == "subject: CN=rotated", timeout_seconds=60)
               assert subject("-servername ${statusDomain}") == "none"
+              alpha.fail(lookup)
               request_on_connection()
               responses_on_connection(3)
               assert "connection: close" not in beta.succeed("cat /tmp/connection.out").lower()

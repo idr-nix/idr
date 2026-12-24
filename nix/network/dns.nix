@@ -204,6 +204,7 @@
       .:53 {
         bind ::
         errors
+        on startup ${systemdNotify} --ready
         template IN ANY {
           rcode REFUSED
         }
@@ -289,6 +290,8 @@
     };
   };
   inherit (top.idr-lib) hardening;
+  systemctl = lib.getExe' config.systemd.package "systemctl";
+  systemdNotify = lib.getExe' config.systemd.package "systemd-notify";
   physical = config.idr.network.physical.units;
   resolverUnit = name:
     if name == "physical"
@@ -458,6 +461,24 @@ in {
             ExecReload = "-${copy}";
           };
         };
+        # A deployment starts reloads one by one, in the order of the units'
+        # names, and that of a client can resolve a new name. A running
+        # resolver therefore loads its zones before all of them.
+        idr-network-dns-zones = {
+          description = "Load a deployment's zones into the running resolver";
+          enable = active != {};
+          wantedBy = lib.optionals (active != {}) ["multi-user.target" "sysinit-reactivation.target"];
+          wants = ["idr-network-prepare.service"];
+          after = ["idr-network-prepare.service" "systemd-tmpfiles-setup.service"];
+          before = ["idr-network-dns.service" "sysinit-reactivation.target"];
+          restartTriggers = [corefile];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            # The resolver's jobs would otherwise wait for this unit to start.
+            ExecStart = "${systemctl} --job-mode=ignore-dependencies try-reload-or-restart idr-network-dns.service";
+          };
+        };
         idr-network-dns = {
           description = "Resolve names in each IDR namespace";
           environment.LD_LIBRARY_PATH = lib.mkDefault "${userNss}";
@@ -468,12 +489,16 @@ in {
           # systemd waits for all its clients to stop, while each replica
           # waits for the previous one to be ready again.
           wantedBy = lib.optionals (active != {}) ["multi-user.target" "sysinit-reactivation.target"];
-          reloadTriggers = [corefile];
           unitConfig.StartLimitIntervalSec = 0;
           serviceConfig = hardening.network {
-            Type = "exec";
+            # The Corefile's startup hook tells once CoreDNS serves it and no
+            # longer the previous one. With a wrong one, CoreDNS goes on with
+            # the previous one, and the reload fails at the time limit.
+            Type = "notify-reload";
+            NotifyAccess = "all";
+            TimeoutStartSec = "30s";
             ExecStart = "${lib.getExe pkgs.coredns} -conf=/etc/idr-network/Corefile";
-            ExecReload = lib.mkAfter ["${pkgs.coreutils}/bin/kill -USR1 $MAINPID"];
+            ExecReload = lib.mkAfter ["${systemdNotify} --reloading" "${pkgs.coreutils}/bin/kill -USR1 $MAINPID"];
             Restart = "on-failure";
             RestartSec = "5s";
             NetworkNamespacePath = serverPath;

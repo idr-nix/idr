@@ -39,6 +39,8 @@
       after = ["systemd-sysctl.service" "nftables.service"];
       before = ["idr-networkd.service" "idr-network-commit.service"];
       requiredBy = lib.optional needed "idr-network-commit.service";
+      # Stopping it ends forwarding, also for a deployment's whole duration.
+      stopIfChanged = false;
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;

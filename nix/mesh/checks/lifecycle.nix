@@ -72,7 +72,7 @@ top: {lib, ...}: {
           # The mesh's units that workloads require change, as an update of
           # nixpkgs changes their store paths. The namespace's unit holds none.
           updated-units.configuration.systemd.services = {
-            idr-network-dns.reloadTriggers = [(pkgs.writeText "dns-revision" "updated")];
+            idr-network-dns-zones.restartTriggers = [(pkgs.writeText "dns-revision" "updated")];
           };
           updated-units.configuration.system.services.replica.idr.mesh.weight = lib.mkForce 70;
           revoke.configuration.system.services.app = lib.mkForce (client "222222222222" ["333333333333"]);

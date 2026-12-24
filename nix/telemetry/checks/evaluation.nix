@@ -753,7 +753,7 @@ top: {lib, ...}: {
       && unit.socketConfig.SocketMode == "0660"
       && unit.unitConfig.DefaultDependencies == false
       && unit.unitConfig.ConditionPathExists == [(workload "telemetry-collector") (workload "shop")]
-      && lib.sort lib.lessThan unit.wantedBy == ["idr-mesh-netns@shop.service" "idr-mesh-netns@telemetry-collector.service" "multi-user.target"]
+      && lib.sort lib.lessThan unit.wantedBy == ["idr-mesh-netns@shop.service" "idr-mesh-netns@telemetry-collector.service" "multi-user.target" "sysinit-reactivation.target"]
       && lib.sort lib.lessThan unit.partOf == [(netns "shop") (netns "telemetry-collector")]
       && unit.conflicts == ["shutdown.target"]
       && unit.requires == []
@@ -777,7 +777,7 @@ top: {lib, ...}: {
       == ["127.0.0.1:4317" "[::1]:4317"]
       && unit.socketConfig.NetworkNamespacePath == workload "shop"
       && unit.unitConfig.DefaultDependencies == false
-      && lib.sort lib.lessThan unit.before == ["shop-admin.service" "shop.service" "shutdown.target"];
+      && lib.sort lib.lessThan unit.before == ["shop-admin.service" "shop.service" "shutdown.target" "sysinit-reactivation.target"];
     assert let
       unit = proxy "push" "shop" 4318;
     in
@@ -809,7 +809,7 @@ top: {lib, ...}: {
     assert (proxy "pull" "exporter" 9105).serviceConfig.NetworkNamespacePath == physical;
     assert lib.elem "idr-physical-netns.service" (socket "pull" "exporter" 9105).partOf;
     assert (socket "push" "exporter" 1017).socketConfig.NetworkNamespacePath == physical;
-    assert (socket "push" "exporter" 1017).before == ["shutdown.target" "exporter.service"];
+    assert (socket "push" "exporter" 1017).before == ["shutdown.target" "sysinit-reactivation.target" "exporter.service"];
     assert (socket "push" "exporter" 1019).socketConfig.NetworkNamespacePath == physical && (socket "push" "exporter" 1019).listenStreams == ["${shared "exporter"}:1019"];
     # The copier and its group exist while the machine collects.
     assert collecting.systemd.services.idr-telemetry-files.serviceConfig.Group == "idr-telemetry";

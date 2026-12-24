@@ -30,6 +30,7 @@
     "idr-mesh-reload@.service"
     "idr-mesh-roll-failed@.service"
     "idr-mesh-roll-finish@.service"
+    "idr-mesh-settled@.service"
     "idr-mesh-tls@.path"
     "idr-mesh-tls@.service"
     "idr-mesh-tls@.timer"
@@ -89,6 +90,7 @@ in {
             "idr-mesh-netd.service"
             "idr-mesh-netd.socket"
             "idr-mesh-shared-refresh.service"
+            "idr-mesh-trust-configured.service"
             "idr-mesh-turn.socket"
             # An instance for each request, from any workload.
             "idr-mesh-turn@.service"

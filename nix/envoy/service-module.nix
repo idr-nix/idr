@@ -1804,10 +1804,15 @@ in {
       # which its admin interface tells.
       idr.envoy.admin.address = lib.mkDefault {pipe.path = "${runtime}/admin";};
       # Envoy's default resolver stops asking the mesh's resolver once that
-      # refuses another domain; the system's resolver keeps asking it.
+      # refuses another domain; the system's resolver keeps asking it. Without
+      # num_retries, Envoy repeats a temporary failure at once and endlessly,
+      # and a cluster with such a name never finishes warming.
       idr.envoy.typed_dns_resolver_config = lib.mkDefault {
         name = "envoy.network.dns_resolver.getaddrinfo";
-        typed_config."@type" = "type.googleapis.com/envoy.extensions.network.dns_resolver.getaddrinfo.v3.GetAddrInfoDnsResolverConfig";
+        typed_config = {
+          "@type" = "type.googleapis.com/envoy.extensions.network.dns_resolver.getaddrinfo.v3.GetAddrInfoDnsResolverConfig";
+          num_retries = 3;
+        };
       };
       # Envoy needs a node identity to load dynamic resources.
       idr.envoy.node = {

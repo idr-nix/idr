@@ -1715,6 +1715,9 @@ in {
       requires = ["idr-mesh-netns@${unit}.service"];
       after = ["idr-mesh-netns@${unit}.service"];
       partOf = ["${unit}.service"];
+      # A deployment's reload of the gateway needs the running switch: it is
+      # replaced after the reload.
+      stopIfChanged = false;
       serviceConfig = hardening.network {
         ExecStart = "${supervisor} switch ${directory} /run/${runtimeDirectory}";
         NetworkNamespacePath = "/run/idr-mesh-netns/${unit}/namespace";

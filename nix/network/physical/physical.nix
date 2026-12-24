@@ -296,6 +296,8 @@ in {
         wantedBy = ["multi-user.target"];
         wants = ["idr-physical-networkd.service"];
         after = ["idr-physical-networkd.service"];
+        # Workloads resolve names through it as a deployment reloads them.
+        stopIfChanged = false;
         reloadTriggers = [config.environment.etc."systemd/resolved.conf".source];
         # Keep the physical resolver off the host's system bus.
         environment.DBUS_SYSTEM_BUS_ADDRESS = "unix:path=/run/systemd/resolve/bus";

@@ -60,7 +60,7 @@ in {
       idr.telemetry.sources.idr-networkd.traces.reconcile = {};
       idr.telemetry.sources.network = {
         units =
-          ["idr-network-dns.service" "idr-network-resolv@.service" "idr-network-metrics.service" "idr-network-metrics.timer"]
+          ["idr-network-dns.service" "idr-network-dns-zones.service" "idr-network-resolv@.service" "idr-network-metrics.service" "idr-network-metrics.timer"]
           ++ lib.concatMap (unit: ["${unit}.socket" "${unit}.service"]) (lib.unique proxyNames);
         metrics.namespaces = {
           format = "prometheus";

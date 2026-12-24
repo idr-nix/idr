@@ -99,19 +99,24 @@ in {
         })
         // {
           # A deployment that changes what is issued applies to a running
-          # workload at once, not only at the next daily run.
+          # workload before it reloads the workload, whose new configuration
+          # can name a new certificate. A new certificate reloads the workload
+          # too, for which the resolver has loaded the new names.
           "idr-mesh-tls-configured@${name}" = {
             description = "Apply the certificate settings of ${name}";
-            wantedBy = ["multi-user.target"];
+            wantedBy = ["multi-user.target" "sysinit-reactivation.target"];
+            before = ["sysinit-reactivation.target"];
             restartTriggers = [config.environment.etc."idr-mesh/tls/${name}/certificates.json".source];
             wants = [service.tls.caSecret.restartTarget];
-            after = [service.tls.caSecret.restartTarget];
+            after = [service.tls.caSecret.restartTarget "idr-network-dns-zones.service"];
             serviceConfig = {
               Type = "oneshot";
               RemainAfterExit = true;
-              # Always, so that it stays active and a changed passphrase
-              # restarts it; whether the workload runs is asked each time.
-              ExecStart = "${systemctl} --no-block start idr-mesh-tls-apply@${name}.service";
+              # Always succeeds, so that it stays active and a changed
+              # passphrase restarts it; whether the workload runs is asked each
+              # time. A certificate that takes long must not hold up a
+              # deployment.
+              ExecStart = "-${pkgs.coreutils}/bin/timeout 30 ${systemctl} start idr-mesh-tls-apply@${name}.service idr-mesh-settled@${name}.service";
             };
           };
           "idr-mesh-tls-apply@${name}" = {
@@ -120,7 +125,7 @@ in {
             serviceConfig = {
               Type = "oneshot";
               ExecCondition = "${systemctl} is-active --quiet ${name}.service";
-              ExecStart = "${systemctl} --no-block start idr-mesh-tls@${name}.service";
+              ExecStart = "${systemctl} start idr-mesh-tls@${name}.service";
             };
           };
           # Reloads or restarts a running workload, and starts none; it fails

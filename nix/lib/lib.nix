@@ -250,6 +250,9 @@ in
     }:
       assert lib.assertMsg (lib.elem protocol ["tcp" "udp"]) "mkSocketProxy expects tcp or udp."; let
         udp = protocol == "udp";
+        # A deployment reloads and restarts running units before it starts new
+        # ones, and their new configuration can need this socket.
+        early = lib.optional (socket.enable or true) "sysinit-reactivation.target";
         place = path: lib.optionalAttrs (path != null) {NetworkNamespacePath = path;};
       in {
         socket = lib.recursiveUpdate socket {
@@ -258,7 +261,8 @@ in
           # sockets.target would create a cycle through basic.target.
           unitConfig.DefaultDependencies = false;
           conflicts = ["shutdown.target"];
-          before = ["shutdown.target"] ++ before ++ (socket.before or []);
+          before = ["shutdown.target"] ++ early ++ before ++ (socket.before or []);
+          wantedBy = early ++ (socket.wantedBy or []);
           listenStreams = lib.optionals (!udp) listen;
           socketConfig =
             place listenNamespace

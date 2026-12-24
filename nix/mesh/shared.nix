@@ -31,6 +31,10 @@
     ++ ["firewall"]
     ++ lib.optional service.ipv4Placeholder "ipv4"
     ++ lib.optional (owner && service.tls.caSecret != null) "tls";
+  # The files of the certificates that each workload trusts.
+  trusted = lib.filterAttrs (_: files: files != []) (lib.mapAttrs (name: service:
+    lib.concatLists (lib.mapAttrsToList (id: peer: map (value: "${directory name service}/trust/${id}/${value}.pem") peer.trust) service.peers))
+  meshServices);
   invalidate = pkgs.writers.writeNu "idr-mesh-step-result" (builtins.readFile ./step-result.nu);
 in {
   config = lib.mkIf cfg.enable {
@@ -95,6 +99,21 @@ in {
           overrideStrategy = "asDropin";
           after = ["idr-mesh-netns@${name}.service"];
         }) (lib.filterAttrs (_: service: service.nameFile != null) meshServices)
+      # A deployment takes a unit that is reloading for a stopped one, and does
+      # not see its own reload of the unit fail. What obtains certificates
+      # before a deployment's reloads therefore waits for the reload that they
+      # cause: this start comes after all these units' jobs.
+      // lib.mapAttrs' (name: service:
+        lib.nameValuePair "idr-mesh-settled@${name}" {
+          description = "Wait until ${name} has loaded its certificates";
+          after =
+            map (step: "idr-mesh-${step}@${name}.service") ["prepare" "reload" "tls-apply" "tls-renewed"]
+            ++ map (unit: "${unit}.service") ([name] ++ map (unit: "${name}-${unit}") service.units);
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = "${pkgs.coreutils}/bin/true";
+          };
+        }) (lib.filterAttrs (name: service: trusted ? ${name} || service.tls.caSecret != null) meshServices)
       // {
         # What the mesh writes for workloads is as short-lived as files in
         # /run, without taking memory: removed once at each boot, before
@@ -162,6 +181,30 @@ in {
             ExecCondition = "${systemctl} is-active --quiet %i.service";
             # Fails rather than cancel a stop that is queued meanwhile.
             ExecStart = "${systemctl} --no-block --job-mode=fail reload %i.service";
+          };
+        };
+        # A deployment's reload of a running workload can read the certificate
+        # of a peer that it newly trusts, so the agent fetches a missing one
+        # first. A peer that has none yet must not hold up a deployment for long.
+        idr-mesh-trust-configured = lib.mkIf (trusted != {}) {
+          description = "Fetch the certificates that running workloads newly trust";
+          wantedBy = ["multi-user.target" "sysinit-reactivation.target"];
+          before = ["sysinit-reactivation.target"];
+          after = ["idr-network-dns-zones.service"];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            ExecStart = pkgs.writers.writeNu "idr-mesh-trust-configured" ''
+              let lacking = ${builtins.toJSON trusted} | transpose name files
+                | where {|workload| $workload.files | any {|file| not ($file | path exists) } } | get name
+              if ($lacking | is-empty) { return }
+              let states = ^${systemctl} is-active ...($lacking | each {|name| $"($name).service" }) | complete | get stdout | lines
+              let running = $lacking | zip $states | where {|pair| $pair.1 in [active reloading] } | each { first }
+              if ($running | is-empty) { return }
+              ^${systemctl} reload idr-mesh-agent.service | complete | ignore
+              let steps = $running | each {|name| [$"idr-mesh-prepare@($name).service" $"idr-mesh-settled@($name).service"] } | flatten
+              ^${pkgs.coreutils}/bin/timeout 30 ${systemctl} start ...$steps | complete | ignore
+            '';
           };
         };
         # Applies a deployment's configuration and system certificates to the

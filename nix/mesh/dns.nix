@@ -71,8 +71,8 @@ in {
       "d /run/idr-mesh-dns 0750 root ${readerGroup} -"
       "d /run/idr-mesh-dns/zones 0750 root ${readerGroup} -"
     ];
+    systemd.services.idr-network-dns-zones.restartTriggers = [inventory];
     systemd.services.idr-network-dns = {
-      reloadTriggers = [inventory];
       serviceConfig = {
         Group = readerGroup;
         # The privileged preparation step creates missing zones. CoreDNS
