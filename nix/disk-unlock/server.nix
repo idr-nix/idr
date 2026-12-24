@@ -6,6 +6,7 @@ top: {
   ...
 }: let
   cfg = config.idr.disk-unlock.server;
+  hasSources = cfg.sources != [];
   members = lib.filterAttrs (_: member: builtins.elem "unlock-server" (member.groups or [])) top.idr-lib.team;
   member = members.${cfg.member};
   port = member.port or 64998;
@@ -44,6 +45,12 @@ top: {
 in {
   options.idr.disk-unlock.server = {
     enable = lib.mkEnableOption "automatic disk unlocking for deployed machines";
+    sources = lib.mkOption {
+      type = lib.types.listOf lib.types.nonEmptyStr;
+      default = [];
+      example = ["192.0.2.0/24" "2001:db8:1::/64"];
+      description = "One or more client IP addresses or networks allowed to send unlock notifications.";
+    };
     nodes = lib.mkOption {
       type = lib.types.listOf lib.types.raw;
       default = [];
@@ -63,6 +70,13 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = hasSources;
+        message = "Set idr.disk-unlock.server.sources to at least one client address or network.";
+      }
+    ];
+
     # Without a physical namespace, the port and the routes pass through root.
     networking = lib.mkIf (!config.idr.network.physical.enable) {
       nftables.enable = lib.mkDefault true;
@@ -71,10 +85,11 @@ in {
     idr =
       {
         network.namespaces.disk-unlock.links.physical = {
-          publish.notify = {
+          # Report missing sources at the server option before validating the publication.
+          publish.notify = lib.mkIf hasSources {
             proto = "tcp";
             inherit port;
-            sources = top.idr-lib.allNetworks;
+            inherit (cfg) sources;
           };
           ssh =
             lib.mapAttrsToList (_: target: {

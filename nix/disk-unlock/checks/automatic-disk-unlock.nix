@@ -45,7 +45,7 @@ top: {lib, ...}: {
         ];
         name = "automatic-disk-unlock";
         globalTimeout = 15 * 60;
-        defaults = {
+        defaults = {pkgs, ...}: {
           imports = [unlockModule top.self.modules.nixos.sops];
           # This direct service test supplies the machine ID normally declared
           # by the base preset, without enabling unrelated base services.
@@ -56,6 +56,7 @@ top: {lib, ...}: {
           config = {
             idr.disk-unlock.client.enable = lib.mkDefault false;
             networking.useDHCP = false;
+            environment.systemPackages = [pkgs.netcat];
             virtualisation = {
               cores = 2;
               memorySize = 2048;
@@ -63,7 +64,7 @@ top: {lib, ...}: {
           };
         };
 
-        nodes.server = {pkgs, ...}: {
+        nodes.server = {
           imports = [top.self.modules.nixos.telemetry];
           idr.network.physical.enable = true;
           services.openssh = {
@@ -87,6 +88,7 @@ top: {lib, ...}: {
           idr.disk-unlock.server = {
             enable = true;
             member = serverMember;
+            sources = [nodes.client.networking.primaryIPAddress];
             nodes = [
               clientNode
               (lib.recursiveUpdate clientNode {
@@ -103,7 +105,6 @@ top: {lib, ...}: {
               })
             ];
           };
-          environment.systemPackages = [pkgs.netcat];
         };
 
         nodes.client = {pkgs, ...}: {
@@ -182,6 +183,12 @@ top: {lib, ...}: {
           server.succeed("systemctl cat idr-disk-unlock-64997@.service | grep -F NetworkNamespacePath=/run/idr-network/namespaces/disk-unlock/namespace")
           server.wait_for_unit("sops-install-secrets.service")
           client.wait_for_unit("prepare-encrypted-root.service")
+
+          with subtest("the notification port rejects an unlisted source address"):
+              client.succeed("ip address add 192.168.1.42/24 dev eth1")
+              probe = "nc -z -w 2 -s 192.168.1.42 ${team.${serverMember}.hostname}"
+              client.succeed(f"{probe} 22")
+              client.fail(f"{probe} ${toString team.${serverMember}.port}")
 
           with subtest("only production targets with SSH-unlock metadata receive disk keys"):
               for target in ["vm-client", "no-initrd-ssh"]:

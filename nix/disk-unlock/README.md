@@ -17,12 +17,13 @@ machine secrets and role secrets keep their existing recipients.
 
 ### Enable the server
 
-Add the projects to the unlock server's flake inputs. In its role configuration,
-select the machines to unlock:
+Add the projects to the unlock server's flake inputs. Configure the server
+in its role.
 
 ```nix
 idr.disk-unlock.server = {
   enable = true;
+  sources = ["192.0.2.0/24" "2001:db8:1::/64"];
   nodes = [
     top.inputs.project-a.deploy.nodes.machine-a
     top.inputs.project-b.deploy.nodes.machine-b
@@ -30,9 +31,14 @@ idr.disk-unlock.server = {
 };
 ```
 
+In `sources`, list the addresses or networks the server sees when clients
+boot, after any address translation. Use `top.idr-lib.allNetworks` to accept
+notifications from any IPv4 or IPv6 address.
+
 The server uses its Ed25519 SSH host identity to decrypt disk keys and
-authenticate to initrd. It reads each selected node's address, SSH options,
-initrd port, host-key pin, and disk-key source from the system profile metadata.
+authenticate to initrd. For each entry in `nodes`, it reads the address,
+SSH options, initrd port, host-key pin, and disk-key source from the system
+profile metadata.
 Local VM nodes and machines without SSH-unlock metadata are skipped.
 
 The matching team member supplies the notification port (default: 64998).
