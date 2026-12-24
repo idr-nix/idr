@@ -23,6 +23,7 @@ in {
 
   config.flake.deploy = {
     sshUser = lib.mkDefault "root";
+    fastConnection = lib.mkDefault true;
     nodes = lib.concatMapAttrs (name: machine: let
       inherit (machine) pkgs;
       inherit (pkgs.stdenv.hostPlatform) system;
@@ -67,7 +68,6 @@ in {
       // lib.optionalAttrs (machine.config.system.build ? idrQemu) {
         "vm-${name}" = {
           hostname = lib.mkDefault "vm-${name}";
-          fastConnection = lib.mkDefault true;
           activationTimeout = lib.mkDefault 600;
           profiles = profiles "vm-${name}";
         };

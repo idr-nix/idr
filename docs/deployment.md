@@ -11,7 +11,10 @@ deploy -s .#some-machine -- -L
 `-s` skips the preliminary flake checks; omit it when you want to run them.
 `-- -L` enables Nix build logs.
 
-Builds run locally by default; add `--remote-build` to build on the destination.
+By default, `deploy` builds locally and copies missing store paths over SSH.
+The destination needs no DNS or binary cache access for the copy. If it can
+reach its caches, set `flake.deploy.nodes.some-machine.fastConnection = false`
+to let it download paths from them. Use `--remote-build` to build on the destination.
 Use `--dry-activate` to preview activation, `--test` to activate without updating
 the bootloader, or `--boot` to update the boot configuration without switching
 the running system.

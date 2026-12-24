@@ -88,8 +88,8 @@ idr-anywhere some-machine --build-on remote -L
 - `--no-substitute-on-destination` disables substitution when copying store paths;
   those paths come from the controller.
 
-`--no-substitute-on-destination` is the default when the deploy node has
-`fastConnection = true`.
+IDR defaults to `fastConnection = true`, so `idr-anywhere` uses
+`--no-substitute-on-destination` unless you override it.
 
 ### First boot
 
