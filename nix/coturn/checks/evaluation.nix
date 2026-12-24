@@ -201,8 +201,20 @@ top: {lib, ...}: {
         };
       };
     });
-    # Without a credential mechanism, coturn would relay for anyone.
-    open = failed (evaluate {turn = gateway {relay = "internet";};});
+    auth = settings:
+      (evaluate {
+        turn = gateway {
+          relay = "internet";
+          inherit settings;
+        };
+      }).system.services.turn;
+    rejectsAuth = fragment: settings:
+      lib.any (entry: !entry.assertion && lib.hasInfix fragment entry.message) (auth settings).assertions;
+    enables = flag: settings: let
+      service = auth settings;
+      rendered = builtins.fromJSON (builtins.unsafeDiscardStringContext service.configData."coturn.json".text);
+    in
+      lib.all (entry: entry.assertion) service.assertions && lib.elem {key = flag;} rendered.settings;
     tokens = failed (evaluate {
       turn = gateway {
         relay = "internet";
@@ -317,7 +329,38 @@ top: {lib, ...}: {
     ) "The gateway stages a machine file on deployment and watches it for renewal.";
     assert lib.assertMsg (lib.any (lib.hasInfix "secret paths without spaces") (failed (withCertificate "/var/lib/acme/turn/full chain.pem"))) "The gateway must reject spaces in a staged certificate path.";
     assert lib.assertMsg (lib.any (lib.hasInfix "must give cert as secret references") plainFile) "The module refuses a file setting written as a path: ${builtins.toJSON plainFile}";
-    assert lib.assertMsg (lib.any (lib.hasInfix "relays for anyone") open) "The module refuses a gateway without a credential mechanism: ${builtins.toJSON open}";
+    assert lib.assertMsg (lib.all (rejectsAuth "relays for anyone") [
+      {}
+      {user = [(lib.mkIf false (secret "alice"))];}
+      {static-auth-secret = [];}
+      {
+        user = false;
+        static-auth-secret = false;
+      }
+    ]) "Empty or disabled credentials must not enable anonymous TURN.";
+    assert lib.assertMsg (lib.all (rejectsAuth "needs a nonempty value") [
+      {user = true;}
+      {static-auth-secret = [(secret "rest") " "];}
+    ]) "A flag or a blank value cannot serve as a credential.";
+    assert lib.assertMsg (enables "lt-cred-mech" (lib.mkMerge [
+      {
+        user = [];
+        static-auth-secret = [];
+      }
+      {user = [(secret "alice")];}
+    ])) "A user supplied by another module enables long-term authentication.";
+    assert lib.assertMsg (enables "use-auth-secret" {
+      realm = "turn.example.com";
+      user = [];
+      static-auth-secret = secret "rest";
+    }) "A static secret enables REST authentication even with an empty user list.";
+    assert lib.assertMsg (lib.all (flag:
+      enables flag {
+        realm = "turn.example.com";
+        ${flag} = true;
+        user = [];
+        static-auth-secret = [];
+      }) ["lt-cred-mech" "use-auth-secret" "no-auth" "stun-only"]) "An explicit authentication mode needs no static credentials.";
     assert lib.assertMsg (lib.all (fragment: lib.any (lib.hasInfix fragment) tokens) ["oauth needs lt-cred-mech" "prometheus-path"]) "The module refuses oauth without lt-cred-mech, and another Prometheus path: ${builtins.toJSON tokens}";
     assert lib.assertMsg (lib.all (fragment: lib.any (lib.hasInfix fragment) refusing) ["relay-ip, external-ip" "checks only TURN REST API credentials" "relayTo needs relay = \"mesh\"" "must be a peer"]) "The module refuses settings that it owns, users with use-auth-secret, and relayTo without mesh mode or peers: ${builtins.toJSON refusing}";
       pkgs.runCommand "coturn-evaluation" {

@@ -41,6 +41,7 @@ render at gateway addresses slot = do
   where
     one key value
       | T.any (`elem` ['\n', '\r']) value = Left ("the value of " ++ T.unpack key ++ " has a line break")
+      | key `elem` ["user", "static-auth-secret"] && T.null (T.strip value) = Left ("the value of " ++ T.unpack key ++ " is empty")
       -- coturn logs a line that ends so, with its value.
       | ";" `T.isSuffixOf` value = Left ("the value of " ++ T.unpack key ++ " ends with a semicolon, which coturn does not take")
       | otherwise = Right (key <> "=" <> value)

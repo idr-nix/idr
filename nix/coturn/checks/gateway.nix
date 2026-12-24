@@ -320,11 +320,15 @@ top: {lib, ...}: {
 
         with subtest("a change that cannot apply fails the reload, shows in the status, and leaves the generation alone"):
             before = current("turn")
-            beta.succeed("cp ${pkgsLinux.writeText "turn-rest" "broken\nsecret"} /run/mesh-test-secrets/turn-rest")
-            beta.fail("systemctl reload turn.service", timeout=150)
-            assert "line break" in status("turn")["problem"], status("turn")
+            for secret, problem in [
+                ("${pkgsLinux.writeText "turn-rest" "broken\nsecret"}", "line break"),
+                ("${pkgsLinux.writeText "turn-rest" "\n"}", "static-auth-secret is empty"),
+            ]:
+                beta.succeed(f"cp {secret} /run/mesh-test-secrets/turn-rest")
+                beta.fail("systemctl reload turn.service", timeout=150)
+                assert problem in status("turn")["problem"], status("turn")
+                assert current("turn")["pid"] == before["pid"], status("turn")
             beta.wait_until_succeeds("grep -q '^idr_coturn_problem{gateway=\"turn\"} 1' /run/idr-coturn-turn/metrics.prom", timeout=15)
-            assert current("turn")["pid"] == before["pid"], status("turn")
             beta.succeed("cp ${pkgsLinux.writeText "turn-rest" "north2"} /run/mesh-test-secrets/turn-rest")
             beta.succeed("systemctl reload turn.service", timeout=150)
             assert status("turn")["problem"] is None, status("turn")

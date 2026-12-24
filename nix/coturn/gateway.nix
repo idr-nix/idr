@@ -35,6 +35,10 @@ top: {
     };
   get = key: default: settings.${key} or default;
   set = key: (settings.${key} or false) == true;
+  valuesOf = entry:
+    if entry == false
+    then []
+    else lib.toList entry;
   # Settings whose value is a file, which a secret gives as its path.
   fileKeys = ["cert" "pkey" "dh-file" "CA-file"];
   # What the module sets in each generation's configuration, or what it does
@@ -81,9 +85,14 @@ top: {
     ++ lib.optionals (cfg.database != null) ["userdb" "psql-userdb" "mysql-userdb" "mongo-userdb" "redis-userdb"];
   refused = lib.filter (key: settings ? ${key}) owned;
 
+  # coturn can ignore a malformed user and then default to anonymous access.
+  # Select the mechanism explicitly whenever we supply credentials.
+  staticUsers = valuesOf (settings.user or []);
+  staticSecrets = valuesOf (settings.static-auth-secret or []);
+  longTerm = set "lt-cred-mech" || (staticUsers != [] && !(set "no-auth"));
+  rest = set "use-auth-secret" || staticSecrets != [];
+
   hasCertificate = settings ? cert;
-  # coturn checks TURN REST API credentials with either of these.
-  rest = set "use-auth-secret" || settings ? static-auth-secret;
   listeners = {
     udp =
       if set "no-udp"
@@ -210,12 +219,12 @@ top: {
       secret = secretName entry;
     };
   lines = lib.concatLists (lib.mapAttrsToList (key: entry:
-    if entry == true
-    then [{inherit key;}]
-    else if entry == false
-    then []
-    else map (line key) (lib.toList entry))
-  settings);
+      if entry == true
+      then [{inherit key;}]
+      else map (line key) (valuesOf entry))
+    (settings
+      // lib.optionalAttrs longTerm {lt-cred-mech = true;}
+      // lib.optionalAttrs rest {use-auth-secret = true;}));
   settingSecrets = lib.filter isSecret (lib.concatMap lib.toList (lib.attrValues settings));
   fileEntries = key: lib.toList (settings.${key} or []);
   # Machine files can change independently of a deployment or secret reload.
@@ -574,20 +583,23 @@ in {
         message = "idr.coturn.settings needs realm for long-term credentials, the TURN REST API or oauth.";
       }
       {
-        assertion = !(rest && (settings ? user || (database != null && database.users != {})));
+        assertion = !(rest && (staticUsers != [] || (database != null && databaseData.users != [])));
         message = "With use-auth-secret, coturn checks only TURN REST API credentials: idr.coturn needs no users then.";
       }
       {
-        # Without a credential mechanism, coturn relays for anyone.
-        assertion = rest || set "lt-cred-mech" || settings ? user || set "no-auth" || stunOnly;
-        message = "idr.coturn.settings needs use-auth-secret or lt-cred-mech: without them, coturn relays for anyone. Set no-auth to mean that, or stun-only for a gateway without TURN.";
+        assertion = rest || longTerm || set "no-auth" || stunOnly;
+        message = "Without authentication, coturn relays for anyone. In idr.coturn.settings, set lt-cred-mech or use-auth-secret, or supply a user or static-auth-secret. Use no-auth for anonymous TURN or stun-only for STUN alone.";
       }
       {
-        assertion = set "oauth" -> set "lt-cred-mech";
+        assertion = lib.all (entry: entry != true && (!lib.isString entry || lib.trim entry != "")) (staticUsers ++ staticSecrets);
+        message = "Each user and static-auth-secret in idr.coturn.settings needs a nonempty value.";
+      }
+      {
+        assertion = set "oauth" -> longTerm;
         message = "idr.coturn.settings.oauth needs lt-cred-mech: without it, coturn asks for no token.";
       }
       {
-        assertion = database == null || database.secrets == {} || set "use-auth-secret";
+        assertion = database == null || databaseData.secrets == [] || rest;
         message = "idr.coturn.database.secrets need use-auth-secret in idr.coturn.settings.";
       }
       {

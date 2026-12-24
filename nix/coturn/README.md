@@ -194,11 +194,15 @@ Give clients the username, password and URIs for the listeners they use.
 | TURN over TCP | `turn:turn.example.com:3478?transport=tcp` |
 | TURN over TLS | `turns:turn.example.com:5349?transport=tcp` |
 
-For long-term passwords, set `lt-cred-mech = true` and supply users in
-`database.users` or `settings.user`. Set `settings.realm` for either
-credential mechanism. Use separate gateways if you offer both. TURN requires
-credentials unless you explicitly allow anonymous relaying with
-`no-auth = true`.
+Set `settings.realm` for either authentication method. A nonempty
+`settings.user` enables long-term passwords (`lt-cred-mech`). A nonempty
+`settings.static-auth-secret` enables time-limited credentials
+(`use-auth-secret`). Use separate gateways if you offer both.
+
+If you use a database or the list of credentials can become empty, set
+the corresponding flag to `true` in `settings`. Authentication stays
+enabled even when no credentials remain. To allow anonymous TURN, set
+`settings.no-auth = true`.
 
 On the example gateway, any valid credential grants access to the media ports
 of every service in `relayTo`. Use separate gateways for different sets of peers.
