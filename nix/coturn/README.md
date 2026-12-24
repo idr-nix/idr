@@ -222,9 +222,18 @@ choose listening ports outside the relay range of the same transport. With
 `no-udp-relay = true` only TCP ones. Clients can still allocate a UDP relay
 through a TCP or TLS listener.
 
-With `relay = "internet"`, IDR publishes the relay range for peers on any
-network, even when only mesh clients can allocate a relay. The client
-list in `public.sources` applies only to the listening ports.
+With `relay = "internet"`, IDR publishes the relay range to all networks
+by default, even when only mesh clients can allocate a relay. The client
+list in `public.sources` applies only to the listening ports. To restrict
+incoming traffic to the relay ports, replace the example prefix below
+with the public networks of your peers for each enabled transport.
+
+```nix
+system.services.turn.idr.network.links.physical.publish = {
+  coturn-relay-udp.sources = ["192.0.2.0/24"];
+  coturn-relay-tcp.sources = ["192.0.2.0/24"];
+};
+```
 
 Each allocation uses a relay port, so an instance holds at most 10000
 allocations at once by default. Widen the range or add instances for more

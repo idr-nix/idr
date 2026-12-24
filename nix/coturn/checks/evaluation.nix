@@ -184,6 +184,7 @@ top: {lib, ...}: {
               };
             })
           ];
+          idr.network.links.physical.publish.coturn-relay-udp.sources = ["198.51.100.0/24"];
           idr.secrets.renewed.path = path;
         };
       };
@@ -245,6 +246,9 @@ top: {lib, ...}: {
       }) "Every TURN gateway needs an explicit relay mode, including one with private addresses.";
     assert lib.assertMsg (stun.idr.network.published == [] && stun.idr.network.dns.upstream == null && stun.idr.network.links.physical.routes == {}) "STUN alone needs no relay ports or internet access.";
     assert lib.assertMsg (lib.attrNames renewed.idr.network.links.physical.publish == ["coturn-relay-tcp" "coturn-relay-udp"]) "An internet relay publishes its relay ports even with mesh-only listeners.";
+    assert lib.assertMsg (renewed.idr.network.links.physical.publish.coturn-relay-udp.sources
+      == ["198.51.100.0/24"]
+      && renewed.idr.network.links.physical.publish.coturn-relay-tcp.sources == top.idr-lib.allNetworks) "Restricting UDP relay sources leaves TCP peers unchanged.";
     assert lib.assertMsg (lib.sort lib.lessThan (map (entry: "${entry.proto}/${toString (
           if lib.isInt entry.port
           then entry.port

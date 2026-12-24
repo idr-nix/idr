@@ -37,6 +37,16 @@ IDR also uses socket activation for explicit `services.openssh.listenAddresses`,
 In that mode `systemd.sockets.sshd.socketConfig.MaxConnectionsPerSource`
 limits each source to 10 connections including authenticated ones.
 
+With `services.openssh.openFirewall` enabled, both modes accept connections
+from all IPv4 and IPv6 addresses by default. To restrict management SSH,
+list the source networks, including those of your deployment hosts.
+
+```nix
+idr.network.physical.ssh.sources = ["192.0.2.0/24" "2001:db8:1::/64"];
+```
+
+This setting applies to the physical namespace. Initrd SSH is unchanged.
+
 Use [`idr.network.namespaces.root.links.physical`](../network/README.md#route-traffic)
 to route traffic or publish gateway ports from root.
 Root SSH access is controlled through the [team configuration](../../docs/team-input.md#ssh-access).

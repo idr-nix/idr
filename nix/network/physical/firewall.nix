@@ -8,6 +8,17 @@ top: {
   cfg = config.idr.network.physical;
   units = import ./units.nix {inherit config lib;};
   ssh = config.services.openssh;
+  sshInput = let
+    ports = lib.concatMapStringsSep ", " toString cfg.ssh.ports;
+    family = source:
+      if lib.hasInfix ":" source
+      then "ip6"
+      else "ip";
+    allow = af: sources:
+      units.uplinkRules "iif" "${af} saddr { ${lib.concatStringsSep ", " sources} } tcp dport { ${ports} } accept";
+  in
+    lib.optionalString (ssh.enable && ssh.startWhenNeeded && ssh.openFirewall && cfg.ssh.ports != [])
+    (lib.concatMapAttrsStringSep "\n" allow (lib.groupBy family cfg.ssh.sources));
   # The table files that changed are replaced together. Leave other tables
   # alone, in particular the live expiry sets of IPsec singleton gateways.
   tables = pkgs.linkFarm "idr-physical-firewall" (lib.mapAttrsToList (name: body: {
@@ -54,24 +65,9 @@ in {
   options.idr.network.physical = {
     reservedPorts = lib.mkOption {
       internal = true;
-      type = lib.types.listOf (lib.types.submodule {
-        options = {
-          proto = lib.mkOption {
-            type = top.idr-lib.types.transportProtocol;
-            description = "Transport protocol of the reserved port.";
-          };
-          port = lib.mkOption {
-            type = top.idr-lib.types.portOrRange;
-            description = "Reserved port or inclusive range.";
-          };
-          sources = lib.mkOption {
-            type = lib.types.listOf lib.types.nonEmptyStr;
-            default = [];
-            description = "Source addresses or networks, or an empty list for all sources.";
-          };
-        };
-      });
+      type = lib.types.listOf top.idr-lib.types.portRule;
       default = [];
+      description = "Ports reserved by listeners in the physical namespace.";
     };
     extraForwardRules = lib.mkOption {
       type = lib.types.lines;
@@ -101,7 +97,7 @@ in {
           ip protocol icmp accept
           ${units.uplinkRules "iif" "udp sport 67 udp dport 68 accept"}
           ${units.uplinkRules "iif" "udp sport 547 udp dport 546 accept"}
-          ${lib.optionalString (ssh.enable && ssh.startWhenNeeded && ssh.openFirewall && cfg.ssh.ports != []) (units.uplinkRules "iif" "tcp dport { ${lib.concatMapStringsSep ", " toString cfg.ssh.ports} } accept")}
+          ${sshInput}
           ${cfg.extraInputRules}
         }
         # Only a packet admitted by the network daemon's earlier chains

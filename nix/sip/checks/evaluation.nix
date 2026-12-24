@@ -75,6 +75,7 @@
           system.services.gateway = {
             imports = [top.self.modules.service.mesh config.system.services.voice.idr.sip.gateways.main.module];
             idr.mesh.id = "444444444444";
+            idr.network.links.physical.publish.sip-media.sources = ["198.51.100.0/24"];
             idr.sip.gateway.recovery = {
               key = {exec = "printf %s test-only-shared-key-for-recovering-calls";};
               store = {
@@ -116,6 +117,8 @@ in
     && gateway.idr.network.links.physical.publish.sip-tcp.sources == app.clients.office.sources
     && config.system.services.voice.idr.mesh.peers."444444444444".names == ["carrier.test" "sip.provider.example" "office.test"])
   "Only enabled trunks and client groups contribute routes, names and listener sources."
+  && lib.assertMsg (gateway.idr.network.links.physical.publish.sip-media.sources == ["198.51.100.0/24"])
+  "The gateway's media sources replace the unrestricted default independently of signaling."
   && lib.assertMsg (acceptsClient {sources = lib.mkMerge [[] top.idr-lib.allNetworks];}
     && acceptsClient {enable = false;}
     && !lib.any acceptsClient [

@@ -1604,7 +1604,7 @@ in {
       restartUnitsOnAddressChange = ["rtpengine"];
       links.physical.publish = lib.optionalAttrs (!private) (signallingPorts
         // {
-          sip-media = mediaRule // {sources = top.idr-lib.allNetworks;};
+          sip-media = mediaRule // {sources = lib.mkDefault top.idr-lib.allNetworks;};
         });
       nftables.tables.sip_private = lib.mkIf private {
         family = "inet";

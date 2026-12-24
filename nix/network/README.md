@@ -194,9 +194,9 @@ Use `"0.0.0.0/0"` for all IPv4 clients, `"::/0"` for all IPv6 clients, or
 `top.idr-lib.allNetworks` for both. If you set `address`, use only sources
 of the same address family.
 
-Nix combines source lists for the same publication. If a module supplies
-the example above, you can replace the HTTPS sources and disable the media
-ports.
+Nix combines source lists for the same publication at the same priority.
+An ordinary assignment replaces a `lib.mkDefault` list. If a module supplies
+the example above, use `lib.mkForce` to replace its HTTPS sources.
 
 ```nix
 {lib, ...}: {
@@ -213,7 +213,8 @@ The receiver sees the client address. Replies use the same link unless you set
 
 To publish a gateway in root, set `idr.network.namespaces.root.links.physical.publish`.
 The [base preset](../preset/README.md#base-preset) publishes management SSH
-automatically. Leave those ports out of application publications.
+automatically. Restrict it with `idr.network.physical.ssh.sources` and leave
+its ports out of application publications.
 To move a port between publications, transfer its declaration in one
 deployment. New TCP connections and UDP datagrams go to the new receiver.
 Keep the old receiver and its publishing interface active until the TCP

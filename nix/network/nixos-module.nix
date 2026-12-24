@@ -364,7 +364,7 @@ in {
       description = "Services providing their own namespace and optional resolver zones.";
     };
     reservedPorts = mkOption {
-      type = types.listOf types.raw;
+      type = types.listOf top.idr-lib.types.portRule;
       default = [];
       internal = true;
       description = "Ports reserved by uplink services.";

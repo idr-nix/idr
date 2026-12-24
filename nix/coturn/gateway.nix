@@ -737,7 +737,7 @@ in {
         # Report missing sources at public.enable before validating individual publications.
         lib.optionalAttrs (cfg.public.enable && hasPublicSources) (lib.mapAttrs (_: entry: entry // {inherit (cfg.public) sources;}) listenerRules)
         // lib.optionalAttrs (cfg.relay == "internet") (lib.listToAttrs (map (entry:
-          lib.nameValuePair "coturn-relay-${entry.proto}" (entry // {sources = top.idr-lib.allNetworks;}))
+          lib.nameValuePair "coturn-relay-${entry.proto}" (entry // {sources = lib.mkDefault top.idr-lib.allNetworks;}))
         relayEntries));
       # Relays send to any port that peers use, from 1024 up. A mesh-mode gateway
       # with public listeners sends UDP to its clients' ports, when it sends

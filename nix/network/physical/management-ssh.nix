@@ -24,11 +24,20 @@ top: {
     map (port: {
       inherit port;
       proto = "tcp";
-      sources = top.idr-lib.allNetworks;
     })
     cfg.ports;
 in {
   options.idr.network.physical.ssh = {
+    sources = mkOption {
+      type = types.listOf (types.addCheck types.str top.idr-lib.ip.isNetwork);
+      default = top.idr-lib.allNetworks;
+      example = ["192.0.2.0/24" "2001:db8:1::/64"];
+      apply = sources:
+        assert lib.assertMsg (sources != [])
+        "Set idr.network.physical.ssh.sources to at least one address or network. To manage SSH firewall rules yourself, set services.openssh.openFirewall = false.";
+          lib.unique sources;
+      description = "Client addresses or networks allowed to reach management SSH through the physical namespace when `services.openssh.openFirewall` is enabled.";
+    };
     ports = mkOption {
       type = types.listOf types.port;
       internal = true;
@@ -71,8 +80,13 @@ in {
     })
     (lib.optionalAttrs (options ? idr.network.namespaces) (lib.mkIf cfg.routed {
       services.openssh.settings.PerSourceMaxStartups = lib.mkDefault 10;
-      idr.network.namespaces.root.links.physical.publish =
-        lib.listToAttrs (map (entry: lib.nameValuePair "openssh-${toString entry.port}" (entry // {early = true;})) entries);
+      idr.network.namespaces.root.links.physical.publish = lib.listToAttrs (map (entry:
+        lib.nameValuePair "openssh-${toString entry.port}" (entry
+          // {
+            early = true;
+            sources = lib.mkDefault cfg.sources;
+          }))
+      entries);
       # NixOS opens the configured ports on every host interface. Guard
       # excluded interfaces even before the namespace manager starts.
       networking.nftables.tables.idr_ssh = {

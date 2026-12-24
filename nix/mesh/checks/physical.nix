@@ -6,10 +6,12 @@ top: {lib, ...}: {
       ...
     }: let
       time = import ../../time/checks/physical.nix {inherit top lib pkgs meshFixture nodes;};
+      sshSources = ["192.168.1.0/29" "2001:db8:1::1"];
     in {
       imports = [(lib.modules.importApply ./fixture.nix {inherit top;}) time.fixture];
       name = "mesh-physical";
       nodes.alpha = {
+        environment.systemPackages = [pkgs.netcat];
         networking.interfaces.eth1.ipv6.addresses = [
           {
             address = "2001:db8:1::1";
@@ -114,7 +116,7 @@ top: {lib, ...}: {
         '';
         services.openssh.enable = true;
         # Start with a physical listener, then migrate to the routed daemon.
-        services.openssh.listenAddresses = [{addr = "192.168.1.2";}];
+        services.openssh.listenAddresses = [{addr = "192.168.1.2";} {addr = "[2001:db8:1::2]";}];
         networking.hosts."127.0.0.1" = ["root-http.test"];
         idr.network.namespaces.physical.links.root.proxies.web = {
           host = "root-http.test";
@@ -134,6 +136,7 @@ top: {lib, ...}: {
           sources = ["192.168.1.1/32" "2001:db8:1::1/128"];
         };
         specialisation.ingressOnly.configuration = {
+          idr.network.physical.ssh.sources = sshSources;
           idr.network.namespaces.root.links.physical = {
             publish = {
               web = {
@@ -183,6 +186,7 @@ top: {lib, ...}: {
         };
         specialisation.migration.configuration = {
           services.openssh.listenAddresses = lib.mkForce [];
+          idr.network.physical.ssh.sources = sshSources;
           system.services.probe.idr.network.placement = "physical";
           networking.hosts."127.0.0.1" = ["second-http.test"];
           idr.network.namespaces.physical.links.root.proxies.second = {
@@ -314,6 +318,7 @@ top: {lib, ...}: {
               return f"curl -fsS --max-time 3 http://192.168.1.2:{port}/"
           alpha.succeed(fetch(8080), "curl -gfsS --max-time 3 http://[2001:db8:1::2]:8080/")
           alpha.succeed("ip address add 192.168.1.42/24 dev eth1")
+          alpha.succeed("ip -6 address add 2001:db8:1::42/128 dev eth1 nodad preferred_lft 0")
           alpha.fail("curl --interface 192.168.1.42 -fsS --max-time 2 http://192.168.1.2:8080/")
           publish_ip = beta.succeed("jq -r .namespaces.app.ipv4 /etc/idr-network/config.json").strip()
           beta.fail(f"ip netns exec physical curl -fsS --max-time 2 http://{publish_ip}:8080/")
@@ -344,6 +349,17 @@ top: {lib, ...}: {
           beta.succeed(f"ip netns exec physical ss -uln 'sport = :{port}' | grep ':{port} '")
           beta.fail(f"ss -uln 'sport = :{port}' | grep ':{port} '")
           alpha.wait_until_succeeds("ssh-keyscan -T 2 192.168.1.2 2>/dev/null | grep ssh-")
+
+          def check_ssh_sources(restricted):
+              for prefix in ["192.168.1.", "2001:db8:1::"]:
+                  alpha.succeed(f"nc -z -w 2 -s {prefix}1 {prefix}2 22")
+                  other = f"nc -z -w 2 -s {prefix}42 {prefix}2 22"
+                  if restricted:
+                      alpha.fail(other)
+                  else:
+                      alpha.succeed(other)
+
+          check_ssh_sources(restricted=False)
 
           def udp(source=60005):
               # Reuse the same five-tuple on both sides of the handoff.
@@ -422,6 +438,7 @@ top: {lib, ...}: {
           ${time.switched}
           beta.wait_for_unit("sshd.service")
           beta.fail("systemctl is-active sshd.socket")
+          check_ssh_sources(restricted=True)
           alpha.succeed("ssh-keyscan -T 3 -t ed25519 192.168.1.2 2>/dev/null | grep ssh-")
           alpha.succeed("ssh-keyscan -T 3 -t ed25519 2001:db8:1::2 2>/dev/null | grep ssh-")
           assert beta.succeed("systemctl show -p InvocationID --value idr-mesh-agent") == agent
@@ -498,6 +515,8 @@ top: {lib, ...}: {
           ''}")
           alpha.wait_until_succeeds("test -e /run/draining")
           beta.succeed("/run/booted-system/specialisation/ingressOnly/bin/switch-to-configuration test")
+          beta.wait_for_unit("sshd.socket")
+          check_ssh_sources(restricted=True)
           assert "~split.physical.test" not in beta.succeed(inside("resolvectl domain", "idr-physical-resolved"))
           assert "~." not in beta.succeed("resolvectl domain")
           check_probe("/run/idr-mesh-netns/app/namespace")
@@ -521,6 +540,7 @@ top: {lib, ...}: {
           # The TCP echo stream must keep its veth until it drains.
           beta.succeed("systemd-run --unit=root-destination ${lib.getExe pkgs.busybox} httpd -f -p [::]:8080 -h ${pkgs.writeTextDir "index.html" "root"}")
           beta.succeed("/run/booted-system/specialisation/drainLast/bin/switch-to-configuration test")
+          check_ssh_sources(restricted=False)
           check_probe("/proc/1/ns/net")
           beta.fail(inside("ip link show idr-mesh", "probe"))
           assert alpha.succeed(fetch(8080)).strip() == "root"

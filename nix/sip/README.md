@@ -276,7 +276,23 @@ A public gateway publishes a SIP listener only when at least one trunk or client
 group uses its transport. It opens that listener to the combined `sources` of
 those trunks and groups. A trunk with `sources = "auto";` opens its listener
 to every source IP. The gateway then checks each request against the trunk's
-current addresses. The UDP media port range is open to every source IP.
+current addresses.
+
+Media can arrive from different addresses than SIP signaling. By default,
+the gateway publishes its UDP media ports to all networks. If you know all
+the media networks, list them on the gateway.
+
+```nix
+system.services.gateway.idr.network.links.physical.publish.sip-media.sources = [
+  "192.0.2.0/24"
+  "198.51.100.0/24"
+];
+```
+
+The media ports stay published when you remove the last trunk or client
+group. An active call can lose audio if the peer's source port changes
+after you withdraw the publication. Wait for calls to end before narrowing
+the list or setting `sip-media.enable = false`.
 
 At startup, a public gateway uses the first public IPv4 address and the first public
 IPv6 address that the service mesh reports for the host. If the mesh reports
