@@ -474,6 +474,7 @@ top: {lib, ...}: {
               datagrams.enable = false;
             };
             idr.network.namespaces.spare = {};
+            system.services.spare = serve "spare" "spare";
             idr.network.namespaces.other.ipv6.address = "fd12:3456::87";
             idr.network.namespaces.worker.links.other.routes = {
               http = {
@@ -630,7 +631,8 @@ top: {lib, ...}: {
           machine.fail(inside("caller", "ip -6 route get " + addresses["storage"]["ipv6"]))
           def lookup(unit,cmd):
               return f'nsenter --target "$(systemctl show {unit}.service --property=MainPID --value)" --mount --net -- ' + cmd
-          machine.wait_until_succeeds(lookup("worker", "dig +short storage.link.idr AAAA | grep ^fd"),timeout=30)
+          resolve_storage = lookup("worker", "dig +short storage.link.idr AAAA | grep ^fd")
+          machine.wait_until_succeeds(resolve_storage, timeout=30)
           machine.succeed(lookup("worker","dig +tcp +short assets.example.test A | grep ^10.203."))
           machine.wait_until_succeeds(lookup("caller","dig +short storage.link.idr A | grep ^10.203."),timeout=30)
           machine.succeed(lookup("caller", "dig +short assets.example.test A | grep ^127\\."))
@@ -856,6 +858,7 @@ top: {lib, ...}: {
           assert invocation() == previous
           with subtest("retirement waits for the last consumer in another UID"):
               machine.succeed(
+                  "systemctl is-active idr-network-resolv@spare.service",
                   "systemd-run --unit=holder -p DynamicUser=yes -p NetworkNamespacePath=/run/netns/idr-spare ${guest.coreutils}/bin/sleep infinity",
                   "systemd-run --unit=restore --remain-after-exit --no-block -p Type=oneshot /run/booted-system/bin/switch-to-configuration test",
               )
@@ -863,7 +866,8 @@ top: {lib, ...}: {
               machine.succeed("ip -n idr-spare link show idr-local", "systemctl stop holder.service")
               machine.wait_for_unit("restore.service")
               check_listeners(9998, 9053)
-              machine.fail("test -e /run/netns/idr-spare")
+              machine.fail("test -e /run/netns/idr-spare", "systemctl is-active idr-network-resolv@spare.service")
+              machine.succeed("systemctl start idr-network-resolv@spare.service", resolve_storage)
           machine.succeed("ip -n idr-worker addr show dev data | grep 10.89.0.1")
           machine.wait_until_succeeds("ip -n idr-other link show scratch && ip -n idr-isolated link show alone", timeout=15)
           machine.succeed("ip -n idr-worker link show loan")

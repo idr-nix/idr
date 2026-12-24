@@ -450,15 +450,19 @@ in {
       // {
         "idr-network-resolv@" = {
           description = "Install resolver files for %i";
-          reloadTriggers = [resolverFile (builtins.toJSON (lib.attrNames resolverFiles))];
+          reloadTriggers = [resolverFile];
+          unitConfig = {
+            StopWhenUnneeded = true;
+            # A switch that changes the template can start an old instance again.
+            ConditionPathExists = "/etc/idr-network/resolv/%i.conf";
+          };
           requires = ["systemd-tmpfiles-setup.service"];
           after = ["systemd-tmpfiles-setup.service"];
           serviceConfig = {
             Type = "oneshot";
             RemainAfterExit = true;
             ExecStart = copy;
-            # A stopped service's resolver unit can outlive the declaration.
-            ExecReload = "-${copy}";
+            ExecReload = copy;
           };
         };
         # A deployment starts reloads one by one, in the order of the units'
