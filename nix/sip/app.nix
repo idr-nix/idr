@@ -279,6 +279,11 @@ top: {
 
   client = types.submodule {
     options = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Serve this client group through the gateway.";
+      };
       domain = mkOption {
         type = types.strMatching "([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?";
         example = "sip.example.com";
@@ -312,12 +317,10 @@ top: {
       };
       sources = mkOption {
         type = sourceList;
-        default = [];
         example = ["192.0.2.0/27" "2001:db8:5::/48"];
         description = ''
-          Addresses or networks allowed to send SIP requests. The gateway
-          checks the source even with valid credentials. An empty list
-          disables this client group.
+          One or more addresses or networks allowed to send SIP requests.
+          The gateway checks the source even with valid credentials.
         '';
       };
       mediaEncryption = common.mediaEncryption "the client group";
@@ -536,7 +539,10 @@ in {
           clients = mkOption {
             type = types.attrsOf client;
             default = {};
-            apply = lib.filterAttrs (_: c: c.sources != []);
+            apply = lib.filterAttrs (name: group:
+              group.enable
+              && lib.assertMsg (group.sources != [])
+              "SIP client group '${name}' needs at least one source. Set enable = false to disable it.");
             description = "Groups of phones and softphones that call the application through the gateway, by names of letters, digits, `-` and `_`.";
           };
         }
@@ -623,7 +629,7 @@ in {
             })
           gateway.trunks;
           clients = lib.mapAttrs (_: client:
-            builtins.removeAttrs client ["authentication" "registration"]
+            builtins.removeAttrs client ["enable" "authentication" "registration"]
             // {
               authentication =
                 if client.authentication == null

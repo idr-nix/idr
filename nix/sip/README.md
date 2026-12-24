@@ -171,8 +171,11 @@ application. For example, `users = ["1001" "support"];` routes calls to
 default `users = [];`, the group handles any destination at this domain that
 no other group lists.
 
-Set `sources` to the phones' addresses or networks. Use `top.idr-lib.allNetworks`
-to accept any source IP. Omitting `sources` or setting it to `[]` disables the group.
+Each declared client group is enabled by default. List at least one phone
+address or network in `sources`. For roaming phones, set
+`sources = top.idr-lib.allNetworks;` and configure authentication.
+To disable an imported group, set
+`idr.sip.gateways.main.clients.office.enable = false;`.
 
 Client groups support the same `mediaEncryption`, `codecs`, `dtmf`,
 `t38`, `pings` and `maxCalls` settings described under [Trunks](#trunks). On

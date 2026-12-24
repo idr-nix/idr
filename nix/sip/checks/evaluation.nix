@@ -14,7 +14,7 @@
     inherit key;
     recipientMachines = ["the gateway's machine"];
   };
-  config =
+  evaluate = office:
     (top.inputs.nixpkgs.lib.nixosSystem {
       inherit system;
       specialArgs = {inherit (top) inputs;};
@@ -29,7 +29,15 @@
             imports = [
               top.self.modules.service.mesh
               top.self.modules.service.sip
-              {idr.sip.gateways.main.trunks.disabled.host = "disabled.test";}
+              {
+                idr.sip.gateways.main = {
+                  trunks.disabled.host = "disabled.test";
+                  clients.disabled = {
+                    domain = "closed.test";
+                    sources = top.idr-lib.allNetworks;
+                  };
+                };
+              }
             ];
             idr.mesh.id = "222222222222";
             # The stand-ins also send SIP from other ports than the application's,
@@ -56,10 +64,8 @@
                 direction = "outbound";
               };
               trunks.disabled.enable = false;
-              clients.disabled = {
-                domain = "closed.test";
-                sources = [];
-              };
+              clients.office = {domain = "office.test";} // office;
+              clients.disabled.enable = false;
               authentication = {
                 username = "voice";
                 password = source "password";
@@ -83,6 +89,11 @@
       ];
     })
     .config;
+  config = evaluate {sources = ["192.0.2.0/24"];};
+  acceptsClient = office: let
+    groups = (evaluate office).system.services.voice.idr.sip.gateways.main.clients;
+  in
+    (builtins.tryEval (builtins.deepSeq groups true)).success;
   listed = map (entry: {inherit (entry) file recipientMachines;}) config.idr.secrets-recipients;
   inherit (config.system.services) calls gateway;
   app = gateway.idr.sip.gateway.apps."222222222222";
@@ -97,10 +108,21 @@ in
   && lib.assertMsg (lib.attrNames app.trunks
     == ["carrier" "provider"]
     && app.trunks.carrier.sources == ["192.0.2.1"]
-    && app.trunks.provider.sources == "auto"
-    && config.system.services.voice.idr.mesh.peers."444444444444".names == ["carrier.test" "sip.provider.example"])
-  "An outbound trunk uses automatic sources by default. Explicit sources replace them, and a disabled trunk contributes no route or name."
-  && lib.assertMsg (app.clients == {}) "An empty source list disables the client group even on a shared listener."
+    && app.trunks.provider.sources == "auto")
+  "An outbound trunk uses automatic sources by default. Explicit sources replace them."
+  && lib.assertMsg (lib.attrNames app.clients
+    == ["office"]
+    && app.clients.office.sources == ["192.0.2.0/24"]
+    && gateway.idr.network.links.physical.publish.sip-tcp.sources == app.clients.office.sources
+    && config.system.services.voice.idr.mesh.peers."444444444444".names == ["carrier.test" "sip.provider.example" "office.test"])
+  "Only enabled trunks and client groups contribute routes, names and listener sources."
+  && lib.assertMsg (acceptsClient {sources = lib.mkMerge [[] top.idr-lib.allNetworks];}
+    && acceptsClient {enable = false;}
+    && !lib.any acceptsClient [
+      {}
+      {sources = [];}
+      {sources = [(lib.mkIf false "192.0.2.1")];}
+    ]) "An enabled SIP client group needs at least one source after evaluation."
   && lib.assertMsg (lib.any (entry: entry.proto == "udp" && entry.port == 506) (top.idr-lib.enabledValues config.system.services.gateway.idr.network.links.physical.routes)) "A gateway must reach a UDP trunk on a port below 1024."
   && lib.assertMsg
   (gateway.idr.mesh.singleton.enable

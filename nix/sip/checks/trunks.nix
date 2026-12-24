@@ -240,8 +240,9 @@ top: {lib, ...}: {
             authentication.users.alice.password.exec = "printf %s alice-secret";
           };
           clients.closed = {
+            enable = false;
             domain = "closed.test";
-            sources = [];
+            sources = top.idr-lib.allNetworks;
           };
         };
       };
