@@ -21,12 +21,18 @@
         outgoing active service. A nonzero exit status blocks the switch.
       '';
     };
+    timeoutSeconds = mkOption {
+      type = types.ints.positive;
+      default = 30;
+      description = "Seconds the outgoing unit's drain check may run before it blocks the switch.";
+    };
     triggers = mkOption {
       type = types.listOf types.str;
       default = [];
       description = "Additional values whose changes require the service to drain, such as the path of a control socket.";
     };
   };
+  defaults = lib.mapAttrs (_: option: option.default) options;
   serviceModule = {
     _class = "service";
     options.services = services;
@@ -72,13 +78,7 @@
       cfg =
         if helper == ""
         then drain
-        else
-          drain.units.${
-            helper
-          } or {
-            check = [];
-            triggers = [];
-          };
+        else drain.units.${helper} or defaults;
       definition = config.systemd.services.${unit} or {serviceConfig = {};};
       settings = definition.serviceConfig;
       processes =
@@ -120,7 +120,7 @@
     in {
       inherit unit processes;
       exists = lib.elem helper helpers;
-      inherit (cfg) check;
+      inherit (cfg) check timeoutSeconds;
       enable = guarded && (definition.enable or true);
       fingerprint = builtins.hashString "sha256" (builtins.toJSON identity);
     }) (lib.unique (helpers ++ lib.attrNames drain.units)))
@@ -130,7 +130,7 @@
       inherit (entry) fingerprint processes;
       # Use a separate process for the deadline. The single-threaded
       # mount helper can block its RTS while waiting for a command.
-      check = lib.optionals (entry.check != []) (["${pkgs.coreutils}/bin/timeout" "--kill-after=1s" "30s"] ++ entry.check);
+      check = lib.optionals (entry.check != []) (["${pkgs.coreutils}/bin/timeout" "--kill-after=1s" "${toString entry.timeoutSeconds}s"] ++ entry.check);
     })
   (lib.filter (entry: entry.enable) entries));
   inventory = pkgs.writeText "idr-service-drain.json" (builtins.toJSON {

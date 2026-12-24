@@ -30,14 +30,16 @@ export def unlock [
     "-o" $'KnownHostsCommand="(which printenv | get 0.path)" IDR_UNLOCK_KNOWN_HOSTS'
     "-o" "StrictHostKeyChecking=yes"
     "-o" "BatchMode=yes"
+    "-o" "LogLevel=ERROR"
+    ...($arguments | drop 1)
     "-o" "ConnectTimeout=2"
     "-o" "ServerAliveInterval=5"
     "-o" "ServerAliveCountMax=1"
-    "-o" "LogLevel=ERROR"
-  ] ++ $arguments
+    $destination
+  ]
 
   $env.IDR_UNLOCK_KNOWN_HOSTS = $host_keys | each {|key| $"* ($key)" } | str join "\n"
-  let remaining = [60 (remaining-seconds $deadline $timeout_message)] | math min
+  let remaining = remaining-seconds $deadline $timeout_message
   let decrypted = timeout --kill-after=5s $"($remaining)s" sops decrypt --extract ([$disk_key.key] | to json -r) $disk_key.sopsFile | complete
   if $decrypted.exit_code != 0 {
     error make {msg: $"Could not decrypt the disk key: ($decrypted.stderr | str trim)"}

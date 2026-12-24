@@ -7,9 +7,9 @@ def main [manifest_file: path] {
     let machine = $target.machineId | split chars | chunks 4 | each { str join } | str join ":"
     $"($target.networkPrefix):($workspace):($machine)"
   } else { $target.host }
-  # OpenSSH takes the first port supplied. Fall back to the source's SSH
-  # port when the deployment arguments don't override it.
-  let options = (if $local_vm { [] } else { $target.sshOptions }) ++ [-p ($target.port | into string)]
+  # OpenSSH takes the first value. Keep the trust settings before the
+  # deployment options and the port and timing defaults after them.
+  let options = if $local_vm { [] } else { $target.sshOptions }
   let ssh_config = $env.RUNTIME_DIRECTORY | path join "ssh_config"
   let ssh_options = [
     -G -T -F /dev/null -l $target.user -i $target.identity
@@ -18,8 +18,11 @@ def main [manifest_file: path] {
     -o UpdateHostKeys=no
     -o GlobalKnownHostsFile=/dev/null -o KnownHostsCommand=none
     -o VerifyHostKeyDNS=no -o NoHostAuthenticationForLocalhost=no
+    ...$options
+    -p ($target.port | into string)
     -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3
-  ] ++ $options ++ [$host]
+    $host
+  ]
   let rendered = ssh ...$ssh_options | complete
   if $rendered.exit_code != 0 {
     error make {msg: $"Could not configure backup SSH: ($rendered.stderr | str trim)"}

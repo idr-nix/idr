@@ -13,7 +13,8 @@ top: moduleArgs @ {
     !(lib.elem (toString secret.path) localFiles)
     && lib.all inheritable (top.idr-lib.secretInputs (secret.source or {}));
   inheritedSecrets = lib.filterAttrs (_: inheritable) config.idr.secrets;
-  containers = lib.filterAttrs (name: container: container.privateUsers == "no" && !container.privateNetwork) config.containers;
+  reloadable = container: container.privateUsers == "no" && !container.privateNetwork;
+  containers = lib.filterAttrs (_: reloadable) config.containers;
   journalRoot = "/var/log/idr-containers";
   journalDirs = lib.mapAttrs (name: _: "${journalRoot}/${name}") config.containers;
   # A container observes changes at its own deployments. Keep its history
@@ -42,6 +43,7 @@ in {
     }: {
       config = lib.optionalAttrs cfg.base.enable {
         autoStart = lib.mkDefault true;
+        timeoutStartSec = lib.mkIf (cfg.base.reloadContainersWhenPossible && reloadable config) (lib.mkDefault "5min");
         bindMounts = let
           idmap = lib.optionalString (config.privateUsers != "no") ":idmap";
         in
@@ -180,7 +182,6 @@ in {
             (lib.splitString "\n" containerFile.text));
         in {
           "container@${name}" = {
-            serviceConfig.TimeoutStartSec = lib.mkForce "5min";
             after = ["systemd-networkd.service" "nftables.service"];
             # Hashing also discards the system path's Nix string context. The
             # container still restarts for its secrets.

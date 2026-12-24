@@ -23,11 +23,12 @@ def main [manifest_path: string] {
     "-o" "NoHostAuthenticationForLocalhost=no"
     "-o" $"UserKnownHostsFile=($target.knownHosts)"
     "-o" "GlobalKnownHostsFile=/dev/null"
+    "-o" "LogLevel=ERROR"
+    ...$target.sshOpts
     "-o" "ConnectTimeout=10"
     "-o" "ServerAliveInterval=5"
     "-o" "ServerAliveCountMax=1"
-    "-o" "LogLevel=ERROR"
-  ] ++ $target.sshOpts
+  ]
   let disk_key = open --raw $target.diskKey
   let result = generate {|key| {out: $key, next: $key} } $disk_key
     | to text

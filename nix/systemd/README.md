@@ -329,6 +329,7 @@ maintains a marker while admission is closed and all jobs have finished.
 {pkgs, ...}: {
   system.services.jobs.idr.drain = {
     check = ["${pkgs.coreutils}/bin/test" "-f" "/run/jobs/drained"];
+    timeoutSeconds = 60;
     triggers = ["/run/jobs/control.sock"];
     units.import.check = ["${pkgs.coreutils}/bin/test" "-f" "/run/jobs/import-drained"];
   };
@@ -337,7 +338,8 @@ maintains a marker while admission is closed and all jobs have finished.
 
 Keep admission closed from before the check until the switch completes.
 Use a read-only check. IDR runs the outgoing unit's command as root on
-the host while that unit is active, including during a dry run. A
-failure or a 30-second timeout blocks the switch before services stop.
+the host while that unit is active, including during a dry run. A failure
+or timeout blocks the switch before services stop. Each check uses the
+outgoing unit's `timeoutSeconds`, which defaults to 30.
 List additional values that require a drain in `triggers`. Helpers use
 their relative names under `units`.

@@ -54,7 +54,8 @@
       route = {
         cluster = leg.name;
         host_rewrite_literal = host;
-        timeout = "30s";
+        # The collector sets the scrape deadline.
+        timeout = "0s";
       };
     };
     # Remove caller headers after route matching, so body framing is still
