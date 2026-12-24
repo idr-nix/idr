@@ -7,6 +7,20 @@ top: {
 
   flake.modules.nixos.preset = flake-parts-lib.importApply ./nixos-module.nix top;
 
+  idr.reminders.switch-resume = {
+    description = ''
+      Check whether switch-to-configuration-ng in nixpkgs discards pending
+      actions for units removed after an interrupted switch, including
+      instances whose drop-ins disappeared while the template remains.
+
+      Run preset-container-restart without the overlay in base/systemd.nix.
+      Once it passes and manually started instances still recover, remove
+      the overlay, base/switch-resume.patch and this reminder.
+    '';
+    lastReviewedAt = 1798124076; # 2026-12-24 UTC
+    reviewIntervalSec = 90 * 24 * 60 * 60;
+  };
+
   idr.reminders.ovmf-nvme-boot = {
     description = ''
       Try nixpkgs' current OVMF for x86_64 local VMs. OVMF 202611 skipped

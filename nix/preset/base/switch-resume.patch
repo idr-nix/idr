@@ -1,0 +1,80 @@
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -874,6 +874,64 @@
+     }
+ }
+
++// An interrupted switch can leave units stopped, outside collect_unit_changes.
++// Only discard requests for units we can identify as masked or removed.
++fn removed_system_unit(old: &Path, new: &Path, unit: &str) -> Result<bool> {
++    use UnitFileState::*;
++    match unit_file_state(new.join(unit))? {
++        Present => return Ok(false),
++        Masked => return Ok(true),
++        Missing => {}
++    }
++    let explicit = unit_file_state(old.join(unit))? == Present;
++    let Some(caps) = TEMPLATE_UNIT_RE.captures(unit) else {
++        return Ok(explicit);
++    };
++
++    // An instance can have its own file, only drop-ins, or just the template
++    // (e.g. an instance started manually).
++    let base = format!("{}@.{}", &caps[1], &caps[2]);
++    if !explicit && unit_file_state(old.join(&base))? != Present {
++        return Ok(false);
++    }
++    if unit_file_state(new.join(base))?.is_gone() {
++        return Ok(true);
++    }
++    let has_dropins = |dir: &Path| -> Result<bool> {
++        for entry in unit_dropin_glob(&dir.join(unit))? {
++            if unit_file_state(entry?)? == Present {
++                return Ok(true);
++            }
++        }
++        Ok(false)
++    };
++    Ok((explicit || has_dropins(old)?) && !has_dropins(new)?)
++}
++
++fn resume_system_units(list: &str, toplevel: &Path) -> Result<HashMap<String, ()>> {
++    let old = UnitScope::System.current_dir();
++    let new = toplevel.join(UnitScope::System.etc_dir());
++    let saved = map_from_list_file(list);
++    let count = saved.len();
++    let mut pending = HashMap::new();
++    for unit in saved.into_keys() {
++        if !removed_system_unit(old, &new, &unit)? {
++            pending.insert(unit, ());
++        }
++    }
++
++    // A second interruption after /etc changes would lose the evidence of removal.
++    if pending.len() != count && ACTION.get() != Some(&Action::DryActivate) {
++        let tmp = format!("{list}.tmp");
++        let mut file = std::fs::File::create(&tmp)?;
++        for unit in pending.keys() {
++            writeln!(file, "{unit}")?;
++        }
++        std::fs::rename(tmp, list)?;
++    }
++    Ok(pending)
++}
++
+ fn map_from_list_file(p: impl AsRef<Path>) -> HashMap<String, ()> {
+     std::fs::read_to_string(p)
+         .unwrap_or_default()
+@@ -1887,9 +1945,9 @@
+     let mut units_to_skip = HashMap::new();
+     let mut units_to_filter = HashMap::new(); // units not shown
+
+-    let mut units_to_start = map_from_list_file(START_LIST_FILE);
+-    let mut units_to_restart = map_from_list_file(RESTART_LIST_FILE);
+-    let mut units_to_reload = map_from_list_file(RELOAD_LIST_FILE);
++    let mut units_to_start = resume_system_units(START_LIST_FILE, &toplevel)?;
++    let mut units_to_restart = resume_system_units(RESTART_LIST_FILE, &toplevel)?;
++    let mut units_to_reload = resume_system_units(RELOAD_LIST_FILE, &toplevel)?;
+
+     let dbus_conn = LocalConnection::new_system().context("Failed to open dbus connection")?;
+     let systemd = systemd1_proxy(&dbus_conn);

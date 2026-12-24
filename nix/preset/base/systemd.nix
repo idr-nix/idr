@@ -12,6 +12,14 @@ in {
 
   config = lib.mkIf cfg.base.enable (lib.mkMerge [
     {
+      nixpkgs.overlays = [
+        (_: prev: {
+          switch-to-configuration-ng = prev.switch-to-configuration-ng.overrideAttrs (old: {
+            patches = lib.unique ((old.patches or []) ++ [./switch-resume.patch]);
+          });
+        })
+      ];
+
       systemd.settings.Manager = {
         DefaultRestartSec = lib.mkDefault "5s";
         DefaultStartLimitIntervalSec = lib.mkDefault "0";
