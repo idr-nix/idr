@@ -4,12 +4,14 @@ import Control.Concurrent (newEmptyMVar, takeMVar, threadDelay, tryPutMVar)
 import Control.Monad (forM, forM_, unless, void, when)
 import Data.Aeson (FromJSON (..), withObject, (.:))
 import Data.ByteString.Char8 qualified as B
+import Data.Char (isAsciiLower, isAsciiUpper, isDigit, toLower)
 import Data.IP (IP, IPv6)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
+import Data.Text qualified as T
 import GHC.Clock (getMonotonicTime)
 import GHC.Generics (Generic)
 import IDR.Common.File qualified as File
@@ -61,7 +63,19 @@ data Sources = Sources
   }
   deriving (Eq)
 
--- Chrony identifies a source by its IP, even if multiple links supply it.
+-- A name from a lease must occupy exactly one server argument. Leave DNS
+-- resolution and address changes to Chrony in the service's namespace.
+sourceName :: String -> Maybe String
+sourceName raw
+  | Just ip <- readMaybe @IP raw = Just (show ip)
+  | T.length name <= 253 && all label (T.splitOn "." name) = Just (map toLower (T.unpack name))
+  | otherwise = Nothing
+  where
+    text = T.pack raw
+    name = fromMaybe text (T.stripSuffix "." text)
+    label l = not (T.null l) && T.length l <= 63 && T.head l /= '-' && T.last l /= '-' && T.all allowed l
+    allowed c = isAsciiLower c || isAsciiUpper c || isDigit c || c == '-'
+
 discover :: Settings -> IO Sources
 discover s = do
   mesh <- forM (Map.toList s.meshServers) $ \(peer, gateway) -> do
@@ -79,15 +93,15 @@ discover s = do
           Absent -> pure []
           Unusable why -> fail ("invalid uplink snapshot: " ++ why)
   let ready = Map.fromList (concat mesh)
-      configured = Set.fromList [show ip | Just ip <- map (readMaybe @IP) s.names]
-      learned = Set.fromList [show ip | Just ip <- map (readMaybe @IP) servers]
+      configured = Set.fromList (mapMaybe sourceName s.names)
+      learned = Set.fromList (mapMaybe sourceName servers)
   pure $ Sources ready (learned Set.\\ (configured <> Map.keysSet ready))
 
 render :: Sources -> B.ByteString
 render src =
   B.pack . unlines $
     ["server " ++ ip ++ " port " ++ show p ++ " iburst minpoll 3 maxpoll 5 maxunreach 0 prefer trust" | (ip, p) <- Map.toList src.ready]
-      ++ ["server " ++ ip ++ " iburst maxunreach 0" | ip <- Set.toList src.learned]
+      ++ ["server " ++ host ++ " iburst maxunreach 0" | host <- Set.toList src.learned]
 
 command :: Settings -> [String] -> IO B.ByteString
 command s args = do

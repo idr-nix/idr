@@ -6,16 +6,29 @@ top: {
   ...
 }: let
   inherit (lib) mkOption types;
+  inherit (top.idr-lib) isIPv4 isIPv6;
   guest = config.idr.microvmGuest.enable or false;
+  # A lease can change the sources at runtime. Only a name in the
+  # machine's configuration can grant the clock an upstream resolver.
+  hasUplinkNames = lib.any (link:
+    link.enable
+    && lib.any (server: server != "" && !(isIPv4 server || isIPv6 server))
+    (link.ntp ++ lib.toList (link.networkConfig.NTP or [])))
+  (lib.attrValues config.systemd.network.networks);
   services = mkOption {
     type = types.attrsOf (types.submoduleWith {
       class = "service";
       modules = [
-        ({options, ...}: {
+        ({
+          config,
+          options,
+          ...
+        }: {
           options.services = services;
           config = lib.optionalAttrs (options ? idr.time.setClock) {
             idr.time.hostClock = lib.mkDefault guest;
             idr.time.managed = true;
+            idr.network.dns.upstream = lib.mkIf (config.idr.time.uplink && hasUplinkNames) (lib.mkDefault "physical");
           };
         })
       ];
@@ -84,7 +97,7 @@ in {
           ExecStart = pkgs.writers.writeNu "idr-time-uplink" ''
             let links = (^${config.systemd.package}/bin/networkctl --json=short status | from json).Interfaces
             let servers = $links | each {|link| $link.NTP? | default [] } | flatten
-              | each {|server| $server.AddressString? } | uniq | sort
+              | each {|server| $server.AddressString? | default { $server.Server } } | uniq | sort
             let path = "/run/idr-ntp-links/servers.json"
             let state = {version: 1, state: $servers}
             if (not ($path | path exists)) or (open $path) != $state {

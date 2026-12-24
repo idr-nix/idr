@@ -111,7 +111,7 @@ in {
       type = types.bool;
       default = !cfg.hostClock;
       defaultText = lib.literalMD "true unless hostClock is enabled";
-      description = "Use the NTP server addresses of the uplinks, including those accepted from DHCP, when higher-priority sources are unavailable. Disable to send them no requests.";
+      description = "Use the uplinks' NTP server names and addresses, including those accepted from DHCP, when higher-priority sources are unavailable. Disable to send them no requests.";
     };
     fallbackDelaySeconds = mkOption {
       type = types.ints.unsigned;

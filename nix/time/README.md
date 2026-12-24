@@ -10,7 +10,7 @@ top: {...}: {
 }
 ```
 
-On a host, the service uses NTP server IP addresses from networkd, including
+On a host, the service uses NTP server names and IP addresses from networkd, including
 those accepted from DHCP. There is no default pool. Without an advertised
 or configured source, the clock runs unsynchronized. In a
 [microVM](../../docs/microvm.md#clock) the service takes time from the host
@@ -48,6 +48,23 @@ sources unavailable for a minute, the service adds the uplink servers.
 It removes them again when a higher priority source returns. With only
 the uplink there is no wait. Use distinct IPs for different sources,
 including servers named by DNS.
+
+To give the uplink its own time sources, add `ntp` to its existing network.
+
+```nix
+{
+  systemd.network.networks."10-uplink" = {
+    matchConfig.Name = "eth0";
+    ntp = ["time.example.net" "10.20.0.20"];
+  };
+}
+```
+
+A hostname here enables the `physical` DNS upstream for time services that
+use the uplink. Chrony resolves the name in its own namespace when it uses
+the source. If the names come only from DHCP, set
+`system.services.clock.idr.network.dns.upstream = "physical"` to allow
+external lookups.
 
 Use `uplink = false` wherever the network operator should have no say in
 the time, including on gateways. To keep static networkd servers while

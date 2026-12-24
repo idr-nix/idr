@@ -54,6 +54,7 @@ in {
       }) ["73" "74"]);
       networking.firewall.allowedUDPPorts = [123];
       networking.firewall.allowedTCPPorts = [4460];
+      services.dnsmasq.settings.host-record = "uplink-clock.test,192.168.1.73";
       systemd.services.test-explicit = outside "73" "9" [];
       systemd.services.test-uplink = outside "74" "1" [];
       systemd.services.test-nts = lib.mkMerge [
@@ -80,7 +81,7 @@ in {
         idr.time.setClock = false;
       };
       specialisation.migration.configuration = {
-        systemd.network.networks."05-test-bridge".ntp = lib.mkForce ["192.168.1.73"];
+        systemd.network.networks."05-test-bridge".ntp = lib.mkForce ["uplink-clock.test"];
         system.services.clock.idr.time = {
           servers = lib.mkForce ["time.physical.test nts certset 1"];
           uplink = false;
@@ -160,8 +161,10 @@ in {
         beta.fail(clock + "sources | grep -E ',192[.]168[.]1[.]7[34],'")
         selected(address)
         assert beta.succeed("systemctl show -P InvocationID clock") == clock_invocation
-    with subtest("the second instance follows the changed networkd servers in place"):
+    with subtest("the second instance follows a switch from an uplink IP to a hostname in place"):
         beta.wait_until_succeeds(chronyc("spare") + "sources | grep -F '^,*,192.168.1.73,'", timeout=60)
+        beta.succeed(chronyc("spare", "-Nc") + "sources | grep -F '^,*,uplink-clock.test,'")
+        assert queries("uplink-clock.test")
         beta.fail(chronyc("spare") + "sources | grep -F ',192.168.1.74,'")
         assert beta.succeed("systemctl show -P InvocationID spare") == spare_invocation
   '';
