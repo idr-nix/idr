@@ -517,9 +517,9 @@ in {
             - the SPIFFE paths.
             - the tunnelled builders' names.
 
-            It makes the gateway an ingress, which answers plain HTTP
-            through `idr.envoy.httpRedirect`. A gateway that serves no
-            domains disables that.
+            It makes the gateway an ingress and enables the HTTP redirect
+            listener without publishing its port. If the gateway serves no
+            domains, set `idr.envoy.httpRedirect.enable = false`.
           '';
         };
       };

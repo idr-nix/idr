@@ -655,6 +655,7 @@ in {
       ];
       idr.mesh.id = "b2b2b2b2b2b2";
       idr.network.links.physical.publish = {
+        http = {proto = "tcp"; port = config.idr.envoy.httpRedirect.port; sources = top.idr-lib.allNetworks;};
         https = {proto = "tcp"; port = 443; sources = top.idr-lib.allNetworks;};
         http3 = {proto = "udp"; port = 443; sources = top.idr-lib.allNetworks;};
       };
@@ -748,9 +749,12 @@ its [published ports](../network/README.md#publish-ports). The shared `https`
 route table sets `X-Real-IP` to that address on requests to applications,
 overwriting any value the client supplied.
 
-Importing the application's generated ingress module enables
-`idr.envoy.httpRedirect` by default. It publishes TCP port 80 and creates a
-listener and route table, both named `http`, to redirect requests to HTTPS.
+Importing the application's ingress module enables `idr.envoy.httpRedirect`
+by default. It creates a listener and route table named `http` to redirect
+requests to HTTPS. The ingress role publishes TCP port 80 with `publish.http`.
+Omit that entry to keep the listener private. To disable the listener too,
+set `idr.envoy.httpRedirect.enable = false` in `system.services.ingress`.
+
 To serve `/health` over plain HTTP, `uptime-monitor` adds a virtual host for
 `status.example.com` to the `http` route table. Its first route forwards
 `/health` to Gatus. Its last route redirects every other path to HTTPS.
@@ -787,10 +791,6 @@ top: {
   };
 }
 ```
-
-To disable the built-in port 80 listener and its HTTPS redirect, set
-`idr.envoy.httpRedirect.enable = false` inside `system.services.ingress` in
-`nix/role/ingress/nixos-module.nix`.
 
 #### Sizing the ingress
 

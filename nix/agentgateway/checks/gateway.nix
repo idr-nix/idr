@@ -717,9 +717,14 @@ top: {lib, ...}: {
         {
           # The ingress role, with the module of the gateway's service.
           alpha = {nodes, ...}: {
-            system.services.ingress = {
+            system.services.ingress = {config, ...}: {
               imports = [top.self.modules.service.envoy nodes.beta.system.services.gateway.idr.envoy.gateways.public.module];
               idr.mesh.id = ingressId;
+              idr.network.links.physical.publish.http = {
+                proto = "tcp";
+                port = config.idr.envoy.httpRedirect.port;
+                sources = [hosts.beta.address];
+              };
               systemd.service.wantedBy = lib.mkOverride 900 [];
             };
           };

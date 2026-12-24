@@ -208,9 +208,11 @@ top: {
   in
     lib.any isPublished sockets;
   publishedEgress = lib.filter (listener: usedByEgress listener && published listener) cfg.resources.listeners;
+  # The built-in HTTP listener serves ingress even when only local clients reach it.
+  ingressListener = listener: (cfg.httpRedirect.enable && (listener.name or null) == "http") || published listener;
   # An internal listener has no socket: only a cluster that names it, which
   # scoped routes choose, reaches it, and its connections have no mesh source.
-  scopeSources = listener: egress && !(listener ? internal_listener) && (usedByEgress listener || !(published listener));
+  scopeSources = listener: egress && !(listener ? internal_listener) && (usedByEgress listener || !(ingressListener listener));
   # A null match is none.
   matchOf = chain: let
     match = chain.filter_chain_match or null;
@@ -1311,13 +1313,13 @@ in {
               by the listener `http` and its route table `http`, whose
               catch-all virtual host redirects. An application that serves some
               paths over HTTP adds a virtual host for its domains to that route
-              table.
+              table. Publish the port separately in `idr.network.links.physical.publish`.
             '';
           };
           port = mkOption {
             type = types.port;
             default = 80;
-            description = "Published port of the `http` listener.";
+            description = "TCP port of the `http` listener.";
           };
         };
         meshClusters = mkOption {
@@ -1749,11 +1751,6 @@ in {
           ];
         }
       ];
-      idr.network.links.physical.publish.httpRedirect = lib.mkIf cfg.httpRedirect.enable {
-        proto = "tcp";
-        port = cfg.httpRedirect.port;
-        sources = top.idr-lib.allNetworks;
-      };
 
       # These helpers control the host service manager or enter the workload namespace.
       idr.preset.units.certificates.enable = false;

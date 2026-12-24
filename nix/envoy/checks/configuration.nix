@@ -1509,6 +1509,7 @@ in
     && !(combinedListeners.http ? filter_chain_matcher)
     && combinedListeners.${staticEgress} ? filter_chain_matcher
     && combinedListeners.${partnerListenerName} ? filter_chain_matcher) "A shared Envoy must keep native published ingress and source-scope only its mesh egress listeners."
+  && lib.assertMsg (lib.attrNames combinedGateway.idr.network.links.physical.publish == ["ingress"]) "Enabling the HTTP redirect listener must not publish its port."
   && lib.assertMsg (lib.any (lib.hasInfix "egress listeners must be mesh-only") (failed publishedProxies)
     && lib.any (lib.hasInfix "listener ports must stay off idr.network.links.physical.publish") (failed publishedProxies)) "Both static and forward proxy listeners must refuse publication through the mesh."
   && lib.assertMsg (lib.any (lib.hasInfix "imports the idr.envoy.gateways.outbound.module") (failed wrongProxyGateway)

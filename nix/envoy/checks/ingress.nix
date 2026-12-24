@@ -388,6 +388,11 @@ top: {lib, ...}: {
                   sopsFile = fixtures + "/status.enc.json";
                   client = config.idr.mesh.tls.certificates.second;
                 in {
+                  idr.network.links.physical.publish.http = {
+                    proto = "tcp";
+                    port = config.idr.envoy.httpRedirect.port;
+                    sources = [hosts.beta.address];
+                  };
                   # The reload needs both, new with it, for the external cluster.
                   idr.network.dns.upstream = "physical";
                   idr.mesh.tls.certificates.second.names = ["ingress.example.test"];
@@ -642,10 +647,15 @@ top: {lib, ...}: {
               tls = certificate["resources"][0]["tls_certificate"]
               assert tls["certificate_chain"] == tls["private_key"], tls
 
-          with subtest("plain HTTP redirects to HTTPS"):
-              headers = beta.succeed("curl --noproxy '*' --silent --show-error --max-time 4 --dump-header - --output /dev/null --resolve ${domain}:80:[2001:db8:1::1] http://${domain}/alive")
+          def http(address):
+              return f"curl --noproxy '*' --silent --show-error --max-time 4 --dump-header - --output /dev/null --resolve ${domain}:80:{address} http://${domain}/alive"
+
+          redirect = http("[${hosts.alpha.address}]")
+          with subtest("the HTTP redirect works inside the ingress but is private by default"):
+              headers = alpha.succeed(inside(http("127.0.0.1"), "ingress"))
               assert headers.startswith("HTTP/1.1 301"), headers
               assert "location: https://${domain}/alive" in headers.lower(), headers
+              beta.fail(redirect)
 
           with subtest("Envoy's statistics reach the telemetry collector"):
               for path in ["/run/ingress-metrics/envoy.prom", "/run/idr-telemetry/files/ingress/envoy.prom"]:
@@ -732,6 +742,8 @@ top: {lib, ...}: {
               reloaded = next(line for line in output.splitlines() if line.startswith("reloading the following units:"))
               assert "client.service" in reloaded and "ingress.service" in reloaded, output
               assert resolver_reloads() == resolver_reloaded + 1
+              assert "location: https://${domain}/alive" in beta.succeed(redirect).lower()
+              beta.fail(http("192.168.1.1"))
               for http3 in [False, True]:
                   reply = beta.wait_until_succeeds(get("2001:db8:1::1", host="${statusDomain}", path="/", http3=http3), timeout=60)
                   assert reply == "updated", reply
@@ -756,6 +768,7 @@ top: {lib, ...}: {
               assert subject() == "subject=CN=first", subject()
               # The renewed configuration has no status domain or certificate.
               alpha.succeed("/run/booted-system/specialisation/renewed/bin/switch-to-configuration test", timeout=180)
+              beta.fail(redirect)
               retry(lambda _: subject() == "subject=CN=rotated", timeout_seconds=60)
               retry(lambda _: subject_http3() == "subject: CN=rotated", timeout_seconds=60)
               assert subject("-servername ${statusDomain}") == "none"
