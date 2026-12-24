@@ -83,7 +83,7 @@ top: {lib, ...}: {
         # A gateway of the farm, on alpha and on delta, each with clients of
         # its own kind at a listener of the farm's own; clients with tokens
         # come by its HTTPS listener.
-        gateway = clients: {
+        gateway = clientAddress: clientTls: {
           system.services.farm-gateway = {config, ...}: {
             imports = [(grpcFixture.ingress gatewayId [nodes.beta.system.services.node.idr.nix-grpc-store.farm.module])];
             idr.secrets.gateway-ca = secret "public-test-gateway-ca-passphrase";
@@ -91,13 +91,14 @@ top: {lib, ...}: {
             idr.nix-grpc-store-farm.main = {
               listeners.clients = {
                 port = 50051;
-                publish = true;
-                tls = serverTls // clients;
+                sources = [clientAddress];
+                tls = serverTls // clientTls;
               };
               # The builders' names come from the scheduler's module.
               tunnel = {
                 port = 9443;
                 nodesPort = 50053;
+                sources = [hosts.gamma];
                 tls =
                   serverTls
                   // {
@@ -158,6 +159,7 @@ top: {lib, ...}: {
         # on beta could not reach the fixture's name server there: the check
         # names alpha, where none answers, so that other names fail at once.
         defaults = {
+          environment.systemPackages = [pkgs.netcat];
           networking.hosts.${hosts.alpha} = ["niks3.test" "cache.test" "s3.test"];
           networking.nameservers = lib.mkForce [];
           idr.network.dns.nameservers = lib.mkForce [hosts.alpha];
@@ -167,7 +169,7 @@ top: {lib, ...}: {
           imports = [
             grpcFixture.cache.module
             (grpcFixture.idpAt issuer)
-            (gateway {clientCaFile = "${pki}/client-ca.pem";})
+            (gateway hosts.delta {clientCaFile = "${pki}/client-ca.pem";})
           ];
           virtualisation.memorySize = lib.mkOverride 55 3072;
           idr.nix-grpc-store.client.enable = true;
@@ -175,7 +177,7 @@ top: {lib, ...}: {
         nodes.delta = {
           imports = [
             (meshMachine "delta")
-            (gateway {clientSpiffeBundlesFile = "${pki}/client-bundle.json";})
+            (gateway hosts.alpha {clientSpiffeBundlesFile = "${pki}/client-bundle.json";})
           ];
           idr.nix-grpc-store.client.enable = true;
         };
@@ -273,6 +275,15 @@ top: {lib, ...}: {
             beta.wait_until_succeeds("nix-grpc-store-ops status node | jq -e '.[0].scheduler == \"serving\"'", timeout=120)
             for machine in [alpha, delta]:
                 machine.wait_for_unit("farm-gateway.service")
+
+            with subtest("the published client and builder ports admit separate sources"):
+                probe = "nc -z -w 2 ${hosts.alpha}"
+                delta.succeed(f"{probe} 50051")
+                for port in [9443, 50053]:
+                    gamma.succeed(f"{probe} {port}")
+                    delta.fail(f"{probe} {port}")
+                gamma.fail(f"{probe} 50051")
+
             # The builds' coreutils, which the named builder's store lacks.
             gamma.wait_until_succeeds(nix("store", "info", "--store", q(NAMED)), timeout=120)
             gamma.succeed(nix("copy", "--no-check-sigs", "--to", q(NAMED), "${nodes.gamma.nixpkgs.pkgs.coreutils}"))
@@ -309,7 +320,7 @@ top: {lib, ...}: {
                         f"x-envoy-reverse-tunnel-node-id: {name}/probe", "x-envoy-reverse-tunnel-cluster-id: probe",
                         f"x-envoy-reverse-tunnel-tenant-id: {name}", "x-envoy-reverse-tunnel-upstream-cluster-name: probe",
                         "x-nix-instance: probe", "content-length: 0", "", ""])
-                    out = delta.succeed(f"printf '{request}' | timeout 5 openssl s_client -connect ${hosts.alpha}:9443 -alpn nix-tunnel -cert /run/test-pki/{certificate}.pem -key /run/test-pki/{certificate}.key -quiet -ign_eof 2>&1 || true")
+                    out = gamma.succeed(f"printf '{request}' | timeout 5 openssl s_client -connect ${hosts.alpha}:9443 -alpn nix-tunnel -cert /run/test-pki/{certificate}.pem -key /run/test-pki/{certificate}.key -quiet -ign_eof 2>&1 || true")
                     return "HTTP/1.1 200" in out
                 assert opens("tunnel-builder", "remote-1")
                 assert opens("tunnel-named", "worker-2")

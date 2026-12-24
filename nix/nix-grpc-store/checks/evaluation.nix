@@ -335,7 +335,7 @@ top: {lib, ...}: {
             listeners = {
               clients = {
                 port = 50051;
-                publish = true;
+                sources = ["192.0.2.0/24"];
                 tls = {
                   certFile = secret "farm-cert";
                   keyFile = secret "farm-key";
@@ -345,6 +345,7 @@ top: {lib, ...}: {
               token = {
                 port = 50443;
                 publish = true;
+                sources = top.idr-lib.allNetworks;
                 clients = ["bbbbbbbbbbbb"];
                 tls = {
                   certFile = secret "token-cert";
@@ -354,13 +355,21 @@ top: {lib, ...}: {
               # Clients known by their SPIFFE IDs, of the mesh's services.
               spiffe = {
                 port = 50071;
+                sources = ["2001:db8:1::/64"];
+                publish = false;
                 clients = ["bbbbbbbbbbbb"];
                 tls.clientSpiffeBundlesFile = "/run/idr-mesh/trust/spiffe.json";
+              };
+              withdrawn = {
+                port = 50081;
+                sources = ["192.0.2.1"];
+                publish = false;
               };
             };
             # Builders behind tunnels, whose names the nodes give.
             tunnel = {
               port = 9443;
+              sources = ["198.51.100.0/24" "2001:db8:2::/64"];
               tls = {
                 certFile = secret "farm-cert";
                 keyFile = secret "farm-key";
@@ -424,6 +433,26 @@ top: {lib, ...}: {
               a = 9000;
               b = 9001;
             };
+        };
+      }
+    ];
+    incompleteFarm = machine [
+      {
+        system.services.g = {
+          imports = [top.self.modules.service.nix-grpc-store-farm];
+          idr.mesh.id = "cccccccccccc";
+          idr.mesh.tls.caSecret = secret "ca";
+          idr.nix-grpc-store-farm.f = {
+            scheduler.id = "aaaaaaaaaaaa";
+            systems = ["x86_64-linux"];
+            tls.mesh.enable = true;
+            listeners.ci = {
+              port = 50051;
+              publish = true;
+              sources = [(lib.mkIf false "192.0.2.1")];
+            };
+            tunnel.port = 9000;
+          };
         };
       }
     ];
@@ -1011,20 +1040,9 @@ top: {lib, ...}: {
           };
         }
       ];
-      "tunnel.port needs" = [
-        {
-          system.services.g = {
-            imports = [top.self.modules.service.nix-grpc-store-farm];
-            idr.mesh.id = "cccccccccccc";
-            idr.mesh.tls.caSecret = secret "ca";
-            idr.nix-grpc-store-farm.f = {
-              scheduler.id = "aaaaaaaaaaaa";
-              systems = ["x86_64-linux"];
-              tunnel.port = 9000;
-            };
-          };
-        }
-      ];
+      "listeners.ci.publish requires" = incompleteFarm;
+      "tunnel.port requires" = incompleteFarm;
+      "tunnel.port needs" = incompleteFarm;
       "niks3.cacheCredentials make the netrcFile" = cacheReader {
         cacheUrl = "https://cache.example.test";
         netrcFile = secret "netrc";
@@ -1475,12 +1493,25 @@ top: {lib, ...}: {
           port = 50062;
         }
         gateway.system.services.farm-gateway.idr.mesh.peers.dddddddddddd.activeInbound) "gateway: a second farm")
-      # A listener's `clients` reach its port over the mesh.
-      (lib.assertMsg (lib.elem {
+      (lib.assertMsg (lib.mapAttrs (_: publication: publication.sources) gateway.system.services.farm-gateway.idr.network.links.physical.publish
+        == {
+          nix-grpc-main-client-clients = balancer.listeners.clients.sources;
+          nix-grpc-main-client-token = top.idr-lib.allNetworks;
+          nix-grpc-main-tunnels = balancer.tunnel.sources;
+          nix-grpc-main-tunnel-nodes = balancer.tunnel.sources;
+        }) "gateway: publish each client port and both builder ports to their declared sources")
+      (lib.assertMsg (let
+        names = map (listener: listener.name) (resources "listeners");
+      in
+        lib.elem "nix-grpc-main-client-spiffe" names
+        && !(lib.elem "nix-grpc-main-client-withdrawn" names)) "gateway: after withdrawal the shared egress keeps the listener that still has mesh clients")
+      (lib.assertMsg (lib.all (port:
+        lib.elem {
           proto = "tcp";
-          port = 50443;
+          inherit port;
         }
-        gateway.system.services.farm-gateway.idr.mesh.peers.bbbbbbbbbbbb.activeInbound) "gateway: a listener's mesh clients")
+        gateway.system.services.farm-gateway.idr.mesh.peers.bbbbbbbbbbbb.activeInbound)
+      [50443 50071]) "gateway: mesh clients reach both published and private listeners")
     ];
 
     # Envoy reads the balancer's configuration as the machine gives it,

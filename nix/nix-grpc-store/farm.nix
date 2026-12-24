@@ -330,7 +330,7 @@ top: {
       // {
         listenerName = named "client-${label}";
         certificateName = named "client-${label}-server";
-        option = "listeners.${label}.tls";
+        option = "listeners.${label}";
       })
     cfg.listeners;
 
@@ -882,6 +882,7 @@ top: {
     (cfg.members ++ cfg.meshClients.services ++ lib.concatMap (listener: listener.clients) frontends);
   in {
     inherit listeners routes clusters staticClusters secrets;
+    optionalIngressListeners = map (listener: listener.listenerName) (lib.filter (listener: listener.clients == []) frontends);
     secretsUsed = lib.filter isSecret files;
     ports =
       map (listener: listener.port) frontends
@@ -906,6 +907,10 @@ top: {
         {
           assertion = cfg.tunnel.port == null || tunnels;
           message = "${where}: tunnel.port needs tunnel.names or tunnel.spiffeId, tunnel.tls.certFile and tunnel.tls.keyFile, which tunnelled builders verify, and tunnel.tls.upstream.caFile, tunnel.tls.upstream.certFile and tunnel.tls.upstream.keyFile.";
+        }
+        {
+          assertion = cfg.tunnel.port != null -> cfg.tunnel.sources != [];
+          message = "${where}: tunnel.port requires at least one builder address or network in tunnel.sources.";
         }
         {
           assertion = (tunnelTls.certFile == null) == (tunnelTls.keyFile == null) && (tunnelTls.upstream.certFile == null) == (tunnelTls.upstream.keyFile == null);
@@ -940,16 +945,20 @@ top: {
         inherit (listener) tls option;
       in [
         {
+          assertion = listener.publish -> listener.sources != [];
+          message = "${where}: ${option}.publish requires at least one client address or network in ${option}.sources.";
+        }
+        {
           assertion = (tls.certFile == null) == (tls.keyFile == null);
-          message = "${where}: ${option}.certFile and ${option}.keyFile go together.";
+          message = "${where}: ${option}.tls.certFile and ${option}.tls.keyFile go together.";
         }
         {
           assertion = tls.clientCaFile == null || tls.clientSpiffeBundlesFile == null;
-          message = "${where}: ${option}.clientCaFile and ${option}.clientSpiffeBundlesFile exclude each other: Envoy verifies clients against one of them.";
+          message = "${where}: ${option}.tls.clientCaFile and ${option}.tls.clientSpiffeBundlesFile exclude each other: Envoy verifies clients against one of them.";
         }
         {
           assertion = !exposed tls.keyFile;
-          message = "${where}: ${option}.keyFile would be in the Nix store; use a runtime secret or a string path outside the store.";
+          message = "${where}: ${option}.tls.keyFile would be in the Nix store; use a runtime secret or a string path outside the store.";
         }
       ])
       frontends;
@@ -981,16 +990,18 @@ top: {
           clients = cfg.meshClients.services;
         });
     publish = let
-      publishPort = port: {
-        proto = "tcp";
-        inherit port;
-        sources = top.idr-lib.allNetworks;
-      };
+      # Report empty lists at the farm options before validating the publications.
+      publishPort = sources: port:
+        lib.mkIf (sources != []) {
+          proto = "tcp";
+          inherit port sources;
+        };
+      tunnelPort = publishPort cfg.tunnel.sources;
     in
-      lib.listToAttrs (map (listener: lib.nameValuePair listener.listenerName (publishPort listener.port)) (lib.filter (listener: listener.publish) frontends))
+      lib.listToAttrs (map (listener: lib.nameValuePair listener.listenerName (publishPort listener.sources listener.port)) (lib.filter (listener: listener.publish) frontends))
       // lib.optionalAttrs (cfg.tunnel.port != null) {
-        ${named "tunnels"} = publishPort cfg.tunnel.port;
-        ${named "tunnel-nodes"} = publishPort cfg.tunnel.nodesPort;
+        ${named "tunnels"} = tunnelPort cfg.tunnel.port;
+        ${named "tunnel-nodes"} = tunnelPort cfg.tunnel.nodesPort;
       };
   };
 
@@ -1062,8 +1073,15 @@ top: {
             };
             publish = mkOption {
               type = types.bool;
-              default = false;
+              default = config.sources != [];
+              defaultText = lib.literalMD "true when `sources` is nonempty";
               description = "Publish the port on the machine's addresses.";
+            };
+            sources = mkOption {
+              type = types.listOf types.nonEmptyStr;
+              default = [];
+              example = ["192.0.2.0/24"];
+              description = "Client addresses or networks allowed to connect to the published port.";
             };
             clients = mkOption {
               type = types.listOf meshId';
@@ -1198,6 +1216,12 @@ top: {
           type = port;
           default = 50053;
           description = "Published port for tunnelled builders to reach their `scheduler`.";
+        };
+        sources = mkOption {
+          type = types.listOf types.nonEmptyStr;
+          default = [];
+          example = ["198.51.100.0/24"];
+          description = "Builder addresses or networks allowed to reach both `tunnel.port` and `tunnel.nodesPort`.";
         };
         names = mkOption {
           type = types.listOf tunnelName;
@@ -1336,6 +1360,7 @@ in {
     idr.network.links.physical.publish = lib.mkMerge (map (farm: farm.publish) built);
 
     idr.envoy = {
+      optionalIngressListeners = gather "optionalIngressListeners";
       # The nodes know the gateway by its mesh certificate.
       meshTls = lib.mkIf (meshFarms != {}) {
         enable = true;

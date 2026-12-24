@@ -356,6 +356,24 @@ ingress role serves the farm's domains as it serves a store's domains. The
 egress role imports the `outbound` entries' modules of both services and
 enables `idr.forwardProxy`. A client's address is `farm.example.com`.
 
+For a dedicated client listener, set `tls.mesh.enable = true` under
+`idr.nix-grpc-store` on the nodes. For reverse tunnels, identify the
+builders there with `farm.tunnel.names` or `farm.tunnel.spiffeId`.
+In the ingress role, add ports and sources alongside the TLS settings.
+
+```nix
+system.services.ingress.idr.nix-grpc-store-farm.ci = {
+  listeners.runners = {port = 50051; sources = ["192.0.2.0/24"];};
+  tunnel = {port = 9443; nodesPort = 50053; sources = ["198.51.100.0/24"];};
+};
+```
+
+A nonempty `sources` list publishes the client listener. Set `publish = false`
+to keep it private. Its mesh `clients` retain access. Builders use
+`tunnel.port` to receive builds and `tunnel.nodesPort` to reach the scheduler.
+Both ports use `tunnel.sources`. Set either source list to
+`top.idr-lib.allNetworks` to allow all IPv4 and IPv6 addresses.
+
 The farm reports a build as done after the cache takes its outputs. A rule
 of the cache's
 [OIDC configuration](../niks3/README.md#who-may-read-and-write) grants

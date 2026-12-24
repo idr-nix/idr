@@ -154,7 +154,7 @@ top: {
     then lib.concatLists (lib.imap0 (position: inner: camelCased "${path}[${toString position}]" inner) value)
     else [];
 
-  bootstrap = builtins.removeAttrs cfg ["gateways" "package" "args" "drainOnStop" "applyTimeoutSeconds" "startupTimeoutSeconds" "httpRedirect" "meshClusters" "meshTls" "resources" "caSecret" "issued" "ownChains" "hostPorts" "sources" "coraza" "signer"];
+  bootstrap = builtins.removeAttrs cfg ["gateways" "package" "args" "drainOnStop" "applyTimeoutSeconds" "startupTimeoutSeconds" "httpRedirect" "meshClusters" "meshTls" "resources" "caSecret" "issued" "ownChains" "hostPorts" "sources" "optionalIngressListeners" "coraza" "signer"];
   # On a mesh-only egress listener, idr picks the
   # filter chain by a matcher that it builds from the chains'
   # filter_chain_match: first by the connection's direct source, so that an
@@ -210,6 +210,13 @@ top: {
   publishedEgress = lib.filter (listener: usedByEgress listener && published listener) cfg.resources.listeners;
   # The built-in HTTP listener serves ingress even when only local clients reach it.
   ingressListener = listener: (cfg.httpRedirect.enable && (listener.name or null) == "http") || published listener;
+  # Only the rendered configuration can depend on effective publications.
+  # Keep every egress listener subject to source checks.
+  activeListener = listener:
+    !(lib.elem (listener.name or null) cfg.optionalIngressListeners)
+    || usedByEgress listener
+    || published listener
+    || lib.any sourced (listener.filter_chains or []);
   # An internal listener has no socket: only a cluster that names it, which
   # scoped routes choose, reaches it, and its connections have no mesh source.
   scopeSources = listener: egress && !(listener ? internal_listener) && (usedByEgress listener || !(ingressListener listener));
@@ -793,7 +800,7 @@ top: {
           if listener ? filter_chains && scopeSources listener
           then egressListener listener
           else listener)
-        inspected.resources.listeners;
+        (lib.filter activeListener inspected.resources.listeners);
       }
     else inspected.resources;
   addOwnChains = input: input // {listeners = map withOwnChains input.listeners;};
@@ -804,7 +811,7 @@ top: {
     problem = text: "listener ${listener.name or "unnamed"}: ${text}";
     chainName = chain: chain.name or "unnamed";
   in
-    lib.optionals (scopeSources listener) (
+    lib.optionals (scopeSources listener && activeListener listener) (
       lib.optional (listener ? filter_chain_matcher) (problem "idr builds its filter_chain_matcher from the filter chains' filter_chain_match, to pick by their sources first")
       ++ lib.optional ((listener.default_filter_chain or null) != null) (problem "its default_filter_chain takes connections whatever their source")
       # Such as a UDP proxy's, which listener filters handle.
@@ -1428,6 +1435,12 @@ in {
             internal = true;
             description = "Mesh IDs of clients that use on-demand certificate signing.";
           };
+        };
+        optionalIngressListeners = mkOption {
+          type = types.listOf types.str;
+          default = [];
+          internal = true;
+          description = "Ingress listeners that a shared egress can omit when they have neither a published port nor a client source.";
         };
         sources = mkOption {
           type = types.attrsOf (types.submodule {
