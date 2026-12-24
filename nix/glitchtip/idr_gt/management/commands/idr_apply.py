@@ -4,6 +4,7 @@ import os
 import subprocess
 import time
 import traceback
+from http.client import HTTPConnection
 from pathlib import Path
 from uuid import UUID
 
@@ -273,6 +274,17 @@ def holds_lease():
     return lease["version"] == 1 and lease["held"] and lease["until"] > time.time()
 
 
+def serving():
+    local = HTTPConnection("::1", int(os.environ["GRANIAN_PORT"]), timeout=2)
+    try:
+        local.request("GET", "/api/settings/")
+        return local.getresponse().status == 200
+    except OSError:
+        return False
+    finally:
+        local.close()
+
+
 def current(check):
     return subprocess.run(check, stdout=subprocess.DEVNULL, check=False).returncode == 0
 
@@ -330,6 +342,11 @@ class Command(BaseCommand):
         guard = options["guard"]
         metrics = Path(os.environ["RUNTIME_DIRECTORY"]) / "provision.prom"
         success = True
+        # The main unit is active while another replica still initializes the
+        # database. Accounts created before that ends would conflict with the
+        # initial user.
+        while not serving():
+            time.sleep(3)
         while True:
             active = current(guard)
             leader = active and holds_lease()

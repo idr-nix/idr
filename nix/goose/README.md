@@ -165,7 +165,7 @@ succeeds.
 # In system.services.shop above, replace idr.mesh.rolling.enable
 idr.mesh.rolling = {
   enable = true;
-  wait = false;
+  wait = 0;
   restartCheck = checkMigration;
 };
 ```

@@ -75,6 +75,7 @@ top: {lib, ...}: {
         clients = ["666666666666"];
         buckets = ["snapshots"];
       };
+      nodes.alpha.system.switch.enable = true;
       nodes.alpha.system.services.reader = client @ {...}: {
         imports = [config.nodes.beta.system.services.history.idr.mongodb.clients.history.module];
         idr.mesh.id = "555555555555";
@@ -85,6 +86,15 @@ top: {lib, ...}: {
       testScript =
         meshFixture.script
         + ''
+          report = "/run/idr-mesh-readiness/history/status.json"
+          with subtest("the first member is active and unready while it waits for peers"):
+              alpha.start()
+              alpha.wait_for_unit("idr-etcd-rbac-main.service")
+              alpha.wait_for_unit("history.service", timeout=120)
+              alpha.wait_for_unit("multi-user.target", timeout=60)
+              alpha.succeed("/run/current-system/bin/switch-to-configuration test", timeout=60)
+              alpha.succeed("test $(systemctl show history -P SubState) = running")
+              alpha.wait_until_succeeds(f"jq -e '.ready == false' {report}", timeout=10)
           setup_mesh()
           import shlex
           client = "${config.nodes.alpha.system.services.reader.idr.mongodb-client.history.url}"
@@ -93,7 +103,7 @@ top: {lib, ...}: {
 
           alpha.wait_for_unit("reader.service")
           for machine in members.values():
-              machine.wait_for_unit("history.service")
+              machine.wait_until_succeeds(f"jq -e .ready {report}")
           alpha.wait_until_succeeds(query("db.messages.updateOne({_id:'keep'},{$setOnInsert:{msg:1}},{upsert:true,writeConcern:{w:'majority'}})"))
           alpha.succeed(inside("${import ./driver pkgs.pkgsLinux} " + shlex.quote(client) + " history ${config.nodes.alpha.system.services.reader.idr.mongodb-client.history.password.path} messages indexed", "reader"))
           alpha.wait_until_succeeds(inside("curl --noproxy '*' -fsS 'http://127.0.0.1:9216/metrics'", "history") + " | grep -E '^mongodb_up.* 1$'")
@@ -118,6 +128,7 @@ top: {lib, ...}: {
           result, reason = survivor.execute(guard + " 2>&1")
           assert result != 0 and "Restart would lose" in reason, reason
           machine.succeed("systemctl start history.service")
+          machine.wait_until_succeeds(f"jq -e .ready {report}")
           alpha.fail(query("db.getSiblingDB('other').messages.insertOne({msg:3})"))
         '';
     });

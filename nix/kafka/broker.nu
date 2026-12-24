@@ -1,12 +1,3 @@
-def mesh-address [ip: path] {
-  let addresses = (^$ip -json -6 address show dev idr-mesh scope global | from json
-    | get addr_info | flatten | where prefixlen? == 128 | get local)
-  if ($addresses | length) != 1 {
-    error make {msg: "Kafka needs one mesh IPv6 address on idr-mesh"}
-  }
-  $addresses | first
-}
-
 def render [cfg: record, template: path, config_file: path, state: path, address: string] {
   let broker = $"[($address)]:($cfg.port)"
   let controller = $"[($address)]:($cfg.controllerPort)"
@@ -133,8 +124,9 @@ def "main propose" [parameters: path] {
 
 # Every initial controller formats the same snapshot, including the
 # original directory UUIDs. Losing the data must never recreate it.
-def assign [cfg: record] {
+def assign [cfg: record, template: path] {
   let name = identity /run/idr-mesh/host/instance.json
+  mut started = false
   loop {
     if ($cfg.bootstrap.claim | path exists) {
       let members = (registry $cfg $cfg.bootstrap.claim).value.members
@@ -156,6 +148,16 @@ def assign [cfg: record] {
           initialize: ($position < $cfg.controllers and (intent $cfg) == $index.0.item.directoryId)
         })
       }
+      # Without its own entry, this instance waits for the mesh, not for peers.
+      if ($index | is-not-empty) and not $started {
+        # Settings that contain secrets were not checked at build time.
+        let scratch = $cfg.configFile | path dirname | path join verify
+        mkdir $scratch
+        verify $cfg $template $scratch
+        rm --recursive $scratch
+        ^$cfg.notify --ready
+        $started = true
+      }
     }
     print --stderr $"Waiting for ($cfg.controllers) Kafka controllers and the assignment of ($name)"
     sleep 5sec
@@ -172,12 +174,8 @@ def initial-voter [cfg: record] {
   # A missing local directory cannot distinguish first boot from data loss.
   # The mesh grants initialization once, to the directory that proposed it.
   let claim = $cfg.bootstrap.claim
-  let until = (date now) + 15sec
   while not ($claim | path exists) {
-    if (date now) >= $until {
-      error make {msg: "Waiting for the mesh to publish the initial Kafka voter"}
-    }
-    sleep 200ms
+    sleep 1sec
   }
   let grant = open $claim
   if $grant.version != 1 or $grant.value.version != 1 or $grant.value.clusterId != $cfg.clusterId {
@@ -189,10 +187,9 @@ def initial-voter [cfg: record] {
   }
 }
 
-def "main prepare" [parameters: path, template: path] {
-  let base = open $parameters
-  let cfg = if $base.controllers == null { $base } else { assign $base }
-  let address = mesh-address $cfg.ip
+def prepare [base: record, template: path] {
+  let cfg = if $base.controllers == null { $base } else { assign $base $template }
+  let address = own-address $cfg.ip
   render $cfg $template $cfg.configFile $cfg.state $address
   let directory_id = if $cfg.controllers == null { initial-voter $cfg }
   if $cfg.controllers != null and $cfg.initialize and not (formatted $cfg) {
@@ -212,8 +209,11 @@ def "main prepare" [parameters: path, template: path] {
   }
 }
 
-def "main verify" [parameters: path, template: path, scratch: path] {
-  let cfg = open $parameters
+def "main prepare" [parameters: path, template: path] {
+  prepare (open $parameters) $template
+}
+
+def verify [cfg: record, template: path, scratch: path] {
   let config_file = $"($scratch)/server.properties"
   let nodes = if $cfg.controllers == null { [$cfg] } else {
     [1 ($cfg.controllers + 1)] | each {|id|
@@ -226,33 +226,60 @@ def "main verify" [parameters: path, template: path, scratch: path] {
   }
 }
 
+def "main verify" [parameters: path, template: path, scratch: path] {
+  verify (open $parameters) $template $scratch
+}
+
+def raft-metrics [cfg: record] {
+  http get --raw --max-time 1sec $"http://127.0.0.1:($cfg.metricsPort)/metrics" | lines
+}
+
+def broker-metadata [cfg: record, kcat: path] {
+  let address = own-address $cfg.ip
+  try { ^$kcat -b $"[($address)]:($cfg.port)" -m 2 -L -J | from json } catch { null }
+}
+
+# Kafka reports its KRaft state only after it has accepted its settings and
+# the identity in its storage. With a leader, the broker must also answer.
+def "main started" [parameters: path, kcat: path] {
+  let cfg = open $parameters
+  if not (formatted $cfg) { exit 1 }
+  # A restarted node can remember a leader that is gone. Its high watermark
+  # is -1 until the quorum confirms one to this process.
+  let waiting = raft-metrics $cfg | any {|line|
+    $line =~ '^kafka_server_raft_state\{state="(unattached|candidate|prospective|voted)' or $line =~ '^kafka_server_raft_metrics_high_watermark(\{\})? -1(\.0)?$'
+  }
+  if not $waiting and (broker-metadata $cfg $kcat) == null { exit 1 }
+}
+
 def "main ready" [parameters: path, kcat: path] {
   let cfg = open $parameters
+  if not (formatted $cfg) { exit 1 }
   let node_id = (open --raw ($cfg.state | path join meta.properties) | lines | parse 'node.id={id}' | first | get id | into int)
   if $cfg.controllers == null or $node_id <= $cfg.controllers {
-    let metrics = (http get --raw --max-time 1sec $"http://127.0.0.1:($cfg.metricsPort)/metrics")
-    if not ($metrics | lines | any {|line| $line =~ '^kafka_server_raft_state\{state="(leader|follower)"' }) {
+    if not (raft-metrics $cfg | any {|line| $line =~ '^kafka_server_raft_state\{state="(leader|follower)"' }) {
       exit 1
     }
   }
-  let address = mesh-address $cfg.ip
-  let metadata = (^$kcat -b $"[($address)]:($cfg.port)" -m 2 -L -J | from json)
-  if $node_id not-in ($metadata.brokers | get id) {
+  let metadata = broker-metadata $cfg $kcat
+  if $metadata == null or $node_id not-in ($metadata.brokers | get id) {
     exit 1
   }
   # Mesh releases the restart turn on readiness. Each replacement must
   # catch up on its own partitions before another broker can go away.
   let partitions = ($metadata.topics | get partitions | flatten)
-  if ($partitions | any {|partition| $node_id in ($partition.replicas | get id) and $node_id not-in ($partition.isrs | get id) }) {
-    exit 1
-  }
+  let behind = $partitions | where {|partition| $node_id in ($partition.replicas | get id) and $node_id not-in ($partition.isrs | get id) }
+  if ($behind | is-not-empty) { exit 1 }
 }
 
-def "main start" [server: path, config_file: path, log_dir: path, agent: string, logging: path] {
+def "main start" [parameters: path, template: path, server: path, log_dir: path, agent: string, logging: path] {
+  let cfg = open $parameters
+  # The automatic assignment can wait for other controllers.
+  if $cfg.controllers != null { prepare $cfg $template }
   $env.LOG_DIR = $log_dir
   $env.KAFKA_LOG4J_OPTS = ($env.KAFKA_LOG4J_OPTS? | default $"-Dlog4j2.configurationFile=($logging)")
   $env.KAFKA_OPTS = ([$env.KAFKA_OPTS? $"-javaagent:($agent)"] | compact | str join " ")
-  exec $server $config_file
+  exec $server $cfg.configFile
 }
 
 def main [] {}

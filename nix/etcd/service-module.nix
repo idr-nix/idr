@@ -152,7 +152,7 @@ in {
         restartTriggers = checks;
         serviceConfig = {
           SupplementaryGroups = lib.unique (member.groups ++ map (secret: secret.group) secrets);
-          Type = "notify";
+          Type = member.serviceType or "notify";
           Restart = "on-failure";
           RestartSec = "5s";
           TimeoutStartSec = "300s";

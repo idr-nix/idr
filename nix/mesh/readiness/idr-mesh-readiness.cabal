@@ -22,5 +22,6 @@ executable idr-mesh-readiness
     , idr-common
     , process
     , stm
+    , systemd
     , text
     , unix

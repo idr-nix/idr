@@ -53,7 +53,7 @@ def "main enroll" [parameters: path] {
       if $assigned.0.ticket != $local.ticket {
         error make {msg: "This mesh name is reserved for a different etcd data directory."}
       }
-      if ($members | length) >= $cfg.cluster.count { return }
+      return
     } else if not $local.joined and not (initialized) {
       let next = $members | append {name: $name, ticket: $local.ticket}
       let draft = mktemp --tmpdir-path /var/lib/idr-mesh/drafts "etcd-XXXXXX"
@@ -70,10 +70,19 @@ def "main enroll" [parameters: path] {
   }
 }
 
+# The unit can be active for long before its peers let etcd create a log.
+def await-log [] {
+  while not (initialized) { sleep 1sec }
+}
+
 def "main confirm" [parameters: path] {
   let path = (open $parameters).identity
   let local = versioned $path
-  if not $local.joined { save-state $path ($local | update joined true) }
+  if $local.joined { return }
+  await-log
+  # A learner can still join again with an empty disk.
+  while (pending | path exists) { sleep 1sec }
+  save-state $path ($local | update joined true)
 }
 
 def peer [cfg: record, name: string] {
@@ -101,6 +110,17 @@ def ctl [cfg: record, args: list<string>] {
 }
 
 def pending [] { $env.ETCD_DATA_DIR | path join idr-learner.json }
+
+# Neither a failed lookup nor an empty observation establishes a wait.
+def peers-unready [id: string] {
+  try {
+    let group = versioned $"/run/idr-mesh/peers/($id).json"
+    ($group.members | is-not-empty) and ($group.instances | is-empty)
+  } catch { false }
+}
+
+# Local startup is complete. Only peers hold up this member.
+def report-wait [] { ^systemd-notify --ready }
 
 def can-add [members: list, url: string] {
   not ($members | any {|m| $url in $m.peerURLs or ($m.isLearner? | default false) or ($m.name? | is-empty) })
@@ -139,17 +159,59 @@ def admit [cfg: record, parameters: path, name: string] {
       }
       if (can-add $live.members $url) {
         ctl $cfg [lock --ttl=20 /idr/etcd/membership $cfg.node add $parameters $name] | ignore
+      } else {
+        # Another member is still joining.
+        report-wait
       }
+    } else if (peers-unready $cfg.id) {
+      report-wait
     }
     sleep 2sec
   }
 }
 
+# etcd serves its metrics once it has loaded its log, before it accepts
+# clients. Null means that it does not serve them.
+def has-leader [url: string] {
+  let metrics = try { http get --raw --max-time 1sec $"($url)/metrics" | lines } catch { return null }
+  if "etcd_server_has_leader 0" in $metrics { return false }
+  if "etcd_server_has_leader 1" in $metrics { return true }
+}
+
+def "main started" [url: string] {
+  if (has-leader $url) == null { exit 1 }
+}
+
+def main-running [] { $"/proc/($env.MAINPID? | default none)" | path exists }
+
+def admission-wait [] { $env.IDR_ETCD_JOIN_WAIT | path join $env.INVOCATION_ID }
+
+# Host members have no readiness monitor to report their local startup.
+def "main startup" [url: string] {
+  while (main-running) {
+    if $env.IDR_ETCD_JOIN_WAIT? != null and (admission-wait | path exists) { return }
+    if (has-leader $url) != null { return }
+    sleep 500ms
+  }
+  error make {msg: "etcd exited during startup."}
+}
+
+# systemd takes the result of a finished controller from its main process.
+def "main rbac-startup" [url: string] {
+  while (main-running) and (has-leader $url) != false { sleep 500ms }
+}
+
 def "main run" [parameters: path, etcd: path] {
   let cfg = open $parameters
   let name = (versioned /run/idr-mesh/host/instance.json).state
-  let group = (roster $cfg $"/run/idr-mesh/shared/($cfg.id)/($cfg.enrollment).json").value
-  let initial = $group.members | first $cfg.cluster.count | get name
+  let path = $"/run/idr-mesh/shared/($cfg.id)/($cfg.enrollment).json"
+  mut members = (roster $cfg $path).value.members
+  if ($members | length) < $cfg.cluster.count { report-wait }
+  while ($members | length) < $cfg.cluster.count {
+    sleep 1sec
+    $members = (roster $cfg $path).value.members
+  }
+  let initial = $members | first $cfg.cluster.count | get name
   $env.ETCD_NAME = $name
   $env.ETCD_INITIAL_ADVERTISE_PEER_URLS = peer $cfg $name
   $env.ETCD_ADVERTISE_CLIENT_URLS = $"($cfg.clientScheme)://($name).($cfg.id).mesh:($cfg.clientPort)"
@@ -167,6 +229,7 @@ def "main run" [parameters: path, etcd: path] {
 
 def "main promote" [parameters: path] {
   let cfg = open $parameters
+  await-log
   if not (pending | path exists) { return }
   let learner = versioned (pending)
   loop {
@@ -201,8 +264,13 @@ def "main serve" [parameters: path] {
   }
   let mine = $live.members | where {|m| $m.peerURLs == [$peer.url] }
   if ($mine | is-empty) {
-    if $request.action == "join" and $request.id? == null and (can-add $live.members $peer.url) and not ($live.members | any {|m| $m.name? == $peer.name }) {
-      ^etcdctl --hex member add $peer.name --learner $"--peer-urls=($peer.url)" | ignore
+    if $request.action == "join" and $request.id? == null and not ($live.members | any {|m| $m.name? == $peer.name }) {
+      if (can-add $live.members $peer.url) {
+        ^etcdctl --hex member add $peer.name --learner $"--peer-urls=($peer.url)" | ignore
+      } else if $request.reportWait? == true {
+        # The other learner may need a full snapshot before it can vote.
+        print ({waiting: true} | to json --raw)
+      }
     }
     # Re-read after the change, including when an add reply was lost.
     return
@@ -232,7 +300,11 @@ def request [cfg: record, message: record] {
   loop {
     let reply = $message | to json --raw | ^nc -6 -N -w 12 $cfg.coordinator $cfg.port | complete
     if $reply.exit_code == 0 and ($reply.stdout | is-not-empty) {
-      return ($reply.stdout | from json)
+      let response = $reply.stdout | from json
+      if $message.reportWait? != true or $response.waiting? != true { return $response }
+      # Only an explicit response from the coordinator establishes a
+      # wait. A timeout or an empty reply says nothing about membership.
+      if not (admission-wait | path exists) { touch (admission-wait) }
     }
     sleep 2sec
   }
@@ -241,7 +313,7 @@ def request [cfg: record, message: record] {
 def "main join" [parameters: path, etcd: path] {
   if not (initialized) {
     let saved = if (pending | path exists) { versioned (pending) } else { {} }
-    let live = request (open $parameters) ($saved | insert action "join")
+    let live = request (open $parameters) ($saved | insert action "join" | insert reportWait ($env.IDR_ETCD_JOIN_WAIT? != null))
     if not $live.learner {
       error make {msg: "Refusing to join as an existing voter without its data."}
     }
@@ -260,6 +332,7 @@ def "main join" [parameters: path, etcd: path] {
 }
 
 def "main confirm-join" [parameters: path] {
+  await-log
   if not (pending | path exists) { return }
   let learner = versioned (pending)
   let result = request (open $parameters) ($learner | insert action "promote")

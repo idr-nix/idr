@@ -122,6 +122,24 @@ top: {lib, ...}: {
           import shlex
           import time
 
+          invocation = "systemctl show --property=InvocationID --value traces.service"
+
+          with subtest("a switch succeeds while the first replica waits for Kafka"):
+              alpha.start()
+              alpha.wait_for_unit("multi-user.target", timeout=120)
+              waiting = (
+                  "test $(systemctl show traces -P SubState) = running && "
+                  "test $(systemctl show traces-live-store -P SubState) = running && "
+                  "jq -e '.ready == false' /run/idr-mesh-readiness/traces/status.json"
+              )
+              invocations = "systemctl show --property=InvocationID --value traces.service traces-live-store.service"
+              alpha.wait_until_succeeds(waiting, timeout=60)
+              first = alpha.succeed(invocation)
+              started = alpha.succeed(invocations)
+              alpha.succeed("/run/current-system/bin/switch-to-configuration test", timeout=60)
+              alpha.succeed(waiting)
+              assert alpha.succeed(invocations) == started
+
           setup_mesh()
           for name in ("gamma", "beta", "alpha"):
               members[name].succeed("systemctl start --no-block kafka.service")
@@ -157,8 +175,8 @@ top: {lib, ...}: {
               raw = alpha.succeed(inside(f"getent ahostsv6 {tempo}"))
               return {line.split()[0] for line in raw.splitlines()}
 
-          def wait_ready(count):
-              alpha.wait_until_succeeds(inside(f"getent ahostsv6 {tempo}") + f" | awk '{{print $1}}' | sort -u | wc -l | grep -Fx {count}", timeout=60)
+          def wait_ready(count, timeout=60):
+              alpha.wait_until_succeeds(inside(f"getent ahostsv6 {tempo}") + f" | awk '{{print $1}}' | sort -u | wc -l | grep -Fx {count}", timeout=timeout)
 
           def replica_address(machine):
               command = inside("ip -j -6 address show dev idr-mesh scope global", "traces")
@@ -188,9 +206,9 @@ top: {lib, ...}: {
 
           with subtest("three replicas start cold, form one ring and elect one backend"):
               for machine in members.values():
-                  machine.wait_until_succeeds("systemctl is-active traces.service", timeout=150)
                   wait_registered(machine, "traces")
-              wait_ready(3)
+              wait_ready(3, timeout=150)
+              assert alpha.succeed(invocation) == first
               for machine in members.values():
                   live_stores(machine, 3)
               wait_owner(members)
@@ -236,8 +254,7 @@ top: {lib, ...}: {
               live_stores(members[lost], 3)
 
           with subtest("a rolling deployment keeps ingest and queries working"):
-              invocation = "systemctl show --property=InvocationID --value traces.service"
-              before = {name: machine.succeed(invocation) for name, machine in members.items()}
+              before ={name: machine.succeed(invocation) for name, machine in members.items()}
               for machine in members.values():
                   machine.succeed(
                       "systemd-run --unit=tempo-switch --property=RemainAfterExit=yes "
@@ -257,6 +274,7 @@ top: {lib, ...}: {
                   assert time.monotonic() < deadline, states
                   time.sleep(2)
               assert number > 101
+              wait_ready(3)
               for name, machine in members.items():
                   assert machine.succeed(invocation) != before[name]
                   machine.succeed("jq -e '.server.log_level == \"warn\"' /run/tempo-traces/config.json")

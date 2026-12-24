@@ -21,7 +21,8 @@ top: {lib, ...}: {
       Once nixpkgs follows that release, check that its rabbitmq-server is a
       supported rolling upgrade from the previous release's
       (https://www.rabbitmq.com/docs/upgrade), and that what the module
-      relies on is unchanged: the broker calls in reconcile.erl and rotate.erl,
+      relies on is unchanged: the calls in reconcile.erl, rotate.erl, startup.erl
+      and broker.nu, `rabbitmq-diagnostics check_running`,
       `rabbitmqctl await_online_nodes`, `cluster_status`, `enable_feature_flag`,
       `list_feature_flags` and `forget_cluster_node`, `rabbitmq-upgrade drain`
       and `await_online_quorum_plus_one`, the explicit seed and unlimited

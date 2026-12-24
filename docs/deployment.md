@@ -57,8 +57,17 @@ flake.deploy.nodes.some-machine = {
 ```
 
 `activationTimeout` controls how long deploy-rs waits for activation after the
-build. Generated VM nodes already use 600 seconds. `confirmTimeout` controls the
-confirmation window after activation.
+build. With [rolling restarts](../nix/mesh/README.md#health-checks-and-rolling-restarts),
+IDR reserves the longest admission timeout among services with `wait = null`
+and the longest combined admission and exit wait among those with a positive
+`wait`. It adds the mesh verification timeout once and two minutes for
+local activation. The standard settings give 12 minutes.
+
+Services with `wait = 0` add no time. If no rolling service needs a wait,
+IDR leaves the node timeout to deploy-rs and generated VM nodes default to
+600 seconds. An explicit node or flake-wide `activationTimeout` takes
+precedence over these defaults. `confirmTimeout` controls the confirmation
+window after activation.
 
 ### Rollback
 

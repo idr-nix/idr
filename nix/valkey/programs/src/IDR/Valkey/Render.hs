@@ -14,6 +14,7 @@ module IDR.Valkey.Render
     hashPassword,
     newLocalPassword,
     readLocalPassword,
+    prepared,
     exporterLogin,
     writePrivate,
     serverAcl,
@@ -40,6 +41,7 @@ import Data.Text.Encoding qualified as TE
 import IDR.Common.File (Durability (Atomic), privateFile, readOptionalFile, write)
 import IDR.Valkey.Declaration
 import IDR.Valkey.Resp (ValkeyError (..))
+import System.Directory (doesFileExist)
 import System.FilePath ((</>))
 
 -- One argument as Valkey's configuration parser reads it, in double quotes.
@@ -119,6 +121,10 @@ newPassword = convertToBase Base16 <$> (getRandomBytes 32 :: IO ByteString)
 
 readLocalPassword :: FilePath -> IO ByteString
 readLocalPassword directory = readSecret (directory </> "local-password")
+
+-- Whether the unit with this runtime directory has ended its wait for peers.
+prepared :: FilePath -> IO Bool
+prepared directory = doesFileExist (directory </> "local-password")
 
 -- The exporter's password at the server or the Sentinel whose runtime
 -- directory this is, if the service has exporters: in the environment file

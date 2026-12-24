@@ -26,10 +26,6 @@ top: {
   replicaSet = cfg.settings.replication.replSetName or null;
   port = cfg.settings.net.port;
   tls = lib.elem (cfg.settings.net.tls.mode or "disabled") ["preferTLS" "requireTLS"];
-  program =
-    if router
-    then "mongos"
-    else "mongod";
   settings = top.idr-lib.secretSettings {
     inherit pkgs;
     name = unit;
@@ -72,15 +68,50 @@ top: {
       }
     }
   '';
-  prepare = pkgs.writers.writeNu "mongodb-keyfile" ''
+  prepareKeys = pkgs.writers.writeNu "mongodb-keyfile" ''
     def main [path: path] {
-    let keys = open --raw $path | from json
-    $keys | to yaml | save --force $path
+      let keys = open --raw $path | from json
+      $keys | to yaml | save --force $path
+    }
+  '';
+  # mongos prints its settings on success. They can hold secrets.
+  validateRouter = pkgs.writers.writeNu "mongodb-router-validate" ''
+    def main [config: path] {
+      let result = ^${lib.getExe' cfg.package "mongos"} --config $config --outputConfig | complete
+      if $result.exit_code != 0 {
+        error make {msg: "mongos rejected the rendered settings"}
+      }
+    }
+  '';
+  startRouter =
+    pkgs.writers.writeNu "mongodb-router" {
+      makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.getent])];
+    } (builtins.readFile ../mesh/await-peer.nu
+      + ''
+        def main [config: path] {
+          # mongos cannot start before it can read the config server replica set.
+          # Only a seed list entirely in one mesh service has a common readiness view.
+          let catalog = (open $config).sharding.configDB | split row "/"
+          if ($catalog | length) == 2 {
+            let seeds = $catalog.1 | split row ","
+            let hosts = $seeds | parse --regex '^(?:[a-zA-Z0-9_-]+[.])?(?<id>[0-9a-f]{12})[.]mesh(?::[0-9]+)?$'
+            if ($hosts | length) == ($seeds | length) and ($hosts.id | uniq | length) == 1 {
+              await-peer $hosts.0.id
+            }
+          }
+          exec ${lib.getExe' cfg.package "mongos"} --config $config
+        }
+      '');
+  # A router listens only once it has reached the catalog.
+  apply = pkgs.writers.writeNu "mongodb-apply" ''
+    def main [] {
+      while (^${lib.getExe' pkgs.netcat-openbsd "nc"} -z 127.0.0.1 ${toString port} | complete).exit_code != 0 { sleep 1sec }
+      exec ${shell} --quiet --norc "${local}" --file ${./apply.js}
     }
   '';
   common = {
     DynamicUser = true;
-    # mongosh uses V8 in the readiness probe and in the apply unit.
+    # mongosh uses V8 in the startup and readiness probes and in the apply unit.
     MemoryDenyWriteExecute = false;
     User = user;
     RuntimeDirectoryMode = "0700";
@@ -234,8 +265,17 @@ in {
       units = ["apply"];
       rolling.enable = lib.mkDefault (replicated || router);
       rolling.restartCheck = lib.mkIf replicated (lib.mkDefault ["${restartCheck}"]);
+      # A replica answers hello once it has recovered its local storage.
+      startupCheck = lib.mkIf replicated [shell "--norc" "--quiet" local "--eval" "quit(db.hello().ok ? 0 : 1)"];
       healthChecks.mongodb.timeoutSeconds = 15;
-      healthChecks.mongodb.exec = [shell "--norc" "--quiet" local "--eval" "const h=db.hello(); quit(h.isWritablePrimary || h.secondary ? 0 : 1)"];
+      healthChecks.mongodb.exec = [
+        shell
+        "--norc"
+        "--quiet"
+        local
+        "--eval"
+        "const h = db.hello(); quit(h.isWritablePrimary || h.secondary ? 0 : 1)"
+      ];
       declarations.mongodb = {
         file = plan.placeholders;
         lease = lib.mkIf router "mongodb-apply";
@@ -260,7 +300,10 @@ in {
         })
         cfg.clients);
     };
-    process.argv = [(lib.getExe' cfg.package program) "--config" "${runtime}/config.json"];
+    process.argv =
+      if router
+      then ["${startRouter}" "${runtime}/config.json"]
+      else [(lib.getExe' cfg.package "mongod") "--config" "${runtime}/config.json"];
     systemd.service = {
       description = "MongoDB ${unit}";
       environment.HOME = runtime;
@@ -270,17 +313,24 @@ in {
           # MongoDB locks credential memory and uses getifaddrs during startup.
           SystemCallFilter = lib.remove "~@memlock" config.idr.preset.systemCallFilter;
           RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
-          RuntimeDirectory = dir;
+          RuntimeDirectory = [dir];
           StateDirectory = lib.optional (!router) dir;
           StateDirectoryMode = "0700";
           LoadCredential = lib.unique (settings.credentials ++ keys.credentials);
-          ExecStartPre = [(settings.render "${runtime}/config.json")] ++ lib.optionals (cfg.memberKeys != []) [(keys.render "${runtime}/keys") "${prepare} ${runtime}/keys"];
+          ExecStartPre =
+            [(settings.render "${runtime}/config.json")]
+            ++ lib.optionals (cfg.memberKeys != []) [
+              (keys.render "${runtime}/keys")
+              "${prepareKeys} ${runtime}/keys"
+            ]
+            ++ lib.optional router "${validateRouter} ${runtime}/config.json";
           TimeoutStopSec = "120s";
+          # A member recovers its storage before it answers.
+          TimeoutStartSec = lib.mkIf replicated (lib.mkDefault "15min");
         };
     };
     systemd.services.apply = {
       description = "Reconcile MongoDB ${unit}";
-      # The first election needs the apply unit before the server is ready.
       environment = {
         HOME = "${runtime}-apply";
         IDR_MONGO_PLAN = "${runtime}-apply/plan.json";
@@ -293,7 +343,7 @@ in {
           RuntimeDirectoryPreserve = "restart";
           LoadCredential = plan.credentials;
           ExecStartPre = plan.render "${runtime}-apply/plan.json";
-          ExecStart = "${shell} --quiet --norc ${local} --file ${./apply.js}";
+          ExecStart = "${apply}";
           Restart = "always";
           RestartSec = 10;
         };

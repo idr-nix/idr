@@ -180,8 +180,10 @@ top: {
     else value;
   template = pkgs.writeText "rabbitmq-definitions.json" (builtins.toJSON (marked definitions));
   generator = pkgs.writers.writeNu "rabbitmq-definitions" (builtins.readFile ./definitions.nu);
-  apply = pkgs.writers.writeNu "rabbitmq-apply" (builtins.readFile ./apply.nu);
-  reload = pkgs.writers.writeNu "rabbitmq-reload" (builtins.readFile ./reload.nu);
+  apply = pkgs.writers.writeNu "rabbitmq-apply" (builtins.readFile ./broker.nu + builtins.readFile ./apply.nu);
+  reload = pkgs.writers.writeNu "rabbitmq-reload" (builtins.readFile ./broker.nu + builtins.readFile ./reload.nu);
+  admin = "${top.self.packages.${system}.idr-rabbitmq}/bin/idr-rabbitmq";
+  server = "${cfg.package}/sbin/rabbitmq-server";
   declared = config.idr.secrets.definitions;
   cookies = config.idr.secrets.cookies;
   passwords = name: client: client.otherPasswords // {${name} = client.password;};
@@ -624,18 +626,23 @@ in {
       healthChecks.amqp = lib.mkIf (amqpPorts ++ tlsPorts != []) {
         tcp.port = lib.mkDefault (lib.head (amqpPorts ++ tlsPorts));
       };
+      # A member can be active before it serves, so one without AMQP needs
+      # another check.
+      healthChecks.broker = lib.mkIf (clustered && amqpPorts ++ tlsPorts == []) {
+        exec = ["${cfg.package}/sbin/rabbitmq-diagnostics" "check_running"];
+        intervalSeconds = 10;
+        timeoutSeconds = 30;
+      };
+      startupCheck = lib.mkIf clustered ["${reload}" "startup" "${./startup.erl}"];
       rolling = {
         enable = lib.mkDefault true;
         # The broker's stop closes its connections itself.
         drainSeconds = lib.mkDefault 10;
-        restartCheck = lib.mkDefault [
-          "${top.self.packages.${system}.idr-rabbitmq}/bin/idr-rabbitmq"
-          unit
-          "rabbitmq-upgrade"
-          "await_online_quorum_plus_one"
-          "--timeout"
-          "60"
-        ];
+        restartCheck = lib.mkDefault (
+          if clustered
+          then ["${reload}" "restart-check" runtime admin unit]
+          else [admin unit "rabbitmq-upgrade" "await_online_quorum_plus_one" "--timeout" "60"]
+        );
       };
       units = ["definitions"];
       # A definition per client, so that clients of one service must agree on
@@ -722,11 +729,14 @@ in {
       };
     };
 
-    process.argv = ["${cfg.package}/sbin/rabbitmq-server"];
+    process.argv =
+      if clustered
+      then ["${reload}" "run" server]
+      else [server];
 
     systemd.service = {
       description = "RabbitMQ broker ${unit}";
-      path = [cfg.package];
+      path = [cfg.package systemdPackage];
       environment =
         cliEnvironment
         // {
@@ -755,17 +765,12 @@ in {
         # Its mode stays the default, as it would be that of the mesh's
         # readiness directory too, which the mesh's agent reads; UMask keeps
         # the cookie to the broker.
-        RuntimeDirectory = unit;
+        RuntimeDirectory = [unit];
         SupplementaryGroups = [cookies.group declared.group];
         LoadCredential = lib.mapAttrsToList (key: secret: "${credentialOf key}:${secret.path}") settingSecrets;
         EnvironmentFile = "-${nodeFile}";
         ExecStartPre = "${reload} prepare${lib.optionalString ((settings."stream.advertised_host" or null) == streamAddress) " --stream ${mesh.id}"}";
-        # Drained, the member hands its queues' leadership to the others and
-        # closes its connections before it stops.
-        ExecStop = [
-          "-${cfg.package}/sbin/rabbitmq-upgrade drain --timeout 60"
-          "${cfg.package}/sbin/rabbitmqctl shutdown"
-        ];
+        ExecStop = "${reload} stop";
         ExecReload = "${reload} reload ${./rotate.erl}";
         LimitNOFILE = 65536;
         # As nixpkgs: recovering many queues at boot takes long, and a
@@ -788,10 +793,14 @@ in {
       # with a newly enabled plugin. The broker keeps the workload's
       # namespace meanwhile.
       stopIfChanged = true;
-      path = [cfg.package];
+      path = [cfg.package systemdPackage];
       environment = cliEnvironment;
       serviceConfig = {
-        Type = "oneshot";
+        Type =
+          if clustered
+          then "notify"
+          else "oneshot";
+        NotifyAccess = lib.mkIf clustered "all";
         RemainAfterExit = true;
         # A transient failure heals. While it waits to try again, a
         # deployment reports it failed, also one that changes nothing, which

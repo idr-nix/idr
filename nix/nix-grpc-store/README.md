@@ -463,10 +463,14 @@ files again.
 nix-grpc-daemon reads the `oidc` rules when it starts. So a deployment that
 changes the rules restarts the service, as a
 [rolling restart](../mesh/README.md#health-checks-and-rolling-restarts).
-A builder restarts after its drain, and the deployment does not wait for
-the drain. Until an instance restarts, it applies the old rules, also to new
-calls. Under `rollout`, `idr-mesh status` shows whether the instance runs
-the deployed definition.
+By default, a deployment waits for a scheduler-only node to restart.
+Builders, including those that also schedule, restart in the background
+after draining (`idr.mesh.rolling.wait = 0`). If a builder publishes a port
+directly, the switch still waits for the replacement to serve that port.
+
+Until an instance restarts, it applies the old rules even to new calls.
+Under `rollout`, `idr-mesh status` shows whether the instance runs the
+deployed definition.
 
 To apply a change at once, as when you withdraw access, deploy the change.
 Then run `cutoff` on every instance that applies the rules.

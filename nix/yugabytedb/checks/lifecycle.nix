@@ -1,7 +1,7 @@
 # Changes to a running cluster while an application writes to it: a new
 # client and an authentication line apply without a restart, changed flags
 # restart the nodes one at a time, and a node that lost its data rejoins by
-# itself.
+# itself. A node waits for the others at its first start and without a quorum.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: {
     checks.yugabytedb-lifecycle = pkgs.testers.runNixOSTest ({
@@ -57,7 +57,10 @@ top: {lib, ...}: {
       name = "yugabytedb-lifecycle";
 
       nodes.alpha = {
+        # The mesh registers a namespace even while its database is stopped.
+        systemd.services = lib.genAttrs ["idr-mesh-netns@db-2" "idr-mesh-netns@db-3"] (_: {wantedBy = lib.mkForce [];});
         specialisation = {
+          first.configuration.system.services.db-1.systemd.service.wantedBy = lib.mkOverride 800 ["multi-user.target"];
           client.configuration.system.services = lib.genAttrs names (_: client);
           flags.configuration.system.services = lib.genAttrs names (_: {imports = [client flags];});
         };
@@ -73,6 +76,7 @@ top: {lib, ...}: {
       nodes.beta = {nodes, ...}: let
         clients = name: nodes.alpha.specialisation.client.configuration.system.services.db-1.idr.yugabytedb.clients.${name}.module;
       in {
+        systemd.services."idr-mesh-netns@db-4".wantedBy = lib.mkForce [];
         virtualisation.memorySize = lib.mkForce 4096;
         system.services = {
           db-4.imports = [(yugabytedbFixture.database "db-4") client flags];
@@ -87,6 +91,16 @@ top: {lib, ...}: {
         meshFixture.script
         + yugabytedbFixture.script
         + ''
+          def assert_waiting():
+              alpha.succeed("test $(systemctl show db-1 -P SubState) = running")
+              assert not ready("db-1")
+
+          setup_mesh()
+          with subtest("a switch finishes while the first node waits for the others"):
+              alpha.succeed("/run/booted-system/specialisation/first/bin/switch-to-configuration test", timeout=60)
+              assert_waiting()
+              alpha.succeed("test ! -e /run/idr-yugabytedb-db-1-endpoints.json")
+
           start_cluster()
 
           def endpoints(machine, db):
@@ -119,6 +133,8 @@ top: {lib, ...}: {
               switched = alpha.succeed("date +%s").strip()
               alpha.succeed("systemd-run --unit=sampler --setenv=PATH=$PATH sh -c 'while true; do idr-mesh status | jq -c \"[.workloads[\\\"db-1\\\", \\\"db-2\\\", \\\"db-3\\\"].ready]\" >> /tmp/ready; sleep 1; done'")
               alpha.succeed("/run/booted-system/specialisation/flags/bin/switch-to-configuration test")
+              for db in dbs:
+                  wait_ready(alpha, db)
               alpha.succeed("systemctl stop sampler")
               samples = [json.loads(line) for line in alpha.succeed("cat /tmp/ready").splitlines()]
               assert all(sample.count(False) <= 1 for sample in samples), samples
@@ -142,13 +158,14 @@ top: {lib, ...}: {
                   return ids
 
               original = identities()
-              alpha.succeed("systemctl stop db-3 db-3-master")
+              alpha.succeed("systemctl stop db-3 db-3-master idr-mesh-netns@db-3.service")
               alpha.wait_until_fails("test -e /run/idr-mesh-agent/registered/db-3", timeout=60)
               alpha.succeed("rm /var/lib/private/idr-mesh-agent/db-3/instance-id")
               alpha.succeed("systemctl start db-3")
               moved = endpoints(alpha, "db-3")
               assert moved["address"] != node["address"]
               assert moved == dict(node, address=moved["address"])
+              wait_ready(alpha, "db-3")
               assert identities() == original
               initial[2] = moved
               beta.succeed("test ! -e /run/writer/failed")
@@ -158,7 +175,7 @@ top: {lib, ...}: {
               alpha.succeed("systemctl stop db-3 db-3-master")
               alpha.succeed("rm -rf /var/lib/private/idr-yugabytedb-db-3/master /var/lib/private/idr-yugabytedb-db-3/tserver")
               alpha.succeed("systemctl start --no-block db-3")
-              alpha.wait_until_succeeds("idr-mesh status | jq -e '.workloads[\"db-3\"].ready'", timeout=300)
+              wait_ready(alpha, "db-3")
               masters = alpha.succeed("idr-yugabytedb db-1 yb-admin list_all_masters")
               print(before, masters)
               assert len([line for line in masters.splitlines() if "ALIVE" in line and ("LEADER" in line or "FOLLOWER" in line)]) == 3, masters
@@ -166,11 +183,28 @@ top: {lib, ...}: {
               beta.succeed(sql("shop", f"SELECT count(*) >= {written} FROM writes") + " | grep -x t")
               beta.succeed("test ! -e /run/writer/failed")
 
+          with subtest("a returning node waits for a quorum and keeps its data"):
+              written = int(beta.succeed("cat /run/writer/written"))
+              alpha.succeed("systemctl stop " + " ".join(f"{db} {db}-master" for db in dbs))
+              alpha.succeed("systemctl start db-1", timeout=120)
+              assert_waiting()
+              alpha.succeed("systemctl start --no-block db-2 db-3")
+              for db in dbs:
+                  alpha.wait_for_unit(f"{db}.service", timeout=300)
+                  wait_ready(alpha, db)
+              beta.wait_until_succeeds(sql("shop", f"SELECT count(*) >= {written} FROM writes") + " | grep -x t", timeout=60)
+              for db in dbs:
+                  alpha.succeed(f"test $(systemctl show {db} -P NRestarts) = 0")
+
           with subtest("a fourth instance joins as a tablet server"):
               assert [endpoints(alpha, db) for db in dbs] == initial
+              # The VMs have independent RTCs. Match the cluster's clock before
+              # beta starts its first server with YugabyteDB's 500 ms limit.
+              beta.succeed("date --set=@" + alpha.succeed("date +%s.%N").strip())
               beta.succeed("systemctl start db-4")
               extra = endpoints(beta, "db-4")
               assert not extra["selected"] and extra["masterAddresses"] == initial[0]["masterAddresses"]
+              wait_ready(beta, "db-4")
               beta.fail("systemctl is-active db-4-master")
               servers = alpha.succeed("idr-yugabytedb db-1 yb-admin list_all_tablet_servers")
               assert any(extra["host"] in line and "ALIVE" in line for line in servers.splitlines()), servers

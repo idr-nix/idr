@@ -31,6 +31,18 @@ def remembered [] {
   $env.RUNTIME_DIRECTORY | path join root-password
 }
 
+# Returns on any answer, including a refused password, and on a TLS error.
+def await-quorum [] {
+  loop {
+    let check = (^etcdctl user get root | complete)
+    if $check.exit_code == 0 or not ($check.stderr =~ 'context deadline exceeded|no leader|request timed out') or ($check.stderr =~ 'tls: |x509: ') {
+      return
+    }
+    print --stderr $check.stderr
+    sleep 2sec
+  }
+}
+
 # Changes the root password from the one that last worked when etcd refuses the
 # configured one.
 def rotate-root [root_password: string] {
@@ -129,6 +141,7 @@ def main [settings: path] {
 
   $env.ETCDCTL_USER = "root"
   $env.ETCDCTL_PASSWORD = $root_password
+  if $env.IDR_ETCD_AWAIT_QUORUM? != null { await-quorum }
   rotate-root $root_password
   # The client tolerates disabled authentication; enabled clusters require root here.
   let status = (ectl auth status | from json)

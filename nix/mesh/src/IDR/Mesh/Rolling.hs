@@ -11,7 +11,6 @@ import Control.Concurrent (threadDelay)
 import Control.Monad (unless, void, when)
 import Data.Aeson hiding (Result)
 import Data.ByteString.Lazy qualified as BL
-import Data.Maybe (isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import GHC.Clock (getMonotonicTime)
@@ -20,8 +19,9 @@ import IDR.Mesh.Common
 import IDR.Mesh.Identity (lowerHex)
 import IDR.Mesh.Instance qualified as Instance
 import IDR.Mesh.Namespace qualified as NS
+import IDR.Mesh.Rolling.Deploy qualified as Deploy
 import IDR.Mesh.Rolling.Turn qualified as Turn
-import IDR.Mesh.UnitState (UnitState (..), unitState)
+import IDR.Mesh.Rolling.Verify qualified as Verify
 import Options.Applicative hiding (action)
 import System.Directory (doesFileExist)
 import System.Environment (getEnv, lookupEnv)
@@ -38,12 +38,13 @@ commands =
       entry "confirm" "Confirm ownership immediately before acting" (maintain Turn.Confirm <$> unit <*> op),
       entry "release" "Release a service turn owned by an operation" (maintain Turn.Release <$> unit <*> op),
       entry "serve" "Answer an accepted host turn socket" (Turn.serve <$> strArgument (metavar "CLUSTERS")),
+      entry "plan" "Select healthy services before deployment" (Verify.plan <$> strArgument (metavar "SERVICES")),
+      entry "verify" "Apply rolling updates and verify healthy services" ((\seconds -> Verify.verify seconds (Deploy.start waiting)) <$> argument auto (metavar "SECONDS")),
+      entry "retry" "Retry pending mesh updates" (pure Deploy.retry),
       run "arm" "Arm a workload's restart companion" arm,
       run "drain" "Wait for this unit's maintenance turn and its routing grace" drain,
       run "guard" "Allow the queued job or explicitly cancel it" guardJob,
       run "finish" "Release a completed or canceled operation" finish,
-      run "stage" "Stage an asynchronous request after systemd has loaded the generation" stage,
-      run "worker" "Restart a running workload when its staged definition changes" worker,
       run "verdict" "Report a canceled configuration change to activation" verdict
     ]
   where
@@ -199,6 +200,13 @@ bounded :: Int -> IO a -> IO a
 bounded seconds act =
   timeout (seconds * 1000000) act >>= maybe (fail ("Mesh admission timed out after " ++ show seconds ++ " seconds")) pure
 
+superseded :: NS.Workload -> Result -> IO Bool
+superseded ns r = do
+  latest <- profile ns
+  if generation latest == target r || synchronous latest
+    then pure False
+    else Deploy.superseded (NS.serviceName ns) (number (job r)) (invocation r)
+
 drain :: NS.Workload -> IO ()
 drain ns = do
   stop <- shuttingDown
@@ -213,7 +221,7 @@ drain ns = do
       op <- opOf j
       serving <- isServing
       registered <- doesFileExist (Instance.registeredDirectory </> NS.serviceName ns)
-      let start = Result op inv j (generation settings) "waiting" "Waiting for a service turn" False
+      let start = Result op inv j (generation settings) "waiting" initialWait False
       -- Nothing to withdraw: a workload between crash restarts, or one that
       -- stops while no registration announces it.
       if not serving || (kind j == "stop" && not registered)
@@ -230,10 +238,11 @@ drain ns = do
                   saveResult ns start {reason = why}
                   logLine why
                 threadDelay 1000000
+                obsolete <- if synchronous settings then pure False else superseded ns start
                 -- A workload that ends while it waits, as one cut off by
                 -- hand, has nothing left to withdraw either.
                 still <- isServing
-                if still then wait why else pure Nothing
+                if still && not obsolete then wait why else pure Nothing
       -- A stop goes ahead without a turn after a shorter wait: it holds up
       -- the deployment or shutdown that asked for it.
       let limit = if kind j == "stop" then min 60 (admissionTimeout settings) else admissionTimeout settings
@@ -261,7 +270,12 @@ drain ns = do
                       Right False -> pure (Just only)
                       _ -> threadDelay 1000000 >> withdraw
       withdraw >>= \case
-        Nothing -> saveResult ns start {phase = "starting", reason = unannounced}
+        Nothing -> do
+          -- A superseded job still has a live process. Leave it unapproved
+          -- even if the desired definition changes again before the guard.
+          live <- isServing
+          when (kind j == "stop" || not live) $
+            saveResult ns start {phase = "starting", reason = unannounced}
         Just only -> do
           case restartCheck settings of
             commandPath : args | kind j /= "stop" -> do
@@ -303,7 +317,21 @@ guardJob ns = do
             then tryBegin ns r Turn.ValidateDrain
             else pure (Left "Workload invocation changed")
         _ -> pure (Left "Drain hook timed out or failed")
+      -- A newer deployment can roll back while this job waits for a
+      -- reservation or runs its restart check. Only the still-blocked
+      -- job is safe to cancel. Never cancel a manual restart.
+      obsolete <- case found of
+        Just r | operation r == op && kind j /= "stop" -> either (const False) id <$> trySync (superseded ns r)
+        _ -> pure False
       case allowed of
+        _
+          | obsolete,
+            Just r <- found -> do
+              still <- pending ns
+              when (still == Just j) $ void (checked ["cancel", show (number j)])
+              request Turn.Release ns r Nothing >>= \case
+                Turn.Granted _ -> removeIfExists (file ns "result.json")
+                _ -> saveResult ns r {phase = "failed", reason = "Could not release a superseded restart"}
         Right _ -> pure ()
         -- Removing the workload or stopping it by hand is never vetoed. It
         -- goes ahead without a turn.
@@ -387,73 +415,16 @@ verdict ns = do
           fail (reason result)
     _ -> pure ()
 
--- Written by a unit restarted by the switch, after daemon-reload. A worker
--- in a different transaction takes care of long-running deployment restarts.
-stage :: NS.Workload -> IO ()
-stage ns = do
-  settings <- profile ns
-  atomicWritePrivate (file ns "desired") (encodeState 1 (generation settings))
+-- A queued deployment can return as soon as admission has to wait for
+-- another replica. Ignore the report of any other job on the same unit.
+waiting :: String -> Int -> IO Bool
+waiting name jobId = do
+  ns <- either fail pure (NS.parseService name)
+  result <- loadResult ns
+  pure (any (\r -> number (job r) == jobId && phase r == "waiting" && reason r /= initialWait) result)
 
-worker :: NS.Workload -> IO ()
-worker ns = loop Nothing
-  where
-    loop given = do
-      result <- trySync (apply given)
-      next <- case result of
-        Left err -> given <$ (logLine (describe err) >> threadDelay 4000000)
-        Right kept -> pure kept
-      threadDelay 1000000
-      loop next
-    -- A definition given up on, as its replacement's credential was unreadable.
-    apply given = do
-      wanted <- readState 1 (file ns "desired")
-      settings <- profile ns
-      current <- runningDefinition ns
-      -- A rollback can request a previously applied generation while another
-      -- one is running.
-      case wanted of
-        Just g | generation settings == g && current /= Just g -> restart g given
-        _ -> pure (if isJust current then Nothing else given)
-    restart g given = do
-      -- One running invocation on both sides of the credential read, each seen
-      -- with its state at once: a start or an exit in between can leave none.
-      before <- unitState (NS.serviceName ns)
-      running <- runningDefinition ns
-      after <- unitState (NS.serviceName ns)
-      let seen unit = (unitActive unit, unitInvocation unit)
-          -- An explicitly stopped service stays stopped.
-          steady = case (before, after) of
-            (Just b, Just a) -> unitActive b == "active" && isJust (unitInvocation b) && seen b == seen a
-            _ -> False
-      -- Only while the credential stays unreadable.
-      let unreadable = if isJust running then Nothing else given
-      if running == Just g || not steady || unreadable == Just g
-        then pure unreadable
-        else do
-          -- The drain companion holds the restart until its turn: make sure
-          -- that it runs. One that ran before its rollouts applied has none
-          -- and restarts once without a turn, as when a synchronous
-          -- deployment enables them. Neither job replaces a queued stop,
-          -- which the companion may hold.
-          when (isJust running) $ void (checked ["--job-mode=fail", "start", "idr-mesh-drain@" ++ unitName ns])
-          -- Starting it can wait for a restart that someone else asked for.
-          again <- unitState (NS.serviceName ns)
-          if fmap seen again /= fmap seen before
-            then pure unreadable
-            else do
-              outcome <- ctl ["--job-mode=fail", "try-restart", unitName ns]
-              case outcome of
-                (ExitSuccess, _, _) -> pure ()
-                (_, _, why) -> logLine ("Background rollout failed: " ++ why)
-              restarted <- runningDefinition ns
-              case (outcome, restarted) of
-                _ | restarted == Just g -> pure Nothing
-                -- Restarting again would not make it readable.
-                ((ExitSuccess, _, _), Nothing) -> do
-                  logLine ("Cannot read the definition that " ++ unitName ns ++ " started with; not restarting it again for it")
-                  pure (Just g)
-                -- Back off after a canceled restart, e.g. when no turn was free.
-                _ -> unreadable <$ threadDelay 30000000
+initialWait :: String
+initialWait = "Waiting for a service turn"
 
 -- The reason recorded for a restart or stop that had nothing to withdraw.
 unannounced :: String

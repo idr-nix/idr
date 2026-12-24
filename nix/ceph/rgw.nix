@@ -101,6 +101,7 @@ in {
 
     # The gateway starts once the cluster serves it.
     idr.ceph-client.${cfg.client}.awaited = true;
+    idr.mesh.healthChecks.ready = lib.mkDefault {tcp.port = cfg.port;};
     process.argv =
       [node "await" client.static client.conf client.entity "osds"]
       ++ lib.optionals (site != null) ["zone" site.realm site.zone]
@@ -111,6 +112,14 @@ in {
       # The gateway reads its settings when it starts.
       restartTriggers = [client.generation];
       serviceConfig = {
+        Type = "exec";
+        ExecStartPre = [
+          "${node} check-client ${config.configData."ceph-${cfg.client}.json".path}"
+          "${pkgs.coreutils}/bin/test -r ${client.static}"
+          "${pkgs.coreutils}/bin/test -r ${client.keyring.path}"
+          "${pkgs.coreutils}/bin/test -s ${client.keyring.path}"
+          "${pkgs.coreutils}/bin/test -x ${lib.getExe' cfg.package "radosgw"}"
+        ];
         RuntimeDirectory = runtime;
         LimitNOFILE = 1048576;
         TasksMax = "infinity";

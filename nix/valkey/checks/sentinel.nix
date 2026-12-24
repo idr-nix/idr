@@ -35,7 +35,9 @@ top: {lib, ...}: {
             # Two members hold the data, and gamma's Sentinel votes.
             arbiter = name == "gamma";
             monitor = {
-              down-after-milliseconds = 3000;
+              # After data loss the restart takes two seconds plus setup.
+              # Observe the empty member refuse promotion before failover.
+              down-after-milliseconds = 10000;
               # After a split vote, Sentinels retry at twice this timeout,
               # which by default is beyond the test's waits.
               failover-timeout = 10000;
@@ -142,6 +144,9 @@ top: {lib, ...}: {
 
         with subtest("an isolated initial primary cannot start empty"):
             alpha.wait_until_succeeds("journalctl -u orders.service --grep 'Waiting for the Sentinels to agree'", timeout=120)
+            alpha.wait_for_unit("multi-user.target", timeout=30)
+            alpha.succeed("test $(systemctl show orders -P SubState) = running")
+            alpha.wait_until_succeeds("jq -e '.ready == false' /run/idr-mesh-readiness/orders/status.json", timeout=30)
             alpha.fail("idr-valkey-cli orders PING")
             beta.start()
             gamma.start()

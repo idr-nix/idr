@@ -522,7 +522,7 @@ completes. To test the application itself, add health checks in the role.
 
 ```nix
 # nix/role/orders/nixos-module.nix
-top: {config, lib, ...}: let
+top: {config, lib, pkgs, ...}: let
   roleName = "orders-${(lib.importJSON ./meta.json).id}";
   cfg = config.idr.roles.${roleName};
 in {
@@ -531,6 +531,10 @@ in {
   config = lib.mkIf cfg.enable {
     system.services.orders = {
       # ... process, mesh ID and peers
+      idr.mesh.startupCheck = [
+        (lib.getExe pkgs.curl)
+        "--silent" "--fail" "--globoff" "--noproxy" "*" "http://[::1]:8080/started"
+      ];
       idr.mesh.healthChecks.ready.http = {
         port = 8080;
         path = "/ready";
@@ -538,6 +542,7 @@ in {
       idr.mesh.rolling = {
         enable = true;
         maxUnavailable = 1;
+        wait = 10;
       };
     };
   };
@@ -549,6 +554,29 @@ exits zero when the instance can take work. Checks run in the workload, the
 network ones against `::1` unless `host` names another address. Peers resolve
 the service's names to, and read under [`instances`](#workload-details), only
 the instances whose checks pass.
+
+Systemd waits for local startup. A cluster member can be `active` while
+it waits for peers, and stay `unready` in `idr-mesh status` until it can
+serve. Give such a member a health check. Use its native systemd notification
+for startup when available. Otherwise, `startupCheck` can run a local
+command until it first succeeds. Here `/started` confirms that the
+member has loaded its data and joined the election. The mesh continues
+checking `/ready` throughout the life of the process.
+
+Before switching, IDR checks the local instance and the other replicas
+it sees under the service's own mesh ID. When a deployment waits for a
+replacement in a healthy cluster, it requires both local startup and
+passing health checks. Losing a peer during the switch does not relax
+that requirement.
+Set `idr.mesh.verificationTimeoutSeconds` on the machine to change the
+two-minute limit.
+
+During bootstrap or recovery of a degraded cluster, local startup is
+enough. This includes a first deployment with no local view of the
+cluster. A replica whose registration expired counts as absent until it
+returns or is retired. Without peering between replicas, only local
+readiness is visible. Reloads and unchanged services keep their invocation
+and skip verification.
 
 With `idr.mesh.rolling.enable`, deployments and `systemctl restart` restart
 one replica at a time. The default `maxUnavailable = 1` counts the restarting
@@ -576,22 +604,41 @@ with [`idr.secrets-restarts`](../secrets/README.md#connect-a-service).
 
 For an application that must agree to a restart, set
 `idr.mesh.rolling.restartCheck = ["/path/to/check" "argument"];`. The host
-runs it as root after draining, within the remaining admission timeout.
-A failure cancels the restart. An explicit stop skips the check.
+runs it as root after routing grace, within the remaining admission timeout.
+A failure cancels the restart and fails a deployment waiting for it.
+An explicit stop skips the check.
 
-The program must handle SIGTERM by finishing the work that it accepted and
-exiting, within its unit's `TimeoutStopSec`.
+On `SIGTERM` the program must finish the work it accepted and exit within
+its unit's `TimeoutStopSec`. Set `idr.mesh.rolling.wait` to choose how long
+a deployment waits for a running instance to restart.
 
-A deployment waits for the restart, and fails if the workload gets no turn
-within `admissionTimeoutSeconds` (480 by default). Allow for that wait in the
-machine's [`activationTimeout`](../../docs/deployment.md#connection-settings-and-timeouts),
-or set `idr.mesh.rolling.wait = false`: the deployment then finishes at once
-and the restart follows, to the latest definition when several deployments
-follow each other. `idr-mesh status` shows under `rollout` whether a workload
-runs the deployed definition and serves (`current`), as a deployment pipeline
-can wait for, for each service that it deploys. Compare `desired` with the
-digest in the deployed system's profile, so that a later deployment that is
-current first does not count for it:
+| `wait` | What the deployment waits for |
+|---|---|
+| `null` (default) | Admission, shutdown, local startup and any required health checks. |
+| `0` | Staging the change. The restart runs in the background. |
+| A positive integer | Up to that many seconds for the old process to exit after systemd begins shutdown. If it exits in time, the switch waits for startup and health as for `null`. Otherwise the restart continues in the background. |
+
+In the example, the ten seconds start after admission and routing grace.
+If the old process exits after one second and the replacement takes a
+minute to start, the switch waits for that minute. If a call lasts an
+hour, systemd continues the same restart after the switch finishes.
+If another deployment arrives during shutdown, the replacement starts
+with the latest definition.
+
+If there is no room to restart, `null` waits for admission and fails after
+`admissionTimeoutSeconds` (480 by default). A numeric `wait` leaves the
+restart pending in the background. Allow for the waits in the machine's
+[`activationTimeout`](../../docs/deployment.md#connection-settings-and-timeouts).
+
+A directly published port still requires traffic readiness for handoff.
+Other units ordered after this service can also keep a switch waiting.
+`wait` only affects deployments. A manual `systemctl restart` still waits
+for systemd to finish the restart.
+
+For a background restart, check `rollout.current` in `idr-mesh status`.
+It becomes true when the deployed definition is running and serving.
+To wait for a specific deployment in a pipeline, also match `desired`
+against the digest from that deployment's system profile.
 
 ```sh
 # $system is the store path of the deployed system.

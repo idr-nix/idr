@@ -4,6 +4,7 @@
 {
   lib,
   pkgs,
+  startupCheck ? null,
 }: checks: let
   quote = lib.escapeShellArg;
   endpoint = host:
@@ -74,4 +75,7 @@
 in
   # Peers read a bounded health report. Reserve room for its envelope.
   assert lib.assertMsg (builtins.stringLength (builtins.toJSON (builtins.mapAttrs (_: _: "unknown") checks)) <= 64000) "idr.mesh.healthChecks has too many names for a peer report.";
-    pkgs.writeText "idr-mesh-health-checks.json" (builtins.toJSON settings)
+    pkgs.writeText "idr-mesh-health-checks.json" (builtins.toJSON {
+      checks = settings;
+      inherit startupCheck;
+    })

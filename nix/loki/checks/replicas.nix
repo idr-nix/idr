@@ -191,6 +191,17 @@ top: {lib, ...}: {
                   assert machine.succeed(invocation) != before[name]
                   machine.succeed("jq -e '.server.log_level == \"warn\"' /run/loki-loki/config.json")
               query("written with alpha stopped")
+
+          with subtest("a replica starts while its peers are cut off"):
+              previous = alpha.succeed(invocation).strip()
+              for machine in (beta, gamma):
+                  machine.block()
+              alpha.succeed("systemctl kill --signal=KILL loki.service")
+              alpha.wait_until_succeeds(f"test $({invocation}) != {previous} && systemctl is-active loki.service", timeout=90)
+              for machine in (beta, gamma):
+                  machine.unblock()
+              alpha.wait_until_succeeds(ingesters(3), timeout=60)
+              query("written with alpha stopped", endpoints["alpha"])
         '';
     });
   };

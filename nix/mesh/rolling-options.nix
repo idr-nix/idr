@@ -53,9 +53,17 @@ in {
       '';
     };
     wait = mkOption {
-      type = types.bool;
-      default = true;
-      description = "Whether a configuration switch waits for this workload's restart. When false, it stages the requested definition and a host worker restarts the running workload under the same turn.";
+      type = types.nullOr types.ints.unsigned;
+      default = null;
+      example = 10;
+      description = ''
+        How long a deployment waits for the old process to exit.
+        Null waits for the full restart. Zero queues it in the background.
+        A positive number of seconds starts at shutdown, after admission
+        and routing grace. If the process exits in time, the deployment
+        waits for startup and any required health checks as with null.
+        Otherwise systemd continues the same restart in the background.
+      '';
     };
   };
 }

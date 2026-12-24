@@ -73,6 +73,8 @@ top: {lib, ...}: {
           };
         }))
         {
+          alpha.system.services.auto.systemd.service.wantedBy = lib.mkOverride 800 ["multi-user.target"];
+          alpha.specialisation.changed.configuration.system.services.store.idr.etcd.settings.snapshot-count = 20000;
           alpha.system.services.reader = {
             imports = [
               top.self.modules.service.mesh
@@ -110,6 +112,8 @@ top: {lib, ...}: {
         def voting(group, auth=True):
             for machine, unit in group:
                 machine.wait_for_unit(f"{unit}.service", timeout=90)
+            for machine, unit in group:
+                machine.wait_until_succeeds(f"jq -e .ready {report(unit)}", timeout=90)
             alpha.wait_until_succeeds(automatic("endpoint health --cluster", auth=auth), timeout=90)
             listing = json.loads(alpha.succeed(automatic("member list --hex -w json", auth=auth)))
             voters = listing["members"]
@@ -120,6 +124,24 @@ top: {lib, ...}: {
                 assert member["peerURLs"] == [f"http://{member['name']}.${automaticId}.mesh:2380"]
             return listing["header"]["cluster_id"], voters
 
+        def report(unit):
+            return f"/run/idr-mesh-readiness/{unit}/status.json"
+
+        def waiting(machine, unit):
+            machine.wait_for_unit(f"{unit}.service", timeout=90)
+            machine.succeed(f"test $(systemctl show {unit} -P SubState) = running")
+            machine.wait_until_succeeds(f"jq -e '.ready == false' {report(unit)}", timeout=30)
+
+        with subtest("a switch replaces a member that waits for its quorum"):
+            alpha.start()
+            alpha.wait_for_unit("multi-user.target", timeout=180)
+            before = alpha.succeed("systemctl show store auto -P InvocationID").split()
+            alpha.succeed("/run/booted-system/specialisation/changed/bin/switch-to-configuration test", timeout=90)
+            after = alpha.succeed("systemctl show store auto -P InvocationID").split()
+            assert before[0] != after[0] and before[1] == after[1], (before, after)
+            for unit in ("store", "auto"):
+                waiting(alpha, unit)
+
         start_all()
         alpha.wait_for_unit("reader.service")
         initial = [(m, "auto") for m in members.values()]
@@ -129,9 +151,12 @@ top: {lib, ...}: {
                 machine.succeed("systemctl start --no-block auto.service")
             alpha.wait_until_succeeds(f"jq -e '.value.members | length == 2' {registry}", timeout=90)
             for machine in (alpha, beta):
+                waiting(machine, "auto")
                 machine.fail("test -d /srv/auto/data/member")
             gamma.succeed("systemctl start --no-block auto.service")
             cluster, founders = voting(initial, auth=False)
+            for machine in members.values():
+                machine.wait_until_succeeds("jq -e .joined /srv/auto/etcd-member.json", timeout=30)
             for command in ["put sample first", "user add root --new-user-password=public-test-password",
                             "user grant-role root root", "auth enable"]:
                 alpha.succeed(automatic(command, auth=False))
@@ -140,6 +165,8 @@ top: {lib, ...}: {
         with subtest("three named members form one cluster"):
             original = healthy()
             assert {m["name"] for m in original} == set(members), original
+            for machine in members.values():
+                machine.wait_until_succeeds(f"jq -e .ready {report('store')}", timeout=30)
             alpha.succeed(ctl("gamma", "put key first"))
             assert alpha.succeed(ctl("beta", "get key --print-value-only")).strip() == "first"
 
@@ -191,7 +218,7 @@ top: {lib, ...}: {
                 machine.wait_until_succeeds(f"test $(systemctl show {unit} -P ActiveState) = inactive", timeout=100)
             gamma.succeed("systemctl start --no-block extra")
             gamma.wait_until_succeeds(f"jq -e '.value.members | length == 6' {registry.replace('/auto/', '/extra/')}", timeout=60)
-            gamma.wait_until_succeeds("test $(systemctl show extra -P SubState) = start", timeout=30)
+            waiting(gamma, "extra")
             gamma.fail("test -d /srv/extra/data/member")
             gamma.succeed("systemctl stop extra")
             for machine, unit in group:

@@ -70,7 +70,9 @@ executable idr-mesh
     IDR.Mesh.PublicKey
     IDR.Mesh.Readiness
     IDR.Mesh.Rolling
+    IDR.Mesh.Rolling.Deploy
     IDR.Mesh.Rolling.Turn
+    IDR.Mesh.Rolling.Verify
     IDR.Mesh.Sharing
     IDR.Mesh.Singleton
     IDR.Mesh.Status
@@ -106,6 +108,7 @@ executable idr-mesh
     , directory
     , effectful
     , effectful-core
+    , filelock
     , filepath
     , grapesy               >=1.2
     , hinotify

@@ -44,13 +44,21 @@ top: {lib, ...}: {
                 controllers = 3;
               };
             };
-            systemd.service.wantedBy = lib.mkOverride 900 [];
+            systemd.service.wantedBy = lib.mkIf (!isolated) (lib.mkOverride 900 []);
           };
+          isolated = name == "kafka-replicas" && node == "alpha";
           # These short-lived JVMs spend most of their time starting.
           heap = "-Xms128m -Xmx512m -XX:TieredStopAtLevel=1";
         in {
           system.services.kafka = lib.recursiveUpdate broker {idr.dataDirs.default.path = "/var/lib/kafka-test";};
-          systemd.services.kafka.environment.KAFKA_HEAP_OPTS = heap;
+          system.switch.enable = lib.mkIf isolated true;
+          systemd.services.kafka = {
+            environment.KAFKA_HEAP_OPTS = heap;
+            # Hold registered controllers back before their brokers start.
+            serviceConfig.ExecStartPre = lib.mkIf (name == "kafka-replicas" && !isolated) (lib.mkAfter [
+              "${pkgs.writers.writeNu "hold-broker" "while not ('/run/form-quorum' | path exists) { sleep 1sec }"}"
+            ]);
+          };
           system.services.extra = lib.mkIf (node == "beta") (lib.recursiveUpdate broker {idr.dataDirs.default.path = "/var/lib/extra-test";});
           systemd.services.extra.environment.KAFKA_HEAP_OPTS = lib.mkIf (node == "beta") heap;
           # Every machine runs Kafka's tools, so that checks run on several at once.
@@ -115,11 +123,40 @@ top: {lib, ...}: {
           import time
           from concurrent.futures import ThreadPoolExecutor
 
+        ''
+        + lib.optionalString (name == "kafka-replicas") ''
+          def switch_while_waiting(before):
+              alpha.succeed("/run/current-system/bin/switch-to-configuration test", timeout=60)
+              alpha.succeed("test $(systemctl show kafka -P SubState) = running")
+              assert alpha.succeed("systemctl show kafka -P InvocationID") == before
+              alpha.succeed("jq -e '.ready == false' /run/idr-mesh-readiness/kafka/status.json")
+
+          with subtest("a switch succeeds while the first broker waits for registrations and then for a quorum"):
+              alpha.start()
+              alpha.wait_for_unit("idr-etcd-rbac-main.service")
+              alpha.wait_for_unit("kafka.service", timeout=120)
+              started = alpha.succeed("systemctl show kafka -P InvocationID")
+              switch_while_waiting(started)
+              alpha.fail("test -e /var/lib/kafka-test/data/meta.properties")
+              for machine in (beta, gamma):
+                  machine.start()
+              for machine in (beta, gamma):
+                  machine.succeed("systemctl start --no-block kafka.service")
+              state = inside("curl --fail --silent http://127.0.0.1:9404/metrics", "kafka")
+              alpha.wait_until_succeeds(
+                  f"{state} | grep -E '^kafka_server_raft_state.*(unattached|candidate|prospective|voted)'", timeout=120)
+              switch_while_waiting(started)
+              for machine in (beta, gamma):
+                  machine.succeed("touch /run/form-quorum")
+        ''
+        + lib.optionalString (name == "kafka-rolling") ''
           # The brokers start with the machines, as at boot, while the mesh
           # comes up.
           start_all()
           for name in ("gamma", "beta", "alpha"):
               members[name].succeed("systemctl start --no-block kafka.service")
+        ''
+        + ''
           gamma.succeed("systemctl start --no-block stranger.service")
           setup_mesh()
 
@@ -164,9 +201,9 @@ top: {lib, ...}: {
               check = f"jq -e --arg state {state} '.phase == $state' /run/idr-mesh-roll/kafka/result.json"
               machine.wait_until_succeeds(check, timeout=45)
 
-          def mesh_ready(count):
+          def mesh_ready(count, timeout=45):
               check = f"jq -e '.instances | length == {count}' /run/idr-mesh/peers/${kafkaId}.json"
-              gamma.wait_until_succeeds(inside(check, "app"), timeout=45)
+              gamma.wait_until_succeeds(inside(check, "app"), timeout=timeout)
               dns = inside("getent ahostsv6 ${kafkaId}.mesh", "app")
               gamma.wait_until_succeeds(
                   f"test $({dns} | awk '$2 == \"STREAM\" {{print $1}}' | sort -u | wc -l) -eq {count}",
@@ -185,7 +222,7 @@ top: {lib, ...}: {
           with subtest("the three brokers form one quorum and advertise their own addresses"):
               for machine in members.values():
                   machine.wait_for_unit("kafka.service")
-              mesh_ready(3)
+              mesh_ready(3, timeout=120)
               addresses = {
                   name: machine.succeed(
                       "ip -n idr-mesh-kafka -6 -j addr show dev idr-mesh scope global "
@@ -338,7 +375,7 @@ top: {lib, ...}: {
               for partition in range(4):
                   gamma.succeed(f"echo record-{partition} | " + inside(f"{stream} -P -p {partition} -X acks=all", "kafka"))
               beta.succeed("systemctl start extra.service")
-              mesh_ready(4)
+              mesh_ready(4, timeout=120)
               assert node_id(beta, "extra-test") == 4
               beta.succeed("grep -Fx process.roles=broker /run/kafka-extra/server.properties")
               gamma.succeed(f"{voters} | jq -e '[.[].id] | sort == [1,2,3]'")

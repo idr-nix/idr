@@ -188,8 +188,7 @@ top: {lib, ...}: {
     settings = machine: (service machine).idr.kafka.settings;
     unit = machine: machine.systemd.services.kafka.serviceConfig;
     properties = machine: (service machine).configData."server.properties".source;
-    prepare = machine: lib.head (lib.filter (lib.hasInfix "-idr-kafka prepare ") (unit machine).ExecStartPre);
-    parameters = machine: lib.elemAt (lib.splitString " " (prepare machine)) 2;
+    parameters = machine: lib.elemAt (mesh machine).healthChecks.kafka.exec 2;
     failed = machine: map (assertion: assertion.message) (lib.filter (assertion: !assertion.assertion) machine.assertions);
     refuses = machine: message: lib.any (lib.hasInfix message) (failed machine);
     tcp = port: {

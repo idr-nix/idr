@@ -4,7 +4,7 @@ top: {lib, ...}: {
   perSystem = {pkgs, ...}: {
     checks.valkey-automatic = pkgs.testers.runNixOSTest ({valkeyFixture, ...}: let
       id = "999999999999";
-      member = name: {
+      member = manual: name: {
         imports = [top.self.modules.service.valkey];
         idr.mesh.id = id;
         idr.mesh.peers.${id}.psk = valkeyFixture.psk;
@@ -16,15 +16,24 @@ top: {lib, ...}: {
             replicasPerShard = 1;
           };
         };
-        systemd.service.wantedBy = lib.mkOverride 900 [];
+        systemd.service.wantedBy = lib.mkIf (manual || name == "extra") (lib.mkOverride 900 []);
       };
     in {
       imports = [(lib.modules.importApply ./fixture.nix {inherit top;})];
       name = "valkey-automatic";
       nodes = lib.mkMerge [
-        (lib.genAttrs ["alpha" "beta" "gamma"] (_: {
-          system.services = lib.genAttrs ["first" "second" "extra"] member;
+        (lib.genAttrs ["alpha" "beta" "gamma"] (name: {config, ...}: {
+          system.services = lib.genAttrs ["first" "second" "extra"] (member (name != "alpha" || config.specialisation != {}));
         }))
+        {
+          alpha.specialisation = {
+            initial.configuration.system.services.first.idr.valkey.settings.timeout = 27;
+            changed.configuration.system.services = {
+              first.idr.valkey.settings.timeout = 28;
+              second.idr.valkey.settings.databases = 1;
+            };
+          };
+        }
         {inherit (valkeyFixture) gamma;}
       ];
 
@@ -32,6 +41,32 @@ top: {lib, ...}: {
         ${valkeyFixture.script}
         start_all()
         alpha.wait_for_unit("idr-etcd-rbac-main.service")
+
+        # The report is new once the unit is active.
+        def ready(unit):
+            return f"systemctl is-active {unit}.service && jq -e .ready /run/idr-mesh-readiness/{unit}/status.json"
+
+        def deploy(generation):
+            alpha.succeed(f"/run/booted-system/specialisation/{generation}/bin/switch-to-configuration test", timeout=60)
+            for unit in ("first", "second"):
+                alpha.wait_until_succeeds(f"test $(systemctl show {unit} -P SubState) = running && jq -e '.ready == false' /run/idr-mesh-readiness/{unit}/status.json", timeout=30)
+            return alpha.succeed("systemctl show first second -P InvocationID").split()
+
+        with subtest("a switch reloads one waiting member and replaces the other"):
+            before = deploy("initial")
+            assert deploy("initial") == before
+            # The replacement of a waiting member must reject incompatible
+            # local data even without the other nodes.
+            manifest = "/srv/second/data/appendonlydir/appendonly.aof.manifest"
+            alpha.succeed(f"mkdir -p /srv/second/data/appendonlydir && touch {manifest}")
+            code, output = alpha.execute("/run/booted-system/specialisation/changed/bin/switch-to-configuration test 2>&1", timeout=60)
+            assert code == 4, output
+            alpha.succeed("systemctl is-failed second.service",
+                          "journalctl -u second.service --grep 'appendonly is off but an append-only file remains'")
+            alpha.succeed(f"rm {manifest}")
+            after = deploy("changed")
+            assert after[0] == before[0] and after[1] != before[1], (before, after)
+            assert deploy("changed") == after
         # Stop the namespace to withdraw registration. Stopping only the
         # server keeps the member registered for an ordinary restart.
         for m in [alpha, beta, gamma]:
@@ -54,7 +89,7 @@ top: {lib, ...}: {
             return {row.split()[0]: row.split() for row in admin(alpha, "CLUSTER NODES", "first").splitlines()}
 
         with subtest("the initial three shards wait for all six instances"):
-            for m, unit in initial[:-1]:
+            for m, unit in initial[2:-1]:
                 start(m, unit)
             pending_file = "/var/lib/idr-mesh/shared/first/*/values/${id}/valkey-shards.json"
             def pending(_):
@@ -64,7 +99,9 @@ top: {lib, ...}: {
             alpha.fail("idr-valkey-cli first PING")
             start(*initial[-1])
             for m, unit in initial:
-                m.wait_for_unit(f"{unit}.service", timeout=120)
+                m.wait_until_succeeds(ready(unit), timeout=120)
+            assert admin(alpha, "CONFIG GET timeout", "first").splitlines()[-1] == "28"
+            assert admin(alpha, "CONFIG GET databases", "second").splitlines()[-1] == "1"
             nodes = {node(m, unit): (m, unit) for m, unit in initial}
             rows = table(6)
             owners = {i: row[8:] for i, row in rows.items() if row[8:]}
@@ -93,7 +130,7 @@ top: {lib, ...}: {
             assert admin(source, f"GET {key}", service) == "kept"
             start(beta, "extra")
             for m in [alpha, beta]:
-                m.wait_for_unit("extra.service", timeout=90)
+                m.wait_until_succeeds(ready("extra"), timeout=90)
             alpha.wait_until_succeeds(f"jq -e '(.value.layout.groups | length) == 4 and .value.rebalance == null' {pending_file}", timeout=120)
             rows = table(8)
             pair = {node(m, "extra"): m for m in [alpha, beta]}
@@ -118,7 +155,7 @@ top: {lib, ...}: {
             m.succeed(f"systemctl stop idr-mesh-netns@{unit}.service")
             m.wait_until_fails(f"test -e /run/idr-mesh-agent/registered/{unit}", timeout=60)
             m.succeed(f"rm {mesh_id}", f"systemctl start --no-block {unit}.service")
-            m.wait_until_succeeds(f"test -e {mesh_id} && systemctl is-active {unit}.service", timeout=90)
+            m.wait_until_succeeds(f"test -e {mesh_id} && {ready(unit)}", timeout=90)
             assert m.succeed(f"cat {mesh_id}") != before
             assert node(m, unit) == replica
             assert table(8)[replica][3] == rows[replica][3]

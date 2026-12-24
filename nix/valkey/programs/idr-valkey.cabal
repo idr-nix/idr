@@ -75,5 +75,7 @@ executable idr-valkey
     , process
     , ram
     , scanner
+    , systemd
     , text
     , time
+    , unix

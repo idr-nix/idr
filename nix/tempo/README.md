@@ -294,13 +294,16 @@ Import `tempo.idr.envoy.gateways.outbound.module` on the
 
 Apart from the per-tenant file, Tempo cannot reload its settings. A change of
 its settings, its package or a secret restarts it. A collector whose buffer
-becomes the largest also restarts it. A start waits until Tempo replayed its
-write-ahead log and answers `/ready`, and so does a deployment that restarts
-Tempo. Meanwhile the collectors keep what they cannot send, and send it once
+becomes the largest also restarts it. The start of a single instance waits
+until Tempo replayed its write-ahead log and answers `/ready`, and so does a
+deployment that restarts it. Meanwhile the collectors keep what they cannot send, and send it once
 Tempo is back.
 
 With replicas, a deployment restarts the replicas one at a time, with all
 their components. Each replica restarts once the previous one answers again.
+A replica that starts before the brokers of `replicas.kafka` or an object
+store on the mesh are ready waits for them. Its units are active meanwhile,
+and it takes traffic once all its components answer `/ready`.
 The backend restarts on the machine that runs it.
 
 ### Monitoring

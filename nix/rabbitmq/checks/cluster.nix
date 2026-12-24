@@ -2,9 +2,11 @@
 # the orders application on alpha publishes through the mesh. Deployments then
 # exercise the cluster's lifecycle:
 #
-# - gamma joins without a deployment on alpha or beta. The
-#   quorum queue and an existing stream gain replicas on gamma. Both use all
-#   three;
+# - streams: with beta lost, deployments finish on alpha, which waits for its
+#   quorum, and on gamma, a fresh member that waits for a serving one. Both
+#   are active and unready, and can restart or stop. Once beta returns, alpha
+#   recovers and gamma joins. The quorum queue and an existing stream gain
+#   replicas on gamma. Both use all three;
 # - rotate: a member restarts during a staggered cookie rotation;
 # - roll: a changed setting restarts the members one at a time, which rejoin
 #   with the new cookie, while no message that the broker confirmed is lost;
@@ -60,7 +62,7 @@ top: {lib, ...}: {
               settings."log.console.level" = lib.mkIf (stage >= 3) "warning";
             };
             # Start each VM on demand after etcd takes its registration.
-            systemd.service.wantedBy = lib.mkOverride 900 (lib.optional (stage >= 1) "multi-user.target");
+            systemd.service.wantedBy = lib.mkIf (stage == 0) (lib.mkOverride 900 []);
           };
 
           specialisation = lib.listToAttrs (lib.imap1 (index: name: lib.nameValuePair name {configuration.rabbitmqTest.stage = index;}) stages);
@@ -131,6 +133,20 @@ top: {lib, ...}: {
                 timeout=60,
             )
 
+        health = "/run/idr-mesh-readiness/rabbitmq/status.json"
+
+        # The broker serves and its definitions are applied.
+        def await_serving(machine, timeout=180):
+            machine.wait_until_succeeds(
+                f"jq -e .ready {health} && test $(systemctl show rabbitmq-definitions -P SubState) = exited", timeout=timeout
+            )
+
+        # Both units have started, while the broker takes no traffic.
+        def assert_waiting(machine):
+            machine.succeed("test $(systemctl show rabbitmq -P SubState) = running")
+            machine.wait_until_succeeds("test $(systemctl show rabbitmq-definitions -P SubState) = running", timeout=60)
+            machine.wait_until_succeeds(f"jq -e '.ready == false' {health}", timeout=30)
+
         # Deploy a stage to the selected machines together.
         def deploy(stage, machines=brokers):
             for machine in machines:
@@ -141,16 +157,20 @@ top: {lib, ...}: {
             for machine in machines:
                 machine.wait_until_succeeds(f"test $(systemctl show deploy-{stage}.service --property=ActiveState --value) != activating", timeout=600)
                 machine.succeed(f"systemctl is-active deploy-{stage}.service")
+            for machine in machines:
+                await_serving(machine)
 
-        start_all()
-        system = {machine: machine.succeed("readlink -f /run/current-system").strip() for machine in brokers}
+        # A machine registers when it boots. Start gamma later, so that it
+        # cannot become the founder.
+        for machine in [alpha, beta]:
+            machine.start()
+        system = {machine: machine.succeed("readlink -f /run/current-system").strip() for machine in [alpha, beta]}
         alpha.wait_for_unit("idr-etcd-rbac-main.service")
         for machine in [alpha, beta]:
             machine.succeed("systemctl start --no-block rabbitmq.service")
         alpha.succeed("systemctl start --no-block orders.service")
         for machine in [alpha, beta]:
-            machine.wait_for_unit("rabbitmq.service", timeout=300)
-            machine.wait_for_unit("rabbitmq-definitions.service", timeout=300)
+            await_serving(machine, timeout=300)
 
         with subtest("Two members form a cluster with a quorum queue"):
             names = {machine: identity(machine) for machine in [alpha, beta]}
@@ -168,15 +188,44 @@ top: {lib, ...}: {
             alpha.succeed(app("publish", amqp, "orders.stream", "before"))
             replicated(0, 2)
 
-        with subtest("A third member joins; the others keep running, and the queues replicate to it"):
-            before = {machine: pid(machine) for machine in [alpha, beta]}
-            gamma.succeed("systemctl start rabbitmq.service")
-            gamma.wait_for_unit("rabbitmq-definitions.service")
+        def deploy_waiting(machine):
+            machine.succeed(f"{system[machine]}/specialisation/streams/bin/switch-to-configuration test", timeout=120)
+            assert_waiting(machine)
+            machine.succeed("systemctl reload rabbitmq.service")
+
+        with subtest("Deployments finish while members wait for a quorum or a serving peer"):
+            alpha.succeed("systemctl stop rabbitmq.service")
+            beta.succeed("sync")
+            beta.crash()
+            deploy_waiting(alpha)
+            waiting = pid(alpha)
+            alpha.succeed("systemctl restart rabbitmq.service", timeout=180)
+            assert pid(alpha) != waiting
+            assert_waiting(alpha)
+            waiting = pid(alpha)
+            # Until its lease expires, gamma could still select beta.
+            alpha.wait_until_succeeds(
+                f"{admin} get {scope}${brokerId}/instances/ --prefix -w json | jq -e '.count == 1'", timeout=60
+            )
+            gamma.start()
+            gamma.wait_for_unit("multi-user.target", timeout=120)
+            system[gamma] = gamma.succeed("readlink -f /run/current-system").strip()
+            deploy_waiting(gamma)
+            gamma.succeed("systemctl stop rabbitmq.service", timeout=120)
+            gamma.succeed("test $(systemctl show rabbitmq -P ActiveState) = inactive")
+            gamma.succeed("systemctl start rabbitmq.service", timeout=120)
+            assert_waiting(gamma)
+
+        with subtest("The lost member returns, alpha recovers, and the fresh member joins with replicas"):
+            beta.start()
+            beta.succeed("systemctl start --no-block rabbitmq.service")
+            for machine in brokers:
+                await_serving(machine)
+            assert pid(alpha) == waiting
+            assert {machine: identity(machine) for machine in [alpha, beta]} == names
             names[gamma] = identity(gamma)
             assert len(set(names.values())) == 3
             nodes = sorted("rabbit@" + name for name in names.values())
-            for machine in [alpha, beta]:
-                assert pid(machine) == before[machine], machine.name
             for machine in brokers:
                 assert running(machine) == nodes, running(machine)
             alpha.wait_until_succeeds(
@@ -207,7 +256,7 @@ top: {lib, ...}: {
             deploy("rotate", [alpha])
             assert cookie(alpha) == original and pid(alpha) == before[alpha]
             alpha.succeed("systemctl restart rabbitmq.service")
-            alpha.wait_for_unit("rabbitmq-definitions.service")
+            await_serving(alpha)
             assert cookie(alpha) == original and len(running(alpha)) == 3
             before[alpha] = pid(alpha)
             deploy("rotate", [gamma, beta])

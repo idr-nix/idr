@@ -19,7 +19,7 @@ in
     enableSharedLibraries = false;
     enableLibraryProfiling = false;
     setupHaskellDepends = [haskellPackages.idr-agda-setup];
-    executableHaskellDepends = with haskellPackages; [aeson base bytestring containers crypton directory filepath hedis idr-common iproute ram process scanner text time];
+    executableHaskellDepends = with haskellPackages; [aeson base bytestring containers crypton directory filepath hedis idr-common iproute ram process scanner systemd text time unix];
     executableToolDepends = [(lib.getBin buildPackages.haskellPackages.Agda)];
     description = "Prepares, starts, reloads and stops the servers and Sentinels of Valkey services";
     license = lib.licenses.mit;

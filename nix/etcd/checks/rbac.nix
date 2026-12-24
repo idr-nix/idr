@@ -260,7 +260,8 @@ top: {lib, ...}: {
         alpha.succeed("ip -n physical link show idr-etcd-wg", "ip netns exec physical wg show idr-etcd-wg latest-handshakes | grep -Eq '[[:space:]][1-9][0-9]+$'")
         alpha.fail("ip link show idr-etcd-wg")
         controller = "idr-etcd-rbac-main.service"
-        alpha.wait_for_unit(controller)
+        reconciled = f"test $(systemctl show {controller} -P SubState) = exited"
+        alpha.wait_until_succeeds(reconciled)
         alpha.succeed(application + "put /application/message initial")
 
         with subtest("merge RBAC users and roles from separate modules into one controller"):
@@ -304,7 +305,7 @@ top: {lib, ...}: {
             assert alpha.succeed(application + "get /application/message --print-value-only").strip() == "initial"
             alpha.fail(application + "put /application/message denied", application + "get /status")
             alpha.fail("ip netns exec physical etcdctl --user=retired:public-test-application get /retired/key")
-            alpha.wait_for_unit(controller)
+            alpha.wait_until_succeeds(reconciled)
             old_invocation = alpha.succeed(f"systemctl show {controller} --property=InvocationID --value").strip()
             old_unit = alpha.succeed(f"systemctl show {controller} --property=FragmentPath --value").strip()
             assert old_invocation
@@ -313,7 +314,7 @@ top: {lib, ...}: {
             alpha.succeed("/run/booted-system/specialisation/password/bin/switch-to-configuration test", timeout=180)
             new_application = "ip netns exec physical etcdctl --user=application:public-test-updated "
             alpha.wait_until_succeeds(new_application + "get /application/message")
-            alpha.wait_for_unit(controller)
+            alpha.wait_until_succeeds(reconciled)
             assert alpha.succeed(new_application + "get /application/message --print-value-only").strip() == "initial"
             alpha.fail(application + "get /application/message")
             # Only the source secret changed; the RBAC controller unit is identical.
@@ -326,7 +327,7 @@ top: {lib, ...}: {
             rotated = "ip netns exec physical etcdctl --user=root:public-test-root-rotated "
             alpha.wait_until_succeeds(rotated + "user list")
             alpha.fail(admin + "user list")
-            alpha.wait_for_unit(controller)
+            alpha.wait_until_succeeds(reconciled)
             assert alpha.succeed(new_application + "get /application/message --print-value-only").strip() == "initial"
 
         with subtest("a renewed member certificate applies without restarting etcd"):

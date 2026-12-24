@@ -192,6 +192,21 @@ top: {lib, ...}: {
                   assert invocation(machine) != before[name]
                   machine.succeed("jq -e '.limits.max_global_series_per_user == 100000' /run/mimir-mimir/config.json")
                   machine.wait_until_succeeds(query("mimir", local, "count_over_time(replica_during_roll[5m])", samples), timeout=timedelta(seconds=15))
+
+          with subtest("start a replica while its peers are cut off"):
+              previous = invocation(alpha)
+              for machine in (beta, gamma):
+                  machine.block()
+              alpha.succeed("systemctl kill --signal=KILL mimir.service")
+              alpha.wait_until_succeeds(
+                  f"test $(systemctl show -P InvocationID mimir.service) != {previous} && systemctl is-active mimir.service",
+                  timeout=timedelta(seconds=60),
+              )
+              for machine in (beta, gamma):
+                  machine.unblock()
+              alpha.wait_until_succeeds(ring_members("ingester", 3), timeout=timedelta(seconds=60))
+              alpha.succeed(push("mimir", local, "replica_after_cut", 7))
+              gamma.wait_until_succeeds(query("mimir", local, "replica_after_cut", 7), timeout=timedelta(seconds=15))
         '';
     });
   };

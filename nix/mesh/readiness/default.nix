@@ -17,7 +17,7 @@ in
     enableSharedExecutables = false;
     enableSharedLibraries = false;
     enableLibraryProfiling = false;
-    executableHaskellDepends = with haskellPackages; [aeson async base bytestring containers directory filepath idr-common process stm text unix];
+    executableHaskellDepends = with haskellPackages; [aeson async base bytestring containers directory filepath idr-common process stm systemd text unix];
     description = "Runs the mesh readiness checks in the application's service environment";
     license = lib.licenses.mit;
     platforms = lib.platforms.linux;

@@ -107,7 +107,8 @@ top: {lib, ...}: {
         # Every preferred primary has its shard, with its replica.
         def placed():
             for machine, shard in instances(primary=True):
-                assert role(machine, shard) == "master", f"cache-{shard} on {machine.name} is no primary."
+                # A member in sync is ready before it takes its role back.
+                retry(lambda _: role(machine, shard) == "master", timeout_seconds=60)
                 # A connection to a crashed VM can outlive the replica's
                 # return on its new mesh address.
                 retry(lambda _: field(machine, shard, "INFO replication", "connected_slaves") == "1", timeout_seconds=90)
@@ -137,10 +138,12 @@ top: {lib, ...}: {
         alpha.wait_for_unit("idr-etcd-rbac-main.service")
 
         with subtest("a partial mesh cannot form the cluster"):
-            alpha.wait_until_succeeds("journalctl -u cache-a.service --grep 'Waiting for all declared members'", timeout=120)
+            alpha.wait_until_succeeds("journalctl -u cache-a-join.service --grep 'Waiting for all declared members'", timeout=120)
             alpha.wait_until_succeeds(in_app(alpha, "jq -e '.members | length == 3' /run/idr-mesh/peers/${dbId}.json", "cache-a"), timeout=90)
             alpha.sleep(5)
             assert field(alpha, "a", "CLUSTER INFO", "cluster_slots_assigned") == "0"
+            alpha.succeed("test $(systemctl show cache-a -P SubState) = running",
+                          "jq -e '.ready == false' /run/idr-mesh-readiness/cache-a/status.json")
             gamma.start()
 
         with subtest("six fresh members form three shards"):
@@ -160,7 +163,7 @@ top: {lib, ...}: {
             beta.sleep(5)
             alpha.succeed("systemctl restart cache-a.service")
             wait_ready(alpha, "a")
-            alpha.succeed("journalctl -u cache-a.service --grep 'Taking the shard.s primary role back'")
+            alpha.wait_until_succeeds("journalctl -u cache-a-join.service --grep 'Taking the shard.s primary role back'", timeout=60)
             placed()
             kept("handover:", written("handover:"))
 

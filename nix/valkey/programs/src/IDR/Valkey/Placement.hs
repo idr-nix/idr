@@ -3,11 +3,11 @@
 
 -- Root proposes placements. Only the value committed by the mesh determines
 -- which shard a server announces and whether it may take slots.
-module IDR.Valkey.Placement (place, resolve, expansion, identity) where
+module IDR.Valkey.Placement (place, awaitPlacement, resolve, expansion, identity) where
 
 import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
-import Control.Monad (unless, when)
+import Control.Monad (forM_, unless, void, when)
 import Crypto.Hash (SHA256 (..), hashWith)
 import Data.Aeson
 import Data.Aeson.Types (parseEither)
@@ -15,7 +15,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.List (delete, find, findIndex, groupBy, nub, nubBy, sortOn, transpose, (\\))
 import Data.Map.Strict qualified as M
-import Data.Maybe (catMaybes, listToMaybe)
+import Data.Maybe (catMaybes, isJust, listToMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -28,6 +28,7 @@ import IDR.Valkey.Declaration
 import IDR.Valkey.Discovery (peerFields)
 import System.Directory (doesFileExist)
 import System.FilePath (takeBaseName, takeFileName, (</>))
+import System.Systemd.Daemon (notifyReady)
 
 -- Persistent mesh name and a machine identifier scoped to this service.
 type Member = (Text, Text)
@@ -87,18 +88,52 @@ expansion automatic = do
   (saved, l, pending) <- BS.readFile automatic.file >>= layout automatic
   pure ((\first -> (saved.revision, first, map (map fst) l.groups)) <$> pending)
 
+memberAt :: Declaration -> FilePath -> IO Member
+memberAt d host = do
+  name <- identity (host </> "instance.json")
+  machine <- BS.readFile "/etc/machine-id"
+  pure (name, T.pack (show (hashWith SHA256 (TE.encodeUtf8 (T.pack d.peers) <> machine))))
+
+hasNode :: Declaration -> IO Bool
+hasNode d = doesFileExist (d.paths.state </> "nodes.conf")
+
+-- Whether the committed layout, if any, places this member on this machine.
+assigned :: Member -> Bool -> Maybe Layout -> IO Bool
+assigned member@(name, _) existing committed =
+  case committed >>= find (any ((== name) . fst)) . (.groups) of
+    Just group
+      | member `elem` group -> pure True
+      | any (sameMachine member) group -> fail "Another member of this Valkey shard runs on this machine"
+    Nothing
+      | existing && isJust committed -> fail "No placement for this Valkey node. Restore its mesh name with its data."
+    _ -> pure False
+
+-- Runs as the server's user, which only reads the committed layout.
+awaitPlacement :: Declaration -> IO ()
+awaitPlacement d = forM_ d.automatic $ \automatic -> do
+  member <- memberAt d "/run/idr-mesh/host"
+  existing <- hasNode d
+  let loop :: Int -> IO ()
+      loop n = do
+        committed <- readOptionalFile automatic.file >>= traverse (layout automatic)
+        done <- assigned member existing ((\(_, l, _) -> l) <$> committed)
+        unless done $ do
+          when (n == 0) (void notifyReady)
+          when (n `mod` 30 == 0) (logLine "Waiting for a Valkey shard assignment")
+          threadDelay 1000000
+          loop (n + 1)
+  loop 0
+
 -- Pending names never occupy a place until their shard forms. A member
 -- that went away while waiting can still take part when it comes back.
 place :: FilePath -> Declaration -> IO ()
 place directory d = do
   automatic <- maybe (fail "No automatic placement") pure d.automatic
-  name <- identity (directory </> "host/instance.json")
-  machine <- BS.readFile "/etc/machine-id"
-  let member = (name, T.pack (show (hashWith SHA256 (TE.encodeUtf8 (T.pack d.peers) <> machine))))
-      file = takeFileName automatic.file
+  member@(name, _) <- memberAt d (directory </> "host")
+  let file = takeFileName automatic.file
       stored = directory </> "values" </> takeBaseName d.peers </> file
   stage <- private "/var/lib/idr-mesh/drafts"
-  existing <- doesFileExist (d.paths.state </> "nodes.conf")
+  existing <- hasNode d
   let loop = do
         (revision, l, pendingExpansion) <-
           readOptionalFile stored >>= \case
@@ -111,26 +146,22 @@ place directory d = do
                   first = if added && automatic.rebalance == Just True then Just (length l.groups + 1) else Nothing
                   value = object (["version" .= (1 :: Int), "layout" .= next] ++ ["rebalance" .= i | Just i <- [pendingExpansion <|> first]])
               handOff stage 0o644 (directory </> "proposals" </> file) (BL.toStrict (encode (Proposal revision value)))
-            again = threadDelay 1000000 >> loop
             replace m = if fst m == name then member else m
-        case find (any ((== name) . fst)) l.groups of
-          Just group
-            | member `elem` group -> pure ()
-            | any (sameMachine member) group -> fail "Another member of this Valkey shard runs on this machine"
-            | otherwise -> propose l {groups = map (map replace) l.groups} >> again
-          Nothing | existing && revision == Nothing -> again
-          Nothing | existing -> fail "No placement for this Valkey node. Restore its mesh name with its data."
-          Nothing -> do
-            peers <- catMaybes <$> peerFields (directory </> "peers" </> takeFileName d.peers) (.:? "name")
-            let pending = if any ((== name) . fst) l.pending then map replace l.pending else l.pending ++ [member]
-                present = filter (\m -> fst m == name || fst m `elem` peers) pending
-            case batch l {pending = present} of
-              Nothing -> when (pending /= l.pending) $ propose l {pending}
-              Just added -> propose (Layout l.width (l.groups ++ added) (pending \\ concat added))
-            again
+        done <- assigned member existing (l <$ revision)
+        unless done $ do
+          if any ((== name) . fst) (concat l.groups)
+            then propose l {groups = map (map replace) l.groups}
+            else unless existing $ do
+              peers <- catMaybes <$> peerFields (directory </> "peers" </> takeFileName d.peers) (.:? "name")
+              let pending = if any ((== name) . fst) l.pending then map replace l.pending else l.pending ++ [member]
+                  present = filter (\m -> fst m == name || fst m `elem` peers) pending
+              case batch l {pending = present} of
+                Nothing -> when (pending /= l.pending) $ propose l {pending}
+                Just added -> propose (Layout l.width (l.groups ++ added) (pending \\ concat added))
+          threadDelay 1000000
+          loop
   let registered = doesFileExist ("/run/idr-mesh-agent/registered" </> T.unpack d.unit) >>= \ok -> unless ok (threadDelay 1000000 >> registered)
   registered
-  logLine "Looking up the Valkey shard for this instance"
   loop
 
 resolve :: Declaration -> IO Declaration

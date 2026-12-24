@@ -52,6 +52,8 @@ top: {lib, ...}: {
       ];
       name = "pyroscope-replicas";
       nodes = lib.genAttrs ["alpha" "beta" "gamma"] (name: {
+        # A registered namespace alone makes a replica a candidate voter.
+        systemd.services."idr-mesh-netns@extra" = lib.mkIf (name == "beta") {wantedBy = lib.mkForce [];};
         system.services =
           {
             pyroscope = replica;
@@ -144,6 +146,21 @@ top: {lib, ...}: {
           def invocation(machine):
               return machine.succeed("systemctl show -P InvocationID pyroscope.service").strip()
 
+          # Pyroscope runs, and the mesh sends it no traffic.
+          waiting = (
+              "test $(systemctl show pyroscope -P SubState) = running && "
+              "jq -e '.ready == false' /run/idr-mesh-readiness/pyroscope/status.json"
+          )
+
+          with subtest("The first replica is active while it waits for voters"):
+              alpha.start()
+              alpha.wait_for_unit("multi-user.target", timeout=120)
+              alpha.wait_until_succeeds(waiting, timeout=60)
+              first = invocation(alpha)
+              alpha.succeed("/run/current-system/bin/switch-to-configuration test", timeout=60)
+              alpha.succeed(waiting)
+              assert invocation(alpha) == first
+
           setup_mesh()
           wait_serving(3)
           for machine in members.values():
@@ -199,6 +216,8 @@ top: {lib, ...}: {
               query(endpoints[reader], "expanded")
 
               # Keep the metastore and identity, lose only the address.
+              elected.succeed("systemctl stop idr-mesh-netns@pyroscope.service")
+              elected.wait_until_fails("test -e /run/idr-mesh-agent/registered/pyroscope", timeout=30)
               elected.succeed("rm /var/lib/idr-mesh-agent/pyroscope/instance-id")
               elected.succeed("systemctl start pyroscope.service")
               wait_serving(4)
@@ -209,7 +228,8 @@ top: {lib, ...}: {
               alpha.wait_until_succeeds(metrics(alpha, "pyroscope_memberlist_client_cluster_members_count 4"), timeout=30)
               members[reader].succeed(inside(f"${nc} -6 -z -w 2 {moved} 9099", "pyroscope"))
               query(endpoints[leader_name], "with-quorum")
-              beta.succeed("systemctl stop extra.service")
+              beta.succeed("systemctl stop extra.service idr-mesh-netns@extra.service")
+              beta.wait_until_fails("test -e /run/idr-mesh-agent/registered/extra", timeout=30)
               wait_serving(3)
               assert addresses_serving() == set(addresses.values())
               query(endpoints[leader_name], "expanded")
@@ -232,11 +252,11 @@ top: {lib, ...}: {
                       for machine in members.values()
                   ]
                   assert all(state in ("inactive", "activating", "active") for state in states), states
-                  if all(state == "active" for state in states):
-                      break
                   serving = addresses_serving()
                   assert len(serving) >= 2, serving
                   drained.update(set(addresses.values()) - serving)
+                  if all(state == "active" for state in states):
+                      break
                   label = f"rollout-{samples}"
                   push(service_url, label)
                   query(service_url, label)
@@ -250,6 +270,22 @@ top: {lib, ...}: {
                   assert invocation(machine) != original[name]
                   machine.succeed("idr-mesh status | jq -e '.workloads.pyroscope.rollout.current'")
                   query(endpoints[name], "before-stop")
+
+          with subtest("A voter cut off from its quorum stays active and recovers"):
+              for machine in (beta, gamma):
+                  machine.block()
+              killed = invocation(alpha)
+              alpha.succeed("systemctl kill --signal=KILL pyroscope.service")
+              alpha.wait_until_succeeds(
+                  f"test $(systemctl show pyroscope -P InvocationID) != {killed} && {waiting}",
+                  timeout=60,
+              )
+              restarted = invocation(alpha)
+              for machine in (beta, gamma):
+                  machine.unblock()
+              wait_serving(3)
+              assert invocation(alpha) == restarted
+              query(endpoints["alpha"], "before-stop")
         '';
     });
   };

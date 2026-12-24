@@ -5,7 +5,7 @@ module Main (main) where
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently_, mapConcurrently_, race, race_)
-import Control.Concurrent.STM
+import Control.Concurrent.STM hiding (check)
 import Control.Exception (bracket, finally, mask, onException)
 import Control.Monad (forM_, forever, unless, void, when)
 import Data.Aeson (FromJSON (..), withObject, (.:))
@@ -25,7 +25,7 @@ import IDR.Common.Process (limitDescriptors)
 import IDR.Common.Readiness qualified as Report
 import IDR.Common.State (readJson)
 import System.Directory (createDirectory, createDirectoryIfMissing, doesFileExist, makeAbsolute, removePathForcibly)
-import System.Environment (getArgs, getEnv, getExecutablePath, lookupEnv, setEnv, unsetEnv)
+import System.Environment (getArgs, getEnv, getEnvironment, getExecutablePath, lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (ExitSuccess), die)
 import System.FilePath (takeDirectory)
 import System.IO.Error (catchIOError, isDoesNotExistError)
@@ -35,6 +35,7 @@ import System.Posix.Process (executeFile, getProcessID)
 import System.Posix.Signals (sigKILL, signalProcessGroup)
 import System.Posix.Types (Fd (..))
 import System.Process (CreateProcess (..), StdStream (NoStream), createProcess, getPid, proc, waitForProcess)
+import System.Systemd.Daemon (notifyReady)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
 
@@ -42,8 +43,21 @@ foreign import ccall safe "idr_readiness_start" startMonitor :: CString -> CStri
 
 foreign import ccall unsafe "pidfd_open" pidfdOpen :: CInt -> CUInt -> IO CInt
 
+type Command = (String, [String])
+
+data Settings = Settings (Maybe Command) (Map Text Check)
+
+instance FromJSON Settings where
+  parseJSON = withObject "probe settings" $ \o -> do
+    startup <- o .: "startupCheck" >>= traverse executable
+    Settings startup <$> o .: "checks"
+
+executable :: (MonadFail m) => [String] -> m Command
+executable (p : args) | not (null p) = pure (p, args)
+executable _ = fail "A readiness check needs an executable"
+
 data Check = Check
-  { command :: (String, [String]),
+  { command :: Command,
     intervalSeconds :: Int,
     timeoutSeconds :: Int,
     successThreshold :: Int,
@@ -53,10 +67,7 @@ data Check = Check
 
 instance FromJSON Check where
   parseJSON = withObject "health check" $ \o -> do
-    argv <- o .: "exec"
-    cmd <- case argv of
-      p : args | not (null p) -> pure (p, args)
-      _ -> fail "A readiness check needs an executable"
+    cmd <- o .: "exec" >>= executable
     let positive key = do
           n <- o .: key
           unless (n >= 1) (fail "Readiness interval or threshold must be positive")
@@ -88,10 +99,11 @@ invocationId = do
   unless (T.length value == 32 && T.all hex value) (fail "Invalid systemd invocation ID")
   pure value
 
-runCheck :: Check -> IO Bool
-runCheck check = do
-  let (program, arguments) = command check
-      spec = (proc program arguments) {std_in = NoStream, close_fds = True, create_group = True}
+type Run = Int -> Command -> IO Bool
+
+runCheck :: [(String, String)] -> Run
+runCheck environment seconds (program, arguments) = do
+  let spec = (proc program arguments) {env = Just environment, std_in = NoStream, close_fds = True, create_group = True}
   outcome <- trySync $ mask $ \restore -> do
     (_, _, _, child) <- createProcess spec
     group <- getPid child >>= maybe (fail "Missing probe PID") pure
@@ -101,17 +113,17 @@ runCheck check = do
     -- stop helpers it left in its process group before releasing the group
     -- leader's PID. A timeout or cancellation cleans up the same way.
     result <-
-      (bracket open closeFd (\fd -> restore (timeout (micros (timeoutSeconds check)) (threadWaitRead fd))) `finally` stop)
+      (bracket open closeFd (\fd -> restore (timeout (micros seconds) (threadWaitRead fd))) `finally` stop)
         `onException` void (waitForProcess child)
     status <- waitForProcess child
     pure (result == Just () && status == ExitSuccess)
   pure (either (const False) id outcome)
 
-probe :: TVar (Map Text Sample) -> (Text, Check) -> IO ()
-probe samples (name, check) = go Unknown 0 0 0
+probe :: Run -> TVar (Map Text Sample) -> (Text, Check) -> IO ()
+probe run samples (name, check) = go Unknown 0 0 0
   where
     go previous passed failed expiry = do
-      good <- runCheck check
+      good <- run (timeoutSeconds check) (command check)
       now <- Report.bootSeconds
       let fresh = now < expiry
           successes = if good then min (successThreshold check) (1 + if fresh then passed else 0) else 0
@@ -130,9 +142,6 @@ probe samples (name, check) = go Unknown 0 0 0
 -- The monitor has the report as descriptor 5; see cbits/launch.c.
 monitor :: FilePath -> IO ()
 monitor config = do
-  -- Do not pass service-manager sockets or watchdog notifications to probes.
-  -- They can use the service's own credentials and environment.
-  mapM_ unsetEnv ["NOTIFY_SOCKET", "WATCHDOG_PID", "WATCHDOG_USEC", "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"]
   limitDescriptors
   threadWaitRead 4
   closeFd 4
@@ -142,12 +151,20 @@ monitor config = do
 -- In a network-only workload the probes are the foreground program.
 watch :: IO Bool -> FilePath -> Fd -> IO ()
 watch networkReady config report = do
-  checks <- readJson config
+  Settings startup checks <- readJson config
+  -- The monitor may notify systemd. Its probe children must not inherit
+  -- the service manager's sockets or its watchdog.
+  let private = ["NOTIFY_SOCKET", "WATCHDOG_PID", "WATCHDOG_USEC", "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"]
+  environment <- filter ((`notElem` private) . fst) <$> getEnvironment
   invocation <- invocationId
   -- Read once: a credential that systemd refreshes is not what this runs.
   definition <- maybe (pure Nothing) Report.rolloutDefinition =<< lookupEnv "CREDENTIALS_DIRECTORY"
   samples <- newTVarIO Map.empty
-  let publish = forever $ do
+  let run = runCheck environment
+      start check = do
+        ok <- run 30 check
+        if ok then void notifyReady else threadDelay 1000000 >> start check
+      publish = forever $ do
         now <- Report.bootSeconds
         connected <- networkReady
         observed <- readTVarIO samples
@@ -156,7 +173,8 @@ watch networkReady config report = do
             report' = Report.Readiness invocation (now + Report.freshSeconds) ready (Map.map label results) definition
         Report.writeReport report report'
         threadDelay 1000000
-  concurrently_ publish (mapConcurrently_ (probe samples) (Map.toList checks))
+  concurrently_ (mapM_ start startup) $
+    concurrently_ publish (mapConcurrently_ (probe run samples) (Map.toList checks))
 
 -- The name of the report's descriptor, which OpenFile= gives.
 reportName :: Text

@@ -86,7 +86,7 @@ top: {lib, ...}: {
             assert "cleanly stopped primary" in replica.fail(f"idr-postgresql orders upgrade {system} 2>&1")
             primary.succeed(f"idr-postgresql orders upgrade {system}")
             primary.succeed(f"{system}/bin/switch-to-configuration test")
-            retry(lambda _: patroni(primary, "/patroni").get("role") == "primary", 120)
+            retry(lambda _: leads(primary), 120)
             if patroni(primary, "/patroni").get("pending_restart"):
                 primary.succeed("idr-postgresql orders patronictl restart 666666666666 --pending --force")
             assert query(primary, "SELECT count(*) FROM entries", database="shop") == "1000"

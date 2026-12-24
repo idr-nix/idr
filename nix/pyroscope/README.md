@@ -184,9 +184,9 @@ than one hour old by default, including those from a machine whose clock is
 behind. Collectors retry writes in memory and drop them when retries run out.
 
 Changes to settings, package or secrets restart the replicas
-[one at a time](../mesh/README.md#health-checks-and-rolling-restarts). A
-deployment waits for Pyroscope to answer `/ready` on each instance.
-Per-tenant limits in `runtime_config.file` are reread every ten
+[one at a time](../mesh/README.md#health-checks-and-rolling-restarts). While
+too few voters are up for a quorum, a replica is active and waits for them.
+It takes traffic once it answers `/ready`. Per-tenant limits in `runtime_config.file` are reread every ten
 seconds and can be changed without restarting.
 
 Pyroscope's [telemetry](../telemetry/README.md) comes from its admin port,

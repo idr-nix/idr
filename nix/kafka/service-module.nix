@@ -108,7 +108,11 @@ top: {
     }
     else null;
   ip = lib.getExe' pkgs.iproute2 "ip";
-  broker = toString (pkgs.writers.writeNu "idr-kafka" (builtins.readFile ./broker.nu));
+  broker = toString (pkgs.writers.writeNu "idr-kafka" (builtins.readFile ../mesh/own-address.nu + builtins.readFile ./broker.nu));
+  kcat = lib.getExe (pkgs.kcat.override {
+    avro-c = null;
+    libserdes = null;
+  });
   parameters = pkgs.writeText "${instance}.json" (builtins.toJSON {
     inherit bootstrap configFile initialize ip nodeId state rebalance;
     controllers =
@@ -126,6 +130,7 @@ top: {
       then "${mesh.id}.mesh:${toString cfg.controllerPort}"
       else null;
     storage = lib.getExe' cfg.package "kafka-storage.sh";
+    notify = lib.getExe' systemdPackage "systemd-notify";
   });
   # The formatter parses and checks Kafka's configuration without starting
   # a broker. A provider may need credentials or other runtime inputs.
@@ -490,17 +495,22 @@ in {
         then 2
         else 1;
     in
-      lib.mapAttrs (_: mkDefault) {
-        "default.replication.factor" = replicas;
-        "min.insync.replicas" = minIsr;
-        "offsets.topic.replication.factor" = replicas;
-        "transaction.state.log.replication.factor" = replicas;
-        "transaction.state.log.min.isr" = minIsr;
-        "share.coordinator.state.topic.replication.factor" = replicas;
-        "share.coordinator.state.topic.min.isr" = minIsr;
-        "controlled.shutdown.enable" = true;
-        "authorizer.class.name" = "org.apache.kafka.metadata.authorizer.StandardAuthorizer";
-      }
+      lib.mapAttrs (_: mkDefault) (lib.optionalAttrs cfg.replicas.enable {
+          # By default a broker exits after a minute without a quorum, and a
+          # deployment would take that for a failure.
+          "initial.broker.registration.timeout.ms" = 600000;
+        }
+        // {
+          "default.replication.factor" = replicas;
+          "min.insync.replicas" = minIsr;
+          "offsets.topic.replication.factor" = replicas;
+          "transaction.state.log.replication.factor" = replicas;
+          "transaction.state.log.min.isr" = minIsr;
+          "share.coordinator.state.topic.replication.factor" = replicas;
+          "share.coordinator.state.topic.min.isr" = minIsr;
+          "controlled.shutdown.enable" = true;
+          "authorizer.class.name" = "org.apache.kafka.metadata.authorizer.StandardAuthorizer";
+        })
       // {"super.users" = [ownPrincipal];};
 
     idr.secrets-used = secrets;
@@ -538,17 +548,10 @@ in {
           };
         };
       healthChecks.kafka = {
-        exec = [
-          broker
-          "ready"
-          parameters
-          (lib.getExe (pkgs.kcat.override {
-            avro-c = null;
-            libserdes = null;
-          }))
-        ];
+        exec = [broker "ready" parameters kcat];
         timeoutSeconds = 4;
       };
+      startupCheck = lib.mkIf cfg.replicas.enable [broker "started" "${parameters}" kcat];
       rolling.enable = mkDefault cfg.replicas.enable;
     };
     idr.telemetry.labels.kafka_cluster = cfg.clusterId;
@@ -566,10 +569,14 @@ in {
     idr.telemetry.alerts."idr-${instance}".rules = lib.mapAttrsRecursive (_: mkDefault) alerts;
 
     configData."server.properties".source = verified;
-    process.argv = [broker "start" (lib.getExe' cfg.package "kafka-server-start.sh") configFile runtime agent logging];
+    process.argv = [broker "start" parameters verified (lib.getExe' cfg.package "kafka-server-start.sh") runtime agent logging];
     systemd.service.serviceConfig = {
-      Type = "exec";
-      # The preparation command reads the mesh address with iproute2.
+      Type =
+        if cfg.replicas.enable
+        then "notify"
+        else "exec";
+      NotifyAccess = lib.mkIf cfg.replicas.enable "all";
+      # The preparation reads the mesh address with iproute2.
       RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK"];
       MemoryDenyWriteExecute = false;
       ExecStartPre =
@@ -577,7 +584,7 @@ in {
           "${broker} reserve ${parameters}"
           "+${broker} propose ${parameters}"
         ]
-        ++ ["${broker} prepare ${parameters} ${verified}"];
+        ++ lib.optional (!automatic) "${broker} prepare ${parameters} ${verified}";
       LoadCredential = map (secret: "${credentialName secret}:${toString secret.path}") secrets;
       StateDirectory = instance;
       StateDirectoryMode = "0700";

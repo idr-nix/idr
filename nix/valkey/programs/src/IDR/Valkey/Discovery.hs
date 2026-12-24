@@ -29,12 +29,14 @@ import Data.List (nub, sortOn)
 import Data.Maybe (catMaybes, mapMaybe)
 import Data.Ord (Down (..))
 import IDR.Common.File (readOptionalFile)
+import IDR.Common.Log (logLine)
 import IDR.Common.State qualified as State
 import IDR.Valkey.Declaration
 import IDR.Valkey.Kernel.Types qualified as K
 import IDR.Valkey.Resp
 import Numeric (readHex)
 import System.Directory (doesFileExist)
+import System.Exit (ExitCode (ExitFailure), exitWith)
 import System.FilePath (takeBaseName, (</>))
 import Text.Read (readMaybe)
 
@@ -152,7 +154,9 @@ dataFound d = do
   rdb <- doesFileExist (d.paths.state </> d.persistence.dbfilename)
   aof <- doesFileExist (d.paths.state </> d.persistence.appenddirname </> (d.persistence.appendfilename <> ".manifest"))
   case (d.persistence.appendonly, rdb, aof) of
-    (True, True, False) -> fail "appendonly would ignore the existing snapshot; convert the data before switching"
-    (False, _, True) -> fail "appendonly is off but an append-only file remains; migrate it before switching"
+    (True, True, False) -> incompatible "appendonly would ignore the existing snapshot. Convert the data before switching."
+    (False, _, True) -> incompatible "appendonly is off but an append-only file remains. Migrate it before switching."
     (_, False, False) -> pure K.Empty
     _ -> pure K.Present
+  where
+    incompatible reason = logLine reason >> exitWith (ExitFailure 78)

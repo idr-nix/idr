@@ -129,6 +129,18 @@ in
   assert map (entry: entry.port) (single {idr.rabbitmq.plugins = ["rabbitmq_stream"];}).system.services.rabbitmq.idr.mesh.peers.${ordersId}.activeInbound == [5552 5672];
   assert !((single {}).system.services.rabbitmq.idr.mesh.peers ? ${brokerId});
   assert service.idr.mesh.healthChecks.amqp.tcp.port == 5672;
+  # A cluster's member without AMQP still has a check that gates its traffic.
+  assert let
+    quiet = machine "rabbitmq-2" {
+      rabbitmq = broker {
+        idr.rabbitmq.settings = {
+          "listeners.tcp" = "none";
+          "listeners.ssl.default" = lib.mkForce null;
+        };
+      };
+    };
+  in
+    lib.mapAttrs (_: check: check.required) quiet.system.services.rabbitmq.idr.mesh.healthChecks == {broker = true;};
   # One broker role, independent of the machine's host name.
   assert unitText second "rabbitmq" == unitText one "rabbitmq";
   assert unitText second "rabbitmq-definitions" == unitText one "rabbitmq-definitions";

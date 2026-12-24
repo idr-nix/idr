@@ -4,6 +4,7 @@
   rootFiltered,
   pkg,
   entries,
+  connected,
   hardening,
 }: {
   config,
@@ -69,6 +70,15 @@
     TimeoutStartSec = cfg.activationTimeoutSeconds + 5;
   };
 in {
+  options.idr.network.publishedUnits = lib.mkOption {
+    type = lib.types.listOf lib.types.str;
+    internal = true;
+    readOnly = true;
+    default = lib.attrNames (lib.filterAttrs (_: entry:
+      lib.any (link: link.publish != []) (lib.attrValues (connected.${entry.net.namespace} or {})))
+    entries);
+    description = "Units sharing a network namespace that receives published traffic.";
+  };
   config = lib.mkMerge [
     (lib.mkIf cfg.enable {
       assertions = [

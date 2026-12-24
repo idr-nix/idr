@@ -68,6 +68,13 @@ top: {lib, ...}: {
         import urllib.parse
         from concurrent.futures import ThreadPoolExecutor
 
+        with subtest("Both local members start before their peers"):
+            gamma.start()
+            gamma.wait_for_unit("multi-user.target", timeout=90)
+            gamma.succeed("/run/current-system/bin/switch-to-configuration test", timeout=60)
+            for unit, port in (("idr-etcd-main@gamma", 2379), ("second", 2381)):
+                gamma.succeed(f"test $(systemctl show {unit} -P SubState) = running")
+                gamma.fail(f"ETCDCTL_ENDPOINTS=https://etcd-gamma.example.test:{port} etcdctl endpoint health")
         start_all()
         members = {"alpha": alpha, "beta": beta, "gamma": gamma}
         test_client = "ETCDCTL_ENDPOINTS=https://etcd-alpha.example.test:2381 etcdctl "
@@ -163,7 +170,7 @@ top: {lib, ...}: {
             alpha.fail("mountpoint /var/lib/private/second")
             alpha.succeed("systemctl start second.service")
             alpha.succeed("mountpoint /p1/etcd-test-alpha", "test /p1/etcd-test-alpha/store/data/member -ef /var/lib/private/second/member")
-            assert alpha.succeed(test_client + "get /application/persistent --print-value-only").strip() == "second-cluster"
+            assert alpha.wait_until_succeeds(test_client + "get /application/persistent --print-value-only").strip() == "second-cluster"
 
         with subtest("automatically compact old revisions while retaining current values"):
             original = json.loads(alpha.succeed("etcdctl put /application/compaction old --write-out=json"))

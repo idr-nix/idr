@@ -329,6 +329,7 @@ in {
         inherit (c) port;
         path = "/api/settings/";
       };
+      idr.mesh.startupCheck = lib.mkIf config.idr.mesh.rolling.enable [(lib.getExe pkgs.curl) "-q" "--globoff" "--noproxy" "*" "--silent" "--fail" "--output" "/dev/null" "http://[::1]:${toString c.port}/api/settings/"];
       idr.telemetry.metrics.glitchtip = lib.mkIf (lib.elem (s.ENABLE_OBSERVABILITY_API or false) [true 1 "true" "True"]) {
         format = "prometheus";
         tcp = {
@@ -359,10 +360,12 @@ in {
       process.argv = ["${home}/bin/start.sh"];
       systemd.service = {
         inherit environment;
-        path = [python python.pkgs.granian pkgs.coreutils];
+        path = [python python.pkgs.granian pkgs.coreutils systemdPackage];
         serviceConfig =
           common
           // {
+            Type = lib.mkIf config.idr.mesh.rolling.enable "notify";
+            NotifyAccess = lib.mkIf config.idr.mesh.rolling.enable "all";
             StateDirectory = instance;
             LoadCredential = mainCreds;
             KillMode = "mixed";

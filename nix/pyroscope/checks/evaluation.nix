@@ -248,7 +248,9 @@ top: {lib, ...}: {
       assert failed replica == [];
       assert replicaSettings.target == "all";
       assert replicaMesh.shared == ["pyroscope-voters"];
-      assert lib.any (lib.hasInfix " propose ") (serviceConfig replica).ExecStartPre;
+      assert lib.hasInfix " propose " (toString replica.systemd.services.pyroscope-voters.serviceConfig.ExecStart);
+      # Only the worker runs as root.
+      assert (serviceConfig replica).DynamicUser && !(replica.systemd.services.pyroscope-voters.serviceConfig.DynamicUser or false);
       assert let
         manual = withReplicas {
           idr.pyroscope.settings.metastore = {
@@ -257,7 +259,7 @@ top: {lib, ...}: {
           };
         };
       in
-        (service manual).idr.mesh.shared == [] && !(lib.any (lib.hasInfix " propose ") (serviceConfig manual).ExecStartPre);
+        (service manual).idr.mesh.shared == [] && !(manual.systemd.services ? pyroscope-voters);
       assert replicaSettings.server
       == {
         http_listen_port = 4040;
@@ -314,6 +316,7 @@ top: {lib, ...}: {
       assert replicaMesh.rolling.enable && !((service single).idr.mesh.rolling.enable);
       assert lib.elem "idr-mesh-drain@pyroscope.service" replica.systemd.services.pyroscope.wants;
       assert replicaMesh.healthChecks == (service single).idr.mesh.healthChecks;
+      assert (serviceConfig replica).Type == "notify" && (serviceConfig replica).NotifyAccess == "all" && replicaMesh.startupCheck != [];
       assert let
         movedReplica = withReplicas {
           idr.pyroscope.settings = {

@@ -7,7 +7,12 @@ top: {
   cfg = config.idr.mesh;
   pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
   run = lib.getExe (pkgs.callPackage ./. {});
-  settings = import ./settings.nix {inherit lib pkgs;} cfg.healthChecks;
+  settings =
+    import ./settings.nix {
+      inherit lib pkgs;
+      inherit (cfg) startupCheck;
+    }
+    cfg.healthChecks;
   report = name: "/run/idr-mesh-readiness/${name}/status.json";
   wrap = name: original: let
     parts = builtins.match "[[:space:]]*([-:!+]*)(.*)" (toString original);
@@ -43,9 +48,11 @@ in {
           ExecStartPre = lib.mkBefore ["+${run} prepare ${report name}"];
           OpenFile = ["${report name}:idr-mesh-readiness"];
         }
-        # Not simple: its start would run the readiness ExecStartPost of
-        # rolling restarts while the program still sets up its credentials.
-        (lib.mkIf cfg.rolling.enable {
+        (lib.mkIf (cfg.startupCheck != null) {
+          Type = "notify";
+          NotifyAccess = "all";
+        })
+        (lib.mkIf (cfg.rolling.enable && cfg.startupCheck == null) {
           Type = lib.mkOverride 999 (
             if config.notificationProtocol.systemd
             then "notify"

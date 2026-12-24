@@ -629,7 +629,7 @@ in {
         rolling = {
           enable = lib.mkDefault true;
           drainSeconds = lib.mkDefault 0;
-          wait = lib.mkDefault (!builder);
+          wait = lib.mkIf builder (lib.mkDefault 0);
           admissionTimeoutSeconds = lib.mkDefault (lib.max 480 (8 * cfg.stopTimeout));
         };
         peers = lib.mkIf (cfg.farm != null) {

@@ -63,6 +63,8 @@ Generate each PSK with `wg genpsk` and keep it in a SOPS file of its own.
 Deploy the same machine configuration on three VMs, each with its own
 empty disk and network address. Each VM generates its own mesh name. The
 nodes wait for three members, agree on the masters and start the cluster.
+A deployment can finish while its node still
+[waits for peers](../mesh/README.md#health-checks-and-rolling-restarts).
 A single VM can run a cluster with `masters = 1;`.
 
 The mesh keeps the selected names in the

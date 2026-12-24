@@ -89,7 +89,8 @@ in {
           alpha.succeed("systemctl start --no-block " + " ".join(dbs))
           for db in dbs:
               alpha.wait_for_unit(f"{db}.service", timeout=600)
-              alpha.wait_for_unit(f"{db}-reconcile.service", timeout=300)
+              wait_ready(alpha, db)
+              alpha.wait_until_succeeds(f"test $(systemctl show {db}-reconcile -P SubState) = exited", timeout=300)
 
       # The environment that an application's main unit has.
       def environment(service):
@@ -101,6 +102,10 @@ in {
 
       def ready(db):
           return json.loads(alpha.succeed("idr-mesh status"))["workloads"][db]["ready"]
+
+      # An active node can still wait for its cluster.
+      def wait_ready(machine, db):
+          machine.wait_until_succeeds(f"idr-mesh status | jq -e '.workloads[\"{db}\"].ready'", timeout=300)
     '';
   };
 

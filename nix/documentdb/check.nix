@@ -101,6 +101,7 @@ top: {lib, ...}: {
           alpha.wait_for_unit("reader.service")
           for machine in members.values():
               machine.wait_for_unit("orders.service")
+              machine.wait_until_succeeds("jq -e .ready /run/idr-mesh-readiness/orders/status.json", timeout=120)
               shared = patroni(machine, "/config")["postgresql"]["parameters"]
               assert "cron.host" not in shared and "documentdb.localhost_connection_string" not in shared
               socket = query(machine, "SHOW unix_socket_directories")

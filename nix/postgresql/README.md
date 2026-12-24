@@ -210,11 +210,18 @@ API, whether it is the primary, and moves the client's new connections
 within seconds of a failover; those to the former primary end.
 
 A deployment restarts the members one at a time, each once the others are
-ready. A stopping primary hands over to the synchronous replica. To replace a
-machine, enable the role on the new one, wait until `idr-postgresql shop-db
-patronictl list` shows it streaming, then disable the old one, whose dataset
-stays until you destroy it. Roles that take the cluster's modules from the
-old machine, as from `db-1` above, take them from another one first.
+ready. A stopping primary hands over to the synchronous replica.
+
+During bootstrap or recovery, a deployment can finish while a member waits
+for etcd or another member.
+[Rolling deployments](../mesh/README.md#health-checks-and-rolling-restarts)
+of a healthy cluster wait for the restarted member to become ready.
+
+To replace a machine, enable the role on the new one, wait until
+`idr-postgresql shop-db patronictl list` shows it streaming, then disable
+the old one, whose dataset stays until you destroy it. Roles that take
+the cluster's modules from the old machine, as from `db-1` above, take
+them from another one first.
 
 ### Roles, databases and settings
 

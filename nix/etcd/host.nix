@@ -9,6 +9,7 @@
   secret = top.idr-lib.types.secret;
   inherit (import ./host-names.nix {inherit top;}) address peerURL membershipPort tlsState tlsGroup tlsUnit serves;
   cfg = config.idr.etcd;
+  metrics = import ./metrics.nix lib;
   unit = config.systemd.unitName;
   name = "${cfg.cluster}@${cfg.name}";
   label = types.strMatching "[A-Za-z0-9_.-]+";
@@ -19,6 +20,12 @@
   node = pkgs.writers.writeNu "idr-etcd-join" {
     makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.coreutils pkgs.netcat])];
   } (builtins.readFile ./membership.nu);
+  metricsURL = metrics.local cfg;
+  membership = import ./membership.nix {
+    inherit top lib unit node parameters cfg;
+  };
+  checked = cfg.peers != {} && metricsURL != "";
+  admissionWait = "idr-etcd-join-${top.idr-lib.shortHash 16 unit}";
   parameters = pkgs.writers.writeJSON "etcd-${unit}-join.json" {
     coordinator = cfg.peers.${coordinator}.address or "";
     port = membershipPort;
@@ -167,11 +174,16 @@ in {
       then "https://${top.idr-lib.normalizeHost cfg.publicHostname}:${toString cfg.publicPort}"
       else "http://${top.idr-lib.normalizeHost cfg.address}:${toString cfg.clientPort}";
   };
+  serviceType =
+    if checked
+    then "exec"
+    else "notify";
   launcher = lib.optionals joining [node "join" parameters];
   groups = lib.optional issuing (tlsGroup name) ++ map (secret: secret.group) files;
 
   config = {
     idr.mesh.enable = false;
+    idr.etcd.settings.listen-metrics-urls = lib.mkIf (cfg.peers != {}) (lib.mkDefault (metrics.default [cfg.clientPort cfg.publicPort]));
     idr.etcd.initialClusterState = lib.mkOptionDefault "new";
     idr.etcd.membershipCoordinator = lib.mkIf (cfg.peers == {}) (lib.mkOptionDefault null);
     assertions = [
@@ -200,8 +212,11 @@ in {
       }
     ];
     idr.secrets-used = files ++ lib.optional issuing cfg.ca.caKey;
+    idr.network.units = lib.optional joining "promote";
+    systemd.services = lib.mkIf joining {promote = membership.promote "confirm-join" [];};
     systemd.service = {
       description = "etcd member ${name}";
+      environment.IDR_ETCD_JOIN_WAIT = lib.mkIf (joining && checked) "/run/${admissionWait}";
       # Keep quorum available until the switch can start the replacement.
       stopIfChanged = false;
       wants = targets;
@@ -211,7 +226,9 @@ in {
       unitConfig.AssertPathExists = ["!${lib.replaceStrings ["%"] ["%%"] (toString config.idr.dataDirs.default.path)}/member"];
       serviceConfig = {
         AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
-        ExecStartPost = lib.mkIf joining (lib.mkBefore ["${node} confirm-join ${parameters}"]);
+        RuntimeDirectory = lib.optional (joining && checked) admissionWait;
+        User = lib.mkIf joining membership.user;
+        ExecStartPost = lib.optional checked "${node} startup ${metricsURL}";
       };
     };
   };

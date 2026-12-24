@@ -6,12 +6,13 @@
 -- with the kernel's `seed` that its own member is the first; an arbiter's
 -- only ever monitors another.
 module IDR.Valkey.Sentinel
-  ( sentinelPrepare,
+  ( await,
+    serve,
   )
 where
 
 import Control.Concurrent (threadDelay)
-import Control.Monad (when)
+import Control.Monad (void, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
@@ -23,27 +24,46 @@ import IDR.Valkey.Discovery
 import IDR.Valkey.Kernel.Types qualified as K
 import IDR.Valkey.Render
 import MAlonzo.Code.IDR.Valkey.Foreign (seed)
-import System.Exit (ExitCode (..), exitWith)
 import System.FilePath ((</>))
+import System.Posix.Process (executeFile)
+import System.Systemd.Daemon (notifyReady)
 import Text.Read (readMaybe)
 
-sentinelPrepare :: Declaration -> IO ()
-sentinelPrepare d = do
-  s <- maybe (fail "the service has no Sentinel") pure d.sentinel
+configPath :: Declaration -> FilePath
+configPath d = d.paths.state </> "sentinel.conf"
+
+previous :: Declaration -> IO [ByteString]
+previous d = maybe [] BC.lines <$> readOptionalFile (configPath d)
+
+declaredSentinel :: Declaration -> IO Sentinel
+declaredSentinel d = maybe (fail "the service has no Sentinel") pure d.sentinel
+
+-- Checks the local inputs, then finds the primary to monitor.
+await :: Declaration -> IO Endpoint
+await d = do
+  s <- declaredSentinel d
   passwords <- readPasswords d
+  void (sentinelAcl passwords d "check" Nothing)
+  mapM_ renderDirectives [s.directives, s.monitor]
+  -- The exporter starts with this unit, also while it waits.
+  void (exporterLogin d d.paths.sentinelRuntime)
+  old <- previous d
+  maybe (seedMonitor d s) pure $
+    listToMaybe [Endpoint h p | ("sentinel" : "monitor" : "valkey" : h : p' : _) <- map BC.words old, Just p <- [readMaybe (BC.unpack p')]]
+
+serve :: Endpoint -> Declaration -> IO ()
+serve primary d = do
+  s <- declaredSentinel d
   password <- newLocalPassword d.paths.sentinelRuntime
+  passwords <- readPasswords d
   metrics <- exporterLogin d d.paths.sentinelRuntime
   writePrivate (sentinelAclPath d) =<< sentinelAcl passwords d password metrics
-  let file = d.paths.state </> "sentinel.conf"
-  old <- maybe [] BC.lines <$> readOptionalFile file
+  state <- filter (kept . BC.words) <$> previous d
   own <- ownHost d
-  let monitored = listToMaybe [Endpoint h p | ("sentinel" : "monitor" : "valkey" : h : p' : _) <- map BC.words old, Just p <- [readMaybe (BC.unpack p')]]
-      state = filter (kept . BC.words) old
-  primary <- maybe (seedMonitor d s) pure monitored
   auth <- firstPassword passwords d.members
   declared <- renderDirectives s.directives
   monitor <- renderDirectives s.monitor
-  writePrivate file $
+  writePrivate (configPath d) $
     BS.concat
       [ "# Written by idr-valkey at every start of the Sentinel, with the state that Sentinel wrote here before.\n",
         declared,
@@ -62,6 +82,7 @@ sentinelPrepare d = do
         line ["sentinel", "auth-pass", "valkey", quote auth],
         BS.concat (map (<> "\n") state)
       ]
+  executeFile d.server False [configPath d, "--sentinel"] Nothing
   where
     kept :: [ByteString] -> Bool
     kept ("sentinel" : k : _) | k `elem` ["myid", "current-epoch"] = True
@@ -93,12 +114,9 @@ seedMonitor d s = do
                 logLine "Monitoring this member as the primary"
                 pure (Endpoint own d.port)
           _ -> wait n asked "Waiting for a Sentinel of the service to name the primary"
-      wait n asked message
-        | n <= 0 = do
-            logLine "No Sentinel of the service names a primary yet; starting again"
-            exitWith (ExitFailure 1)
-        | otherwise = do
-            when (n `mod` 15 == 0) (logLine message)
-            threadDelay 2000000
-            decide (n - 1) asked
-  decide 60 False
+      wait n asked message = do
+        when (n == 0) (void notifyReady)
+        when (n `mod` 15 == 0) (logLine message)
+        threadDelay 2000000
+        decide (n + 1) asked
+  decide 0 False

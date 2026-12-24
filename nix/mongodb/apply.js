@@ -27,12 +27,19 @@ function member(name, votes) {
 }
 const hello = db.hello();
 if (plan.replicaSet && !hello.setName) {
-  const founder = mesh("shared/" + plan.id + "/mongodb-founder").value;
+  // The mesh can publish the founder and peer list after mongod starts.
+  // A later reconciliation can initiate once both records are present.
+  let founder, candidates;
+  try {
+    founder = mesh("shared/" + plan.id + "/mongodb-founder").value;
+    candidates = [own, ...names().filter(n => n !== own)];
+  } catch (error) {
+    if (error.code === "ENOENT") quit();
+    throw error;
+  }
   if (founder !== own) quit();
-  const candidates = [own, ...names().filter(n => n !== own)];
   if (candidates.length < plan.initialMembers) quit();
-  // Only the persistent founder can initiate. Declarations are published
-  // after the main unit becomes ready, which requires an election first.
+  // Only the persistent founder can initiate.
   rs.initiate({...plan.replicaConfig, _id: plan.replicaSet,
     ...(plan.configServer ? {configsvr: true} : {}),
     members: candidates.slice(0, plan.initialMembers).map((name, i) => ({_id: i, ...member(name, i)}))});

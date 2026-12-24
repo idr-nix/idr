@@ -301,6 +301,13 @@ top: {lib, ...}: {
       };
       assert failed ha == [];
       assert haService.idr.mesh.rolling.enable && !haService.idr.mesh.singleton.enable;
+      # Object storage on the mesh and brokers at their default address are
+      # waited for.
+      assert let
+        liveStore = config: toString config.systemd.services.traces-live-store.serviceConfig.ExecStart;
+      in
+        lib.hasInfix " run ${kafkaId} " (liveStore ha) && lib.hasInfix " run 5e5e00000001 " (liveStore broken);
+      assert (unit ha).serviceConfig.Type == "notify" && (unit ha).serviceConfig.NotifyAccess == "all";
       assert backend.idr.mesh.singleton.enable && !backend.idr.mesh.rolling.enable;
       assert lib.elem haService.idr.tempo.replicas.psk haService.idr.secrets-used;
       assert let

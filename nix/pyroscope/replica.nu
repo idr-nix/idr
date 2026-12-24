@@ -1,15 +1,3 @@
-def own-address [ip: path] {
-  loop {
-    let addresses = ^$ip -json -6 address show dev idr-mesh scope global
-      | from json
-      | get 0.addr_info
-      | where prefixlen? == 128
-      | get local
-    if ($addresses | length) == 1 { return ($addresses | first) }
-    sleep 1sec
-  }
-}
-
 def versioned [file: path] {
   let data = open $file
   if $data.version != 1 { error make {msg: $"Unknown mesh file format in ($file)"} }
@@ -41,7 +29,10 @@ def "main propose" [directory: path, mesh_id: string, key: string, count: int, u
 
 def raft-members [mesh_id: string, key: string, count: int, member: string] {
   let file = $"/run/idr-mesh/shared/($mesh_id)/($key).json"
-  while not ($file | path exists) { sleep 1sec }
+  if not ($file | path exists) {
+    ^systemd-notify --ready
+    while not ($file | path exists) { sleep 1sec }
+  }
   let group = (versioned $file).value
   if $group.version != 1 or ($group.names | uniq | length) != $count or ($group.names | length) != $count {
     error make {msg: "Pyroscope's recorded voters do not match the configured voter count"}
@@ -72,10 +63,18 @@ def wait-for-storage [settings: record] {
   let endpoint = $settings.storage.s3?.endpoint? | default ""
   let host = $endpoint | parse --regex '^(?<host>[0-9a-f]{12}\.mesh)(:[0-9]+)?$'
   if ($host | is-empty) { return }
-  loop {
-    if (^getent ahostsv6 $host.0.host | complete).exit_code == 0 { return }
-    sleep 1sec
-  }
+  if (^getent --no-addrconfig ahostsv6 $host.0.host | complete).exit_code == 0 { return }
+  ^systemd-notify --ready
+  await-peer ($host.0.host | split row "." | first)
+}
+
+# A metastore voter may already be running an election while /ready fails.
+def "main started" [url: string] {
+  let flags = [-q --noproxy "*" --globoff --fail --silent --max-time "2"]
+  let ready = ^curl ...$flags $"($url)/ready" | complete
+  if $ready.exit_code == 0 { return }
+  let metrics = ^curl ...$flags $"($url)/metrics" | complete
+  if $metrics.exit_code != 0 or 'pyroscope_metastore_raft_state{state="Candidate"} 1' not-in ($metrics.stdout | lines) { exit 1 }
 }
 
 def main [] {}

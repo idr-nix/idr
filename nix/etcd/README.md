@@ -11,6 +11,13 @@ To start the mesh from one PC, follow the
 clients use [client groups](admission/README.md) and give their endpoints
 to an [etcd gRPC proxy](etcd-proxy/README.md).
 
+In a cluster, a member's unit is `active` once it has started locally,
+even while it waits for quorum. Check
+`etcdctl endpoint health` before you rely on it. Mesh clients only reach
+members that are ready. If you override `settings.listen-metrics-urls`,
+include an HTTP listener on `127.0.0.1`. Without it, a start waits for
+quorum.
+
 ### Single member
 
 A host member runs in a [network namespace](../network/README.md) of its own,
@@ -144,7 +151,9 @@ uses 100 and 1000 milliseconds, as its
 [tuning guide](https://etcd.io/docs/v3.7/tuning/#time-parameters) describes.
 
 Deploy the hosts together. The coordinator admits one learner at a time and
-promotes it once it has caught up. Keep both voters online while expanding
+promotes it once it has caught up. A second joining unit can be active
+while the coordinator asks it to wait. Use `etcdctl member list` to check
+which members are voting. Keep both voters online while expanding
 from two to three. See [automatic expansion](#automatic-expansion) for details.
 
 Every host member with `peers` must set `membershipCoordinator`. With

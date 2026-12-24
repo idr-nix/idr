@@ -227,8 +227,9 @@ top: {lib, ...}: {
             start_all()
             alpha.wait_for_unit("orders-store.service")
             alpha.succeed("systemctl start ingress.service")
+            ready = "jq -e .ready /run/idr-mesh-readiness/errors/status.json"
             for vm in (alpha,beta):
-                vm.wait_until_succeeds("systemctl is-active errors.service",timeout=210)
+                vm.wait_until_succeeds(ready,timeout=210)
             host = "app.example.test"
             endpoint = "https://" + host
             curl = "curl -fsS --max-time 5 --cacert ${fixtures}/ca.pem --resolve app.example.test:443:[${autheliaFixture.hosts.alpha}] "
@@ -260,8 +261,25 @@ top: {lib, ...}: {
                 # A manual rename must not block revocation or replace the project.
                 sql = "update projects_project set slug='renamed' where id=1001 returning slug"
                 assert "renamed" in alpha.succeed(client("errors", sql))
+                # Hold GlitchTip's initialization lock, as a replica that migrates does.
+                initializer = "from pg_stat_activity where wait_event = 'PgSleep'"
+                beta.succeed("(" + client("errors", "select pg_advisory_xact_lock(6553634917364001); select pg_sleep(600)") + " >/dev/null 2>&1 &)")
+                beta.wait_until_succeeds(client("errors", "select pid " + initializer) + " | grep .", timeout=30)
+                # The replica starts and waits for the lock without serving.
+                def started_unready(previous):
+                    current = alpha.succeed("systemctl show errors -P InvocationID")
+                    assert current != previous
+                    alpha.succeed("test $(systemctl show errors -P SubState) = running")
+                    alpha.succeed("jq -e '.ready == false' /run/idr-mesh-readiness/errors/status.json")
+                    return current
+                before = alpha.succeed("systemctl show errors -P InvocationID")
+                alpha.succeed("systemctl restart errors.service", timeout=120)
+                before = started_unready(before)
                 # Only alpha gets the new declaration. Beta must not undo its changes.
-                alpha.succeed("/run/booted-system/specialisation/updated/bin/switch-to-configuration test")
+                alpha.succeed("/run/booted-system/specialisation/updated/bin/switch-to-configuration test", timeout=120)
+                started_unready(before)
+                assert beta.succeed(client("errors", "select pg_cancel_backend(pid) " + initializer)).strip() == "t"
+                alpha.wait_until_succeeds(ready, timeout=210)
                 replacement = "98765432987654329876543298765432"
                 alpha.wait_until_succeeds(client("errors", "select public_key from projects_projectkey") + " | tr -d '-' | grep -x " + replacement, timeout=90)
                 assert https(host,teams_url,"alice")[0] in (401,403)
@@ -308,7 +326,7 @@ top: {lib, ...}: {
                       break
               else:
                   raise Exception("replica did not restart")
-              alpha.wait_for_unit("errors.service")
+              alpha.wait_until_succeeds(ready, timeout=210)
               assert "Granian shutdown completed" in journal(alpha,"errors")
               assert https(host,"/api/0/users/me/","alice")[0] == 200
               primary = alpha if patroni(alpha,"/patroni")["role"]=="primary" else beta

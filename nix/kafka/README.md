@@ -32,7 +32,9 @@ top: {config, lib, ...}: {
 
 Enable `idr.roles.kafka.enable` on each machine. The first three instances
 to claim Kafka IDs are both brokers and controllers.
-They wait for all three names before forming the KRaft quorum. Keep
+They wait for all three names before forming the KRaft quorum. The unit is
+active during that wait, and clients reach the broker once its
+[health check](../mesh/README.md#health-checks-and-rolling-restarts) passes. Keep
 `controllers`, the cluster ID and both ports fixed. From a client
 workload, check the voters with
 `kafka-metadata-quorum.sh --bootstrap-server 4b61666b6101.mesh:9092 describe --status`.

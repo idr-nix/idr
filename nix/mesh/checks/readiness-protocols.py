@@ -58,7 +58,7 @@ def run(fixtures):
                 stack.callback(server.shutdown)
 
             with open(fixture["checks"]) as file:
-                checks = json.load(file)
+                checks = json.load(file)["checks"]
 
             def check(name, expected):
                 result = subprocess.run(checks[name]["exec"], capture_output=True, timeout=5)

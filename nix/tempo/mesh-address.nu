@@ -1,15 +1,5 @@
 def main [ip: path, file: path] {
-  let addresses = (^$ip -json -6 address show dev idr-mesh scope global
-    | from json
-    | get addr_info
-    | flatten
-    # iproute2 lists an address outside the filter as an empty object.
-    | where prefixlen? == 128
-    | get local)
-  if ($addresses | length) != 1 {
-    error make {msg: "Tempo needs one mesh IPv6 address on idr-mesh"}
-  }
-  let address = $addresses | first
+  let address = own-address $ip
   let resolve = {|value| if $value == "idr-mesh" { $address } else { $value } }
   let settings = (open --raw $file | from json
     | update memberlist.bind_addr { each $resolve }

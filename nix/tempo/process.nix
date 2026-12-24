@@ -14,7 +14,7 @@
     inherit pkgs settings;
     name = runtimeName;
   };
-  configureAddress = pkgs.writers.writeNu "idr-tempo-address" (builtins.readFile ./mesh-address.nu);
+  configureAddress = pkgs.writers.writeNu "idr-tempo-address" (builtins.readFile ../mesh/own-address.nu + builtins.readFile ./mesh-address.nu);
   ip = lib.getExe' pkgs.iproute2 "ip";
 in {
   inherit (settingsFile) secrets restartTargets;
@@ -34,7 +34,7 @@ in {
     StateDirectory = instance;
     StateDirectoryMode = "0700";
     WorkingDirectory = "/var/lib/${instance}";
-    RuntimeDirectory = runtimeName;
+    RuntimeDirectory = [runtimeName];
     LoadCredential = settingsFile.credentials;
     ExecStartPre = [(settingsFile.render configFile)] ++ lib.optional meshAddress "${configureAddress} ${ip} ${configFile}";
     # Tempo's JSON library generates executable code on CPUs with AVX2.

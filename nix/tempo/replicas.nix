@@ -61,10 +61,11 @@
   isPort = value: lib.isInt value && value > 0 && value <= 65535;
   # The mesh services that the settings name as Kafka brokers or object
   # storage, which the replicas and the backend each reach as a peer.
-  strings = path: lib.filter lib.isString [(get path)];
-  meshHosts = lib.unique (lib.concatMap (address: lib.take 1 (lib.defaultTo [] (builtins.match "([0-9a-f]{12})[.]mesh(:[0-9]+)?" (lib.trim address)))) (
-    lib.concatMap (lib.splitString ",") (strings ["ingest" "kafka" "address"]) ++ strings ["storage" "trace" "s3" "endpoint"]
-  ));
+  hostsIn = path:
+    lib.concatMap (address: lib.take 1 (lib.defaultTo [] (builtins.match "([0-9a-f]{12})[.]mesh(:[0-9]+)?" (lib.trim address))))
+    (lib.concatMap (lib.splitString ",") (lib.filter lib.isString [(get path)]));
+  storageHosts = hostsIn ["storage" "trace" "s3" "endpoint"];
+  meshHosts = lib.unique (hostsIn ["ingest" "kafka" "address"] ++ storageHosts);
   reachesHosts = owner: peers: let
     missing = lib.filter (id: !(peers ? ${id})) meshHosts;
   in {
@@ -130,6 +131,11 @@
       };
     };
   };
+  meshBrokers = kafka != null && get ["ingest" "kafka" "address"] == "${kafka.id}.mesh:${toString kafka.port}";
+  launcher = pkgs.writers.writeNu "idr-tempo-replica" {
+    makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.curl pkgs.getent])];
+  } (builtins.readFile ../mesh/await-peer.nu + builtins.readFile ./replica.nu);
+  awaited = target: storageHosts ++ lib.optional (meshBrokers && target == "live-store") kafka.id;
   listenGrpc = target: lib.elem target [frontend "live-store" scheduler];
 
   # Each process opens the storage WAL even when it only reads the blocklist.
@@ -139,8 +145,7 @@
       if owner == backendUnit
       then "/var/lib/${instance'}/wal"
       else lib.defaultTo "/var/lib/${instance'}/wal" (get ["storage" "trace" "wal" "path"]);
-  in
-    configureProcess {
+    process = configureProcess {
       instance = instance';
       runtimeName =
         if target == frontend || target == scheduler
@@ -187,6 +192,11 @@
         }
       );
     };
+  in
+    process
+    // lib.optionalAttrs (owner == unit && awaited target != []) {
+      argv = ["${launcher}" "run" (lib.concatStringsSep "," (awaited target))] ++ process.argv;
+    };
 
   group = owner: instance': primary: components: let
     processes = lib.mapAttrs (configure owner instance') components;
@@ -204,18 +214,22 @@
     configData."settings.json".source = main.verified;
     idr.secrets-used = main.secrets;
     idr.secrets-restarts = main.restartTargets;
-    idr.mesh = {
-      units = lib.attrNames children;
-      healthChecks =
-        {
-          ready = ready (
-            if primary == frontend
-            then cfg.port
-            else telemetryPort
-          );
-        }
-        // lib.mapAttrs (target: _: ready components.${target}.metrics) children;
-    };
+    idr.mesh =
+      {
+        units = lib.attrNames children;
+        healthChecks =
+          {
+            ready = ready (
+              if primary == frontend
+              then cfg.port
+              else telemetryPort
+            );
+          }
+          // lib.mapAttrs (target: _: ready components.${target}.metrics) children;
+      }
+      // lib.optionalAttrs (primary == frontend) {
+        startupCheck = ["${launcher}" "started" "http://127.0.0.1:${toString cfg.port}/ready"] ++ awaited frontend;
+      };
     idr.telemetry = let
       metrics = lib.mapAttrs' (target: component:
         lib.nameValuePair (
@@ -235,21 +249,23 @@
       description = "Grafana Tempo ${primary} of ${owner}";
       # Deployment and credential changes restart the workload by its main
       # unit, so none of the components restarts ahead of the mesh turn.
-      restartTriggers = lib.concatMap (process: [process.verified] ++ process.serviceConfig.ExecStartPre) (lib.attrValues children);
+      restartTriggers = lib.concatMap (process: [process.verified] ++ process.argv ++ process.serviceConfig.ExecStartPre) (lib.attrValues children);
       serviceConfig =
         main.serviceConfig
-        // {
-          ExecStartPost = top.idr-lib.waitForHttp pkgs "Tempo" "http://127.0.0.1:${toString (
-            if primary == frontend
-            then cfg.port
-            else telemetryPort
-          )}/ready";
-          TimeoutStartSec = "infinity";
-        }
-        // lib.optionalAttrs (primary == frontend) {
-          # Tempo 3.1.1 waits on an uncancellable blocklist poller on shutdown.
-          TimeoutStopSec = "5s";
-        };
+        // {TimeoutStartSec = "infinity";}
+        // (
+          if primary == frontend
+          then {
+            Type = "notify";
+            # The readiness monitor reports the startup check.
+            NotifyAccess = "all";
+            # Tempo 3.1.1 waits on an uncancellable blocklist poller on shutdown.
+            TimeoutStopSec = "5s";
+          }
+          else {
+            ExecStartPost = top.idr-lib.waitForHttp pkgs "Tempo" "http://127.0.0.1:${toString telemetryPort}/ready";
+          }
+        );
     };
     systemd.services =
       lib.mapAttrs (target: child: {

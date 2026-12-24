@@ -59,6 +59,7 @@ in
       filepath
       effectful
       effectful-core
+      filelock
       grapesy
       hinotify
       http2

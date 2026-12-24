@@ -13,6 +13,7 @@ module IDR.Ceph.Node.Run
     daemon,
     Need,
     parseNeeds,
+    checkClient,
     await,
     awaitCurrent,
     unlock,
@@ -655,6 +656,14 @@ parseNeeds words' = case words' of
   _ -> Nothing
   where
     and' need rest = (\(needs, program, arguments) -> (need : needs, program, arguments)) <$> parseNeeds rest
+
+checkClient :: FilePath -> IO ()
+checkClient file = do
+  settings <- readSettings file
+  shared <- readShared (value (mons settings)) :: IO (Shared Mons)
+  case shared of
+    Other _ -> fail "Invalid monitor map"
+    _ -> pure ()
 
 -- Runs a client's program, in this program's place, once ceph.conf is there
 -- with what the service's configuration sets in it now, so that a service

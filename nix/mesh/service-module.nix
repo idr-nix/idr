@@ -39,12 +39,22 @@ in {
       description = "SRV records by peer ID and owner relative to its mesh domain, pointing to ready named instances at the given port.";
     };
     healthChecks = import ./readiness/options.nix lib;
+    startupCheck = mkOption {
+      type = types.nullOr (types.addCheck (types.listOf (types.coercedTo types.path toString types.str)) (args: args != [] && builtins.head args != ""));
+      default = null;
+      description = ''
+        Command and arguments to confirm local initialization for systemd.
+        The monitor retries until the command exits successfully and then
+        sends READY=1 once. Use this for programs that cannot notify systemd
+        themselves. The health checks still decide when to send traffic.
+      '';
+    };
 
     healthChecked = mkOption {
       type = types.bool;
       readOnly = true;
-      default = cfg.healthChecks != {} || cfg.rolling.enable;
-      defaultText = lib.literalExpression "config.idr.mesh.healthChecks != {} || config.idr.mesh.rolling.enable";
+      default = cfg.healthChecks != {} || cfg.rolling.enable || cfg.startupCheck != null;
+      defaultText = lib.literalExpression "config.idr.mesh.healthChecks != {} || config.idr.mesh.rolling.enable || config.idr.mesh.startupCheck != null";
       description = "Whether readiness needs a probe report in addition to the running systemd unit.";
     };
 

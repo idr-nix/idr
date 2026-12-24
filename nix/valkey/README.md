@@ -6,6 +6,10 @@ declares. With [Sentinel](#replicas-and-failover), the service's instances on
 several machines replicate one primary and fail over by themselves; as a
 [Valkey Cluster](#valkey-cluster), they spread the keys over several primaries.
 
+A member that waits for a shard assignment or for agreement on a primary is
+already active in systemd. It becomes [ready in the mesh](../mesh/README.md#health-checks-and-rolling-restarts)
+once it can serve.
+
 ### A Valkey service
 
 Import `inputs.idr.modules.service.valkey` in a service with a mesh ID. Give
@@ -547,4 +551,4 @@ The last moves the primary to a replica without losing writes. A new
 package of the same Valkey series restarts the members by turns; for a new
 series, follow Valkey's upgrade notes, as a newer server's files do not load
 in an older one. An instance is ready once it has loaded its data and, as a
-replica, follows its primary.
+replica, follows its primary and can take over from it.

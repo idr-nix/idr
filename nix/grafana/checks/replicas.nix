@@ -130,6 +130,7 @@ top: {lib, ...}: {
           alpha = {nodes, ...}: {
             virtualisation.memorySize = lib.mkForce 2048;
             networking.firewall.filterForward = true;
+            specialisation.first.configuration.system.services.grafana.idr.grafana.settings.log.level = "error";
             system.services.postgres = {
               imports = [top.self.modules.service.mesh];
               idr.mesh = {
@@ -253,8 +254,18 @@ top: {lib, ...}: {
               "sources": ["replacement"], "receiver": "primary", "routes": [], "muted resolutions": ["primary"],
           }
 
+          with subtest("a deployment starts the first replica without its peers"):
+              alpha.start()
+              alpha.wait_for_unit("idr-etcd-rbac-main.service")
+              for unit in ("grafana.service", "grafana-provision.service", "multi-user.target"):
+                  alpha.wait_until_succeeds(f"systemctl is-active {unit}", timeout=120)
+              first = invocation(alpha)
+              alpha.succeed("/run/booted-system/specialisation/first/bin/switch-to-configuration test", timeout=120)
+              assert invocation(alpha) != first
+              healthy_endpoints(1)
+              gossip_members(alpha, 1)
+
           start_all()
-          alpha.wait_for_unit("idr-etcd-rbac-main.service")
           for machine in members.values():
               machine.wait_until_succeeds("systemctl is-active grafana.service", timeout=90)
           healthy_endpoints(3)

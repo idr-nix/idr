@@ -141,15 +141,27 @@ top: {lib, ...}: {
           def invocation(machine):
               return machine.succeed("systemctl show -p InvocationID --value alertmanager.service").strip()
 
+          cluster = "${alertmanagerId}.mesh"
+          address_command = "ip -j -6 address show dev idr-mesh scope global | jq -er '.[0].addr_info[] | select(.prefixlen == 128) | .local'"
+
+          with subtest("a deployment starts the first replica without its peers"):
+              alpha.start()
+              alpha.wait_for_unit("recorder.service")
+              alpha.wait_for_unit("alertmanager.service", timeout=timedelta(seconds=90))
+              alpha.wait_for_unit("multi-user.target", timeout=timedelta(seconds=60))
+              first = invocation(alpha)
+              alpha.succeed("/run/booted-system/specialisation/changed/bin/switch-to-configuration test", timeout=timedelta(seconds=60))
+              assert invocation(alpha) != first
+              address = alpha.succeed(inside(address_command, "alertmanager")).strip()
+              wait_dns({address})
+              wait_cluster([f"[{address}]"])
+
           start_all()
-          alpha.wait_for_unit("recorder.service")
           for machine in members.values():
               machine.wait_for_unit("alertmanager.service", timeout=timedelta(seconds=90))
 
-          address_command = "ip -j -6 address show dev idr-mesh scope global | jq -er '.[0].addr_info[] | select(.prefixlen == 128) | .local'"
           addresses = {name: machine.succeed(inside(address_command, "alertmanager")).strip() for name, machine in members.items()}
           hosts = {name: f"[{address}]" for name, address in addresses.items()}
-          cluster = "${alertmanagerId}.mesh"
           all_addresses = set(addresses.values())
           wait_dns(all_addresses)
           wait_cluster(hosts.values())
@@ -181,11 +193,13 @@ top: {lib, ...}: {
           with subtest("all three deployments restart their replica while the API serves"):
               before = {name: invocation(machine) for name, machine in members.items()}
               withdrawn = set()
-              for machine in members.values():
+              for name, machine in members.items():
+                  # Alpha already runs the changed configuration.
+                  generation = "" if name == "alpha" else "/specialisation/changed"
                   machine.succeed(
                       "systemd-run --no-block --unit=alertmanager-roll --property=Type=oneshot "
                       "--property=RemainAfterExit=yes --property=TimeoutStartSec=175s "
-                      "/run/booted-system/specialisation/changed/bin/switch-to-configuration test"
+                      f"/run/booted-system{generation}/bin/switch-to-configuration test"
                   )
 
               def during_roll(_last_try):

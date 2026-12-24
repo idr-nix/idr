@@ -11,6 +11,7 @@ top: {lib, ...}: {
     ./checks/live-migration.nix
     ./checks/readiness-protocols.nix
     ./checks/rolling.nix
+    ./checks/rolling-window.nix
     ./checks/singleton.nix
     ./checks/transport.nix
   ];

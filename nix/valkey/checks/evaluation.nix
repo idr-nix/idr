@@ -22,7 +22,10 @@ top: {lib, ...}: {
         modules = [
           {
             imports = builtins.attrValues {inherit (top.self.modules.nixos) mesh sops secrets systemd telemetry;};
+            idr.mesh.enable = true;
             idr.mesh.etcd.main = {
+              username = "mesh";
+              password = secret "mesh-password";
               ipv6Prefix = "fd5a:1c3e:9b27";
               endpoint = "http://localhost:2379";
             };
@@ -133,9 +136,26 @@ top: {lib, ...}: {
     disabled = (evaluate {orders = orders {exporter.enable = false;};}).orders.idr.telemetry;
     given = lib.listToAttrs (map (directive: lib.nameValuePair directive.name directive.arguments) (declaration standalone).directives);
     client = application.idr.valkey-client.shop;
+    startup =
+      (machine {
+        orders = members {inherit sentinel;};
+        published = {
+          imports = [(members {inherit sentinel;})];
+          idr.network.links.root.publish.server = {
+            port = 6379;
+            proto = "tcp";
+            sources = ["192.0.2.1"];
+          };
+        };
+      }).systemd.services;
     ports = service: peer: lib.sort lib.lessThan (map (entry: entry.port) service.idr.mesh.peers.${peer}.activeInbound);
   in {
     checks.valkey-evaluation =
+      # IDR keeps publication ordered after its receiver is ready.
+      assert lib.elem "multi-user.target" startup.orders.wantedBy;
+      assert (startup.orders.serviceConfig.ExecStartPost or []) == [];
+      assert lib.elem "published.service" startup.idr-network-commit.after;
+      assert lib.any (lib.hasInfix " wait /run/idr-mesh-readiness/published/") startup.published.serviceConfig.ExecStartPost;
       # Settings become lines of arguments; a secret gives a file's path or
       # its content; the module's defaults apply.
       assert lib.assertMsg (map (directive: directive.arguments) (lib.filter (directive: directive.name == "save") (declaration standalone).directives)
@@ -147,7 +167,7 @@ top: {lib, ...}: {
       # Applications reach the ports that the settings give; members each
       # other's server and Sentinel.
       assert lib.assertMsg (ports standalone shopId == [6379 6380] && !(standalone.idr.mesh.peers ? ${id}) && standalone.idr.mesh.units == ["exporter"] && !standalone.idr.mesh.rolling.enable) "A standalone service opens its ports to its clients only.";
-      assert lib.assertMsg (ports replicated shopId == [6379 26379] && ports replicated id == [6379 26379] && replicated.idr.mesh.units == ["sentinel" "exporter" "sentinel-exporter"] && replicated.idr.mesh.rolling.enable) "With Sentinel, clients reach the Sentinels, and members each other.";
+      assert lib.assertMsg (ports replicated shopId == [6379 26379] && ports replicated id == [6379 26379] && replicated.idr.mesh.units == ["join" "sentinel" "exporter" "sentinel-exporter"] && replicated.idr.mesh.rolling.enable) "With Sentinel, clients reach the Sentinels, and members each other.";
       assert lib.assertMsg ((declaration replicated).sentinel.quorum == 2 && (declaration replicated).members == ["2"]) "Sentinel's defaults.";
       assert lib.attrNames standalone.idr.telemetry.metrics == ["valkey"];
       assert lib.attrNames replicated.idr.telemetry.metrics == ["valkey" "valkey-sentinel"];
@@ -173,7 +193,7 @@ top: {lib, ...}: {
       assert disabled.metrics == {} && disabled.alerts == {};
       # A cluster's members reach each other's bus, which clients do not; a
       # shard's share of the slots; a stopping primary hands its shard over.
-      assert lib.assertMsg (ports clustered shopId == [6379] && ports clustered id == [6379 16379] && clustered.idr.mesh.units == ["exporter"] && clustered.idr.mesh.rolling.enable) "A cluster opens its bus to its members only.";
+      assert lib.assertMsg (ports clustered shopId == [6379] && ports clustered id == [6379 16379] && clustered.idr.mesh.units == ["join" "exporter"] && clustered.idr.mesh.rolling.enable) "A cluster opens its bus to its members only.";
       assert lib.assertMsg (
         (declaration clustered).cluster
         == {

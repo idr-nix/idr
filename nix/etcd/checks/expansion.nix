@@ -30,6 +30,9 @@ top: {lib, ...}: {
             membershipCoordinator = "alpha";
             initialClusterState = "existing";
           };
+          # Hold the first learner's promotion until the other host has
+          # finished local startup while waiting for its turn.
+          systemd.services."idr-etcd-main@${name}-promote".serviceConfig.ExecCondition = "${lib.getExe' pkgs.coreutils "test"} -e /run/allow-promotion";
         });
       testScript = ''
         import json
@@ -65,18 +68,24 @@ top: {lib, ...}: {
             assert admission_listener() != previous
             beta.wait_for_unit("idr-etcd-main@beta.service", timeout=timedelta(seconds=90))
             gamma.wait_for_unit("idr-etcd-main@gamma.service", timeout=timedelta(seconds=90))
+            joining = json.loads(alpha.succeed(admin + "member list -w json"))["members"]
+            assert len(joining) == 2 and sum(bool(m.get("isLearner")) for m in joining) == 1, joining
+            for name, member in (("beta", beta), ("gamma", gamma)):
+                member.succeed("touch /run/allow-promotion", f"systemctl start idr-etcd-main@{name}-promote")
+            alpha.wait_until_succeeds(admin + "member list -w json | jq -e '[.members[] | select(.isLearner | not)] | length == 3'", timeout=90)
             live = json.loads(alpha.succeed(admin + "member list -w json"))
             assert live["header"]["cluster_id"] == first["header"]["cluster_id"]
             assert {m["name"] for m in live["members"]} == {"alpha", "beta", "gamma"}
             assert not any(m.get("isLearner", False) for m in live["members"])
-            assert gamma.succeed(client + "get /application/item --print-value-only").strip() == "retained"
+            assert gamma.wait_until_succeeds(client + "get /application/item --print-value-only", timeout=30).strip() == "retained"
 
         with subtest("a lost promotion reply is safe to retry"):
             beta_id = next(m["ID"] for m in live["members"] if m["name"] == "beta")
             marker = json.dumps(dict(version=1, cluster=format(live["header"]["cluster_id"], "x"), id=format(beta_id, "x")))
             beta.succeed("systemctl stop idr-etcd-main@beta.service")
             beta.succeed(f"echo '{marker}' > /p1/etcd-beta/data/idr-learner.json")
-            beta.succeed("systemctl start idr-etcd-main@beta.service", "test ! -e /p1/etcd-beta/data/idr-learner.json")
+            beta.succeed("systemctl start idr-etcd-main@beta.service")
+            beta.wait_until_succeeds("test ! -e /p1/etcd-beta/data/idr-learner.json", timeout=60)
             after = json.loads(alpha.succeed(admin + "member list -w json"))
             assert {m["ID"] for m in after["members"]} == {m["ID"] for m in live["members"]}
 
@@ -84,7 +93,7 @@ top: {lib, ...}: {
             alpha.shutdown()
             beta.succeed("systemctl restart idr-etcd-main@beta.service", timeout=timedelta(seconds=60))
             gamma.wait_until_succeeds(client + "put /application/item recovered")
-            assert beta.succeed(client.replace("etcd-gamma", "etcd-beta") + "get /application/item --print-value-only").strip() == "recovered"
+            assert beta.wait_until_succeeds(client.replace("etcd-gamma", "etcd-beta") + "get /application/item --print-value-only", timeout=30).strip() == "recovered"
       '';
     };
   };

@@ -134,7 +134,15 @@ in {
 Start the VMs together or separately. The mesh records which member can
 form the cluster in etcd. Keep that record for the life of the cluster.
 Fresh VMs join a running member. If all members are down, fresh VMs wait
-for one to return. Returning members recover their membership from disk.
+for one to return. Returning members recover their membership from disk
+once a majority is back.
+
+During bootstrap or recovery, a deployment can finish while a member waits
+for its peers. Its units are active, and it receives clients once it can
+serve. See
+[rolling deployments](../mesh/README.md#health-checks-and-rolling-restarts)
+for the readiness requirements. Check `idr-mesh status` and
+`systemctl status rabbitmq-definitions` once the others run.
 
 To grow the cluster, start another VM with an empty disk. Existing members
 keep running. Quorum queues grow back to three replicas. By default a

@@ -57,7 +57,7 @@ in {
           machine.crash()
 
       def dump(machine, service="orders"):
-          machine.execute(f"journalctl -u {service}.service -u {service}-sentinel.service --no-pager -n 80 >&2; idr-mesh status | jq -c '.workloads[\"{service}\"]' >&2")
+          machine.execute(f"journalctl -u {service}.service -u {service}-join.service -u {service}-sentinel.service --no-pager -n 80 >&2; idr-mesh status | jq -c '.workloads[\"{service}\"]' >&2")
     '';
   };
 

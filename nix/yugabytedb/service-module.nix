@@ -55,8 +55,10 @@ top: {
   reloadDigest = digest (removeAttrs (daemon "tserver").flags (lib.subtractLists ["ysql_hba_conf_csv" "ysql_ident_conf_csv"] (lib.attrNames cfg.settings.tserver)));
 
   node = lib.getExe (pkgs.writers.writeNuBin "idr-yugabytedb-node" {
-    makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.curl pkgs.coreutils pkgs.getent systemdPackage])];
+    makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.curl pkgs.coreutils pkgs.getent pkgs.iproute2 systemdPackage])];
   } (builtins.readFile ./node.nu));
+  systemctl = lib.getExe' systemdPackage "systemctl";
+  discovery = "${unit}-discover.service";
   files = lib.mapAttrs (file: _: config.configData."${file}.json".path) {
     node = null;
     master = null;
@@ -91,13 +93,13 @@ top: {
       ExecStartPost = "${node} join ${endpoints} ${runtime}-master";
       RuntimeDirectory = "${name}-master";
     };
-  # The master's flagfile records its unit, so that the tablet server's start
-  # finds a master that runs another one.
+  # The master's flagfile records its unit, so that discovery finds a master
+  # that runs another one.
   masterDigest = digest masterUnit;
   master =
     masterUnit
     // {
-      ExecStartPre = "${node} prepare --digest ${masterDigest} ${endpoints} master ${files.master} ${runtime}-master";
+      ExecStartPre = "${node} prepare-master ${endpoints} ${files.master} ${runtime}-master ${masterDigest}";
     };
 
   # SQL that the reconciler runs as the superuser. A role that it creates or
@@ -202,6 +204,7 @@ top: {
     cfg.ysql.databases)
   );
   plan = pkgs.writeText "${name}-reconcile.json" (builtins.toJSON {
+    report = "/run/idr-mesh-readiness/${unit}/status.json";
     script =
       if ysql
       then pkgs.writeText "${name}-reconcile.sql" script
@@ -680,6 +683,7 @@ in {
       instanceName = lib.mkDefault {generate = true;};
       shared = ["yb-masters"];
       rolling.enable = lib.mkDefault true;
+      startupCheck = [node "started" files.node];
       units = ["master" "reconcile"] ++ lib.optional collecting "metrics" ++ lib.optional backups "backup";
       leases = lib.optional backups "backup";
       peers = lib.mkMerge (
@@ -730,28 +734,30 @@ in {
         };
     };
 
-    process.argv = [(lib.getExe' cfg.package "yb-tserver") "--flagfile=${runtime}/tserver.flags"];
+    process.argv = [node "serve" endpoints files.tserver runtime discovery];
     systemd.service = {
       description = "YugabyteDB tablet server of ${unit}";
       # The flags' files keep their paths: what changes in them restarts the
-      # node, as a change of the master's unit does through ExecStartPre.
+      # node, as a change of the master's unit does through discovery.
       restartTriggers = [(restartDigest "tserver") (restartDigest "master")];
       reloadTriggers = [reloadDigest];
       serviceConfig =
         common
         // daemonService
         // {
-          # The master restarts as root, before the flags of the tablet
-          # server are written. A master that fails to start leaves the
-          # tablet server running; the node's readiness shows it.
+          Type = "notify";
+          # The mesh's monitor reports the startup check.
+          NotifyAccess = "all";
           ExecStartPre = [
-            "+${node} discover ${files.node} ${endpoints}"
-            "+-${node} restart-master ${endpoints} ${files.master} ${runtime}-master ${masterDigest} ${unit}-master.service"
-            "${node} prepare ${endpoints} tserver ${files.tserver} ${runtime}"
+            "${node} validate ${files.tserver}"
+            "+${systemctl} restart ${discovery}"
           ];
           # A later start can bring up the master before discovery has
           # learned the new mesh address.
-          ExecStopPost = ["+${lib.getExe' pkgs.coreutils "rm"} -f ${endpoints}"];
+          ExecStopPost = [
+            "+${systemctl} stop ${discovery}"
+            "+${lib.getExe' pkgs.coreutils "rm"} -f ${endpoints}"
+          ];
           ExecReload = "${node} reload ${endpoints} ${files.tserver}";
           RuntimeDirectory = [name];
         };
@@ -759,18 +765,28 @@ in {
 
     systemd.services =
       {
-        # Before the tablet server, whose readiness needs the masters. The
-        # tablet server's start restarts it, in the node's rolling turn. A
-        # restart propagated from the tablet server's unit would go ahead
-        # when the mesh cancels the tablet server's restart for a turn that
-        # does not come. The start compares only what this module sets in
-        # the unit: what other modules add, such as the mesh's workload
-        # settings, applies at the master's next restart, which
+        # Root proposes the masters and restarts this node's master, neither of
+        # which the tablet server's user may do. The tablet server's start
+        # restarts this unit, in the node's rolling turn.
+        discover = {
+          description = "Masters of ${unit}";
+          restartIfChanged = false;
+          unitConfig.StartLimitIntervalSec = 0;
+          serviceConfig = {
+            Type = "exec";
+            ExecStart = "+${node} discover ${files.node} ${endpoints} ${files.master} ${runtime}-master ${masterDigest} ${unit}-master.service";
+          };
+        };
+        # Discovery restarts it. A restart propagated from the tablet
+        # server's unit would go ahead when the mesh cancels the tablet
+        # server's restart for a turn that does not come. Discovery compares
+        # only what this module sets in the unit. What other modules add, such
+        # as the mesh's workload settings, applies at the next restart, which
         # `systemctl restart <service>-master` on one node after another
-        # brings forward.
+        # brings forward. It has no order with the tablet server, whose start
+        # must not wait while a master joins the others.
         master = {
           description = "YugabyteDB master of ${unit}";
-          before = ["${unit}.service"];
           restartIfChanged = false;
           serviceConfig =
             master
@@ -786,7 +802,8 @@ in {
           serviceConfig =
             common
             // {
-              Type = "oneshot";
+              Type = "notify";
+              NotifyAccess = "all";
               RemainAfterExit = true;
               ExecStart = "${node} reconcile ${endpoints} ${plan}";
               SupplementaryGroups = lib.unique (lib.mapAttrsToList (_: role: role.password.group) passwordRoles);
@@ -815,7 +832,7 @@ in {
             common
             // {
               Type = "oneshot";
-              ExecCondition = "${node} backup-due";
+              ExecCondition = "${node} backup-due ${endpoints}";
               ExecStart = "${node} backup ${endpoints} ${toString cfg.backup.keep}";
               Restart = "no";
             };

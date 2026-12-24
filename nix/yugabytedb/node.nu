@@ -78,9 +78,16 @@ def cluster-health [node: record] {
   } catch { [] }
 }
 
+# What discovery resolved for the running node. It is absent while the node
+# waits for the members that form the cluster.
+def await-node [node_file: path] {
+  while not ($node_file | path exists) { sleep 1sec }
+  open $node_file
+}
+
 def "main metrics" [node_file: path, output: path] {
   loop {
-    let node = open $node_file
+    let node = await-node $node_file
     let metrics = ($node.metrics | transpose component port
       | where {|item| $node.selected or $item.component != "master" }
       | each {|item| samples $node $item.component $item.port } | flatten)
@@ -130,6 +137,17 @@ def ysql-environment [node: record] {
   {PGHOST: ($sockets | first), PGPORT: "5433", PGUSER: "yugabyte", PGDATABASE: "yugabyte"}
 }
 
+# A node runs before its cluster serves.
+def await-answer [probe: closure] {
+  while not (try { do $probe | ignore; true } catch { false }) { sleep 3sec }
+}
+
+def await-ysql [node: record] {
+  await-answer {
+    with-env (ysql-environment $node) { capture (program $node ysqlsh) "-X" "-c" "SELECT 1" }
+  }
+}
+
 # Statements of several nodes at once can conflict in the catalog: each is
 # tried again after a pause.
 def retry [attempts: int, action: closure] {
@@ -154,9 +172,20 @@ def versioned [file: path] {
   $data
 }
 
-# The proposal is create-only. Concurrent starts may see different peers,
+# The names that can become the first masters, from the mesh's files as the
+# host or the workload sees them.
+def candidates [directory: path, id: string] {
+  (versioned ($directory | path join peers $"($id).json")).members
+  | each {|peer| $peer.name? }
+  | append (versioned ($directory | path join host instance.json)).state
+  | uniq
+  | sort
+}
+
+# Runs as root beside the tablet server's unit, which starts it. The
+# proposal is create-only. Concurrent starts may see different peers,
 # but no daemon uses a proposal until the mesh publishes the winning list.
-def "main discover" [node_file: path, output: path] {
+def "main discover" [node_file: path, output: path, master_file: path, runtime: path, digest: string, unit: string] {
   let node = open $node_file
   let registered = $"/run/idr-mesh-agent/registered/($node.unit)"
   while not ($registered | path exists) { sleep 1sec }
@@ -164,13 +193,11 @@ def "main discover" [node_file: path, output: path] {
   let address = $"($node.prefix):($id | str substring 0..<4):($id | str substring 4..)"
   let name = (versioned ($node.directory | path join host instance.json)).state
   let shared = $node.directory | path join values $node.meshId yb-masters.json
-  let peers = $node.directory | path join peers $"($node.meshId).json"
   while not ($shared | path exists) {
-    let others = (versioned $peers).members | each {|peer| $peer.name? }
-    let candidates = $others | append $name | uniq | sort
-    if ($candidates | length) >= $node.count {
+    let names = candidates $node.directory $node.meshId
+    if ($names | length) >= $node.count {
       let draft = $"/var/lib/idr-mesh/drafts/($node.unit)-yb-masters.json"
-      {replaces: null, value: {version: 2, masters: ($candidates | first $node.count)}}
+      {replaces: null, value: {version: 2, masters: ($names | first $node.count)}}
       | to json | ^install -g idr-mesh -m 0640 /dev/stdin $draft
       mv --force $draft ($node.directory | path join proposals yb-masters.json)
       break
@@ -194,8 +221,22 @@ def "main discover" [node_file: path, output: path] {
     others: ($group.masters | where {|member| $member != $name })
     masterAddresses: ($group.masters | each {|member| $"(do $hostname $member):7100" })
   }
+  let master = open $master_file
+  let restart = master-changed $resolved $master $runtime $digest
+  # The tablet server starts once the output exists. The previous master
+  # must not make the node look ready by then.
+  if $restart {
+    print $"Restarting ($unit) for its changed unit or flags"
+    ^systemctl stop $unit
+  }
   $resolved | to json | ^install -m 0644 /dev/stdin $"($output).new"
   mv --force $"($output).new" $output
+  if $restart {
+    if not (data-directory $master | path join $catalog | path exists) { await-member $resolved }
+    # The tablet server runs without its master, whose failure the node's
+    # readiness shows.
+    ^systemctl start --no-block $unit
+  }
 }
 
 def "main selected" [node_file: path] {
@@ -203,9 +244,41 @@ def "main selected" [node_file: path] {
   if not ($node_file | path exists) or not (open $node_file).selected { exit 1 }
 }
 
+def data-directory [daemon: record] {
+  $daemon.flags.fs_data_dirs | split row "," | first
+}
+
+# Until the mesh lists another selected member, no leader is reachable.
+def await-member [node: record] {
+  if ($node.others | is-empty) { return }
+  let deadline = (date now) + 2min
+  loop {
+    let names = try { candidates $node.directory $node.meshId } catch { [] }
+    if ($node.others | any {|name| $name in $names }) or ((date now) > $deadline) { return }
+    sleep 2sec
+  }
+}
+
+def mesh-addresses [] {
+  sys net | where name == "idr-mesh" | get ip | flatten | get address
+}
+
+# Startup check of the tablet server's unit. The tablet server binds its RPC
+# socket before it needs a leader. Before that, a registered node may only
+# wait for the members that form the cluster.
+def "main started" [node_file: path] {
+  if (^ss -Hntl "sport = :9100" | str trim | is-not-empty) { return }
+  let node = open $node_file
+  let registered = mesh-addresses | any {|address| $address | str starts-with "fd" }
+  let undecided = not ($"/run/idr-mesh/shared/($node.meshId)/yb-masters.json" | path exists)
+  if $registered and $undecided and (candidates /run/idr-mesh $node.meshId | length) < $node.count { return }
+  exit 1
+}
+
 def "main tserver-ready" [node_file: path] {
   let node = open $node_file
-  exec (program $node yb-ts-cli) $"--server_address=[($node.address)]:9100" "--timeout_ms=4000" is_server_ready
+  let command = program $node yb-ts-cli
+  exec $command $"--server_address=[($node.address)]:9100" "--timeout_ms=4000" is_server_ready
 }
 
 # The lines of a daemon's flagfile: a comment with the digest of its unit,
@@ -220,22 +293,33 @@ def flagfile [node: record, daemon: record, digest?: string] {
   if $digest == null { $flags } else { [$"# ($digest)"] ++ $flags }
 }
 
-# Writes the daemon's flagfile, `<kind>.flags` in its runtime directory; the
-# unit then starts the daemon with it.
-def "main prepare" [node_file: path, kind: string, daemon_file: path, runtime: path, --digest: string] {
+def make-data-directories [daemon: record] {
+  for directory in ($daemon.flags.fs_data_dirs | split row ",") {
+    mkdir $directory
+  }
+}
+
+# What a start needs of this machine alone, checked before any wait for
+# peers.
+def "main validate" [daemon_file: path] {
+  let daemon = open $daemon_file
+  $daemon.flags | values | each {|value| flag-value $value } | ignore
+  make-data-directories $daemon
+}
+
+# Writes the daemon's flagfile, `<kind>.flags` in its runtime directory, with
+# which the daemon starts.
+def prepare [node_file: path, kind: string, daemon_file: path, runtime: path, digest?: string] {
   let node = open $node_file
   # A restarted node can still resolve its name to the previous address
   # until the mesh DNS view reloads.
   loop {
     let lookup = ^getent ahostsv6 $node.host | complete
-    let local = sys net | where name == "idr-mesh" | get ip | flatten | get address
-    if $lookup.exit_code == 0 and ($lookup.stdout | split row " " | first) in $local { break }
+    if $lookup.exit_code == 0 and ($lookup.stdout | split row " " | first) in (mesh-addresses) { break }
     sleep 1sec
   }
   let daemon = open $daemon_file
-  for directory in ($daemon.flags.fs_data_dirs | split row ",") {
-    mkdir $directory
-  }
+  make-data-directories $daemon
   let decision = if $kind == "master" { join-decision $node $daemon $runtime } else { [] }
   flagfile $node $daemon $digest
   | append $decision
@@ -243,19 +327,32 @@ def "main prepare" [node_file: path, kind: string, daemon_file: path, runtime: p
   | save --force ($runtime | path join $"($kind).flags")
 }
 
-# Restarts the master when it runs with another unit or other flags than the
-# node now has. The tablet server's start, in the node's rolling turn, runs
-# this as root.
-def "main restart-master" [node_file: path, daemon_file: path, runtime: path, digest: string, unit: string] {
-  let node = open $node_file
-  if not $node.selected { return }
+def "main prepare-master" [node_file: path, daemon_file: path, runtime: path, digest: string] {
+  prepare $node_file master $daemon_file $runtime $digest
+}
+
+# The main process, which becomes the tablet server once discovery has
+# resolved the node.
+def "main serve" [node_file: path, daemon_file: path, runtime: path, discovery: string] {
+  while not ($node_file | path exists) {
+    if (^systemctl is-failed --quiet $discovery | complete).exit_code == 0 {
+      error make {msg: $"($discovery) failed."}
+    }
+    sleep 1sec
+  }
+  prepare $node_file tserver $daemon_file $runtime
+  let command = program (open $node_file) yb-tserver
+  exec $command $"--flagfile=($runtime)/tserver.flags"
+}
+
+# Whether a selected node's master does not run, or runs with another unit or
+# other flags than the node now has.
+def master-changed [node: record, daemon: record, runtime: path, digest: string] {
+  if not $node.selected { return false }
   let running = try {
     open --raw ($runtime | path join master.flags) | lines | where {|line| not ($line | str starts-with "--master_join_existing_universe=") }
   } catch { [] }
-  if $running != (flagfile $node (open $daemon_file) $digest) {
-    print $"Restarting ($unit) for its changed unit or flags"
-    ^systemctl restart $unit
-  }
+  $running != (flagfile $node $daemon $digest)
 }
 
 # `--master_join_existing_universe` only matters to a master without its sys
@@ -274,7 +371,7 @@ def "main restart-master" [node_file: path, daemon_file: path, runtime: path, di
 # remove the master directory of its state directory, and start it once the
 # cluster has a leader.
 def join-decision [node: record, daemon: record, runtime: path] {
-  let data = $daemon.flags.fs_data_dirs | split row "," | first
+  let data = data-directory $daemon
   rm --force ($runtime | path join joining.json)
   if ($data | path join $catalog | path exists) {
     return []
@@ -289,16 +386,6 @@ def join-decision [node: record, daemon: record, runtime: path] {
   }
   if ($node.others | is-empty) {
     return []
-  }
-  # Until the mesh lists another member of the service, none is reachable.
-  let peers = $"/run/idr-mesh/peers/($node.meshId).json"
-  let deadline = (date now) + 2min
-  loop {
-    let members = try { open $peers | get members.name } catch { [] }
-    if ($node.others | any {|name| $name in $members }) or ((date now) > $deadline) {
-      break
-    }
-    sleep 2sec
   }
   # A running cluster's leader may be in an election: ask a few times.
   for round in 1..3 {
@@ -378,14 +465,16 @@ def "main master-ready" [node_file: path] {
     exit 1
   }
   let own = $masters | where {|master| $node.host in $master.hosts }
-  if not (($masters | any {|master| $master.role == "LEADER" }) and ($own | any {|master| $master.role in ["LEADER" "FOLLOWER"] })) {
-    exit 1
-  }
+  let led = $masters | any {|master| $master.role == "LEADER" }
+  if $led and ($own | any {|master| $master.role in ["LEADER" "FOLLOWER"] }) { return }
+  exit 1
 }
 
 # Applies the flags that upstream rereads at runtime, as the tablet server's
-# flags now give them.
+# flags now give them. A node that still waits for its cluster reads them when
+# it starts the tablet server.
 def "main reload" [node_file: path, daemon_file: path] {
+  if not ($node_file | path exists) { return }
   let node = open $node_file
   let daemon = open $daemon_file
   for flag in [ysql_hba_conf_csv ysql_ident_conf_csv] {
@@ -395,24 +484,19 @@ def "main reload" [node_file: path, daemon_file: path] {
 }
 
 # Creates the declared roles and databases and applies the cluster's
-# placement, once YSQL answers.
+# placement, once the cluster answers.
 def "main reconcile" [node_file: path, plan_file: path] {
-  let node = open $node_file
   let plan = open $plan_file
-  if $plan.script != null {
-    loop {
-      let answered = try {
-        with-env (ysql-environment $node) { capture (program $node ysqlsh) "-X" "-c" "SELECT 1" }
-        true
-      } catch { false }
-      if $answered {
-        break
-      }
-      sleep 3sec
-    }
-    let passwords = $plan.passwords
+  let passwords = $plan.passwords
     | transpose variable file
     | reduce --fold {} {|password, all| $all | insert $password.variable (flag-value {file: $password.file}) }
+  # A member can be running before discovery has assigned the masters.
+  # An ordinary change of a serving cluster still waits for reconciliation.
+  let serving = try { (open $plan.report).ready } catch { false }
+  if not $serving { ^systemd-notify --ready }
+  let node = await-node $node_file
+  if $plan.script != null {
+    await-ysql $node
     retry 10 {
       with-env ((ysql-environment $node) | merge $passwords) {
         run-external (program $node ysqlsh) "-X" "-q" "-v" "ON_ERROR_STOP=1" "-f" $plan.script
@@ -420,17 +504,21 @@ def "main reconcile" [node_file: path, plan_file: path] {
     }
   }
   if $plan.placement != null {
+    await-answer { admin $node list_all_masters }
     retry 10 { admin $node modify_placement_info $plan.placement $"($plan.replicationFactor)" }
   }
+  if $serving { ^systemd-notify --ready }
 }
 
 # ExecCondition of the backup: its timer started it, and this instance
 # holds the backup lease. The main unit's start, which wants the backup unit,
-# takes none.
-def "main backup-due" [] {
+# takes none. A backup missed while the machine was off is due at the main
+# unit's start, before YSQL answers.
+def "main backup-due" [node_file: path] {
   if ($env.TRIGGER_UNIT? | is-empty) {
     exit 1
   }
+  await-ysql (await-node $node_file)
   let lease = try { open /run/idr-mesh/leases/backup.json } catch { exit 1 }
   if not ($lease.held and ($lease.until * 1_000_000_000 > (date now | into int))) {
     exit 1

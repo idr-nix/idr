@@ -14,7 +14,8 @@ for key, name in json.loads(os.getenv("IDR_SECRET_ENV", "{}")).items():
 
 from glitchtip.settings import *  # noqa: E402,F403
 
-INSTALLED_APPS = [*INSTALLED_APPS, "idr_gt"]
+# Django takes a management command from the first app that has it.
+INSTALLED_APPS = ["idr_gt", *INSTALLED_APPS]
 SECRET_KEY_FALLBACKS = [
     credential(name) for name in json.loads(os.getenv("IDR_FALLBACKS", "[]"))
 ]

@@ -136,10 +136,10 @@ top: {
     ["segment_writer" "lifecycler" "ring" "kvstore" "store"]
   ];
   voters = "pyroscope-voters";
-  directory = mesh.sharedDirectory;
+  proposesVoters = cfg.replicas.enable && discoversMetastore;
   launcher = lib.getExe (pkgs.writers.writeNuBin "idr-pyroscope-replica" {
-    makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.coreutils pkgs.getent])];
-  } (builtins.readFile ./replica.nu));
+    makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.coreutils pkgs.curl pkgs.getent systemdPackage])];
+  } (builtins.readFile ../mesh/own-address.nu + builtins.readFile ../mesh/await-peer.nu + builtins.readFile ./replica.nu));
 
   wrongCollectors = lib.attrNames (lib.filterAttrs (_: collector: lib.any (port: port != cfg.port) collector.ports) cfg.collectors);
 
@@ -403,26 +403,51 @@ in {
 
     systemd.service = {
       description = "Pyroscope profile store ${unit}";
-      serviceConfig = {
-        # Started once Pyroscope answers; failed once it has gone.
-        Type = "exec";
-        ExecStartPre =
-          lib.optional (cfg.replicas.enable && discoversMetastore)
-          "+${launcher} propose ${directory} ${mesh.id} ${voters} ${toString count} ${unit}"
-          ++ [(rendered.render configFile)];
-        ExecStartPost = top.idr-lib.waitForHttp pkgs "Pyroscope" "http://${authority}/ready";
-        # The wait ends when Pyroscope answers or has gone; a limit would
-        # stop a start that restores a large metastore, and start it over.
-        TimeoutStartSec = "infinity";
-        User = instance;
-        StateDirectory = instance;
-        StateDirectoryMode = "0700";
-        WorkingDirectory = state;
-        RuntimeDirectory = instance;
-        LoadCredential = rendered.credentials;
-        # Pyroscope lists the namespace's interfaces, and logs a warning for
-        # each of its components that cannot.
-        RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_NETLINK" "AF_UNIX"];
+      serviceConfig =
+        {
+          ExecStartPre = [(rendered.render configFile)];
+          # The start ends when Pyroscope answers or has gone. A limit would
+          # stop one that restores a large metastore and start it over.
+          TimeoutStartSec = "infinity";
+          User = instance;
+          StateDirectory = instance;
+          StateDirectoryMode = "0700";
+          WorkingDirectory = state;
+          RuntimeDirectory = [instance];
+          LoadCredential = rendered.credentials;
+          # Pyroscope lists the namespace's interfaces, and logs a warning for
+          # each of its components that cannot.
+          RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_NETLINK" "AF_UNIX"];
+        }
+        // (
+          if cfg.replicas.enable
+          then {
+            Type = "notify";
+            # The launcher reports its wait for peers, and the readiness
+            # monitor the startup check.
+            NotifyAccess = "all";
+          }
+          else {
+            Type = "exec";
+            ExecStartPost = top.idr-lib.waitForHttp pkgs "Pyroscope" "http://${authority}/ready";
+          }
+        );
+    };
+
+    # Only root proposes shared values, so the preset's dynamic user does not
+    # fit.
+    idr.preset.units = lib.mkIf proposesVoters {voters.enable = false;};
+    systemd.services = lib.mkIf proposesVoters {
+      voters = {
+        description = "Propose the metastore voters of ${unit}";
+        wantedBy = ["${unit}.service"];
+        partOf = ["${unit}.service"];
+        after = ["idr-mesh-netns@${unit}.service" "idr-mesh-prepare@${unit}.service"];
+        serviceConfig = {
+          ExecStart = "${launcher} propose ${mesh.sharedDirectory} ${mesh.id} ${voters} ${toString count} ${unit}";
+          Restart = "on-failure";
+          RestartSec = 5;
+        };
       };
     };
 
@@ -437,6 +462,7 @@ in {
       }
       (lib.mkIf cfg.replicas.enable {
         shared = lib.optional discoversMetastore voters;
+        startupCheck = [launcher "started" "http://${authority}"];
         rolling.enable = mkDefault true;
         instanceName = mkDefault {generate = true;};
         peers.${mesh.id} = {

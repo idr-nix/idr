@@ -29,6 +29,10 @@ top: {
           exec $program ...$args
         }
       } else {
+        if $name == "agent" {
+          # The agent exits while the member is in neither the primary nor the secondary state.
+          while (try { (open /run/idr-mesh-readiness/${unit}/status.json).ready } catch { false }) != true { sleep 1sec }
+        }
         let uri = $"mongodb://idr-backup:($password | url encode --all)@127.0.0.1:${toString cfg.settings.net.port}/?authSource=admin"
         with-env {PBM_MONGODB_URI: $uri} {
           if ($args | first 1) == ["backup"] {
@@ -45,7 +49,7 @@ top: {
       }
     }
   '';
-  run = program: "${runner} backup ${lib.getExe' pbm program}";
+  run = "${runner} backup ${lib.getExe' pbm "pbm"}";
   credentials = secret: "password:${toString secret.path}";
   timer = pkgs.writers.writeNu "mongodb-snapshot" ''
     def main [] {
@@ -133,7 +137,7 @@ in {
         serviceConfig = {
           DynamicUser = true;
           LoadCredential = [(credentials backup.password)];
-          ExecStart = run "pbm-agent";
+          ExecStart = "${runner} agent ${lib.getExe' pbm "pbm-agent"}";
           Restart = "always";
           RestartSec = 10;
         };
@@ -158,7 +162,7 @@ in {
           LoadCredential = [(credentials backup.password)] ++ settings.credentials;
           ExecCondition = timer;
           ExecStartPre = settings.render "/run/${runtime}/settings.json";
-          ExecStart = ["${run "pbm"} config --wait --file=/run/${runtime}/settings.json" "${run "pbm"} backup --type=logical --wait"];
+          ExecStart = ["${run} config --wait --file=/run/${runtime}/settings.json" "${run} backup --type=logical --wait"];
           TimeoutStartSec = "infinity";
         };
       };

@@ -10,7 +10,18 @@
   ...
 }: let
   enabled = lib.filterAttrs (_: service: service.rolling.enable) meshServices;
-  deferred = lib.filterAttrs (_: service: !service.rolling.wait) enabled;
+  timeout = config.idr.mesh.verificationTimeoutSeconds;
+  active = lib.filterAttrs (name: _: config.systemd.services.${name}.enable) enabled;
+  synchronous = lib.filterAttrs (_: service: service.rolling.wait == null) active;
+  deferred = lib.filterAttrs (_: service: service.rolling.wait != null) enabled;
+  verified = lib.filterAttrs (_: service: service.rolling.wait != 0) active;
+  handoff = config.idr.network.enable && lib.any (name: deferred ? ${name}) config.idr.network.publishedUnits;
+  verification = pkgs.writeText "idr-mesh-verification.json" (builtins.toJSON (lib.mapAttrs (_: service: [service.ipv6Prefix service.id]) verified));
+  longest = services:
+    lib.foldl' lib.max 0 (lib.mapAttrsToList (_: service:
+      service.rolling.admissionTimeoutSeconds + lib.defaultTo 0 service.rolling.wait)
+    services);
+  window = longest (lib.intersectAttrs deferred verified);
   # These directives are ignored or handled as reloads by the NixOS service
   # unit comparison. Their changes must never trigger an asynchronous restart.
   ignored = [
@@ -46,18 +57,19 @@
       }
       lines)
     .kept;
-  generation = name:
+  generations = lib.mapAttrs (name: _:
     builtins.hashString "sha256" (lib.concatStringsSep "\n" (lib.filter
       (line: !(lib.any (directive: lib.hasPrefix "${directive}=" line) ignored))
-      (outsideInstall (lib.splitString "\n" config.systemd.units."${name}.service".text))));
+      (outsideInstall (lib.splitString "\n" config.systemd.units."${name}.service".text)))))
+  enabled;
   # The digest as a file of its own, which a drop-in, outside the unit text
   # that it digests, gives each invocation as its credential.
-  digests = lib.mapAttrs (name: _: pkgs.writeText "idr-mesh-roll-${name}-generation" (generation name)) enabled;
+  digests = lib.mapAttrs (name: digest: pkgs.writeText "idr-mesh-roll-${name}-generation" digest) generations;
   configFor = name: service:
     pkgs.writeText "idr-mesh-roll-${name}.json" (builtins.toJSON {
       inherit (service.rolling) drainSeconds admissionTimeoutSeconds restartCheck;
-      waitForRollout = service.rolling.wait;
-      generation = generation name;
+      waitForRollout = service.rolling.wait == null;
+      generation = generations.${name};
     });
   # All commands in the stable drain unit use the active /etc entry point.
   # A package-only deploy must not independently restart its stop hook.
@@ -72,15 +84,35 @@
   };
   profiles = lib.mapAttrs configFor enabled;
 in {
+  options.idr.mesh.verificationTimeoutSeconds = lib.mkOption {
+    type = lib.types.ints.positive;
+    default = 120;
+    description = "Seconds a deployment waits for the replacements of healthy mesh services to pass their health checks after local startup.";
+  };
+  options.idr.mesh.rollingActivationSeconds = lib.mkOption {
+    type = lib.types.nullOr lib.types.ints.positive;
+    internal = true;
+    readOnly = true;
+    default =
+      if !config.idr.mesh.enable || verified == {}
+      then null
+      else timeout + longest synchronous + window;
+    description = "Time reserved for rolling restart admission, exit waits and verification when sizing deployment timeouts.";
+  };
   config = lib.mkIf config.idr.mesh.enable {
+    # Observe the old cluster while the switch still holds every unit up.
+    system.preSwitchChecks.idr-mesh-health = lib.mkIf (active != {}) ''
+      if [ "$2" = test ] || [ "$2" = switch ]; then
+        ${lib.getExe (pkgs.callPackage ./. {})} turn plan ${verification}
+      fi
+    '';
     assertions = lib.concatLists (lib.mapAttrsToList (name: service: [
         {
-          assertion = service.rolling.wait || !config.systemd.services.${name}.reloadIfChanged;
-          message = "idr.mesh.rolling.wait = false on ${name} needs a restart-managed service; use reloadTriggers for settings applied by reload.";
+          assertion = service.rolling.wait == null || !config.systemd.services.${name}.reloadIfChanged;
+          message = "A numeric idr.mesh.rolling.wait on ${name} needs a restart-managed service; use reloadTriggers for settings applied by reload.";
         }
         {
-          # Their start runs the readiness ExecStartPost while the program
-          # still sets up its credentials.
+          # A failed exec must fail the start before a deployment continues.
           assertion = !(lib.elem (config.systemd.services.${name}.serviceConfig.Type or "simple") ["simple" "idle"]);
           message = "idr.mesh.rolling on ${name} needs a service type other than simple or idle, such as exec.";
         }
@@ -92,9 +124,13 @@ in {
       ])
       enabled);
 
-    environment.etc = lib.mapAttrs' (name: file:
-      lib.nameValuePair "idr-mesh/rolling/${name}.json" {source = file;})
-    profiles;
+    environment.etc =
+      lib.mapAttrs' (name: file:
+        lib.nameValuePair "idr-mesh/rolling/${name}.json" {source = file;})
+      profiles
+      // lib.optionalAttrs (deferred != {}) {
+        "idr-mesh/deferred.json".text = builtins.toJSON (lib.mapAttrs (name: service: [generations.${name} service.rolling.wait]) (lib.intersectAttrs deferred active));
+      };
     # Loaded with the unit, so an invocation keeps the definition that it
     # started with.
     systemd.packages = lib.mapAttrsToList (name: digest:
@@ -118,8 +154,57 @@ in {
         Accept = true;
       };
     };
-    systemd.services =
+    systemd.timers.idr-mesh-roll-retry = lib.mkIf (deferred != {}) {
+      description = "Retry outstanding mesh restarts";
+      timerConfig = {
+        OnActiveSec = "30s";
+        OnUnitInactiveSec = "30s";
+        AccuracySec = "1s";
+      };
+    };
+    systemd.services = lib.mkMerge [
+      (import ./rolling-order.nix {inherit config lib deferred;})
       {
+        idr-mesh-roll-retry = lib.mkIf (deferred != {}) {
+          description = "Apply pending mesh service definitions";
+          after = ["idr-mesh-verify.service"];
+          # A private mount namespace would hide the running units'
+          # credentials, which identify their generations.
+          serviceConfig = hardening.hostMounts {
+            Type = "oneshot";
+            ExecStart = "${turn} retry";
+            CapabilityBoundingSet = "CAP_DAC_READ_SEARCH";
+            RestrictAddressFamilies = ["AF_UNIX"];
+            RestrictNamespaces = true;
+            SystemCallFilter = hardening.systemCallFilter;
+          };
+        };
+        idr-mesh-verify = lib.mkIf (enabled != {}) {
+          description = "Coordinate mesh restarts and verify readiness after deployment";
+          wantedBy = lib.optional (active != {}) "multi-user.target";
+          # A published receiver must have its restart queued before the
+          # commit job can hand it a new port.
+          before = lib.optional handoff "idr-network-commit.service";
+          after =
+            map (name: "${name}.service") (lib.attrNames synchronous)
+            ++ lib.optional (deferred != {} && config.idr.network.enable && !handoff) "idr-network-commit.service";
+          # A forced switch can skip all pre-switch checks. Still submit
+          # changed definitions after systemd has reloaded the units.
+          unitConfig.ConditionPathExists =
+            if deferred == {}
+            then "/run/idr-mesh-roll/verify.json"
+            else "/run/nixos/switch-to-configuration.lock";
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = "${turn} verify ${toString timeout}";
+            # A fast exit can be followed by a long startup governed by
+            # the workload's own TimeoutStartSec.
+            TimeoutStartSec =
+              if window == 0
+              then timeout + 30
+              else "infinity";
+          };
+        };
         "idr-mesh-turn@" = config.idr.mesh.etcdClient {
           description = "Process one local mesh turn request";
           after = meshEtcd.targets;
@@ -138,7 +223,7 @@ in {
           };
         };
       }
-      // lib.optionalAttrs (enabled != {}) {
+      (lib.optionalAttrs (enabled != {}) {
         "idr-mesh-drain@" = {
           description = "Coordinate stopping mesh workload %i";
           # Only for an invocation that started with its rollouts, whose
@@ -163,44 +248,17 @@ in {
         };
         "idr-mesh-roll-finish@" = template "Reconcile the mesh turn for %i" "finish";
         "idr-mesh-roll-failed@" = template "Report the outcome of a mesh rollout of %i" "verdict";
-      }
-      // lib.mapAttrs (name: service: {
-        wants = ["idr-mesh-drain@${name}.service"];
-        restartIfChanged = lib.mkIf (!service.rolling.wait) false;
-        serviceConfig.ExecStartPost = lib.mkAfter ["${lib.getExe (pkgs.callPackage ./readiness {})} wait /run/idr-mesh-readiness/${name}/status.json"];
       })
-      enabled
-      // lib.mapAttrs' (name: _:
-        lib.nameValuePair "idr-mesh-roll-request-${name}" {
-          description = "Stage background rollout of ${name}";
-          wantedBy = ["multi-user.target"];
-          restartTriggers = [profiles.${name}];
-          stopIfChanged = false;
-          serviceConfig = {
-            Type = "oneshot";
-            RemainAfterExit = true;
-            ExecStart = "${turn} stage ${name}";
-          };
+      (lib.mapAttrs (name: service: {
+          wants = ["idr-mesh-drain@${name}.service"];
+          restartIfChanged = lib.mkIf (service.rolling.wait != null) false;
+          # Direct publications bypass mesh discovery. Keep their handoff
+          # behind the receiver's traffic checks.
+          serviceConfig.ExecStartPost =
+            lib.mkIf (lib.elem name config.idr.network.publishedUnits)
+            (lib.mkAfter ["${lib.getExe (pkgs.callPackage ./readiness {})} wait /run/idr-mesh-readiness/${name}/status.json"]);
         })
-      deferred
-      // lib.mapAttrs' (name: _:
-        lib.nameValuePair "idr-mesh-roll-worker-${name}" {
-          description = "Apply staged mesh rollouts of ${name}";
-          wantedBy = ["multi-user.target"];
-          after = ["idr-mesh-turn.socket"];
-          stopIfChanged = false;
-          # A private mount namespace hides other units' credentials. Without
-          # the running generation the worker requests a needless restart.
-          serviceConfig = hardening.hostMounts {
-            ExecStart = "${turn} worker ${name}";
-            Restart = "always";
-            RestartSec = 2;
-            CapabilityBoundingSet = "CAP_DAC_READ_SEARCH";
-            RestrictAddressFamilies = ["AF_UNIX"];
-            RestrictNamespaces = true;
-            SystemCallFilter = hardening.systemCallFilter;
-          };
-        })
-      deferred;
+        enabled)
+    ];
   };
 }

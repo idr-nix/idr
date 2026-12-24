@@ -108,8 +108,9 @@ top: {lib, ...}: {
             ];
             systemd.tmpfiles.rules = ["f /var/lib/idr-ceph-nfs-files/kept 0600 root root - original"];
             system.services.s3 = {config, ...}: {
-              imports = [top.self.modules.service.mesh top.self.modules.service.ceph-rgw clients.rgw-a.module common.manual];
+              imports = [top.self.modules.service.mesh top.self.modules.service.ceph-rgw clients.rgw-a.module];
               idr.mesh.id = gateway;
+              idr.mesh.rolling.enable = true;
               idr.mesh.peers.${consumer} = {
                 psk = common.key "client-psk";
                 inbound.rgw = {
@@ -178,9 +179,19 @@ top: {lib, ...}: {
       testScript =
         common.script
         + ''
-          form_cluster((gamma, "s3"), (gamma, "files"), (alpha, "shopper"))
+          with subtest("the gateway waits for the cluster outside the deployment"):
+              start_all()
+              alpha.wait_for_unit("idr-etcd-rbac-main.service")
+              gamma.wait_for_unit("s3.service", timeout=60)
+              gamma.wait_for_unit("multi-user.target", timeout=60)
+              before = gamma.succeed("systemctl show s3 -P InvocationID")
+              gamma.succeed("/run/current-system/bin/switch-to-configuration test", timeout=60)
+              gamma.succeed("systemctl is-active s3.service", "jq -e '.ready == false' /run/idr-mesh-readiness/s3/status.json")
+              assert gamma.succeed("systemctl show s3 -P InvocationID") == before
+          form_cluster((gamma, "files"), (alpha, "shopper"))
           alpha.wait_until_succeeds(admin + "fs ls --format json | jq -e '.[0].name == \"shared\"'", timeout=120)
           started(gamma, "s3", 120)
+          gamma.wait_until_succeeds("jq -e .ready /run/idr-mesh-readiness/s3/status.json", timeout=120)
           started(gamma, "files", 120)
           started(alpha, "shopper", 120)
           gateway = "idr-ceph ceph radosgw-admin "
@@ -239,7 +250,10 @@ top: {lib, ...}: {
               alpha.succeed("umount /mnt/nfs")
 
           with subtest("a user that leaves the configuration keeps its bucket and loses its access"):
+              before = gamma.succeed("systemctl show s3 -P InvocationID")
               switch("without-user")
+              gamma.succeed("systemctl is-active s3.service")
+              assert before != gamma.succeed("systemctl show s3 -P InvocationID")
               alpha.wait_until_succeeds(gateway + "user info --uid reports | jq -e '.suspended == 1 and (.keys | length == 0)'", timeout=180)
               # The gateway restarted with its new setting, and refuses the user.
               alpha.wait_until_succeeds("(S3_PORT=8081 s3 /orders/first >&2 && exit 1) || test $? -eq 22", timeout=120)

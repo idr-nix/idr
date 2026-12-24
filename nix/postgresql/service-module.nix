@@ -21,8 +21,7 @@ top: {
   };
   apiPort = import ./api-port.nix;
   major = lib.versions.major cfg.package.version;
-  etcdName = "${cfg.etcd.meshId}.mesh";
-  etcdHost = "${etcdName}:${toString cfg.etcd.port}";
+  etcdHost = "${cfg.etcd.meshId}.mesh:${toString cfg.etcd.port}";
   settingsValue = types.oneOf [types.bool types.int types.float types.str (types.listOf types.str)];
   # The dynamic configuration as declared, with the parameters of every
   # member. A deployment writes it to etcd; Patroni applies it.
@@ -36,8 +35,9 @@ top: {
   patroniConfig = config.idr.secrets.patroni;
   template = pkgs.writeText "${instance}-patroni.json" (builtins.toJSON (shared.marked cfg.patroni.settings));
   launch = pkgs.writers.writeNu "idr-postgresql-launch" {
-    makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.getent pkgs.patroni])];
-  } (builtins.readFile ./scripts/launch.nu);
+    makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.getent pkgs.patroni systemdPackage])];
+  } (builtins.readFile ../mesh/await-peer.nu + builtins.readFile ./scripts/launch.nu);
+  startup = pkgs.writers.writeNu "idr-postgresql-startup" (builtins.readFile ./scripts/await-leader.nu);
   apply = pkgs.writers.writeNu "idr-postgresql-apply" (builtins.readFile ./scripts/apply.nu);
   roleNames = lib.attrNames cfg.roles;
   metrics = "${state}/metrics.prom";
@@ -323,8 +323,10 @@ in {
       }
       // cfg.internal);
 
+    # A reload must not end the launcher while it waits for etcd. Patroni
+    # reads its configuration after that and handles the signal itself.
     process.argv =
-      [launch patroniConfig.path pgdata major (toString cfg.port) (toString apiPort) etcdName]
+      [(lib.getExe' pkgs.coreutils "env") "--ignore-signal=HUP" launch patroniConfig.path pgdata major (toString cfg.port) (toString apiPort) cfg.etcd.meshId]
       ++ lib.optional (!(cfg.patroni.settings ? name)) "--mesh-name";
 
     systemd.service = {
@@ -345,11 +347,11 @@ in {
         # A mode would apply to the mesh's readiness directory too, which the
         # mesh agent reads. Patroni writes its files outside the data with the
         # umask instead.
-        RuntimeDirectory = instance;
-        Type = "exec";
-        # The start lasts until the member is ready, through Patroni's copy
-        # of the leader or a restore, which a timeout would cancel and
-        # begin anew.
+        RuntimeDirectory = [instance];
+        Type = "notify";
+        NotifyAccess = "all";
+        # The start can last through Patroni's copy of the leader or a
+        # restore, which a timeout would cancel and begin anew.
         TimeoutStartSec = "infinity";
         ExecReload = "${lib.getExe' pkgs.coreutils "kill"} -HUP $MAINPID";
         # Patroni stops PostgreSQL, and a primary hands over to the
@@ -384,6 +386,7 @@ in {
         port = apiPort;
         path = "/readiness?lag=16MB";
       };
+      startupCheck = ["${startup}" "http://localhost:${toString apiPort}"];
       rolling = {
         enable = true;
         # A draining primary would leave the mesh's names while it is still

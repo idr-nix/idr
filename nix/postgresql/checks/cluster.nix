@@ -141,11 +141,32 @@ top: {lib, ...}: {
         def started():
             return {name: query(machine, "SELECT pg_postmaster_start_time()") for name, machine in members.items()}
 
-        start_all()
-        alpha.wait_for_unit("orders-store.service")
-        for machine in members.values():
-            machine.wait_for_unit("orders.service")
+        def wait_ready():
+            for machine in members.values():
+                machine.wait_until_succeeds("jq -e .ready /run/idr-mesh-readiness/orders/status.json", timeout=60)
+
+        # A deployment finishes although the member cannot be ready yet.
+        def deployed_while_waiting(machine):
+            machine.wait_for_unit("orders.service", timeout=120)
+            machine.wait_for_unit("multi-user.target", timeout=60)
+            machine.succeed("/run/current-system/bin/switch-to-configuration test", timeout=60)
+            machine.succeed("test $(systemctl show orders -P SubState) = running")
+            machine.succeed("jq -e '.ready == false' /run/idr-mesh-readiness/orders/status.json")
+
+        with subtest("a member waits for its etcd store outside the deployment"):
+            alpha.start()
+            alpha.wait_for_unit("orders-store.service")
+            retry(lambda _: leads(alpha), 180)
+            alpha.succeed("systemctl stop orders-store.service")
+            beta.start()
+            deployed_while_waiting(beta)
+            # A reload leaves the waiting member running.
+            invocation = beta.succeed("systemctl show orders -P InvocationID")
+            beta.succeed("systemctl reload orders.service")
+            alpha.succeed("systemctl start orders-store.service")
         wait_settled()
+        wait_ready()
+        assert beta.succeed("systemctl show orders -P InvocationID") == invocation
 
         def reader(recovery):
             command = client("shop") + " -p 5433 -c 'SELECT pg_is_in_recovery(), count(*) >= 1 FROM entries'"
@@ -269,10 +290,15 @@ top: {lib, ...}: {
             missing = acknowledged - stored
             assert not missing, f"acknowledged commits lost: {sorted(missing)[:10]}"
 
-        with subtest("the crashed member rejoins as a replica"):
+        with subtest("the crashed member waits for the last leader and rejoins as a replica"):
+            alpha.succeed("systemctl stop orders.service")
             beta.start()
-            beta.wait_for_unit("orders.service")
+            deployed_while_waiting(beta)
+            beta.wait_until_succeeds("test \"$(idr-postgresql orders -XAtq -c 'SELECT pg_is_in_recovery()')\" = t", timeout=120)
+            beta.succeed("jq -e '.ready == false' /run/idr-mesh-readiness/orders/status.json")
+            alpha.succeed("systemctl start orders.service")
             wait_settled()
+            wait_ready()
             reader("t")
             assert leader() == alpha
             assert set(by_name) == {m["name"] for m in view()}

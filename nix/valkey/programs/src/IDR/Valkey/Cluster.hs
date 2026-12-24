@@ -31,7 +31,6 @@ import IDR.Valkey.Kernel.Types qualified as K
 import IDR.Valkey.Render
 import IDR.Valkey.Resp
 import MAlonzo.Code.IDR.Valkey.Foreign (step)
-import System.Exit (ExitCode (..), exitWith)
 import System.FilePath ((</>))
 import Text.Read (readMaybe)
 
@@ -131,7 +130,7 @@ form d cl c = do
     void (command_ 5 c ["CONFIG", "SET", "cluster-announce-human-nodename", nodename cl])
   me <- view c
   if me.primary == me.node && not me.owns
-    then decide me 60
+    then decide me 0
     else do
       -- After a full renumbering none of nodes.conf's endpoints may
       -- answer. Reconnect to known node IDs at their current addresses.
@@ -172,14 +171,10 @@ form d cl c = do
           logLine ("Taking the shard's slots " <> show first <> "-" <> show final)
           void (command_ 10 c ["CLUSTER", "ADDSLOTSRANGE", BC.pack (show first), BC.pack (show final)])
         (K.Stay, _, _) -> meet >> logLine "Joining as a primary awaiting slot transfers"
-        _
-          | n <= 0 -> do
-              logLine "No member of the shard to follow yet; starting again"
-              exitWith (ExitFailure 1)
-          | otherwise -> do
-              when (n `mod` 15 == 0) (logLine "Waiting for all declared members to answer, or for the shard's preferred primary")
-              threadDelay 2000000
-              decide me (n - 1)
+        _ -> do
+          when (n `mod` 15 == 0) (logLine "Waiting for all declared members to answer, or for the shard's preferred primary")
+          threadDelay 2000000
+          decide me (n + 1)
     -- The node knows the primary once the cluster's handshake with it ends.
     follow :: ByteString -> Int -> IO ()
     follow primary n =

@@ -8,6 +8,7 @@
   inherit (lib) types mkOption;
   unit = config.systemd.unitName;
   cfg = config.idr.etcd;
+  metrics = import ./metrics.nix lib;
   mesh = config.idr.mesh;
   automatic = cfg.initialMembers != null;
   clustered = automatic || lib.length cfg.members > 1;
@@ -31,8 +32,10 @@
     then toString value.path
     else value;
   node = pkgs.writers.writeNu "idr-etcd-member" {
-    makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.coreutils cfg.package])];
+    makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.coreutils cfg.package pkgs.systemd])];
   } (builtins.readFile ./membership.nu);
+  membership = import ./membership.nix {inherit top lib unit cfg node parameters;};
+  metricsURL = metrics.local cfg;
   parameters = pkgs.writeText "etcd-${unit}-membership.json" (builtins.toJSON {
     inherit unit node;
     inherit (mesh) id;
@@ -149,11 +152,13 @@ in {
       }
     ];
     idr.etcd.initialClusterState = lib.mkIf automatic "existing";
+    idr.etcd.settings.listen-metrics-urls = lib.mkIf clustered (lib.mkDefault (metrics.default [cfg.peerPort cfg.clientPort]));
     idr.secrets-used = lib.mkIf automatic secrets;
     # Raft streams can remain attached to the old local address long
     # after DNS has changed. Only the member that moved must reconnect.
     idr.network.restartOnAddressChange = lib.mkDefault clustered;
     idr.mesh = {
+      units = lib.optional automatic "promote";
       instanceName = lib.mkIf automatic (lib.mkDefault {generate = true;});
       shared = lib.optional automatic enrollment;
       reloadOnShared = lib.mkIf automatic (lib.mkDefault false);
@@ -169,20 +174,35 @@ in {
           };
         };
       };
+      # etcd opens its client port before it can serve. For HTTPS, its
+      # local metrics listener answers the same readiness request.
       healthChecks.ready =
-        if scheme "" == "https"
-        then {tcp.port = cfg.clientPort;}
-        else {
+        if scheme "" == "http"
+        then {
           http = {
             port = cfg.clientPort;
             path = "/readyz";
           };
-        };
-      # The TCP probe alone would publish an HTTPS learner before promotion.
-      healthChecks.voter = lib.mkIf (automatic && scheme "" == "https") {
+        }
+        else if metricsURL != ""
+        then {
+          http = {
+            host = "127.0.0.1";
+            port = lib.toInt (lib.last (lib.splitString ":" metricsURL));
+            path = "/readyz";
+          };
+        }
+        else {tcp.port = cfg.clientPort;};
+      # A learner is active before its promotion, but serves no clients.
+      healthChecks.voter = lib.mkIf automatic {
         exec = [(lib.getExe' pkgs.coreutils "test") "!" "-e" "/var/lib/${unit}/idr-learner.json"];
       };
+      startupCheck = lib.mkIf (clustered && metricsURL != "") ["${node}" "started" metricsURL];
       rolling.enable = lib.mkDefault clustered;
+    };
+    systemd.services = lib.mkIf automatic {
+      promote = membership.promote "promote" (map (secret: secret.group) secrets);
+      inherit (membership) confirm;
     };
     systemd.service = {
       description = "etcd mesh member ${
@@ -190,12 +210,15 @@ in {
         then unit
         else name
       }";
-      serviceConfig = lib.mkIf automatic {
-        SupplementaryGroups = map (secret: secret.group) secrets;
-        ExecStartPre = ["+${node} enroll ${parameters}"];
-        ExecStartPost = lib.mkBefore ["${node} promote ${parameters}" "+${node} confirm ${parameters}"];
-        TimeoutStartSec = lib.mkForce "infinity";
-      };
+      serviceConfig = lib.mkMerge [
+        (lib.mkIf automatic {NotifyAccess = "all";})
+        (lib.mkIf automatic {
+          User = membership.user;
+          SupplementaryGroups = map (secret: secret.group) secrets;
+          ExecStartPre = ["+${node} enroll ${parameters}"];
+          TimeoutStartSec = lib.mkForce "infinity";
+        })
+      ];
     };
   };
 }

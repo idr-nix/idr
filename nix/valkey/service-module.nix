@@ -288,8 +288,9 @@ top: {
     LimitNOFILE = lib.mkDefault 65536;
     Restart = "always";
     RestartSec = "2s";
-    # A start may wait for the other members, and loading a large data set
-    # takes as long as it does.
+    # A different on-disk format needs a configuration change or migration.
+    RestartPreventExitStatus = 78;
+    # Loading a large data set takes as long as it does.
     TimeoutStartSec = "infinity";
   };
 
@@ -766,10 +767,15 @@ in {
 
     configData."valkey.json".source = declarationFile;
 
-    process.argv =
-      if arbiter
-      then [server "${state}/sentinel.conf" "--sentinel"]
-      else [server "${runtime}/valkey.conf"];
+    process.argv = [
+      idr-valkey
+      (
+        if arbiter
+        then "sentinel"
+        else "serve"
+      )
+      declarationPath
+    ];
 
     systemd.service = {
       description = "Valkey ${unit}";
@@ -798,17 +804,14 @@ in {
           if arbiter
           then {
             Type = "notify";
-            ExecStartPre = ["${idr-valkey} sentinel-prepare ${declarationPath}"];
             ExecReload = "${idr-valkey} reload ${declarationPath}";
-            RuntimeDirectory = "valkey/${unit}-sentinel";
+            RuntimeDirectory = ["valkey/${unit}-sentinel"];
           }
           else {
             Type = "notify";
-            ExecStartPre = lib.optional automatic "+${idr-valkey} place ${declarationPath} ${config.idr.mesh.sharedDirectory}" ++ ["${idr-valkey} prepare ${declarationPath}"];
-            ExecStartPost = ["${idr-valkey} started ${declarationPath}"];
             ExecReload = "${idr-valkey} reload ${declarationPath}";
             ExecStop = "${idr-valkey} stop ${declarationPath}";
-            RuntimeDirectory = "valkey/${unit}";
+            RuntimeDirectory = ["valkey/${unit}"];
             # Valkey stops its own children.
             KillMode = "mixed";
             # A primary hands its role over first, and the data is saved.
@@ -818,6 +821,36 @@ in {
     };
 
     systemd.services = lib.mkMerge [
+      (lib.mkIf (replicated && !arbiter) {
+        join = {
+          description = "Place of Valkey ${unit} among its members";
+          bindsTo = ["${unit}.service"];
+          after = ["${unit}.service"];
+          serviceConfig =
+            removeAttrs sandbox ["StateDirectory" "StateDirectoryMode"]
+            // {
+              Type = "exec";
+              Restart = "on-failure";
+              ExecStart = "${idr-valkey} join ${declarationPath}";
+            };
+        };
+      })
+      # Proposes a shard as root, on the machine's side of the mesh.
+      (lib.mkIf automatic {
+        placement = {
+          description = "Shard proposals of Valkey ${unit}";
+          wantedBy = ["${unit}.service"];
+          bindsTo = ["${unit}.service"];
+          after = ["${unit}.service"];
+          unitConfig.StartLimitIntervalSec = 0;
+          serviceConfig = {
+            Type = "exec";
+            ExecStart = "${idr-valkey} place ${declarationPath} ${config.idr.mesh.sharedDirectory}";
+            Restart = "on-failure";
+            RestartSec = "2s";
+          };
+        };
+      })
       (lib.mkIf rebalance {
         rebalance = {
           description = "Slot transfers to new shards of Valkey ${unit}";
@@ -847,9 +880,8 @@ in {
             sandbox
             // {
               Type = "notify";
-              ExecStartPre = ["${idr-valkey} sentinel-prepare ${declarationPath}"];
-              ExecStart = "${server} ${state}/sentinel.conf --sentinel";
-              RuntimeDirectory = "valkey/${unit}-sentinel";
+              ExecStart = "${idr-valkey} sentinel ${declarationPath}";
+              RuntimeDirectory = ["valkey/${unit}-sentinel"];
             };
         };
       })
@@ -869,6 +901,7 @@ in {
       })
     ];
 
+    idr.preset.units = lib.mkIf automatic {placement.enable = false;};
     idr.network.restartOnAddressChange = lib.mkDefault replicated;
     idr.network.restartUnitsOnAddressChange = lib.optional (sentinel && !arbiter) "sentinel";
     idr.mesh = {
@@ -883,7 +916,7 @@ in {
       reloadOnShared = lib.mkIf automatic (lib.mkDefault false);
       instanceName = lib.mkIf (sentinel || automatic) (lib.mkDefault {generate = true;});
       initialInstance = lib.mkIf (sentinel && cfg.sentinel.initialPrimary) "valkey-founder";
-      units = lib.optional rebalance "rebalance" ++ lib.optional (sentinel && !arbiter) "sentinel" ++ lib.optionals exporter (lib.optional (!arbiter) "exporter" ++ lib.optional sentinel "sentinel-exporter");
+      units = lib.optional (replicated && !arbiter) "join" ++ lib.optional rebalance "rebalance" ++ lib.optional (sentinel && !arbiter) "sentinel" ++ lib.optionals exporter (lib.optional (!arbiter) "exporter" ++ lib.optional sentinel "sentinel-exporter");
       peers = lib.mkMerge (
         lib.mapAttrsToList (_: client: {
           ${client.meshId} = {

@@ -61,7 +61,7 @@ in {
             description = "Reconcile etcd users and roles";
             # The restart phase itself may already need the new permissions.
             stopIfChanged = false;
-            wantedBy = ["multi-user.target"];
+            wantedBy = lib.mkDefault ["multi-user.target"];
             wants = online ++ restartTargets;
             after = online ++ restartTargets;
             path = [rbac.package pkgs.coreutils pkgs.openssl];

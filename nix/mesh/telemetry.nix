@@ -39,7 +39,7 @@
     "idr-mesh-tls-renewed@.service"
   ];
   # ... and units of these names followed by a dash and the workload's.
-  workloadPrefixes = ["idr-mesh-ipv4" "idr-mesh-roll-request" "idr-mesh-roll-worker"];
+  workloadPrefixes = ["idr-mesh-ipv4"];
   workloadUnits = name:
     map (builtins.replaceStrings ["@."] ["@${name}."]) workloadTemplates
     ++ map (prefix: "${prefix}-${name}.service") workloadPrefixes;
@@ -93,6 +93,9 @@ in {
             "idr-mesh-turn.socket"
             # An instance for each request, from any workload.
             "idr-mesh-turn@.service"
+            "idr-mesh-roll-retry.service"
+            "idr-mesh-roll-retry.timer"
+            "idr-mesh-verify.service"
           ];
           metrics.mesh = {
             format = "prometheus";

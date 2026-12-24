@@ -1,6 +1,31 @@
 def main [definitions: path, reconcile: path, cli: path] {
   let profile = open $cli
-  ^rabbitmqctl await_startup
+  if $profile.peers == null {
+    ^rabbitmqctl await_startup
+    apply $definitions $reconcile $profile
+  } else {
+    await-boot
+    apply $definitions $reconcile $profile
+    ^systemd-notify --ready
+  }
+}
+
+# The unit counts as started while the broker waits for its peers. A broker
+# that does not answer is no such wait and holds up the start.
+def await-boot [] {
+  mut reported = false
+  loop {
+    let state = boot-state $env.HOME rabbitmqctl
+    if $state == "ready" { return }
+    if $state != "unreachable" and not $reported {
+      ^systemd-notify --ready
+      $reported = true
+    }
+    sleep 5sec
+  }
+}
+
+def apply [definitions: path, reconcile: path, profile: record] {
   # Give new quorum queues and streams their replicas when forming a cluster.
   # A member can be unavailable during an ordinary deployment.
   if $profile.peers != null {

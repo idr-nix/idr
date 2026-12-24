@@ -64,7 +64,7 @@ top: {lib, ...}: {
         start_all()
         for name, machine in [("alpha", alpha), ("beta", beta), ("gamma", gamma)]:
             machine.wait_for_unit(f"idr-etcd-main@{name}.service")
-        alpha.wait_for_unit("idr-etcd-rbac-main.service")
+        alpha.wait_until_succeeds("test $(systemctl show idr-etcd-rbac-main -P SubState) = exited")
         proxy.wait_for_unit("idr-etcd-proxy-application.service")
         local = "env -u ETCDCTL_CACERT ETCDCTL_ENDPOINTS=http://application.etcd.internal:1023 etcdctl "
         application = local + "--user=application:public-test-application "

@@ -216,7 +216,7 @@ in {
   imports = [
     (lib.modules.importApply ./physical/physical.nix top)
     (lib.modules.importApply ./activation.nix {
-      inherit checked pkg entries rootNeeds rootFiltered;
+      inherit checked pkg entries connected rootNeeds rootFiltered;
       inherit (top.idr-lib) hardening;
     })
     (lib.modules.importApply ./interfaces.nix args)

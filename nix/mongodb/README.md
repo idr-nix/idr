@@ -80,6 +80,14 @@ their order and deploy again before removing the old key.
 
 ### Operations
 
+A member's unit is active once MongoDB answers locally, also before the
+first election or during an initial copy. A router's unit is active while
+it waits for the config servers. Both receive traffic only once [the mesh
+reports them ready](../mesh/README.md#health-checks-and-rolling-restarts).
+Check `idr-mesh status` after a deployment. A member has 15 minutes to
+recover its storage by default. For more, raise
+`systemd.service.serviceConfig.TimeoutStartSec`.
+
 Keep the dataset and its `instance-name.json` together when moving a
 member. Another machine with empty storage joins as a new member.
 To retire one, disable its role, then run `rs.remove(host)` on the

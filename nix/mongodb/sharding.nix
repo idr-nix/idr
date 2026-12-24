@@ -127,7 +127,10 @@ top: {lib, ...}: {
       defaults.virtualisation.memorySize = lib.mkForce 3072;
       nodes.alpha.networking.extraHosts = "192.168.1.2 db.example.test";
       nodes.alpha.system.services = {
-        catalog = server "catalog";
+        catalog = {
+          imports = [(server "catalog")];
+          systemd.service.wantedBy = lib.mkOverride 900 [];
+        };
         shop = {
           imports = [nodes.beta.system.services.router.idr.mongodb.clients.shop.module];
           idr.mesh.id = "aaaa55555555";
@@ -175,6 +178,7 @@ top: {lib, ...}: {
         };
         inherit router;
       };
+      nodes.gamma.system.switch.enable = true;
       nodes.gamma.system.services = {
         second = server "second";
         inherit router;
@@ -183,9 +187,17 @@ top: {lib, ...}: {
         meshFixture.script
         + ''
           setup_mesh()
+          report = "/run/idr-mesh-readiness/router/status.json"
+          with subtest("A router is active and unready while it waits for the catalog"):
+              gamma.wait_for_unit("router.service", timeout=120)
+              gamma.wait_for_unit("multi-user.target", timeout=120)
+              gamma.succeed("/run/current-system/bin/switch-to-configuration test", timeout=60)
+              gamma.succeed("test $(systemctl show router -P SubState) = running")
+              gamma.wait_until_succeeds(f"jq -e '.ready == false' {report}", timeout=10)
+              alpha.succeed("systemctl start catalog.service")
           alpha.wait_for_unit("shop.service")
           for machine in [beta,gamma]:
-              machine.wait_for_unit("router.service")
+              machine.wait_until_succeeds(f"jq -e .ready {report}")
           client="${nodes.alpha.system.services.shop.idr.mongodb-client.shop.url}"
           shell="${lib.getExe' pkgs.pkgsLinux.mongosh "mongosh"}"
           alpha.wait_until_succeeds(inside(f"{shell} '{client}' -u shop -p shop-test --quiet --eval 'db.orders.insertOne({{region:14}})'","shop"))

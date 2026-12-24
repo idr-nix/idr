@@ -15,6 +15,7 @@ top: {
   inherit (import ./host-names.nix {inherit top;}) peerPort membershipPort namespace address peerURL serves tlsGroup tlsState tlsUnit;
   controller = import ./controller.nix {inherit top lib config;};
   cfg = config.idr.etcd;
+  metrics = import ./metrics.nix lib;
   connectivity = config.idr.connectivity;
   members = top.idr-lib.concatMapServices (unit: service:
     lib.optional ((service.idr.etcd.mode or null) == "host") (service.idr.etcd // {inherit unit;}))
@@ -26,6 +27,29 @@ top: {
   raft = cfg.privateNetwork.peers != [] && cfg.enable;
   linked = lib.filter (instance: (serves instance).https || instance.peers != {}) members;
   instances = lib.listToAttrs (map (instance: lib.nameValuePair "${instance.cluster}@${instance.name}" instance) members);
+  clustered = lib.filter (instance: instance.peers != {}) members;
+  # The start of a controller includes its run, except while the local
+  # member waits for a quorum. The member's metrics are in its namespace.
+  controllerStartup = instance: let
+    url = metrics.local instance;
+  in
+    lib.genAttrs (lib.optional ((cfg.clusters.${instance.cluster}.rbac or null) != null && url != "") "idr-etcd-rbac-${instance.cluster}") (_: {
+      after = ["${instance.unit}.service"];
+      environment.IDR_ETCD_AWAIT_QUORUM = "1";
+      serviceConfig = {
+        Type = lib.mkForce "exec";
+        ExecStartPost = [
+          ("+"
+            + utils.escapeSystemdExecArgs [
+              (lib.getExe' pkgs.util-linux "nsenter")
+              "--net=/run/idr-network/namespaces/${namespace instance}/namespace"
+              admission
+              "rbac-startup"
+              url
+            ])
+        ];
+      };
+    });
   network = {
     options,
     config,
@@ -198,6 +222,7 @@ in {
         }
       ];
     }
+    (lib.mkIf (cfg.enable && hasMembers) {systemd.services = lib.mkMerge (map controllerStartup clustered);})
     (lib.mkIf (cfg.enable && hasMembers) {
       assertions =
         lib.mapAttrsToList (name: instance: {

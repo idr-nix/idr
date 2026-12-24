@@ -18,7 +18,7 @@ top: {lib, ...}: {
             imports = [
               (meshFixture.mkService {
                 id = serviceId;
-                peers = [];
+                peers = [serviceId];
                 inherit body;
               })
             ];
@@ -42,8 +42,16 @@ top: {lib, ...}: {
                 enable = true;
                 minReady = lib.mkIf (body == "alpha-2") "33%";
                 maxUnavailable = lib.mkIf (body == "beta") "67%";
-                drainSeconds = 5;
-                restartCheck = [command "!" "-e" "/run/refuse-restart"];
+                drainSeconds =
+                  if body == "beta"
+                  then 3 # Stop the agent during routing grace.
+                  else 2;
+                restartCheck = [
+                  (toString (pkgs.pkgsLinux.writers.writeNu "mesh-restart-check" ''
+                    while ("/run/hold-${body}" | path exists) { sleep 100ms }
+                    if ("/run/refuse-restart" | path exists) { exit 1 }
+                  ''))
+                ];
                 # alpha's is waited out when its restart is refused; the others
                 # wait for alpha's turn before their own.
                 admissionTimeoutSeconds =
@@ -70,15 +78,19 @@ top: {lib, ...}: {
         }) {
           alpha.specialisation = let
             rollback = {
-              system.services.rolling.idr.mesh.rolling.wait = false;
+              system.services.rolling.idr.mesh.rolling.wait = 0;
               # A newer declaration than the other instances have.
               system.services.rolling.idr.mesh.declarations.order.file = lib.mkForce (declaration "B");
               systemd.services.rolling.environment.ROLLING_TEST_VERSION = "A";
-              # The test starts the worker after the rollback has been staged.
-              systemd.services.idr-mesh-roll-worker-rolling.wantedBy = lib.mkForce [];
+              systemd.timers.idr-mesh-roll-retry.timerConfig = {
+                OnActiveSec = lib.mkForce "3s";
+                OnUnitInactiveSec = lib.mkForce "3s";
+              };
             };
           in {
             rollback.configuration = rollback;
+            verify.configuration.systemd.services.rolling-2.environment.ROLLING_TEST_VERSION = "verify";
+            verify.configuration.idr.mesh.verificationTimeoutSeconds = 15;
             firewall.configuration.systemd.services.idr-network-dns.environment.IDR_MESH_TEST_GENERATION = "firewall";
             firewall.configuration.system.services = lib.genAttrs ["rolling" "rolling-2"] (_: {
               idr.mesh.peers."333333333333".inbound.health = {
@@ -152,6 +164,33 @@ top: {lib, ...}: {
           with subtest("the reports of instances whose runtime directories only they may enter list them in DNS"):
               alpha.succeed("test \"$(stat -c %a /run/mesh-test-alpha)\" = 700")
               beta.wait_until_succeeds(inside("getent ahostsv6 ${serviceId}.mesh") + " | awk '{print $1}' | sort -u | wc -l | grep -qx 3", timeout=60)
+          with subtest("the switch keeps the health requirement it saw before restarting"):
+              def change(tag, generation):
+                  old = inv(alpha, "rolling-2")
+                  alpha.succeed(f"systemd-run --unit={tag} --property=Type=oneshot --remain-after-exit --no-block "
+                                f"/run/booted-system{generation}/bin/switch-to-configuration test")
+                  phase(alpha, "draining", "rolling-2")
+                  alpha.succeed("touch /run/mesh-test-unready-alpha-2")
+                  alpha.wait_until_succeeds(f"systemctl is-active rolling-2 && test $(systemctl show rolling-2 -P InvocationID) != {old}", timeout=45)
+                  alpha.wait_until_succeeds("jq -e '.checks.serving == \"fail\"' /run/idr-mesh-readiness/rolling-2/status.json", timeout=20)
+
+              change("healthy-switch", "/specialisation/verify")
+              beta.succeed("touch /run/mesh-test-unready-beta")
+              alpha.wait_until_succeeds(inside("jq -e 'any(.members[]; .state == \"unready\")' /run/idr-mesh/peers/${serviceId}.json", "rolling-2"), timeout=30)
+              alpha.wait_until_succeeds("test $(systemctl show idr-mesh-verify -P ActiveState) = activating", timeout=30)
+              alpha.succeed("test $(systemctl show healthy-switch -P ActiveState) = activating")
+              alpha.wait_until_succeeds("systemctl is-failed healthy-switch.service", timeout=35)
+              alpha.succeed("journalctl -u idr-mesh-verify.service --grep 'Mesh readiness timed out after 15s for rolling-2'",
+                            "systemctl reset-failed healthy-switch.service",
+                            "rm /run/mesh-test-unready-alpha-2")
+              phase(alpha, "ready", "rolling-2")
+              change("degraded-switch", "")
+              alpha.wait_for_unit("degraded-switch.service", timeout=30)
+              alpha.succeed("jq -e '.ready == false' /run/idr-mesh-readiness/rolling-2/status.json")
+              alpha.succeed("rm /run/mesh-test-unready-alpha-2")
+              beta.succeed("rm /run/mesh-test-unready-beta")
+              all_ready()
+              phase(alpha, "ready", "rolling-2")
           with subtest("plain restarts wait for their turn, also of two instances on one machine, with the old invocation still serving"):
               before = {name: inv(machine) for name, machine in members.items()}
               second = inv(alpha, "rolling-2")
@@ -167,6 +206,8 @@ top: {lib, ...}: {
               # Its replacement runs, unready, and the turn stays with it.
               old = before["alpha"]
               alpha.wait_until_succeeds(f"i=$(systemctl show --property=InvocationID --value rolling.service); [ -n \"$i\" ] && [ \"$i\" != {old} ] && jq -e --arg i \"$i\" '.invocation == $i and .checks.serving == \"fail\"' /run/idr-mesh-readiness/rolling/status.json", timeout=60)
+              alpha.succeed("systemctl is-active rolling.service")
+              alpha.wait_until_succeeds(f"{admin} get {prefix}health/ --prefix -w json | jq -e '[.kvs[].value | @base64d | fromjson | select(.state == \"ready\")] | length == 2'", timeout=30)
               alpha.succeed(f"{turn} | jq -e '.invocation == \"{old}\"'")
               assert inv(beta) == before["beta"] and inv(alpha, "rolling-2") == second
               beta.succeed("ip netns exec idr-mesh-rolling curl -gfsS --noproxy '*' http://[::1]:8080/")
@@ -269,23 +310,22 @@ top: {lib, ...}: {
               phase(alpha, "ready")
               alpha.succeed("jq -e .singleton /run/idr-mesh-roll/rolling/result.json")
 
-          with subtest("a restarted background worker rolls back to a previously applied generation"):
+          with subtest("a deferred rollback survives a refused restart and applies the requested generation"):
               rollback = "/run/booted-system/specialisation/rollback"
-              directory = "/run/idr-mesh-roll/rolling"
-              # An older worker recorded A, then stopped after a newer invocation
-              # started but before it could record that generation as attempted.
-              alpha.succeed(f"jq '{{version: 1, state: .generation}}' {rollback}/etc/idr-mesh/rolling/rolling.json > {directory}/attempted")
               before = inv(alpha)
-              alpha.succeed(f"{rollback}/bin/switch-to-configuration test")
+              alpha.succeed("touch /run/hold-alpha", f"{rollback}/bin/switch-to-configuration test")
+              # The switch brought the second registration back. Its unit is
+              # started by hand, so the pending restart still needs a peer.
+              alpha.succeed("systemctl start rolling-2.service")
+              phase(alpha, "draining")
+              alpha.succeed("touch /run/refuse-restart", "rm /run/hold-alpha")
+              phase(alpha, "failed")
               assert inv(alpha) == before
-              alpha.succeed(f"jq -es '.[0] == .[1]' {directory}/desired {directory}/attempted")
-              applied = f"jq -e --rawfile running /run/credentials/rolling.service/idr-mesh-roll '.state == $running' {directory}/desired"
+              applied = "jq -e --rawfile running /run/credentials/rolling.service/idr-mesh-roll '.generation == $running' /etc/idr-mesh/rolling/rolling.json"
               alpha.fail(applied)
               alpha.succeed("idr-mesh status | jq -e '.workloads.rolling.rollout.current == false'")
-              alpha.succeed("systemctl start rolling-2.service", "systemctl start idr-mesh-roll-worker-rolling.service")
+              alpha.succeed("rm /run/refuse-restart")
               alpha.wait_until_succeeds(applied, timeout=60)
-              worker = alpha.succeed("systemctl show -p MainPID --value idr-mesh-roll-worker-rolling").strip()
-              alpha.succeed(f"test /proc/{worker}/root/run/credentials/rolling.service/idr-mesh-roll -ef /run/credentials/rolling.service/idr-mesh-roll")
               alpha.wait_until_succeeds("idr-mesh status | jq -e '.workloads.rolling.rollout.current'", timeout=30)
               assert inv(alpha) != before
               alpha.succeed("grep -zFxq ROLLING_TEST_VERSION=A /proc/$(systemctl show -p MainPID --value rolling.service)/environ")
@@ -300,7 +340,7 @@ top: {lib, ...}: {
 
           with subtest("a deployment that changes a secret restarts the instance that waits and stages the other's restart"):
               marker = "cat /run/credentials/{}.service/marker"
-              alpha.succeed("systemctl stop idr-mesh-roll-worker-rolling.service", "systemctl start rolling-2.service")
+              alpha.succeed("systemctl start rolling-2.service")
               alpha.wait_until_succeeds(f"{admin} get {prefix}health/ --prefix --print-value-only | jq -es 'length == 2 and all(.state == \"ready\")'", timeout=60)
               # The second instance, with the older declaration, never takes it back.
               ignores(alpha, "rolling-2")
@@ -308,14 +348,15 @@ top: {lib, ...}: {
               ignores(alpha, "rolling-2")
               follows(alpha)
               before = {unit: inv(alpha, unit) for unit in ("rolling", "rolling-2")}
-              alpha.succeed("/run/booted-system/specialisation/rotated/bin/switch-to-configuration test")
+              alpha.succeed("touch /run/hold-alpha", "/run/booted-system/specialisation/rotated/bin/switch-to-configuration test")
               # The deployment waited for the turn and the restart of the one.
               assert inv(alpha, "rolling-2") != before["rolling-2"]
               assert alpha.succeed(marker.format("rolling-2")).strip() == "two"
-              # The other's follows it, as for a change of the unit.
+              # A zero wait lets the switch finish while the restart check is held.
+              phase(alpha, "draining")
               assert inv(alpha) == before["rolling"]
               alpha.succeed("idr-mesh status | jq -e '.workloads.rolling.rollout.current == false'")
-              alpha.succeed("systemctl start idr-mesh-roll-worker-rolling.service")
+              alpha.succeed("rm /run/hold-alpha")
               alpha.wait_until_succeeds("idr-mesh status | jq -e '.workloads.rolling.rollout.current'", timeout=60)
               assert inv(alpha) != before["rolling"]
               assert alpha.succeed(marker.format("rolling")).strip() == "two"

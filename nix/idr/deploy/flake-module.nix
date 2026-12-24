@@ -31,6 +31,13 @@ in {
       sshConfig = sshConfigFor system;
       isMicroVM = machine.config.idr.microvmGuest.enable or false;
       guestAddress = machine.config.idr.microvmGuest.network.ipv4Address or null;
+      rolling = machine.config.idr.mesh.rollingActivationSeconds or null;
+      # Reserve two minutes for local activation in addition to the mesh waits.
+      defaultTimeout =
+        if rolling == null
+        then 600
+        else rolling + 120;
+      activationTimeout = lib.mkDefault (config.flake.deploy.activationTimeout or defaultTimeout);
       baseActivation = top.inputs.deploy-rs.lib.${system}.activate.nixos machine;
       activation =
         if isMicroVM
@@ -55,20 +62,22 @@ in {
       };
     in
       {
-        ${name} = {
-          hostname = lib.mkDefault (
-            if isMicroVM && guestAddress != null
-            then guestAddress
-            else machine.config.networking.hostName
-          );
-          sshOpts = lib.mkDefault (lib.optionals (!sshConfig.hasPackagePaths) ["-F" sshConfig.common]);
-          profiles = profiles null;
-        };
+        ${name} =
+          {
+            hostname = lib.mkDefault (
+              if isMicroVM && guestAddress != null
+              then guestAddress
+              else machine.config.networking.hostName
+            );
+            sshOpts = lib.mkDefault (lib.optionals (!sshConfig.hasPackagePaths) ["-F" sshConfig.common]);
+            profiles = profiles null;
+          }
+          // lib.optionalAttrs (rolling != null) {inherit activationTimeout;};
       }
       // lib.optionalAttrs (machine.config.system.build ? idrQemu) {
         "vm-${name}" = {
           hostname = lib.mkDefault "vm-${name}";
-          activationTimeout = lib.mkDefault 600;
+          inherit activationTimeout;
           profiles = profiles "vm-${name}";
         };
       })
