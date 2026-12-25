@@ -29,6 +29,9 @@ module IDR.Mesh.Netd.Shared
     stale,
     prepareWorkload,
     trustedFingerprints,
+    Labels,
+    labels,
+    further,
     describePeers,
     describeLeases,
   )
@@ -39,6 +42,7 @@ import Control.Exception (throwIO)
 import Control.Monad (forM, forM_, unless, void, when)
 import Data.Aeson
 import Data.Aeson.Key qualified as Key
+import Data.Aeson.Types (parseMaybe)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Base64 qualified as B64
@@ -516,13 +520,42 @@ peerFile peer = T.unpack (serviceIdText peer) <.> "json"
 hostsFile :: ServiceId -> FilePath
 hostsFile peer = T.unpack (serviceIdText peer) <.> "hosts"
 
+-- The further labels of the instances of the workload's own service, by
+-- instance name.
+type Labels = Map InstanceName [InstanceName]
+
+-- As the value that the service's `aliases` names gives them, in the file
+-- that the workload reads. An entry that is not a label for a name is left
+-- out.
+labels :: String -> Inventory.Service -> IO Labels
+labels name service = case Inventory.aliases service of
+  Nothing -> pure Map.empty
+  Just value -> do
+    let (owner, file) = valueFile (Inventory.id service, value)
+    bytes <- readOptionalFile (valuesDirectory (home name service) </> owner </> file)
+    pure . fromMaybe Map.empty $ do
+      Stored _ content <- bytes >>= decodeStrict'
+      listed <- parseMaybe (withObject "labelled shared value" (.: "aliases")) content
+      pure (Map.fromListWith (++) [(target, [label]) | (given, String to) <- Map.toList listed, Just label <- [named given], Just target <- [named to]])
+  where
+    named :: Text -> Maybe InstanceName
+    named = parseMaybe parseJSON . String
+
+-- Named members again under their further labels. A label that is also a
+-- member's name stays that member's alone.
+further :: Labels -> [(a, InstanceName)] -> [(a, InstanceName)]
+further known members = [(at, label) | (at, n) <- members, label <- Map.findWithDefault [] n known, Set.notMember label taken]
+  where
+    taken = Set.fromList (map snd members)
+
 -- Consumers of hosts(5) can need to reach other members
 -- before they are ready. An instance can always reach itself on loopback.
-writeHosts :: FilePath -> Inventory.Service -> ServiceId -> [(Text, InstanceName)] -> IO ()
-writeHosts directory service peer remote = do
-  let local = [("::1", n) | peer == Inventory.id service, Just n <- [Inventory.instanceName service]]
+writeHosts :: FilePath -> Inventory.Service -> Labels -> ServiceId -> [(Text, InstanceName)] -> IO ()
+writeHosts directory service known peer remote = do
+  let own = peer == Inventory.id service
+      members = [("::1", n) | own, Just n <- [Inventory.instanceName service]] ++ remote
       line (address, label) = address <> " " <> instanceNameText label <> "\n"
-  replace 0o644 (directory </> hostsFile peer) (T.encodeUtf8 (foldMap line (local ++ remote)))
+  replace 0o644 (directory </> hostsFile peer) (T.encodeUtf8 (foldMap line (members ++ if own then further known members else [])))
 
 ownTable :: Inventory.Service -> [ServiceId]
 ownTable service = [Inventory.id service | Just _ <- [Inventory.instanceName service]]
@@ -553,7 +586,7 @@ describeAtStart name configured = do
   forM_ (ownTable service) $ \peer -> do
     let peers = peersDirectory directory
     present <- doesFileExist (peers </> hostsFile peer)
-    unless present $ writeHosts peers service peer []
+    unless present $ labels name service >>= \known -> writeHosts peers service known peer []
   forM_ (Inventory.leases service) $ \lease -> do
     let path = leasesDirectory directory </> leaseFile lease
     present <- doesFileExist path
@@ -563,10 +596,11 @@ describeAtStart name configured = do
     unless (entry `elem` map leaseFile (Inventory.leases service)) $ removeIfExists (leasesDirectory directory </> entry)
 
 -- Writes where the workload reads them the instances of each peer service it
--- declares, with their weights, and the host's public addresses. Files of
--- peers it no longer declares go.
-describePeers :: String -> Inventory.Service -> [(ServiceId, Text, Maybe InstanceName)] -> Map Text Int -> Map Text R.Readiness -> [Text] -> IO ()
-describePeers name configured installed weights readiness public = do
+-- declares, with their weights, and the host's public addresses. An instance
+-- at an address in `absent` keeps the readiness that it reported last, and
+-- is marked as not registered. Files of peers it no longer declares go.
+describePeers :: String -> Inventory.Service -> [(ServiceId, Text, Maybe InstanceName)] -> Map Text Int -> Map Text R.Readiness -> Set Text -> [Text] -> IO ()
+describePeers name configured installed weights readiness absent public = do
   service <- Inventory.resolveName name configured
   let directory = home name service
       peers = peersDirectory directory
@@ -575,7 +609,7 @@ describePeers name configured installed weights readiness public = do
       declared = Set.toList (Set.union (Inventory.peers service) (Set.fromList [owner | (owner, _, _) <- installed]))
       tables = Set.toList (Set.fromList (ownTable service ++ [owner | (owner, _, Just _) <- installed]))
       peerEntries peer =
-        [ (["address" .= address, "weight" .= Map.findWithDefault 1 address weights] ++ ["name" .= n | Just n <- [label]], Map.findWithDefault R.ready address readiness)
+        [ (["address" .= address, "weight" .= Map.findWithDefault 1 address weights] ++ ["name" .= n | Just n <- [label]] ++ ["registered" .= False | Set.member address absent], Map.findWithDefault R.ready address readiness)
         | (owner, address, label) <- installed,
           owner == peer
         ]
@@ -590,8 +624,9 @@ describePeers name configured installed weights readiness public = do
         instances = [object entry | (entry, h) <- listed, R.eligible h]
         members = [object (entry ++ ["state" .= R.state h, "checks" .= R.checks h]) | (entry, h) <- listed]
     replace 0o644 (peers </> peerFile peer) (BL.toStrict (encode (object ["version" .= fileVersion, "instances" .= instances, "members" .= members])))
+  known <- labels name service
   forM_ tables $ \peer ->
-    writeHosts peers service peer [(address, label) | (owner, address, Just label) <- installed, owner == peer]
+    writeHosts peers service known peer [(address, label) | (owner, address, Just label) <- installed, owner == peer]
   let keep = map peerFile declared ++ map hostsFile tables
   entries <- listIfPresent peers
   forM_ entries $ \entry ->

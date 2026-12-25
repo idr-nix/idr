@@ -111,6 +111,19 @@ in {
       description = "Shared value in which to record the first registered instance's name. It outlives registrations, so a cluster can tell its first start from an outage.";
     };
 
+    aliases = mkOption {
+      type = types.nullOr sharedName;
+      default = null;
+      example = "places";
+      description = ''
+        Shared value whose `aliases` object gives instances of this service
+        further host labels, each with the instance name that it stands for.
+        The service's instances resolve `<label>.<id>.mesh` and read the
+        label in `/run/idr-mesh/peers/<id>.hosts`, as they do the name
+        itself. A label that is also an instance name is left out.
+      '';
+    };
+
     etcd = mkOption {
       type = types.nullOr types.str;
       default = null;
@@ -598,7 +611,7 @@ in {
       # The instances share their authority as the value ca, and each
       # declaration as a value of its name.
       idr.mesh.leases = lib.filter (lease: lease != null) (map (declared: declared.lease) (lib.attrValues cfg.declarations));
-      idr.mesh.shared = lib.optional (cfg.tls.caSecret != null) "ca" ++ lib.optional (cfg.initialInstance != null) cfg.initialInstance ++ lib.attrNames cfg.declarations;
+      idr.mesh.shared = lib.optional (cfg.tls.caSecret != null) "ca" ++ lib.optional (cfg.initialInstance != null) cfg.initialInstance ++ lib.optional (cfg.aliases != null) cfg.aliases ++ lib.attrNames cfg.declarations;
 
       # A network provider has no daemon. Its active oneshot reports completion
       # of the same network setup as an application.

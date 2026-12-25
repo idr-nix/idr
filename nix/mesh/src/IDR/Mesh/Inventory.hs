@@ -83,9 +83,12 @@ data Service = Service
     singleton :: Maybe Singleton,
     healthChecked :: Bool,
     availability :: Availability,
+    maxConcurrentRestarts :: Maybe Integer,
     instanceName :: Maybe InstanceName,
     generated :: Bool,
     initialInstance :: Maybe Text,
+    -- The value of its service whose `aliases` name its instances further.
+    aliases :: Maybe Text,
     restartOnAddressChange :: [String]
   }
   deriving (Generic)
@@ -107,9 +110,11 @@ instance FromJSON Service where
       <*> o .:? "singleton"
       <*> o .:? "healthChecked" .!= False
       <*> o .:? "availability" .!= AtMostUnavailable (Count 1)
+      <*> o .:? "maxConcurrentRestarts"
       <*> o .:? "instanceName"
       <*> o .:? "generated" .!= False
       <*> o .:? "initialInstance"
+      <*> o .:? "aliases"
       <*> o .:? "restartOnAddressChange" .!= []
 
 -- A single active replica, whose packet paths share a kernel-enforced

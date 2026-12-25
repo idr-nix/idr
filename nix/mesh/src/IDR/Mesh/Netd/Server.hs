@@ -102,6 +102,9 @@ data Env = Env
     newestDelivery :: TVar (Map String Integer),
     -- Each workload's key store contents that are not written yet, by path.
     pending :: TVar (Map String (Map FilePath ByteString)),
+    -- The members' further labels that each workload's zone and hosts file
+    -- last told of.
+    published :: TVar (Map String Shared.Labels),
     selection :: IO (IP -> Maybe Transport.Selected)
   }
 
@@ -113,7 +116,7 @@ serve settings = withActivatedSockets $ \case
     requireSocket [AF_UNIX] Stream listener
     stopped <- STM.newTVarIO False
     _ <- installHandler sigTERM (Catch (STM.atomically (STM.writeTVar stopped True))) Nothing
-    env <- Env settings <$> newIORef Nothing <*> newMVar () <*> STM.newTVarIO 0 <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty <*> Transport.selectedReader
+    env <- Env settings <$> newIORef Nothing <*> newMVar () <*> STM.newTVarIO 0 <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty <*> Transport.selectedReader
     runEff . runConcurrent . runLog . runLocks . runReader env $ do
       republishUnreadable
       acceptUntilIdle stopped listener 0
@@ -428,7 +431,7 @@ desire n ns desired = do
     outcome <- applyState PSK.KeepLast ns previous (Just desired)
     persist ns outcome
     liftIO (atomicWritePrivate (desiredFile ns) (encodeState desiredVersion desired))
-    liftIO (finish ns outcome)
+    finish ns outcome
 
 assign :: (Server es) => NS.Workload -> InstanceId -> Eff es ()
 assign ns ident = do
@@ -468,15 +471,26 @@ deliverValues n ns delivery = do
   let name = NS.serviceName ns
       claim seen = (Map.lookup name seen, Map.insertWith max name n seen)
   before <- atomically (stateTVar newest claim)
-  unless (any (> n) before) . liftIO $ do
-    service <- inventoryEntry ns
-    prepare ns
-    -- Fresh only for the namespace that now runs: a convergence that served
-    -- an earlier one, before the agent noticed its new key, delivers its own.
-    current <- readStatus name
-    let fresh = isJust (Sharing.deliveryFresh delivery) && (publicKey <$> current) == Sharing.deliveryFresh delivery
-    due <- Shared.deliver name service delivery fresh
-    when due $ Shared.reload name
+  unless (any (> n) before) $ do
+    told <- Map.lookup name <$> (asks published >>= readTVarIO)
+    relabelled <- liftIO $ do
+      service <- inventoryEntry ns
+      prepare ns
+      -- Fresh only for the namespace that now runs: a convergence that served
+      -- an earlier one, before the agent noticed its new key, delivers its own.
+      current <- readStatus name
+      let fresh = isJust (Sharing.deliveryFresh delivery) && (publicKey <$> current) == Sharing.deliveryFresh delivery
+      due <- Shared.deliver name service delivery fresh
+      when due $ Shared.reload name
+      now <- Shared.labels name service
+      -- The zone and hosts file outlive netd. Even an empty mapping may
+      -- withdraw labels the previous process published.
+      pure (isJust current && maybe (isJust (Inventory.aliases service)) (/= now) told)
+    when relabelled $ do
+      written <- flush name
+      if written
+        then liftIO (stored ns) >>= converge PSK.KeepLast ns Nothing
+        else liftIO (fail ("The new labels of " ++ name ++ " wait for its key stores"))
 
 -- A workload starts: it relies on the certificates that it now trusts. The
 -- reports on its own service's values stay.
@@ -550,7 +564,7 @@ converge ::
 converge unreadable ns previous desired = do
   outcome <- applyState unreadable ns previous desired
   persist ns outcome
-  liftIO (finish ns outcome)
+  finish ns outcome
 
 applyState ::
   (Server es) =>
@@ -579,30 +593,42 @@ persist ns outcome = do
 
 -- Publishes the workload's status and DNS zones, including those of the
 -- services it forwards in its linked workloads' views.
-finish :: NS.Workload -> Apply.Outcome -> IO ()
+finish :: (Server es) => NS.Workload -> Apply.Outcome -> Eff es ()
 finish ns outcome = do
-  publish ns outcome
-  describePeers ns outcome
-  dns <- readDns
-  let serving = Apply.serving outcome
-  forM_ (Map.lookup (NS.serviceName ns) (views dns)) $ \z -> do
-    let own = [(owner, at, Just label) | Just (owner, at, label) <- [Apply.localName outcome]]
-    Dns.writeZone (srv z) (serverAddress z) (zone z) serving (Apply.installed outcome ++ own)
-    Dns.writeNames (serverAddress z) (namesZone z) (Apply.named outcome) serving
-  writeRouted dns ns (Apply.forwarding outcome) serving (Apply.installed outcome)
+  known <- liftIO $ do
+    publish ns outcome
+    service <- describePeers ns outcome
+    dns <- readDns
+    let serving = Apply.serving outcome
+        name = NS.serviceName ns
+        own = [(owner, at, Just label) | Just (owner, at, label) <- [Apply.localName outcome]]
+        members = Apply.installed outcome ++ own
+    -- A failure here leaves the members' own names in the zone.
+    known <- Common.trySync (maybe (pure Map.empty) (Shared.labels name) service) >>= either (\err -> Map.empty <$ Common.logLine ("Could not label the members of " ++ name ++ ": " ++ describe err)) pure
+    forM_ (Map.lookup name (views dns)) $ \z -> do
+      let labelled = [(Inventory.id entry, at, Just label) | Just entry <- [service], (at, label) <- Shared.further known [(at, n) | (owner, at, Just n) <- members, owner == Inventory.id entry]]
+      Dns.writeZone (srv z) (serverAddress z) (zone z) serving members labelled
+      Dns.writeNames (serverAddress z) (namesZone z) (Apply.named outcome) serving
+    writeRouted dns ns (Apply.forwarding outcome) serving (Apply.installed outcome)
+    pure known
+  told <- asks published
+  atomically (modifyTVar' told (Map.insert (NS.serviceName ns) known))
 
 -- The workload's peer instances and the host's public addresses, for the
 -- workload to read. A workload not in the inventory, as one being removed,
--- reads nothing.
-describePeers :: NS.Workload -> Apply.Outcome -> IO ()
+-- reads nothing. Returns the workload's entry in the inventory.
+describePeers :: NS.Workload -> Apply.Outcome -> IO (Maybe Inventory.Service)
 describePeers ns outcome = do
+  let name = NS.serviceName ns
+      failed err = Nothing <$ Common.logLine ("Could not describe the peers of " ++ name ++ ": " ++ describe err)
   -- A failure here leaves the apply itself, and the DNS zones, alone.
-  result <- Common.trySync $ do
-    inventory <- Inventory.readInventory
-    host <- readSaved Addresses.addressesVersion Addresses.addressesFile
-    forM_ (Map.lookup (NS.serviceName ns) (Inventory.services inventory)) $ \service ->
-      Shared.describePeers (NS.serviceName ns) service (Apply.installed outcome) (Apply.weights outcome) (Apply.readiness outcome) (maybe [] Addresses.advertised host)
-  either (Common.logLine . (("Could not describe the peers of " ++ NS.serviceName ns ++ ": ") ++) . describe) pure result
+  service <- Common.trySync (Map.lookup name . Inventory.services <$> Inventory.readInventory) >>= either failed pure
+  forM_ service $ \entry -> do
+    result <- Common.trySync $ do
+      host <- readSaved Addresses.addressesVersion Addresses.addressesFile
+      Shared.describePeers name entry (Apply.installed outcome) (Apply.weights outcome) (Apply.readiness outcome) (Apply.absent outcome) (maybe [] Addresses.advertised host)
+    either (void . failed) pure result
+  pure service
 
 -- Each view only takes the zone of a routed service from the workload it
 -- reaches the service through.

@@ -277,7 +277,10 @@ perform client req local self own ttl = do
             needed = required (I.availability local) total
             -- Keep the exclusive key while a member only knows that protocol.
             -- A repair costs no additional availability but still takes a slot.
-            capacity = if all (reservations . registration) members then max 1 (total - needed) else 1
+            slots = max 1 (total - needed)
+            capacity
+              | all (reservations . registration) members = maybe slots (min slots) (I.maxConcurrentRestarts local)
+              | otherwise = 1
             otherTurns = Map.delete self held
             ownRestart t = oldKey t == own && mode t == "restart"
             exclusive = any ((== turn) . E.entryKey . fst) otherTurns

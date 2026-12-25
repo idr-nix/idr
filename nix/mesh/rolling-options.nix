@@ -30,6 +30,17 @@ in {
       example = "30%";
       description = "Maximum unavailable replicas, counting each replica with a restart reservation from withdrawal until its replacement is ready. A percentage of registered replicas rounds down.";
     };
+    maxConcurrency = mkOption {
+      type = types.nullOr types.ints.positive;
+      default = null;
+      example = 1;
+      description = ''
+        Additional limit on simultaneous restart reservations for this service.
+        By default the availability policy alone determines how many replicas
+        can restart together. Set this to 1 when each restart check must see
+        the result of the previous restart.
+      '';
+    };
     enable = lib.mkEnableOption "coordinated restarts of this mesh workload's main unit";
     drainSeconds = mkOption {
       type = types.ints.unsigned;

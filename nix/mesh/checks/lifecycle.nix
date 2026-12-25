@@ -14,11 +14,15 @@ top: {lib, ...}: {
           inherit id peers;
           body = "alpha";
         };
-      replica = lib.recursiveUpdate (service {
-        id = "333333333333";
-        peers = ["222222222222" "333333333333"];
-        body = "replica";
-      }) {idr.mesh.instanceName = "orders-1";};
+      replica =
+        lib.recursiveUpdate (service {
+          id = "333333333333";
+          peers = ["222222222222" "333333333333"];
+          body = "replica";
+        }) {
+          idr.mesh.instanceName = "orders-1";
+          idr.mesh.aliases = "places";
+        };
       backend = clientId:
         service {
           id = "333333333333";
@@ -99,6 +103,7 @@ top: {lib, ...}: {
         system.services = {
           app = {
             idr.mesh.peers."333333333333".psk = meshFixture.secret "psk";
+            idr.mesh.aliases = "places";
             idr.mesh.weight = 700;
             idr.network.restartOnAddressChange = true;
             systemd.service.wantedBy = ["multi-user.target"];
@@ -164,7 +169,9 @@ top: {lib, ...}: {
 
           def dns_answers(machine, service_id, service="app"):
               status, output = machine.execute(inside(f"getent ahostsv6 {service_id}.mesh", service))
-              assert status in (0, 2), output
+              # Failure to enter the workload is never an empty DNS answer.
+              if status not in (0, 2):
+                  return None
               return {str(ipaddress.IPv6Address(line.split()[0])) for line in output.splitlines()}
 
           def expect_dns(machine, service_id, addresses, service="app"):
@@ -298,13 +305,15 @@ top: {lib, ...}: {
               before = registration(beta)
               namespace = invocation(beta, "idr-mesh-netns@app")
               versioned = "/run/idr-mesh-netd/*.json /run/idr-mesh-apply/*/*.json /run/idr-mesh-agent/peers/*.json"
+              versions = f"jq -c '[input_filename, .version]' {versioned}"
               # As after switching to a release with other state formats, for example a rollback.
               beta.succeed(
                   "systemctl stop idr-mesh-agent.service idr-mesh-netd.service",
-                  f"for f in {versioned}; do jq '.version = 2' \"$f\" > /tmp/state && cat /tmp/state > \"$f\"; done",
+                  f"{versions} > /tmp/versions",
+                  f"for f in {versioned}; do jq '.version += 1' \"$f\" > /tmp/state && cat /tmp/state > \"$f\"; done",
                   "systemctl start idr-mesh-agent.service idr-mesh-netd.service",
               )
-              beta.wait_until_succeeds(f"jq -se 'all(.version == 1)' {versioned}", timeout=60)
+              beta.wait_until_succeeds(f"{versions} | cmp - /tmp/versions", timeout=60)
               wait_registered(beta)
               assert registration(beta) == before
               assert invocation(beta, "idr-mesh-netns@app") == namespace
@@ -370,13 +379,29 @@ top: {lib, ...}: {
               expect_response(alpha, started["address"], "beta")
 
           with subtest("move a name to another address without moving the instance ID"):
-              def resolves(address):
-                  text = alpha.execute(inside("cat /run/idr-mesh/peers/333333333333.hosts"))[1]
-                  return [str(ipaddress.IPv6Address(line.split()[0])) for line in text.splitlines() if line.endswith(" orders-1")] == [address]
+              def resolves(address, name="orders-1", machine=alpha):
+                  text = machine.execute(inside("cat /run/idr-mesh/peers/333333333333.hosts"))[1]
+                  return [str(ipaddress.IPv6Address(line.split()[0])) for line in text.splitlines() if line.endswith(f" {name}")] == [address]
+
+              # The labels of the service's instances, proposed where one runs.
+              def label(machine, unit, aliases):
+                  home = f"/var/lib/idr-mesh/shared/{unit}/{mesh_prefix.replace(':', '-')}-333333333333"
+                  revision = machine.succeed(f"jq .revision {home}/values/333333333333/places.json 2>/dev/null || echo null")
+                  proposal = json.dumps({"replaces": json.loads(revision), "value": {"aliases": aliases}})
+                  machine.succeed(
+                      f"printf %s '{proposal}' | install -m 0640 -g idr-mesh /dev/stdin /var/lib/idr-mesh/drafts/places.json",
+                      f"mv -T /var/lib/idr-mesh/drafts/places.json {home}/proposals/places.json",
+                  )
 
               retry(lambda _: resolves(replica), timeout_seconds=30)
               expect_dns(alpha, "orders-1.333333333333", [replica])
               expect_dns(alpha, "orders-1.333333333333", [replica], "replica")
+              label(alpha, "replica", {"seat-1": "orders-1"})
+              expect_dns(beta, "seat-1.333333333333", [replica])
+              expect_dns(alpha, "seat-1.333333333333", [replica], "replica")
+              retry(lambda _: resolves(replica, "seat-1", beta), timeout_seconds=30)
+              # Another service reads the names, not the labels.
+              expect_dns(alpha, "seat-1.333333333333", [])
               srv = inside("${lib.getExe' pkgs.pkgsLinux.dig "dig"} +short SRV _orders._tcp.seed.333333333333.mesh")
               alpha.wait_until_succeeds(srv + " | grep -Fx '0 0 8080 orders-1.333333333333.mesh.'")
               saved = registration(beta)
@@ -388,6 +413,20 @@ top: {lib, ...}: {
               assert registration(beta)["instanceName"] == "orders-1"
               expect_dns(alpha, "orders-1.333333333333", [saved["address"]])
               expect_response(alpha, saved["address"], "beta")
+              # The label follows the name, and a new label needs no restart.
+              expect_dns(beta, "seat-1.333333333333", [saved["address"]])
+              labelled = invocation(beta, "app")
+              label(beta, "app", {"seat-2": "orders-1"})
+              expect_dns(beta, "seat-2.333333333333", [saved["address"]])
+              expect_dns(beta, "seat-1.333333333333", [])
+              retry(lambda _: resolves("::1", "seat-2", beta), timeout_seconds=30)
+              # An idle netd exits with the zone and hosts file in place.
+              beta.succeed("systemctl stop idr-mesh-netd.service")
+              label(beta, "app", {})
+              expect_dns(beta, "seat-2.333333333333", [])
+              expect_dns(beta, "orders-1.333333333333", [saved["address"]])
+              assert resolves("::1", machine=beta) and not resolves("::1", "seat-2", beta)
+              assert invocation(beta, "app") == labelled
               beta.succeed("/run/booted-system/bin/switch-to-configuration test", timeout=180)
               alpha.succeed("systemctl start replica.service")
               retry(lambda _: resolves(replica), timeout_seconds=60)
@@ -519,6 +558,9 @@ top: {lib, ...}: {
                   "/run/idr-mesh-agent/peers/app.json",
                   timeout=90,
               )
+              # The workload reads that the mesh no longer holds them.
+              gone = inside("sh -c 'cat /run/idr-mesh/peers/*.json'") + " | jq -es 'map(.members[]) | length == 2 and all(.registered == false)'"
+              alpha.wait_until_succeeds(gone, timeout=30)
               # The peers carried over from the old cluster still load after a restart.
               alpha.succeed("systemctl restart idr-mesh-agent.service")
               wait_registered(alpha)
@@ -527,6 +569,7 @@ top: {lib, ...}: {
               expect_response(alpha, "beta", "beta")
               beta.succeed("systemctl start idr-mesh-agent.service")
               wait_records(3, timeout=90)
+              alpha.wait_until_fails(gone, timeout=30)
               # Claims in the old cluster are given up, not retried.
               for machine in [alpha, beta]:
                   machine.wait_until_succeeds("! ls /var/lib/idr-mesh-agent/*/registrations | grep -q retiring", timeout=60)

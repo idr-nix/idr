@@ -42,6 +42,7 @@ top: {lib, ...}: {
                 enable = true;
                 minReady = lib.mkIf (body == "alpha-2") "33%";
                 maxUnavailable = lib.mkIf (body == "beta") "67%";
+                maxConcurrency = lib.mkIf (body == "alpha-2") (lib.mkDefault 1);
                 drainSeconds =
                   if body == "beta"
                   then 3 # Stop the agent during routing grace.
@@ -90,6 +91,7 @@ top: {lib, ...}: {
           in {
             rollback.configuration = rollback;
             parallel.configuration.system.services.rolling.idr.mesh.rolling.maxUnavailable = 2;
+            parallel.configuration.system.services.rolling-2.idr.mesh.rolling.maxConcurrency = null;
             verify.configuration.systemd.services.rolling-2.environment.ROLLING_TEST_VERSION = "verify";
             verify.configuration.idr.mesh.verificationTimeoutSeconds = 15;
             firewall.configuration.systemd.services.idr-network-dns.environment.IDR_MESH_TEST_GENERATION = "firewall";
@@ -231,11 +233,19 @@ top: {lib, ...}: {
               alpha.succeed(f"grep -Fx 'idr_mesh_rollout_current{{{labels}}} 1' /run/mesh-test.prom")
               alpha.succeed(f"grep -Ex 'idr_mesh_rollout_info\\{{{labels},desired=\"([0-9a-f]{{64}})\",running=\"\\1\"\\}} 1' /run/mesh-test.prom")
               assert not alpha.succeed(turn).strip()
-              # One that ends while it drains gives its turn back.
-              beta.succeed("systemctl --no-block restart rolling.service")
+              # Both budgets allow two outages. The second instance still
+              # waits for the only restart slot its policy permits.
+              beta.succeed("touch /run/hold-beta", "systemctl --no-block restart rolling.service")
               phase(beta, "draining")
-              beta.succeed("systemctl kill --kill-whom=main --signal=KILL rolling.service")
+              second = inv(alpha, "rolling-2")
+              alpha.succeed("systemctl --no-block restart rolling-2.service")
+              held(alpha, "rolling-2")
+              assert inv(alpha, "rolling-2") == second
+              # One that ends while it drains gives its turn back.
+              beta.succeed("systemctl kill --kill-whom=main --signal=KILL rolling.service", "rm /run/hold-beta")
               phase(beta, "ready")
+              phase(alpha, "ready", "rolling-2")
+              assert inv(alpha, "rolling-2") != second
               alpha.wait_until_succeeds(f"test -z \"$({turn})\"", timeout=30)
 
           with subtest("two reservations withdraw two healthy replicas and keep the third serving"):

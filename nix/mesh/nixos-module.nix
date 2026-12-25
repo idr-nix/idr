@@ -55,7 +55,7 @@ top: {
         dataDir = service.idr.dataDirs.default.path or null;
         stateDirectory = service.idr.stateDirectories.default or null;
         inherit (service.idr.network) restartOnAddressChange restartUnitsOnAddressChange;
-        inherit (service.idr.mesh) id instanceName initialInstance etcd srv peers firewall shared reloadOnShared ipv4Placeholder units weight leases tls declarations healthChecks healthChecked rolling;
+        inherit (service.idr.mesh) id instanceName initialInstance aliases etcd srv peers firewall shared reloadOnShared ipv4Placeholder units weight leases tls declarations healthChecks healthChecked rolling;
         singleton = service.idr.mesh.singleton or {enable = false;};
       };
     });
@@ -322,7 +322,7 @@ in {
     # The agent and netd read the enabled services from one generation.
     environment.etc."idr-mesh/services.json".text = builtins.toJSON {
       services = lib.mapAttrs (name: service: {
-        inherit (service) id ipv6Prefix initialInstance;
+        inherit (service) id ipv6Prefix initialInstance aliases;
         restartOnAddressChange = lib.optional service.restartOnAddressChange name ++ map (unit: "${name}-${unit}") service.restartUnitsOnAddressChange ++ lib.attrNames (lib.filterAttrs (_: member: member.restartOnAddressChange) service.joined);
         instanceName =
           if service.nameFile == null
@@ -360,6 +360,7 @@ in {
           else null;
         inherit (service) healthChecked;
         availability = lib.filterAttrs (_: value: value != null) {inherit (service.rolling) minReady maxUnavailable;};
+        maxConcurrentRestarts = service.rolling.maxConcurrency;
       }) (lib.filterAttrs (name: _: config.systemd.services.${name}.enable) meshServices);
     };
     assertions = let

@@ -146,9 +146,11 @@ srvRecords services ready installed =
     (owner, port) <- Map.toList (Map.findWithDefault Map.empty service services)
   ]
 
-writeZone :: Services -> Text -> FilePath -> Map ServiceId AddressWeights -> Members -> IO ()
-writeZone services nameserver output peers installed =
-  writeZoneFile "mesh." nameserver output (Map.mapKeys meshName peers <> members installed) Map.empty (srvRecords services peers installed)
+-- `labelled` are the members again under their further labels, which no SRV
+-- record names.
+writeZone :: Services -> Text -> FilePath -> Map ServiceId AddressWeights -> Members -> Members -> IO ()
+writeZone services nameserver output peers installed labelled =
+  writeZoneFile "mesh." nameserver output (Map.mapKeys meshName peers <> members (installed ++ labelled)) Map.empty (srvRecords services peers installed)
 
 -- The names the workload resolves to its installed peers, each with a peer's
 -- mesh address.

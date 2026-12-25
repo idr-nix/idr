@@ -541,7 +541,8 @@ in {
       };
       idr.mesh.rolling = {
         enable = true;
-        maxUnavailable = 1;
+        maxUnavailable = 2;
+        maxConcurrency = 1;
         wait = 10;
       };
     };
@@ -586,11 +587,12 @@ replica that is unready or stopped also counts, and each replica counts
 only once. Alternatively, set `minReady` to the number of other replicas
 that must stay ready. Use the same policy on all replicas.
 
-For example, with three healthy replicas and `maxUnavailable = 2`, two
-can restart together. If one is already down, only one more can restart.
-Choose a limit that preserves quorum. Concurrent application checks can
-both pass before either process stops. Maintenance operations that take
-a service-wide turn still run exclusively.
+With three healthy replicas, `maxUnavailable = 2` alone lets two restart
+together. If one is already down, only one more can restart. The example
+adds `maxConcurrency = 1` to restart one at a time in either case. This
+matters when concurrent application checks could both pass before either
+process stops. Choose a limit that preserves quorum. Maintenance operations
+that take a service-wide turn still run exclusively.
 
 During an upgrade, IDR admits one restart at a time until all registered
 replicas support concurrent reservations. Before downgrading an agent
@@ -724,7 +726,10 @@ take new work, and under `members` all of them, with their state and
 
 Send new work to `instances`. Work that an instance has accepted stays with
 it while its state is `draining`. The other states are `ready`, `unready`
-and `unknown`.
+and `unknown`. An instance whose registration expired, as on a machine that
+is cut off from etcd or gone, stays with its last state and
+`"registered": false`. So does every instance while the workload's own
+registration is not in etcd.
 
 Set `idr.mesh.weight` per machine to publish its capacity relative to the
 service's other instances (default 1). Mesh DNS returns the eligible addresses and
@@ -806,6 +811,22 @@ The local hosts file lists this instance at `::1`. In mesh DNS,
 `orders-1.333333333333.mesh` follows its current mesh IPv6 address,
 even during startup and draining. The service name `333333333333.mesh`
 still selects ready instances.
+
+A program that takes its peers as a numbered range needs labels of its
+own choice. Name a [shared value](#shared-values) that maps each label to
+an instance name:
+
+```nix
+idr.mesh.aliases = "places";
+```
+
+```json
+{"aliases": {"node-1": "i-3f0c6a1e-5b7d-4c1e-9a52-0d6f8e2b7c41", "node-2": "orders-1"}}
+```
+
+The service's instances then resolve `node-1.333333333333.mesh` and read
+`node-1` in the hosts file, as they do the member's name. A changed value
+restarts nothing. Other services see the names only.
 
 The address can change in a running namespace. Store names for peer
 identities. If the program binds or advertises its own address at startup,
