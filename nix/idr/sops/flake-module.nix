@@ -86,7 +86,25 @@ in {
     system,
     pkgs,
     ...
-  }: {
+  }: let
+    # Reuse this evaluation (including input overrides). Keep project paths
+    # relative so scripts read the working tree's current secrets.
+    machineSecrets = lib.mapAttrs (_: machine: let
+      file = machine.config.idr.preset.base.defaultSopsFile or null;
+      projectPrefix = "${self}/";
+    in
+      if file == null
+      then null
+      else if lib.hasPrefix projectPrefix (toString file)
+      then builtins.unsafeDiscardStringContext (lib.removePrefix projectPrefix (toString file))
+      else toString file)
+    (self.nixosConfigurations or {});
+    needsLanKey = name: file: let
+      lan = self.nixosConfigurations.${name}.config.idr.connectivity.lan or {advertise = false;};
+    in
+      file != null && !(lib.hasPrefix "/" file) && lan.advertise && lan.publicKey == null;
+    lanKeyFiles = lib.unique (lib.attrValues (lib.filterAttrs needsLanKey machineSecrets));
+  in {
     devshells.default = {
       devshell.startup.idr-sops-write-rotation-metadata = {
         deps = ["idr-write-files"];
@@ -94,6 +112,9 @@ in {
           idr-with-project-lock ${pkgs.writeShellScript "idr-write-rotation-metadata" ''
             set -e
             nu -n --no-std-lib --no-history ${scripts}/idr-sops-updatekeys.nu --pending
+            ${lib.optionalString (lanKeyFiles != []) ''
+              PATH=${lib.makeBinPath [pkgs.openssl]}:$PATH nu -n --no-std-lib --no-history ${scripts}/idr-sops-write-lan-keys.nu ${lib.escapeShellArgs lanKeyFiles}
+            ''}
             nu -n --no-std-lib --no-history ${scripts}/idr-write-last-changed-files-metadata.nu
             nu -n --no-std-lib --no-history ${scripts}/idr-sops-write-rotation-metadata.nu
           ''}
@@ -102,18 +123,6 @@ in {
       devshell.startup.idr-sops-clean-host-keys = {
         deps = ["idr-write-files"];
         text = let
-          # Reuse this evaluation (including input overrides). Keep project
-          # paths relative so cleanup reads the working tree's current secrets.
-          machineSecrets = lib.mapAttrs (_: machine: let
-            file = machine.config.idr.preset.base.defaultSopsFile or null;
-            projectPrefix = "${self}/";
-          in
-            if file == null
-            then null
-            else if lib.hasPrefix projectPrefix (toString file)
-            then builtins.unsafeDiscardStringContext (lib.removePrefix projectPrefix (toString file))
-            else toString file)
-          (self.nixosConfigurations or {});
           machineSecretsFile = pkgs.writeText "idr-machine-secrets.json" (builtins.toJSON machineSecrets);
         in ''
           nu -n --no-std-lib --no-history ${scripts}/idr-sops-clean-host-keys.nu ${machineSecretsFile}

@@ -23,7 +23,8 @@ import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 
 -- The SQL that makes the database hold what the settings declare, or why
--- it cannot: a secret that is missing or has a line break.
+-- it cannot: a secret that is missing or has a line break. A user without a
+-- password is left out: coturn would take the empty one.
 script :: Paths -> Gateway -> Database -> IO (Either String Text)
 script at gateway declared = do
   schemaText <- TE.decodeUtf8With lenientDecode <$> BS.readFile (schema gateway)
@@ -44,7 +45,7 @@ script at gateway declared = do
       -- The schema of this coturn, for tables that the file lacks.
       [T.replace "CREATE TABLE " "CREATE TABLE IF NOT EXISTS " schemaText, "BEGIN IMMEDIATE;"]
         ++ rows "turn_secret" ["realm", "value"] [[quote (secretRealm entry), quote (secret (realmSecret entry))] | entry <- secrets declared]
-        ++ rows "turnusers_lt" ["realm", "name", "hmackey"] [[quote (userRealm user), quote (userName user), quote (hmacKey user (secret (userSecret user)))] | user <- users declared]
+        ++ rows "turnusers_lt" ["realm", "name", "hmackey"] [[quote (userRealm user), quote (userName user), quote (hmacKey user (secret (userSecret user)))] | user <- users declared, not (T.null (secret (userSecret user)))]
         ++ rows "turn_realm_option" ["realm", "opt", "value"] [[quote (optionRealm option), quote (optionName option), quote (T.pack (show (optionValue option)))] | option <- realmOptions declared]
         ++ rows "allowed_peer_ip" ["realm", "ip_range"] [[quote (rangeRealm entry), quote (range entry)] | entry <- allowedPeerIps declared]
         ++ rows "denied_peer_ip" ["realm", "ip_range"] [[quote (rangeRealm entry), quote (range entry)] | entry <- deniedPeerIps declared]

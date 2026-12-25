@@ -46,6 +46,7 @@ Both ends drop the link.
 | `/var/lib/idr-mesh-psk` | Each workload's PSK key stores |
 | `/var/lib/idr-mesh-declarations` | When each instance first saw each of its declarations |
 | `/run/idr-mesh-agent` | Peer snapshots and unhealthy endpoints |
+| `/run/idr-mesh-transport` | How to reach the stable addresses of the peers' machines |
 | `/run/idr-mesh-apply`, `/run/idr-mesh-netd` | netd's applied state and published status |
 | `/run/idr-mesh-keys` | WireGuard keys, new on each boot or stop |
 | `/run/idr-mesh-metrics` | The mesh's metrics, on a machine with a telemetry collector |

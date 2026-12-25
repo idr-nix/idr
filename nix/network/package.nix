@@ -9,6 +9,7 @@
   crypton,
   directory,
   filepath,
+  hinotify,
   idr-agda-setup,
   idr-common,
   idr-netlink,
@@ -40,6 +41,7 @@ mkDerivation {
     crypton
     directory
     filepath
+    hinotify
     idr-common
     idr-netlink
     iproute

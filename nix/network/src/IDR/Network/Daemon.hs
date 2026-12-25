@@ -30,6 +30,7 @@ import IDR.Common.NetworkNamespace qualified as NS
 import IDR.Common.Process (callChild, limitDescriptors)
 import IDR.Common.State (decodeJson, encodeState, readJson, readSaved)
 import IDR.Network.Config as Config
+import IDR.Network.Connectivity qualified as Connectivity
 import IDR.Network.Firewall qualified as Firewall
 import IDR.Network.Handoff qualified as Handoff
 import IDR.Network.Kernel
@@ -72,12 +73,17 @@ data Report = Report
     performance :: Maybe Perf.Stats,
     wireguardMTU :: Maybe MTU.Stats,
     wireguardMTUErrors :: Maybe (Map String String),
+    connectivity :: Maybe Connectivity.Progress,
     failures :: Integer
   }
   deriving (Generic, FromJSON, ToJSON)
 
 failure :: Report -> Bool
 failure r = not (null r.errors && null r.blocked)
+
+-- Work to repeat sooner than the next periodic scan.
+unfinished :: Report -> Bool
+unfinished r = failure r || r.draining /= 0 || maybe False (.pending) r.connectivity
 
 logEvent :: (ToJSON a) => String -> a -> IO ()
 logEvent event message = logLine (BL.unpack (encode (object ["event" .= event, "message" .= message])))
@@ -171,7 +177,7 @@ retire = do
       File.removeIfExists receipt
     when cleaned (File.removeIfExists path)
   File.listIfPresent readyDir >>= mapM_ (File.removeIfExists . (readyDir </>))
-  forM_ ["status.json", "applied.json", "switch.json"] $ \file -> File.removeIfExists (runtime </> file)
+  forM_ ["status.json", "applied.json", "switch.json", "connectivity.json"] $ \file -> File.removeIfExists (runtime </> file)
   -- The retire unit is conditioned on the root pin and needs it to
   -- retry any host routes still recorded in the journal.
   checkRetirement mtuFaults
@@ -244,8 +250,8 @@ mergeScan :: Scan -> Scan -> Scan
 mergeScan (Changed a) (Changed b) = Changed (S.union a b)
 mergeScan _ _ = Full
 
-reconcile :: MTU.Tracker -> Maybe (Int, Int) -> Maybe Report -> Map String Int -> String -> Scan -> IO (Report, Config, Bool)
-reconcile mtu workspaceId previous notices trigger requested = do
+reconcile :: MTU.Tracker -> Connectivity.Source -> Maybe (Int, Int) -> Maybe Report -> Map String Int -> String -> Scan -> IO (Report, Config, Bool)
+reconcile mtu source workspaceId previous notices trigger requested = do
   started <- getMonotonicTime
   (mark, samples) <- Perf.start started
   raw <- BS.readFile configFile
@@ -339,7 +345,11 @@ reconcile mtu workspaceId previous notices trigger requested = do
         when (M.member resource prior && isJust result) $
           atomicModifyIORef' mtuFaults (\m -> (M.delete resource m, ()))
         pure result
-  MTU.reconcile mtu observeMTU cfg touched (M.map (\(_, ds, _) -> ds) ends)
+  valid <- if cfg.connectivity then observeMTU "connectivity" (Connectivity.refresh source) else Nothing <$ Connectivity.forget source
+  selections <- Connectivity.latest source
+  settled <- MTU.reconcile mtu observeMTU cfg selections touched (M.map (\(_, ds, _) -> ds) ends)
+  when (settled && valid == Just True) (Connectivity.acknowledge source)
+  progress <- if cfg.connectivity then Just <$> Connectivity.progress source settled else pure Nothing
   mark "wireguardMTU"
   let active = M.union reused (M.intersection ns routed)
       checked = S.fromList [(l.here, l.there) | l <- wired]
@@ -406,7 +416,7 @@ reconcile mtu workspaceId previous notices trigger requested = do
       failures = maybe 0 (.failures) previous + if null errors then 0 else 1
       complete = commit && null errors && null blocked
       missing = [d.namespace.label ++ "/" ++ d.nic.device | d <- absent]
-      report = Report cfg.generation (M.keys active) (Just names) (length good `div` 2) devices missing blocked errors (length drains) complete started (end - started) count (Just stats) (Just work) (Just mtuErrors) failures
+      report = Report cfg.generation (M.keys active) (Just names) (length good `div` 2) devices missing blocked errors (length drains) complete started (end - started) count (Just stats) (Just work) (Just mtuErrors) progress failures
       tags = [("trigger", trigger), ("scope", kind), ("namespaces", show (length names)), ("links", show (length pairs))]
   Perf.enqueue "reconcile" count (end - started) (not (failure report)) tags times
   pure (report, cfg, scope == Full)
@@ -443,6 +453,8 @@ serve = do
   -- Even a no-op switch needs a fresh acknowledgement for its generation.
   void (installHandler sigHUP (Catch (wake (Changed S.empty))) Nothing)
   watches <- newIORef M.empty
+  source <- Connectivity.newSource
+  follower <- newIORef Nothing
   let pinIdentity path = File.optionalFile (fileID <$> getFileStatus path)
       -- A pin may have been replaced without notifying the old socket.
       valid ((_, path, _, inode), worker) = do
@@ -464,19 +476,31 @@ serve = do
                 Just (Left err) -> logEvent "monitor" (path ++ ": " ++ describe err) >> start
                 _ -> start
         writeIORef watches new
+        following <- readIORef follower
+        running <- maybe (pure False) (fmap isNothing . poll) following
+        unless (running == cfg.connectivity) $ do
+          mapM_ cancel following
+          let published = do
+                atomically (modifyTVar' notices (M.insertWith (+) "Connectivity" 1))
+                wake (Changed S.empty)
+              -- Without notifications, periodic scans still read the file.
+              follow = trySync (Connectivity.watch published) >>= either (logEvent "monitor" . describe) pure
+          next <- if cfg.connectivity then Just <$> async follow else pure Nothing
+          writeIORef follower next
       loop mtu previous deadline trigger requested = do
         result <- trySync $ do
           watching <- and <$> (readIORef watches >>= mapM valid . M.toList)
           counts <- readTVarIO notices
-          (current, cfg, full) <- reconcile mtu workspaceId previous counts trigger (if watching then requested else Full)
+          (current, cfg, full) <- reconcile mtu source workspaceId previous counts trigger (if watching then requested else Full)
           state "status.json" current
           let summary r = (r.generation, r.committed, r.pending, r.blocked, r.errors, r.wireguardMTUErrors, r.draining)
           when (fmap summary previous /= Just (summary current)) (logEvent "reconcile" current)
+          when ((previous >>= (.connectivity)) /= current.connectivity) (logEvent "connectivity" current.connectivity)
           when full (refresh cfg)
           now <- getMonotonicTime
           -- An event must never postpone the periodic full scan.
           let due
-                | failure current || current.draining /= 0 = now + fromIntegral (min 5 cfg.interval)
+                | unfinished current = now + fromIntegral (min 5 cfg.interval)
                 | full = now + fromIntegral cfg.interval
                 | otherwise = deadline
           pure (current, due)
@@ -484,7 +508,7 @@ serve = do
           Right ok -> pure ok
           Left err -> do
             logEvent "failure" (describe err)
-            let failed = Report "" [] Nothing 0 [] [] [] (M.singleton "daemon" (describe err)) 0 False 0 0 (maybe 0 (.reconciliations) previous + 1) (previous >>= (.performance)) (previous >>= (.wireguardMTU)) (previous >>= (.wireguardMTUErrors)) (maybe 0 (.failures) previous + 1)
+            let failed = Report "" [] Nothing 0 [] [] [] (M.singleton "daemon" (describe err)) 0 False 0 0 (maybe 0 (.reconciliations) previous + 1) (previous >>= (.performance)) (previous >>= (.wireguardMTU)) (previous >>= (.wireguardMTUErrors)) (previous >>= (.connectivity)) (maybe 0 (.failures) previous + 1)
             state "status.json" failed
             now <- getMonotonicTime
             pure (failed, now + 5)
@@ -495,13 +519,13 @@ serve = do
         next <- atomically (stateTVar pending (\v -> (fromMaybe Full v, Nothing)))
         start <- getMonotonicTime
         let reason
-              | start >= due = if failure saved || saved.draining /= 0 then "retry" else "timer"
+              | start >= due = if unfinished saved then "retry" else "timer"
               | next == Full = "resync"
               | next == Changed S.empty = "request"
               | otherwise = "notification"
         loop mtu (Just saved) due reason (if start >= due then Full else next)
   MTU.withTracker (wake . Changed . S.singleton) $ \mtu ->
-    loop mtu Nothing 0 "startup" Full `finally` (readIORef watches >>= mapM_ cancel)
+    loop mtu Nothing 0 "startup" Full `finally` ((readIORef watches >>= mapM_ cancel) `finally` (readIORef follower >>= mapM_ cancel))
 
 currentStatus :: IO Report
 currentStatus = readSaved 1 statusFile >>= maybe (fail "Network daemon has no status") pure

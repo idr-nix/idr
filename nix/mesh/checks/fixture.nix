@@ -104,9 +104,9 @@
     def wait_registered(machine, service="app"):
         machine.wait_until_succeeds(f"test -e /run/idr-mesh-agent/registered/{service}", timeout=90)
 
-    # The agent counts each completed address collection, including its re-applies.
+    # The underlay service counts each completed collection of the addresses.
     def collections(machine):
-        return machine.succeed("cat /run/idr-mesh-addresses/collections").strip()
+        return machine.succeed("grep '^idr_underlay_collections_total ' /run/idr-underlay/underlay.prom").strip()
 
     def setup_mesh():
         start_all()
@@ -171,6 +171,7 @@ in {
     idr.network.physical.enable = lib.mkDefault false;
     networking.useDHCP = false;
     networking.nftables.enable = true;
+    networking.firewall.filterForward = true;
     environment.systemPackages = [pkgs.curl pkgs.etcd pkgs.jq pkgs.nftables pkgs.wireguard-tools];
     systemd.tmpfiles.rules = [
       "d /var/lib/sops-nix 0700 root root -"
@@ -231,32 +232,30 @@ in {
       instances)
     {
       alpha = {config, ...}: {
-        idr.secrets = lib.genAttrs ["alpha-wireguard-key" "alpha-cert" "alpha-cert-key" "root-password"] (_: {
+        idr.secrets = lib.genAttrs ["alpha-cert" "alpha-cert-key" "root-password"] (_: {
           sopsFile = etcdFixtures + "/initial.enc.json";
           format = "json";
         });
-        idr.etcd = {
-          privateNetwork = {
-            listenPort = 61010;
-            privKey = config.idr.secrets.alpha-wireguard-key;
-          };
-          clusters.main = {
-            instances.alpha = {
-              dataDir = "/p1/etcd-alpha";
-              cert = config.idr.secrets.alpha-cert;
-              certKey = config.idr.secrets.alpha-cert-key;
-              clusterToken = "public-mesh-test";
-              membershipCoordinator = null;
-              publicHostname = "etcd-alpha.example.test";
-              allowedIPs = ["192.168.1.0/24"];
-            };
-            rbac =
-              {
-                endpoints = [{domain = "etcd-alpha.example.test";}];
-                caCert = etcdFixtures + "/ca.pem";
-                rootPassword = config.idr.secrets.root-password;
-              }
-              // rbac machines;
+        idr.etcd.clusters.main.rbac =
+          {
+            endpoints = [{domain = "etcd-alpha.example.test";}];
+            caCert = etcdFixtures + "/ca.pem";
+            rootPassword = config.idr.secrets.root-password;
+          }
+          // rbac machines;
+        system.services."idr-etcd-main@alpha" = {
+          imports = [top.self.modules.service.etcd];
+          idr.dataDirs.default.path = "/p1/etcd-alpha";
+          idr.etcd = {
+            mode = "host";
+            cluster = "main";
+            name = "alpha";
+            cert = config.idr.secrets.alpha-cert;
+            certKey = config.idr.secrets.alpha-cert-key;
+            clusterToken = "public-mesh-test";
+            membershipCoordinator = null;
+            publicHostname = "etcd-alpha.example.test";
+            allowedIPs = ["192.168.1.0/24"];
           };
         };
       };

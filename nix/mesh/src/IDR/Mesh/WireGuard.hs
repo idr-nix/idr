@@ -77,6 +77,8 @@ data Peer = Peer
     subnet :: Maybe Subnet,
     -- Absent when wg reports none.
     presharedKey :: Maybe Secret,
+    -- Where its packets go now. Absent when wg reports none.
+    endpoint :: Maybe IP,
     -- Seconds since the epoch of the last handshake, if there was one.
     handshake :: Maybe Integer
   }
@@ -99,13 +101,16 @@ parseDump prefix = \case
     pure (Interface own listening table)
   _ -> Left "Invalid WireGuard interface output"
   where
-    peer [key, psk, _, allowed, latest, _, _, _] = do
+    peer [key, psk, to, allowed, latest, _, _, _] = do
       publicKey <- parsePublicKey key
       secret <- if psk == "(none)" then pure Nothing else Just <$> parseSecret psk
       at <- seconds latest
       let instance' = T.stripSuffix "/128" allowed >>= meshSubnet prefix
-      pure (publicKey, Peer instance' secret (mfilter (> 0) (Just at)))
+      pure (publicKey, Peer instance' secret (endpointHost to) (mfilter (> 0) (Just at)))
     peer _ = Left "Invalid WireGuard peer output"
+    -- ADDRESS:PORT with brackets around IPv6, which can have a zone, or
+    -- (none).
+    endpointHost = parseIP . T.unpack . T.takeWhile (/= '%') . T.dropAround (`elem` ("[]" :: String)) . T.dropEnd 1 . T.dropWhileEnd (/= ':')
     seconds value
       | not (T.null value) && T.all isDigit value = Right (read (T.unpack value) :: Integer)
       | otherwise = Left "Invalid WireGuard handshake time"

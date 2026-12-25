@@ -11,6 +11,7 @@
   # Enter only the network namespace: netd must pin workloads in the host mount namespace.
   enter = lib.optionalString physical.enabled "${pkgs.util-linux}/bin/nsenter --net=${physical.path} -- ";
   cfg = config.idr.mesh;
+  transport = lib.optional (config.idr.connectivity.enable && cfg.transportFile != null) "idr-connectivity.service";
 in {
   config = lib.mkIf cfg.enable {
     environment.etc."idr-mesh/bin/migrate-transport" = lib.mkIf (physical.enabled && config.idr.network.physical.liveMigration) {
@@ -42,11 +43,18 @@ in {
       description = "Mesh network daemon";
       requires = ["idr-mesh-netd.socket"] ++ (physical.dependencies.requires or []);
       after = ["idr-mesh-netd.socket" "systemd-modules-load.service"] ++ (physical.dependencies.after or []);
+      # A departing workload can activate netd after the switch has
+      # enumerated running units. Restart that instance with the agent's
+      # protocol and the local prefixes, leaving the socket available.
+      partOf = ["idr-mesh-agent.service"] ++ transport;
+      before = transport;
       # A switch restarts it once removed workloads are stopped, instead of
       # stopping it and its socket alongside them, so their ctl down reaches it.
       stopIfChanged = false;
       # Port retries recognize the kernel's address-in-use error message.
       environment.LC_ALL = "C";
+      environment.IDR_CONNECTIVITY_V4 = lib.mkIf (cfg.transportFile != null) "${config.idr.connectivity.ipv4Prefix}.0.0/16";
+      environment.IDR_CONNECTIVITY_V6 = lib.mkIf (cfg.transportFile != null) config.idr.connectivity.ipv6Prefix;
       serviceConfig = hardening.namespaceManager {
         ExecStart = "${enter}${meshExe} netd ${toString (cfg.portRange.from + 1)} ${toString cfg.portRange.to}";
         # CAP_CHOWN gives workloads' shared directories the agent's group.

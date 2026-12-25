@@ -1,25 +1,32 @@
 ## Service mesh
 
-Configure each machine's advertised addresses and etcd credentials:
+For a cluster of [host members](../etcd/README.md), give the mesh agent
+their [exported endpoints](../etcd/etcd-proxy/README.md#the-meshs-own-cluster).
+IDR then runs the agent and a proxy for each cluster in private namespaces.
 
 ```nix
-idr.mesh = {
-  enable = true;
-  publicAddresses = ["2001:db8::10" "203.0.113.10"];
-  etcd.main = {
-    ipv6Prefix = "fd5a:1c3e:9b27";
-    endpoint = "http://main.etcd.internal:1023";
-    username = "mesh-${config.networking.hostName}";
-    password = {
-      sopsFile = ./mesh-etcd.enc.json;
-      key = "password";
+top: {config, ...}: let
+  host = top.self.nixosConfigurations.alpha.config;
+  member = host.system.services.etcd-main.idr.etcd;
+in {
+  imports = [top.inputs.idr.modules.nixos.mesh];
+  idr.mesh = {
+    enable = true;
+    etcd.main = {
+      ipv6Prefix = "fd5a:1c3e:9b27";
+      endpoints.alpha = member.clients.beta.endpoint;
+      username = "mesh-${config.networking.hostName}";
+      password = {sopsFile = ./mesh-etcd.enc.json; key = "password";};
     };
   };
-};
+}
 ```
 
-Configure the [local proxy](../etcd/README.md#local-proxy) through the etcd
-module. The password and peer PSKs accept a
+On the member's own machine use `member.localEndpoint`. For clients with
+changing addresses see [machine connectivity](../connectivity/README.md).
+If all clusters use the [local HTTPS proxy](../etcd/README.md#local-proxy),
+configure `endpoint = "http://main.etcd.internal:1023";` in place of
+`endpoints`. The password and peer PSKs accept a
 [secret reference or source](../secrets/README.md#secrets-in-module-options).
 
 Keep each machine's password in a SOPS file of its own: the RBAC machines read
@@ -38,7 +45,13 @@ idr.etcd.clusters.main.rbac = lib.mkMerge [
 ```
 
 Leave `publicAddresses` empty (the default) to discover publicly routable
-addresses on the uplink. On machines using the default `physical` namespace,
+addresses on the uplink. With [machine connectivity](../connectivity/README.md),
+`idr.mesh.publicAddresses` also supplies the default for
+`idr.connectivity.publicAddresses`. If you forward ports, include the
+connectivity listener (UDP 61009 by default) alongside the mesh UDP range.
+With machine connectivity, replicas on one machine reach each other over
+WireGuard on loopback, even if the router cannot forward back to the LAN.
+On machines using the default `physical` namespace,
 WireGuard keeps its UDP socket there and its interface in the workload.
 For changing uplinks, set `idr.network.wireguardMTU.enable = true` on
 both machines to [adjust the MTU per peer](../network/README.md#adapt-wireguard-to-the-path-mtu).
@@ -791,7 +804,8 @@ Run `idr-mesh status` as root to print each workload's mesh state as JSON.
 On a machine with a [telemetry collector](../telemetry/README.md), the unit
 `idr-mesh-metrics` writes the same state as metrics every 30 seconds. They and
 the journal of the mesh's own units, such as `idr-mesh-agent` and
-`idr-mesh-netd`, make up the source `idr-mesh`. The journal of the units that
+`idr-mesh-netd`, make up the source `idr-mesh`. The addresses and UDP health
+checks of the physical network have the source `idr-underlay`. The journal of the units that
 the mesh runs for a workload, such as `idr-mesh-netns@<workload>`, is the
 workload's.
 The source declares the [dashboard](../telemetry/README.md#dashboards)

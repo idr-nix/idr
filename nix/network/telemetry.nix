@@ -40,7 +40,7 @@
     IdrNetworkMTUErrors = {
       expr = ''idr_network_wireguard_mtu_errors{source="network"} > 0'';
       for = "5m";
-      annotations.summary = "WireGuard MTU adjustment is failing on {{ $labels.machine }}. Check observed.wireguardMTUErrors in idr-network status.";
+      annotations.summary = "WireGuard MTU or endpoint adjustment is failing on {{ $labels.machine }}. Check observed.wireguardMTUErrors in idr-network status.";
     };
     IdrNetworkSlowMTUProbes = {
       expr = ''rate(idr_network_wireguard_mtu_answered_seconds_total{source="network"}[5m]) > 30 * rate(idr_network_wireguard_mtu_answered_rounds_total{source="network"}[5m])'';

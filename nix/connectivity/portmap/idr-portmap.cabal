@@ -1,0 +1,36 @@
+cabal-version: 3.0
+name:          idr-portmap
+version:       0.1.0.0
+build-type:    Simple
+license:       MIT
+synopsis:      Keep one UDP port mapped on the local gateway
+
+executable idr-portmap
+  default-language:   GHC2021
+  default-extensions:
+    LambdaCase
+    MultiWayIf
+    OverloadedRecordDot
+    OverloadedStrings
+
+  ghc-options:        -Wall -Werror=incomplete-patterns -threaded
+
+  -- Every socket call of libplum goes through cbits/plum.c.
+  ld-options:         "-Wl,--wrap=connect" "-Wl,--wrap=getaddrinfo"
+  main-is:            Main.hs
+  other-modules:
+    Plum
+    Uplink
+
+  hs-source-dirs:     app
+  c-sources:          cbits/plum.c
+  extra-libraries:    plum
+  build-depends:
+    , aeson
+    , async
+    , base        >=4.18 && <5
+    , bytestring
+    , clock
+    , idr-common
+    , iproute
+    , unix

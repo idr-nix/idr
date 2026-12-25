@@ -6,24 +6,36 @@ top: {lib, ...}: let
   };
 in {
   # Projects import the IDR framework. Its checks belong only to IDR's own flake.
-  imports = lib.concatMap (directory: top.idr-lib.importModules directory top) [
-    ../goose/checks
-    ../glitchtip/checks
-    ../forgejo/checks
-    ../idr/certs/checks
-    ../idr/deploy/checks
-    ../idr/documentation/checks
-    ../idr/files/checks
-    ../idr/git-hooks/checks
-    ../idr/modules/checks
-    ../idr/packages/checks
-    ../idr/qemu/checks
-    ../idr/roles/checks
-    ../idr/search/checks
-    ../idr/sops/checks
-    ../nginx/checks
-    ../secrets/checks
-  ];
+  imports =
+    top.idr-lib.importApplyAll top [
+      ../connectivity/portmap/check.nix
+      ../connectivity/checks/relay.nix
+      ../connectivity/lan/checks/discovery.nix
+      ../connectivity/datagram/checks/datagram.nix
+      ../connectivity/nats/checks/rendezvous.nix
+      ../connectivity/turn/check/default.nix
+      ../connectivity/server/checks/server.nix
+      ../etcd/admission/checks/admission.nix
+      ../etcd/etcd-proxy/checks/etcd-proxy-service.nix
+    ]
+    ++ lib.concatMap (directory: top.idr-lib.importModules directory top) [
+      ../goose/checks
+      ../glitchtip/checks
+      ../forgejo/checks
+      ../idr/certs/checks
+      ../idr/deploy/checks
+      ../idr/documentation/checks
+      ../idr/files/checks
+      ../idr/git-hooks/checks
+      ../idr/modules/checks
+      ../idr/packages/checks
+      ../idr/qemu/checks
+      ../idr/roles/checks
+      ../idr/search/checks
+      ../idr/sops/checks
+      ../nginx/checks
+      ../secrets/checks
+    ];
 
   flake.modules.nixosTest = {
     base = importTestModule ./base.nix;

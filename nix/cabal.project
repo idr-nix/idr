@@ -6,6 +6,14 @@ packages:
   haskell/idr-netlink
   systemd/mounts
   network
+  connectivity
+  connectivity/datagram
+  connectivity/lan/discovery
+  connectivity/nats
+  connectivity/physical
+  connectivity/portmap
+  connectivity/turn
+  etcd/admission
   mesh
   mesh/ca
   mesh/declaration

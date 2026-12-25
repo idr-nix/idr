@@ -1,11 +1,9 @@
 {-# LANGUAGE DataKinds #-}
-{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 
--- The unprivileged host agent. It collects the host's transport addresses,
--- registers every up workload, discovers its peers, probes their health and
--- retires removed workloads. It holds the etcd credentials, and asks netd for
--- the privileged work.
+-- The unprivileged host agent. It registers every up workload, discovers its
+-- peers and retires removed workloads. It holds the etcd credentials, and asks
+-- netd for the privileged work.
 module IDR.Mesh.Agent (Config (..), run) where
 
 import Control.Concurrent.STM (TVar, check, modifyTVar', orElse, readTVar, writeTVar)
@@ -16,9 +14,10 @@ import Data.Either (lefts)
 import Data.IP (IP)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text (Text)
+import Data.Text.Encoding qualified as TE
 import Effectful
 import Effectful.Concurrent (Concurrent, runConcurrent, threadDelay)
 import Effectful.Concurrent.Async
@@ -30,7 +29,7 @@ import Effectful.Concurrent.Async
     poll,
     withAsync,
   )
-import Effectful.Concurrent.STM (atomically, newTVarIO, readTVarIO)
+import Effectful.Concurrent.STM (atomically, newTVarIO, readTVarIO, registerDelay)
 import Effectful.Exception (bracket, trySync)
 import Effectful.Reader.Static (Reader, ask, asks, runReader)
 import IDR.Mesh.Addresses qualified as Addresses
@@ -45,22 +44,18 @@ import IDR.Mesh.Common
   )
 import IDR.Mesh.Converge (Scope (..), Shared (..), converge, snapshotDirectory)
 import IDR.Mesh.Effects
+import IDR.Mesh.Health qualified as Health
 import IDR.Mesh.Identity (ServiceId, serviceIdText)
 import IDR.Mesh.Instance qualified as Instance
 import IDR.Mesh.Inventory qualified as Inventory
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.Netd qualified as Netd
-import IDR.Mesh.Probe (probePeers, savedUnhealthy)
-import IDR.Mesh.SocketActivation (requireSocket, withActivatedSockets)
+import IDR.Mesh.Probe (saveUnhealthy, savedUnhealthy)
+import IDR.Mesh.Transport (Transport)
+import IDR.Mesh.Transport qualified as Transport
 import IDR.Mesh.UnitState (withUnitQueries)
-import Network.Socket
-  ( Family (AF_ROUTE),
-    Socket,
-    SocketType (Raw),
-    setNonBlockIfNeeded,
-    withFdSocket,
-  )
-import Network.Socket.ByteString (recv)
+import IDR.Underlay.Client qualified as Underlay
+import IDR.Underlay.Protocol qualified as Underlay
 import System.Directory (createDirectory, removePathForcibly)
 import System.FilePath (dropExtension, takeExtension, (</>))
 import System.INotify (EventVariety (Delete, MoveIn), addWatch, initINotify, killINotify)
@@ -72,7 +67,9 @@ import System.Timeout (timeout)
 data Config = Config
   { healthPort :: Int,
     clustersFile :: FilePath,
-    explicitAddresses :: [IP]
+    explicitAddresses :: [IP],
+    -- Where idr-connectivity writes this machine's transport, if it runs.
+    transportFile :: Maybe FilePath
   }
 
 data Signals = Signals
@@ -93,105 +90,121 @@ type Agent es =
   )
 
 run :: Config -> IO ()
-run config = withActivatedSockets $ \case
-  [netlink] -> withUnitQueries $ \query -> do
-    requireSocket [AF_ROUTE] Raw netlink
-    inventoryNow <- Inventory.cachedReader
-    registrar <- Instance.Registrar (healthPort config) query inventoryNow <$> Instance.readClusters (clustersFile config)
-    signals <- Signals <$> STM.newTVarIO 0 <*> STM.newTVarIO True
-    -- systemd reloads the agent when the inventory changes.
-    void $ installHandler sigHUP (Catch (wake signals)) Nothing
-    -- Registrations of the previous run end with it.
-    removePathForcibly Instance.registeredDirectory
-    createDirectory Instance.registeredDirectory
-    shared <-
-      Shared
-        <$> STM.newTVarIO Nothing
-        <*> STM.newTVarIO 0
-        <*> (savedUnhealthy >>= STM.newTVarIO)
-        <*> STM.newTVarIO Map.empty
-    let effects =
-          runEff
-            . runConcurrent
-            . runLog
-            . runLocks
-            . runReader registrar
-            . runReader shared
-            . runReader signals
-    effects $
-      mapConcurrently_
-        id
-        [ collect netlink (explicitAddresses config),
+run config = withUnitQueries $ \query -> do
+  inventoryNow <- Inventory.cachedReader
+  registrar <- Instance.Registrar (healthPort config) query inventoryNow <$> Instance.readClusters (clustersFile config)
+  signals <- Signals <$> STM.newTVarIO 0 <*> STM.newTVarIO True
+  -- systemd reloads the agent when the inventory changes.
+  void $ installHandler sigHUP (Catch (wake signals)) Nothing
+  -- Registrations of the previous run end with it.
+  removePathForcibly Instance.registeredDirectory
+  createDirectory Instance.registeredDirectory
+  shared <-
+    Shared
+      <$> STM.newTVarIO Nothing
+      <*> STM.newTVarIO 0
+      <*> (savedUnhealthy >>= STM.newTVarIO)
+      <*> STM.newTVarIO Map.empty
+      <*> (maybe (pure Nothing) (const Transport.saved) (transportFile config) >>= STM.newTVarIO)
+  let effects =
+        runEff
+          . runConcurrent
+          . runLog
+          . runLocks
+          . runReader registrar
+          . runReader shared
+          . runReader signals
+  effects $
+    mapConcurrently_
+      id
+      ( [ followUnderlay (explicitAddresses config),
           supervise,
-          retireLoop,
-          liftIO (probePeers (targets shared) (unhealthy shared))
+          retireLoop
         ]
-  _ -> fail "idr-mesh agent requires exactly one netlink socket"
+          ++ [followTransport file | Just file <- [transportFile config]]
+      )
 
 wake :: Signals -> IO ()
 wake signals = STM.atomically (modifyTVar' (changes signals) (+ 1))
 
--- Host addresses -------------------------------------------------------------
+-- Physical network -----------------------------------------------------------
 
--- Checks observe each completed collection through this counter.
-collectionsFile :: FilePath
-collectionsFile = "/run/idr-mesh-addresses/collections"
-
--- See `encodeState`.
-collectionsVersion :: Int
-collectionsVersion = 1
-
--- Collects after host network notifications. Each message only marks the host
--- state for another collection, so an overrun that loses messages is covered
--- as well.
-collect :: (Agent es) => Socket -> [IP] -> Eff es a
-collect netlink explicit = do
-  -- A snapshot that no longer parses only means the first collection counts as
-  -- a change.
-  saved <- liftIO (readSaved Addresses.addressesVersion Addresses.addressesFile)
-  count <- fromMaybe 0 <$> liftIO (readSaved collectionsVersion collectionsFile)
-  -- Receive through the IO manager, which needs a non-blocking descriptor.
-  liftIO (withFdSocket netlink setNonBlockIfNeeded)
-  pending <- newTVarIO True
-  withAsync (receive pending) $ \_ -> loop pending saved (count :: Integer)
-  where
-    receive pending = forever $ do
-      received <- trySync (liftIO (recv netlink 65536))
-      atomically (writeTVar pending True)
-      -- A failed receive, such as an overrun, still marks the host state. A
-      -- persistent failure must not collect in a loop.
-      either (const (threadDelay 5000000)) (const (pure ())) received
-    loop pending previous count = do
-      atomically (readTVar pending >>= check >> writeTVar pending False)
-      outcome <- trySync (collectOnce explicit previous)
-      case outcome of
-        Right snapshot -> do
-          let counter = encodeState collectionsVersion (count + 1)
-          counted <- trySync (liftIO (atomicWrite collectionsFile counter))
-          either (logFailure "Could not count the collection") pure counted
-          loop pending (Just snapshot) (count + 1)
-        Left err -> do
-          logFailure "Could not collect host addresses" err
-          threadDelay 1000000
-          atomically (writeTVar pending True)
-          loop pending previous count
-
--- Writes a changed snapshot, publishes the advertised addresses, and makes
--- every workload send its desired state again when local transport changed.
-collectOnce ::
-  (Agent es) =>
-  [IP] ->
-  Maybe Addresses.HostAddresses ->
-  Eff es Addresses.HostAddresses
-collectOnce explicit previous = do
-  snapshot <- liftIO (Addresses.collect explicit)
-  unless (previous == Just snapshot) $
-    liftIO (atomicWrite Addresses.addressesFile (encodeState Addresses.addressesVersion snapshot))
+-- The agent can run in a network namespace of its own: the underlay service
+-- observes the host's addresses and probes the peers' endpoints for it.
+followUnderlay :: (Agent es) => [IP] -> Eff es a
+followUnderlay explicit = do
   shared <- ask
-  atomically $ do
-    writeTVar (addresses shared) (Just (Addresses.advertised snapshot))
-    when (Addresses.transportChanged previous snapshot) $ modifyTVar' (transport shared) (+ 1)
-  pure snapshot
+  -- A snapshot that no longer parses only means the first one counts as a
+  -- change.
+  saved <- liftIO (readSaved Addresses.addressesVersion Addresses.addressesFile)
+  previous <- newTVarIO saved
+  let request =
+        Underlay.Request (TE.decodeUtf8 Health.probe) . concat . Map.elems
+          <$> readTVar (targets shared)
+          <*> readTVar (unhealthy shared)
+      fallback = do
+        threadDelay 5000000
+        atomically $ do
+          known <- readTVar (addresses shared)
+          when (isNothing known) $
+            writeTVar (addresses shared) (Addresses.advertised . Addresses.advertise explicit <$> saved)
+  -- The workloads do not wait for a service that is down when the addresses
+  -- are known from an earlier run.
+  withAsync fallback $ \_ -> liftIO . Underlay.follow request $ \state -> do
+    before <- STM.readTVarIO previous
+    let snapshot = Addresses.advertise explicit (Underlay.addresses state)
+        failing = Underlay.failing state
+    unless (before == Just snapshot) $
+      atomicWrite Addresses.addressesFile (encodeState Addresses.addressesVersion snapshot)
+    healthChanged <- STM.atomically $ do
+      writeTVar previous (Just snapshot)
+      writeTVar (addresses shared) (Just (Addresses.advertised snapshot))
+      when (Addresses.transportChanged before snapshot) $ modifyTVar' (transport shared) (+ 1)
+      known <- readTVar (unhealthy shared)
+      when (known /= failing) $ writeTVar (unhealthy shared) failing
+      pure (known /= failing)
+    when healthChanged $ saveUnhealthy failing
+
+followTransport :: (Agent es) => FilePath -> Eff es ()
+followTransport file = do
+  known <- asks machine
+  latest <- liftIO (STM.newTVarIO Nothing)
+  mapConcurrently_
+    id
+    [ publishTransport known latest,
+      liftIO (Transport.follow file (STM.atomically . writeTVar latest . Just))
+    ]
+
+-- Each workload's registration carries the advert, so that a change costs one
+-- write to etcd per workload. A machine that changes networks rewrites its
+-- advert several times in a row. Wait until it stays the same for two seconds,
+-- at most ten, and leave ten seconds between changes. Without any known advert
+-- the first one is taken at once.
+publishTransport :: (Agent es) => TVar (Maybe Transport) -> TVar (Maybe Transport) -> Eff es a
+publishTransport known latest = forever $ do
+  (first, before) <- atomically $ do
+    current <- readTVar known
+    found <- readTVar latest
+    check (isJust found && found /= current)
+    pure (isNothing current, found)
+  unless first $ registerDelay 10000000 >>= settle before
+  found <- atomically $ do
+    found <- readTVar latest
+    writeTVar known found
+    pure found
+  saved <- trySync (liftIO (mapM_ Transport.save found))
+  either (logFailure "Could not save the machine transport") pure saved
+  threadDelay 10000000
+  where
+    settle before deadline = do
+      still <- registerDelay 2000000
+      next <- atomically $ do
+        found <- readTVar latest
+        late <- readTVar deadline
+        quiet <- readTVar still
+        check (found /= before || late || quiet)
+        pure (if late || found == before then Nothing else Just found)
+      mapM_ (`settle` deadline) next
 
 -- Workloads ------------------------------------------------------------------
 
@@ -202,8 +215,8 @@ type Workers k a = Map String (Worker k a)
 
 -- One registration and one convergence per up workload in the inventory. Both
 -- wait for the first address sample. Reconcile when netd changes a workload's
--- status, when the inventory changes, when the host's public addresses change,
--- and every five minutes in case an event was missed.
+-- status, when the inventory changes, when the host's public addresses or
+-- transport change, and every five minutes in case an event was missed.
 supervise :: (Agent es) => Eff es a
 supervise = bracket (liftIO initINotify) (liftIO . killINotify) $ \inotify -> do
   signals <- ask
@@ -214,14 +227,21 @@ supervise = bracket (liftIO initINotify) (liftIO . killINotify) $ \inotify -> do
   loop (Map.empty, Map.empty) Nothing
   where
     loop running seen = do
-      advertised <- asks addresses >>= readTVarIO
+      host <- ask >>= atomically . reachable
       before <- asks changes >>= readTVarIO
-      outcome <- trySync (reconcileWorkloads advertised running seen)
+      outcome <- trySync (reconcileWorkloads host running seen)
       next <- case outcome of
         Right next -> pure next
         Left err -> (running, seen) <$ logFailure "Could not reconcile mesh workloads" err
-      waitForChange advertised before
+      waitForChange host before
       uncurry loop next
+
+-- What registrations say of the host: the advertised addresses, once known, and
+-- the machine's transport.
+type Reachable = (Maybe [Text], Maybe Transport)
+
+reachable :: Shared -> STM.STM Reachable
+reachable shared = (,) <$> readTVar (addresses shared) <*> readTVar (machine shared)
 
 -- The registration and convergence workers of every wanted workload.
 type Running =
@@ -236,11 +256,11 @@ type Observed = (Maybe BS.ByteString, Set.Set String)
 -- retirement pass when either changed.
 reconcileWorkloads ::
   (Agent es) =>
-  Maybe [Text] ->
+  Reachable ->
   Running ->
   Maybe Observed ->
   Eff es (Running, Maybe Observed)
-reconcileWorkloads advertised (registrations, controllers) seen = do
+reconcileWorkloads host@(advertised, _) (registrations, controllers) seen = do
   -- The inventory is a symlink into the current system generation.
   inventory <- liftIO (optionalFile (BS.readFile Inventory.inventoryFile))
   let services = fmap Inventory.services . decodeJson Inventory.inventoryFile
@@ -257,13 +277,16 @@ reconcileWorkloads advertised (registrations, controllers) seen = do
   let named (_, service, _) = not (Inventory.generated service) || Inventory.instanceName service /= Nothing
       workloads = maybe Map.empty (const (Map.filter named active)) advertised
   registrations' <-
-    reconcile registrations (registrationOf advertised <$> workloads) (start Instance.register) feed
+    reconcile registrations (registrationOf host <$> workloads) (start Instance.register) feed
   controllers' <- reconcile controllers (scopeOf <$> workloads) (start converge) feed
   -- Without an inventory every snapshot stays. The workers already run, so a
   -- failure here must not undo this pass.
   forM_ inventory $ \_ -> do
-    swept <- trySync (liftIO (removeStaleSnapshots selected))
+    swept <- trySync (liftIO (removeStale snapshotDirectory selected))
     either (logFailure "Could not remove retained peer snapshots") pure swept
+    -- idr-connectivity keeps the paths of the workloads that are up.
+    withdrawn <- trySync (liftIO (removeStale Transport.exportDirectory active))
+    either (logFailure "Could not remove the machine transports of stopped workloads") pure withdrawn
   -- Retire after a removed or stopped registration has ended.
   let observed = (inventory, Set.fromList (map (NS.serviceName . fst) up))
   when (seen /= Just observed) $ asks retiring >>= \due -> atomically (writeTVar due True)
@@ -277,22 +300,22 @@ reconcileWorkloads advertised (registrations, controllers) seen = do
     feed current value =
       atomically (readTVar current >>= \old -> when (old /= value) (writeTVar current value))
 
--- A workload that left the inventory needs no retained snapshot.
-removeStaleSnapshots :: Map String a -> IO ()
-removeStaleSnapshots selected = do
-  cached <- listIfPresent snapshotDirectory
+-- Removes the snapshots in the directory of all other workloads.
+removeStale :: FilePath -> Map String a -> IO ()
+removeStale directory selected = do
+  cached <- listIfPresent directory
   let snapshot file = takeExtension file == ".json"
       stale = [f | f <- cached, snapshot f, Map.notMember (dropExtension f) selected]
-  mapM_ (removeIfExists . (snapshotDirectory </>)) stale
+  mapM_ (removeIfExists . (directory </>)) stale
 
--- Waits until the advertised addresses or the change counter differ from what
--- the last pass saw, or for five minutes.
-waitForChange :: (Agent es) => Maybe [Text] -> Int -> Eff es ()
-waitForChange advertised before = do
-  current <- asks addresses
+-- Waits until what registrations say of the host or the change counter differ
+-- from what the last pass saw, or for five minutes.
+waitForChange :: (Agent es) => Reachable -> Int -> Eff es ()
+waitForChange host before = do
+  shared <- ask
   counter <- asks changes
   let changed =
-        (readTVar current >>= check . (/= advertised))
+        (reachable shared >>= check . (/= host))
           `orElse` (readTVar counter >>= check . (/= before))
   liftIO (void (timeout 300000000 (STM.atomically changed)))
 
@@ -310,13 +333,13 @@ wanted selected up =
     ]
 
 registrationOf ::
-  Maybe [Text] ->
+  Reachable ->
   (NS.Workload, Inventory.Service, Netd.Status) ->
   (NS.Workload, Instance.Registration, Instance.Published)
-registrationOf advertised (ns, service, status) =
+registrationOf (advertised, stable) (ns, service, status) =
   ( ns,
     Instance.Registration (Inventory.ipv6Prefix service) (Inventory.id service) (Netd.publicKey status) (Inventory.singleton service) (Inventory.healthChecked service) (Inventory.instanceName service) (Inventory.initialInstance service),
-    Instance.Published (Netd.port status) (Inventory.peers service) grants (fromMaybe [] advertised) reports (Inventory.weight service)
+    Instance.Published (Netd.port status) (Inventory.peers service) grants (fromMaybe [] advertised) reports (Inventory.weight service) stable
   )
   where
     -- A value that the workload trusts but did not load at its start, as one
@@ -342,6 +365,7 @@ scopeOf (ns, service, status) =
             declared = Set.toList peers,
             limits = Inventory.maxInstances service,
             key = Netd.publicKey status,
+            listenPort = Netd.port status,
             shares = Inventory.shared service,
             trusts = pairs Inventory.trust,
             reading = pairs Inventory.reading

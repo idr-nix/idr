@@ -1,9 +1,66 @@
 ## etcd
 
-Use `modules.service.etcd-host` for members that start independently of
-the mesh. The machine's `modules.nixos.etcd` provides WireGuard, local gRPC
-proxies and declarative users and roles. A separate cluster can run as
-[mesh workloads](#mesh-members) with `modules.service.etcd`.
+`modules.service.etcd` runs an etcd member. Set `idr.etcd.mode` to `"host"`
+for members that start independently of the mesh, such as those that the mesh
+itself uses, or to `"mesh"` for [mesh workloads](#mesh-members). For host
+members, local gRPC proxies and declarative users and roles, the machine also
+imports `modules.nixos.etcd`.
+
+To start the mesh from one PC, follow the
+[machine connectivity example](../connectivity/README.md). For remote
+clients use [client groups](admission/README.md) and give their endpoints
+to an [etcd gRPC proxy](etcd-proxy/README.md).
+
+### Single member
+
+A host member runs in a [network namespace](../network/README.md) of its own,
+named `etcd-<cluster>@<name>`. Alone in its cluster, it needs no WireGuard
+network, certificate or public address.
+
+```nix
+# In the role's NixOS module
+config = lib.mkIf cfg.enable {
+  disko.devices.zpool.p1.datasets.store.type = "zfs_fs";
+  system.services.store = {
+    imports = [top.inputs.idr.modules.service.etcd];
+    idr.dataDirs.default = { path = "/p1/store"; requiredMount = true; };
+    idr.etcd = {
+      mode = "host";
+      cluster = "main";
+      name = "alpha";
+      clusterToken = "application-etcd";
+    };
+    # Give a namespace of this machine access.
+    idr.network.links.jobs.inbound.etcd = { proto = "tcp"; port = 2379; };
+  };
+  idr.etcd.clusters.main.rbac = {
+    rootPassword = { sopsFile = ./etcd.enc.json; key = "root-password"; };
+    users.application = {
+      password = { sopsFile = ./etcd.enc.json; key = "application-password"; };
+      roles = ["application"];
+    };
+    roles.application.permissions = [
+      { target = "/application/"; prefix = true; access = "readwrite"; }
+    ];
+  };
+};
+```
+
+Without a certificate the member serves plain HTTP on `clientPort` (2379)
+inside its namespace. Only namespaces that you link with `inbound` reach it,
+here as `http://[<address>]:2379` with the address from
+`config.idr.network.addresses."etcd-main@alpha".ipv6`. The
+[RBAC controller](#users-and-roles) without `endpoints` uses the same port.
+
+Set a [certificate](#certificates-from-the-clusters-own-authority) to serve
+HTTPS on `publicPort`. A member that also has private clients serves both and
+needs distinct ports for them.
+
+Give each member a dedicated [data directory](../systemd/README.md#data-directories-of-modular-services)
+on persistent storage. Use a native ZFS dataset, as above, or a directory on
+another filesystem. The member's data is in `<path>/data`. To bring data from
+elsewhere, stop the member and move its `member` directory there. A member
+refuses to start with a `member` directory directly in `<path>`.
 
 ### Cluster members
 
@@ -37,13 +94,14 @@ idr.etcd = {
 };
 
 system.services.store = {
-  imports = [top.inputs.idr.modules.service.etcd-host];
+  imports = [top.inputs.idr.modules.service.etcd];
+  idr.dataDirs.default = { path = "/p1/store"; requiredMount = true; };
   idr.etcd = {
+    mode = "host";
     cluster = "main";
     name = "alpha";
     membershipCoordinator = "alpha";
     initialClusterState = "existing";
-    dataDir = "/p1/etcd-alpha";
     cert = config.idr.secrets.etcd-cert;
     certKey = config.idr.secrets.etcd-cert-key;
     clusterToken = "application-etcd";
@@ -57,16 +115,13 @@ system.services.store = {
 ```
 
 The service name determines the unit, here `store.service`. WireGuard uses
-`cluster` and `name` to derive the member's address. Existing declarations
-under `idr.etcd.clusters.main.instances.alpha` create the same service as
-`system.services."idr-etcd-main@alpha"`. To switch syntax, keep that unit
-name and the same `dataDir`, and move the member settings into the service.
+`cluster` and `name` to derive the member's address.
 
-Each member runs in a separate [network namespace](../network/README.md)
-named `etcd-<cluster>@<member>`. The WireGuard interface, admission socket
-and client proxies stay in `physical`. IDR routes Raft traffic to the
-declared peers over WireGuard and permits admission requests to the
-coordinator. Members need no general internet route. For the example above,
+The Raft WireGuard interface and the coordinator's admission socket stay in
+`physical`. The [modular gRPC proxies](etcd-proxy/README.md) and members
+each have a private namespace. IDR routes Raft traffic to the declared peers
+over WireGuard and permits admission requests to the coordinator. Members
+need no general internet route. For the example above,
 inspect the member with `ip -n idr-etcd-main@alpha route show table all`
 and WireGuard with `ip netns exec physical wg show idr-etcd-wg`.
 For changing uplinks, set `idr.network.wireguardMTU.enable = true` on the
@@ -76,8 +131,7 @@ Each cluster keeps its source address on the shared interface.
 IDR publishes the HTTPS client port to `allowedIPs` and keeps local access
 through loopback and the host's static addresses for `publicHostname`.
 When `physical` shares the root namespace, routes and publications require
-the nftables firewall with forward filtering. The module enables both by
-default in that case.
+the nftables firewall with forward filtering, which IDR's base preset enables.
 
 On `beta` and `gamma`, keep `membershipCoordinator = "alpha"` and
 `initialClusterState = "existing"`. Give each its own name, fresh storage,
@@ -93,17 +147,11 @@ Deploy the hosts together. The coordinator admits one learner at a time and
 promotes it once it has caught up. Keep both voters online while expanding
 from two to three. See [automatic expansion](#automatic-expansion) for details.
 
-Every host member must set `membershipCoordinator`. With
+Every host member with `peers` must set `membershipCoordinator`. With
 `initialClusterState = "new"`, all members bootstrap from matching peer lists
 regardless of that value. You can name the coordinator from the start and
 switch to `"existing"` after bootstrap. Set `membershipCoordinator` to `null`
 to manage membership manually in an existing cluster.
-
-Give each member a dedicated persistent `dataDir`. It can be a mount point
-or a directory on a mounted filesystem. Starting the member pulls in the
-systemd mounts covering `dataDir` and the bind mount at
-`/var/lib/private/<unit>`. For native ZFS datasets, the bind waits for
-`zfs-mount.service`. See [persistent storage](../preset/README.md#persistent-data).
 
 Members retain about 24 hours of revision history; current values remain.
 Configure the service's `idr.etcd.autoCompactionRetention`
@@ -181,7 +229,7 @@ reachable voting endpoint throughout the change. A joining member starts
 with the live roster and requests promotion until etcd accepts it. After
 promotion it can restart from disk with the coordinator offline.
 
-Keep the whole data directory, including `idr-learner.json` during a join.
+Keep the whole data directory, including `data/idr-learner.json` during a join.
 Retry an interrupted join with the same identity and data. If a learner
 is abandoned, it can block other additions. For permanent retirement,
 fence the old member and use etcd's
@@ -192,8 +240,8 @@ IDR never removes a member because it is unreachable or absent from Nix.
 
 ### Mesh members
 
-Use an existing mesh for an application cluster. Keep the etcd members
-that provide the mesh itself on the [host network](#cluster-members).
+Use an existing mesh for an application cluster. Run the etcd members
+that provide the mesh itself as [host members](#cluster-members).
 
 #### Identical VMs
 
@@ -215,6 +263,7 @@ system.services.app-store = {
     };
   };
   idr.etcd = {
+    mode = "mesh";
     initialMembers = 3;
     clusterToken = "app-store-1";
   };
@@ -277,6 +326,7 @@ system.services.app-store = {
     };
   };
   idr.etcd = {
+    mode = "mesh";
     members = [ "alpha" "beta" "gamma" ];
     clusterToken = "app-store-1";
     initialClusterState = "new";
@@ -292,8 +342,8 @@ access to `clientPort` (2379). Import the
 `beta` and `gamma`. The mesh encrypts the connections. By default every
 workload granted the client port has full control of this cluster.
 
-The mesh service accepts the same `settings`, `autoCompactionRetention`
-and `quotaBackendBytes` as machine members. For HTTPS, supply `cert-file`
+Mesh members accept the same `settings`, `autoCompactionRetention`
+and `quotaBackendBytes` as host members. For HTTPS, supply `cert-file`
 and `key-file` as secrets in `settings`. Use the `peer-` prefix for
 peer TLS. Certificates must cover the advertised member names.
 
@@ -335,6 +385,16 @@ idr.etcd.clusters.main.rbac = {
   };
 };
 ```
+
+Without `endpoints`, the controller joins the network namespace of the
+cluster's host member on its machine and uses its private HTTP port. With
+`endpoints`, it connects over HTTPS from `physical`.
+
+When a host member has a membership coordinator or a local RBAC controller,
+its private port admits clients only after etcd enables authentication.
+With manual membership and a remote controller, set
+`idr.etcd.awaitAuthentication = true` on the members. Restrict the public
+HTTPS port to the controller's sources until authentication is enabled.
 
 The controller enables authentication in a new cluster and applies user
 passwords, role assignments, and permissions on deployment or secret changes.

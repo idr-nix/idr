@@ -81,6 +81,14 @@ top: {lib, ...}: {
       };
     };
     turn = meshGateway.system.services.turn;
+    withoutMesh = settings:
+      evaluate {
+        turn = {
+          imports = [top.self.modules.service.coturn];
+          idr.mesh.enable = false;
+          idr.coturn = {settings.no-auth = true;} // settings;
+        };
+      };
     privateGateway = settings: (evaluate {turn = gateway ({settings.no-auth = true;} // settings);}).system.services.turn;
     noSources = privateGateway {
       relay = "mesh";
@@ -256,6 +264,7 @@ top: {lib, ...}: {
         privateAddresses = ["10.80.0.10"];
         privatePeers = ["10.81.2.0/24"];
       }) "Every TURN gateway needs an explicit relay mode, including one with private addresses.";
+    assert lib.assertMsg (lib.all (fragment: lib.any (lib.hasInfix fragment) (failed (withoutMesh {relay = "internet";}))) ["needs a private network namespace" "needs idr.mesh.enable"]) "A gateway without the mesh needs a namespace of its own and a relay mode that works there.";
     assert lib.assertMsg (stun.idr.network.published == [] && stun.idr.network.dns.upstream == null && stun.idr.network.links.physical.routes == {}) "STUN alone needs no relay ports or internet access.";
     assert lib.assertMsg (lib.attrNames renewed.idr.network.links.physical.publish == ["coturn-relay-tcp" "coturn-relay-udp"]) "An internet relay publishes its relay ports even with mesh-only listeners.";
     assert lib.assertMsg (renewed.idr.network.links.physical.publish.coturn-relay-udp.sources

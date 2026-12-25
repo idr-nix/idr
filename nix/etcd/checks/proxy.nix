@@ -5,7 +5,7 @@ top: {lib, ...}: {
     trust = top.idr-lib.certificateAuthority "etcd-ca" ./fixtures/authority.enc.json;
     replacedTrust = top.idr-lib.certificateAuthority "etcd-ca" ./fixtures/authority-replaced.enc.json;
     replaced.configuration = {config, ...}: {
-      idr.etcd.clusters.main.instances.${config.networking.hostName}.ca = top.idr-lib.certificate {
+      system.services."idr-etcd-main@${config.networking.hostName}".idr.etcd.ca = top.idr-lib.certificate {
         name = "etcd-ca";
         sopsFile = ./fixtures/authority-replaced.enc.json;
       };
@@ -23,15 +23,15 @@ top: {lib, ...}: {
       name = "etcd-proxy";
       nodes.alpha = {
         imports = [collector ./alert-tests.nix];
-        idr.etcd.clusters.main.instances.alpha.settings.auth-token-ttl = 15;
+        system.services."idr-etcd-main@alpha".idr.etcd.settings.auth-token-ttl = 15;
         specialisation = {inherit replaced;};
       };
       nodes.beta = {
-        idr.etcd.clusters.main.instances.beta.settings.auth-token-ttl = 15;
+        system.services."idr-etcd-main@beta".idr.etcd.settings.auth-token-ttl = 15;
         specialisation = {inherit replaced;};
       };
       nodes.gamma = {
-        idr.etcd.clusters.main.instances.gamma.settings.auth-token-ttl = 15;
+        system.services."idr-etcd-main@gamma".idr.etcd.settings.auth-token-ttl = 15;
         specialisation = {inherit replaced;};
       };
       nodes.proxy = {

@@ -1,4 +1,4 @@
-module IDR.Mesh.SocketActivation (withActivatedSockets, requireSocket) where
+module IDR.Underlay.SocketActivation (withActivatedSockets, requireSocket) where
 
 import Control.Exception (bracket)
 import Control.Monad (unless)

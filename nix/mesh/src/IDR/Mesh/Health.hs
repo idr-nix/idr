@@ -10,7 +10,7 @@ import Data.ByteString qualified as BS
 import Data.List (find)
 import Foreign.C.Error
 import GHC.IO.Exception (ioe_errno)
-import IDR.Mesh.SocketActivation
+import IDR.Underlay.SocketActivation
 import Network.Socket
 import Network.Socket.ByteString (recvMsg, sendMsg)
 import System.IO.Error (catchIOError)

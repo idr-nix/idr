@@ -45,7 +45,7 @@ commands =
       subcommand "firewall" "Manage workloads' firewalls and nftables tables in their namespaces" firewall
     ]
   where
-    agentHelp = "Collect host addresses, and register and retire this host's mesh instances"
+    agentHelp = "Register and retire this host's mesh instances"
 
 agent :: Parser Agent.Config
 agent =
@@ -53,6 +53,7 @@ agent =
     <$> readArg "HEALTH-PORT" parsePort
     <*> arg "CLUSTERS"
     <*> many publicAddress
+    <*> optional (strOption (long "transport" <> metavar "FILE" <> help "Publish the machine transport that idr-connectivity writes to this file"))
   where
     publicAddress =
       option (eitherReader Addresses.parseAddress) $

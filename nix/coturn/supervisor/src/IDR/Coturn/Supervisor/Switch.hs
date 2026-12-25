@@ -16,7 +16,7 @@ import Control.Monad (forM_, unless, void)
 import Data.Aeson (FromJSON (..), object, withObject, (.:), (.=))
 import Data.ByteString qualified as BS
 import Data.List (nub)
-import Data.Maybe (catMaybes)
+import Data.Maybe (catMaybes, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import IDR.Common.Log (logLine, trySync)
@@ -75,17 +75,18 @@ switch :: FilePath -> FilePath -> IO ()
 switch from supervisor = do
   own <- getEnv "RUNTIME_DIRECTORY"
   -- The addresses every five seconds, and for each new request.
-  let addressesOf gateway = (,) <$> (ipv6 <$> deviceAddresses meshDevice) <*> (if public gateway then deviceAddresses publishDevice else pure [])
+  let addressesOf gateway = (,) <$> (if inMesh gateway then ipv6 <$> deviceAddresses meshDevice else pure Nothing) <*> (if public gateway || not (inMesh gateway) then deviceAddresses publishDevice else pure [])
       loop :: Maybe Done -> (Maybe Text, [Text]) -> Int -> IO ()
       loop done known tick = do
         gateway <- settings from
         asked <- wanted (supervisor </> "switch")
         let fresh = tick `mod` 20 == 0 || fmap request asked /= fmap doneRequest done
         (meshes, link) <- if fresh then addressesOf gateway else pure known
-        next <- case (asked, meshes) of
-          (Just found, Just mesh') -> do
+        let ready = if inMesh gateway then isJust meshes else not (null link)
+        next <- case asked of
+          Just found | ready -> do
             let before = maybe [] doneLive done
-                rules = nftRules gateway found (map fst before) (listenerAddresses gateway mesh' (catMaybes [ipv4 link, ipv6 link]))
+                rules = nftRules gateway found (map fst before) (listenerAddresses gateway meshes (catMaybes [ipv4 link, ipv6 link]))
             -- Applied again when the request or the addresses change.
             if Just (request found, rules) == fmap (\d -> (doneRequest d, doneRules d)) done
               then pure done

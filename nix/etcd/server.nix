@@ -12,42 +12,37 @@ top: {
     if physical.enabled
     then "idr-physical-networkd"
     else "systemd-networkd";
-  member = import ./member.nix {inherit top lib pkgs;};
-  inherit (member) render;
-  host = import ./host.nix {inherit top lib pkgs;};
+  inherit (import ./host-names.nix {inherit top;}) peerPort membershipPort namespace address peerURL serves tlsGroup tlsState tlsUnit;
+  controller = import ./controller.nix {inherit top lib config;};
   cfg = config.idr.etcd;
-  # Existing cluster declarations use the same service and keep their unit names.
-  declared = lib.concatMapAttrs (cluster: settings:
-    lib.mapAttrs' (name: instance:
-      lib.nameValuePair "idr-etcd-${cluster}@${name}" {
-        imports = [top.self.modules.service.etcd-host];
-        idr.etcd =
-          removeAttrs instance ["enable" "address" "peers"]
-          // {
-            inherit cluster name;
-            peers = lib.mapAttrs (_: _: {}) instance.peers;
-          };
-      }) (lib.filterAttrs (_: instance: instance.enable) settings.instances))
-  cfg.clusters;
+  connectivity = config.idr.connectivity;
   members = top.idr-lib.concatMapServices (unit: service:
-    lib.optional (service ? idr.etcd.cluster) (service.idr.etcd // {inherit unit;}))
+    lib.optional ((service.idr.etcd.mode or null) == "host") (service.idr.etcd // {inherit unit;}))
   config.system.services;
-  # Deciding whether to enable networkd can precede evaluating services
-  # that import their peers from the machine configuration.
-  hasMembers = declared != {} || members != [];
+  hasMembers = members != [];
+  # A lone member needs no private network for Raft. Services can import their
+  # peers from the machine configuration, so enabling networkd or
+  # nftables must not depend on them.
+  raft = cfg.privateNetwork.peers != [] && cfg.enable;
+  linked = lib.filter (instance: (serves instance).https || instance.peers != {}) members;
   instances = lib.listToAttrs (map (instance: lib.nameValuePair "${instance.cluster}@${instance.name}" instance) members);
-  namespace = instance: "etcd-${instance.cluster}@${instance.name}";
   network = {
     options,
     config,
     ...
   }: {
     options.services = services;
-    config = lib.optionalAttrs (options ? idr.etcd.ipv6Prefix) {
+    config = lib.optionalAttrs (options ? idr.etcd.mode) (lib.mkIf (config.idr.etcd.mode == "host") {
       idr.network.join = lib.mkIf cfg.enable (namespace config.idr.etcd);
       idr.etcd.ipv6Prefix = cfg.privateNetwork.ipv6Prefix;
+      idr.etcd.awaitAuthentication = lib.mkDefault (config.idr.etcd.membershipCoordinator != null || (cfg.clusters.${config.idr.etcd.cluster}.rbac or null) != null);
+      idr.etcd.clientNetwork = {
+        lan = lib.mkIf connectivity.lan.advertise (lib.mkDefault connectivity.lan.endpoint);
+        port = lib.mkDefault connectivity.listenPort;
+        addresses = lib.mkDefault connectivity.publicAddresses;
+      };
       systemd.service.enable = lib.mkIf (!cfg.enable) false;
-    };
+    });
   };
   services = lib.mkOption {
     type = lib.types.attrsOf (lib.types.submoduleWith {
@@ -57,9 +52,8 @@ top: {
   };
   interface = "idr-etcd-wg";
   fallbackMTU = 1420;
-  inherit (host) peerPort membershipPort tlsGroup tlsState tlsUnit;
   coordinates = instance: instance.membershipCoordinator == instance.name && instance.initialClusterState == "existing";
-  coordinators = lib.filterAttrs (_: instance: coordinates instance) instances;
+  coordinators = lib.optionalAttrs raft (lib.filterAttrs (_: coordinates) instances);
   admissionListener = instance: "[${instance.address}]:${toString membershipPort}";
   # NixOS leaves active sockets bound to their old address on a switch.
   admissionUnit = instance: let
@@ -108,6 +102,7 @@ top: {
   };
   memberLink = instance: let
     peers = lib.mapAttrsToList (_: peer: peer.address) instance.peers;
+    inherit (serves instance) https;
     client = {
       proto = "tcp";
       port = instance.publicPort;
@@ -117,15 +112,15 @@ top: {
       ip != "::1" && lib.elem instance.publicHostname names)
     config.networking.hosts);
   in {
-    ipv4.enable = true;
-    inbound.client = client // {localAddresses = lib.unique (["127.0.0.1"] ++ localHosts);};
-    proxies.client = {
+    ipv4.enable = https;
+    inbound.client = lib.mkIf https (client // {localAddresses = lib.unique (["127.0.0.1"] ++ localHosts);});
+    proxies.client = lib.mkIf https {
       listenOnPeer = true;
       listen = loopback;
       target = loopback;
     };
     publish = {
-      client = lib.mkIf (instance.allowedIPs != []) (client // {sources = instance.allowedIPs;});
+      client = lib.mkIf (https && instance.allowedIPs != []) (client // {sources = instance.allowedIPs;});
       peer = lib.mkIf (peers != []) {
         inherit interface;
         address = instance.address;
@@ -186,15 +181,16 @@ in {
   options.idr.etcd.enable = mkOption {
     type = types.bool;
     default =
-      hasMembers
+      cfg.privateNetwork.peers
+      != []
       || lib.any (cluster: cluster.rbac != null) (lib.attrValues cfg.clusters)
-      || lib.any (proxy: proxy.enable) (lib.attrValues cfg.proxy);
-    defaultText = "Enabled when instances, proxies, or RBAC are configured.";
+      || lib.any (proxy: proxy.enable) (lib.attrValues cfg.proxy)
+      || hasMembers;
+    defaultText = "Enabled when host members, proxies, or RBAC are configured.";
     description = "Whether to enable the configured etcd services.";
   };
   config = lib.mkMerge [
     {
-      system.services = lib.optionalAttrs (declared != {} && cfg.enable) declared;
       assertions = [
         {
           assertion = lib.length members == lib.length (lib.attrNames instances);
@@ -203,30 +199,87 @@ in {
       ];
     }
     (lib.mkIf (cfg.enable && hasMembers) {
-      idr.secrets-used = lib.attrValues networkSecrets;
-      idr.network.wireguardMTU.interfaces.etcd = lib.mkIf (cfg.privateNetwork.peers != []) {
-        inherit interface fallbackMTU;
-        namespace = "physical";
-      };
       assertions =
         lib.mapAttrsToList (name: instance: {
           assertion = (cfg.clusters.${instance.cluster}.rbac or null) != null;
           message = "etcd ${name}: configure this cluster's RBAC controller on its membership coordinator.";
         })
         coordinators
+        ++ lib.mapAttrsToList (name: instance: {
+          assertion = instance.peers == {} || cfg.privateNetwork.peers != [];
+          message = "etcd ${name}: declare the hosts of its peers in idr.etcd.privateNetwork.peers.";
+        })
+        instances
         ++ lib.mapAttrsToList (name: instance: let
           reaches = client: lib.any (endpoint: endpoint.domain == instance.publicHostname && endpoint.port == instance.publicPort) client.endpoints;
           clients =
             lib.mapAttrsToList (cluster: _: "the RBAC controller of ${cluster}") (lib.filterAttrs (_: cluster: cluster.rbac != null && reaches cluster.rbac) cfg.clusters)
             ++ lib.mapAttrsToList (proxy: _: "proxy ${proxy}") (lib.filterAttrs (_: proxy: proxy.enable && reaches proxy) cfg.proxy);
           # True spellings accepted by Go’s flag parser, including integer 1.
-          clientAuth = render (instance.settings.client-cert-auth or false);
-          requiresCertificate = (instance.settings.trusted-ca-file or "") != "" || lib.elem clientAuth ["1" "t" "T" "TRUE" "true" "True"];
+          requiresCertificate = (instance.settings.trusted-ca-file or "") != "" || lib.elem (instance.settings.client-cert-auth or false) [true 1 "1" "t" "T" "TRUE" "true" "True"];
         in {
           assertion = !requiresCertificate || clients == [];
           message = "idr.etcd member ${name}: with trusted-ca-file or client-cert-auth in settings, etcd requires a client certificate, which ${lib.concatStringsSep " and " clients} on this machine cannot present. Remove them from settings.";
         })
         instances;
+      idr.network.namespaces =
+        lib.genAttrs (map namespace members) (_: {})
+        // lib.listToAttrs (map (instance:
+          lib.nameValuePair (namespace instance) {links.physical = memberLink instance;})
+        linked);
+
+      # A member's certificate is issued again for a changed key of its authority.
+      idr.secrets-restarts =
+        lib.mapAttrsToList (name: instance: {
+          service = tlsUnit name;
+          target = instance.ca.caKey.restartTarget;
+        })
+        issuing;
+
+      systemd.services =
+        lib.concatMapAttrs (name: instance: {
+          # Active once it has issued, so that a deployment with another
+          # authority, or a change of its key, runs it again.
+          ${tlsUnit name} = lib.recursiveUpdate (issueUnit name instance) {
+            description = "Certificate of etcd member ${name}";
+            wantedBy = ["multi-user.target"];
+            wants = [instance.ca.caKey.restartTarget];
+            after = [instance.ca.caKey.restartTarget];
+            unitConfig.StartLimitIntervalSec = 0;
+            serviceConfig = {
+              RemainAfterExit = true;
+              Restart = "on-failure";
+              RestartSec = "30s";
+            };
+          };
+          "idr-etcd-tls-renew-${name}" = issueUnit name instance // {description = "Daily certificate of etcd member ${name}";};
+        })
+        issuing;
+      systemd.timers = lib.mapAttrs' (name: _:
+        lib.nameValuePair "idr-etcd-tls-renew-${name}" {
+          description = "Daily certificate of etcd member ${name}";
+          wantedBy = ["timers.target"];
+          timerConfig = {
+            OnCalendar = "daily";
+            RandomizedDelaySec = "1h";
+          };
+        })
+      issuing;
+      idr.privateGroups =
+        lib.mapAttrsToList (name: _: {
+          name = tlsGroup name;
+          owner = "etcd TLS of ${name}";
+        })
+        issuing;
+      # Members reach their served files below it.
+      systemd.tmpfiles.rules = lib.mkIf (issuing != {}) ["d /var/lib/idr-etcd-tls 0755 root root -"];
+    })
+    (lib.mkIf raft {
+      idr.secrets-used = lib.attrValues networkSecrets;
+      idr.network.wireguardMTU.interfaces.etcd = {
+        inherit interface fallbackMTU;
+        namespace = "physical";
+      };
       idr.network.physical = lib.mkIf physical.enabled {
         netdevs.${interface} = "private";
         extraInputRules = inputRules;
@@ -237,23 +290,15 @@ in {
           }
         ];
       };
-      idr.network.namespaces =
-        lib.listToAttrs (map (instance:
-          lib.nameValuePair (namespace instance) {
-            links.physical = memberLink instance;
-          })
-        members)
-        // {
-          physical.nftables.tables.etcd_peers = {
-            family = "ip6";
-            content = ''
-              chain source {
-                type nat hook postrouting priority srcnat - 2; policy accept;
-                ${lib.concatMapStringsSep "\n" peerNat members}
-              }
-            '';
-          };
-        };
+      idr.network.namespaces.physical.nftables.tables.etcd_peers = {
+        family = "ip6";
+        content = ''
+          chain source {
+            type nat hook postrouting priority srcnat - 2; policy accept;
+            ${lib.concatMapStringsSep "\n" peerNat (lib.filter (instance: instance.peers != {}) members)}
+          }
+        '';
+      };
       networking.useNetworkd = true;
       networking.nftables.enable = lib.mkIf (!physical.enabled) (lib.mkDefault true);
       networking.firewall = lib.mkIf (!physical.enabled) {
@@ -291,7 +336,7 @@ in {
               PublicKey = peer.pubKey;
               PresharedKey = "@idr-etcd-peer-${toString index}";
               AllowedIPs = lib.concatLists (lib.mapAttrsToList (cluster: names:
-                map (name: "${top.idr-lib.mkIPv6 cfg.privateNetwork.ipv6Prefix (builtins.toJSON [cluster name])}/128") names)
+                map (name: "${address cfg.privateNetwork.ipv6Prefix cluster name}/128") names)
               peer.etcdPeers);
               Endpoint = "${top.idr-lib.normalizeHost peer.endpoint.address}:${toString peer.endpoint.port}";
             })
@@ -311,31 +356,13 @@ in {
         };
       };
 
-      # systemd orders a bind after the mounts covering its source. Native
-      # ZFS datasets have no mount unit for it to discover.
-      systemd.mounts =
-        map (instance: {
-          what = lib.replaceStrings ["%"] ["%%"] (toString instance.dataDir);
-          where = "/var/lib/private/${instance.unit}";
-          type = "none";
-          options = "bind";
-          after = lib.optional (config.boot.zfs.enabled && !config.boot.isContainer) "zfs-mount.service";
-        })
-        members;
-
-      # New WireGuard keys are applied, and a member's certificate is issued
-      # again for a changed key of its authority.
+      # New WireGuard keys are applied.
       idr.secrets-restarts =
         map (target: {
           service = "idr-etcd-wg-keys";
           inherit target;
         })
-        networkTargets
-        ++ lib.mapAttrsToList (name: instance: {
-          service = tlsUnit name;
-          target = instance.ca.caKey.restartTarget;
-        })
-        issuing;
+        networkTargets;
 
       systemd.services =
         {
@@ -375,22 +402,21 @@ in {
           };
         }
         // lib.mapAttrs' (_: instance: let
-          controller = "idr-etcd-rbac-${instance.cluster}";
+          unit = "idr-etcd-rbac-${instance.cluster}";
           rbac = cfg.clusters.${instance.cluster}.rbac;
-          peerURL = peer: "http://${top.idr-lib.normalizeHost peer.address}:${toString peerPort}";
           peers = pkgs.writers.writeJSON "etcd-${instance.cluster}-peers.json" {
             inherit (instance) name;
-            url = peerURL instance;
-            peers = lib.mapAttrs (_: peer: peerURL peer) instance.peers;
+            url = peerURL instance.address;
+            peers = lib.mapAttrs (_: peer: peerURL peer.address) instance.peers;
           };
         in
-          lib.nameValuePair "${admissionUnit instance}@" (physical.client {
+          lib.nameValuePair "${admissionUnit instance}@" ((controller instance.cluster rbac).client {
             description = "Admit a declared etcd peer to ${instance.cluster}";
-            after = ["${controller}.service"];
-            wants = ["${controller}.service"];
+            after = ["${unit}.service"];
+            wants = ["${unit}.service"];
             path = [rbac.package pkgs.coreutils];
             environment =
-              lib.filterAttrs (name: _: lib.hasPrefix "ETCDCTL_" name) config.systemd.services.${controller}.environment
+              lib.filterAttrs (name: _: lib.hasPrefix "ETCDCTL_" name) config.systemd.services.${unit}.environment
               // {XDG_CONFIG_HOME = "/var/empty";};
             serviceConfig = {
               Type = "oneshot";
@@ -409,48 +435,12 @@ in {
             wants = lib.optionals physical.enabled [deviceUnit "idr-etcd-wg-keys.service"];
             after = [deviceUnit "network.target"] ++ lib.optional physical.enabled "idr-etcd-wg-keys.service";
           })
-        instances
-        // lib.concatMapAttrs (name: instance: {
-          # Active once it has issued, so that a deployment with another
-          # authority, or a change of its key, runs it again.
-          ${tlsUnit name} = lib.recursiveUpdate (issueUnit name instance) {
-            description = "Certificate of etcd member ${name}";
-            wantedBy = ["multi-user.target"];
-            wants = [instance.ca.caKey.restartTarget];
-            after = [instance.ca.caKey.restartTarget];
-            unitConfig.StartLimitIntervalSec = 0;
-            serviceConfig = {
-              RemainAfterExit = true;
-              Restart = "on-failure";
-              RestartSec = "30s";
-            };
-          };
-          "idr-etcd-tls-renew-${name}" = issueUnit name instance // {description = "Daily certificate of etcd member ${name}";};
-        })
-        issuing;
-      systemd.timers = lib.mapAttrs' (name: _:
-        lib.nameValuePair "idr-etcd-tls-renew-${name}" {
-          description = "Daily certificate of etcd member ${name}";
-          wantedBy = ["timers.target"];
-          timerConfig = {
-            OnCalendar = "daily";
-            RandomizedDelaySec = "1h";
-          };
-        })
-      issuing;
-      idr.privateGroups =
-        lib.mapAttrsToList (name: _: {
-          name = tlsGroup name;
-          owner = "etcd TLS of ${name}";
-        })
-        issuing;
-      # Members reach their served files below it.
-      systemd.tmpfiles.rules = lib.mkIf (issuing != {}) ["d /var/lib/idr-etcd-tls 0755 root root -"];
+        instances;
     })
-    (lib.optionalAttrs (options ? idr.telemetry) (lib.mkIf (cfg.enable && hasMembers) {
+    (lib.optionalAttrs (options ? idr.telemetry) (lib.mkIf (cfg.enable && hasMembers && (raft || issuing != {})) {
       idr.telemetry.sources.idr-etcd = {
         units =
-          ["idr-etcd-wg-keys.service"]
+          lib.optional raft "idr-etcd-wg-keys.service"
           ++ lib.concatMap (instance: ["${admissionUnit instance}.socket" "${admissionUnit instance}@.service"]) (lib.attrValues coordinators)
           ++ lib.concatMap (name: ["${tlsUnit name}.service" "idr-etcd-tls-renew-${name}.service" "idr-etcd-tls-renew-${name}.timer"]) (lib.attrNames issuing);
         # One definition each: members whose names become alike conflict

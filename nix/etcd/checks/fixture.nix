@@ -92,27 +92,34 @@ in {
       sopsFile = ./fixtures/initial.enc.json;
       format = "json";
     });
-    idr.etcd = {
-      privateNetwork = {
-        listenPort = 61010;
-        privKey = config.idr.secrets."${name}-wireguard-key";
-        peers =
-          map (peer: {
-            endpoint = {
-              address =
-                if name == "gamma" || peer == "gamma"
-                then ipv6Addresses.${peer}
-                else addresses.${peer};
-              port = 61010;
-            };
-            pubKey = publicKeys.${peer};
-            psk = config.idr.secrets."${pair peer}-psk";
-            etcdPeers = lib.genAttrs (top.idr-lib.concatMapServices (_: service: lib.optional (service ? idr.etcd.cluster) service.idr.etcd.cluster) config.system.services) (_: [peer]);
-          })
-          others;
+    idr.etcd.privateNetwork = {
+      listenPort = 61010;
+      privKey = config.idr.secrets."${name}-wireguard-key";
+      peers =
+        map (peer: {
+          endpoint = {
+            address =
+              if name == "gamma" || peer == "gamma"
+              then ipv6Addresses.${peer}
+              else addresses.${peer};
+            port = 61010;
+          };
+          pubKey = publicKeys.${peer};
+          psk = config.idr.secrets."${pair peer}-psk";
+          etcdPeers = lib.genAttrs (top.idr-lib.concatMapServices (_: service: lib.optional ((service.idr.etcd.mode or null) == "host") service.idr.etcd.cluster) config.system.services) (_: [peer]);
+        })
+        others;
+    };
+    system.services."idr-etcd-main@${name}" = {
+      imports = [top.self.modules.service.etcd];
+      idr.dataDirs.default = {
+        path = "/p1/etcd-${name}";
+        requiredMount = true;
       };
-      clusters.main.instances.${name} = {
-        dataDir = "/p1/etcd-${name}";
+      idr.etcd = {
+        mode = "host";
+        cluster = "main";
+        inherit name;
         ca = lib.mkIf authority (lib.mkDefault (top.idr-lib.certificate {
           name = "etcd-ca";
           sopsFile = ./fixtures/authority.enc.json;

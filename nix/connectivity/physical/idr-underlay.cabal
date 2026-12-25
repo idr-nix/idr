@@ -1,0 +1,50 @@
+cabal-version: 3.0
+name:          idr-underlay
+version:       0.1.0.0
+build-type:    Simple
+license:       MIT
+synopsis:      Observes a host's physical network
+
+library
+  default-language: GHC2021
+  ghc-options:      -Wall -Werror=incomplete-patterns
+  hs-source-dirs:   src
+  exposed-modules:
+    IDR.Underlay.Addresses
+    IDR.Underlay.Client
+    IDR.Underlay.IP
+    IDR.Underlay.Probe
+    IDR.Underlay.Protocol
+    IDR.Underlay.SocketActivation
+    IDR.Underlay.Transport
+    IDR.Underlay.Watch
+
+  build-depends:
+    , aeson
+    , async
+    , base
+    , bytestring
+    , containers
+    , idr-common
+    , iproute
+    , network
+    , network-uri
+    , stm
+    , systemd
+    , text
+
+executable idr-underlay
+  default-language: GHC2021
+  ghc-options:      -Wall -Werror=incomplete-patterns -threaded
+  hs-source-dirs:   app
+  main-is:          Main.hs
+  build-depends:
+    , async
+    , base
+    , bytestring
+    , idr-common
+    , idr-underlay
+    , network
+    , stm
+    , text
+    , unix

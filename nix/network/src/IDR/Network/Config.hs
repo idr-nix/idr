@@ -36,6 +36,7 @@ data Config = Config
     proxies :: Map String String,
     units :: Map String Requirements,
     wireguardMTU :: [WireGuardMTU],
+    connectivity :: Bool,
     interval :: Int
   }
 
@@ -44,9 +45,16 @@ data WireGuardMTU = WireGuardMTU
     interface :: Device,
     transportNamespace :: Name,
     fallbackMTU :: Maybe Int,
-    maxPathMTU :: Int
+    maxPathMTU :: Int,
+    -- Follow uplink routes and probe. Otherwise only make room for the
+    -- extra headers of a published path.
+    adaptive :: Bool
   }
-  deriving (Eq, Ord, Show, Generic, FromJSON)
+  deriving (Eq, Ord, Show)
+
+instance FromJSON WireGuardMTU where
+  parseJSON = withObject "WireGuard MTU interface" $ \o ->
+    WireGuardMTU <$> o .: "namespace" <*> o .: "interface" <*> o .: "transportNamespace" <*> o .:? "fallbackMTU" <*> o .: "maxPathMTU" <*> o .:? "adaptive" .!= True
 
 data Requirements = Requirements {namespace :: Name, requiredLinks :: [Name], interfaces :: [Device]} deriving (Generic, FromJSON)
 
@@ -437,6 +445,7 @@ instance FromJSON Config where
         <*> o .:? "proxies" .!= M.empty
         <*> o .: "units"
         <*> o .:? "wireguardMTU" .!= []
+        <*> o .:? "connectivity" .!= False
         <*> o .: "interval"
     validate cfg
     pure cfg

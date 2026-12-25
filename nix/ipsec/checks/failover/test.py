@@ -132,7 +132,7 @@ if floating:
     with subtest("a planned handoff removes the old virtual address and XFRM interface"):
         # Leave the host running so the test can inspect both packet paths
         # after its registrar cleanly relinquishes ownership.
-        west.succeed("systemctl stop idr-mesh-agent.service idr-mesh-agent.socket")
+        west.succeed("systemctl stop idr-mesh-agent.service")
         owner(beta)
         standby(west)
         west.wait_until_fails("ip -n idr-mesh-gateway link show dev ipsec0", timeout=20)

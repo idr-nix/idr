@@ -8,7 +8,6 @@ top: {
   inherit (top.idr-lib) hardening;
   cfg = config.idr.mesh;
   port = types.ints.between 1 65535;
-  ipv6Prefix = types.strMatching "fd[0-9a-f]{2}(:[0-9a-f]{4}){2}";
   inherit (import ./paths.nix {inherit lib;}) identity shared;
   value = name: service: declaration: "${shared name service}/values/${service.id}/${declaration}.json";
   # The instance's declarations, which the workload sees as
@@ -162,7 +161,10 @@ in {
   imports = with lib.modules; [
     top.self.modules.nixos.private-groups
     top.self.modules.nixos.network
+    top.self.modules.nixos.connectivity
+    (importApply ../etcd/admission/machine.nix top)
     top.self.modules.nixos.systemd
+    ../connectivity/physical/nixos-module.nix
     {
       assertions = [
         {
@@ -184,6 +186,7 @@ in {
     })
     (importApply ./tls.nix {inherit meshServices identity shared;})
     (importApply ./declarations.nix {inherit meshServices identity shared value given;})
+    (importApply ./etcd.nix top)
     (importApply ./agent.nix {inherit hardening meshExe meshEtcd;})
     (importApply ./psk.nix {inherit meshExe meshServices;})
     (importApply ./telemetry.nix {inherit meshExe meshServices;})
@@ -239,7 +242,7 @@ in {
       }: {
         options = {
           ipv6Prefix = mkOption {
-            type = ipv6Prefix;
+            type = top.idr-lib.types.ulaPrefix;
             example = "fd5a:1c3e:9b27";
             description = "IPv6 /48 prefix of the mesh in this cluster, as three full lowercase hexadecimal groups: `fd` and ten random hexadecimal digits (RFC 4193), so that no two meshes share one. Use the same value on all machines, and a different one for each cluster.";
           };
@@ -251,7 +254,7 @@ in {
           endpoint = mkOption {
             type = types.nonEmptyStr;
             example = "http://main.etcd.internal:1023";
-            description = "etcd client endpoint URL, reachable independently of the service mesh. Configure upstream servers and TLS trust on the local etcd proxy. An HTTPS endpoint is verified against the system trust store, which `security.pki.certificateFiles` extends.";
+            description = "etcd client endpoint URL, reachable independently of the service mesh. Leave unset with `endpoints`. Otherwise configure upstream servers and TLS trust on the local etcd proxy. An HTTPS endpoint is verified against the system trust store, which `security.pki.certificateFiles` extends.";
           };
           username = mkOption {
             type = types.nonEmptyStr;
@@ -292,6 +295,8 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
+    idr.connectivity.publicAddresses = lib.mkDefault cfg.publicAddresses;
+    idr.connectivity.allowedPorts = [cfg.portRange];
     idr.network.wireguardMTU.interfaces = lib.mapAttrs' (namespace: _:
       lib.nameValuePair "mesh-${namespace}" {
         inherit namespace;

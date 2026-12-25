@@ -6,6 +6,7 @@ top: {lib, ...}: {
   }: let
     project = config.checks.mk-project;
     snapshot = pkgs.writeText "secret-hashes.py" ''
+      import base64
       import hashlib
       import json
       import subprocess
@@ -14,7 +15,7 @@ top: {lib, ...}: {
       result = {}
       files = {
           "machine": ("nix/machine/test-machine/secrets.enc.json", [
-              "ssh_host_ed25519_key", "initrd_ssh_host_ed25519_key", "root_password", "api_token",
+              "ssh_host_ed25519_key", "initrd_ssh_host_ed25519_key", "root_password", "lan_discovery_ed25519_key", "api_token",
           ]),
           "disk": ("nix/machine/test-machine/disk-key.enc.json", ["disk_key"]),
           "role": ("nix/role/some-role/secrets.enc.json", ["api_token"]),
@@ -26,6 +27,10 @@ top: {lib, ...}: {
                   assert decrypted[field].startswith("-----BEGIN OPENSSH PRIVATE KEY-----")
                   public = subprocess.check_output(["ssh-keygen", "-y", "-P", "", "-f", "/dev/stdin"], input=decrypted[field].encode())
                   assert public.decode().split()[:2] == decrypted[field + "_pub_unencrypted"].split()[:2]
+          if "lan_discovery_ed25519_key" in decrypted:
+              public = subprocess.check_output(["openssl", "pkey", "-pubout", "-outform", "DER"], input=decrypted["lan_discovery_ed25519_key"].encode())
+              assert base64.b64encode(public[-32:]).decode() == decrypted["lan_discovery_ed25519_key_pub_unencrypted"]
+              assert "lan_discovery_ed25519_key@_unencrypted" in decrypted
           result[kind] = {
               field: hashlib.sha256(decrypted[field].encode()).hexdigest()
               for field in fields
@@ -61,7 +66,7 @@ top: {lib, ...}: {
       globalTimeout = 25 * 60;
       idr.test.storePaths = [top.self.packages.${system}.default];
       defaults = {pkgs, ...}: {
-        environment.systemPackages = [pkgs.python3];
+        environment.systemPackages = [pkgs.openssl pkgs.python3];
         environment.variables.SOPS_EDITOR = toString editSecret;
       };
       containers = lib.optionalAttrs isLinux {machine = {};};
@@ -95,7 +100,7 @@ top: {lib, ...}: {
             role = "some-role-" + json.loads(operator("cat nix/role/some-role/meta.json"))["id"]
             operator(
                 "sed -i '/networking.hostName =/a\\      idr.roles.\"" + role
-                + "\".enable = true;' nix/machine/test-machine/configuration.nix"
+                + "\".enable = true;\\n      idr.connectivity.lan.advertise = true;' nix/machine/test-machine/configuration.nix"
             )
             operator("test ! -e .data/machine-host-key/test-machine")
 
@@ -154,7 +159,7 @@ top: {lib, ...}: {
         with subtest("managed secrets change while machine and role application credentials keep their values"):
             before = json.loads(operator("cat /tmp/rotation-before.json"))
             after = json.loads(operator("cat /tmp/rotation-after.json"))
-            for field in ["ssh_host_ed25519_key", "initrd_ssh_host_ed25519_key", "root_password"]:
+            for field in ["ssh_host_ed25519_key", "initrd_ssh_host_ed25519_key", "root_password", "lan_discovery_ed25519_key"]:
                 assert after["machine"][field] != before["machine"][field], field
             assert after["disk"]["disk_key"] != before["disk"]["disk_key"]
             assert after["machine"]["api_token"] == before["machine"]["api_token"]

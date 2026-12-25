@@ -8,16 +8,14 @@ top: {lib, ...}: {
           alpha = {
             virtualisation.writableStore = true;
             idr.network.physical.enable = true;
-            idr.etcd.clusters.main = {
-              instances.alpha.peers = lib.mkForce {};
-              rbac.endpoints = lib.mkForce [{domain = "etcd-alpha.example.test";}];
-            };
+            system.services."idr-etcd-main@alpha".idr.etcd.peers = lib.mkForce {};
+            idr.etcd.clusters.main.rbac.endpoints = lib.mkForce [{domain = "etcd-alpha.example.test";}];
             specialisation.previous.configuration.system.services."idr-etcd-main@alpha".idr.etcd = {
               name = lib.mkForce "previous";
               membershipCoordinator = lib.mkForce "previous";
               initialClusterState = lib.mkForce "existing";
             };
-            specialisation.expand.configuration.idr.etcd.clusters.main.instances.alpha = {
+            specialisation.expand.configuration.system.services."idr-etcd-main@alpha".idr.etcd = {
               peers = lib.mkOverride 40 {
                 beta = {};
                 gamma = {};
@@ -28,7 +26,7 @@ top: {lib, ...}: {
           };
         }
         // lib.genAttrs ["beta" "gamma"] (name: {
-          idr.etcd.clusters.main.instances.${name} = {
+          system.services."idr-etcd-main@${name}".idr.etcd = {
             membershipCoordinator = "alpha";
             initialClusterState = "existing";
           };
@@ -77,8 +75,8 @@ top: {lib, ...}: {
             beta_id = next(m["ID"] for m in live["members"] if m["name"] == "beta")
             marker = json.dumps(dict(version=1, cluster=format(live["header"]["cluster_id"], "x"), id=format(beta_id, "x")))
             beta.succeed("systemctl stop idr-etcd-main@beta.service")
-            beta.succeed(f"echo '{marker}' > /p1/etcd-beta/idr-learner.json")
-            beta.succeed("systemctl start idr-etcd-main@beta.service", "test ! -e /p1/etcd-beta/idr-learner.json")
+            beta.succeed(f"echo '{marker}' > /p1/etcd-beta/data/idr-learner.json")
+            beta.succeed("systemctl start idr-etcd-main@beta.service", "test ! -e /p1/etcd-beta/data/idr-learner.json")
             after = json.loads(alpha.succeed(admin + "member list -w json"))
             assert {m["ID"] for m in after["members"]} == {m["ID"] for m in live["members"]}
 

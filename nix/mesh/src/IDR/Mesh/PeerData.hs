@@ -26,6 +26,7 @@ module IDR.Mesh.PeerData
     parseScopedSnapshot,
     peerRetired,
     initiates,
+    precedes,
     unique,
   )
 where
@@ -48,6 +49,7 @@ import IDR.Mesh.Identity
 import IDR.Mesh.PSK.Secret (PskHash)
 import IDR.Mesh.PublicKey
 import IDR.Mesh.Readiness qualified as R
+import IDR.Mesh.Transport (Transport)
 import System.FilePath (isAbsolute)
 
 retirementKey :: MeshPrefix -> ServiceId -> InstanceId -> PublicKey -> Text
@@ -168,7 +170,9 @@ data Peer = Peer
     -- The instance's relative capacity, for peers that balance load.
     peerWeight :: Int,
     peerHealthChecked :: Bool,
-    peerReadiness :: R.Readiness
+    peerReadiness :: R.Readiness,
+    -- Of the machine that the instance runs on.
+    peerTransport :: Maybe Transport
   }
   deriving (Eq, Show)
 
@@ -192,7 +196,7 @@ advertFor service = Map.lookup service . peerAdverts
 
 instance ToJSON Peer where
   toJSON p =
-    object
+    object $
       [ "serviceId" .= peerServiceId p,
         "instanceId" .= peerInstanceId p,
         "instanceName" .= peerInstanceName p,
@@ -209,6 +213,7 @@ instance ToJSON Peer where
         "healthChecked" .= peerHealthChecked p,
         "readiness" .= peerReadiness p
       ]
+        ++ ["transport" .= t | Just t <- [peerTransport p]]
 
 data Retirement = Retirement
   { retirementServiceId :: ServiceId,
@@ -287,10 +292,12 @@ parsePeer service ident address revision present o = do
       weight = case parseMaybe (.: "weight") o of
         Just w | w >= 1 && w <= 10000 -> w
         _ -> 1
+      -- With a malformed transport the peer is reached directly.
+      machine = parseMaybe (.: "transport") o
   checked <- o .:? "healthChecked" .!= False
   status <- o .:? "readiness" .!= if checked then R.unknown else R.ready
   label <- o .:? "instanceName"
-  pure (Peer service ident label address key addresses port health (remoteAdverts o) revision present reports weight checked status)
+  pure (Peer service ident label address key addresses port health (remoteAdverts o) revision present reports weight checked status machine)
   where
     ipLiteral value = case parseIP (T.unpack value) of
       Just ip -> pure (T.pack (show ip))
@@ -376,4 +383,8 @@ peerRetired markers p = any applies markers
 initiates :: Bool -> PublicKey -> Peer -> Bool
 initiates acceptsInbound own peer =
   not (null (peerAddresses peer))
-    && (not acceptsInbound || publicKeyBytes own < publicKeyBytes (peerPublicKey peer))
+    && (not acceptsInbound || precedes own peer)
+
+-- Where both ends can reach each other first, the lower key initiates.
+precedes :: PublicKey -> Peer -> Bool
+precedes own peer = publicKeyBytes own < publicKeyBytes (peerPublicKey peer)

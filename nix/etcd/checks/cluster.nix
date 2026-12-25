@@ -8,19 +8,20 @@ top: {lib, ...}: {
         (lib.genAttrs ["alpha" "beta" "gamma"] (name: {config, ...}: {
           imports = lib.optional (name == "gamma") {
             virtualisation.writableStore = true;
-            specialisation.join.configuration.idr.etcd.clusters.main.instances.gamma.initialClusterState = "existing";
+            specialisation.join.configuration.system.services."idr-etcd-main@gamma".idr.etcd.initialClusterState = "existing";
           };
           idr.network.wireguardMTU.enable = true;
-          idr.etcd.clusters.main.instances.${name} = {
+          system.services."idr-etcd-main@${name}".idr.etcd = {
             allowedIPs = lib.mkForce ["192.168.1.0/30" "2001:db8:1::/126"];
             autoCompactionRetention = "5s";
           };
           system.services.second = {
-            imports = [top.self.modules.service.etcd-host];
+            imports = [top.self.modules.service.etcd];
+            idr.dataDirs.default.path = "/p1/etcd-test-${name}/store";
             idr.etcd = {
+              mode = "host";
               inherit name;
               cluster = "test";
-              dataDir = "/p1/etcd-test-${name}/store";
               cert = config.idr.secrets."${name}-cert";
               certKey = config.idr.secrets."${name}-cert-key";
               clusterToken = "public-documentation-test";
@@ -123,7 +124,7 @@ top: {lib, ...}: {
                 assert machine.succeed("wg show interfaces").strip() == "idr-etcd-wg"
                 machine.succeed(f"mountpoint /p1/etcd-test-{name}")
                 machine.succeed("mountpoint /var/lib/private/second")
-                machine.succeed(f"test /p1/etcd-test-{name}/store/member -ef /var/lib/private/second/member")
+                machine.succeed(f"test /p1/etcd-test-{name}/store/data/member -ef /var/lib/private/second/member")
                 for port, expected in [(2379, "before-reboot"), (2381, "second-cluster")]:
                     assert machine.succeed(
                         f"ETCDCTL_ENDPOINTS=https://etcd-{name}.example.test:{port} etcdctl "
@@ -161,7 +162,7 @@ top: {lib, ...}: {
             alpha.fail("systemctl is-active second.service")
             alpha.fail("mountpoint /var/lib/private/second")
             alpha.succeed("systemctl start second.service")
-            alpha.succeed("mountpoint /p1/etcd-test-alpha", "test /p1/etcd-test-alpha/store/member -ef /var/lib/private/second/member")
+            alpha.succeed("mountpoint /p1/etcd-test-alpha", "test /p1/etcd-test-alpha/store/data/member -ef /var/lib/private/second/member")
             assert alpha.succeed(test_client + "get /application/persistent --print-value-only").strip() == "second-cluster"
 
         with subtest("automatically compact old revisions while retaining current values"):
@@ -244,7 +245,7 @@ top: {lib, ...}: {
             assert status != 0 and "Permission denied" in output, output
             alpha.wait_until_succeeds(admin + "endpoint health")
             alpha.succeed(admin + f"member remove {removed['ID']:x}")
-            gamma.succeed("rm -rf /p1/etcd-gamma/member")
+            gamma.succeed("rm -rf /p1/etcd-gamma/data/member")
             # After reboot, endpoint health can pass before the remaining
             # voters have been connected for etcd's full HealthInterval.
             added = json.loads(alpha.wait_until_succeeds(

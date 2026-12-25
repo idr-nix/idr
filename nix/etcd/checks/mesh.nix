@@ -28,6 +28,7 @@ top: {lib, ...}: {
           };
         };
         idr.etcd = {
+          mode = "mesh";
           initialMembers = 3;
           clusterToken = "automatic-mesh-test";
           membership.password.exec = "printf public-test-password";
@@ -62,6 +63,7 @@ top: {lib, ...}: {
               };
             };
             idr.etcd = {
+              mode = "mesh";
               inherit members;
               clusterToken = "mesh-test";
               initialClusterState = "new";

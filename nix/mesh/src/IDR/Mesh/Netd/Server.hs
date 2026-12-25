@@ -19,6 +19,7 @@ import Data.Aeson.Types (parseEither)
 import Data.ByteString (ByteString)
 import Data.ByteString.Lazy qualified as BL
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.IP (IP)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust)
@@ -64,8 +65,9 @@ import IDR.Mesh.PeerData (Settings (settingsId, settingsPrefix))
 import IDR.Mesh.Sharing (sharedDirectory)
 import IDR.Mesh.Sharing qualified as Sharing
 import IDR.Mesh.Singleton qualified as Singleton
-import IDR.Mesh.SocketActivation (requireSocket, withActivatedSockets)
+import IDR.Mesh.Transport qualified as Transport
 import IDR.Mesh.WireGuard qualified as WG
+import IDR.Underlay.SocketActivation (requireSocket, withActivatedSockets)
 import Network.Socket
   ( Family (AF_UNIX),
     Socket,
@@ -99,7 +101,8 @@ data Env = Env
     -- The newest connection that delivered each workload's shared values.
     newestDelivery :: TVar (Map String Integer),
     -- Each workload's key store contents that are not written yet, by path.
-    pending :: TVar (Map String (Map FilePath ByteString))
+    pending :: TVar (Map String (Map FilePath ByteString)),
+    selection :: IO (IP -> Maybe Transport.Selected)
   }
 
 type Server es = (Reader Env :> es, Locks :> es, Log :> es, Concurrent :> es, IOE :> es)
@@ -110,7 +113,7 @@ serve settings = withActivatedSockets $ \case
     requireSocket [AF_UNIX] Stream listener
     stopped <- STM.newTVarIO False
     _ <- installHandler sigTERM (Catch (STM.atomically (STM.writeTVar stopped True))) Nothing
-    env <- Env settings <$> newIORef Nothing <*> newMVar () <*> STM.newTVarIO 0 <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty
+    env <- Env settings <$> newIORef Nothing <*> newMVar () <*> STM.newTVarIO 0 <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty <*> Transport.selectedReader
     runEff . runConcurrent . runLog . runLocks . runReader env $ do
       republishUnreadable
       acceptUntilIdle stopped listener 0
@@ -556,8 +559,9 @@ applyState ::
   Maybe D.Desired ->
   Maybe D.Desired ->
   Eff es Apply.Outcome
-applyState unreadable ns previous desired =
-  liftIO (Apply.apply unreadable ns (paths ns) previous desired)
+applyState unreadable ns previous desired = do
+  select <- asks selection
+  liftIO (Apply.apply select unreadable ns (paths ns) previous desired)
 
 -- Writes the changed key stores durably in the background. An fsync can take
 -- long, so the apply, its reply and other workloads do not wait for it. Work

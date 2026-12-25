@@ -205,7 +205,7 @@ statusFile name = statusDirectory </> name <.> "json"
 -- `encodeState`.
 statusVersion, desiredVersion, pskStatusVersion :: Int
 statusVersion = 1
-desiredVersion = 1
+desiredVersion = 2
 pskStatusVersion = 1
 
 -- A status this release cannot read counts as missing until netd publishes it

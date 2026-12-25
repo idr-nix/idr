@@ -6,6 +6,7 @@ top: {
   ...
 }: let
   physical = config.idr.network.physical.units;
+  controller = import ./controller.nix {inherit top lib config;};
   cfg = config.idr.etcd;
   reconcile = pkgs.writers.writeNu "idr-etcd-rbac" (builtins.readFile ./setup-users.nu);
   # What the controller trusts: the configured certificate, and those before
@@ -15,13 +16,21 @@ top: {
   # One at a time: a check of the endpoints, or a run with another
   # configuration.
   locked = name: [(lib.getExe' pkgs.util-linux "flock") "/run/idr-etcd-trust-rbac-${name}.lock"];
-  trusting = lib.filterAttrs (_: cluster: cluster.rbac.caCert != null) managed;
+  # The member's private endpoint has no certificate.
+  verifies = rbac: rbac.caCert != null && rbac.endpoints != [];
+  trusting = lib.filterAttrs (_: cluster: verifies cluster.rbac) managed;
   userCredential = name: "user-${top.idr-lib.shortHash 16 name}";
   managed = lib.filterAttrs (_: cluster: cluster.rbac != null) cfg.clusters;
   passwords = rbac: [rbac.rootPassword] ++ lib.mapAttrsToList (_: user: user.password) rbac.users;
 in {
   config = lib.mkMerge [
     (lib.mkIf cfg.enable {
+      assertions =
+        lib.mapAttrsToList (clusterName: cluster: {
+          assertion = (controller clusterName cluster.rbac).reachable;
+          message = "idr.etcd.clusters.${clusterName}.rbac: without endpoints, the controller needs a host member of ${clusterName} on this machine that serves private HTTP. Set endpoints for a member with HTTPS only or on another machine.";
+        })
+        managed;
       idr.secrets-used = lib.concatMap (cluster: passwords cluster.rbac) (lib.attrValues managed);
       # A changed password is set in the cluster.
       idr.secrets-restarts = lib.concatLists (lib.mapAttrsToList (clusterName: cluster:
@@ -34,7 +43,8 @@ in {
       systemd.services =
         lib.mapAttrs' (clusterName: cluster: let
           rbac = cluster.rbac;
-          endpoints = lib.concatStringsSep "," (map (endpoint: "https://${top.idr-lib.normalizeHost endpoint.domain}:${toString endpoint.port}") rbac.endpoints);
+          access = controller clusterName rbac;
+          online = lib.optional (!access.local) "network-online.target";
           name = "idr-etcd-rbac-${clusterName}";
           restartTargets = lib.unique (map (password: password.restartTarget) (passwords rbac));
           settings = pkgs.writers.writeJSON "${name}.json" {
@@ -47,22 +57,22 @@ in {
               rbac.users;
           };
         in
-          lib.nameValuePair name (physical.client {
+          lib.nameValuePair name (access.client {
             description = "Reconcile etcd users and roles";
             # The restart phase itself may already need the new permissions.
             stopIfChanged = false;
             wantedBy = ["multi-user.target"];
-            wants = ["network-online.target"] ++ restartTargets;
-            after = ["network-online.target"] ++ restartTargets;
+            wants = online ++ restartTargets;
+            after = online ++ restartTargets;
             path = [rbac.package pkgs.coreutils pkgs.openssl];
             environment =
               {
-                ETCDCTL_ENDPOINTS = endpoints;
+                ETCDCTL_ENDPOINTS = lib.concatStringsSep "," access.endpoints;
                 ETCDCTL_WRITE_OUT = "json";
                 ETCDCTL_DIAL_TIMEOUT = "5s";
                 ETCDCTL_COMMAND_TIMEOUT = "10s";
               }
-              // lib.optionalAttrs (rbac.caCert != null) {
+              // lib.optionalAttrs (verifies rbac) {
                 ETCDCTL_CACERT = "${trustState name}/trust.pem";
               };
             unitConfig.StartLimitIntervalSec = 0;
@@ -71,9 +81,9 @@ in {
               # Keep the unit active so password restart targets rerun reconciliation.
               RemainAfterExit = true;
               ExecStartPre =
-                if rbac.caCert != null
+                if verifies rbac
                 then "+" + lib.escapeShellArgs (locked name ++ [trust "prepare" (trustState name) "${rbac.caCert}"])
-                # With the system's trust, nothing of an earlier certificate is kept.
+                # Without a configured certificate, nothing of an earlier one is kept.
                 else "+${lib.getExe' pkgs.coreutils "rm"} --recursive --force ${trustState name}";
               ExecStart = "${reconcile} ${settings}";
               Restart = "on-failure";

@@ -90,6 +90,7 @@ in {
       };
     };
     idr.etcd = {
+      mode = "mesh";
       members = ["alpha"];
       clusterToken = "orders-store";
       clientPort = storePort;

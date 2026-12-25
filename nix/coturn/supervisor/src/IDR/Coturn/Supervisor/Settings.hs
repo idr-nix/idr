@@ -21,13 +21,14 @@ import Data.Text (Text)
 import IDR.Common.State (readJson)
 import System.FilePath ((</>))
 
-data Relay = Internet | Mesh | Private deriving (Eq, Show)
+data Relay = Internet | Mesh | Private | Local deriving (Eq, Show)
 
 instance FromJSON Relay where
   parseJSON = withText "relay" $ \case
     "internet" -> pure Internet
     "mesh" -> pure Mesh
     "private" -> pure Private
+    "local" -> pure Local
     _ -> fail "no relay of the gateway"
 
 -- The public ports of each kind of listener, which the switch sends to a
@@ -95,6 +96,9 @@ instance FromJSON Database where
 
 data Gateway = Gateway
   { relay :: Relay,
+    -- Whether the workload has a mesh address. Without one, clients arrive
+    -- only at its local and private addresses.
+    inMesh :: Bool,
     slotCount :: Int,
     drainLimit :: Maybe Integer,
     listeners :: Listeners,
@@ -120,6 +124,7 @@ instance FromJSON Gateway where
   parseJSON = withObject "gateway" $ \o ->
     Gateway
       <$> o .: "relay"
+      <*> o .:? "mesh" .!= True
       <*> o .: "slots"
       <*> o .:? "drainLimit"
       <*> o .: "listeners"

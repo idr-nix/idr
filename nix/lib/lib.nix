@@ -294,6 +294,11 @@ in
       };
 
     /**
+    An IPv6 ULA /48 written as three full lowercase groups.
+    */
+    types.ulaPrefix = lib.types.strMatching "fd[0-9a-f]{2}(:[0-9a-f]{4}){2}";
+
+    /**
     A TCP or UDP port from 1 through 65535, or an inclusive range
     written as `{ from = 50000; to = 60000; }`.
     */

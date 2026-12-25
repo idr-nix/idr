@@ -10,7 +10,7 @@ top: {
     description = ''
       ULA /48 prefix for local QEMU networking, as fdxx:xxxx:xxxx without a prefix length.
     '';
-    type = lib.types.strMatching "fd[0-9a-f]{2}(:[0-9a-f]{4}){2}";
+    type = top.idr-lib.types.ulaPrefix;
     default = "fd3e:aacc:e60e";
   };
 

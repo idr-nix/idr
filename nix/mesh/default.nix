@@ -45,6 +45,7 @@ in
       async
       idr-common
       idr-netlink
+      idr-underlay
       base
       base64-bytestring
       binary

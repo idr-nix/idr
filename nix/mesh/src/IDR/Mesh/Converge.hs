@@ -8,10 +8,11 @@ module IDR.Mesh.Converge (Shared (..), Scope (..), Converging, converge, snapsho
 import Control.Applicative ((<|>))
 import Control.Concurrent.STM (STM, TVar, check, modifyTVar', orElse, readTVar, retry, writeTVar)
 import Control.Monad (forever, guard, when)
+import Data.ByteString (ByteString)
 import Data.List (find, sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (listToMaybe)
+import Data.Maybe (isNothing, listToMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -22,18 +23,22 @@ import Effectful.Concurrent.Async (async, cancel, mapConcurrently_, waitCatchSTM
 import Effectful.Concurrent.STM (atomically, newTVarIO, registerDelay)
 import Effectful.Exception (finally, mask, onException, throwIO, trySync)
 import Effectful.Reader.Static (Reader, ask, asks)
+import IDR.Mesh.Common (atomicWriteWithMode, readOptionalFile)
 import IDR.Mesh.Desired qualified as D
 import IDR.Mesh.Effects (Log, logFailure)
 import IDR.Mesh.Instance (Cluster (..), Registrar, clusterOf)
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.Netd qualified as Netd
 import IDR.Mesh.PSK qualified as PSK
+import IDR.Mesh.PSK.Secret (PskHash)
 import IDR.Mesh.PeerData
 import IDR.Mesh.Peers (Discovery (Discovery), discover)
 import IDR.Mesh.Probe (Target (..))
 import IDR.Mesh.Proposals (submitProposals)
 import IDR.Mesh.Readiness qualified as R
 import IDR.Mesh.Sharing qualified as Sharing
+import IDR.Mesh.Transport (Transport)
+import IDR.Mesh.Transport qualified as Transport
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((<.>), (</>))
 
@@ -46,7 +51,9 @@ data Shared = Shared
     transport :: TVar Int,
     unhealthy :: TVar (Set Target),
     -- The peer addresses each workload initiates to, for the prober.
-    targets :: TVar (Map String [[Target]])
+    targets :: TVar (Map String [[Target]]),
+    -- This machine's stable transport, once idr-connectivity provided one.
+    machine :: TVar (Maybe Transport)
   }
 
 -- What a workload's discovery follows. A change restarts it.
@@ -56,6 +63,8 @@ data Scope = Scope
     declared :: [ServiceId],
     limits :: Map ServiceId Int,
     key :: PublicKey,
+    -- Its WireGuard port.
+    listenPort :: Int,
     -- The values its service shares, the peer values whose certificates it
     -- trusts, and the peer values it reads.
     shares :: [Text],
@@ -90,6 +99,7 @@ converge ns scope switchAt = do
       alarm switchAt due,
       send ns scope snapshot due Nothing,
       files ns scope snapshot live Nothing,
+      transports ns scope snapshot Nothing,
       submitProposals (NS.serviceName ns) (mesh scope) (own scope) (shares scope)
     ]
     `finally` atomically (modifyTVar' forTargets (Map.delete (NS.serviceName ns)))
@@ -161,6 +171,27 @@ files ns scope snapshot live sent
           logFailure (NS.serviceName ns ++ ": could not deliver shared values") err
           threadDelay 5000000
           files ns scope snapshot live Nothing
+
+-- Hands idr-connectivity the adverts of the machines that the workload reaches
+-- at a stable address, whenever they change.
+transports :: (Converging es) => NS.Workload -> Scope -> TVar (Maybe Snapshot) -> Maybe ByteString -> Eff es a
+transports ns scope snapshot written = do
+  let file = Transport.exportFile (NS.serviceName ns)
+  -- An unchanged file is not replaced after a restart either.
+  existing <- maybe (either (const Nothing) id <$> trySync (liftIO (readOptionalFile file))) (pure . Just) written
+  contents <- atomically $ do
+    s <- readTVar snapshot >>= maybe retry pure
+    let peers = [(t, peerPort p, peerPresent p) | p <- usedPeers scope s, Just (Remote t) <- [peerMachine scope s p]]
+        contents = Transport.encodeExport (listenPort scope) peers
+    when (existing == Just contents) retry
+    pure contents
+  result <- trySync (liftIO (atomicWriteWithMode 0o644 file contents))
+  case result of
+    Right () -> transports ns scope snapshot (Just contents)
+    Left err -> do
+      logFailure (NS.serviceName ns ++ ": could not write the peers' machine transports") err
+      threadDelay 5000000
+      transports ns scope snapshot Nothing
 
 -- Raises `due` once a deferred PSK switch may proceed, then waits until netd
 -- has handled it. The time is in netd's status, so it survives a restart of
@@ -241,35 +272,59 @@ desiredState scope inbound failing s =
           D.instanceName = peerInstanceName p,
           D.publicKey = peerPublicKey p,
           D.accepts = accepts scope p,
-          D.agreed = agreed p,
+          D.agreed = agreed scope s p,
           D.present = peerPresent p && any peerPresent self,
           D.endpoint = endpoint p,
           D.contact = contact p,
           D.weight = Just (peerWeight p),
           D.readiness = Just (peerReadiness p)
         }
-    -- Needs this end's advert for the peer's service and the peer's advert
-    -- for this one.
-    agreed p = do
-      ours <- self >>= advertFor (peerServiceId p)
-      theirs <- advertFor (own scope) p
-      PSK.agreed (key scope, ours) (peerPublicKey p, theirs)
-    -- The initiator uses the first healthy of the peer's probed addresses, or
-    -- the first when none is healthy; the other end learns the return endpoint.
-    endpoint p = do
-      guard (initiates inbound (key scope) p)
-      let healthy a = Set.notMember (Target a (peerHealthPort p)) failing
-      address <- find healthy (probed p) <|> listToMaybe (probed p)
-      pure (D.Endpoint address (peerPort p))
+    stable p = case peerMachine scope s p of
+      Just Local -> Just (D.Direct "::1" (peerPort p))
+      Just (Remote t) -> Just (D.ViaMachine (Transport.identity t) (peerPort p))
+      Nothing -> Nothing
+    -- At stable addresses both ends open the session, and the keys only decide
+    -- which one starts over when an address moves. Otherwise the initiator
+    -- uses the first healthy of the peer's probed addresses, or the first
+    -- when none is healthy; the other end learns the return endpoint.
+    endpoint p = case stable p of
+      Just to -> to <$ guard (precedes (key scope) p)
+      Nothing -> do
+        guard (initiates inbound (key scope) p)
+        let healthy a = Set.notMember (Target a (peerHealthPort p)) failing
+        address <- find healthy (probed p) <|> listToMaybe (probed p)
+        pure (D.Direct address (peerPort p))
     -- The two ends install each other independently. WireGuard drops the
     -- initiator's handshake when it comes before the other end has the peer,
     -- and repeats it only after five seconds. Until then the other end has no
     -- endpoint, and its own packets are refused instead of queued. With the
     -- peer's first address, they open the session themselves.
-    contact p = do
-      guard (not (initiates inbound (key scope) p))
-      address <- listToMaybe (probed p)
-      pure (D.Endpoint address (peerPort p))
+    contact p = case stable p of
+      Just to -> to <$ guard (not (precedes (key scope) p))
+      Nothing -> do
+        guard (not (initiates inbound (key scope) p))
+        address <- listToMaybe (probed p)
+        pure (D.Direct address (peerPort p))
+
+-- The PSK for a peer. It needs this end's advert for the peer's service and
+-- the peer's advert for this one.
+agreed :: Scope -> Snapshot -> Peer -> Maybe PskHash
+agreed scope s p = do
+  ours <- snapSelf s >>= advertFor (peerServiceId p)
+  theirs <- advertFor (own scope) p
+  PSK.agreed (key scope, ours) (peerPublicKey p, theirs)
+
+data PeerMachine = Local | Remote Transport
+
+-- Both registrations and their PSK agreement are read at one revision.
+-- Local WireGuard sockets share the transport namespace even when the
+-- workloads do not. Their public address may belong to a router.
+peerMachine :: Scope -> Snapshot -> Peer -> Maybe PeerMachine
+peerMachine scope s p = do
+  ours <- snapSelf s >>= peerTransport
+  theirs <- peerTransport p
+  _ <- agreed scope s p
+  pure (if Transport.sameMachine ours theirs then Local else Remote theirs)
 
 -- A workload uses at most this many instances of a peer service unless it
 -- declares another limit, so that a flood of registrations costs it a bounded
@@ -304,11 +359,13 @@ probed = take 4 . peerAddresses
 accepts :: Scope -> Peer -> Bool
 accepts scope p = Map.member (own scope) (peerAdverts p)
 
--- The addresses, in priority order, of every accepting peer this end initiates to.
+-- The addresses, in priority order, of every accepting peer this end initiates
+-- to directly.
 initiatedTargets :: Scope -> Bool -> Snapshot -> [[Target]]
 initiatedTargets scope inbound s =
   [ map (`Target` peerHealthPort p) (probed p)
   | p <- usedPeers scope s,
     accepts scope p,
+    isNothing (peerMachine scope s p),
     initiates inbound (key scope) p
   ]

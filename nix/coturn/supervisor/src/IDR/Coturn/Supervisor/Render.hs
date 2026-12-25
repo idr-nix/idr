@@ -10,6 +10,7 @@ where
 
 import Control.Monad (forM)
 import Data.ByteString qualified as BS
+import Data.Maybe (maybeToList)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -53,8 +54,9 @@ render at gateway addresses slot = do
     port' = T.pack . show . slotPort (slotPorts gateway) slot
     relays = case relay gateway of
       Internet -> linkAddress addresses
-      Mesh -> [meshAddress addresses]
+      Mesh -> maybeToList (meshAddress addresses)
       Private -> privateAt addresses
+      Local -> maybeToList (relayAt addresses)
     external =
       if relay gateway == Internet
         then [public' <> "/" <> private | (Just public', Just private) <- [(public4 addresses, link4 addresses), (public6 addresses, link6 addresses)]]
@@ -64,6 +66,7 @@ render at gateway addresses slot = do
         ++ map ("listening-ip=" <>) (listenerAddresses gateway (meshAddress addresses) (linkAddress addresses))
         ++ map ("relay-ip=" <>) relays
         ++ map ("external-ip=" <>) external
+        ++ (if relay gateway == Local then map ("allowed-peer-ip=" <>) relays else [])
         ++ ["prometheus", "prometheus-address=127.0.0.1", "prometheus-port=" <> port' Prometheus]
         ++ (if cli gateway then ["cli-ip=127.0.0.1", "cli-port=" <> port' Cli] else [])
         ++ ["pidfile=" <> T.pack (slotDirectory at slot </> "turnserver.pid"), "log-file=stdout", "simple-log"]

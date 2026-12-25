@@ -271,6 +271,8 @@ top: {lib, ...}: {
       name = "mesh-transport-source";
       nodes =
         lib.mapAttrs (_: address: {
+          # idr-connectivity comes later than the mesh here: the check plays it.
+          idr.mesh.transportFile = "/run/idr-connectivity/advert.json";
           networking.interfaces.eth1.ipv4.addresses = [
             {
               inherit address;
@@ -309,12 +311,15 @@ top: {lib, ...}: {
           new_source = "10.20.0.10"
           destination = instances[server_name]["address"]
 
-          def registration_revision():
+          def registration():
               result = json.loads(alpha.succeed(
                   admin + f"get {scope}{instances[client_name]['id']}/instances/ --prefix --write-out=json"
               ))
               assert len(result["kvs"]) == 1
-              return result["kvs"][0]["mod_revision"]
+              return result["kvs"][0]
+
+          def registration_revision():
+              return registration()["mod_revision"]
 
           with subtest("establish traffic with fixed advertisements and a private source address"):
               client.wait_until_succeeds(request(server_name), timeout=90)
@@ -420,6 +425,190 @@ top: {lib, ...}: {
                   assert machine.succeed(
                       "systemctl show app.service --property=MainPID --value"
                   ) == pids[name]
+
+          machine_ids = {"alpha": "0123456789abcdef00012222" + "a" * 40, "beta": "fedcba987654321000013333" + "b" * 40}
+          stable = {
+              "alpha": ("fd88:2ace:31fb:123:4567:89ab:cdef:1", "10.250.0.1"),
+              "beta": ("fd88:2ace:31fb:fedc:ba98:7654:3210:1", "10.250.0.2"),
+          }
+          exported = "/run/idr-mesh-transport/app.json"
+
+          def advert(name, **changes):
+              return {"version": 1, "identity": machine_ids[name], "candidates": [{"opaque": name}], **changes}
+
+          def write_advert(name, value):
+              members[name].succeed(
+                  "mkdir -p /run/idr-connectivity",
+                  f"echo {shlex.quote(json.dumps(value))} > /run/idr-connectivity/.advert",
+                  "mv /run/idr-connectivity/.advert /run/idr-connectivity/advert.json",
+              )
+
+          def published(name):
+              result = json.loads(alpha.succeed(
+                  admin + f"get {scope}{instances[name]['id']}/instances/ --prefix --write-out=json"
+              ))
+              return json.loads(base64.b64decode(result["kvs"][0]["value"]))
+
+          def peer_endpoint(name):
+              shown = members[name].succeed("ip netns exec idr-mesh-app wg show idr-mesh endpoints").split()[1]
+              return shown.rsplit(":", 1)[0].strip("[]")
+
+          def wait_endpoint(name, expected):
+              retry(lambda _: peer_endpoint(name) == expected, timeout_seconds=60)
+
+          def exchanged():
+              for name, machine in members.items():
+                  assert machine.succeed(request(instances[name]["peer"])).strip() == instances[name]["peer"]
+
+          with subtest("move peers to the stable addresses of machines that both advertise one"):
+              for name, machine in members.items():
+                  peer = instances[name]["peer"]
+                  machine.succeed(
+                      f"ip address add {stable[name][0]}/128 dev eth1 nodad",
+                      f"ip -6 route add {stable[peer][0]}/128 dev eth1 src {stable[name][0]}",
+                      f"ip address add {stable[name][1]}/24 dev eth1",
+                  )
+              assert all("transport" not in published(name) for name in members)
+              write_advert(client_name, advert(client_name, identity="../" + machine_ids[client_name][3:]))
+              client.wait_until_succeeds("journalctl -u idr-mesh-agent | grep 'Invalid machine identity'", timeout=30)
+              write_advert(client_name, advert(client_name))
+              retry(lambda _: published(client_name).get("transport") == advert(client_name), timeout_seconds=30)
+              # One end alone changes nothing.
+              wait_mesh_idle(client)
+              assert peer_endpoint(client_name) == destination
+              assert json.loads(client.succeed(f"cat {exported}")) == {"version": 1, "peers": []}
+              write_advert(server_name, advert(server_name))
+              for name in members:
+                  wait_endpoint(name, stable[instances[name]["peer"]][0])
+              for name, machine in members.items():
+                  peer = instances[name]["peer"]
+                  assert published(name)["publicAddresses"] == [instances[name]["address"]]
+                  machine.wait_until_succeeds(request(peer), timeout=60)
+                  assert json.loads(machine.succeed(f"cat {exported}")) == {
+                      "version": 1,
+                      "peers": [{"transport": advert(peer), "port": published(peer)["port"], "localPort": published(name)["port"], "present": True}],
+                  }
+                  member = "setpriv --reuid=nobody --regid=nogroup"
+                  machine.succeed(f"{member} --groups=idr-mesh-transport cat {exported}")
+                  machine.fail(f"{member} --groups=idr-mesh-transport test -w /run/idr-mesh-netd.sock")
+                  machine.fail(f"{member} --clear-groups cat {exported}")
+
+          with subtest("leave a peer on either stable family and return one that roamed to a direct address"):
+              ports = {name: published(name)["port"] for name in members}
+              def point(name, address):
+                  key, port = public_keys[instances[name]["peer"]], ports[instances[name]["peer"]]
+                  members[name].succeed(f"ip netns exec idr-mesh-app wg set idr-mesh peer {key} endpoint {address}:{port}")
+              # A packet from an end that has not moved would move the other one back.
+              for name in members:
+                  point(name, stable[instances[name]["peer"]][1])
+              exchanged()
+              for name, machine in members.items():
+                  machine.succeed("idr-mesh ctl apply app")
+                  assert peer_endpoint(name) == stable[instances[name]["peer"]][1]
+              exchanged()
+              for name in members:
+                  assert peer_endpoint(name) == stable[instances[name]["peer"]][1]
+                  point(name, stable[instances[name]["peer"]][0])
+              # Without traffic, so that WireGuard does not move the endpoint itself.
+              client.succeed(
+                  "nft flush chain inet mesh_test_source output",
+                  "nft add rule inet mesh_test_source output udp dport 30000-32767 drop",
+                  "nft 'add chain inet mesh_test_source input { type filter hook input priority -10; policy accept; }'",
+                  "nft add rule inet mesh_test_source input udp dport 30000-32767 drop",
+              )
+              point(client_name, destination)
+              client.succeed("idr-mesh ctl apply app")
+              assert peer_endpoint(client_name) == stable[server_name][0]
+              client.succeed("nft flush table inet mesh_test_source")
+              client.wait_until_succeeds(request(server_name), timeout=60)
+
+          with subtest("open a new peer's selected path from both ends through their firewalls, without traffic"):
+              for name, machine in members.items():
+                  peer = instances[name]["peer"]
+                  selected = {"ipv4": stable[peer][1], "ipv6": stable[peer][0], "selected": stable[peer][1], "physical": stable[peer][1], "port": 40000, "overhead": 4, "maxPathMTU": 1500}
+                  paths = json.dumps({"version": 1, "generation": "selected", "paths": [selected]})
+                  machine.succeed(
+                      f"echo {shlex.quote(paths)} > /run/idr-connectivity/.paths",
+                      "mv /run/idr-connectivity/.paths /run/idr-connectivity/paths.json",
+                      "nft add table inet mesh_test_firewall",
+                      "nft 'add chain inet mesh_test_firewall input { type filter hook input priority 10; policy accept; }'",
+                      "nft add rule inet mesh_test_firewall input udp dport 30000-32767 ct state new drop",
+                      "systemd-run --unit=routes -p NetworkNamespacePath=/run/netns/idr-mesh-app -p StandardOutput=file:/run/routes ${pkgs.iproute2}/bin/ip -6 monitor route",
+                      f"ip netns exec idr-mesh-app wg set idr-mesh peer {public_keys[peer]} remove",
+                  )
+              time.sleep(1)
+              for machine in members.values():
+                  machine.succeed("${pkgs.conntrack-tools}/bin/conntrack -D -p udp || true")
+              for name, machine in members.items():
+                  machine.succeed("idr-mesh ctl apply app")
+                  assert peer_endpoint(name) == stable[instances[name]["peer"]][1]
+                  # This is what tells idr-networkd of the peer.
+                  machine.wait_until_succeeds("grep -c '/96 dev idr-mesh' /run/routes", timeout=5)
+              for name, machine in members.items():
+                  machine.wait_until_succeeds("ip netns exec idr-mesh-app wg show idr-mesh latest-handshakes | awk '{exit $2 == 0}'", timeout=20)
+                  announced = machine.succeed("cat /run/routes")
+                  machine.succeed("idr-mesh ctl apply app")
+                  assert machine.succeed("cat /run/routes") == announced
+              exchanged()
+              for name, machine in members.items():
+                  machine.succeed("nft delete table inet mesh_test_firewall", "systemctl stop routes.service", "rm /run/idr-connectivity/paths.json")
+                  point(name, stable[instances[name]["peer"]][0])
+              exchanged()
+
+          with subtest("keep the path to a peer that left etcd, declare it absent and send it nothing unasked"):
+              def intervals(name):
+                  return members[name].succeed("ip netns exec idr-mesh-app wg show idr-mesh persistent-keepalive").split()[1]
+
+              assert [intervals(name) for name in members] == ["25", "25"]
+              row = json.loads(client.succeed(f"cat {exported}"))["peers"][0]
+              for name, machine in members.items():
+                  other = members[instances[name]["peer"]]
+                  other.succeed("systemctl stop idr-mesh-agent.service")
+                  machine.wait_until_succeeds(f"jq -e '.peers[0].present == false' {exported}", timeout=60)
+                  wait_mesh_idle(machine)
+                  if name == client_name:
+                      assert json.loads(machine.succeed(f"cat {exported}"))["peers"] == [{**row, "present": False}]
+                  # The end with the lower key still looks for the peer.
+                  assert intervals(name) == ("25" if name == client_name else "off")
+                  assert machine.succeed(request(instances[name]["peer"])).strip() == instances[name]["peer"]
+                  other.succeed("systemctl start idr-mesh-agent.service")
+                  machine.wait_until_succeeds(f"jq -e '.peers[0].present' {exported}", timeout=60)
+                  wait_registered(other)
+                  wait_mesh_idle(machine)
+                  assert intervals(name) == "25"
+
+          with subtest("keep the stable transport while its provider, the underlay service and the agent restart"):
+              wait_mesh_idle(client)
+              inode = client.succeed(f"stat -c %i {exported}")
+              client.succeed(
+                  "rm -r /run/idr-connectivity",
+                  "systemctl stop idr-underlay.socket idr-underlay.service",
+                  "systemctl restart idr-mesh-agent.service",
+              )
+              wait_registered(client)
+              wait_mesh_idle(client)
+              assert published(client_name)["transport"] == advert(client_name)
+              assert client.succeed(f"stat -c %i {exported}") == inode
+              assert peer_endpoint(client_name) == stable[server_name][0]
+              exchanged()
+              # The provider's directory is a new one now. It writes several
+              # adverts in a row, which cost one write to etcd.
+              writes = registration()["version"]
+              moved = advert(client_name, candidates=[8])
+              template = shlex.quote(json.dumps(moved).replace("[8]", "[%s]"))
+              client.succeed(
+                  "mkdir -p /run/idr-connectivity && cd /run/idr-connectivity && "
+                  f"for n in 1 2 3 4 5 6 7 8; do printf {template} $n > .advert; mv .advert advert.json; sleep 0.3; done"
+              )
+              server.wait_until_succeeds(
+                  f"jq -e {shlex.quote('.peers[0].transport == ' + json.dumps(moved))} {exported}", timeout=60
+              )
+              assert registration()["version"] == writes + 1
+              exchanged()
+              for name, machine in members.items():
+                  assert machine.succeed("systemctl show app.service --property=MainPID --value") == pids[name]
+              client.succeed("systemctl stop app.service idr-mesh-netns@app.service")
+              client.wait_until_fails(f"test -e {exported}", timeout=60)
         '';
     });
   };

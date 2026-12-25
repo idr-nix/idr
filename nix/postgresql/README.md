@@ -50,6 +50,7 @@ in {
         };
       };
       idr.etcd = {
+        mode = "mesh";
         initialMembers = 3;
         clusterToken = "shop-store-1";
       };

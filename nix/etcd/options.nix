@@ -1,13 +1,9 @@
 top: {
-  config,
   lib,
   pkgs,
   ...
 }: let
   inherit (lib) types mkOption;
-  member = import ./member.nix {inherit top lib pkgs;};
-  host = import ./host.nix {inherit top lib pkgs;};
-  cfg = config.idr.etcd;
   secret = top.idr-lib.types.secret;
   package = mkOption {
     type = types.package;
@@ -46,7 +42,13 @@ top: {
     description = "Authoritative users and roles; configure on one host per cluster.";
     type = types.nullOr (types.submodule {
       options = {
-        inherit package endpoints caCert;
+        inherit package caCert;
+        endpoints =
+          endpoints
+          // {
+            default = [];
+            description = "Client endpoints of the cluster. When empty, the controller joins the network namespace of the cluster's host member on this machine and uses its private HTTP port.";
+          };
         rootPassword = mkOption {
           type = secret;
           description = "Root password, also used to bootstrap authentication in a new cluster.";
@@ -124,11 +126,11 @@ in {
       };
       listenPort = mkOption {
         type = types.port;
-        description = "Local WireGuard UDP port for communication between members.";
+        description = "Local WireGuard UDP port for communication between members. Needed once a member has peers.";
       };
       privKey = mkOption {
         type = secret;
-        description = "This host's WireGuard private key.";
+        description = "This host's WireGuard private key. Needed once a member has peers.";
       };
       peers = mkOption {
         default = [];
@@ -158,35 +160,13 @@ in {
             };
           };
         });
-        description = "WireGuard peers hosting other etcd members.";
+        description = "WireGuard peers hosting other host members.";
       };
     };
     clusters = mkOption {
       default = {};
-      description = "etcd clusters, keyed by cluster name.";
-      type = types.attrsOf (types.submodule ({name, ...}: let
-        clusterName = name;
-      in {
-        options = {
-          instances = mkOption {
-            default = {};
-            description = "Local etcd members, keyed by cluster-wide member name.";
-            type = types.attrsOf (types.submodule ({name, ...}: {
-              options =
-                member.options
-                // host.options cfg.privateNetwork.ipv6Prefix clusterName name
-                // {
-                  enable = mkOption {
-                    type = types.bool;
-                    default = true;
-                    description = "Whether to run this member.";
-                  };
-                };
-            }));
-          };
-          inherit rbac;
-        };
-      }));
+      description = "etcd clusters that this machine administers, keyed by cluster name.";
+      type = types.attrsOf (types.submodule {options = {inherit rbac;};});
     };
     proxy = mkOption {
       default = {};
@@ -197,17 +177,7 @@ in {
           package =
             package
             // {
-              default = pkgs.etcd.overrideAttrs (old: {
-                patches =
-                  (old.patches or [])
-                  ++ [
-                    ./grpc-proxy-disable-kv-cache.patch
-                    ./grpc-proxy-forward-lease-keepalive.patch
-                    ./grpc-proxy-reconnect-backoff.patch
-                    ./grpc-proxy-watch-auth.patch
-                    ./grpc-proxy-watch-ended.patch
-                  ];
-              });
+              default = pkgs.callPackage ./etcd-proxy/package.nix {};
               defaultText = "pkgs.etcd with gRPC proxy patches";
             };
           enable = mkOption {

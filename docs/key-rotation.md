@@ -2,6 +2,9 @@
 
 `idr-rotate-keys` regenerates expired SSH host keys (normal and initrd) and the root
 password in the machine's `secrets.enc.json`, and the disk key in `disk-key.enc.json`.
+On machines advertising [LAN discovery](../nix/connectivity/lan/README.md)
+it also rotates the signing key. Deploy the machines that trust it within
+the configured overlap.
 Run it from a development shell that can decrypt the machine's secrets and any
 affected role secrets after rotation.
 

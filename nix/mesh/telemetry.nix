@@ -82,7 +82,6 @@ in {
         sources.idr-mesh = {
           units = [
             "idr-mesh-agent.service"
-            "idr-mesh-agent.socket"
             "idr-mesh-clear.service"
             "idr-mesh-firewall-refresh.service"
             "idr-mesh-metrics.service"

@@ -134,12 +134,16 @@ top: {
   args = {inherit spaces addresses connected resolve uplink entries pkg members declarations liveLinks;};
   dns = import ./dns.nix (args // {inherit config lib pkgs top;});
   inherit (import ./proxies.nix (args // {inherit config lib pkgs utils dns top;})) redirects proxyConfig labels proxyNames;
+  # Declared by the machine's connectivity service, where it is imported.
+  connectivity = config.idr.connectivity.enable or false;
   spec = {
     version = 1;
     inherit (cfg.physical) excludedInterfaces;
     interval = cfg.reconcileSeconds;
-    wireguardMTU = lib.optionals cfg.wireguardMTU.enable (map (device: {
+    inherit connectivity;
+    wireguardMTU = lib.optionals (cfg.wireguardMTU.enable || connectivity) (map (device: {
         inherit (device) interface maxPathMTU fallbackMTU;
+        adaptive = cfg.wireguardMTU.enable;
         namespace = resolve device.namespace;
         transportNamespace = resolve device.transportNamespace;
       })
@@ -285,13 +289,13 @@ in {
       };
       interfaces = mkOption {
         default = {};
-        description = "WireGuard interfaces whose host routes IDR adapts to their transport paths. The mesh and host etcd register their interfaces automatically.";
+        description = "WireGuard interfaces whose host routes IDR adapts to their transport paths. The mesh and host etcd register their interfaces automatically. With machine connectivity enabled, IDR also points their peers at the selected address of each remote machine.";
         type = types.attrsOf (types.submodule {
           options = {
             enable = mkOption {
               type = types.bool;
               default = true;
-              description = "Adjust this interface when WireGuard MTU management is enabled.";
+              description = "Adjust this interface when WireGuard MTU management or machine connectivity is enabled.";
             };
             interface = mkOption {
               type = types.strMatching "[a-zA-Z0-9_.-]{1,15}";
@@ -334,7 +338,7 @@ in {
         '';
       };
       ipv6Prefix = mkOption {
-        type = types.strMatching "fd[0-9a-f]{2}(:[0-9a-f]{4}){2}";
+        type = top.idr-lib.types.ulaPrefix;
         default = "fd2e:9c41:57b4";
         description = "IPv6 /48 for the shared namespace resolver, in three full lowercase groups.";
       };

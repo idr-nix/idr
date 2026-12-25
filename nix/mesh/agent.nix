@@ -10,13 +10,26 @@
   utils,
   ...
 }: let
-  physical = config.idr.network.physical.units;
   cfg = config.idr.mesh;
   port = toString cfg.portRange.from;
   # Journals and instance IDs. A dynamic user's state lives below /var/lib/private.
   state = ["idr-mesh-agent"];
   private = map (name: "/var/lib/private/${name}") state;
+  # Readers of peer adverts need neither netd's control socket nor
+  # the agent's private runtime directory.
+  transports = "/run/idr-mesh-transport";
 in {
+  options.idr.mesh.transportFile = lib.mkOption {
+    type = lib.types.nullOr lib.types.path;
+    default =
+      if config.idr.connectivity.enable or false
+      then "/run/idr-connectivity/advert.json"
+      else null;
+    defaultText = lib.literalMD "`/run/idr-connectivity/advert.json` with `idr.connectivity.enable`";
+    internal = true;
+    description = "Where a service on this machine writes how other machines reach its stable address. Registrations carry it, and peers on two machines that both have one use the stable address.";
+  };
+
   config = lib.mkIf cfg.enable (lib.mkMerge [
     (lib.optionalAttrs (options.environment ? persistence) {
       environment.persistence = lib.mkIf (config.idr.preset.impermanence.enable or false) {
@@ -39,33 +52,28 @@ in {
           name = "idr-mesh";
           owner = "mesh agent";
         }
+        {
+          name = "idr-mesh-transport";
+          owner = "mesh transport advertisements";
+        }
       ];
 
-      systemd.sockets.idr-mesh-agent = physical.socket {
-        description = "Mesh host network notifications";
-        wantedBy = ["sockets.target"];
-        socketConfig = {
-          # Link, IPv4/IPv6 address, route and rule groups, plus RTNLGRP_NEXTHOP.
-          ListenNetlink = "route 2147747281";
-          TriggerLimitIntervalSec = 0;
-        };
-      };
+      idr.network.underlay.enable = true;
 
-      # Collects the host's transport addresses, registers every up workload,
-      # discovers its peers, probes their health and retires removed workloads.
-      # It asks netd for the privileged work.
-      systemd.services.idr-mesh-agent = physical.client {
+      # Registers every up workload, discovers its peers and retires removed
+      # workloads. It asks netd for the privileged work, and the underlay
+      # service about the physical network.
+      systemd.services.idr-mesh-agent = cfg.etcdClient {
         description = "Mesh agent";
         wantedBy = ["multi-user.target"];
         # Rolling workloads still need the agent during the switch.
         stopIfChanged = false;
-        requires = ["idr-mesh-agent.socket"];
-        wants = ["network-online.target" "idr-mesh-netd.socket"] ++ meshEtcd.targets;
+        wants = ["network-online.target" "idr-mesh-netd.socket" "idr-underlay.socket"] ++ meshEtcd.targets;
         # Keep the host's addresses while workloads that stop before the
         # agent flush their network filesystems. Scripted networking can
         # remove an address independently of network-online.target.
         after =
-          ["network-online.target" "idr-mesh-agent.socket" "idr-mesh-netd.socket"]
+          ["network-online.target" "idr-mesh-netd.socket" "idr-underlay.socket"]
           ++ meshEtcd.targets
           ++ lib.optionals (!config.networking.useNetworkd) (map (interface: "network-addresses-${interface.name}.service") (lib.attrValues config.networking.interfaces));
         # A changed inventory reloads the agent, which reconciles its workloads.
@@ -79,21 +87,28 @@ in {
           ExecStart = utils.escapeSystemdExecArgs (
             [meshExe "agent"]
             ++ lib.concatMap (address: ["--public-address" address]) cfg.publicAddresses
+            ++ lib.optionals (cfg.transportFile != null) ["--transport" cfg.transportFile]
             ++ [port meshEtcd.clusters]
           );
+          # As root. The dynamic user can have changed since the last start.
+          ExecStartPre = map (command: "+${lib.getExe' pkgs.coreutils (lib.head command)} ${utils.escapeSystemdExecArgs (lib.tail command)}") [
+            ["mkdir" "--parents" "--mode=0750" transports]
+            ["chown" "--reference=/run/private/idr-mesh-agent" transports]
+            ["chgrp" "idr-mesh-transport" transports]
+          ];
           ExecReload = "${lib.getExe' pkgs.coreutils "kill"} -HUP $MAINPID";
           # A stopped agent holds no registration, however it stopped.
           ExecStopPost = "${lib.getExe' pkgs.coreutils "rm"} -rf /run/idr-mesh-agent/registered";
           Restart = "always";
           RestartSec = "5s";
           PrivateUsers = true;
-          SupplementaryGroups = ["idr-mesh"] ++ meshEtcd.groups;
+          SupplementaryGroups = ["idr-mesh" "idr-underlay"] ++ meshEtcd.groups;
           StateDirectory = state;
           StateDirectoryMode = "0700";
           RuntimeDirectory = ["idr-mesh-agent" "idr-mesh-addresses"];
-          # Where root proposes workloads' shared values, in directories that
-          # netd creates, writable for the agent's group.
-          ReadWritePaths = ["-/var/lib/idr-mesh/shared"];
+          # The first is where root proposes workloads' shared values, in
+          # directories that netd creates, writable for the agent's group.
+          ReadWritePaths = ["-/var/lib/idr-mesh/shared" "-${transports}"];
           RuntimeDirectoryMode = "0755";
           # Retained discovery snapshots keep peers usable while etcd is
           # unreachable, also across a stop and start of the agent.

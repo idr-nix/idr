@@ -55,6 +55,7 @@ import IDR.Mesh.Inventory qualified as Inventory
 import IDR.Mesh.Namespace qualified as NS
 import IDR.Mesh.Netd qualified as Netd
 import IDR.Mesh.PeerData qualified as Peer
+import IDR.Mesh.Transport (Transport)
 import IDR.Mesh.UnitState (UnitState)
 import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.Exit (ExitCode (ExitSuccess))
@@ -119,7 +120,9 @@ data Published = Published
     -- What the instance relies on of shared values; see `Peer.peerReports`.
     reports :: Map Text [Text],
     -- See `Peer.peerWeight`.
-    weight :: Int
+    weight :: Int,
+    -- Of this machine, once idr-connectivity provides one.
+    transport :: Maybe Transport
   }
   deriving (Eq)
 
@@ -268,6 +271,7 @@ payload registration p = do
         "weight" .= weight p,
         "healthChecked" .= True
       ]
+        ++ ["transport" .= t | Just t <- [transport p]]
 
 -- The workload still runs this service, with these peers, in this mesh.
 checkSelection :: IO Inventory.Inventory -> String -> Registration -> Set Peer.ServiceId -> IO ()

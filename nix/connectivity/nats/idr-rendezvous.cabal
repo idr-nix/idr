@@ -1,0 +1,36 @@
+cabal-version: 3.0
+name:          idr-rendezvous
+version:       0.1.0.0
+build-type:    Simple
+license:       MIT
+synopsis:
+  Exchanges small messages between machines through a NATS server
+
+library
+  default-language:   GHC2021
+  default-extensions:
+    LambdaCase
+    OverloadedRecordDot
+    OverloadedStrings
+
+  ghc-options:        -Wall -Werror=incomplete-patterns
+  hs-source-dirs:     src
+  exposed-modules:    IDR.Connectivity.Rendezvous
+  other-modules:
+    IDR.Connectivity.Rendezvous.Connection
+    IDR.Connectivity.Rendezvous.Protocol
+
+  build-depends:
+    , aeson
+    , async
+    , base
+    , bytestring
+    , containers
+    , crypton-x509-store
+    , crypton-x509-system
+    , idr-common
+    , network
+    , random
+    , stm
+    , text
+    , tls

@@ -33,6 +33,7 @@ executable idr-network
 
   other-modules:
     IDR.Network.Config
+    IDR.Network.Connectivity
     IDR.Network.Daemon
     IDR.Network.Firewall
     IDR.Network.Handoff
@@ -66,6 +67,7 @@ executable idr-network
     , crypton
     , directory
     , filepath
+    , hinotify
     , idr-common
     , idr-netlink
     , iproute

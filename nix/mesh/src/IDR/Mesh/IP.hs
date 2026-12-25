@@ -8,8 +8,7 @@ import Data.Char (isAlphaNum, isAscii, isControl, isDigit, isHexDigit, isSpace)
 import Data.IP (IP (IPv6))
 import Data.Maybe (fromMaybe)
 import Data.Text qualified as T
-import Network.URI (isIPv4address, isIPv6address)
-import Text.Read (readMaybe)
+import IDR.Underlay.IP (parseIP)
 
 data Host = DNS String | Address IP deriving (Eq)
 
@@ -36,16 +35,6 @@ parseHost name =
           T.all isDigit label || maybe False (T.all isHexDigit) (T.stripPrefix "0x" label)
     guard (all isAscii name && T.length bare <= 253 && all valid labels && not (all numeric labels))
     pure (DNS (T.unpack bare))
-
--- iproute converts some malformed groups to zero. Check the literal syntax
--- first, including decimal octets in the dotted tail of an IPv6 address.
-parseIP :: String -> Maybe IP
-parseIP input = do
-  guard (isIPv4address input || isIPv6address input)
-  let lastGroup = T.takeWhileEnd (/= ':') (T.pack input)
-      canonical octet = octet == "0" || not ("0" `T.isPrefixOf` octet)
-  guard (not (T.any (== '.') lastGroup) || all canonical (T.splitOn "." lastGroup))
-  readMaybe input
 
 -- A socket dial can name the local interface after a numeric IPv6 address.
 numericHostIP :: String -> Maybe IP

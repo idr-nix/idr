@@ -435,6 +435,37 @@ Set `idr.network.wireguardMTU.enable = false` to
 remove the managed routes. IDR restores each fallback MTU when the
 device can change without altering another route's limit.
 
+### Follow machine connectivity
+
+With [machine connectivity](../connectivity/README.md), each remote machine has one stable
+IPv4 and one stable IPv6 address, and the connectivity service selects one
+of them. For the interfaces registered under
+`idr.network.wireguardMTU.interfaces`, IDR points every peer at the
+selected address and keeps its port. A quiet peer sends a keepalive after
+the move, so the remote end learns the new address too.
+
+This also works with `idr.network.wireguardMTU.enable = false`. A direct
+path then keeps the configured MTU, and only a path that adds headers of
+its own gets a smaller route. With a 1420-byte interface and a 1500-byte
+path, that is 1416 bytes over a shared UDP path and 1412 over TURN. With
+per-peer adjustment enabled, IDR follows the uplink behind the stable
+address instead.
+
+Give peers individual `/32` or `/128` allowed IPs here as well. IDR moves a
+peer with a wider range, but cannot lower the size of its packets. While no
+path file is available, IDR leaves the endpoints as they are. It moves a
+peer that is added later within 30 seconds.
+
+When a peer expires or you change `idr.connectivity.ipv4Prefix` or
+`idr.connectivity.ipv6Prefix`, IDR moves registered peers off the old
+addresses, even on an interface that is down. Until a path returns,
+WireGuard can show the machine's stable IPv6 address on an IPv4-only
+network. Traffic resumes over the selected family.
+
+`idr-network status` shows the published and applied generation under
+`observed.connectivity`, and counts moved peers under
+`observed.wireguardMTU.switches`.
+
 ### Filter traffic and confine services
 
 Use link rules to refine access. Use a table for rules that apply across

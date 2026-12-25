@@ -9,7 +9,7 @@ top: {lib, ...}: {
         -keyout $out/key.pem -out $out/cert.pem
     '';
   in {
-    checks.etcd-rbac = pkgs.testers.runNixOSTest {
+    checks.etcd-rbac = pkgs.testers.runNixOSTest ({nodes, ...}: {
       imports = [(lib.modules.importApply ./auth-fixture.nix {inherit top;})];
       name = "etcd-rbac";
       nodes.alpha = {
@@ -34,6 +34,8 @@ top: {lib, ...}: {
           };
         };
       in {
+        # The test starts it, to observe the cluster without authentication.
+        systemd.services.idr-etcd-rbac-main.wantedBy = lib.mkForce [];
         # Generation switching registers its closure in the guest store.
         virtualisation.writableStore = true;
         idr.network.physical.enable = true;
@@ -74,15 +76,184 @@ top: {lib, ...}: {
           };
         };
       };
-      nodes.gamma = {pkgs, ...}: {environment.systemPackages = [pkgs.openssl];};
+      # Its private clients come through WireGuard, and its controller runs on
+      # another machine.
+      nodes.beta = {config, ...}: {
+        system.services."idr-etcd-main@beta".idr.etcd = {
+          clientPort = 2380;
+          awaitAuthentication = true;
+          clientNetwork = {
+            privateKey = {
+              exec = "printf %s EBeCCcZG7ZoiNcVrKeMK/z7kBCu+AtI44PPdw1pc718=";
+              secrets = {};
+            };
+            publicKey = "ux8jp7IGMJlRw4SwkQhC82m5PBLhEXwktRdR3SE7u1c=";
+            addresses = [config.networking.primaryIPAddress];
+          };
+          clients.remote.psk = {
+            exec = "printf %s 1PTVYqrcsOcRD1JzkwiHPOgUX2rAXq9zQL3VavabU88=";
+            secrets = {};
+          };
+        };
+      };
+      nodes.gamma = {pkgs, ...}: {
+        environment.systemPackages = [pkgs.openssl];
+        system.services.remote = {
+          imports = [top.self.modules.service.etcd-proxy];
+          idr.etcd.proxy.endpoints.beta = nodes.beta.system.services."idr-etcd-main@beta".idr.etcd.clients.remote.endpoint;
+        };
+      };
+      # A lone member: no peers, no WireGuard, no certificate and no public
+      # address. Its controller has no endpoints either.
+      nodes.solo = {config, ...}: let
+        password = value: {
+          exec = "printf %s ${value}";
+          secrets = {};
+        };
+        client = join: {
+          imports = [top.self.modules.service.preset];
+          idr.network = {inherit join;};
+          process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
+          systemd.service.serviceConfig.DynamicUser = true;
+        };
+      in {
+        idr.network.physical.enable = true;
+        systemd.services.idr-etcd-rbac-private.wantedBy = lib.mkForce [];
+        virtualisation.emptyDiskImages = [
+          {
+            size = 256;
+            driveConfig.deviceExtraOpts.serial = "etcd-data";
+          }
+        ];
+        virtualisation.fileSystems."/p1/store" = {
+          device = "/dev/disk/by-id/virtio-etcd-data";
+          fsType = "ext4";
+          autoFormat = true;
+        };
+        system.services.store = {
+          imports = [top.self.modules.service.etcd];
+          idr.dataDirs.default = {
+            path = "/p1/store";
+            requiredMount = true;
+          };
+          idr.etcd = {
+            mode = "host";
+            cluster = "private";
+            name = "solo";
+            clusterToken = "private-test";
+          };
+          idr.network.links.granted.inbound.client = {
+            proto = "tcp";
+            port = config.system.services.store.idr.etcd.clientPort;
+          };
+          # Connects over the member's own loopback.
+          idr.network.links.root.proxies.client = {
+            listenOnPeer = true;
+            listen = "[::1]:2390";
+            target = "[::1]:2379";
+          };
+        };
+        idr.network.namespaces = {
+          granted = {};
+          # Linked, but without a grant.
+          refused.links."etcd-private@solo".required = true;
+        };
+        system.services.granted = client "granted";
+        system.services.refused = client "refused";
+        idr.etcd.clusters.private.rbac = {
+          rootPassword = password "public-test-root";
+          roles.application.permissions = [
+            {
+              target = "/application/";
+              prefix = true;
+              access = "readwrite";
+            }
+          ];
+          users.application = {
+            password = password "public-test-application";
+            roles = ["application"];
+          };
+        };
+      };
       testScript = {nodes, ...}: let
         secret = name: nodes.gamma.idr.secrets.${name}.path;
+        remote = nodes.beta.system.services."idr-etcd-main@beta".idr.etcd.clients.remote.endpoint.host;
       in ''
         import json
 
         start_all()
+        anonymous = "env -u ETCDCTL_CACERT ETCDCTL_ENDPOINTS=http://{} etcdctl put /foreign written 2>&1"
+
+        # The member answers, and asks for a user.
+        def open_with_authentication(machine, command):
+            machine.wait_until_succeeds(f"({command} || true) | grep 'user name is empty'", timeout=60)
+
+        with subtest("no client reaches a new member before it has authentication"):
+            solo.wait_for_unit("store.service")
+            solo.wait_for_unit("granted.service")
+            opener = "idr-etcd-authentication-private@solo.service"
+            solo.wait_until_succeeds(f"journalctl -u {opener} | grep 'Keeping clients away'", timeout=30)
+            address = "${nodes.solo.idr.network.addresses."etcd-private@solo".ipv6}"
+            direct = "ip netns exec idr-granted " + anonymous.format(f"[{address}]:2379")
+            proxied = anonymous.format("[::1]:2390")
+            output = solo.fail(direct)
+            assert "connection refused" in output, output
+            output = solo.fail(proxied)
+            assert "user name" not in output, output
+            solo.succeed("systemctl start idr-etcd-rbac-private.service")
+            for command in (direct, proxied):
+                open_with_authentication(solo, command)
+            solo.wait_until_fails(f"systemctl is-active {opener}", timeout=10)
+
+        with subtest("a lone member serves only the namespaces it is linked to, with authentication"):
+            for unit in ("granted", "refused"):
+                solo.wait_for_unit(f"{unit}.service")
+
+            def private(namespace, command, user="application", host=f"[{address}]"):
+                return f"ip netns exec {namespace} env -u ETCDCTL_CACERT ETCDCTL_ENDPOINTS=http://{host}:2379 etcdctl --user={user}:public-test-{user} {command}"
+
+            solo.succeed(private("idr-granted", "put /application/item kept"))
+            assert solo.succeed(private("idr-granted", "get /foreign", user="root")) == ""
+            solo.fail(private("idr-granted", "put /other denied"))
+            solo.fail(private("idr-granted", "get /application/item").replace("--user=application:public-test-application ", ""))
+            for namespace in ("idr-refused", "physical"):
+                solo.fail(private(namespace, "get /application/item"))
+            solo.fail(private("idr-refused", "get /application/item").replace("ip netns exec idr-refused ", ""))
+            solo.fail("ip -n physical link show idr-etcd-wg")
+            for namespace in ("ip netns exec physical ", ""):
+                assert solo.succeed(namespace + "ss -Hltn '( sport = :2379 or sport = :1022 or sport = :1023 )'") == ""
+
+        with subtest("the data of a lone member is on its volume and outlives a reboot"):
+            solo.succeed("test /p1/store/data/member -ef /var/lib/private/store/member")
+            solo.shutdown()
+            solo.start()
+            # Without the controller.
+            solo.wait_for_unit("store.service")
+            solo.wait_for_unit("granted.service")
+            get = private("idr-granted", "get /application/item --print-value-only")
+            assert solo.wait_until_succeeds(get, timeout=10).strip() == "kept"
+            solo.fail("systemctl is-active idr-etcd-rbac-private.service")
+
+        with subtest("a member whose data was replaced gets authentication before clients"):
+            solo.succeed("systemctl start idr-etcd-rbac-private.service")
+            solo.succeed("systemctl stop store.service", "rm -r /p1/store/data/member", "systemctl start store.service")
+            open_with_authentication(solo, direct)
+            assert solo.wait_until_succeeds(get, timeout=30) == ""
+            assert solo.succeed(private("idr-granted", "get /foreign", user="root")) == ""
+
         for name, machine in [("alpha", alpha), ("beta", beta), ("gamma", gamma)]:
             machine.wait_for_unit(f"idr-etcd-main@{name}.service")
+
+        with subtest("a member with its controller on another machine keeps remote clients away too"):
+            gamma.wait_for_unit("remote.service")
+            handshake = "ip netns exec idr-remote wg show all latest-handshakes | grep -Eq '[[:space:]][1-9][0-9]+$'"
+            gamma.wait_until_succeeds(handshake, timeout=60)
+            tunnel = "ip netns exec idr-remote " + anonymous.format("[${remote.serverAddress}]:${toString remote.clientPort}")
+            output = gamma.fail(tunnel)
+            assert "connection refused" in output, output
+            alpha.succeed("systemctl start idr-etcd-rbac-main.service")
+            open_with_authentication(gamma, tunnel)
+
         admin = "ip netns exec physical etcdctl --user=root:public-test-root "
         application = "ip netns exec physical etcdctl --user=application:public-test-application "
         alpha.wait_until_succeeds(admin + "user get application")
@@ -174,6 +345,6 @@ top: {lib, ...}: {
             gamma.wait_until_succeeds(f"test \"$({served})\" = '{expected}'", timeout=30)
             assert gamma.succeed(f"systemctl show {member} --property=InvocationID --value") == invocation
       '';
-    };
+    });
   };
 }

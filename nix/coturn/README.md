@@ -10,6 +10,7 @@ For STUN alone, set `idr.coturn.settings.stun-only = true` and omit `relay`.
 | `"internet"` | Public address | Internet peers |
 | `"mesh"` | Gateway's mesh IPv6 address | Services in `relayTo` |
 | `"private"` | Assigned private address | Hosts or networks in `privatePeers` |
+| `"local"` | Gateway's own IPv6 address | Other clients that hold a relay on the same instance |
 
 Mesh and IPv6-only private relays default to IPv6 when clients omit the
 address family. Give each relay mode its own gateway service and mesh ID.
@@ -166,6 +167,35 @@ An IPsec rekey preserves running allocations. A tunnel outage interrupts
 media until routing returns. After an allocation expires or the TURN machine
 fails, the client must allocate again and renegotiate its ICE candidate.
 
+### A gateway without the mesh
+
+A gateway that must work before etcd and the mesh runs in a private network
+namespace. With `relay = "local"`, two clients that each allocate a relay
+exchange the addresses and reach each other through the gateway, and nothing
+else. The [connectivity server](../connectivity/server/README.md) runs one
+like this beside NATS.
+
+```nix
+# In config of nix/role/turn/nixos-module.nix
+idr.network.namespaces.turn = {};
+system.services.turn = {config, ...}: {
+  imports = [top.inputs.idr.modules.service.coturn];
+  idr.mesh.enable = false;
+  idr.network.join = "turn";
+  idr.secrets.alice = {sopsFile = ./turn.enc.json; key = "alice";};
+  idr.coturn = {
+    relay = "local";
+    public.sources = top.idr-lib.allNetworks;
+    settings = {
+      realm = "turn.example.com";
+      lt-cred-mech = true;
+      no-tcp-relay = true;
+    };
+    database.users."turn.example.com".alice = config.idr.secrets.alice;
+  };
+};
+```
+
 ### Applications and credentials
 
 In the role that issues TURN credentials, reference the gateway's REST secret
@@ -244,8 +274,8 @@ allocations at once by default. Widen the range or add instances for more
 capacity. A SIP gateway uses the same default range for `idr.sip.gateway.mediaPorts`.
 On a machine running both SIP and an internet TURN gateway, give them different
 ranges. Evaluation rejects overlapping published ranges for the same protocol.
-A mesh TURN gateway can share the SIP range because it leaves its relay ports
-unpublished.
+A mesh or local TURN gateway can share the SIP range because it leaves its
+relay ports unpublished.
 
 Public listeners and internet relays need a public host address and a
 workload publish-link address of the same family. Internet relays advertise
@@ -316,7 +346,8 @@ metrics file. You can set `prometheus-username-labels` to include usernames.
 `idr.coturn.database` manages a local SQLite database on each gateway machine.
 With `use-auth-secret`, list the accepted REST secret references in
 `secrets.<realm>`. For long-term users, set `users.<realm>.<name>` to the
-password reference. Use `realmOptions` for per-realm bandwidth and quotas,
+password reference. A user whose password file is empty has no access.
+Use `realmOptions` for per-realm bandwidth and quotas,
 `allowedPeerIps` and `deniedPeerIps` for peer ranges, and `origins` to map
 origins to realms. For third-party tokens, set `oauthKeys` and enable both
 `oauth` and `lt-cred-mech` in `settings`.

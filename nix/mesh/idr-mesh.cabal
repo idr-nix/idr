@@ -73,8 +73,8 @@ executable idr-mesh
     IDR.Mesh.Rolling.Turn
     IDR.Mesh.Sharing
     IDR.Mesh.Singleton
-    IDR.Mesh.SocketActivation
     IDR.Mesh.Status
+    IDR.Mesh.Transport
     IDR.Mesh.UnitState
     IDR.Mesh.WireGuard
     MAlonzo.Code.Agda.Builtin.Bool
@@ -112,6 +112,7 @@ executable idr-mesh
     , http2
     , idr-common
     , idr-netlink
+    , idr-underlay
     , iproute
     , network
     , network-uri

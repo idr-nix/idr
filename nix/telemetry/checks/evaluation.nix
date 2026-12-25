@@ -549,7 +549,7 @@ top: {lib, ...}: {
       labels.environment = "test";
     };
     assert inventory.collector == "telemetry-collector";
-    assert lib.attrNames inventory.sources == ["audit" "exporter" "host" "idr-mesh" "idr-networkd" "idr-secrets" "kernel" "network" "plain" "shop" "telemetry-collector" "unattributed"];
+    assert lib.attrNames inventory.sources == ["audit" "exporter" "host" "idr-mesh" "idr-networkd" "idr-secrets" "idr-underlay" "kernel" "network" "plain" "shop" "telemetry-collector" "unattributed"];
     # A mesh workload: its legs cross into its own namespace.
     assert inventory.sources.shop
     == {

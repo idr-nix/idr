@@ -1,8 +1,9 @@
 {-# LANGUAGE CApiFFI #-}
 
--- Use the same stateless, terse rendering as nft -s -t. Each context
--- opens its own socket on the bound thread in the target namespace.
-module IDR.Netlink.Nft (tables, chain, table) where
+-- The listings of a namespace use the same stateless, terse rendering as
+-- nft -s -t. Each context opens its own socket on the bound thread in the
+-- target namespace.
+module IDR.Netlink.Nft (tables, chain, table, query) where
 
 import Control.Exception (bracket)
 import Control.Monad (unless, when)
@@ -38,20 +39,23 @@ foreign import capi "nftables/libnftables.h value NFT_CTX_OUTPUT_TERSE" terse ::
 foreign import capi "nftables/libnftables.h value NFT_CTX_OUTPUT_JSON" json :: CUInt
 
 list :: FilePath -> CUInt -> String -> (CString -> IO a) -> IO a
-list path format command copy = inNamespace path $
+list path format command = inNamespace path . execute path (terse .|. format) ("list " ++ command)
+
+execute :: String -> CUInt -> String -> (CString -> IO a) -> IO a
+execute label format command copy =
   bracket acquire release $ \ctx -> do
     out <- bufferOutput ctx
     err <- bufferError ctx
     unless (out == 0 && err == 0) (fail "Cannot buffer nft output")
-    flags ctx (terse .|. format)
-    result <- withCString ("list " ++ command) (run ctx)
+    flags ctx format
+    result <- withCString command (run ctx)
     buffer <- if result == 0 then output ctx else errors ctx
-    when (buffer == nullPtr) (fail (path ++ ": missing nft output"))
+    when (buffer == nullPtr) (fail (label ++ ": missing nft output"))
     if result == 0
       then copy buffer
       else do
         problem <- peekCString buffer
-        fail (path ++ ": " ++ take 1000 problem)
+        fail (label ++ ": " ++ take 1000 problem)
   where
     acquire = do
       ctx <- create 0
@@ -66,3 +70,8 @@ chain path (family, name, key) = list path json (unwords ["chain", family, name,
 
 table :: FilePath -> (String, String) -> IO String
 table path (family, name) = list path stateless (unwords ["table", family, name]) peekCString
+
+-- Run one command as nft -j does, in the caller's own namespace. Entering a
+-- namespace takes CAP_SYS_ADMIN, even for the current one.
+query :: String -> IO BS.ByteString
+query command = execute "nft" json command BS.packCString

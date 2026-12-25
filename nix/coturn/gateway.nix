@@ -1,7 +1,8 @@
 # A TURN and STUN gateway: coturn in a mesh workload, between the internet and
-# the mesh. Every change but certificates and the user database starts a new
-# coturn, a generation that takes new traffic while the ones that it replaces
-# keep their allocations until these end.
+# the mesh, or with idr.mesh.enable off in another private network namespace.
+# Every change but certificates and the user database starts a new coturn, a
+# generation that takes new traffic while the ones that it replaces keep their
+# allocations until these end.
 top: {
   config,
   lib,
@@ -15,6 +16,7 @@ top: {
   inherit (systemdPackage.stdenv.hostPlatform) system;
   pkgs = top.inputs.nixpkgs.legacyPackages.${system};
   mesh = config.idr.mesh;
+  inMesh = mesh.enable;
 
   # The service manager names the unit after the service's full name.
   directory = dirOf config.configData."coturn.json".path;
@@ -141,6 +143,7 @@ top: {
     }
   );
   privateRelay = cfg.relay == "private";
+  localRelay = cfg.relay == "local";
   privateListenerEntries = lib.optionals cfg.privateListeners listenerEntries;
   privateRelayEntries = lib.optionals privateRelay relayEntries;
   privateAllowed = map (network: let bounds = ip.bounds network; in "${bounds.first}-${bounds.last}") cfg.privatePeers;
@@ -183,6 +186,14 @@ top: {
         ++ lib.concatMap (net: map (entry: "${net.family} saddr ${nftSet net.addresses} ${entry.proto} sport ${nftPorts entry.port} jump relay_${net.family}") privateRelayEntries) privateFamilies)
       + lib.concatMapStrings (net: nftChain "relay_${net.family}" (map (peer: "${net.family} daddr ${peer} return") net.peers ++ ["drop"])) privateFamilies
     );
+  # A relay reaches the relays beside it, not the workload's other ports,
+  # which coturn's peer lists cannot tell apart.
+  localFirewall = nftChain "output" (["type filter hook output priority filter; policy accept;"]
+    ++ lib.concatMap (entry: [
+      "${entry.proto} sport ${nftPorts entry.port} fib daddr type local ${entry.proto} dport ${nftPorts entry.port} accept"
+      "${entry.proto} sport ${nftPorts entry.port} drop"
+    ])
+    relayEntries);
   slotWidth = 8;
   slotRange = {
     inherit (cfg.slotPorts) from;
@@ -280,12 +291,15 @@ top: {
 
   data = {
     inherit (cfg) slots drainLimit privateAddresses privateListeners;
+    mesh = inMesh;
     # The supervisor needs an address for relay-ip even when stun-only
-    # disables allocations. The mesh address needs no uplink.
+    # disables allocations. The workload's own address needs no uplink.
     relay =
-      if cfg.relay == null
+      if cfg.relay != null
+      then cfg.relay
+      else if inMesh
       then "mesh"
-      else cfg.relay;
+      else "local";
     inherit listeners;
     public = cfg.public.enable;
     slotPorts = cfg.slotPorts.from;
@@ -361,7 +375,7 @@ in {
     };
 
     relay = mkOption {
-      type = types.nullOr (types.enum ["internet" "mesh" "private"]);
+      type = types.nullOr (types.enum ["internet" "mesh" "private" "local"]);
       default = null;
       description = ''
         Relay mode, required unless `settings.stun-only` is true.
@@ -369,7 +383,9 @@ in {
         including for clients that allocate over the mesh. `"mesh"` relays to
         the services in `relayTo` from the gateway's mesh IPv6 address.
         `"private"` relays to the networks in `privatePeers` from the workload's
-        `privateAddresses`.
+        `privateAddresses`. `"local"` relays between the gateway's own
+        clients, from an IPv6 address that only the gateway reaches. With
+        `idr.mesh.enable = false`, use `"local"` or `"private"`.
       '';
     };
 
@@ -470,7 +486,7 @@ in {
             type = types.attrsOf (types.attrsOf secretType);
             default = {};
             example = lib.literalExpression ''{ "turn.example.com".alice = config.idr.secrets.turn-alice; }'';
-            description = "Long-term users by realm and name, each with a runtime secret reference to the password. They need `lt-cred-mech`, without `use-auth-secret`.";
+            description = "Long-term users by realm and name, each with a runtime secret reference to the password. A user whose password is empty has no access. They need `lt-cred-mech`, without `use-auth-secret`.";
           };
           realmOptions = mkOption {
             type = types.attrsOf (types.submodule {
@@ -571,6 +587,14 @@ in {
   config = {
     assertions = [
       {
+        assertion = inMesh || !lib.elem config.idr.network.namespace ["root" "physical"];
+        message = "A coturn gateway with idr.mesh.enable = false needs a private network namespace: set idr.network.join.";
+      }
+      {
+        assertion = inMesh || !lib.elem cfg.relay ["internet" "mesh"];
+        message = "idr.coturn.relay = \"${toString cfg.relay}\" needs idr.mesh.enable.";
+      }
+      {
         assertion = cfg.userdbPassword == null || (lib.isString (cfg.settings.psql-userdb or null) && !lib.hasInfix "://" cfg.settings.psql-userdb);
         message = "idr.coturn.userdbPassword needs settings.psql-userdb as keyword=value pairs.";
       }
@@ -619,7 +643,7 @@ in {
       }
       {
         assertion = stunOnly || cfg.relay != null;
-        message = ''Set idr.coturn.relay to "internet", "mesh" or "private" for TURN, or set idr.coturn.settings.stun-only = true for STUN alone.'';
+        message = ''Set idr.coturn.relay to "internet", "mesh", "private" or "local" for TURN, or set idr.coturn.settings.stun-only = true for STUN alone.'';
       }
       {
         assertion = cfg.relayTo == [] || cfg.relay == "mesh";
@@ -726,6 +750,11 @@ in {
         allowed-peer-ip = lib.mkDefault privateAllowed;
         denied-peer-ip = lib.mkDefault deniedAll;
       })
+      (lib.mkIf localRelay {
+        # The supervisor allows the address of the relays.
+        denied-peer-ip = lib.mkDefault deniedAll;
+        allocation-default-address-family = lib.mkDefault "ipv6";
+      })
       (lib.mkIf (privateRelay && !lib.any (addr: !(lib.hasInfix ":" addr)) cfg.privateAddresses) {
         allocation-default-address-family = lib.mkDefault "ipv6";
       })
@@ -737,14 +766,20 @@ in {
       outboundLocal = lib.filter (entry: entry.proto == "udp") privateListenerEntries ++ privateRelayEntries;
     };
 
-    idr.mesh = {
+    idr.mesh = lib.mkIf inMesh {
       # Every peer may use the gateway over the mesh, as a client.
       firewall.input = lib.concatMapStrings (entry: "meta l4proto ${entry.proto} ct original proto-dst ${toString entry.port} accept\n") listenerEntries;
       # Those that relays reach also send to the relay ports.
       peers = lib.genAttrs cfg.relayTo (_: {inbound = top.idr-lib.portRules relayEntries;});
     };
     idr.network = {
-      nftables.tables.coturn_private = lib.mkIf (cfg.privateAddresses != []) {content = privateFirewall;};
+      # The mesh runs the switch in its namespace itself.
+      units = lib.mkIf (!inMesh) ["switch"];
+      keepCapabilities.services.switch = lib.mkIf (!inMesh) ["CAP_NET_ADMIN"];
+      nftables.tables = {
+        coturn_private = lib.mkIf (cfg.privateAddresses != []) {content = privateFirewall;};
+        coturn_local = lib.mkIf (localRelay && relayEntries != []) {content = localFirewall;};
+      };
       links.physical.publish =
         # Report missing sources at public.enable before validating individual publications.
         lib.optionalAttrs (cfg.public.enable && hasPublicSources) (lib.mapAttrs (_: entry: entry // {inherit (cfg.public) sources;}) listenerRules)
@@ -857,26 +892,28 @@ in {
     idr.preset.units.${renewal}.enable = false;
     systemd.services.switch = {
       description = "coturn generation switch of the gateway ${unit}";
-      requires = ["idr-mesh-netns@${unit}.service"];
-      after = ["idr-mesh-netns@${unit}.service"];
+      requires = lib.mkIf inMesh ["idr-mesh-netns@${unit}.service"];
+      after = lib.mkIf inMesh ["idr-mesh-netns@${unit}.service"];
       partOf = ["${unit}.service"];
       # A deployment's reload of the gateway needs the running switch: it is
       # replaced after the reload.
       stopIfChanged = false;
-      serviceConfig = hardening.network {
-        ExecStart = "${supervisor} switch ${directory} /run/${runtimeDirectory}";
-        NetworkNamespacePath = "/run/idr-mesh-netns/${unit}/namespace";
-        RuntimeDirectory = "${runtimeDirectory}-switch";
-        RuntimeDirectoryMode = "0755";
-        # What it applied last, which it starts from again.
-        RuntimeDirectoryPreserve = "yes";
-        DynamicUser = false;
-        # The gateway reads the applied generation from this directory.
-        UMask = "0022";
-        CapabilityBoundingSet = ["CAP_NET_ADMIN" "CAP_DAC_READ_SEARCH"];
-        Restart = "always";
-        RestartSec = 2;
-      };
+      serviceConfig = hardening.network ({
+          ExecStart = "${supervisor} switch ${directory} /run/${runtimeDirectory}";
+          RuntimeDirectory = "${runtimeDirectory}-switch";
+          RuntimeDirectoryMode = "0755";
+          # What it applied last, which it starts from again.
+          RuntimeDirectoryPreserve = "yes";
+          DynamicUser = false;
+          # The gateway reads the applied generation from this directory.
+          UMask = "0022";
+          CapabilityBoundingSet = ["CAP_NET_ADMIN" "CAP_DAC_READ_SEARCH"];
+          Restart = "always";
+          RestartSec = 2;
+        }
+        // lib.optionalAttrs inMesh {
+          NetworkNamespacePath = "/run/idr-mesh-netns/${unit}/namespace";
+        });
     };
   };
 }

@@ -13,13 +13,16 @@ in {
   key = toString ./nixos-module.nix;
 
   imports =
-    [top.self.modules.nixos.network top.self.modules.nixos.systemd]
+    [top.self.modules.nixos.network top.self.modules.nixos.systemd top.self.modules.nixos.connectivity]
     ++ top.idr-lib.importApplyAll top [
       ./options.nix
       ./server.nix
       ./proxy.nix
       ./rbac.nix
+      ./authentication.nix
       ./persistence.nix
+      ./admission/machine.nix
+      ./etcd-proxy/machine.nix
     ];
 
   config = lib.mkIf cfg.enable {

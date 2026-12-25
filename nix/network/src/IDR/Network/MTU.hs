@@ -7,13 +7,15 @@
 module IDR.Network.MTU (Tracker, withTracker, reconcile, retire, Stats, stats, metrics) where
 
 import Control.Applicative ((<|>))
-import Control.Concurrent.Async (link, replicateConcurrently_, withAsync)
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.Async (async, link, replicateConcurrently_, withAsync)
 import Control.Concurrent.STM
-import Control.Monad (forM, forM_, forever, guard, unless, void, when)
-import Data.Aeson (FromJSON, ToJSON)
+import Control.Monad (forM, forM_, forever, guard, replicateM_, unless, void, when)
+import Data.Aeson (FromJSON (..), ToJSON, Value (..), defaultOptions, genericParseJSON, withObject)
+import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString qualified as B
-import Data.Either (isLeft)
-import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.Either (isLeft, partitionEithers)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.IP (IP (..), addr, makeAddrRange)
 import Data.List (partition)
 import Data.Map.Strict (Map)
@@ -27,6 +29,7 @@ import IDR.Common.Log (trySync)
 import IDR.Common.NetworkNamespace qualified as NS
 import IDR.Netlink qualified as NL
 import IDR.Network.Config hiding (addresses, identity)
+import IDR.Network.Connectivity (Published (..), Selection (..), Selections, rebase)
 import IDR.Network.Kernel (familyFlag, feed)
 import IDR.Network.Kernel qualified as K
 import IDR.Network.Netlink (DeviceInfo (..), Devices, inspect, protocolTag)
@@ -44,7 +47,9 @@ data Path = Path
   { namespaceID :: FileID,
     index :: Int,
     key :: B.ByteString,
+    -- Where the packets go, and the bytes added to them on the way.
     endpoint :: WG.Endpoint,
+    overhead :: Int,
     transport :: WG.Transport,
     source :: Maybe IP,
     upper :: Int
@@ -85,20 +90,29 @@ data Tracker = Tracker
   { samples :: TVar Samples,
     queue :: TQueue Batch,
     counts :: TVar Stats,
-    transportsByNamespace :: IORef (Map Name Routes)
+    transportsByNamespace :: IORef (Map Name Routes),
+    -- The published paths that each interface follows.
+    followed :: IORef (Map WireGuardMTU Selections)
   }
 
 data Stats = Stats
   { devices :: Int,
     lookups :: Int,
     changes :: Int,
+    switches :: Int,
     rounds :: Int,
     inconclusive :: Int,
     probeSeconds :: Double,
     answeredSeconds :: Double,
     pending :: Int
   }
-  deriving (Generic, FromJSON, ToJSON)
+  deriving (Generic, ToJSON)
+
+-- Prepare runs the new CLI before the daemon is restarted. An older
+-- daemon's report has no count of endpoint switches yet.
+instance FromJSON Stats where
+  parseJSON = withObject "WireGuard MTU statistics" $ \fields ->
+    genericParseJSON defaultOptions (Object (KM.union fields (KM.singleton "switches" (Number 0))))
 
 stats :: Tracker -> IO Stats
 stats tracker = readTVarIO tracker.counts
@@ -109,6 +123,7 @@ metrics errors s =
     [ counter "device_reads" "WireGuard device inventories read." s.devices,
       counter "route_lookups" "Transport route lookups requested." s.lookups,
       counter "route_changes" "Per-destination route changes applied." s.changes,
+      counter "endpoint_switches" "Peers moved to another stable address of their machine." s.switches,
       counter "probe_rounds" "Completed MTU probe rounds." s.rounds,
       counter "inconclusive" "Probe rounds without a usable response." s.inconclusive,
       counter "probe_seconds" "Time spent in completed probe rounds including queue time." s.probeSeconds,
@@ -128,7 +143,7 @@ probeWorkers = 8
 
 withTracker :: (Name -> IO ()) -> (Tracker -> IO a) -> IO a
 withTracker wake use = do
-  tracker <- Tracker <$> newTVarIO M.empty <*> newTQueueIO <*> newTVarIO (Stats 0 0 0 0 0 0 0 0) <*> newIORef M.empty
+  tracker <- Tracker <$> newTVarIO M.empty <*> newTQueueIO <*> newTVarIO (Stats 0 0 0 0 0 0 0 0 0) <*> newIORef M.empty <*> newIORef M.empty
   let run = do
         void (atomically (peekTQueue tracker.queue))
         replicateConcurrently_ probeWorkers (worker tracker wake)
@@ -294,6 +309,8 @@ data Snapshot = Snapshot
     fixedMTU :: Bool,
     previous :: Map IP Override,
     peers :: Map IP WG.Peer,
+    -- Peers whose endpoint is not the selected address of their machine.
+    moves :: Map B.ByteString (WG.Peer, IP),
     bases :: Map IP NL.Route,
     covered :: Bool
   }
@@ -303,24 +320,79 @@ type Observe = forall a. String -> IO a -> IO (Maybe a)
 resource :: WireGuardMTU -> String
 resource t = t.namespace.label ++ "/" ++ t.interface.device ++ "/mtu"
 
-snapshot :: Observe -> Namespace -> Devices -> [WireGuardMTU] -> IO [Snapshot]
-snapshot observe ns devices targets = do
-  let interfaces = [(t, d) | t <- targets, Just d <- [M.lookup t.interface devices], d.kind == "wireguard", d.up]
+-- What an interface needs. Without a snapshot there is nothing to do: the
+-- interface is absent or a new selection affects none of its peers.
+-- Also counts the interfaces read.
+snapshot :: Observe -> Maybe Published -> Namespace -> Devices -> [(WireGuardMTU, WG.Peer -> Bool)] -> IO (Int, [(WireGuardMTU, Maybe Snapshot)])
+snapshot observe published ns devices targets = do
+  let interface (t, affected) = case M.lookup t.interface devices of
+        Just d | d.kind == "wireguard", d.up || not (M.null retiring && null prefixes) -> Right (t, affected, d)
+        _ -> Left (t, Nothing)
+      (absent, interfaces) = partitionEithers (map interface targets)
   if null interfaces
-    then pure []
+    then pure (0, absent)
     else NL.inNamespace ns.path $ do
       inode <- fileID <$> getFileStatus "/proc/thread-self/ns/net"
-      (routes, limits) <- readRoutes
-      fmap catMaybes . forM interfaces $ \(t, d) -> observe (resource t) $ do
+      found <- fmap catMaybes . forM interfaces $ \(t, affected, d) -> observe (resource t) $ do
         -- Peer updates can interrupt a multipart dump. Retry once on a fresh socket.
         let fetch = WG.readPeers t.interface.device
         peers <- catchIOError fetch (const fetch)
-        let base = baseRoute d.index routes
-            fixed = keepDeviceMTU limits d t
-            addresses = M.fromList [(ip, p) | p <- peers, ip <- p.destinations]
-            bases = M.mapMaybeWithKey (\ip _ -> base ip) addresses
-            covered = all (.hostsOnly) peers && M.size bases == M.size addresses
-        pure (Snapshot t inode d fixed (M.fromList (mapMaybe (owned d.index) routes)) addresses bases covered)
+        pure (t, d, if not d.up || any affected peers then Just peers else Nothing)
+      -- A new selection often leaves every peer here alone.
+      (routes, limits) <- if any (\(_, d, peers) -> d.up && isJust peers) found then readRoutes else pure ([], M.empty)
+      pure (length found, absent ++ [build entry inode routes limits | entry <- found])
+  where
+    retiring = maybe M.empty (.retiring) published
+    prefixes = maybe [] (.prefixes) published
+    active = maybe M.empty (.selections) published
+    -- Use the new address for path and MTU lookups before moving the
+    -- endpoint. The selected path may itself be IPv4 or use a relay.
+    current p
+      | null prefixes = p
+      | otherwise = p {WG.endpoint = fmap (\e -> e {WG.remote = rebase prefixes e.remote}) p.endpoint}
+    build (t, d, found) inode routes limits = (t,) $ do
+      peers <- found
+      let base = baseRoute d.index routes
+          fixed = keepDeviceMTU limits d t
+          addresses = M.fromList [(ip, shifted) | p <- peers, let shifted = current p, ip <- p.destinations]
+          bases = M.mapMaybeWithKey (\ip _ -> base ip) addresses
+          covered = all (.hostsOnly) peers && M.size bases == M.size addresses
+          destination old =
+            let ip = rebase prefixes old
+                paths = if d.up || ip /= old then active else retiring
+             in maybe ip (.selected) (M.lookup ip paths)
+          moves = M.fromList [(p.key, (p, ip)) | p <- peers, Just e <- [p.endpoint], let ip = destination e.remote, ip /= e.remote]
+      if d.up
+        then pure (Snapshot t inode d fixed (M.fromList (mapMaybe (owned d.index) routes)) addresses moves bases covered)
+        -- A down interface retains endpoints. Release retiring aliases
+        -- before acknowledgement, without managing its MTU or routes.
+        else Snapshot t inode d True M.empty M.empty moves M.empty False <$ guard (not (M.null moves))
+
+-- Peers that stay at their stable address while the path behind it becomes a
+-- direct one, or leads to another physical address. A firewall on that path
+-- can wait for a packet from its own side, which a quiet peer would not send.
+openings :: Selections -> Selections -> Snapshot -> Map B.ByteString (WG.Peer, IP)
+openings old new local =
+  M.fromList
+    [ (p.key, (p, e.remote))
+    | p <- M.elems local.peers,
+      Just e <- [p.endpoint],
+      Just before <- [M.lookup e.remote old],
+      Just now <- [M.lookup e.remote new],
+      now.selected == e.remote,
+      isNothing now.port,
+      (now.physical, now.port) /= (before.physical, before.port)
+    ]
+
+-- The two ends change their paths at different times, and the publisher can
+-- still be preparing the kernel for this one. Repeat the first packet a few
+-- times, to the peers that are still at the same address.
+sendAgain :: FilePath -> String -> Map B.ByteString IP -> IO ()
+sendAgain path device peers = void . async . trySync . replicateM_ 3 $ do
+  threadDelay 3000000
+  NL.inNamespace path $ do
+    current <- WG.readPeers device
+    WG.switchEndpoints device [(p, e.remote) | p <- current, Just e <- [p.endpoint], M.lookup p.key peers == Just e.remote]
 
 type Routes = Map WG.Endpoint WG.Transport
 
@@ -332,14 +404,45 @@ transports ns devices endpoints = NL.inNamespace ns.path $ NL.withRouteLookups $
     found <- trySync (WG.lookupTransport request byIndex e)
     pure ((e,) <$> either (const Nothing) id found)
 
-pathFor :: Snapshot -> Routes -> IP -> WG.Peer -> NL.Route -> Maybe Path
-pathFor local routes dst peer base = do
-  endpoint <- peer.endpoint
-  transport <- M.lookup endpoint routes
-  let overhead = if family endpoint.remote == V4 then 60 else 80
+selection :: Selections -> WG.Peer -> Maybe Selection
+selection selections peer = peer.endpoint >>= \e -> M.lookup e.remote selections
+
+-- The addresses and ports that the packets have on the uplink. A shared path
+-- sends them from a socket of its own.
+wire :: Selections -> WG.Endpoint -> WG.Endpoint
+wire selections e = case M.lookup e.remote selections of
+  Nothing -> e
+  Just s
+    | s.overhead > 0 -> direct {WG.localPort = 0, WG.mark = 0}
+    | otherwise -> direct
+    where
+      direct = e {WG.remote = s.physical, WG.scope = 0, WG.port = fromMaybe e.port s.port}
+
+-- The largest packet inside the tunnel for a packet of this size outside.
+innerMTU :: IP -> Family -> Int -> Int -> Int
+innerMTU dst outerFamily extra outer = fromInteger (Proof.tunnelMTU (toInteger (headers + extra)) (toInteger (Probe.minimumMTU dst)) (toInteger outer))
+  where
+    headers = if outerFamily == V4 then 60 else 80
+
+-- Without evidence from the uplink, take the usual size to fit a direct path
+-- and only make room for the headers that a shared path adds.
+framed :: WireGuardMTU -> IP -> Int -> Selection -> Maybe Int
+framed target dst usual s = do
+  guard (s.overhead > 0)
+  let limit = innerMTU dst (family s.physical) s.overhead (min target.maxPathMTU s.maxPathMTU)
+  pure (min usual (max (Probe.minimumMTU dst) (min limit (usual - s.overhead))))
+
+pathFor :: Snapshot -> Selections -> Routes -> IP -> WG.Peer -> NL.Route -> Maybe Path
+pathFor local selections routes dst peer base = do
+  endpoint <- wire selections <$> peer.endpoint
+  route <- M.lookup endpoint routes
+  let published = selection selections peer
+      extra = maybe 0 (.overhead) published
+      -- A published limit grows and shrinks like that of the uplink.
+      transport = route {WG.mtu = maybe route.mtu (min route.mtu . (.maxPathMTU)) published}
       outer = min local.target.maxPathMTU transport.mtu
       minimumSize = Probe.minimumMTU dst
-      available = fromInteger (Proof.tunnelMTU overhead (toInteger minimumSize) (toInteger outer))
+      available = innerMTU dst (family endpoint.remote) extra outer
       -- A router can fragment outer IPv4 silently. A successful echo
       -- through that router is no evidence for raising the usual MTU.
       routedV4 = family endpoint.remote == V4 && not transport.onLink
@@ -350,7 +453,7 @@ pathFor local routes dst peer base = do
       deviceBound = if local.fixedMTU then min bound local.device.mtu else bound
       upper = maybe deviceBound (min deviceBound) base.mtu
   guard (upper >= minimumSize)
-  pure (Path local.namespaceID local.device.index peer.key endpoint transport base.preferredSource upper)
+  pure (Path local.namespaceID local.device.index peer.key endpoint extra transport base.preferredSource upper)
 
 -- Carry learned limits across a device recreation, rebind or route flap.
 -- An old *kernel* ceiling must not pin a path after the uplink grows.
@@ -359,7 +462,7 @@ seed path fallback received old previous = case old of
   Just s | path == s.path -> s
   Just s
     | path.key == s.path.key,
-      isJust s.cap || (path.endpoint == s.path.endpoint && path.transport == s.path.transport && path.source == s.path.source) ->
+      isJust s.cap || (path.endpoint == s.path.endpoint && path.overhead == s.path.overhead && path.transport == s.path.transport && path.source == s.path.source) ->
         fresh (s.cap <|> belowCeiling s.path.upper)
   Nothing | Just route <- previous -> fresh (belowCeiling route.mtu)
   _ -> fresh (belowCeiling fallback)
@@ -382,13 +485,13 @@ seed path fallback received old previous = case old of
                         else updated
             _ -> initial
 
-plan :: Tracker -> Double -> Namespace -> Snapshot -> Routes -> STM (Int, Map IP Override)
-plan tracker now ns local routes = do
+plan :: Tracker -> Double -> Namespace -> Snapshot -> Selections -> Routes -> STM (Int, Map IP Override)
+plan tracker now ns local selections routes = do
   table <- readTVar tracker.samples
   pending <- newTVar M.empty
   let target = local.target
       prior = M.findWithDefault M.empty target table
-      paths = M.mapMaybeWithKey (\dst base -> pathFor local routes dst (local.peers M.! dst) base) local.bases
+      paths = M.mapMaybeWithKey (\dst base -> pathFor local selections routes dst (local.peers M.! dst) base) local.bases
       fallback = fromMaybe local.device.mtu target.fallbackMTU
       -- IP_PMTUDISC_PROBE can bypass a route MTU, but the kernel still
       -- checks the device MTU. Reserve enough room for the largest peer.
@@ -403,7 +506,9 @@ plan tracker now ns local routes = do
           -- An unavailable uplink says nothing about the usable size.
           (Just base, Nothing) -> do
             let safe = if linkMTU > fallback && base.mtu == Nothing then Just (Override base.preferredSource fallback) else Nothing
-            pure (seen, previous <|> safe)
+                usual = fromMaybe fallback base.mtu
+                room size = Override base.preferredSource (maybe size (min size . (.mtu)) previous)
+            pure (seen, (room <$> (selection selections peer >>= framed target dst usual)) <|> previous <|> safe)
           (Just base, Just path) -> do
             let initial = seed path fallback peer.received seen previous
                 size = effectiveMTU initial
@@ -433,6 +538,33 @@ plan tracker now ns local routes = do
   writeTVar tracker.samples (M.insert target (M.mapMaybe fst planned) table)
   pure (linkMTU, M.mapMaybe snd planned)
 
+-- The device keeps its usual MTU, and only routes that lead over a shared
+-- path get a smaller one.
+framing :: Snapshot -> Selections -> (Int, Map IP Override)
+framing local selections = (linkMTU, M.mapMaybeWithKey limit local.bases)
+  where
+    -- Per-peer adjustment can have raised it before it was disabled.
+    linkMTU
+      | local.fixedMTU = local.device.mtu
+      | otherwise = maybe local.device.mtu (min local.device.mtu) local.target.fallbackMTU
+    limit dst base = do
+      let usual = fromMaybe linkMTU base.mtu
+      size <- selection selections (local.peers M.! dst) >>= framed local.target dst usual
+      guard (size < usual)
+      pure (Override base.preferredSource size)
+
+-- The routes to moving peers that must shrink before the move. What grows
+-- waits until after it, since the previous path may not carry more.
+beforeMove :: Snapshot -> Int -> Map IP Override -> Map IP Override
+beforeMove local linkMTU wanted = M.union (M.mapMaybeWithKey shrink local.bases) local.previous
+  where
+    size device dst base = maybe (fromMaybe device base.mtu) (.mtu) . M.lookup dst
+    shrink dst base = do
+      guard (M.member (local.peers M.! dst).key local.moves)
+      let next = size linkMTU dst base wanted
+      guard (next < size local.device.mtu dst base local.previous)
+      pure (Override base.preferredSource next)
+
 apply :: Namespace -> DeviceInfo -> Int -> Map IP Override -> Map IP Override -> IO Int
 apply ns device linkMTU previous wanted = do
   let adjust = ["link", "set", "dev", device.nic.device, "mtu", show linkMTU]
@@ -461,15 +593,33 @@ apply ns device linkMTU previous wanted = do
     unless (null commands) $ void (feed ns ["ip", familyFlag af, "-batch", "-"] (unlines commands))
     pure (length remove + length change)
 
-reconcile :: Tracker -> Observe -> Config -> (Name -> Bool) -> Map Name Devices -> IO ()
-reconcile tracker observe cfg touched available = do
-  let managed = S.fromList cfg.wireguardMTU
-      targets = [t | t <- cfg.wireguardMTU, touched t.namespace || touched t.transportNamespace]
-      groups = M.fromListWith (++) [(t.namespace, [t]) | t <- targets]
+-- Whether every interface follows the current selections. Without any, leave
+-- interfaces alone that only follow them.
+reconcile :: Tracker -> Observe -> Config -> Maybe Published -> (Name -> Bool) -> Map Name Devices -> IO Bool
+reconcile tracker observe cfg published touched available = do
+  before <- readIORef tracker.followed
+  let selections = maybe M.empty (.selections) published
+      prefixes = maybe [] (.prefixes) published
+      managed = S.fromList [t | t <- cfg.wireguardMTU, t.adaptive || isJust published]
+      known = M.restrictKeys before managed
+      targets =
+        [ (t, affected)
+        | t <- S.toList managed,
+          let old = M.lookup t known
+              changed = maybe M.empty (`difference` selections) old,
+          let inventory = isNothing old || touched t.namespace || (t.adaptive && touched t.transportNamespace)
+              moved ip = M.member ip changed || (not (null prefixes) && rebase prefixes ip /= ip)
+              affected peer = inventory || maybe False (moved . (.remote)) peer.endpoint,
+          inventory || not (M.null changed && null prefixes)
+        ]
+      groups = M.fromListWith (++) [(t.namespace, [entry]) | entry@(t, _) <- targets]
       space name = cfg.namespaces M.! name
       perNamespace names f = fmap (M.fromList . catMaybes) . pooledForConcurrentlyN 8 names $ \name ->
         observe (name.label ++ "/mtu") ((name,) <$> f name)
-  atomically (modifyTVar' tracker.samples (\m -> M.restrictKeys m managed))
+  -- An interface that fails below does not follow the selections, and the
+  -- next pass takes it up again.
+  writeIORef tracker.followed (M.withoutKeys known (S.fromList (map fst targets)))
+  atomically (modifyTVar' tracker.samples (\m -> M.restrictKeys m (S.filter (.adaptive) managed)))
   when (null cfg.wireguardMTU) (writeIORef tracker.transportsByNamespace M.empty)
   unless (null targets) $ do
     -- A workload route edit need not query every endpoint on an untouched
@@ -482,32 +632,57 @@ reconcile tracker observe cfg touched available = do
               present <- NS.available (NS.Pin (space name).path "")
               if present then inspect (space name) else pure M.empty
           action name devices
+        follow target = modifyIORef' tracker.followed (M.insert target selections)
     localGroups <- withDevices (M.keys groups) $ \name devices ->
-      snapshot observe (space name) devices (groups M.! name)
-    let locals = concat (M.elems localGroups)
+      snapshot observe published (space name) devices (groups M.! name)
+    let results = concatMap snd (M.elems localGroups)
+        locals = mapMaybe snd results
         endpoints =
           M.fromListWith
             S.union
-            [ (name, S.singleton e)
+            [ (name, S.singleton outer)
             | local <- locals,
+              local.target.adaptive,
               let name = local.target.transportNamespace
-                  known = M.findWithDefault M.empty name previous,
+                  cached = M.findWithDefault M.empty name previous,
               peer <- M.elems local.peers,
               Just e <- [peer.endpoint],
-              M.notMember e known
+              let outer = wire selections e,
+              M.notMember outer cached
             ]
+    forM_ results $ \(target, local) -> when (isNothing local) (follow target)
     found <- withDevices (M.keys endpoints) $ \name devices ->
       transports (space name) devices (endpoints M.! name)
     let paths = M.unionWith M.union previous found
     writeIORef tracker.transportsByNamespace $! paths
-    atomically $ modifyTVar' tracker.counts (\s -> s {devices = s.devices + length locals, lookups = s.lookups + sum (map S.size (M.elems endpoints))})
-    forM_ locals $ \local -> void . observe (resource local.target) $ do
-      let ns = space local.target.namespace
-          routes = M.findWithDefault M.empty local.target.transportNamespace paths
-      now <- getMonotonicTime
-      (linkMTU, wanted) <- atomically (plan tracker now ns local routes)
-      changed <- apply ns local.device linkMTU local.previous wanted
-      when (changed > 0) $ atomically $ modifyTVar' tracker.counts (\s -> s {changes = s.changes + changed})
+    atomically $ modifyTVar' tracker.counts (\s -> s {devices = s.devices + sum (map fst (M.elems localGroups)), lookups = s.lookups + sum (map S.size (M.elems endpoints))})
+    forM_ locals $ \local -> do
+      done <- observe (resource local.target) $ do
+        let ns = space local.target.namespace
+            routes = M.findWithDefault M.empty local.target.transportNamespace paths
+            count amount add = when (amount > 0) $ atomically $ modifyTVar' tracker.counts (add amount)
+            adjust linkMTU old new = apply ns local.device linkMTU old new >>= \n -> count n (\k s -> s {changes = s.changes + k})
+        now <- getMonotonicTime
+        (linkMTU, wanted) <- if local.device.up && local.target.adaptive then atomically (plan tracker now ns local selections routes) else pure (framing local selections)
+        let interim = if M.null local.moves then local.previous else beforeMove local linkMTU wanted
+        adjust local.device.mtu local.previous interim
+        let sending = M.union local.moves (openings (M.findWithDefault M.empty local.target known) selections local)
+        unless (M.null sending) $ do
+          NL.inNamespace ns.path (WG.switchEndpoints local.target.interface.device (M.elems sending))
+          count (M.size local.moves) (\k s -> s {switches = s.switches + k})
+          when local.device.up (sendAgain ns.path local.target.interface.device (M.map snd sending))
+        adjust linkMTU interim wanted
+      when (isJust done) (follow local.target)
+      -- Only a host route can carry a limit of its own. Traffic to a range
+      -- still flows, so do not hold up the acknowledgement.
+      let ranges = S.size (S.fromList [p.key | p <- M.elems local.peers, not p.hostsOnly, Just s <- [selection selections p], s.overhead > 0])
+      void . observe (resource local.target ++ "/ranges") $
+        when (ranges > 0) (fail (show ranges ++ " peers on shared paths have allowed IPs other than /32 and /128, so their packets can be too large"))
+  after <- readIORef tracker.followed
+  pure (all (`M.member` after) managed)
+  where
+    -- What differs in either direction, by address.
+    difference = M.mergeWithKey (\_ a b -> if a == b then Nothing else Just ()) void void
 
 retire :: Observe -> Maybe Config -> Config -> IO Bool
 retire observe current old = do
@@ -528,5 +703,5 @@ retire observe current old = do
         forM_ (M.lookup target.interface devices) $ \d -> when (d.kind == "wireguard") $ do
           (routes, limits) <- NL.inNamespace ns.path readRoutes
           let previous = M.fromList (mapMaybe (owned d.index) routes)
-              mtu = if keepDeviceMTU limits d target then d.mtu else fromMaybe d.mtu target.fallbackMTU
+              mtu = if not target.adaptive || keepDeviceMTU limits d target then d.mtu else fromMaybe d.mtu target.fallbackMTU
           void (apply ns d mtu previous M.empty)

@@ -1,4 +1,5 @@
 use idr-common.nu [save-atomic]
+use idr-sops-write-lan-keys.nu [lan-discovery-key]
 use idr-target.nu [resolve-target]
 
 def checked [message: string] {
@@ -86,7 +87,7 @@ def main [node: string, --force] {
   let root = $env.PRJ_ROOT | path expand
   cd $root
   let disk_field = if $target.diskKey == null { null } else { $target.diskKey.key }
-  let managed_files = [{path: $target.sourceSopsFile, fields: [ssh_host_ed25519_key initrd_ssh_host_ed25519_key root_password]}]
+  let managed_files = [{path: $target.sourceSopsFile, fields: [ssh_host_ed25519_key initrd_ssh_host_ed25519_key root_password lan_discovery_ed25519_key]}]
     | append (if $disk_field == null { [] } else { [{path: $target.sourceDiskKeyFile, fields: [$disk_field]}] })
     | group-by path | transpose path files
     | each {|file|
@@ -143,6 +144,9 @@ def main [node: string, --force] {
       let password = random chars --length 64
       let hash = $password | mkpasswd --stdin | complete | checked "Could not hash the root password" | str trim
       $changes = $changes | merge {root_password: $password, root_password_hash_unencrypted: $hash}
+    }
+    if "lan_discovery_ed25519_key" in $file.fields {
+      $changes = $changes | merge (lan-discovery-key)
     }
     if $disk_field in $file.fields {
       let disk_key = random chars --length 64

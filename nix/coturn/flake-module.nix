@@ -14,6 +14,10 @@ top: {lib, ...}: {
       - nix/coturn/coturn-allowed-peer-scope.patch: allowed-peer-ip admits
         peers in link-local and unique-local scopes, which coturn 4.16
         refuses whatever the lists say.
+
+      When turnutils_uclient counts every ChannelData frame in a single
+      TLS read, replace the frame count in nix/connectivity/server/checks/server.nix
+      with the same lossless check as for UDP and DTLS.
     '';
     lastReviewedAt = 1796083200; # 2026-12-01 UTC
     reviewIntervalSec = 365 * 24 * 60 * 60;

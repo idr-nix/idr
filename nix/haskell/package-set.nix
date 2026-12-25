@@ -14,6 +14,10 @@ haskellPackages.extend (final: previous: {
   idr-agda-setup = final.callPackage ./idr-agda-setup {};
   idr-common = final.callPackage ./idr-common {};
   idr-netlink = final.callPackage ./idr-netlink {inherit nftables;};
+  idr-datagram = final.callPackage ../connectivity/datagram {};
+  idr-rendezvous = final.callPackage ../connectivity/nats {};
+  idr-turn = final.callPackage ../connectivity/turn {};
+  idr-underlay = final.callPackage (import ../connectivity/library.nix ../connectivity/physical) {};
   idr-sip-common = final.callPackage ../sip/common {};
   idr-envoy-sds-api = final.callPackage ../envoy/sds-api {inherit protobuf;};
 })

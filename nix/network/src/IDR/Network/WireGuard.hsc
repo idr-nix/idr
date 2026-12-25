@@ -7,6 +7,7 @@ module IDR.Network.WireGuard
     Transport (..),
     Peer (..),
     readPeers,
+    switchEndpoints,
     lookupTransport,
   ) where
 
@@ -18,6 +19,7 @@ import Control.Applicative ((<|>))
 import Control.Monad (unless, when)
 import Data.Binary.Get
 import Data.Binary.Put
+import Data.Bits ((.|.))
 import Data.ByteString qualified as B
 import Data.ByteString.Builder.Extra qualified as Builder
 import Data.ByteString.Lazy qualified as L
@@ -46,7 +48,8 @@ data Peer = Peer
     destinations :: [IP],
     hostsOnly :: Bool,
     received :: Word64,
-    sent :: Word64
+    sent :: Word64,
+    keepalive :: Word16
   } deriving (Eq)
 
 data Transport = Transport
@@ -85,9 +88,10 @@ parsePeer bytes = do
   endpoint <- NL.readAttr parseEndpoint #{const WGPEER_A_ENDPOINT} attrs
   received <- fromMaybe 0 <$> NL.readAttr getWord64host #{const WGPEER_A_RX_BYTES} attrs
   sent <- fromMaybe 0 <$> NL.readAttr getWord64host #{const WGPEER_A_TX_BYTES} attrs
+  keepalive <- fromMaybe 0 <$> NL.readAttr getWord16host #{const WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL} attrs
   ranges <- fromMaybe [] <$> NL.readAttr NL.attributeList #{const WGPEER_A_ALLOWEDIPS} attrs
   addresses <- catMaybes <$> mapM (allowed . snd) ranges
-  pure (Peer (B.copy key) endpoint addresses (length addresses == length ranges) received sent)
+  pure (Peer (B.copy key) endpoint addresses (length addresses == length ranges) received sent keepalive)
  where
   allowed item = do
     attrs <- NL.decode NL.attributes item
@@ -111,6 +115,42 @@ parsePeer bytes = do
         scope <- fromIntegral <$> getWord32host
         pure (Endpoint host scope port 0 0)
       _ -> fail "Unknown WireGuard endpoint family"
+
+-- Move existing peers to other endpoints. The remote end learns of the move
+-- from authenticated traffic, which a quiet peer would not send. Turning the
+-- keepalive interval on makes the kernel send a keepalive, or a handshake
+-- without a session, at once. Naming the peer twice in a request does this
+-- and keeps its interval, without a state in between that others can see.
+switchEndpoints :: String -> [(Peer, IP)] -> IO ()
+switchEndpoints name = NL.updateWireGuard name . map request . batches
+ where
+  -- The list of peers is an attribute, limited to 64 KiB.
+  batches [] = []
+  batches peers = let (now, later) = splitAt 256 peers in now : batches later
+  request peers = nested #{const WGDEVICE_A_PEERS} (mapM_ peer peers)
+  peer (p, remote) = do
+    let port = maybe 0 (.port) p.endpoint
+        (before, after) = if p.keepalive == 0 then (25, 0) else (0, p.keepalive)
+    entry p before (attr #{const WGPEER_A_ENDPOINT} (socketAddress remote port))
+    entry p after (pure ())
+  entry p interval more = nested 0 $ do
+    attr #{const WGPEER_A_PUBLIC_KEY} (putByteString p.key)
+    attr #{const WGPEER_A_FLAGS} (putWord32host #{const WGPEER_F_UPDATE_ONLY})
+    () <- more
+    attr #{const WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL} (putWord16host interval)
+  nested kind = attr (kind .|. #{const NLA_F_NESTED})
+  socketAddress remote port = case remote of
+    IPv4 ip -> do
+      putWord16host #{const AF_INET}
+      putWord16be port
+      mapM_ (putWord8 . fromIntegral) (fromIPv4 ip)
+      putWord64host 0
+    IPv6 ip -> do
+      putWord16host #{const AF_INET6}
+      putWord16be port
+      putWord32host 0
+      mapM_ (putWord8 . fromIntegral) (fromIPv6b ip)
+      putWord32host 0
 
 -- These route requests and their nested attributes fit in a small
 -- builder buffer. The builder can still grow for a larger request.

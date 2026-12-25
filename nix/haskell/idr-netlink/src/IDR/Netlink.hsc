@@ -24,6 +24,7 @@ module IDR.Netlink (
   linkRows,
   linkRowsWithFlags,
   wireGuardDevice,
+  updateWireGuard,
   Route (..),
   routes,
   routeTable,
@@ -42,7 +43,7 @@ module IDR.Netlink (
 
 import Control.Concurrent.Async (wait, withAsyncBound)
 import Control.Exception (bracket, bracketOnError)
-import Control.Monad (unless, when)
+import Control.Monad (forM_, unless, void, when)
 import Data.Binary.Get
 import Data.Binary.Put
 import Data.Bits (testBit, (.&.), (.|.))
@@ -105,7 +106,7 @@ dump :: Socket -> Word16 -> Word16 -> Word8 -> Get a -> IO [a]
 dump s request reply af = exchange s request reply True (BS.pack [af, 0, 0, 0])
 
 exchange :: Socket -> Word16 -> Word16 -> Bool -> BS.ByteString -> Get a -> IO [a]
-exchange s = exchangeWith s (recvFrom s datagramSize)
+exchange s request reply multipart = exchangeWith s (recvFrom s datagramSize) request reply (if multipart then #{const NLM_F_DUMP} else 0)
 
 datagramSize :: Int
 datagramSize = 65536
@@ -120,14 +121,14 @@ withRouteLookups use = withRoute $ \s -> do
   let receive = withForeignPtr buffer $ \ptr -> do
         (n, sender) <- recvBufFrom s ptr datagramSize
         (,sender) <$> BS.packCStringLen (ptr, n)
-  use (exchangeWith s receive #{const RTM_GETROUTE} #{const RTM_NEWROUTE} False)
+  use (exchangeWith s receive #{const RTM_GETROUTE} #{const RTM_NEWROUTE} 0)
 
-exchangeWith :: Socket -> IO (BS.ByteString, Endpoint) -> Word16 -> Word16 -> Bool -> BS.ByteString -> Get a -> IO [a]
-exchangeWith s readDatagram request reply multipart payload parse = do
+exchangeWith :: Socket -> IO (BS.ByteString, Endpoint) -> Word16 -> Word16 -> Word16 -> BS.ByteString -> Get a -> IO [a]
+exchangeWith s readDatagram request reply mode payload parse = do
   let packet = BL.toStrict . runPut $ do
         putWord32host (fromIntegral (16 + BS.length payload))
         putWord16host request
-        putWord16host (#{const NLM_F_REQUEST} .|. if multipart then #{const NLM_F_DUMP} else 0)
+        putWord16host (#{const NLM_F_REQUEST} .|. mode)
         putWord32host 1
         putWord32host 0
         putByteString payload
@@ -135,6 +136,7 @@ exchangeWith s readDatagram request reply multipart payload parse = do
   unless (sent == BS.length packet) (fail "Short netlink request")
   timeout 5000000 (receive []) >>= maybe (fail "Timed out reading netlink dump") pure
  where
+  multipart = mode == #{const NLM_F_DUMP}
   receive chunks = do
     (bytes, Endpoint sender groups) <- readDatagram
     unless
@@ -215,6 +217,7 @@ data AddressInfo = AddressInfo
     global :: Bool,
     tentative :: Bool,
     dadFailed :: Bool,
+    deprecated :: Bool,
     protocol :: Maybe Word8
   }
 
@@ -244,6 +247,7 @@ addresses s = catMaybes <$> dump s #{const RTM_GETADDR} #{const RTM_NEWADDR} 0 e
                 (scope == #{const RT_SCOPE_UNIVERSE})
                 (ext .&. #{const IFA_F_TENTATIVE} /= 0)
                 (ext .&. #{const IFA_F_DADFAILED} /= 0)
+                (ext .&. #{const IFA_F_DEPRECATED} /= 0)
                 proto
           )
             <$> ip
@@ -266,7 +270,10 @@ linkRowsWithFlags s parse = dump s #{const RTM_GETLINK} #{const RTM_NEWLINK} 0 $
   attributes >>= parse index flags
 
 genericRequest :: Word8 -> Word8 -> Word16 -> String -> BS.ByteString
-genericRequest cmd version key name = BL.toStrict . runPut $ do
+genericRequest cmd version key name = BL.toStrict . runPut $ genericName cmd version key name
+
+genericName :: Word8 -> Word8 -> Word16 -> String -> Put
+genericName cmd version key name = do
   putWord8 cmd
   putWord8 version
   putWord16host 0
@@ -280,13 +287,32 @@ genericRequest cmd version key name = BL.toStrict . runPut $ do
 -- reader decode just the public fields it needs before leaving the namespace.
 wireGuardDevice :: String -> Get a -> IO [a]
 wireGuardDevice interface parse =
+  withWireGuard $ \s family -> do
+    let device = genericRequest #{const WG_CMD_GET_DEVICE} #{const WG_GENL_VERSION} #{const WGDEVICE_A_IFNAME} interface
+    exchange s family family True device (skip 4 >> parse)
+
+withWireGuard :: (Socket -> Word16 -> IO a) -> IO a
+withWireGuard use =
   bracket (subscribe #{const NETLINK_GENERIC} 0) close $ \s -> do
     let lookupFamily = genericRequest #{const CTRL_CMD_GETFAMILY} 1 #{const CTRL_ATTR_FAMILY_NAME} #{const_str WG_GENL_NAME}
     [Just family] <-
       exchange s #{const GENL_ID_CTRL} #{const GENL_ID_CTRL} False lookupFamily $
         skip 4 >> attributes >>= readAttr getWord16host #{const CTRL_ATTR_FAMILY_ID}
-    let device = genericRequest #{const WG_CMD_GET_DEVICE} #{const WG_GENL_VERSION} #{const WGDEVICE_A_IFNAME} interface
-    exchange s family family True device (skip 4 >> parse)
+    use s family
+
+-- Each payload holds the attributes that follow the interface name in one
+-- request. The kernel applies a request under the device's lock and
+-- acknowledges it once every peer in it has changed.
+updateWireGuard :: String -> [Put] -> IO ()
+updateWireGuard interface payloads =
+  withWireGuard $ \s family -> forM_ payloads $ \payload -> do
+    let request = BL.toStrict . runPut $ do
+          genericName #{const WG_CMD_SET_DEVICE} #{const WG_GENL_VERSION} #{const WGDEVICE_A_IFNAME} interface
+          payload
+    exchangeWith s (recvFrom s datagramSize) family #{const NLMSG_ERROR} #{const NLM_F_ACK} request $ do
+      status <- getInt32host
+      unless (status == 0) (fail ("WireGuard update failed: " ++ show status))
+      void getRemainingLazyByteString
 
 data Route = Route
   { table :: Int,

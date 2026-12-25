@@ -19,7 +19,7 @@ top: {
         "--prefix"
         "PATH"
         ":"
-        (lib.makeBinPath [pkgs.coreutils pkgs.gitMinimal pkgs.nix pkgs.sops pkgs.openssh pkgs.ssh-to-age pkgs.mkpasswd idr-generate-ssh-key])
+        (lib.makeBinPath [pkgs.coreutils pkgs.gitMinimal pkgs.nix pkgs.sops pkgs.openssh pkgs.openssl pkgs.ssh-to-age pkgs.mkpasswd idr-generate-ssh-key])
       ];
     } ''
       source ${scripts}/idr-rotate-keys.nu

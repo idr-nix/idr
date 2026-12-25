@@ -1,0 +1,81 @@
+cabal-version:      3.0
+name:               idr-connectivity
+version:            0.1.0.0
+build-type:         Custom
+license:            MIT
+synopsis:           Resolve and maintain machine UDP paths
+extra-source-files: src/Choice.agda
+
+custom-setup
+  setup-depends:
+    , base
+    , idr-agda-setup
+
+executable idr-connectivity
+  default-language:   GHC2021
+  default-extensions:
+    DuplicateRecordFields
+    OverloadedRecordDot
+    OverloadedStrings
+
+  ghc-options:        -Wall -Werror=incomplete-patterns -threaded -rtsopts
+  hs-source-dirs:     app src
+  main-is:            Main.hs
+  autogen-modules:
+    MAlonzo.Code.Choice
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Builtin.Nat
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.RTE
+
+  other-modules:
+    IDR.Connectivity.Check
+    IDR.Connectivity.Engine
+    IDR.Connectivity.Forward
+    IDR.Connectivity.Kernel
+    IDR.Connectivity.Local
+    IDR.Connectivity.Paths
+    IDR.Connectivity.Probe
+    IDR.Connectivity.Server
+    IDR.Connectivity.Telemetry
+    IDR.Connectivity.Telemetry.Counters
+    IDR.Connectivity.Telemetry.Otlp
+    IDR.Connectivity.Types
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Builtin.Nat
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.Choice
+    MAlonzo.RTE
+
+  build-depends:
+    , aeson
+    , async
+    , base
+    , base16-bytestring
+    , bytestring
+    , clock
+    , containers
+    , crypton
+    , directory
+    , filepath
+    , hinotify
+    , http-client
+    , http-types
+    , idr-common
+    , idr-datagram
+    , idr-netlink
+    , idr-rendezvous
+    , idr-turn
+    , idr-underlay
+    , iproute
+    , network
+    , network-uri
+    , ram
+    , random
+    , stm
+    , text
+    , time
+    , unix
+    , unliftio
