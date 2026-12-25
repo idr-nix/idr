@@ -578,11 +578,23 @@ returns or is retired. Without peering between replicas, only local
 readiness is visible. Reloads and unchanged services keep their invocation
 and skip verification.
 
-With `idr.mesh.rolling.enable`, deployments and `systemctl restart` restart
-one replica at a time. The default `maxUnavailable = 1` counts the restarting
-instance and every other registered instance that is not ready, including
-stopped units. Alternatively, set `minReady` to the number of other replicas
+With `idr.mesh.rolling.enable`, deployments and `systemctl restart` share
+a limit across the replicas of a service. The default `maxUnavailable = 1`
+allows one restart at a time. A replica counts as unavailable as soon as
+it reserves a restart, even while its checks still pass. A registered
+replica that is unready or stopped also counts, and each replica counts
+only once. Alternatively, set `minReady` to the number of other replicas
 that must stay ready. Use the same policy on all replicas.
+
+For example, with three healthy replicas and `maxUnavailable = 2`, two
+can restart together. If one is already down, only one more can restart.
+Choose a limit that preserves quorum. Concurrent application checks can
+both pass before either process stops. Maintenance operations that take
+a service-wide turn still run exclusively.
+
+During an upgrade, IDR admits one restart at a time until all registered
+replicas support concurrent reservations. Before downgrading an agent
+to a version without this support, let concurrent restarts finish.
 
 Both limits accept a count or a percentage of registrations. For three
 replicas, `minReady = "50%"` requires two ready replicas and
@@ -595,10 +607,11 @@ If the policy requires more than 62 other ready replicas, increase
 `settings.max-txn-ops` on each [mesh etcd server](../etcd/README.md#cluster-members).
 For `N` required ready replicas, use at least `2 * N + 4`. The default is 128.
 
-Once admitted, the instance stops taking new work and drains for
-`drainSeconds` (10 by default). A sole replica skips the drain. The next
-turn waits for the replacement to become ready. The first deployment that
-enables rolling restarts cannot coordinate an existing instance's restart.
+Once admitted, the instance stops taking new work and allows
+`drainSeconds` (10 by default) for cached routes to expire. A sole replica
+skips this delay. Each replacement frees its reservation when it becomes
+ready. The first deployment that enables rolling restarts cannot
+coordinate an existing instance's restart.
 If that deployment only reloads it, restart it once. Register secret changes
 with [`idr.secrets-restarts`](../secrets/README.md#connect-a-service).
 
@@ -683,9 +696,9 @@ in {
 
 Each name runs an instance of the same service, with a mesh address and a
 network namespace of its own, so all listen on the same port. Peers balance
-their work over them as over replicas on other machines. With rolling
-restarts, they restart one at a time with the other replicas of the service;
-allow for every turn in `admissionTimeoutSeconds`. A published port belongs to
+their work over them as over replicas on other machines. The same restart
+limit applies across machines. Allow for earlier restarts in
+`admissionTimeoutSeconds`. A published port belongs to
 one instance only. A service with a peer in another cluster runs a single
 instance on the machine. Give each instance its own state and runtime
 directories, by its unit name. Each instance is a

@@ -28,7 +28,7 @@ in {
         else null;
       defaultText = lib.literalExpression "if minReady == null then 1 else null";
       example = "30%";
-      description = "Maximum unavailable replicas, including the restarting replica. A percentage of registered replicas rounds down. Restarts still run one at a time.";
+      description = "Maximum unavailable replicas, counting each replica with a restart reservation from withdrawal until its replacement is ready. A percentage of registered replicas rounds down.";
     };
     enable = lib.mkEnableOption "coordinated restarts of this mesh workload's main unit";
     drainSeconds = mkOption {
@@ -41,7 +41,7 @@ in {
     admissionTimeoutSeconds = mkOption {
       type = types.ints.positive;
       default = 480;
-      description = "Maximum seconds to wait for permission to withdraw this instance. An unavailable turn cancels the waiting restart and leaves the workload serving; a stop goes ahead without one. A synchronous deployment of several replicas needs time for each of the turns before its own.";
+      description = "Maximum seconds to wait for permission to withdraw this instance. If the limit is reached, a restart is cancelled and the workload keeps serving. An explicit stop proceeds anyway.";
     };
     restartCheck = mkOption {
       type = types.listOf types.nonEmptyStr;

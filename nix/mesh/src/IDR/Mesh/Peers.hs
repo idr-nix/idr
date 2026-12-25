@@ -90,10 +90,12 @@ decodeEntry mesh service entry = do
       i <- hush (parseInstanceId rawId)
       lease <- E.entryLease entry
       Right . Health service i lease <$> decodeStrict' bytes
-    ["turns", "restart"] -> do
+    "turns" : "restart" : suffix' -> do
       _ <- E.entryLease entry
       value <- decodeStrict' bytes
-      Right . Draining service <$> parseMaybe R.parseDrain value
+      turn <- parseMaybe R.parseDrain value
+      guard (null suffix' || suffix' == [instanceIdText (R.instanceId turn)])
+      pure (Right (Draining service turn))
     ["retirements", rawId, keyId] -> do
       i <- hush (parseInstanceId rawId)
       key <- hush (publicKeyFromHex keyId)

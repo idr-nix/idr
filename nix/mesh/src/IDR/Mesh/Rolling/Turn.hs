@@ -125,10 +125,11 @@ serve clusters = do
   BL.hPut stdout (encode (either (Failed . describe) id reply))
   hFlush stdout
 
-data Registration = Registration {key :: PublicKey, managed :: Bool}
+data Registration = Registration {key :: PublicKey, managed :: Bool, reservations :: Bool}
 
 instance FromJSON Registration where
-  parseJSON = withObject "mesh instance" $ \o -> Registration <$> o .: "publicKey" <*> o .:? "healthChecked" .!= False
+  parseJSON = withObject "mesh instance" $ \o ->
+    Registration <$> o .: "publicKey" <*> o .:? "healthChecked" .!= False <*> o .:? "restartReservations" .!= False
 
 data Member = Member {memberId :: InstanceId, registration :: Registration, record :: E.Entry}
 
@@ -211,40 +212,87 @@ perform client req local self own ttl = do
       instances = scope <> "instances/"
       healths = scope <> "health/"
       turn = H.restartKey prefix service
+      slot = H.reservationKey prefix service
       epoch = membershipKey prefix service
-  (rev, (regs, health, held, memberEpoch)) <-
-    E.readSnapshot client ((,,,) <$> E.prefix instances <*> E.prefix healths <*> E.point turn <*> E.point epoch)
+  (rev, (regs, health, turns, memberEpoch)) <-
+    E.readSnapshot client ((,,,) <$> E.prefix instances <*> E.prefix healths <*> E.prefix turn <*> E.point epoch)
   members <- membersOf instances regs
+  let decodeTurn e = do
+        t <- either fail pure (eitherDecodeStrict' (E.entryValue e))
+        unless (E.entryKey e == turn || (mode t == "restart" && E.entryKey e == slot (oldInstance t))) $
+          fail "Invalid restart reservation"
+        pure (oldInstance t, (e, t))
+  held <- Map.fromList <$> traverse decodeTurn turns
+  unless (Map.size held == length turns) (fail "Duplicate restart reservation")
   let ownMember = find (\m -> memberId m == self && key (registration m) == own) members
       records = Map.fromList [(E.entryKey e, e) | e <- health]
       available = readyEvidence (`Map.lookup` records) prefix service
       others = filter ((/= self) . memberId) members
-      compareTurn = maybe (E.Missing turn) sameEntry held
-      ticket = held >>= decodeStrict' . E.entryValue
-      mine t = oldInstance t == self && oldKey t == own && operationId t == operation req
-      hasTurn = maybe False mine ticket
+      reserved m = Map.member (memberId m) held
+      ticket = Map.lookup self held
+      mine t = oldKey t == own && operationId t == operation req
+      ownHealth = ownMember >>= observation (`Map.lookup` records) prefix service
+      healthKey = H.healthKey prefix service self
+      publish h = E.Put healthKey (BL.toStrict (encode h))
       raced = Waiting "Turn or membership changed" Nothing
-      write conditions changes onSuccess = maybe raced (const onSuccess) <$> E.transaction client (compareTurn : conditions) changes
-      clear conditions = write conditions [E.Delete turn] (Granted False)
+      write conditions changes onSuccess = maybe raced (const onSuccess) <$> E.transaction client conditions changes
+      clear e conditions = write (sameEntry e : conditions) [E.Delete (E.entryKey e)] (Granted False)
+      cancel e t
+        | E.entryKey e == slot self,
+          Just (sample, h) <- ownHealth,
+          H.invocation h == Just (oldInvocation t),
+          H.state (H.readiness h) == "draining" =
+            let restored = h {H.readiness = (H.readiness h) {H.state = "ready"}}
+             in write [sameEntry e, sameEntry sample] [E.Delete (E.entryKey e), publish restored (E.entryLease sample)] (Granted False)
+        -- A passing sample may have appeared since the snapshot and
+        -- been published as draining. It must be restored on release.
+        | E.entryKey e == slot self = clear e [E.PrefixThrough healthKey rev]
+        | otherwise = clear e []
   case action req of
-    Release ->
-      if hasTurn then clear [] else pure (Granted False)
+    Release -> case ticket of
+      Just (e, t) | mine t -> cancel e t
+      _ -> pure (Granted False)
     _ -> case ownMember of
       Nothing -> pure (Waiting "Local registration changed" Nothing)
       Just ours -> do
         let ownEntry = record ours
             lease = E.entryLease ownEntry
             exact = sameEntry ownEntry
-            holderOK = maybe True (const hasTurn) held
             heldByOther = Waiting "Another operation holds the service turn" Nothing
-            store t conditions = write (exact : conditions) [E.Put turn (BL.toStrict (encode t)) lease] (Granted (one t))
+            -- An admission since the snapshot can withdraw a witness whose
+            -- health still passes. A release can only free capacity.
+            store path t conditions =
+              let mask = case ownHealth of
+                    Just (_, h)
+                      | path == slot self,
+                        let withdrawn = H.withdraw (oldInvocation t) h,
+                        withdrawn /= h ->
+                          [publish withdrawn lease]
+                    _ -> []
+               in write (exact : E.PrefixThrough turn rev : conditions) (E.Put path (BL.toStrict (encode t)) lease : mask) (Granted (one t))
             newTicket kind single = Ticket self own (operation req) (invocation req) kind single
-            newMaintenance = newTicket "maintenance" False
+            maintenance = store turn (newTicket "maintenance" False) (maybe [] (pure . sameEntry . fst) ticket)
             checkedPrefixes = map (`E.PrefixThrough` rev) [instances, healths]
+            total = toInteger (length members)
+            needed = required (I.availability local) total
+            -- Keep the exclusive key while a member only knows that protocol.
+            -- A repair costs no additional availability but still takes a slot.
+            capacity = if all (reservations . registration) members then max 1 (total - needed) else 1
+            otherTurns = Map.delete self held
+            ownRestart t = oldKey t == own && mode t == "restart"
+            exclusive = any ((== turn) . E.entryKey . fst) otherTurns
+            full = toInteger (Map.size otherTurns) >= capacity
+            target = case ticket of
+              Just (e, _) -> E.entryKey e
+              Nothing | capacity == 1 -> turn
+              Nothing -> slot self
             -- Range checks fence additions and changes. Exact comparisons
             -- also fence deletions of the reports we relied on.
-            restart single conditions =
-              store (newTicket "restart" single) (conditions ++ checkedPrefixes)
+            restart single conditions = case ticket of
+              -- The quorum read itself validates the existing reservation.
+              -- Rewriting it would invalidate other simultaneous validations.
+              Just (e, t) | mine t && oldInvocation t == invocation req && one t == single && E.entryLease e == lease -> pure (Granted single)
+              _ -> store target (newTicket "restart" single) (conditions ++ checkedPrefixes)
             -- A missing stamp can occur when the last claimant left. Establish
             -- a new one on this instance's lease before timing the interval.
             singletonProof use = case memberEpoch of
@@ -259,37 +307,37 @@ perform client req local self own ttl = do
                 if use && witness req == Just token
                   then restart True [sameEntry stamp]
                   else pure (Waiting "Observing singleton membership" (Just evidence))
-            -- A replica's own restart turn, left by an earlier operation whose
-            -- replacement never became ready, passes to its next restart: a
-            -- fix or rollback must not wait for itself.
-            ownRestart t = oldInstance t == self && oldKey t == own && mode t == "restart"
             recovery = do
-              (e, report) <- observation (`Map.lookup` records) prefix service ours
+              (e, report) <- ownHealth
               guard (H.invocation report == Just (invocation req) && H.state (H.readiness report) == "unready")
               pure e
-            needed = required (I.availability local) (toInteger (length members))
             admission
-              | not (holderOK || maybe False ownRestart ticket) = pure heldByOther
+              | exclusive || any (not . ownRestart . snd) ticket = pure heldByOther
+              -- A rollback can lower the limit below the number of unready
+              -- replacements. Each can still repair itself in its own slot.
+              | full, Just (previous, _) <- ticket, Just e <- recovery = restart False [sameEntry previous, sameEntry e]
+              | full = pure heldByOther
               | Just e <- recovery = restart False [sameEntry e]
               | null others && needed == 0 = singletonProof True
-              | Just evidence <- Proof.witnesses () needed (map (fmap fst . available) others) =
+              | Just evidence <- Proof.witnesses () () reserved (fmap fst . available) needed others =
                   restart False (map sameEntry (concat evidence))
               | otherwise = pure (Waiting ("Restart needs " ++ show needed ++ " other ready replicas") Nothing)
         case action req of
           ObserveSingleton | null others -> singletonProof False
           ObserveSingleton -> pure (Granted False)
-          Acquire | holderOK -> store newMaintenance []
+          Acquire | Map.null held -> maintenance
+          Acquire | Just (_, t) <- ticket, mine t, mode t == "maintenance" -> maintenance
           Acquire -> pure heldByOther
-          Confirm | hasTurn, Just t <- ticket, mode t /= "restart" -> store t []
+          Confirm | Just (_, t) <- ticket, mine t, mode t == "maintenance" -> maintenance
           Confirm -> pure (Waiting "The requested turn has no current grant" Nothing)
           BeginDrain -> admission
-          ValidateDrain | hasTurn, Just t <- ticket, mode t == "restart", oldInvocation t == invocation req -> admission
+          ValidateDrain | Just (e, t) <- ticket, mine t, ownRestart t, oldInvocation t == invocation req, E.entryLease e == lease -> admission
           ValidateDrain -> pure (Waiting "The granted restart turn has expired" Nothing)
           FinishDrain ->
             case available ours of
               Just (evidence, newInvocation) | newInvocation == invocation req ->
                 case ticket of
-                  Just t | ownRestart t && oldInvocation t /= newInvocation -> clear (map sameEntry evidence)
-                  _ | not hasTurn -> pure (Granted False)
-                  _ -> pure (Waiting "The requested invocation has not been replaced" Nothing)
+                  Just (e, t) | ownRestart t && oldInvocation t /= newInvocation -> clear e (map sameEntry evidence)
+                  Just (_, t) | mine t -> pure (Waiting "The requested invocation has not been replaced" Nothing)
+                  _ -> pure (Granted False)
               _ -> pure (Waiting "Waiting for the replacement's published readiness" Nothing)

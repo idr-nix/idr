@@ -10,7 +10,9 @@ module IDR.Mesh.Readiness
     eligible,
     healthKey,
     restartKey,
+    reservationKey,
     Report (..),
+    withdraw,
     Drain (..),
     parseDrain,
   )
@@ -55,7 +57,20 @@ healthKey prefix service ident = servicePrefix prefix service <> "health/" <> in
 restartKey :: MeshPrefix -> ServiceId -> Text
 restartKey prefix service = servicePrefix prefix service <> "turns/restart"
 
+-- The service-wide key is exclusive. Concurrent restarts each use their
+-- own registration's lease, so losing one never releases another.
+reservationKey :: MeshPrefix -> ServiceId -> InstanceId -> Text
+reservationKey prefix service ident = restartKey prefix service <> "/" <> instanceIdText ident
+
 data Report = Report {owner :: PublicKey, invocation :: Maybe Text, readiness :: Readiness} deriving (Eq, Show)
+
+-- Older peer agents only know the exclusive turn. Publish a concurrent
+-- withdrawal in the health record they already read. Only a passing
+-- report can become draining, so cancellation can restore it exactly.
+withdraw :: Text -> Report -> Report
+withdraw old h
+  | invocation h == Just old && eligible (readiness h) = h {readiness = (readiness h) {state = "draining"}}
+  | otherwise = h
 
 parseReport :: Object -> Parser Report
 parseReport o = do

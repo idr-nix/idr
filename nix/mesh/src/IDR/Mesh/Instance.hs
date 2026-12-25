@@ -269,7 +269,8 @@ payload registration p = do
         "healthPort" .= health,
         "reports" .= reports p,
         "weight" .= weight p,
-        "healthChecked" .= True
+        "healthChecked" .= True,
+        "restartReservations" .= True
       ]
         ++ ["transport" .= t | Just t <- [transport p]]
 

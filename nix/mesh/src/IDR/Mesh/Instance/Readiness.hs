@@ -18,7 +18,7 @@ import Control.Monad (guard, unless)
 import Data.Aeson
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString.Lazy qualified as BL
-import Data.Maybe (isJust)
+import Data.Maybe (catMaybes, isJust)
 import Data.Text (Text)
 import Effectful
 import Effectful.Concurrent (Concurrent, threadDelay)
@@ -39,6 +39,19 @@ identify checked = if checked then Checked else Systemd
 
 type Monitoring es = (Etcd :> es, Concurrent :> es, IOE :> es)
 
+-- An existing reservation can outlive a change of policy.
+withdrawals :: J.Attempt -> E.Reads (Maybe E.Entry, Maybe E.Entry)
+withdrawals a = (,) <$> E.point (R.restartKey prefix service) <*> E.point (R.reservationKey prefix service (J.instanceId a))
+  where
+    prefix = J.meshPrefix a
+    service = J.serviceId a
+
+withdrawal :: J.Attempt -> E.Entry -> Maybe R.Drain
+withdrawal a entry = do
+  t <- decodeStrict' (E.entryValue entry) >>= parseMaybe R.parseDrain
+  guard (R.instanceId t == J.instanceId a && R.publicKey t == J.publicKey a)
+  pure t
+
 -- Polling includes the freshness deadline. Only changes to the result are
 -- published, so a probe heartbeat does not wake every consumer in the mesh.
 observe :: (Monitoring es) => (String -> IO (Maybe Unit.UnitState)) -> String -> J.Attempt -> E.Lease -> Mode -> TVar (Maybe Text) -> Eff es ()
@@ -55,7 +68,6 @@ observe query unit attempt lease mode usable = watch Nothing
       -- Stop campaigning locally before a slow or failed etcd write.
       unless (R.eligible (R.readiness h)) (usableAs Nothing)
       let key = R.healthKey prefix service ownId
-          contents = BL.toStrict (encode h)
       published <-
         if previous == Just current
           then pure True
@@ -63,22 +75,31 @@ observe query unit attempt lease mode usable = watch Nothing
             -- A manual stop has no successor to finish a drain. Release
             -- that turn with the inactive report, never between stop and
             -- start of a restart job or for another maintenance operation.
-            let turn = R.restartKey prefix service
-            (_, (reg, old, held)) <- readSnapshot ((,,) <$> E.point ownRegistration <*> E.point key <*> E.point turn)
+            (_, (reg, old, (shared, slot))) <- readSnapshot ((,,) <$> E.point ownRegistration <*> E.point key <*> withdrawals attempt)
             case reg of
               Just e | owns e -> do
-                let retire = do
-                      ticket <- held
-                      t <- decodeStrict' (E.entryValue ticket) >>= parseMaybe R.parseDrain
+                let held ticket = do
+                      guard (E.entryLease ticket == Just (E.leaseId lease))
+                      withdrawal attempt ticket
+                    visible = maybe h (\t -> R.withdraw (R.oldInvocation t) h) (slot >>= held)
+                    contents = BL.toStrict (encode visible)
+                    retired entry = do
+                      guard stopped
+                      t <- held entry
                       guard (maybe True (== R.oldInvocation t) (R.invocation h))
-                      guard (stopped && R.instanceId t == ownId && R.publicKey t == ownKey && ownsTurn ticket)
-                      pure ticket
-                    ownsTurn ticket = E.entryLease ticket == Just (E.leaseId lease)
-                    checks = E.Modified ownRegistration (E.entryRevision e) : unchanged key old : [E.Modified turn (E.entryRevision t) | Just t <- [retire]]
+                      pure entry
+                    retire = catMaybes [shared >>= retired, slot >>= retired]
+                    -- A concurrent withdrawal can change what we publish.
+                    checks =
+                      [ E.Modified ownRegistration (E.entryRevision e),
+                        unchanged key old,
+                        unchanged (R.reservationKey prefix service ownId) slot
+                      ]
+                        ++ [unchanged (R.restartKey prefix service) shared | stopped]
                     currentReport e' = E.entryLease e' == Just (E.leaseId lease) && E.entryValue e' == contents
-                if any currentReport old && not (isJust retire)
+                if any currentReport old && null retire
                   then pure True
-                  else isJust <$> transaction checks (E.Put key contents (Just (E.leaseId lease)) : [E.Delete turn | isJust retire])
+                  else isJust <$> transaction checks (E.Put key contents (Just (E.leaseId lease)) : map (E.Delete . E.entryKey) retire)
               _ -> pure False
       usableAs (if published && R.eligible (R.readiness h) then R.invocation h else Nothing)
       threadDelay 1000000
@@ -119,7 +140,5 @@ permitsLease a usable = do
   case inv of
     Nothing -> pure False
     Just i -> do
-      (_, old) <- readSnapshot (E.point (R.restartKey (J.meshPrefix a) (J.serviceId a)))
-      let turn = old >>= \e -> decodeStrict' (E.entryValue e) >>= parseMaybe R.parseDrain
-          matches t = R.instanceId t == J.instanceId a && R.publicKey t == J.publicKey a && R.oldInvocation t == i
-      pure (not (any matches turn))
+      (_, (shared, slot)) <- readSnapshot (withdrawals a)
+      pure (not (any ((== i) . R.oldInvocation) (catMaybes [shared >>= withdrawal a, slot >>= withdrawal a])))

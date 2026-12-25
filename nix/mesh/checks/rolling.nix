@@ -89,6 +89,7 @@ top: {lib, ...}: {
             };
           in {
             rollback.configuration = rollback;
+            parallel.configuration.system.services.rolling.idr.mesh.rolling.maxUnavailable = 2;
             verify.configuration.systemd.services.rolling-2.environment.ROLLING_TEST_VERSION = "verify";
             verify.configuration.idr.mesh.verificationTimeoutSeconds = 15;
             firewall.configuration.systemd.services.idr-network-dns.environment.IDR_MESH_TEST_GENERATION = "firewall";
@@ -124,7 +125,7 @@ top: {lib, ...}: {
               machine.succeed("systemctl start rolling.service")
           alpha.succeed("systemctl start rolling-2.service")
           prefix = scope + "${serviceId}/"
-          turn = f"{admin} get {prefix}turns/restart --print-value-only"
+          turn = f"{admin} get {prefix}turns/restart --prefix --print-value-only"
           def inv(machine, unit="rolling"):
               return machine.succeed(f"systemctl show --property=InvocationID --value {unit}.service").strip()
 
@@ -237,6 +238,46 @@ top: {lib, ...}: {
               phase(beta, "ready")
               alpha.wait_until_succeeds(f"test -z \"$({turn})\"", timeout=30)
 
+          with subtest("two reservations withdraw two healthy replicas and keep the third serving"):
+              # All three policies now require one of the three to remain ready.
+              alpha.succeed("/run/booted-system/specialisation/parallel/bin/switch-to-configuration test")
+              all_ready()
+              before = inv(alpha), inv(alpha, "rolling-2"), inv(beta)
+              alpha.succeed("touch /run/hold-alpha /run/hold-alpha-2",
+                            "systemctl --no-block restart rolling.service rolling-2.service")
+              phase(alpha, "draining")
+              phase(alpha, "draining", "rolling-2")
+              alpha.succeed(f"{turn} | jq -es 'length == 2 and (map(.instance) | unique | length) == 2'")
+              # The probes still pass for both old processes. Neither may
+              # count towards the third restart or take traffic from a peer.
+              alpha.succeed(f"{admin} get {prefix}health/ --prefix --print-value-only | jq -es 'length == 3 and all(.checks.serving == \"pass\") and ([.[] | select(.state == \"draining\")] | length) == 2'")
+              beta.wait_until_succeeds(inside(
+                  "jq -e '(.instances | length) == 1 and ([.members[] | select(.state == \"draining\")] | length) == 2' /run/idr-mesh/peers/${serviceId}.json"
+              ), timeout=15)
+              beta.wait_until_succeeds(inside("getent ahostsv6 ${serviceId}.mesh") + " | awk '{print $1}' | sort -u | wc -l | grep -qx 1", timeout=10)
+              assert beta.succeed(request("${serviceId}")).strip() == "beta"
+              beta.fail("idr-mesh turn acquire rolling maintenance")
+              beta.succeed("systemctl --no-block restart rolling.service")
+              held(beta)
+              assert (inv(alpha), inv(alpha, "rolling-2"), inv(beta)) == before
+              alpha.succeed("touch /run/mesh-test-unready-alpha", "rm /run/hold-alpha")
+              alpha.wait_until_succeeds(f"test $(systemctl show rolling -P InvocationID) != {before[0]} && systemctl is-active rolling", timeout=15)
+              held(beta)
+              assert inv(beta) == before[2]
+              alpha.succeed("rm /run/hold-alpha-2")
+              phase(alpha, "ready", "rolling-2")
+              # One slot frees up. The remaining unready replacement and
+              # its reservation count only once.
+              beta.wait_until_succeeds(f"test $(systemctl show rolling -P InvocationID) != {before[2]}", timeout=25)
+              phase(beta, "ready")
+              alpha.succeed(f"{turn} | jq -es 'length == 1 and .[0].invocation == \"{before[0]}\"'")
+              assert inv(alpha, "rolling-2") != before[1]
+              alpha.succeed("rm /run/mesh-test-unready-alpha")
+              phase(alpha, "ready")
+              assert not alpha.succeed(turn).strip()
+              alpha.succeed("/run/booted-system/bin/switch-to-configuration test")
+              all_ready()
+
           with subtest("a lost registration during routing grace requires a fresh withdrawal"):
               before = inv(beta)
               beta.succeed("systemctl --no-block restart rolling.service")
@@ -265,12 +306,13 @@ top: {lib, ...}: {
               assert inv(alpha) != before
 
           with subtest("a failed application check cancels a restart after admission"):
-              before = inv(alpha)
+              second = inv(alpha, "rolling-2")
               alpha.succeed("touch /run/refuse-restart")
-              alpha.fail("systemctl restart rolling.service")
-              assert inv(alpha) == before
-              phase(alpha, "failed")
-              alpha.wait_for_unit("idr-mesh-drain@rolling.service")
+              alpha.fail("systemctl restart rolling-2.service")
+              assert inv(alpha, "rolling-2") == second
+              phase(alpha, "failed", "rolling-2")
+              alpha.wait_for_unit("idr-mesh-drain@rolling-2.service")
+              alpha.wait_until_succeeds(f"test -z \"$({turn})\"", timeout=15)
               alpha.succeed("rm /run/refuse-restart")
               all_ready()
 

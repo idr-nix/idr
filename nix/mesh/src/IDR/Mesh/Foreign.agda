@@ -11,7 +11,7 @@ import IDR.Mesh.Availability as Availability
 open import Agda.Builtin.Nat using (Nat)
 
 -- Give the checked functions stable Haskell names.
-witnesses : {A : Set} → Nat → List (Maybe A) → Maybe (List A)
+witnesses : {A B : Set} → (A → Bool) → (A → Maybe B) → Nat → List A → Maybe (List B)
 witnesses = Availability.witnesses
 {-# COMPILE GHC witnesses as witnesses #-}
 

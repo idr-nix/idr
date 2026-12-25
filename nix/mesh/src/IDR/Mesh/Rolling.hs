@@ -373,8 +373,7 @@ finish :: NS.Workload -> IO ()
 finish ns = do
   readResult <- loadResult ns
   case readResult of
-    Just r | phase r == "starting" -> await r
-    Just r | phase r == "failed" -> void (request Turn.Release ns r Nothing)
+    Just r | phase r `elem` ["starting", "failed"] -> await r
     _ -> pure ()
   -- Prime a sole instance's grace period while it is already up.
   Turn.call (Turn.Request Turn.ObserveSingleton ns "observe" "" Nothing) >>= \case
@@ -384,6 +383,13 @@ finish ns = do
     await r = do
       current <- loadResult ns
       case current of
+        -- Cancellation restores the old invocation's health. A concurrent
+        -- probe update can invalidate that transaction after the guard ran.
+        Just same
+          | operation same == operation r && phase same == "failed" ->
+              request Turn.Release ns same Nothing >>= \case
+                Turn.Granted _ -> pure ()
+                _ -> threadDelay 1000000 >> await same
         Just same | operation same == operation r && phase same == "starting" -> do
           inv <- property ns "InvocationID"
           if not (lowerHex 32 inv) || inv == invocation r
