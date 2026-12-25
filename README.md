@@ -142,6 +142,7 @@ and run `nix run "git+https://github.com/idr-nix/idr" -- idr-mk-project .`
 - [TURN and STUN gateways](./nix/coturn/README.md)
 - [Mail gateways](./nix/kumomta/README.md)
 - [Ceph](./nix/ceph/README.md)
+- [RustFS](./nix/rustfs/README.md)
 - [nix-grpc-store](./nix/nix-grpc-store/README.md)
 - [Forgejo](./nix/forgejo/README.md)
 - [MongoDB](./nix/mongodb/README.md)

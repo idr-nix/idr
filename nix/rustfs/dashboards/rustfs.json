@@ -1,0 +1,312 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "description": "A RustFS cluster as its members' control units see it, of the service in the hidden variable source: members, drives, pools and declared access.",
+  "editable": false,
+  "panels": [
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "id": 1,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum(idr_rustfs_ready{source=\"$source\"})",
+          "legendFormat": "serving",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "count(idr_rustfs_ready{source=\"$source\"})",
+          "legendFormat": "running",
+          "refId": "B"
+        }
+      ],
+      "title": "Members that serve",
+      "type": "timeseries",
+      "description": "Members whose RustFS serves, of those that run. A member that waits for its pool is in neither."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "id": 2,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "max by (machine) (idr_rustfs_unavailable_drives{source=\"$source\"})",
+          "legendFormat": "{{machine}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Drives that members do not reach",
+      "type": "timeseries",
+      "description": "Each member's own count of the cluster's drives that it does not reach."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
+      "id": 3,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "min(idr_rustfs_read_quorum{source=\"$source\"})",
+          "legendFormat": "read",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "min(idr_rustfs_write_quorum{source=\"$source\"})",
+          "legendFormat": "write",
+          "refId": "B"
+        }
+      ],
+      "title": "Read and write quorum",
+      "type": "timeseries",
+      "description": "1 while every member can read, or write, every set of drives."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
+      "id": 4,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "max by (pool) (idr_rustfs_pool_used_ratio{source=\"$source\"})",
+          "legendFormat": "pool {{pool}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Used share of each pool",
+      "type": "timeseries",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "id": 5,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "max by (state) (idr_rustfs_pools{source=\"$source\"})",
+          "legendFormat": "pools {{state}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "max(idr_rustfs_waiting_members{source=\"$source\"})",
+          "legendFormat": "instances waiting",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "max(idr_rustfs_empty_places{source=\"$source\"})",
+          "legendFormat": "empty places",
+          "refId": "C"
+        }
+      ],
+      "title": "Pools and places",
+      "type": "timeseries",
+      "description": "Pools by how far they are, instances that wait for a place, and places of retired members that nobody took yet."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
+      "id": 6,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "time() - max(idr_rustfs_access_applied_time_seconds{source=\"$source\"})",
+          "legendFormat": "since found or made as declared",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "max(idr_rustfs_access_refused{source=\"$source\"})",
+          "legendFormat": "refused",
+          "refId": "B"
+        }
+      ],
+      "title": "Age of the declared access",
+      "type": "timeseries",
+      "description": "Seconds since a member found or made the declared buckets, policies and users in place, and how many of them the cluster refused.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 24
+      },
+      "id": 7,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (machine) (rate(idr_rustfs_control_requests_total{source=\"$source\"}[$__rate_interval]))",
+          "legendFormat": "requests/s {{machine}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (machine) (rate(idr_rustfs_control_failures_total{source=\"$source\"}[$__rate_interval]))",
+          "legendFormat": "failed passes/s {{machine}}",
+          "refId": "B"
+        }
+      ],
+      "title": "Work of the control units",
+      "type": "timeseries",
+      "description": "Requests that the control units send to RustFS for the cluster, and passes that failed."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 24
+      },
+      "id": 8,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (machine) (rate(idr_rustfs_control_cpu_seconds_total{source=\"$source\"}[$__rate_interval]))",
+          "legendFormat": "CPU {{machine}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "max by (machine) (idr_rustfs_control_pass_seconds{source=\"$source\"})",
+          "legendFormat": "last pass, seconds {{machine}}",
+          "refId": "B"
+        }
+      ],
+      "title": "Cost of the control units",
+      "type": "timeseries",
+      "description": "CPU cores that each control unit uses, and the duration of its last pass that worked on the cluster."
+    }
+  ],
+  "refresh": "1m",
+  "schemaVersion": 41,
+  "tags": [
+    "idr"
+  ],
+  "templating": {
+    "list": []
+  },
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "title": "RustFS"
+}
