@@ -1,6 +1,6 @@
 # The steps of a YugabyteDB node's units: each is a call of upstream's
-# programs or HTTP endpoints, and nothing is kept between runs. The commands
-# take the node's node.json, which the service module writes, first.
+# programs or HTTP endpoints. The commands take the node's node.json, which
+# the service module writes, first.
 
 const catalog = "yb-data/master/consensus-meta/00000000000000000000000000000000"
 # The sys catalog's other files: its tablet's metadata, log and data.
@@ -114,6 +114,11 @@ def masters-of [address: string, --timeout: duration = 2sec] {
   }
 }
 
+# Whether this node's master leads.
+def leads [node: record] {
+  try { masters-of $node.address | any {|master| $master.role == "LEADER" and $node.host in $master.hosts } } catch { false }
+}
+
 def admin [node: record, ...arguments: string] {
   capture (program $node yb-admin) $"--master_addresses=($node.masterAddresses | str join ',')" ...$arguments
 }
@@ -148,8 +153,7 @@ def await-ysql [node: record] {
   }
 }
 
-# Statements of several nodes at once can conflict in the catalog: each is
-# tried again after a pause.
+# Allow for a leader election or concurrent catalog changes.
 def retry [attempts: int, action: closure] {
   for attempt in 1..$attempts {
     let failure = try { do $action; null } catch {|error| $error }
@@ -275,8 +279,23 @@ def "main started" [node_file: path] {
   exit 1
 }
 
+# Present from a tablet server's first start until the cluster has its
+# declared roles and databases. It is beside the data directories, as an
+# interrupted first start leaves data in them.
+def first-start [] {
+  $env.STATE_DIRECTORY | path join first-start
+}
+
+def peers-serve [node: record] {
+  try { (versioned $"/run/idr-mesh/peers/($node.meshId).json").instances | is-not-empty } catch { false }
+}
+
 def "main tserver-ready" [node_file: path] {
   let node = open $node_file
+  if (first-start | path exists) {
+    if not (peers-serve $node) { exit 1 }
+    rm --force (first-start)
+  }
   let command = program $node yb-ts-cli
   exec $command $"--server_address=[($node.address)]:9100" "--timeout_ms=4000" is_server_ready
 }
@@ -303,6 +322,7 @@ def make-data-directories [daemon: record] {
 # peers.
 def "main validate" [daemon_file: path] {
   let daemon = open $daemon_file
+  if not (data-directory $daemon | path join yb-data/tserver/instance | path exists) { touch (first-start) }
   $daemon.flags | values | each {|value| flag-value $value } | ignore
   make-data-directories $daemon
 }
@@ -353,6 +373,59 @@ def master-changed [node: record, daemon: record, runtime: path, digest: string]
     open --raw ($runtime | path join master.flags) | lines | where {|line| not ($line | str starts-with "--master_join_existing_universe=") }
   } catch { [] }
   $running != (flagfile $node $daemon $digest)
+}
+
+# Replicas that lag, as those of a new node, catch up by themselves. A server
+# that does not answer may be down: its replicas are no reason to wait.
+def await-quorum [node: record, ids: string, timeout: int, deadline: datetime] {
+  loop {
+    let failure = try { admin $node $"--timeout_ms=($timeout * 1000)" are_nodes_safe_to_take_down $ids; return } catch {|error| $error.msg }
+    let lagging = ($failure | str contains "not have enough replicas") and not ($failure | str contains "did not respond")
+    if not $lagging or (date now) > $deadline { error make {msg: $failure} }
+    sleep ((random int 1..3) * 1sec)
+  }
+}
+
+# The host of the master that says it leads. The node's own master does not
+# know the leader while its flags cut it off from the others.
+def leader-host [node: record] {
+  for address in $node.masterAddresses {
+    let host = $address | split row ":" | first
+    if (try { http-master --timeout 4sec $host /api/v1/is-leader; true } catch { false }) { return $host }
+  }
+  error make {msg: "No master leads."}
+}
+
+# Run inside the mesh turn. A tablet server and its master can have
+# different Raft peers, and a tablet-server-only change leaves the master up.
+def "main restart-check" [node_file: path, master_file: path, runtime: path, digest: string, timeout: int, catch_up: int] {
+  let node = open $node_file
+  let deadline = (date now) + $catch_up * 1sec
+  let restart_master = master-changed $node (open $master_file) $runtime $digest
+  let leading = {
+    # Reassigning the mesh address has already taken the node offline.
+    # Only the restart can bind its replacement.
+    if (capture ip "-6" "-o" address show dev idr-mesh to $"($node.address)/128" | is-empty) { return false }
+    let status = capture (program $node yb-ts-cli) $"--server_address=[($node.address)]:9100" status
+    let tablet = $status | parse --regex 'permanent_uuid: "(?<uuid>[0-9a-f]{32})"' | first --strict | get uuid
+    let master = if $restart_master {
+      masters-of --timeout 4sec $node.address | where {|m| $node.host in $m.hosts } | first --strict | get uuid
+    }
+    let ids = [$tablet $master] | compact | str join ","
+    await-quorum $node $ids $timeout $deadline
+    if $master == null { return false }
+    # Stepdown acts on the current leader. Confirm its identity after the
+    # safety RPC, then require a successor that can serve that same RPC.
+    (leader-host $node) == $node.host
+  }
+  # The leader may hand over even if its response never reaches us.
+  # Recheck quorum and ownership on every attempt.
+  retry 3 {
+    if not (do $leading) { return }
+    print $"Transferring master leadership from ($node.host)"
+    admin $node master_leader_stepdown | ignore
+    if (do $leading) { error make {msg: "Waiting for a new master leader"} }
+  }
 }
 
 # `--master_join_existing_universe` only matters to a master without its sys
@@ -485,6 +558,9 @@ def "main reload" [node_file: path, daemon_file: path] {
 
 # Creates the declared roles and databases and applies the cluster's
 # placement, once the cluster answers.
+#
+# Concurrent DDL conflicts, also with that of clients. While a cluster forms,
+# the node of the master leader applies the script before any node serves.
 def "main reconcile" [node_file: path, plan_file: path] {
   let plan = open $plan_file
   let passwords = $plan.passwords
@@ -495,7 +571,11 @@ def "main reconcile" [node_file: path, plan_file: path] {
   let serving = try { (open $plan.report).ready } catch { false }
   if not $serving { ^systemd-notify --ready }
   let node = await-node $node_file
-  if $plan.script != null {
+  let applied = if (first-start | path exists) and not (peers-serve $node) {
+    while (first-start | path exists) and not (leads $node) { sleep 1sec }
+    not (first-start | path exists)
+  } else { false }
+  if $plan.script != null and not $applied {
     await-ysql $node
     retry 10 {
       with-env ((ysql-environment $node) | merge $passwords) {
@@ -507,6 +587,7 @@ def "main reconcile" [node_file: path, plan_file: path] {
     await-answer { admin $node list_all_masters }
     retry 10 { admin $node modify_placement_info $plan.placement $"($plan.replicationFactor)" }
   }
+  rm --force (first-start)
   if $serving { ^systemd-notify --ready }
 }
 

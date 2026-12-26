@@ -43,6 +43,8 @@ in {
       };
       idr.yugabytedb = {
         masters = 3;
+        quorumCheckTimeoutSeconds = 10;
+        replicaCatchUpSeconds = 120;
         clients.shop = {
           meshId = shopId;
           psk = {sopsFile = ./shop-psk.enc.json; key = "psk";};
@@ -201,12 +203,13 @@ idr.yugabytedb = {
 Each node applies the roles and databases when it starts and when a
 deployment changes them: it creates the roles and databases that are
 missing, applies each role's `options` and `password`, and runs each
-database's `sql` as the superuser. `sql` runs again each time, so write it
-to succeed on its own result, as the `IF NOT EXISTS` forms do. A database
-belongs to the role of its name unless `owner` names another one. A
-client's role owns its database, so its migrations create and grant what
-they need, and the client also reaches every other database that its role
-owns. A database's `options` apply only when it is created: decide on
+database's `sql` as the superuser. While a cluster forms, one node does
+this, and clients reach the cluster once it is done. `sql` runs again each
+time, so write it to succeed on its own result, as the `IF NOT EXISTS` forms
+do. A database belongs to the role of its name unless `owner` names another
+one. A client's role owns its database, so its migrations create and grant
+what they need, and the client also reaches every other database that its
+role owns. A database's `options` apply only when it is created: decide on
 `colocation`, which keeps the database's small tables together, before the
 first deployment. A role or client removed from the configuration loses its
 login and password; what it owns stays, and so do databases.
@@ -293,11 +296,21 @@ after the lines of the clients and one that refuses the superuser
 
 The nodes restart one at a time, each once all other nodes are ready, as
 [rolling restarts](../mesh/README.md#health-checks-and-rolling-restarts)
-describe; a node is ready when its tablets are up, YSQL and YCQL answer, and
-its master, if any, leads or follows the leader. Raft moves the leaders away from the node
-that stops. Deploy such changes while all nodes run: a node that stopped
-and left the mesh does not count, and a restart then takes a second replica
-of its tablets away for a while.
+describe. A node is ready when its tablets are up, YSQL and YCQL answer, and
+its master, if any, leads or follows the leader.
+
+With at least three masters and a replication factor of at least three, the
+default `rolling.restartCheck` asks YugabyteDB whether the tablet server and
+any master restarting with it can stop safely. A master that leads hands
+over to a successor before stopping. The restart waits up to
+`replicaCatchUpSeconds` for replicas that lag. Increase
+`quorumCheckTimeoutSeconds` if the masters need longer to gather the tablet
+reports. Deploy changes while all nodes run. A failed check cancels the
+restart and leaves the node running.
+
+If you allow more than one unavailable node, set
+`idr.mesh.rolling.maxConcurrency = 1` so that two checks cannot both count a
+replica that is about to stop.
 
 A new release, as after `idr-update-packages yugabyte_2026_1` and an update
 of the IDR input, restarts each node's master and tablet server together,

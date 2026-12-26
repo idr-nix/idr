@@ -58,6 +58,13 @@ top: {
     makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.curl pkgs.coreutils pkgs.getent pkgs.iproute2 systemdPackage])];
   } (builtins.readFile ./node.nu));
   systemctl = lib.getExe' systemdPackage "systemctl";
+  # The node's mount namespace carries its mesh resolver. Discovery writes
+  # the endpoints before either daemon can start in a forming cluster.
+  restartCheck = pkgs.writers.writeNu "idr-yugabytedb-restart" ''
+    if not ("${endpoints}" | path exists) { return }
+    let pid = ^${systemctl} show --property=MainPID --value ${unit}.service | str trim
+    exec ${lib.getExe' pkgs.util-linux "nsenter"} --target $pid --mount --net -- ${node} restart-check ${endpoints} ${files.master} ${runtime}-master ${masterDigest} ${toString cfg.quorumCheckTimeoutSeconds} ${toString cfg.replicaCatchUpSeconds}
+  '';
   discovery = "${unit}-discover.service";
   files = lib.mapAttrs (file: _: config.configData."${file}.json".path) {
     node = null;
@@ -256,6 +263,26 @@ in {
       type = types.ints.positive;
       example = 3;
       description = "Number of masters the cluster selects at first start. Keep this count the same on every node and across deployments.";
+    };
+    quorumCheckTimeoutSeconds = mkOption {
+      type = types.ints.positive;
+      default = 10;
+      description = ''
+        Timeout for each `yb-admin are_nodes_safe_to_take_down` request.
+        A missing peer can keep the request open while this node is
+        withdrawn from traffic. Allow for the master's response buffer
+        (two seconds by default). The mesh admission timeout bounds the
+        whole restart check, including retries and leadership handoff.
+      '';
+    };
+    replicaCatchUpSeconds = mkOption {
+      type = types.ints.unsigned;
+      default = 120;
+      description = ''
+        How long a restart waits while every server answers but replicas
+        of this node's tablets lag, as after another node's start. The
+        node takes no new clients meanwhile.
+      '';
     };
     location = mkOption {
       type = types.nullOr (types.strMatching "[^.]+[.][^.]+[.][^.]+");
@@ -683,6 +710,8 @@ in {
       instanceName = lib.mkDefault {generate = true;};
       shared = ["yb-masters"];
       rolling.enable = lib.mkDefault true;
+      # A group of one or two cannot keep a majority through any restart.
+      rolling.restartCheck = lib.mkIf (cfg.masters >= 3 && !lib.elem cfg.settings.master.replication_factor [1 2 "1" "2"]) (lib.mkDefault ["${restartCheck}"]);
       startupCheck = [node "started" files.node];
       units = ["master" "reconcile"] ++ lib.optional collecting "metrics" ++ lib.optional backups "backup";
       leases = lib.optional backups "backup";

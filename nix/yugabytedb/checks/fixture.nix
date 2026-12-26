@@ -111,6 +111,9 @@ in {
 
   globalTimeout = 20 * 60;
   nodes.alpha = {
+    # Forwarding the three nodes' catalog logs to the emulated serial
+    # port stalls the VM past the probe deadlines. Keep the full journal.
+    services.journald.settings.Journal.MaxLevelConsole = lib.mkForce "warning";
     virtualisation = {
       memorySize = lib.mkForce 12288;
       cores = lib.mkForce 6;

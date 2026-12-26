@@ -130,9 +130,14 @@ top: {lib, ...}: {
           with subtest("changed flags restart the nodes one at a time"):
               servers = invocations("{}")
               masters = invocations("{}-master")
+              written = int(beta.succeed("cat /run/writer/written"))
               switched = alpha.succeed("date +%s").strip()
               alpha.succeed("systemd-run --unit=sampler --setenv=PATH=$PATH sh -c 'while true; do idr-mesh status | jq -c \"[.workloads[\\\"db-1\\\", \\\"db-2\\\", \\\"db-3\\\"].ready]\" >> /tmp/ready; sleep 1; done'")
-              alpha.succeed("/run/booted-system/specialisation/flags/bin/switch-to-configuration test")
+              try:
+                  alpha.succeed("/run/booted-system/specialisation/flags/bin/switch-to-configuration test")
+              except Exception:
+                  print(alpha.execute(f"journalctl --since=@{switched} --no-pager -u 'idr-mesh-drain@db-*' -o cat")[1])
+                  raise
               for db in dbs:
                   wait_ready(alpha, db)
               alpha.succeed("systemctl stop sampler")
@@ -142,8 +147,12 @@ top: {lib, ...}: {
               after = invocations("{}")
               assert all(after[db] != servers[db] for db in dbs), (servers, after)
               assert all(invocations("{}-master")[db] != masters[db] for db in dbs)
+              alpha.succeed(f"journalctl --unit='db-*-master.service' --since=@{switched} --grep 'Received Leader stepdown RPC: tablet_id: \"0{{32}}\"'")
               for db in dbs:
                   alpha.succeed(f"test $(journalctl --unit={db}.service --since=@{switched} --output=cat | grep -cx 'Started YugabyteDB tablet server of {db}.') -eq 1")
+              acknowledged = int(beta.succeed("cat /run/writer/written"))
+              assert acknowledged > written
+              beta.succeed(sql("shop", f"SELECT count(*) >= {acknowledged} FROM writes") + " | grep -x t")
               beta.succeed("test ! -e /run/writer/failed")
 
           with subtest("a master and tablet server keep their identities at a new mesh address"):
@@ -158,10 +167,10 @@ top: {lib, ...}: {
                   return ids
 
               original = identities()
-              alpha.succeed("systemctl stop db-3 db-3-master idr-mesh-netns@db-3.service")
-              alpha.wait_until_fails("test -e /run/idr-mesh-agent/registered/db-3", timeout=60)
-              alpha.succeed("rm /var/lib/private/idr-mesh-agent/db-3/instance-id")
-              alpha.succeed("systemctl start db-3")
+              running = invocations("{}")["db-3"]
+              alpha.succeed("systemctl stop idr-mesh-agent", "rm /var/lib/private/idr-mesh-agent/db-3/instance-id", "systemctl start idr-mesh-agent")
+              wait_registered(alpha, "db-3")
+              alpha.wait_until_succeeds(f"test $(systemctl show db-3 -P InvocationID) != {running} && systemctl is-active db-3", timeout=120)
               moved = endpoints(alpha, "db-3")
               assert moved["address"] != node["address"]
               assert moved == dict(node, address=moved["address"])
@@ -173,6 +182,10 @@ top: {lib, ...}: {
           with subtest("a node that lost its data rejoins by itself"):
               before = alpha.succeed("idr-yugabytedb db-1 yb-admin list_all_masters")
               alpha.succeed("systemctl stop db-3 db-3-master")
+              # Exercise the database's own veto independently of mesh admission.
+              check = alpha.succeed("jq -er '.restartCheck[0]' /etc/idr-mesh/rolling/db-1.json").strip()
+              refusal = alpha.fail(f"{check} 2>&1")
+              assert "are_nodes_safe_to_take_down" in refusal and "quorum" in refusal, refusal
               alpha.succeed("rm -rf /var/lib/private/idr-yugabytedb-db-3/master /var/lib/private/idr-yugabytedb-db-3/tserver")
               alpha.succeed("systemctl start --no-block db-3")
               wait_ready(alpha, "db-3")
