@@ -1,0 +1,54 @@
+cabal-version:      3.0
+name:               idr-livekit-sip-resources
+version:            0.1.0.0
+build-type:         Custom
+license:            MIT
+synopsis:           Declarative LiveKit SIP trunks and dispatch rules
+extra-source-files: src/IDR/LiveKit/SIP/*.agda
+
+custom-setup
+  setup-depends:
+    , base
+    , idr-agda-setup
+
+executable idr-livekit-sip-resources
+  default-language:   GHC2021
+  default-extensions:
+    DuplicateRecordFields
+    LambdaCase
+    OverloadedRecordDot
+    OverloadedStrings
+
+  ghc-options:        -Wall -Werror=incomplete-patterns -threaded -rtsopts
+  hs-source-dirs:     src
+  main-is:            Main.hs
+  autogen-modules:
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.IDR.LiveKit.SIP.Foreign
+    MAlonzo.Code.IDR.LiveKit.SIP.Kernel
+    MAlonzo.RTE
+
+  other-modules:
+    IDR.LiveKit.SIP.Api
+    IDR.LiveKit.SIP.Registry
+    IDR.LiveKit.SIP.Types
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.IDR.LiveKit.SIP.Foreign
+    MAlonzo.Code.IDR.LiveKit.SIP.Kernel
+    MAlonzo.RTE
+
+  build-depends:
+    , aeson
+    , base
+    , bytestring
+    , containers
+    , filepath
+    , http-client
+    , http-client-tls
+    , http-types
+    , idr-common
+    , idr-livekit-common
+    , text
+    , time

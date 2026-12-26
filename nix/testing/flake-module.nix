@@ -21,6 +21,7 @@ in {
       ../livekit/checks/rotation.nix
       ../livekit/checks/standalone.nix
       ../livekit-sip/checks/bridge.nix
+      ../livekit-sip-resources/checks/resources.nix
     ]
     ++ lib.concatMap (directory: top.idr-lib.importModules directory top) [
       ../goose/checks

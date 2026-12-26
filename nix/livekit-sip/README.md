@@ -86,7 +86,8 @@ Configure LiveKit's inbound trunk with the number and gateway credentials,
 and a dispatch rule selecting the room for each incoming call. Use the
 gateway trunk's `domain` (by default its `host`) as the LiveKit outbound
 trunk's address. In this example the mesh resolves `sip.provider.example`
-to the gateway. Create these once per cluster through
+to the gateway. Declare these once per cluster in
+[LiveKit SIP resources](../livekit-sip-resources/README.md) or create them through
 [LiveKit's SIP API](https://docs.livekit.io/reference/telephony/sip-api/).
 
 ### Settings
