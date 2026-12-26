@@ -1,0 +1,64 @@
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -82,6 +82,9 @@
+ // trigger in the NixOS module and can be ignored if the unit is restarted in this activation.
+ const RESTART_BY_ACTIVATION_LIST_FILE: &str = "/run/nixos/activation-restart-list";
+ const RELOAD_BY_ACTIVATION_LIST_FILE: &str = "/run/nixos/activation-reload-list";
++// Pre-switch checks may detach individual start and restart jobs for this
++// activation. Submission errors and failures of other units still count.
++const NO_WAIT_LIST_FILE: &str = "/run/nixos/activation-no-wait-list";
+ const DRY_RESTART_BY_ACTIVATION_LIST_FILE: &str = "/run/nixos/dry-activation-restart-list";
+ const DRY_RELOAD_BY_ACTIVATION_LIST_FILE: &str = "/run/nixos/dry-activation-reload-list";
+
+@@ -1822,6 +1825,8 @@
+         die();
+     };
+
++    remove_file_if_exists(NO_WAIT_LIST_FILE)?;
++
+     if syslog::init(Facility::LOG_USER, log_level, Some("nixos")).is_err() {
+         bail!("Failed to initialize logger");
+     }
+@@ -2520,6 +2525,8 @@
+             .with_context(|| format!("Failed to remove {RELOAD_LIST_FILE}"))?;
+     }
+
++    let no_wait = map_from_list_file(NO_WAIT_LIST_FILE);
++
+     // Restart changed services (those that have to be restarted rather than stopped and started).
+     if !units_to_restart.is_empty() {
+         let mut units = units_to_restart
+@@ -2531,6 +2538,7 @@
+
+         for unit in units {
+             match systemd.restart_unit(unit, "replace") {
++                Ok(_) if no_wait.contains_key(unit) => {}
+                 Ok(job_path) => {
+                     let mut jobs = submitted_jobs.borrow_mut();
+                     jobs.insert(job_path, Job::Restart);
+@@ -2564,6 +2572,7 @@
+
+     for unit in units_to_start.keys() {
+         match systemd.start_unit(unit, "replace") {
++            Ok(_) if no_wait.contains_key(unit) => {}
+             Ok(job_path) => {
+                 let mut jobs = submitted_jobs.borrow_mut();
+                 jobs.insert(job_path, Job::Start);
+@@ -2577,6 +2586,7 @@
+
+     block_on_jobs(&dbus_conn, &submitted_jobs)?;
+
++    remove_file_if_exists(NO_WAIT_LIST_FILE)?;
+     remove_file_if_exists(START_LIST_FILE)
+         .with_context(|| format!("Failed to remove {START_LIST_FILE}"))?;
+
+@@ -2622,6 +2632,9 @@
+     let new_active_units = get_active_units(&systemd)?;
+
+     for (unit, unit_state) in new_active_units {
++        if no_wait.contains_key(&unit) {
++            continue;
++        }
+         if &unit_state.state == "failed" {
+             failed_units.push(unit);
+             continue;

@@ -203,6 +203,8 @@ in
   in
     lib.hasInfix "fsid = ${common.fsid}\n" text && lib.hasInfix "[client.app]\nkeyring = /run/idr-secrets/svc-app--ceph-app\n" text && !(lib.hasInfix "[osd]" text);
   assert lib.attrNames consumer.idr.mesh.peers == [common.meshId];
+  assert consumer.idr.mesh.peers.${common.meshId}.dependency;
+  assert !(appWith {idr.mesh.peers.${common.meshId}.dependency = false;}).idr.mesh.peers.${common.meshId}.dependency;
   assert consumer.idr.mesh.instanceName == null;
   assert (appWith perInstance).idr.mesh.instanceName.generate;
   assert let

@@ -15,8 +15,20 @@
   synchronous = lib.filterAttrs (_: service: service.rolling.wait == null) active;
   deferred = lib.filterAttrs (_: service: service.rolling.wait != null) enabled;
   verified = lib.filterAttrs (_: service: service.rolling.wait != 0) active;
+  required = lib.filterAttrs (_: peer: peer.dependency);
+  declared = lib.filterAttrs (_: service: required service.peers != {} || required service.links != {}) meshServices;
+  consumers = lib.filterAttrs (name: _: config.systemd.services.${name}.enable) declared;
+  conditional = removeAttrs declared (lib.attrNames deferred);
+  order = import ./rolling-order.nix {inherit config lib pkgs deferred conditional;};
   handoff = config.idr.network.enable && lib.any (name: deferred ? ${name}) config.idr.network.publishedUnits;
-  verification = pkgs.writeText "idr-mesh-verification.json" (builtins.toJSON (lib.mapAttrs (_: service: [service.ipv6Prefix service.id]) verified));
+  verification = pkgs.writeText "idr-mesh-verification.json" (builtins.toJSON (lib.mapAttrs (name: service: {
+    inherit (service) ipv6Prefix id;
+    verify = verified ? ${name};
+    dependencies = lib.attrNames (required service.peers);
+    links = lib.mapAttrs' (_: link:
+      lib.nameValuePair link.workload meshServices.${link.workload}.healthChecked)
+    (required service.links);
+  }) (verified // consumers)));
   longest = services:
     lib.foldl' lib.max 0 (lib.mapAttrsToList (_: service:
       service.rolling.admissionTimeoutSeconds + lib.defaultTo 0 service.rolling.wait)
@@ -84,6 +96,22 @@
   };
   profiles = lib.mapAttrs configFor enabled;
 in {
+  # Only the switch of a machine with dependencies needs this patch.
+  # The service definitions themselves may depend on pkgs, so selecting
+  # an overlay from them would make the package set depend on itself.
+  options.system.activatableSystemBuilderCommands = lib.mkOption {
+    apply = commands:
+      if !config.idr.mesh.enable || !config.system.switch.enable || consumers == {}
+      then commands
+      else let
+        original = pkgs.switch-to-configuration-ng;
+        patched = original.overrideAttrs (old: {
+          patches = (old.patches or []) ++ [./switch-no-wait.patch];
+        });
+        withPatch = lib.replaceStrings [(lib.getExe original)] [(lib.getExe patched)] commands;
+      in
+        assert lib.assertMsg (withPatch != commands) "Cannot find switch-to-configuration in the system builder."; withPatch;
+  };
   options.idr.mesh.verificationTimeoutSeconds = lib.mkOption {
     type = lib.types.ints.positive;
     default = 120;
@@ -101,7 +129,7 @@ in {
   };
   config = lib.mkIf config.idr.mesh.enable {
     # Observe the old cluster while the switch still holds every unit up.
-    system.preSwitchChecks.idr-mesh-health = lib.mkIf (active != {}) ''
+    system.preSwitchChecks.idr-mesh-health = lib.mkIf (active != {} || consumers != {}) ''
       if [ "$2" = test ] || [ "$2" = switch ]; then
         ${lib.getExe (pkgs.callPackage ./. {})} turn plan ${verification}
       fi
@@ -133,12 +161,14 @@ in {
       };
     # Loaded with the unit, so an invocation keeps the definition that it
     # started with.
-    systemd.packages = lib.mapAttrsToList (name: digest:
-      pkgs.writeTextDir "etc/systemd/system/${name}.service.d/idr-mesh-roll.conf" ''
-        [Service]
-        LoadCredential=idr-mesh-roll:${digest}
-      '')
-    digests;
+    systemd.packages =
+      order.packages
+      ++ lib.mapAttrsToList (name: digest:
+        pkgs.writeTextDir "etc/systemd/system/${name}.service.d/idr-mesh-roll.conf" ''
+          [Service]
+          LoadCredential=idr-mesh-roll:${digest}
+        '')
+      digests;
     systemd.tmpfiles.rules =
       ["d /run/idr-mesh-roll 0755 root root -"]
       ++ map (name: "d /run/idr-mesh-roll/${name} 0755 root root -") (lib.attrNames enabled);
@@ -162,8 +192,9 @@ in {
         AccuracySec = "1s";
       };
     };
+    systemd.generators = order.generators;
     systemd.services = lib.mkMerge [
-      (import ./rolling-order.nix {inherit config lib deferred;})
+      order.services
       {
         idr-mesh-roll-retry = lib.mkIf (deferred != {}) {
           description = "Apply pending mesh service definitions";
@@ -186,7 +217,7 @@ in {
           # commit job can hand it a new port.
           before = lib.optional handoff "idr-network-commit.service";
           after =
-            map (name: "${name}.service") (lib.attrNames synchronous)
+            map (name: "${name}.service") (lib.attrNames (removeAttrs synchronous (lib.attrNames conditional)))
             ++ lib.optional (deferred != {} && config.idr.network.enable && !handoff) "idr-network-commit.service";
           # A forced switch can skip all pre-switch checks. Still submit
           # changed definitions after systemd has reloaded the units.

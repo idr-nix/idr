@@ -6,18 +6,19 @@ module IDR.Mesh.Rolling.Verify (plan, verify) where
 
 import Control.Concurrent (threadDelay)
 import Control.Monad (filterM, unless, when)
-import Data.Aeson (withObject, (.:))
+import Data.Aeson (FromJSON (..), withObject, (.:))
+import Data.ByteString.Char8 qualified as BS
 import Data.List (find)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import IDR.Common.Readiness qualified as Health
 import IDR.Mesh.Common
 import IDR.Mesh.Converge (snapshotDirectory)
-import IDR.Mesh.Identity (MeshPrefix, ServiceId, instanceIdText)
+import IDR.Mesh.Identity (MeshPrefix, ServiceId, instanceIdText, serviceIdText)
 import IDR.Mesh.PeerData (Peer (..), Snapshot (..), parseSnapshot)
 import IDR.Mesh.Peers (snapshotVersion)
 import IDR.Mesh.Readiness qualified as R
@@ -29,61 +30,98 @@ directory, path :: FilePath
 directory = "/run/idr-mesh-roll"
 path = directory </> "verify.json"
 
-type Plan = Map String (Maybe Text)
+data Workload = Workload
+  { prefix :: MeshPrefix,
+    service :: ServiceId,
+    checkReplacement :: Bool,
+    dependencies :: [ServiceId],
+    -- Linked peers are local units, outside the registration snapshot.
+    links :: Map String Bool
+  }
 
--- Only replicas of this service affect the decision. An expired
--- registration can still be a voting member of the application.
-cluster :: ServiceId -> Snapshot -> Either String [Peer]
-cluster service snapshot
-  | Just own <- snapSelf snapshot, peerServiceId own /= service = Left "service ID changed"
-  | Just peer <- find (not . peerPresent) siblings = Left (describePeer peer ++ " has no registration")
-  | Just peer <- find (not . R.eligible . peerReadiness) siblings = Left (describePeer peer ++ " is " ++ T.unpack (R.state (peerReadiness peer)))
-  | otherwise = Right siblings
+instance FromJSON Workload where
+  parseJSON = withObject "deployment workload" $ \o ->
+    Workload <$> o .: "ipv6Prefix" <*> o .: "id" <*> o .: "verify" <*> o .: "dependencies" <*> o .: "links"
+
+data Wait = Background | Startup | Ready (Maybe Text)
+
+-- Replacements that need fresh health, and services whose jobs the
+-- deployment leaves to systemd. Both decisions expire with this plan.
+type Plan = (Map String (Maybe Text), Set.Set String)
+
+-- An expired registration can still be a voting member of the application.
+unhealthy :: [Peer] -> Maybe String
+unhealthy members
+  | Just p <- find (not . peerPresent) members = Just (describePeer p ++ " has no registration")
+  | Just p <- find (not . R.eligible . peerReadiness) members = Just (describePeer p ++ " is " ++ T.unpack (R.state (peerReadiness p)))
+  | otherwise = Nothing
   where
-    siblings = filter ((== service) . peerServiceId) (snapPeers snapshot)
     describePeer = ("replica " ++) . T.unpack . instanceIdText . peerInstanceId
 
 plan :: FilePath -> IO ()
 plan file = do
-  services <- readJson file :: IO (Map String (MeshPrefix, ServiceId))
+  services <- readJson file :: IO (Map String Workload)
   -- A new unit may not even be loaded in the old systemd manager. Its
   -- unavailable properties must not spoil the batch for running members.
   previous <- Set.fromList <$> filterM (doesFileExist . Health.reportPath) (Map.keys services)
-  units <- unitStates (Set.toList previous)
-  let select name (prefix, service) = do
-        let current = Map.lookup name units
-            serving = maybe False unitRunning current
-            -- Systemd can retain the invocation ID of a stopped unit.
-            old = if serving then current >>= unitInvocation else Nothing
-        wasReady <- case old of
-          Just i -> maybe False Health.ready <$> Health.readReadiness name i
-          _ -> pure False
+  let linked = Map.unions (map links (Map.elems services))
+  units <- unitStates (Set.toList (previous <> Map.keysSet linked))
+  let running name = case Map.lookup name units of
+        Just u | unitRunning u && unitNetworkReady u -> unitInvocation u
+        _ -> Nothing
+      fresh name = case running name of
+        Just i -> maybe False Health.ready <$> Health.readReadiness name i
+        _ -> pure False
+  ready <- Set.fromList <$> filterM fresh (Set.toList (previous <> Map.keysSet (Map.filter id linked)))
+  let unavailable (name, checked) = running name == Nothing || (checked && not (Set.member name ready))
+      select name workload = do
         let checkPeers value = do
               scope <- withObject "mesh peer snapshot" (.: "ipv6Prefix") value
-              if scope /= prefix
+              if scope /= prefix workload
                 then pure (Left "mesh prefix changed")
-                else cluster service <$> parseSnapshot prefix value
-            local why = Nothing <$ logLine (name ++ " accepts local startup because " ++ why)
-            require why = Just old <$ logLine (name ++ " requires mesh readiness on replacement because " ++ why)
+                else do
+                  snapshot <- parseSnapshot scope value
+                  pure $ case snapSelf snapshot of
+                    Just own | peerServiceId own /= service workload -> Left "service ID changed"
+                    _ -> Right snapshot
+            local why = Startup <$ logLine (name ++ " accepts local startup because " ++ why)
+            require why = Ready (running name) <$ logLine (name ++ " requires mesh readiness on replacement because " ++ why)
+            defer why = Background <$ logLine ("Skipping the deployment wait for " ++ name ++ " because " ++ why)
         peers <- readStateWith snapshotVersion checkPeers (snapshotDirectory </> name <.> "json")
+        let members = Map.fromListWith (++) [(peerServiceId p, [p]) | Just (Right snapshot) <- [peers], p <- snapPeers snapshot]
+            missing peer =
+              let reason = case Map.lookup peer members of
+                    Nothing -> Just "has no visible members"
+                    Just ps -> unhealthy ps
+               in (("dependency " ++ T.unpack (serviceIdText peer) ++ " ") ++) <$> reason
+            siblings = Map.findWithDefault [] (service workload) members
+            wasReady = Set.member name ready
         case peers of
+          _ | Just why <- listToMaybe (mapMaybe missing (dependencies workload)) -> defer why
+          _ | Just (link, _) <- find unavailable (Map.toList (links workload)) -> defer ("linked dependency " ++ link ++ " is unavailable")
+          _ | not (checkReplacement workload) -> pure Startup
           _ | Set.member name previous && not (Map.member name units) -> local "systemd state is unavailable"
-          _ | serving && not wasReady -> local "the current invocation has no fresh passing health report"
+          _ | maybe False unitRunning (Map.lookup name units) && not wasReady -> local "the current invocation has no fresh passing health report"
           Just (Left why) -> local why
-          Just (Right (_ : _)) -> require "all observed replicas are ready"
+          _ | Just why <- unhealthy siblings -> local why
+          _ | not (null siblings) -> require "all observed replicas are ready"
           _ | wasReady -> require "the local replica is ready and no siblings are visible"
           _ -> local "no running member or healthy cluster was observed"
-  selected <- Map.mapMaybe id <$> Map.traverseWithKey select services
+  decisions <- Map.traverseWithKey select services
+  let selected = Map.fromList [(name, old) | (name, Ready old) <- Map.toList decisions]
+      detached = Set.fromList [name | (name, Background) <- Map.toList decisions]
   createDirectoryIfMissing False directory
-  atomicWritePrivate path (encodeState 1 selected)
+  atomicWritePrivate path (encodeState 2 (selected, detached))
+  unless (Set.null detached) $
+    atomicWritePrivate "/run/nixos/activation-no-wait-list" (BS.pack (unlines [name ++ ".service" | name <- Set.toList detached]))
 
 -- The systemd unit runs after the local starts. Only a new invocation
 -- needs to pass, and every sample must belong to the running process.
-verify :: Int -> IO (Set.Set String) -> IO ()
+verify :: Int -> (Set.Set String -> IO (Set.Set String)) -> IO ()
 verify seconds start = do
-  selected <- fromMaybe Map.empty <$> readState 1 path :: IO Plan
+  (selected, background) <- fromMaybe mempty <$> readState 2 path :: IO Plan
   removeIfExists path
-  detached <- start
+  detached <- start background
   untilTime <- (+ fromIntegral seconds) <$> Health.bootSeconds
   let loop first pending = unless (null pending) $ do
         units <- unitStates pending

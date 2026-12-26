@@ -697,6 +697,10 @@ The client registers both kinds of filesystem as
 Set `fs` to the filesystem name. For an ordinary directory, set
 `directory` to an existing path in that filesystem (default `/`).
 
+Mapping an RBD image or mounting CephFS marks the cluster as a
+[deployment dependency](../mesh/README.md#health-checks-and-rolling-restarts)
+by default. The application still starts only with its devices and mounts.
+
 Mount an image's filesystem or a CephFS directory outside any `StateDirectory`
 of a `DynamicUser` service. Use a mount point under `/srv/<name>` or
 `/mnt/<name>`. If the service's sandbox restricts writes there, add the mount

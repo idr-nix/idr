@@ -70,8 +70,8 @@ superseded name jobId old = do
 
 -- The switch stages definitions after daemon-reload. A retry while /etc
 -- changes may only apply a definition the switch has already staged.
-submit :: Mode -> IO (Map String Action)
-submit mode = withFileLock (directory </> "submit.lock") Exclusive $ \_ -> do
+submit :: Mode -> Set String -> IO (Map String Action)
+submit mode background = withFileLock (directory </> "submit.lock") Exclusive $ \_ -> do
   settings <- fromMaybe Map.empty <$> optionalFile (readJson manifest) :: IO Targets
   staged <- requests
   let targets = case mode of
@@ -82,7 +82,7 @@ submit mode = withFileLock (directory </> "submit.lock") Exclusive $ \_ -> do
   after <- unitStates (Map.keys targets)
   let attempt (name, (g, seconds)) = do
         let oldJob = Map.lookup name staged >>= snd
-            wait = if mode == Switch then seconds else 0
+            wait = if mode == Switch && Set.notMember name background then seconds else 0
             current = Map.lookup name definitions >>= id
         result <- trySync (decide mode name (g, wait) current oldJob (Map.lookup name before, Map.lookup name after))
         action <- case result of
@@ -154,11 +154,11 @@ decide mode name (g, seconds) current owner = \case
         callProcess "systemctl" ["--job-mode=fail", "start", companion ++ ".service"]
 
 retry :: IO ()
-retry = void (submit Retry)
+retry = void (submit Retry Set.empty)
 
-start :: (String -> Int -> IO Bool) -> IO (Set String)
-start waiting = do
-  results <- submit Switch
+start :: (String -> Int -> IO Bool) -> Set String -> IO (Set String)
+start waiting skipped = do
+  results <- submit Switch skipped
   let failed = [why | Failed why <- Map.elems results]
   unless (null failed) (fail (unlines failed))
   -- Batch the systemd observations of all simultaneous restarts. A long

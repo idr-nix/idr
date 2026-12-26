@@ -2,6 +2,8 @@ top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
     guest = pkgs.pkgsLinux;
     id = "777777777777";
+    store = "333333333333";
+    absent = "888888888888";
     test = lib.getExe' guest.coreutils "test";
     app = guest.writers.writeHaskellBin "voice" {libraries = [guest.haskellPackages.unix];} (builtins.readFile ./rolling-window.hs);
   in {
@@ -41,8 +43,42 @@ top: {lib, ...}: {
         };
         systemd.services.voice.environment.REVISION = lib.mkDefault "original";
       };
+      nodes.beta.system.services.app.idr.mesh = {
+        peers.${id}.psk = meshFixture.secret "psk";
+        healthChecks.store = {
+          exec = [test "!" "-e" "/run/offline"];
+          intervalSeconds = 1;
+          successThreshold = 1;
+          failureThreshold = 1;
+        };
+      };
       nodes.alpha = {
-        system.services.voice.idr.mesh.rolling.wait = 4;
+        system.services.voice.idr.mesh = {
+          rolling.wait = 4;
+          peers.${store} = {
+            psk = meshFixture.secret "psk";
+            dependency = true;
+          };
+          peers.${absent}.psk = meshFixture.secret "psk";
+        };
+        system.services.app = {config, ...}: {
+          idr.secrets.marker.template = "one";
+          idr.secrets-restarts = [config.idr.secrets.marker.restartTarget];
+          idr.mesh.peers.${store}.dependency = true;
+          idr.mesh.rolling.enable = true;
+        };
+        system.services.reader = {
+          imports = [
+            (meshFixture.mkService {
+              id = "999999999999";
+              peers = [absent];
+              body = "reader";
+            })
+          ];
+          idr.mesh.peers.${absent}.dependency = true;
+          process.argv = lib.mkForce ["${guest.coreutils}/bin/tail" "-f" "/run/feed"];
+          systemd.service.serviceConfig.RestartSec = "3s";
+        };
         idr.mesh.verificationTimeoutSeconds = 10;
         specialisation = {
           long.configuration.systemd.services.voice = {
@@ -51,6 +87,17 @@ top: {lib, ...}: {
           };
           second.configuration.systemd.services.voice.environment.REVISION = "second";
           third.configuration.systemd.services.voice.environment.REVISION = "third";
+          clients.configuration = {
+            system.services.app.idr.mesh.rolling.restartCheck = ["${guest.coreutils}/bin/cat" "/run/admit"];
+            systemd.services = {
+              app.environment.REVISION = "clients";
+              voice = {
+                environment.REVISION = "clients";
+                serviceConfig.ExecStartPost = ["${guest.coreutils}/bin/cat /run/start-voice"];
+              };
+              reader.wantedBy = lib.mkForce ["multi-user.target"];
+            };
+          };
         };
       };
       testScript =
@@ -77,6 +124,13 @@ top: {lib, ...}: {
           def complete(tag, limit=20):
               alpha.wait_for_unit(tag+".service", timeout=limit)
 
+          def store_state(state):
+              for name in ("voice", "app"):
+                  alpha.wait_until_succeeds(
+                      f"jq -e 'any(.state.peers[]; .serviceId == \"${store}\" and .readiness.state == \"{state}\")' "
+                      f"/run/idr-mesh-agent/peers/{name}.json", timeout=20)
+
+          store_state("ready")
           current("original")
           with subtest("a fast drain waits for slow startup and fresh health"):
               old = value("InvocationID")
@@ -152,12 +206,35 @@ top: {lib, ...}: {
               deploy("bad-health", "second")
               alpha.wait_until_succeeds(f"jq -e '.invocation == \"{old}\" and .phase == \"draining\"' /run/idr-mesh-roll/voice/result.json", timeout=20)
               alpha.succeed("touch /run/unhealthy")
+              beta.succeed("touch /run/offline")
+              store_state("unready")
               alpha.wait_until_succeeds("systemctl is-failed bad-health", timeout=35)
               replacement = value("InvocationID")
               assert replacement != old and value("ActiveState") == "active"
               alpha.succeed("rm /run/unhealthy", "systemctl reset-failed")
               current("second")
               assert value("InvocationID") == replacement
+
+          with subtest("an unavailable dependency leaves restart and startup to systemd"):
+              old = alpha.succeed("systemctl show app -P InvocationID")
+              alpha.succeed("mkfifo /run/admit /run/start-voice")
+              deploy("detached", "clients")
+              complete("detached")
+              alpha.succeed("test -n \"$(systemctl show app -P Job)\"")
+              assert alpha.succeed("systemctl show app -P InvocationID") == old
+              alpha.wait_until_succeeds("test $(systemctl show voice -P SubState) = start-post", timeout=20)
+              alpha.wait_until_succeeds("test $(systemctl show reader -P SubState) = auto-restart")
+              alpha.succeed("touch /run/feed", "echo yes >/run/admit", "echo yes >/run/start-voice")
+              alpha.wait_for_unit("reader.service")
+              alpha.wait_until_succeeds("test -z \"$(systemctl show app -P Job)\" && systemctl is-active app")
+              assert alpha.succeed("systemctl show app -P InvocationID") != old
+              current("clients")
+
+          with subtest("an unrelated failure still fails the switch"):
+              alpha.succeed("systemd-run --unit=independent -p Restart=on-failure -p RestartSec=60 ${guest.coreutils}/bin/false")
+              alpha.wait_until_succeeds("test $(systemctl show independent -P SubState) = auto-restart")
+              status, output = alpha.execute("/run/booted-system/specialisation/clients/bin/switch-to-configuration test 2>&1", timeout=30)
+              assert status == 4 and "units failed: independent.service" in output, output
         '';
     });
   };

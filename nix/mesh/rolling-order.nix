@@ -1,7 +1,9 @@
 {
   config,
   lib,
+  pkgs,
   deferred,
+  conditional,
 }: let
   # A restart in its stop phase holds up any job ordered against it,
   # including starts of already active targets during a later switch.
@@ -13,7 +15,8 @@
     before = ["shutdown.target"];
     conflicts = ["shutdown.target"];
   };
-  workload = name: _: let
+  workloads = deferred // conditional;
+  workload = name: service: let
     secrets = "idr-secrets-for-${name}";
     prerequisites =
       lib.optional config.idr.network.enable config.idr.network.prepareUnit
@@ -21,30 +24,61 @@
   in {
     ${name} = {...}: {
       options.after = lib.mkOption {apply = lib.subtractLists prerequisites;};
-      config = independent;
+      config = lib.mkIf (deferred ? ${name}) independent;
     };
     "idr-mesh-prepare@${name}" = {
       overrideStrategy = "asDropin";
       after = prerequisites;
       wants = prerequisites;
     };
-    "idr-mesh-drain@${name}" = lib.recursiveUpdate independent {
+    "idr-mesh-drain@${name}" = lib.mkIf service.rolling.enable (lib.recursiveUpdate independent {
       overrideStrategy = "asDropin";
       enableDefaultPath = false;
       # Switching back to synchronous restarts removes this drop-in.
       # The running invocation still needs its stop hook.
       unitConfig.X-StopOnRemoval = false;
-    };
+    });
   };
-in
-  lib.concatMapAttrs workload deferred
-  // lib.optionalAttrs (deferred != {} && config.idr.network.enable) {
-    # A direct port handoff needs the listener's startup and readiness.
-    idr-network-commit = {...}: {
-      options.after = lib.mkOption {
-        apply =
-          lib.subtractLists (map (name: "${name}.service")
-            (lib.subtractLists config.idr.network.publishedUnits (lib.attrNames deferred)));
+  published = config.idr.network.publishedUnits;
+  # Keep the ordinary ordering in the system. During a switch, only
+  # override it for services whose jobs can outlive that switch.
+  order = name: service: let
+    before =
+      lib.optional service.rolling.enable "idr-mesh-verify.service"
+      ++ lib.optional (config.idr.network.enable && !lib.elem name published) "idr-network-commit.service";
+  in
+    pkgs.writeTextDir "etc/systemd/system/${name}.service.d/idr-mesh-order.conf" ''
+      [Unit]
+      Before=${lib.concatStringsSep " " before}
+    '';
+in {
+  packages = lib.mapAttrsToList order conditional;
+  # The early generator directory takes precedence over /etc. Removing
+  # the implicit ordering before a target still leaves its Wants intact.
+  generators.idr-mesh-order = lib.mkIf (conditional != {}) (pkgs.writers.writeNu "idr-mesh-order" ''
+    def main [normal: path, early: path, late: path] {
+      let file = "/run/nixos/activation-no-wait-list"
+      if not ($file | path exists) { return }
+      for unit in (open --raw $file | lines) {
+        let dropin = $"($unit).d/idr-mesh-order.conf"
+        if ("/etc/systemd/system" | path join $dropin | path exists) {
+          let path = $early | path join $dropin
+          mkdir ($path | path dirname)
+          "[Unit]\nDefaultDependencies=no\nRequires=sysinit.target\nBefore=shutdown.target\nConflicts=shutdown.target\n" | save $path
+        }
+      }
+    }
+  '');
+  services =
+    lib.concatMapAttrs workload workloads
+    // lib.optionalAttrs (workloads != {} && config.idr.network.enable) {
+      # A direct port handoff needs the listener's startup and readiness.
+      idr-network-commit = {...}: {
+        options.after = lib.mkOption {
+          apply =
+            lib.subtractLists (map (name: "${name}.service")
+              (lib.subtractLists published (lib.attrNames workloads)));
+        };
       };
     };
-  }
+}

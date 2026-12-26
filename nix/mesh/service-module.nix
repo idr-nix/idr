@@ -145,6 +145,22 @@ in {
 
     peers = mkOption {
       type = types.attrsOf (types.submodule (peer @ {name, ...}: {
+        options.dependency = mkOption {
+          type = types.bool;
+          default = false;
+          description = ''
+            Whether this service depends on this peer for normal operation.
+
+            If no member of the peer's cluster is visible before a deployment,
+            or any member is unregistered or unready, the deployment requests
+            the start or restart of this service's main unit without waiting
+            for startup or health checks.
+
+            The service handles the unavailable peer itself. Rolling restart
+            limits and mesh readiness still apply. A directly published port
+            or another unit ordered after this one can still hold up the switch.
+          '';
+        };
         options.etcd = mkOption {
           type = types.nullOr types.str;
           default = null;

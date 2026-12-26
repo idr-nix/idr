@@ -118,7 +118,7 @@ top: {
     links = lib.mapAttrs (id: peer: {
       cluster = peerCluster peer;
       workload = localService id (peerCluster peer);
-      inherit (peer) names routes trust shared activeInbound psk;
+      inherit (peer) names routes trust shared activeInbound psk dependency;
       # Of the routes, this service forwards its own peers for the linked
       # workload, and reaches the others through it.
       forwards = lib.filter (route: peers ? ${route}) peer.routes;

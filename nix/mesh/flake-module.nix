@@ -16,6 +16,19 @@ top: {lib, ...}: {
     ./checks/transport.nix
   ];
 
+  idr.reminders.mesh-switch-no-wait = {
+    description = ''
+      Check whether nixpkgs' switch-to-configuration can submit selected
+      start and restart jobs without waiting for them or counting their
+      failed and auto-restarting units against the switch. Once it can,
+      use its interface in the mesh deployment plan, remove
+      switch-no-wait.patch and the builder override in rolling.nix,
+      and run mesh-rolling-window.
+    '';
+    lastReviewedAt = 1798243200; # 2026-12-26 UTC
+    reviewIntervalSec = 90 * 24 * 60 * 60;
+  };
+
   idr.reminders.mesh-readiness-legacy-reports = {
     description = ''
       Remove the Legacy writer of readiness reports from

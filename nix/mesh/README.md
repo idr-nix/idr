@@ -531,6 +531,7 @@ in {
   config = lib.mkIf cfg.enable {
     system.services.orders = {
       # ... process, mesh ID and peers
+      idr.mesh.peers."333333333333".dependency = true;
       idr.mesh.startupCheck = [
         (lib.getExe pkgs.curl)
         "--silent" "--fail" "--globoff" "--noproxy" "*" "http://[::1]:8080/started"
@@ -578,6 +579,15 @@ cluster. A replica whose registration expired counts as absent until it
 returns or is retired. Without peering between replicas, only local
 readiness is visible. Reloads and unchanged services keep their invocation
 and skip verification.
+
+Mark a peer as a `dependency` on the client that needs it. If the client
+sees no members of that peer before the switch, or any member is unregistered
+or unready, the switch queues the client's start or restart without waiting
+for it. This includes a new client with no peer snapshot yet. The client
+must handle the outage, for example by retrying connections or letting
+systemd restart it. Keep a health check that fails until it can serve.
+This works with or without rolling restarts. The switch can succeed while
+the client is still failing to start.
 
 With `idr.mesh.rolling.enable`, deployments and `systemctl restart` share
 a limit across the replicas of a service. The default `maxUnavailable = 1`

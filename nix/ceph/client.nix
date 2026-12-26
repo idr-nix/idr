@@ -235,6 +235,7 @@ in {
       instanceName = lib.mkIf (perInstance != {}) (lib.mkDefault {generate = true;});
       peers.${cluster.meshId} = {
         inherit (client) psk;
+        dependency = lib.mkIf attaches (lib.mkDefault true);
         shared = ["mons"];
       };
       units = ["ceph-${name}"];
