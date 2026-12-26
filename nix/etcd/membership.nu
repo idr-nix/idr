@@ -296,8 +296,13 @@ def "main serve" [parameters: path] {
   }
 }
 
-def request [cfg: record, message: record] {
+def request [parameters: path, message: record] {
   loop {
+    # A switch can move admission while a learner waits to join or to vote.
+    let cfg = versioned $parameters
+    if $cfg.coordinator == null {
+      error make {msg: "The membership coordinator must already be a voter. Choose another voter to admit this member."}
+    }
     let reply = $message | to json --raw | ^nc -6 -N -w 12 $cfg.coordinator $cfg.port | complete
     if $reply.exit_code == 0 and ($reply.stdout | is-not-empty) {
       let response = $reply.stdout | from json
@@ -311,13 +316,15 @@ def request [cfg: record, message: record] {
 }
 
 def "main join" [parameters: path, etcd: path] {
-  if not (initialized) {
+  if (initialized) {
+    $env.ETCD_INITIAL_CLUSTER = (versioned $parameters).initialCluster
+  } else {
     let saved = if (pending | path exists) { versioned (pending) } else { {} }
-    let live = request (open $parameters) ($saved | insert action "join" | insert reportWait ($env.IDR_ETCD_JOIN_WAIT? != null))
+    let live = request $parameters ($saved | insert action "join" | insert reportWait ($env.IDR_ETCD_JOIN_WAIT? != null))
     if not $live.learner {
       error make {msg: "Refusing to join as an existing voter without its data."}
     }
-    let initial = $env.ETCD_INITIAL_CLUSTER | split row "," | where {|entry| ($entry | split row "=" | last) in $live.urls }
+    let initial = (versioned $parameters).initialCluster | split row "," | where {|entry| ($entry | split row "=" | last) in $live.urls }
     if ($initial | length) != ($live.urls | length) or $env.ETCD_INITIAL_ADVERTISE_PEER_URLS not-in $live.urls {
       error make {msg: "The live etcd roster contains an undeclared peer."}
     }
@@ -335,7 +342,7 @@ def "main confirm-join" [parameters: path] {
   await-log
   if not (pending | path exists) { return }
   let learner = versioned (pending)
-  let result = request (open $parameters) ($learner | insert action "promote")
+  let result = request $parameters ($learner | insert action "promote")
   if $result.id != $learner.id or $result.cluster != $learner.cluster {
     error make {msg: "The learner or its cluster changed during promotion."}
   }

@@ -240,12 +240,36 @@ promotion it can restart from disk with the coordinator offline.
 
 Keep the whole data directory, including `data/idr-learner.json` during a join.
 Retry an interrupted join with the same identity and data. If a learner
-is abandoned, it can block other additions. For permanent retirement,
-fence the old member and use etcd's
-[runtime membership operations](https://etcd.io/docs/v3.7/op-guide/runtime-configuration/)
-to remove its ID while the cluster has quorum. Remove its peer declarations
-when retiring it, or start its replacement with fresh storage after removal.
-IDR never removes a member because it is unreachable or absent from Nix.
+is abandoned, it can block other additions.
+
+To move admission, choose another voter, set `membershipCoordinator` on
+all members and move the cluster's `rbac` declaration and credentials to
+that voter. Deploy together. Changing the coordinator alone leaves all
+running members in place.
+
+### Retire or replace a host member
+
+Move admission first if retiring the coordinator. Stop the old member and
+prevent it from returning with its old storage. Keep it declared as a peer
+until you retire it. For example, retire `gamma` from `main` in the project's
+development shell.
+
+```console
+$ idr-etcd-retire main gamma
+```
+
+The command connects over SSH to the cluster's RBAC controller, removes
+the member by its live ID and reports the remaining members and endpoint
+health. Use `--node <deploy-node>` to select the deployed coordinator.
+`--force` allows a reachable member to be removed. The remaining voters
+must still have quorum.
+
+For a replacement, keep the peer declarations and start the member with
+empty storage. It joins as a new learner. For permanent retirement, remove
+its declarations from the machines. IDR never removes a member just because
+it is unreachable or absent from Nix. Retire one member at a time and wait
+for the cluster to recover between retirements. With manual membership, use
+etcd's [runtime membership operations](https://etcd.io/docs/v3.7/op-guide/runtime-configuration/).
 
 ### Mesh members
 

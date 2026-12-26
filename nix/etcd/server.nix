@@ -78,12 +78,54 @@ top: {
   fallbackMTU = 1420;
   coordinates = instance: instance.membershipCoordinator == instance.name && instance.initialClusterState == "existing";
   coordinators = lib.optionalAttrs raft (lib.filterAttrs (_: coordinates) instances);
+  controllers = lib.filterAttrs (_: instance: (cfg.clusters.${instance.cluster}.rbac or null) != null) coordinators;
+  roster = instance:
+    pkgs.writers.writeJSON "etcd-${instance.cluster}-peers.json" {
+      inherit (instance) name;
+      url = peerURL instance.address;
+      peers = lib.mapAttrs (_: peer: peerURL peer.address) instance.peers;
+    };
   admissionListener = instance: "[${instance.address}]:${toString membershipPort}";
   # NixOS leaves active sockets bound to their old address on a switch.
   admissionUnit = instance: let
     binding = builtins.toJSON [physical.enabled (admissionListener instance)];
   in "idr-etcd-admit-${instance.cluster}-${top.idr-lib.shortHash 16 binding}";
   admission = pkgs.writers.writeNu "idr-etcd-admit" (builtins.readFile ./membership.nu);
+  # Run an operator's request with admission's network, trust and credential.
+  # The transient unit also serializes retirements on this coordinator.
+  retire = instance: let
+    service = config.systemd.services."${admissionUnit instance}@";
+    # Prefer the coordinator itself when the controller can also use the
+    # member being retired. Its client endpoint disappears with the member.
+    own = config.systemd.services.${instance.unit}.environment.ETCD_ADVERTISE_CLIENT_URLS;
+    client = lib.filterAttrs (key: _: lib.hasPrefix "ETCDCTL_" key) service.environment;
+    environment =
+      client
+      // lib.optionalAttrs (lib.elem own (lib.splitString "," client.ETCDCTL_ENDPOINTS)) {
+        ETCDCTL_ENDPOINTS = own;
+      };
+    properties = lib.filterAttrs (key: _:
+      lib.elem key [
+        "NetworkNamespacePath"
+        "Group"
+        "InaccessiblePaths"
+        "BindReadOnlyPaths"
+        "LoadCredential"
+      ])
+    service.serviceConfig;
+    flags =
+      lib.concatLists (lib.mapAttrsToList (key: values: map (value: "--property=${key}=${value}") (lib.toList values)) properties)
+      ++ lib.mapAttrsToList (key: value: "--setenv=${key}=${value}") environment;
+    worker = pkgs.writers.writeNu "idr-etcd-retire" {
+      makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [cfg.clusters.${instance.cluster}.rbac.package pkgs.curl])];
+    } (builtins.readFile ./retire.nu);
+  in
+    pkgs.writers.writeNu "idr-etcd-retire-${instance.cluster}" ''
+      def --wrapped main [...args: string] {
+        let flags = ${builtins.toJSON flags}
+        exec ${config.systemd.package}/bin/systemd-run --quiet --collect --wait --pipe --unit=idr-etcd-retire-${instance.cluster} --property=DynamicUser=yes ...$flags -- ${worker} ${roster instance} ...$args
+      }
+    '';
   deviceUnit =
     if physical.enabled
     then "${manager}.service"
@@ -300,6 +342,9 @@ in {
       systemd.tmpfiles.rules = lib.mkIf (issuing != {}) ["d /var/lib/idr-etcd-tls 0755 root root -"];
     })
     (lib.mkIf raft {
+      environment.etc = lib.mapAttrs' (_: instance:
+        lib.nameValuePair "idr-etcd/retire-${instance.cluster}" {source = retire instance;})
+      controllers;
       idr.secrets-used = lib.attrValues networkSecrets;
       idr.network.wireguardMTU.interfaces.etcd = {
         inherit interface fallbackMTU;
@@ -429,11 +474,6 @@ in {
         // lib.mapAttrs' (_: instance: let
           unit = "idr-etcd-rbac-${instance.cluster}";
           rbac = cfg.clusters.${instance.cluster}.rbac;
-          peers = pkgs.writers.writeJSON "etcd-${instance.cluster}-peers.json" {
-            inherit (instance) name;
-            url = peerURL instance.address;
-            peers = lib.mapAttrs (_: peer: peerURL peer.address) instance.peers;
-          };
         in
           lib.nameValuePair "${admissionUnit instance}@" ((controller instance.cluster rbac).client {
             description = "Admit a declared etcd peer to ${instance.cluster}";
@@ -451,9 +491,10 @@ in {
               StandardError = "journal";
               TimeoutStartSec = "30s";
               LoadCredential = "root-password:${rbac.rootPassword.path}";
-              ExecStart = "${admission} serve ${peers}";
+              ExecStart = "${admission} serve ${roster instance}";
             };
-          })) (lib.filterAttrs (_: instance: (cfg.clusters.${instance.cluster}.rbac or null) != null) coordinators)
+          }))
+        controllers
         // lib.mapAttrs' (_: instance:
           lib.nameValuePair instance.unit {
             requires = lib.optional (!physical.enabled) deviceUnit;

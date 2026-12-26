@@ -5,9 +5,8 @@
   lib,
   etcdTrust,
   ...
-}: {
-  imports = [(lib.modules.importApply ./fixture.nix {inherit top authority;})];
-  nodes.alpha = {config, ...}: {
+}: let
+  controller = {config, ...}: {
     idr.secrets = lib.genAttrs ["root-password" "application-password"] (_: {
       sopsFile = ./fixtures/initial.enc.json;
       format = "json";
@@ -57,4 +56,8 @@
       };
     };
   };
+in {
+  imports = [(lib.modules.importApply ./fixture.nix {inherit top authority;})];
+  _module.args.etcdController = controller;
+  nodes.alpha = controller;
 }

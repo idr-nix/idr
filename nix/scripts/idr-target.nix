@@ -32,7 +32,7 @@ in {
       if sshUsers == []
       then null
       else builtins.head sshUsers;
-    sshOpts = lib.concatMap (settings: settings.sshOpts or []) settings;
+    sshOpts = builtins.concatMap (settings: settings.sshOpts or []) settings;
     fastConnection = lib.findFirst (value: value != null) false (map (settings: settings.fastConnection or null) settings);
     inherit diskKey;
     disks = map (disk: disk.path) (builtins.attrValues meta.disko.disks);

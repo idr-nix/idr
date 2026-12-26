@@ -30,6 +30,13 @@ top: {
       source ${scripts}/idr-unlock-disks.nu
     '';
 
+  idr-etcd-retire =
+    pkgs.writers.writeNuBin "idr-etcd-retire" {
+      makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.nix idrSsh])];
+    } ''
+      source ${scripts}/idr-etcd-retire.nu
+    '';
+
   idr-copy-extra-files =
     pkgs.writers.writeNuBin "idr-copy-extra-files" {
       makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.coreutils pkgs.nix pkgs.sops idrSsh pkgs.openssh])];
@@ -67,6 +74,11 @@ in {
       name = "idr-unlock-disks";
       package = idr-unlock-disks;
       help = "Unlock a machine's disks over SSH";
+    }
+    {
+      name = "idr-etcd-retire";
+      package = idr-etcd-retire;
+      help = "Remove a retired host member through the etcd membership coordinator";
     }
     {
       name = "idr-anywhere";

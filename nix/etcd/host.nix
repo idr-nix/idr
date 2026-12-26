@@ -16,7 +16,8 @@
   memberAddress = address cfg.ipv6Prefix cfg.cluster;
   inherit (serves cfg) https http;
   coordinator = cfg.membershipCoordinator;
-  joining = coordinator != null && coordinator != cfg.name && cfg.initialClusterState == "existing";
+  automatic = coordinator != null && cfg.initialClusterState == "existing";
+  joining = automatic && coordinator != cfg.name;
   node = pkgs.writers.writeNu "idr-etcd-join" {
     makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.coreutils pkgs.netcat])];
   } (builtins.readFile ./membership.nu);
@@ -26,10 +27,11 @@
   };
   checked = cfg.peers != {} && metricsURL != "";
   admissionWait = "idr-etcd-join-${top.idr-lib.shortHash 16 unit}";
-  parameters = pkgs.writers.writeJSON "etcd-${unit}-join.json" {
-    coordinator = cfg.peers.${coordinator}.address or "";
-    port = membershipPort;
-  };
+  parameters = config.configData."membership.json".path;
+  initialCluster = lib.concatStringsSep "," (
+    ["${cfg.name}=${peerURL cfg.address}"]
+    ++ lib.mapAttrsToList (name: peer: "${name}=${peerURL peer.address}") cfg.peers
+  );
   issuing = cfg.ca != null;
   files = lib.filter (file: file != null) [cfg.cert cfg.certKey];
   # etcd reopens the served files at each handshake.
@@ -156,10 +158,10 @@ in {
       else if https
       then toString cfg.certKey.path
       else null;
-    initial-cluster = lib.concatStringsSep "," (
-      ["${cfg.name}=${peerURL cfg.address}"]
-      ++ lib.mapAttrsToList (name: peer: "${name}=${peerURL peer.address}") cfg.peers
-    );
+    initial-cluster =
+      if automatic
+      then null
+      else initialCluster;
     initial-cluster-state = cfg.initialClusterState;
     initial-advertise-peer-urls = peerURL cfg.address;
     listen-peer-urls = peerURL "::";
@@ -178,7 +180,7 @@ in {
     if checked
     then "exec"
     else "notify";
-  launcher = lib.optionals joining [node "join" parameters];
+  launcher = lib.optionals automatic [node "join" parameters];
   groups = lib.optional issuing (tlsGroup name) ++ map (secret: secret.group) files;
 
   config = {
@@ -212,11 +214,20 @@ in {
       }
     ];
     idr.secrets-used = files ++ lib.optional issuing cfg.ca.caKey;
+    # Moving admission between voters must leave every member's unit unchanged.
+    configData = lib.mkIf automatic {
+      "membership.json".text = builtins.toJSON {
+        version = 1;
+        inherit initialCluster;
+        coordinator = cfg.peers.${coordinator}.address or null;
+        port = membershipPort;
+      };
+    };
     idr.network.units = lib.optional joining "promote";
     systemd.services = lib.mkIf joining {promote = membership.promote "confirm-join" [];};
     systemd.service = {
       description = "etcd member ${name}";
-      environment.IDR_ETCD_JOIN_WAIT = lib.mkIf (joining && checked) "/run/${admissionWait}";
+      environment.IDR_ETCD_JOIN_WAIT = lib.mkIf (automatic && checked) "/run/${admissionWait}";
       # Keep quorum available until the switch can start the replacement.
       stopIfChanged = false;
       wants = targets;
@@ -226,8 +237,8 @@ in {
       unitConfig.AssertPathExists = ["!${lib.replaceStrings ["%"] ["%%"] (toString config.idr.dataDirs.default.path)}/member"];
       serviceConfig = {
         AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
-        RuntimeDirectory = lib.optional (joining && checked) admissionWait;
-        User = lib.mkIf joining membership.user;
+        RuntimeDirectory = lib.optional (automatic && checked) admissionWait;
+        User = lib.mkIf automatic membership.user;
         ExecStartPost = lib.optional checked "${node} startup ${metricsURL}";
       };
     };
