@@ -49,8 +49,8 @@
         message = "Each forward proxy configured in ${path} for service ${toString meshId} must use a different listener port.";
       }
       {
-        assertion = proxies == [] || (meshId != id && mesh.ipv6Prefix != null);
-        message = "A forward proxy client needs its own mesh ID and a different gateway mesh ID for ${path}.";
+        assertion = proxies == [] || (mesh.enable && meshId != id && mesh.ipv6Prefix != null);
+        message = "A forward proxy client needs idr.mesh.enable = true and an idr.mesh.id different from the gateway's for ${path}.";
       }
       {
         assertion = proxies == [] || network.effectiveUplinkRoutes == [];

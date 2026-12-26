@@ -94,6 +94,25 @@
     && gateway.idr.secrets.token.source.exec == link.egress.secrets.token.exec
     && map (host: host.name) table.virtual_hosts == [name];
   wrongImport = gatewayFor ids.public gateways.partner.module;
+  outside = let
+    client = {
+      imports = [top.self.modules.service.envoy-gateways];
+      process.argv = ["worker"];
+      idr.envoy.gateways.public = {
+        id = ids.public;
+        psk.exec = "printf public-psk";
+        ingress = {};
+      };
+    };
+  in
+    (meshMachine {
+      anonymous = client;
+      disabled = {
+        imports = [client];
+        idr.mesh.id = appId;
+        idr.mesh.enable = false;
+      };
+    }).system.services;
   otherMesh =
     (meshMachineWithPrefix "fd00:aaaa:bbbb" {
       proxy = {
@@ -115,6 +134,7 @@ in
   lib.assertMsg (failed app == [] && lib.attrNames app.idr.mesh.peers == lib.sort lib.lessThan (lib.attrValues ids) && app.process.argv == ["worker"] && !(app.configData ? "envoy.json")) "A workload must use the gateways bound by its role while running its own process."
   && lib.assertMsg (!(boot ? gateways) && lib.attrNames envoyApp.idr.mesh.peers == lib.attrNames app.idr.mesh.peers) "An Envoy workload may itself use gateways and must keep their declarations out of its bootstrap."
   && lib.assertMsg (lib.all lib.id (lib.mapAttrsToList works ids)) "Each gateway must receive only its own routes, secrets and grants, with the corresponding PSK, DNS, trust and proxy URL on the workload."
+  && lib.assertMsg (failed outside.disabled == [] && lib.any (lib.hasInfix "idr.mesh.id") (failed outside.anonymous)) "A workload outside the mesh can keep its gateway declarations with its configured mesh ID."
   && lib.assertMsg (lib.all (gateway:
     lib.any (lib.hasInfix "imports the idr.envoy.gateways.partner.module") (failed gateway)
     && gateway.idr.mesh.peers == {}

@@ -1,4 +1,4 @@
-# The external processor shared by the HTTP attachments of one mesh gateway.
+# The external processor shared by the HTTP attachments of one gateway.
 top: {
   config,
   lib,
@@ -13,6 +13,7 @@ top: {
   engine = builtins.hashString "sha256" processor;
   unit = config.systemd.unitName or (baseNameOf (dirOf config.configData.generation.path));
   enabled = cfg.policies != {};
+  mesh = config.idr.mesh.enable;
 
   # A Unix socket path has at most 107 bytes even when the service's unit
   # name is much longer.
@@ -49,13 +50,13 @@ top: {
 in {
   _class = "service";
   key = toString ./service-module.nix;
-  imports = [top.self.modules.service.mesh];
+  imports = [(lib.modules.importApply ../mesh/service-module.nix top)];
 
   options.idr.coraza = {
     port = mkOption {
       type = types.ints.between 1 65535;
       default = 1023;
-      description = "Loopback TCP port of this gateway's Coraza processor in its mesh network namespace.";
+      description = "Loopback TCP port of this gateway's Coraza processor in its network namespace.";
     };
     policies = mkOption {
       internal = true;
@@ -106,7 +107,9 @@ in {
           exec ${processor} load "$@" --control ${lib.escapeShellArg control} ${manifest}
         '';
 
-    idr.mesh.units = lib.optional enabled "coraza";
+    idr.mesh.units = lib.optional (enabled && mesh) "coraza";
+    idr.network.units = lib.optional (enabled && !mesh) "coraza";
+    systemd.service.wants = lib.optional (enabled && !mesh) companion;
     systemd.service.after = lib.optional enabled companion;
     # NixOS applies reloads before restarting changed units. A change to the
     # endpoint or engine must start the gateway after its new processor is
@@ -116,6 +119,7 @@ in {
     systemd.services = lib.optionalAttrs enabled {
       coraza = {
         description = "Coraza HTTP processor for ${unit}";
+        unitConfig.StopWhenUnneeded = lib.mkIf (!mesh) true;
         # The gateway releases the removed unit after draining.
         unitConfig.X-StopOnRemoval = false;
         stopIfChanged = false;

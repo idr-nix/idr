@@ -132,7 +132,7 @@ in {
     };
   };
 
-  config = lib.mkIf cfg.enable {
+  config = lib.mkIf (cfg.enable && config.idr.mesh.enable) {
     assertions = let
       # The map has the authority of every peer whose `ca` the service
       # trusts, and a reload follows a change of the shared values that it

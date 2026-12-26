@@ -1,8 +1,7 @@
 ## Envoy
 
-Run [Envoy](https://www.envoyproxy.io) as a workload on the
-[IDR service mesh](../mesh/README.md). For example, Envoy can serve as an
-ingress or egress gateway for applications.
+Run [Envoy](https://www.envoyproxy.io) locally or as a gateway on the
+[IDR service mesh](../mesh/README.md).
 
 Import `modules.service.envoy` into a modular service and write its
 configuration in Envoy's own formats:
@@ -13,6 +12,36 @@ configuration in Envoy's own formats:
 - Set Envoy's
   [bootstrap fields](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/bootstrap/v3/bootstrap.proto),
   such as `overload_manager`, directly under `idr.envoy`.
+
+### Local Envoy
+
+Use the [network module](../network/README.md#place-a-service) to place
+Envoy with an application. Here both services share the loopback interface
+of `jobs`. The application can reach Envoy on port 8081.
+
+```nix
+{
+  idr.network.namespaces.jobs = {};
+  system.services = {
+    worker.idr.network.join = "jobs";
+    proxy = {
+      imports = [top.inputs.idr.modules.service.envoy];
+      idr.network.join = "jobs";
+      idr.envoy.httpRedirect = {
+        enable = true;
+        port = 8081;
+      };
+    };
+  };
+}
+```
+
+To join a mesh workload, set the proxy's `idr.network.join` to that
+workload's unit name without `.service`. They share network access and
+DNS and keep their own credentials. Use each service's
+[generated telemetry endpoints](../telemetry/README.md#what-the-collector-reaches)
+in a shared namespace. Set `idr.mesh.id` on Envoy when it needs its own
+mesh identity, for example to use `meshClusters`.
 
 ### Gateways
 
@@ -1224,7 +1253,7 @@ in {
 };
 ```
 
-- In Envoy's network namespace, the collector takes OTLP on localhost, at
+- In a namespace of Envoy's own, the collector takes OTLP on localhost, at
   `idr.telemetry.otlp.grpcPort`.
 - Envoy continues the trace of a request that has a `traceparent` header, and
   starts one for a request without it. It passes `traceparent` on to the

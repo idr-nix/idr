@@ -1,6 +1,7 @@
 # The Envoy gateways a workload connects to and the module each imports.
 top: {
   config,
+  options,
   systemdPackage,
   lib,
   ...
@@ -183,7 +184,7 @@ top: {
       ...
     }: let
       target = config.idr.mesh;
-      selected = target.id == id && mesh.ipv6Prefix != null && target.ipv6Prefix == mesh.ipv6Prefix;
+      selected = mesh.enable && target.enable && target.id == id && mesh.ipv6Prefix != null && target.ipv6Prefix == mesh.ipv6Prefix;
       genericSecrets = secrets: {
         idr.secrets = secrets;
         idr.envoy = _: {
@@ -204,7 +205,10 @@ top: {
             ++ [
               {
                 assertion = selected;
-                message = "The gateway with mesh ID ${toString target.id} in mesh ${toString target.ipv6Prefix} imports the ${path}.module of service ${meshId}, whose ${path}.id is ${toString id} in mesh ${toString mesh.ipv6Prefix}.";
+                message =
+                  if !mesh.enable || !target.enable
+                  then "${path}.module needs idr.mesh.id and idr.mesh.enable = true on both the workload and its gateway."
+                  else "The gateway with mesh ID ${toString target.id} in mesh ${toString target.ipv6Prefix} imports the ${path}.module of service ${meshId}, whose ${path}.id is ${toString id} in mesh ${toString mesh.ipv6Prefix}.";
               }
             ];
         }
@@ -224,7 +228,7 @@ top: {
 in {
   _class = "service";
   key = toString ./gateways.nix;
-  imports = [top.self.modules.service.mesh];
+  imports = [(lib.modules.importApply ../mesh/service-module.nix top)];
 
   options.idr.envoy.gateways = mkOption {
     type = types.attrsOf (types.submodule ({
@@ -272,7 +276,14 @@ in {
   config = lib.mkMerge [
     (exposure.config grants)
     {
-      assertions = lib.concatMap (gateway: gateway.assertions) connections;
+      assertions =
+        [
+          {
+            assertion = gateways == {} || options.idr.mesh.id.isDefined;
+            message = "Set idr.mesh.id on the workload that declares idr.envoy.gateways.";
+          }
+        ]
+        ++ lib.concatMap (gateway: gateway.assertions) connections;
       idr.mesh.peers = lib.mkMerge (map (gateway: {${gateway.id} = gateway.peer;}) connections);
       idr.secrets-recipients = lib.concatMap (gateway: gateway.recipients) connections;
     }

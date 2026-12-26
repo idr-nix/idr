@@ -7,13 +7,14 @@
 }: let
   typed = type: {"@type" = "type.googleapis.com/envoy.extensions.${type}";};
   pkgs = top.inputs.nixpkgs.legacyPackages.${system};
-  machine = services:
+  machine = machineWith top.self.modules.nixos.mesh;
+  machineWith = network: services:
     (top.inputs.nixpkgs.lib.nixosSystem {
       inherit system;
       specialArgs = {inherit (top) inputs;};
       modules = [
         {
-          imports = builtins.attrValues {inherit (top.self.modules.nixos) mesh sops secrets systemd;};
+          imports = [network] ++ builtins.attrValues {inherit (top.self.modules.nixos) sops secrets systemd;};
           system.services = services;
         }
       ];
@@ -24,6 +25,18 @@
     idr.mesh.id = "222222222222";
   };
   service = (machine {proxy = envoy proxy;}).system.services.proxy;
+  standalone =
+    machineWith {
+      imports = [top.self.modules.nixos.network (lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})];
+      idr.network.namespaces.jobs = {};
+    } {
+      local = {
+        imports = [top.self.modules.service.envoy];
+        idr.network.join = "jobs";
+        idr.envoy.httpRedirect.enable = true;
+      };
+      root.imports = [top.self.modules.service.envoy];
+    };
   tcpAdmin =
     (machine {
       proxy = envoy {
@@ -1415,6 +1428,17 @@
   bundle = lib.findFirst (secret: secret.name == "bundle") null (file "validate.json").static_resources.secrets;
 in
   import ./gateways.nix {inherit lib top meshMachine meshMachineWithPrefix forwardGatewayFor failed;}
+  && lib.assertMsg (let
+    inherit (standalone.systemd) services;
+    inherit (standalone.system.services) local root;
+  in
+    !local.idr.mesh.enable
+    && !root.idr.mesh.enable
+    && failed local == []
+    && failed root == []
+    && services.local.serviceConfig.NetworkNamespacePath == "/run/idr-network/namespaces/jobs/namespace"
+    && lib.hasSuffix " ${services.local.serviceConfig.NetworkNamespacePath}" services.local-metrics.serviceConfig.ExecStart
+    && lib.hasSuffix " /proc/self/ns/net" services.root-metrics.serviceConfig.ExecStart) "Envoy and its metrics must follow network placement without a mesh."
   && lib.assertMsg ((file "envoy.json").node.metadata.weights == [1 2 1]) "Opaque lists must keep their order and repeated elements."
   && lib.assertMsg (refused {} null && refused {} {} && refused domainMatch apiMatch) "An egress must identify services without a reachable HTTP chain, including when a more specific TCP chain takes all matching names and addresses."
   && lib.assertMsg (!(refused apiMatch domainMatch)) "An HTTP chain serving additional names and addresses remains a valid Coraza attachment."

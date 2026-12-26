@@ -610,8 +610,8 @@ in {
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = config.idr.mesh.id != null && config.idr.mesh.ipv6Prefix != null;
-        message = "idr.forwardProxy needs a mesh workload.";
+        assertion = config.idr.mesh.enable && config.idr.mesh.ipv6Prefix != null;
+        message = "idr.forwardProxy requires idr.mesh.id and idr.mesh.enable = true in a configured mesh cluster.";
       }
       {
         assertion = !(lib.any published grants);

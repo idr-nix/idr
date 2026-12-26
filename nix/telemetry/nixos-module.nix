@@ -50,6 +50,7 @@ top: {
     };
     config.idr.telemetry = {
       inherit (plan) collecting;
+      networkNamespace = namespace;
       otlp = lib.mkIf (otlp != null) {inherit (otlp) grpc http;};
       pyroscope.address = lib.mkIf (pyroscope != null) pyroscope;
       collector.inventory = lib.mkIf (plan.collector == source) plan.inventory;

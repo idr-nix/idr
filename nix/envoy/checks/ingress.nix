@@ -319,6 +319,15 @@ top: {lib, ...}: {
               };
               systemd.service.wantedBy = lib.mkOverride 900 [];
             };
+            system.services.local-proxy = {
+              imports = [top.self.modules.service.envoy];
+              idr.network.join = "ingress";
+              idr.envoy.httpRedirect = {
+                enable = true;
+                port = 8081;
+              };
+              systemd.service.wantedBy = lib.mkOverride 900 [];
+            };
             # A deployment starts reloads in the order of the names: this one
             # before the resolver's.
             system.services.client = {
@@ -660,6 +669,14 @@ top: {lib, ...}: {
           with subtest("Envoy's statistics reach the telemetry collector"):
               for path in ["/run/ingress-metrics/envoy.prom", "/run/idr-telemetry/files/ingress/envoy.prom"]:
                   alpha.wait_until_succeeds(f"grep -qx 'envoy_server_live{{service=\"ingress\"}} 1' {path}", timeout=60)
+
+          with subtest("a second Envoy shares the ingress's network and writes its own metrics"):
+              alpha.succeed("systemctl start local-proxy.service")
+              headers = alpha.succeed(inside("curl -sS -I http://127.0.0.1:8081/", "ingress"))
+              assert headers.startswith("HTTP/1.1 301"), headers
+              alpha.succeed("systemctl start local-proxy-metrics.service")
+              alpha.succeed("grep -qx 'envoy_server_live{service=\"local-proxy\"} 1' /run/local-proxy-metrics/envoy.prom")
+              alpha.succeed("systemctl stop local-proxy.service")
 
           with subtest("published HTTPS and HTTP/3 reach Vaultwarden over the mesh with the client's address"):
               for address in ["2001:db8:1::1", "192.168.1.1"]:

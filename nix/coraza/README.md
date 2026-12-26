@@ -284,8 +284,9 @@ or port restarts the gateway. Rule edits use the gateway's normal reload. IDR
 validates rules before activation. In-flight requests keep their original
 policy.
 
-The processor listens on loopback in the gateway's mesh network namespace.
-Set `idr.coraza.port` on the gateway if the default port `1023` is in use.
+The processor listens on loopback in the gateway's network namespace,
+on port `1023` by default. Give gateways sharing a namespace distinct
+`idr.coraza.port` values.
 [Service port conventions](../../docs/ports.md).
 
 On the gateway host, read the processor's journal for rule matches and failures.

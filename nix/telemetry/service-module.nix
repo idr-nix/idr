@@ -52,6 +52,12 @@ in {
         internal = true;
         description = "Whether a collector runs on the machine, which the machine sets. A module can run a writer of telemetry only then.";
       };
+      networkNamespace = mkOption {
+        type = types.nullOr types.str;
+        readOnly = true;
+        internal = true;
+        description = "Network namespace path of the main unit for telemetry helpers, or null in the root namespace.";
+      };
       collector = {
         enable = mkOption {
           type = types.bool;

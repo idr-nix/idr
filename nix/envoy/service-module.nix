@@ -944,7 +944,7 @@ top: {
   # Source matching changes no credentials. Its publication check needs
   # the enabled units, whose names depend on secret subscriptions.
   references = lib.unique (staticReferences ++ collect (addOwnChains inspected.resources) ++ lib.optional cfg.signer.issue signerCa);
-  inherit (config.idr.telemetry) collecting;
+  inherit (config.idr.telemetry) collecting networkNamespace;
   # Only the supervisor can read the default private admin socket. A TCP
   # listener with a known address can be scraped directly in the namespace.
   metricsEndpoint = let
@@ -1567,6 +1567,10 @@ in {
     {
       assertions = [
         {
+          assertion = config.idr.mesh.enable || (cfg.meshClusters == {} && !cfg.meshTls.enable && cfg.caSecret == null);
+          message = "idr.envoy.meshClusters, idr.envoy.meshTls.enable and idr.envoy.caSecret require idr.mesh.id and idr.mesh.enable = true.";
+        }
+        {
           assertion = lib.all (target: config.idr.mesh.peers ? ${target.peer}) (lib.attrValues cfg.meshClusters);
           message = "Each idr.envoy.meshClusters peer must be declared in idr.mesh.peers.";
         }
@@ -1790,7 +1794,11 @@ in {
             environment.IDR_ENVOY_RUNTIME = runtime;
             serviceConfig = {
               Type = "oneshot";
-              ExecStart = "${supervisor} metrics ${metricsFile} ${unit} /run/idr-mesh-netns/${unit}/namespace";
+              ExecStart = "${supervisor} metrics ${metricsFile} ${unit} ${
+                if networkNamespace == null
+                then "/proc/self/ns/net"
+                else networkNamespace
+              }";
               RuntimeDirectory = metricsDirectory;
               RuntimeDirectoryMode = "0700";
               # Kept between runs, which a oneshot's runtime directory is not;
