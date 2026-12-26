@@ -22,6 +22,8 @@ in {
       ../livekit/checks/standalone.nix
       ../livekit-egress/checks/recording.nix
       ../livekit-egress/checks/web.nix
+      ../livekit-ingress/checks/streams.nix
+      ../livekit-ingress/checks/whip.nix
       ../livekit-sip/checks/bridge.nix
       ../livekit-sip-resources/checks/resources.nix
     ]
