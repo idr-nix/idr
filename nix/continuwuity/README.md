@@ -270,8 +270,8 @@ in {
 };
 ```
 
-For MatrixRTC, use a client that supports sticky events and the Matrix
-LiveKit token endpoints.
+For MatrixRTC, use a client such as [Element Web](../element-web/README.md#calls)
+that supports sticky events and the Matrix LiveKit token endpoints.
 Continuwuity checks membership and issues tokens.
 Use a dedicated [LiveKit](../livekit/README.md) deployment, since automatic
 room creation and webhook signing apply to the whole cluster. Set up

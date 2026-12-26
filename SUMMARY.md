@@ -58,6 +58,7 @@
 - [LiveKit Ingress](./nix/livekit-ingress/README.md)
 - [TURN and STUN gateways](./nix/coturn/README.md)
 - [Matrix with Continuwuity](./nix/continuwuity/README.md)
+- [Element Web](./nix/element-web/README.md)
 - [Telegram bridge for Matrix](./nix/mautrix-telegram/README.md)
 - [Mail gateways](./nix/kumomta/README.md)
 - [Ceph](./nix/ceph/README.md)
