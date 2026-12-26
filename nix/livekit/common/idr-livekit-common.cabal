@@ -1,0 +1,22 @@
+cabal-version: 3.0
+name:          idr-livekit-common
+version:       0.1.0.0
+build-type:    Simple
+license:       MIT
+synopsis:      Short-lived API credentials for IDR's LiveKit services
+
+library
+  default-language:   GHC2021
+  default-extensions: OverloadedStrings
+  ghc-options:        -Wall -Werror=incomplete-patterns
+  hs-source-dirs:     src
+  exposed-modules:    IDR.LiveKit.Token
+  build-depends:
+    , aeson
+    , base
+    , base64-bytestring
+    , bytestring
+    , crypton
+    , ram
+    , text
+    , time

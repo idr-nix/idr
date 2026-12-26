@@ -17,6 +17,9 @@ in {
       ../connectivity/server/checks/server.nix
       ../etcd/admission/checks/admission.nix
       ../etcd/etcd-proxy/checks/etcd-proxy-service.nix
+      ../livekit/checks/cluster.nix
+      ../livekit/checks/rotation.nix
+      ../livekit/checks/standalone.nix
     ]
     ++ lib.concatMap (directory: top.idr-lib.importModules directory top) [
       ../goose/checks

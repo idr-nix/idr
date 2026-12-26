@@ -19,5 +19,6 @@ haskellPackages.extend (final: previous: {
   idr-turn = final.callPackage ../connectivity/turn {};
   idr-underlay = final.callPackage (import ../connectivity/library.nix ../connectivity/physical) {};
   idr-sip-common = final.callPackage ../sip/common {};
+  idr-livekit-common = final.callPackage ../livekit/common {};
   idr-envoy-sds-api = final.callPackage ../envoy/sds-api {inherit protobuf;};
 })
