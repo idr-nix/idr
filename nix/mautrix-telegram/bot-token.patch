@@ -1,0 +1,32 @@
+Keep the bot token out of login errors. The Bot API takes the token in the
+URL, which net/http includes in its errors. The bridge logs them and sends
+them to the user, so a failed connection would disclose the token.
+
+--- a/pkg/connector/loginbot.go
++++ b/pkg/connector/loginbot.go
+@@ -21 +21,2 @@
+-	"encoding/json"
++	"encoding/json"
++	"errors"
+@@ -23 +24,2 @@
+-	"net/http"
++	"net/http"
++	"net/url"
+@@ -102 +104,10 @@
+-func logoutBotAPI(ctx context.Context, token string, client *http.Client) error {
++// withoutURL drops the request URL from an HTTP error, as it contains the bot token.
++func withoutURL(err error) error {
++	var urlErr *url.Error
++	if errors.As(err, &urlErr) {
++		return urlErr.Err
++	}
++	return err
++}
++
++func logoutBotAPI(ctx context.Context, token string, client *http.Client) error {
+@@ -105 +116 @@
+-		return fmt.Errorf("failed to prepare request: %w", err)
++		return fmt.Errorf("failed to prepare request: %w", withoutURL(err))
+@@ -109 +120 @@
+-		return fmt.Errorf("failed to send request: %w", err)
++		return fmt.Errorf("failed to send request: %w", withoutURL(err))
