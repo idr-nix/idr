@@ -15,6 +15,9 @@ in {
       ../connectivity/nats/checks/rendezvous.nix
       ../connectivity/turn/check/default.nix
       ../connectivity/server/checks/server.nix
+      ../continuwuity/checks/ha.nix
+      ../continuwuity/checks/rtc.nix
+      ../continuwuity/checks/server.nix
       ../envoy/checks/forward-proxy.nix
       ../etcd/admission/checks/admission.nix
       ../etcd/etcd-proxy/checks/etcd-proxy-service.nix

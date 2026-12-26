@@ -57,6 +57,7 @@
 - [LiveKit Egress](./nix/livekit-egress/README.md)
 - [LiveKit Ingress](./nix/livekit-ingress/README.md)
 - [TURN and STUN gateways](./nix/coturn/README.md)
+- [Matrix with Continuwuity](./nix/continuwuity/README.md)
 - [Mail gateways](./nix/kumomta/README.md)
 - [Ceph](./nix/ceph/README.md)
 - [RustFS](./nix/rustfs/README.md)

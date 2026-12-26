@@ -1,0 +1,317 @@
+--- a/src/admin/appservice/commands.rs
++++ b/src/admin/appservice/commands.rs
+@@ -47,1 +47,2 @@
+-	pub(super) async fn show_appservice_config(&self, appservice_identifier: String) -> Result {
++	pub(super) async fn show_appservice_config(&self, appservice_identifier: String) -> Result {
++		self.services.appservice.ensure_manual(&appservice_identifier)?;
+--- a/src/admin/query/appservice.rs
++++ b/src/admin/query/appservice.rs
+@@ -25,1 +25,2 @@
+-		| AppserviceCommand::GetRegistration { appservice_id } => {
++		| AppserviceCommand::GetRegistration { appservice_id } => {
++			services.appservice.ensure_manual(&appservice_id)?;
+--- a/src/core/config/mod.rs
++++ b/src/core/config/mod.rs
+@@ -736,1 +736,8 @@
+-	pub sender_retry_backoff_limit: u64,
++	pub sender_retry_backoff_limit: u64,
++
++	/// Appservice IDs and their registration files, read at startup.
++	#[serde(default)]
++	pub appservice_registration_files: BTreeMap<String, PathBuf>,
++
++	/// Write the initial registration token here instead of printing it.
++	pub first_account_token_path: Option<PathBuf>,
+--- a/src/service/appservice/mod.rs
++++ b/src/service/appservice/mod.rs
+@@ -4,1 +4,1 @@
+-use std::{collections::BTreeMap, sync::Arc};
++use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf, sync::Arc};
+@@ -16,1 +16,2 @@
+-	registration_info: SyncRwLock<Registrations>,
++	registration_info: SyncRwLock<Registrations>,
++	files: BTreeMap<String, PathBuf>,
+@@ -33,1 +34,9 @@
+-#[async_trait]
++const FILE_IDS: &[u8] = b"appservice_file_ids_v1";
++
++fn conflicts(a: &Registration, b: &Registration) -> bool {
++	a.id == b.id || a.sender_localpart == b.sender_localpart
++		|| a.as_token == b.as_token || a.hs_token == b.hs_token
++		|| a.hs_token == b.as_token || a.as_token == b.hs_token
++}
++
++#[async_trait]
+@@ -37,1 +46,2 @@
+-			registration_info: SyncRwLock::new(BTreeMap::new()),
++			registration_info: SyncRwLock::new(BTreeMap::new()),
++			files: args.server.config.appservice_registration_files.clone(),
+@@ -49,15 +59,30 @@
+-	async fn worker(self: Arc<Self>) -> Result {
+-		// First, collect all appservices to check for token conflicts
+-		let appservices: Vec<(String, Registration)> = self.iter_db_ids().try_collect().await?;
+-
+-		// Check for appservice-to-appservice token conflicts
+-		for i in 0..appservices.len() {
+-			for j in i.saturating_add(1)..appservices.len() {
+-				if appservices[i].1.as_token == appservices[j].1.as_token {
+-					return Err!(Database(error!(
+-						"Token collision detected: Appservices '{}' and '{}' have the same token",
+-						appservices[i].0, appservices[j].0
+-					)));
+-				}
+-			}
+-		}
++	fn name(&self) -> &str { crate::service::make_name(std::module_path!()) }
++}
++
++impl Service {
++	pub(crate) async fn initialize(&self, global: &Arc<Map>) -> Result {
++		let mut appservices: Vec<(String, Registration)> = self.iter_db_ids().try_collect().await?;
++		let mut tokens = BTreeSet::new();
++		for (id, item) in &appservices {
++			if item.as_token.is_empty() || !tokens.insert(&item.as_token) {
++				return Err!("Missing or duplicate appservice token for {id}");
++			}
++		}
++
++		for (id, path) in &self.files {
++			let data = std::fs::read(path)
++				.map_err(|e| err!("Cannot read registration for appservice {id}: {e}"))?;
++			// Parser diagnostics can quote lines containing either token.
++			let item: Registration = serde_saphyr::from_slice(&data)
++				.map_err(|_| err!("Cannot parse registration for appservice {id}"))?;
++			if item.id != *id || id.is_empty() || item.sender_localpart.is_empty()
++				|| item.as_token.trim().is_empty() || item.hs_token.trim().is_empty()
++				|| item.as_token == item.hs_token
++			{
++				return Err!("Invalid registration for appservice {id}");
++			}
++			if let Some((other, _)) = appservices.iter().find(|(_, old)| conflicts(&item, old)) {
++				return Err!("Appservices {id} and {other} share an ID, sender or token");
++			}
++			appservices.push((id.clone(), item));
++		}
+@@ -75,1 +100,4 @@
+-				conduwuit::warn!(
++				if self.files.contains_key(&id) {
++					return Err!("Appservice {id} conflicts with a device token");
++				}
++				conduwuit::warn!(
+@@ -90,4 +118,20 @@
+-			self.start_appservice(id, registration).await?;
+-		}
+-
+-		Ok(())
++			self.start_appservice(id, registration).await?;
++		}
++
++		// The sender persists transactions by ID. Drop only queues of
++		// confirmed removals, keeping transactions across credential changes.
++		let previous: BTreeSet<String> = match global.get(FILE_IDS).await {
++			| Ok(ref data) => serde_json::from_slice(data)?,
++			| Err(e) if e.is_not_found() => BTreeSet::new(),
++			| Err(e) => return Err(e),
++		};
++		let current = self.files.keys().cloned().collect();
++		for id in previous.difference(&current) {
++			if !self.read().contains_key(id) {
++				self.services.sending.cleanup_events(Some(id), None, None).await?;
++			}
++		}
++		if previous != current {
++			global.insert(FILE_IDS, serde_json::to_vec(&current)?);
++		}
++		Ok(())
+@@ -96,5 +140,11 @@
+-	fn name(&self) -> &str { crate::service::make_name(std::module_path!()) }
+-}
+-
+-impl Service {
+-	/// Starts an appservice, ensuring its sender_localpart user exists and is
++	pub(crate) fn from_file(&self, id: &str) -> bool { self.files.contains_key(id) }
++
++	pub fn ensure_manual(&self, id: &str) -> Result {
++		if self.from_file(id) {
++			return Err!("Appservice {id} is managed by a registration file");
++		}
++
++		Ok(())
++	}
++
++	/// Starts an appservice, ensuring its sender_localpart user exists and is
+@@ -136,1 +186,8 @@
+-		//TODO: Check for collisions between exclusive appservice namespaces
++		//TODO: Check for collisions between exclusive appservice namespaces
++		self.ensure_manual(&registration.id)?;
++		let conflicts_with_file = self.read().iter().any(|(id, info)| {
++			self.files.contains_key(id) && conflicts(registration, &info.registration)
++		});
++		if conflicts_with_file {
++			return Err!("Appservice sender or token conflicts with a registration file");
++		}
+@@ -179,1 +236,2 @@
+-	pub async fn unregister_appservice(&self, appservice_id: &str) -> Result {
++	pub async fn unregister_appservice(&self, appservice_id: &str) -> Result {
++		self.ensure_manual(appservice_id)?;
+--- a/src/service/firstrun/mod.rs
++++ b/src/service/firstrun/mod.rs
+@@ -2,2 +2,4 @@
+-	io::IsTerminal,
+-	sync::{Arc, OnceLock},
++	fs::{OpenOptions, remove_file},
++	io::{ErrorKind, IsTerminal, Write},
++	os::unix::fs::OpenOptionsExt,
++	sync::{Arc, OnceLock},
+@@ -8,3 +10,4 @@
+-use conduwuit::{Result, info, utils::ReadyExt};
+-use futures::StreamExt;
+-use ruma::{UserId, events::room::message::RoomMessageEventContent};
++use conduwuit::{Result, info, warn};
++use database::{Database, Map};
++use futures::{StreamExt, TryStreamExt, future::ready};
++use ruma::{UserId, events::room::message::RoomMessageEventContent};
+@@ -14,3 +17,6 @@
+-	registration_tokens::{self, ValidToken, ValidTokenSource},
+-	users,
+-};
++	registration_tokens::{self, ValidToken, ValidTokenSource},
++};
++
++// A bridge can create local accounts before the operator signs up and
++// disappear again before the next boot. Never infer this state from a regex.
++const PENDING: &[u8] = b"appservice_first_account_pending_v1";
+@@ -20,1 +26,2 @@
+-	/// Represents the state of first run mode.
++	global: Arc<Map>,
++	/// Represents the state of first run mode.
+@@ -46,2 +53,1 @@
+-	users: Dep<users::Service>,
+-	globals: Dep<globals::Service>,
++	globals: Dep<globals::Service>,
+@@ -55,4 +61,4 @@
+-			services: Services {
+-				config: args.depend::<config::Service>("config"),
+-				users: args.depend::<users::Service>("users"),
+-				globals: args.depend::<globals::Service>("globals"),
++			global: args.db["global"].clone(),
++			services: Services {
++				config: args.depend::<config::Service>("config"),
++				globals: args.depend::<globals::Service>("globals"),
+@@ -67,14 +73,34 @@
+-	fn name(&self) -> &str { crate::service::make_name(std::module_path!()) }
+-
+-	async fn worker(self: Arc<Self>) -> Result {
+-		// first run mode will be enabled if there are no local users, provided
+-		// it's not forcibly disabled for Complement tests
+-		let is_first_run = !self.services.config.force_disable_first_run_mode
+-			&& self
+-				.services
+-				.users
+-				.stream_local_users()
+-				.ready_filter(|user| *user != self.services.globals.server_user)
+-				.next()
+-				.await
+-				.is_none();
++	fn name(&self) -> &str { crate::service::make_name(std::module_path!()) }
++}
++
++impl Service {
++	pub(crate) async fn initialize(&self, db: &Database) -> Result {
++		let pending = match self.global.get(PENDING).await {
++			| Ok(_) => true,
++			| Err(e) if e.is_not_found() => false,
++			| Err(e) => return Err(e),
++		};
++		let is_first_run = !self.services.config.force_disable_first_run_mode
++			&& (pending || db["userid_password"]
++				.keys::<ruma::OwnedUserId>()
++				.try_filter(|user| ready(user != &self.services.globals.server_user))
++				.boxed()
++				.try_next()
++				.await?
++				.is_none());
++
++		if is_first_run && !pending && !self.services.config.appservice_registration_files.is_empty() {
++			self.global.insert(PENDING, []);
++		} else if pending && !is_first_run {
++			self.global.remove(PENDING);
++		}
++
++		if let Some(path) = &self.services.config.first_account_token_path {
++			if let Err(e) = remove_file(path) && e.kind() != ErrorKind::NotFound {
++				return Err(e.into());
++			}
++			if is_first_run {
++				OpenOptions::new().write(true).create_new(true).mode(0o600)
++					.open(path)?.write_all(self.first_account_token.as_bytes())?;
++			}
++		}
+@@ -90,1 +116,1 @@
+-			.expect("service worker should only be called once");
++			.expect("first-run state should only be initialized once");
+@@ -94,4 +120,2 @@
+-}
+-
+-impl Service {
+-	/// Check if first run mode is active.
++
++	/// Check if first run mode is active.
+@@ -132,3 +156,10 @@
+-		if !self.disable_first_run() {
+-			return false;
+-		}
++		if !self.disable_first_run() {
++			return false;
++		}
++		self.global.remove(PENDING);
++		if let Some(path) = &self.services.config.first_account_token_path
++			&& let Err(e) = remove_file(path)
++			&& e.kind() != ErrorKind::NotFound
++		{
++			warn!("Failed to remove the used setup token file: {e}");
++		}
+@@ -180,2 +211,2 @@
+-		if !self.is_first_run() {
+-			return;
++		if !self.is_first_run() || self.services.config.first_account_token_path.is_some() {
++			return;
+--- a/src/service/sending/appservice.rs
++++ b/src/service/sending/appservice.rs
+@@ -48,10 +48,13 @@
+-		let mut parts = http_request.uri().clone().into_parts();
+-		let old_path_and_query = parts.path_and_query.unwrap().as_str().to_owned();
+-		let symbol = if old_path_and_query.contains('?') { "&" } else { "?" };
+-
+-		parts.path_and_query = Some(
+-			(old_path_and_query + symbol + "access_token=" + hs_token)
+-				.parse()
+-				.unwrap(),
+-		);
+-		*http_request.uri_mut() = parts.try_into().expect("our manipulation is always valid");
++		// Ruma sends the bearer header. Keep legacy query authentication
++		// for database registrations only; URLs may appear in logs.
++		if !self.services.appservice.from_file(&registration.id) {
++			let mut parts = http_request.uri().clone().into_parts();
++			let old_path_and_query = parts.path_and_query.unwrap().as_str().to_owned();
++			let symbol = if old_path_and_query.contains('?') { "&" } else { "?" };
++			parts.path_and_query = Some(
++				(old_path_and_query + symbol + "access_token=" + hs_token)
++					.parse()
++					.unwrap(),
++			);
++			*http_request.uri_mut() = parts.try_into().expect("our manipulation is always valid");
++		}
+@@ -63,1 +66,2 @@
+-		let mut response = client.execute(reqwest_request).await.map_err(|e| {
++		let mut response = client.execute(reqwest_request).await.map_err(|e| {
++			let e = e.without_url();
+--- a/src/service/services.rs
++++ b/src/service/services.rs
+@@ -150,1 +150,5 @@
+-		let manager = self.manager.lock().await.insert(Manager::new(self)).clone();
++		// Detect first run before creating bridge accounts. The sender may
++		// immediately retry old transactions when its worker starts.
++		self.firstrun.initialize(&self.db).await?;
++		self.appservice.initialize(&self.db["global"]).await?;
++		let manager = self.manager.lock().await.insert(Manager::new(self)).clone();

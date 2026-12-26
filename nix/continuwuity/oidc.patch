@@ -1,0 +1,108 @@
+diff --git a/src/service/oidc/mod.rs b/src/service/oidc/mod.rs
+--- a/src/service/oidc/mod.rs
++++ b/src/service/oidc/mod.rs
+@@ -31 +31,4 @@
+-use tokio::{runtime, sync::SetOnce};
++use tokio::{
++	runtime,
++	sync::{Notify, SetOnce},
++};
+@@ -42 +45,2 @@
+-	services: Services,
++	services: Services,
++	interrupt: Notify,
+@@ -60 +64,2 @@
+-struct OidcClient {
++struct OidcClient {
++	issuer: IssuerUrl,
+@@ -144 +149,2 @@
+-			runtime: args.server.runtime().clone(),
++			interrupt: Notify::new(),
++			runtime: args.server.runtime().clone(),
+@@ -150 +156,3 @@
+-				Ok(OidcClient {
++				Ok(OidcClient {
++					issuer: IssuerUrl::new(config.discovery_url.clone())
++						.map_err(|err| err!("Failed to parse OIDC discovery URL: {err}"))?,
+@@ -184 +192,4 @@
+-			let discovered = self.discover().await?;
++			let discovered = tokio::select! {
++				() = self.interrupt.notified() => return Ok(()),
++				discovered = self.discover_on_startup() => discovered,
++			};
+@@ -193 +204,3 @@
+-	fn name(&self) -> &str { crate::service::make_name(std::module_path!()) }
++	fn interrupt(&self) { self.interrupt.notify_one(); }
++
++	fn name(&self) -> &str { crate::service::make_name(std::module_path!()) }
+@@ -204,2 +217,15 @@
+-	pub fn enabled(&self) -> bool { self.client.is_some() }
+-
++	pub fn enabled(&self) -> bool { self.client.is_some() }
++
++	// An unavailable issuer must not take existing Matrix sessions offline.
++	async fn discover_on_startup(&self) -> OidcClientMachine {
++		let mut delay = Duration::from_secs(1);
++		loop {
++			match self.discover().await {
++				| Ok(client) => return client,
++				| Err(error) => warn!(?delay, "OIDC discovery failed, retrying: {error}"),
++			}
++			tokio::time::sleep(delay).await;
++			delay = (delay * 2).min(Duration::from_secs(30));
++		}
++	}
++
+@@ -207 +233 @@
+-		let OidcClient { config, client_secret, client, .. } =
++		let OidcClient { issuer, config, client_secret, client, .. } =
+@@ -217,7 +243,3 @@
+-		let provider_metadata = CoreProviderMetadata::discover_async(
+-			IssuerUrl::new(config.discovery_url.clone())
+-				.map_err(|err| err!("Failed to parse OIDC discovery URL: {err}"))?,
+-			client,
+-		)
+-		.await
+-		.map_err(|err| err!("Failed to discover OIDC provider metadata: {err}"))?;
++		let provider_metadata = CoreProviderMetadata::discover_async(issuer.clone(), client)
++			.await
++			.map_err(|err| err!("Failed to discover OIDC provider metadata: {err}"))?;
+@@ -259 +281 @@
+-	pub async fn begin_session(&self, prompt: Option<CoreAuthPrompt>) -> (PendingSession, Url) {
++	pub fn begin_session(&self, prompt: Option<CoreAuthPrompt>) -> Option<(PendingSession, Url)> {
+@@ -262 +284 @@
+-		let machine = machine.wait().await.read().clone();
++		let machine = machine.get()?.read().clone();
+@@ -281 +303 @@
+-		(PendingSession { pkce_verifier, nonce, csrf_token }, auth_url)
++		Some((PendingSession { pkce_verifier, nonce, csrf_token }, auth_url))
+@@ -293 +315,2 @@
+-		let current = machine.wait().await.read().clone();
++		let machine = machine.get().ok_or("The identity provider is temporarily unavailable.")?;
++		let current = machine.read().clone();
+@@ -341 +364 @@
+-					*machine.wait().await.write() = Arc::new(discovered);
++					*machine.write() = Arc::new(discovered);
+diff --git a/src/web/pages/account/login.rs b/src/web/pages/account/login.rs
+--- a/src/web/pages/account/login.rs
++++ b/src/web/pages/account/login.rs
+@@ -86,8 +86,11 @@
+-		let (session, redirect_url) = services
+-			.oidc
+-			.begin_session(match intent {
+-				| Some(LoginIntent::SwitchAccounts) => Some(CoreAuthPrompt::SelectAccount),
+-				| _ if reauthenticate => Some(CoreAuthPrompt::Consent),
+-				| _ => None,
+-			})
+-			.await;
++		let prompt = match intent {
++			| Some(LoginIntent::SwitchAccounts) => Some(CoreAuthPrompt::SelectAccount),
++			| _ if reauthenticate => Some(CoreAuthPrompt::Consent),
++			| _ => None,
++		};
++		let Some((session, redirect_url)) = services.oidc.begin_session(prompt) else {
++			return response!((
++				axum::http::StatusCode::SERVICE_UNAVAILABLE,
++				"The identity provider is temporarily unavailable.",
++			));
++		};

@@ -1,0 +1,8 @@
+Matrix JS SDK looks for the unstable flag before it schedules delayed events.
+
+--- a/src/core/matrix/versions.rs
++++ b/src/core/matrix/versions.rs
+@@ -61 +61,2 @@
+-		("org.matrix.msc4140.stable".to_owned(), true),
++		("org.matrix.msc4140".to_owned(), true),
++		("org.matrix.msc4140.stable".to_owned(), true),

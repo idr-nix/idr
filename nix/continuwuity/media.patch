@@ -1,0 +1,115 @@
+Wait for the final Tokio write before publishing media or thumbnails.
+Otherwise an immediate crash after a successful upload can leave a zero-byte
+file even on a synchronous mount. Rename the complete file into place before
+inserting its metadata, so failed writes also preserve previous contents.
+
+--- a/src/service/media/data.rs
++++ b/src/service/media/data.rs
+@@ -35,2 +35,4 @@
+-
+-	pub(super) fn create_file_metadata(
++}
++
++impl super::Service {
++	pub(super) async fn store_file(
+@@ -43 +45,2 @@
+-	) -> Result<Vec<u8>> {
++		file: &[u8],
++	) -> Result<()> {
+@@ -47 +50,2 @@
+-		self.mediaid_file.insert(&key, []);
++		self.write_media_file(&key, file).await?;
++		self.db.mediaid_file.insert(&key, []);
+@@ -50 +54 @@
+-			self.mediaid_user.put_raw(key, user);
++			self.db.mediaid_user.put_raw(key, user);
+@@ -53,3 +57,6 @@
+-		Ok(key.to_vec())
+-	}
+-
++		self.record_write(mxc, file.len());
++		Ok(())
++	}
++}
++
++impl Data {
+--- a/src/service/media/mod.rs
++++ b/src/service/media/mod.rs
+@@ -97,21 +97,2 @@
+-		// Width, Height = 0 if it's not a thumbnail
+-		let key = self
+-			.db
+-			.create_file_metadata(mxc, user, &Dim::default(), content_disposition, content_type)
+-			.map_err(|e| {
+-				err!(Database(error!("Failed to create media metadata for MXC {mxc}: {e}")))
+-			})?;
+-
+-		//TODO: Dangling metadata in database if creation fails
+-		let mut f = self.create_media_file(&key).await.map_err(|e| {
+-			err!(Database(error!(
+-				"Failed to create media file for MXC {mxc} at key {key:?}: {e}"
+-			)))
+-		})?;
+-		f.write_all(file).await.map_err(|e| {
+-			err!(Database(error!("Failed to write media file for MXC {mxc} at key {key:?}: {e}")))
+-		})?;
+-
+-		self.record_write(mxc, file.len());
+-
+-		Ok(())
++		self.store_file(mxc, user, &Dim::default(), content_disposition, content_type, file)
++			.await
+@@ -401 +382 @@
+-	async fn create_media_file(&self, key: &[u8]) -> Result<fs::File> {
++	async fn write_media_file(&self, key: &[u8], bytes: &[u8]) -> Result<()> {
+@@ -405 +386,14 @@
+-		let file = fs::File::create(&path).await?;
++		// Tokio may return from write_all while the last write is still pending.
++		// Replace a cached file only after every write has completed.
++		let pending = path.with_extension(utils::random_string(16));
++		let mut file = fs::File::create_new(&pending).await?;
++		let write = async {
++			file.write_all(bytes).await?;
++			file.flush().await?;
++			fs::rename(&pending, &path).await
++		};
++		if let Err(error) = write.await {
++			let _ = fs::remove_file(&pending).await;
++			return Err(error.into());
++		}
++
+@@ -416 +410 @@
+-		Ok(file)
++		Ok(())
+--- a/src/service/media/thumbnail.rs
++++ b/src/service/media/thumbnail.rs
+@@ -12,4 +12 @@
+-use tokio::{
+-	fs,
+-	io::{AsyncReadExt, AsyncWriteExt},
+-};
++use tokio::{fs, io::AsyncReadExt};
+@@ -40,10 +37 @@
+-		let key =
+-			self.db
+-				.create_file_metadata(mxc, user, dim, content_disposition, content_type)?;
+-
+-		//TODO: Dangling metadata in database if creation fails
+-		let mut f = self.create_media_file(&key).await?;
+-		f.write_all(file).await?;
+-		self.record_write(mxc, file.len());
+-
+-		Ok(())
++		self.store_file(mxc, user, dim, content_disposition, content_type, file).await
+@@ -132 +120 @@
+-		let thumbnail_key = self.db.create_file_metadata(
++		self.store_file(
+@@ -138,5 +126,3 @@
+-		)?;
+-
+-		let mut f = self.create_media_file(&thumbnail_key).await?;
+-		f.write_all(&thumbnail_bytes).await?;
+-		self.record_write(mxc, thumbnail_bytes.len());
++			&thumbnail_bytes,
++		)
++		.await?;

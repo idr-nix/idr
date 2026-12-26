@@ -1,0 +1,35 @@
+--- a/src/core/config/mod.rs
++++ b/src/core/config/mod.rs
+@@ -886 +886,2 @@
+-	pub recaptcha_private_site_key: Option<String>,
++	/// display: sensitive
++	pub recaptcha_private_site_key: Option<String>,
+@@ -1173 +1174,2 @@
+-	pub proxy: ProxyConfig,
++	/// display: sensitive
++	pub proxy: ProxyConfig,
+@@ -2208 +2210,2 @@
+-	pub admin_execute: Vec<String>,
++	/// display: sensitive
++	pub admin_execute: Vec<String>,
+@@ -2224 +2227,2 @@
+-	pub admin_signal_execute: Vec<String>,
++	/// display: sensitive
++	pub admin_signal_execute: Vec<String>,
+@@ -2704 +2708,2 @@
+-	pub secret: String,
++	/// display: sensitive
++	pub secret: String,
+@@ -2734 +2739,2 @@
+-	pub secret: String,
++	/// display: sensitive
++	pub secret: String,
+@@ -2757 +2763,2 @@
+-	pub connection_uri: Option<String>,
++	/// display: sensitive
++	pub connection_uri: Option<String>,
+@@ -2847,2 +2854,2 @@
+-	/// display: hidden
+-	pub oidc: Option<OidcConfig>,
++	/// display: hidden sensitive
++	pub oidc: Option<OidcConfig>,
