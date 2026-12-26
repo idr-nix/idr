@@ -20,6 +20,8 @@ in {
       ../livekit/checks/cluster.nix
       ../livekit/checks/rotation.nix
       ../livekit/checks/standalone.nix
+      ../livekit-egress/checks/recording.nix
+      ../livekit-egress/checks/web.nix
       ../livekit-sip/checks/bridge.nix
       ../livekit-sip-resources/checks/resources.nix
     ]

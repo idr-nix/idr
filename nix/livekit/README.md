@@ -49,7 +49,7 @@ Give a [secret](../secrets/README.md#secrets-in-module-options) in place
 of a password, a signing secret or the name of a file holding a secret.
 IDR writes the settings when the service starts.
 
-For Ingress and Egress
+For Ingress and [Egress](../livekit-egress/README.md)
 leave `psrpc.IngressInternal.StartIngress` and
 `psrpc.EgressInternal.StartEgress` at their `logging.component_levels`
 default of `"error"` to keep signed URLs and stream keys out of timeout

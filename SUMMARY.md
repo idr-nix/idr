@@ -53,6 +53,7 @@
 - [LiveKit](./nix/livekit/README.md)
 - [LiveKit SIP](./nix/livekit-sip/README.md)
 - [LiveKit SIP resources](./nix/livekit-sip-resources/README.md)
+- [LiveKit Egress](./nix/livekit-egress/README.md)
 - [TURN and STUN gateways](./nix/coturn/README.md)
 - [Mail gateways](./nix/kumomta/README.md)
 - [Ceph](./nix/ceph/README.md)
