@@ -50,8 +50,10 @@ destinations, declare them under `idr.network.namespaces.disk-unlock.links.physi
 ### Client machines
 
 The base preset enables requests automatically when a disk key and team unlock
-servers are configured. It authorizes those servers' SSH keys only in initrd and
-notifies each server independently, retrying every 30 seconds by default.
+servers are configured. It authorizes those servers' SSH keys only in initrd.
+When the disk asks for a password, the client notifies each server independently.
+It retries after 30 seconds by default, or sooner if a link, address or route
+changes. Changes during an attempt are grouped with that attempt.
 Local QEMU VMs use their runner's automatic unlock instead.
 
 To disable requests for a machine, set `idr.disk-unlock.client.enable = false`.

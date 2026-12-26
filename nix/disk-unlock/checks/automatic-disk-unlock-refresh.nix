@@ -24,6 +24,10 @@ top: {lib, ...}: {
           modules = [
             {
               name = lib.mkForce "automatic-disk-unlock-refresh";
+              nodes.client.specialisation.encrypted.configuration.boot.initrd.systemd.services."systemd-cryptsetup@cryptroot" = {
+                overrideStrategy = "asDropin";
+                serviceConfig.ExecStartPre = ["/bin/mkfifo /run/disk-ready" "/bin/cat /run/disk-ready"];
+              };
               nodes.server = {
                 idr.disk-unlock.server.nodes = lib.mkOverride 60 staleNodes;
                 specialisation.refreshed.configuration.idr.disk-unlock.server.nodes = lib.mkForce currentNodes;
@@ -34,10 +38,16 @@ top: {lib, ...}: {
                 server.wait_for_unit("sops-install-secrets.service")
                 client.wait_for_unit("prepare-encrypted-root.service")
 
-                with subtest("an unlock server with the previous target identity cannot unlock the rotated target"):
+                with subtest("the network is ready before the disk asks for a password"):
                     client.shutdown()
                     client.start()
-                    client.wait_for_console_text("Please enter passphrase for disk cryptroot")
+                    client.wait_until_succeeds("test -p /run/disk-ready")
+                    server.wait_until_succeeds("ip netns exec physical nc -z -w 2 client 2222")
+                    server.fail("journalctl -u 'idr-disk-unlock-*@*' --no-pager | grep -F 'Unlock a configured machine'")
+                    client.succeed("echo ready > /run/disk-ready")
+                    client.wait_until_succeeds("test -f /run/systemd/ask-password/ask.*")
+
+                with subtest("an unlock server with the previous target identity cannot unlock the rotated target"):
                     server.wait_until_succeeds(
                         "journalctl -u 'idr-disk-unlock-*@*' --no-pager | grep -F 'Host key verification failed'"
                     )
@@ -48,6 +58,7 @@ top: {lib, ...}: {
                         "/run/current-system/specialisation/refreshed/bin/switch-to-configuration test",
                         timeout=180,
                     )
+                    client.switch_root()
                     client.wait_for_unit("multi-user.target")
                     root_source, unlock_marker = client.succeed(
                         "set -e; findmnt -n -o SOURCE /; cat /unlock-test-marker"
