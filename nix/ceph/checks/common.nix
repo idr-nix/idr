@@ -91,6 +91,39 @@
     })
     changes;
 
+  # Keep both OSDs on alpha so that losing a singleton candidate tests
+  # the RBD lock independently of monitor and OSD failover.
+  rbdFixture = let
+    fixture = (cluster {}).idr.ceph;
+    declaration = {
+      idr.mesh.id = meshId;
+      idr.ceph = {
+        inherit (fixture) keys psk clients;
+        mons = ["a"];
+        settings.global = fixture.settings.global // {osd_crush_chooseleaf_type = 0;};
+        # The two virtual HDDs share a backing disk. Use their fixture
+        # capacity instead of measuring them against one another at boot.
+        settings.osd.osd_mclock_max_capacity_iops_hdd = 1000;
+        cluster = {
+          # Keep the manager modules that Ceph starts with.
+          mgr.modules = ["iostat" "nfs" "nvmeof"];
+          inherit (fixture.cluster) config;
+          auth = lib.getAttrs ["osd.0" "osd.1" "mgr.a"] fixture.cluster.auth;
+          pools.rbd = fixture.cluster.pools.rbd;
+          rbd.rbd.images.disk.size = "256M";
+        };
+      };
+    };
+  in {
+    clientId = declaration.idr.ceph.clients.app.meshId;
+    ceph = service declaration {
+      mon.a = {};
+      mgr.a = {};
+      osd."0".device = "/dev/vdb";
+      osd."1".device = "/dev/vdc";
+    };
+  };
+
   # Each machine's daemons.
   daemons = {
     alpha = {
