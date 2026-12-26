@@ -143,9 +143,14 @@ The brokers create the topic, `tempo-<mesh ID>` by default:
 - Keep that retention longer than the backend may stay down. Otherwise the
   spans that the backend did not write yet are lost.
 
+With the default package, a replica waits for access to its Kafka consumer
+group before becoming ready. When the brokers grant access, its live-store
+starts reading without a restart.
+
 While one machine is down, the other replicas take and answer traces. The
 backend moves to another machine within the
-[singleton's lease](../mesh/README.md#a-single-active-instance). The
+[singleton's lease](../mesh/README.md#a-single-active-instance). The new
+block-builder resumes from the last committed Kafka offset. The
 live-store of each replica keeps the last 20 minutes of all spans on its disk.
 It keeps nothing that Kafka and S3 do not hold: at boot, it reads the last 40
 minutes of spans from Kafka.

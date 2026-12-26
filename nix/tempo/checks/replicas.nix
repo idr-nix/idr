@@ -23,6 +23,11 @@ top: {lib, ...}: {
         })
       ];
       defaults.imports = [top.self.modules.nixos.telemetry];
+      # Keep the broker and memberlist logs in the journal without
+      # forwarding each request to the VM's serial console.
+      defaults.services.journald.settings.Journal.MaxLevelConsole = lib.mkForce "warning";
+      # Let the live stores reach the brokers before the group grants.
+      defaults.systemd.services.kafka-access.unitConfig.ConditionPathExists = "/run/allow-access";
       nodeDefaults.virtualisation.memorySize = lib.mkForce 3072;
       nodes = lib.mkMerge [
         (lib.mapAttrs (node: _: {config, ...}: {
@@ -146,6 +151,20 @@ top: {lib, ...}: {
 
           tempo = "${tempoId}.mesh"
           curl = "curl --noproxy '*' --globoff --fail --silent --show-error --connect-timeout 2 --max-time 5"
+          with subtest("live stores wait for Kafka group access and recover in place"):
+              alpha.wait_until_succeeds(
+                  "test $(journalctl -u traces-live-store --no-pager -o cat | grep -c GROUP_AUTHORIZATION_FAILED) -gt 10",
+                  timeout=150,
+              )
+              alpha.fail(inside(f"{curl} http://127.0.0.1:3103/ready", "traces"))
+              readers = {name: m.succeed("systemctl show -P InvocationID traces-live-store") for name, m in members.items()}
+              for m in members.values():
+                  m.succeed("touch /run/allow-access", "systemctl start --no-block kafka-access.service")
+              for name, m in members.items():
+                  metrics = inside(f"{curl} http://127.0.0.1:3103/metrics", "traces")
+                  m.wait_until_succeeds(metrics + " | grep '^tempo_live_store_partition_owned{.*} 1$'", timeout=90)
+                  assert m.succeed("systemctl show -P InvocationID traces-live-store") == readers[name]
+
           export = (
               "grpcurl -plaintext -max-time 5 -import-path ${protos} "
               "-proto opentelemetry/proto/collector/trace/v1/trace_service.proto "
@@ -252,6 +271,9 @@ top: {lib, ...}: {
               members[lost].unblock()
               wait_ready(3)
               live_stores(members[lost], 3)
+              builder = "traces-backend-block-builder.service"
+              members[lost].wait_until_succeeds(f"test $(systemctl show {builder} -P ActiveState) = inactive", timeout=90)
+              members[lost].succeed(f"test $(systemctl show {builder} -P Result) = success")
 
           with subtest("a rolling deployment keeps ingest and queries working"):
               before ={name: machine.succeed(invocation) for name, machine in members.items()}

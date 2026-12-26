@@ -1,0 +1,22 @@
+--- a/modules/blockbuilder/blockbuilder.go
++++ b/modules/blockbuilder/blockbuilder.go
+@@ -232,8 +232,18 @@
+ 		// to starting over after a restart.
+ 		consumeCtx, cancel := context.WithCancel(context.Background())
+
++		// BasicService calls stopping only after running returns. Start the
++		// shutdown grace here so a partitioned broker cannot hold this cycle.
++		stop := context.AfterFunc(ctx, func() {
++			select {
++			case <-consumeCtx.Done():
++			case <-time.After(time.Minute):
++				cancel()
++			}
++		})
+ 		waitTime, err := b.consume(consumeCtx)
+-		cancel() // Always cancel the context after consume completes
++		stop()
++		cancel()
+
+ 		if err != nil {
+ 			level.Error(b.logger).Log("msg", "consumeCycle failed", "err", err)

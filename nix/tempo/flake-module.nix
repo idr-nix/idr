@@ -3,6 +3,19 @@ top: {lib, ...}: {
 
   flake.modules.service.tempo = lib.modules.importApply ./service-module.nix top;
 
+  idr.reminders.tempo-kafka = {
+    description = ''
+      Check whether Tempo live stores recover when Kafka grants group
+      access after startup and whether an isolated block builder cancels
+      its current cycle on shutdown. Run tempo-replicas without the
+      corresponding patch in service-module.nix. Remove live-store-start.patch
+      or block-builder-shutdown.patch when it passes, and the package
+      override when both are gone.
+    '';
+    lastReviewedAt = 1798243200; # 2026-12-26 UTC
+    reviewIntervalSec = 90 * 24 * 60 * 60;
+  };
+
   idr.reminders.tempo-stop-timeout = {
     description = ''
       Check whether Tempo's query-frontend and querier stop within seconds of

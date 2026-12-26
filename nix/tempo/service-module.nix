@@ -114,9 +114,15 @@ in {
   options.idr.tempo = {
     package = mkOption {
       type = types.package;
-      default = pkgs.tempo;
-      defaultText = lib.literalExpression "pkgs.tempo";
-      description = "Tempo package to run, by default the one of idr's nixpkgs.";
+      default =
+        if cfg.replicas.enable
+        then
+          pkgs.tempo.overrideAttrs (old: {
+            patches = (old.patches or []) ++ [./live-store-start.patch ./block-builder-shutdown.patch];
+          })
+        else pkgs.tempo;
+      defaultText = lib.literalMD "`pkgs.tempo`, with fixes for Kafka reader startup and block builder shutdown when running replicas";
+      description = "Tempo package to run.";
     };
     port = mkOption {
       type = types.port;

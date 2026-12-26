@@ -1,0 +1,37 @@
+--- a/modules/livestore/partition_reader.go
++++ b/modules/livestore/partition_reader.go
+@@ -77,11 +77,8 @@
+ 	return r, nil
+ }
+
+-func (r *PartitionReader) start(context.Context) error {
+-	return nil
+-}
+-
+-func (r *PartitionReader) running(ctx context.Context) error {
++// The live-store waits for the reader to start before reporting readiness.
++func (r *PartitionReader) start(ctx context.Context) error {
+ 	offset, err := r.fetchLastCommittedOffsetWithRetries(ctx)
+ 	if err != nil {
+ 		// Shutdown can cancel the reader before the initial offset lookup completes.
+@@ -110,6 +107,10 @@
+ 	}
+
+ 	r.client.AddConsumePartitions(map[string]map[int32]kgo.Offset{r.topic: {r.partitionID: offset}})
++	return nil
++}
++
++func (r *PartitionReader) running(ctx context.Context) error {
+ 	defer r.client.RemoveConsumePartitions(map[string][]int32{r.topic: {r.partitionID}})
+
+ 	r.wg.Go(func() { r.commitLoop(ctx) })
+@@ -241,7 +242,8 @@
+ 	retry := backoff.New(ctx, backoff.Config{
+ 		MinBackoff: 100 * time.Millisecond,
+ 		MaxBackoff: 2 * time.Second,
+-		MaxRetries: 10,
++		// Kafka can accept connections before the group ACL exists.
++		MaxRetries: 0, // until the service is stopped
+ 	})
+
+ 	for retry.Ongoing() {
