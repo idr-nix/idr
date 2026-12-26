@@ -95,6 +95,47 @@ top: {lib, ...}: {
                   response.begin()
                   assert response.status == 403, response.status
     '';
+    socksProbe =
+      pkgs.writers.writePython3 "socks-probe" {
+        libraries = [pkgs.python3Packages.pysocks];
+      } ''
+        import socket
+        import sys
+        from select import select
+        import socks
+
+
+        def connect(host, port):
+            return socks.create_connection(
+                (host, port), timeout=8, proxy_type=socks.SOCKS5,
+                proxy_addr="127.0.0.1", proxy_port=1080,
+            )
+
+
+        def denied(host, port):
+            try:
+                with connect(host, port):
+                    raise AssertionError((host, port))
+            except socks.GeneralProxyError as error:
+                assert isinstance(error.socket_err, socks.SOCKS5Error), error
+
+
+        if "outage" in sys.argv:
+            denied("${public4}", 5222)
+        else:
+            payload = bytes(range(256))
+            hosts = ["${public4}", "${public6}", "${runtime4}"]
+            for host in hosts:
+                with connect(host, 5222) as stream:
+                    stream.sendall(payload)
+                    assert stream.recv(len(payload), socket.MSG_WAITALL) == payload
+            denied("${public4}", 20000)
+
+        # A direct fallback would reach this socket even during a gateway outage.
+        with socket.create_server(("127.0.0.1", 5222)) as origin:
+            denied("127.0.0.1", 5222)
+            assert not select([origin], [], [], 0)[0]
+      '';
     idle = {
       process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
       systemd.service = {
@@ -170,7 +211,9 @@ top: {lib, ...}: {
       name = "envoy-forward-proxy";
       defaults.environment.systemPackages = [pkgs.dig];
 
-      nodes.alpha = {
+      nodes.alpha = {config, ...}: let
+        machine = config.system.services.edge.idr.envoy.gateways.outbound.egress.forwardProxies.machine;
+      in {
         specialisation.rotated.configuration.system.services.edge.idr.envoy.gateways.outbound.egress.forwardProxies.machine.passwords = lib.mkForce [nextPassword];
         # Transparent forwarding must coexist with a wildcard listener.
         idr.network.namespaces.root.links.edge.proxies.origin = {
@@ -196,7 +239,7 @@ top: {lib, ...}: {
               }
             ];
           };
-          firewall.allowedTCPPorts = [53 80 443 8443 20000];
+          firewall.allowedTCPPorts = [53 80 443 5222 8443 20000];
           firewall.allowedUDPPorts = [53];
         };
         services.dnsmasq = {
@@ -213,6 +256,13 @@ top: {lib, ...}: {
           };
         };
         systemd.tmpfiles.rules = ["f ${records} 0644 root root -"];
+        systemd.services.echo = {
+          wantedBy = ["multi-user.target"];
+          serviceConfig = {
+            DynamicUser = true;
+            ExecStart = "${lib.getExe pkgs.socat} TCP6-LISTEN:5222,ipv6only=0,reuseaddr,fork EXEC:${lib.getExe' pkgs.coreutils "cat"}";
+          };
+        };
         services.nginx = {
           enable = true;
           appendHttpConfig = ''
@@ -335,7 +385,7 @@ top: {lib, ...}: {
               egress.forwardProxies = {
                 public = {
                   allowPublic = true;
-                  ports = [8443];
+                  ports = [5222 8443];
                   tls = false;
                 };
                 limited = {
@@ -378,6 +428,28 @@ top: {lib, ...}: {
               HTTPS_PROXY = config.idr.envoy.gateways.outbound.egress.forwardProxies.public.url;
               SECONDARY_PROXY = config.idr.envoy.gateways.outbound.egress.forwardProxies.limited.url;
               WIDE_PROXY = config.idr.envoy.gateways.outbound.egress.forwardProxies.wide.url;
+            };
+          };
+          worker-socks = {
+            imports = [top.self.modules.service.gost];
+            idr.network.join = "worker";
+            idr.gost.upstream = config.system.services.worker.idr.envoy.gateways.outbound.egress.forwardProxies.public.url;
+          };
+          edge-socks = {config, ...}: {
+            imports = [top.self.modules.service.gost];
+            idr.network.join = "edge";
+            idr.secrets = {
+              password = lib.head machine.passwords;
+              username = {
+                secrets.PASSWORD = lib.head machine.passwords;
+                exec = pkgs.writers.writeNu "proxy-username" ''
+                  $"idr-($env.PASSWORD | hash sha256 | str substring 0..15)"
+                '';
+              };
+            };
+            idr.gost = {
+              upstream = machine.url;
+              connector.auth = {inherit (config.idr.secrets) username password;};
             };
           };
           named = {config, ...}: {
@@ -560,6 +632,21 @@ top: {lib, ...}: {
               status, output = connect_result("named", "https://${named}:8443/hook")
               assert status != 0 and "CONNECT 403" in output, (status, output)
 
+          with subtest("a worker tunnels binary traffic through its loopback SOCKS5 adapter"):
+              alpha.wait_for_unit("worker-socks.service")
+              listeners = alpha.succeed(inside("ss -Hlnt 'sport = :1080'", "worker"))
+              assert [line.split()[3] for line in listeners.splitlines()] == ["127.0.0.1:1080"], listeners
+              probe = inside("${socksProbe}", "worker")
+              alpha.succeed(
+                  probe,
+                  inside("nft add table inet outage", "worker"),
+                  inside("nft 'add chain inet outage output { type filter hook output priority -50; }'", "worker"),
+                  inside("nft 'add rule inet outage output tcp dport ${toString port} reject with tcp reset'", "worker"),
+                  probe + " outage",
+                  inside("nft delete table inet outage", "worker"),
+                  probe,
+              )
+
           with subtest("namespace proxies carry transparent, authenticated and inbound connections"):
               alpha.wait_for_unit("edge.service")
               wait_registered(alpha, "edge")
@@ -709,15 +796,19 @@ top: {lib, ...}: {
 
           with subtest("rotate the exposed password while the gateway accepts both"):
               check = f"curl {origin} --proxy \"$(cat ${localGrant.url.path})\" https://${named}/hook"
+              socks_check = inside(f"curl {origin} --proxy socks5h://127.0.0.1:1080 https://${named}/hook", "edge-socks")
               old = check.replace("${localGrant.url.path}", "/run/previous-proxy-url")
-              alpha.succeed("cp ${localGrant.url.path} /run/previous-proxy-url", old)
+              alpha.succeed("cp ${localGrant.url.path} /run/previous-proxy-url", old, socks_check)
               alpha.succeed("/run/booted-system/specialisation/rotated/bin/switch-to-configuration test")
               alpha.fail("cmp ${localGrant.url.path} /run/previous-proxy-url")
               alpha.wait_until_succeeds(check, timeout=30)
               alpha.succeed(old)
               beta.succeed("/run/booted-system/specialisation/rotated/bin/switch-to-configuration test")
               alpha.wait_until_fails(old, timeout=30)
-              alpha.succeed(check)
+              alpha.succeed(check, socks_check)
+              logs = alpha.succeed("journalctl -u edge-socks.service --no-pager").lower()
+              assert "test-proxy-password" not in logs and "changed-test-password" not in logs
+              assert "proxy-authorization" not in logs and "basic " not in logs
         '';
     });
   };

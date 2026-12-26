@@ -128,6 +128,7 @@ and run `nix run "git+https://github.com/idr-nix/idr" -- idr-mk-project .`
 - [Service mesh](./nix/mesh/README.md)
   - [Mesh operations](./docs/mesh-operations.md)
 - [Envoy](./nix/envoy/README.md)
+- [GOST SOCKS5 adapter](./nix/gost/README.md)
 - [Nginx](./nix/nginx/README.md)
 - [Network namespaces](./nix/network/README.md)
 - [Time synchronization](./nix/time/README.md)
