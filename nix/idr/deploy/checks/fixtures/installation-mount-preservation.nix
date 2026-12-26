@@ -3,11 +3,17 @@
   diskoModule,
 }: let
   disk = "/dev/vdb";
-  layout =
+  filesystem = {
+    type = "filesystem";
+    format = "ext4";
+    mountpoint = "/";
+  };
+  layout = content: groups:
     (pkgs.nixos {
       imports = [diskoModule];
       system.stateVersion = "26.11";
       disko.enableConfig = false;
+      disko.devices.lvm_vg = groups;
       disko.devices.disk.existing = {
         type = "disk";
         device = disk;
@@ -15,40 +21,60 @@
           type = "gpt";
           partitions.root = {
             size = "100%";
-            content = {
-              type = "luks";
-              name = "installation-preservation";
-              passwordFile = "/run/installation-test-key";
-              extraFormatArgs = ["--pbkdf" "pbkdf2" "--pbkdf-force-iterations" "1000"];
-              content = {
-                type = "filesystem";
-                format = "ext4";
-                mountpoint = "/";
-              };
-            };
+            inherit content;
           };
         };
       };
-    }).config;
-  installation = import ../../../../scripts/idr-anywhere.nix {
-    diskoMode = "mount";
-    expectedDisks = [disk];
-    projectRoot = "/unused";
-    node = "test-machine";
-    flake = {
-      inputs.nixpkgs = {
-        inherit (pkgs) lib;
-        legacyPackages.${pkgs.stdenv.hostPlatform.system} = pkgs;
-      };
-      deploy.nodes.test-machine.profiles.system.path.idr.meta = {
-        inherit (layout.system.build) mountScript mountScriptNoDeps;
-        system = pkgs.stdenv.hostPlatform.system;
-        nixSettings = {};
-        disko.disks.root.path = disk;
-        formatMount = throw "Mount-only installation must not evaluate formatting";
-        diskoScript = throw "Mount-only installation must not evaluate the wipe fallback";
+    }).config.system.build;
+  encrypted = layout {
+    type = "luks";
+    name = "installation-preservation";
+    passwordFile = "/run/installation-test-key";
+    extraFormatArgs = ["--pbkdf" "pbkdf2" "--pbkdf-force-iterations" "1000"];
+    content = filesystem;
+  } {};
+  volumes =
+    layout {
+      type = "lvm_pv";
+      vg = "install";
+    } {
+      install = {
+        type = "lvm_vg";
+        lvs.root = {
+          size = "100%";
+          content = filesystem;
+        };
       };
     };
+  installation = diskoMode: scripts:
+    (import ../../../../scripts/idr-anywhere.nix {
+      inherit diskoMode;
+      nonInteractive = true;
+      expectedDisks = [disk];
+      projectRoot = "/unused";
+      node = "test-machine";
+      flake = {
+        inputs.nixpkgs = {
+          inherit (pkgs) lib;
+          legacyPackages.${pkgs.stdenv.hostPlatform.system} = pkgs;
+        };
+        deploy.nodes.test-machine.profiles.system.path.idr.meta =
+          scripts
+          // {
+            system = pkgs.stdenv.hostPlatform.system;
+            nixSettings = {};
+            disko.disks.root.path = disk;
+          };
+      };
+    }).system.build;
+  mounting = installation "mount" {
+    inherit (encrypted) mountScript mountScriptNoDeps;
+    formatMount = throw "Mount-only installation must not evaluate formatting";
+    diskoScript = throw "Mount-only installation must not evaluate the wipe fallback";
+  };
+  wiping = installation "wipe" {
+    inherit (encrypted) diskoScript;
+    formatMount = throw "An explicit wipe must skip best-effort formatting";
   };
 in
   pkgs.testers.runNixOSTest {
@@ -61,7 +87,7 @@ in
         memorySize = 1024;
       };
       boot.kernelModules = ["dm-crypt"];
-      environment.systemPackages = with pkgs; [cryptsetup util-linux e2fsprogs];
+      environment.systemPackages = with pkgs; [cryptsetup util-linux e2fsprogs lvm2];
     };
 
     testScript = ''
@@ -80,7 +106,7 @@ in
       with subtest("prepare an existing encrypted filesystem with persisted data"):
           machine.succeed(
               "printf test-key > /run/installation-test-key",
-              "${layout.system.build.diskoScript}",
+              "${encrypted.diskoScript}",
               "printf 'preserve existing data\\n' > /mnt/persisted-marker",
               "sync",
           )
@@ -88,8 +114,8 @@ in
           close()
 
       for script in [
-          "${installation.system.build.mountScript}",
-          "${installation.system.build.mountScriptNoDeps}",
+          "${mounting.mountScript}",
+          "${mounting.mountScriptNoDeps}",
       ]:
           with subtest(f"{script}: mount existing data without changing disk or LUKS metadata"):
               machine.succeed(script)
@@ -105,5 +131,26 @@ in
               machine.succeed("printf test-key > /run/installation-test-key", script)
               assert machine.succeed("cat /mnt/persisted-marker") == "preserve existing data\n"
               close()
+
+      with subtest("default formatting can reuse the same encrypted filesystem"):
+          machine.succeed("${(installation "disko" encrypted).diskoScript}")
+          assert machine.succeed("cat /mnt/persisted-marker") == "preserve existing data\n"
+          close()
+
+      with subtest("an explicit wipe replaces even a matching filesystem"):
+          old = machine.succeed("cryptsetup luksUUID ${disk}1")
+          machine.succeed("${wiping.diskoScript}")
+          assert machine.succeed("cryptsetup luksUUID ${disk}1") != old
+          machine.fail("test -e /mnt/persisted-marker")
+          close()
+
+      with subtest("an unattended LVM signature prompt falls back to a clean disk"):
+          # vgcreate encounters the old LUKS signature. A queued answer on the
+          # installer's terminal must not authorize it to wipe the signature.
+          output = machine.succeed(
+              "printf 'y\\n' | timeout 45s script -qec '${(installation "disko" volumes).diskoScript}' /dev/null"
+          )
+          assert "Wipe it?" in output and "Aborted wiping" in output and "Retrying with a full disk wipe" in output, output
+          machine.succeed('test /dev/install/root -ef "$(findmnt -n -M /mnt -o SOURCE)"')
     '';
   }

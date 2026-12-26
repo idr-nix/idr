@@ -5,6 +5,10 @@ top: moduleArgs @ {
   ...
 }: let
   cfg = config.idr.preset;
+  luksDevices = import ./luks-devices.nix {
+    inherit lib;
+    inherit (config.disko) devices;
+  };
   defaultSopsContent =
     lib.optionalAttrs (cfg.base.defaultSopsFile != null)
     (builtins.fromJSON (builtins.readFile cfg.base.defaultSopsFile));
@@ -84,7 +88,7 @@ in {
         machineId = cfg.base.id;
         system = pkgs.stdenv.hostPlatform.system;
         inherit (cfg.base) defaultSopsFile;
-        inherit (config.system.build) formatMount diskoScript mountScript mountScriptNoDeps toplevel;
+        inherit (config.system.build) formatMount formatMountNoDeps diskoScript diskoScriptNoDeps mountScript mountScriptNoDeps toplevel;
         nixSettings = {inherit (config.nix.settings) substituters trusted-public-keys;};
         sshHostPublicKey = defaultSopsContent.ssh_host_ed25519_key_pub_unencrypted or null;
         initrdHostPublicKey = defaultSopsContent.initrd_ssh_host_ed25519_key_pub_unencrypted or null;
@@ -101,6 +105,7 @@ in {
         })
         // {
           inherit (cfg.base) preFormatFiles postFormatFiles;
+          passwordPrompts = map (device: device.name) (builtins.filter (device: device.askPassword) luksDevices);
           inherit (cfg.base.inputs) self;
           inherit (config.networking) hostId;
           hostIdIsBigEndian = pkgs.stdenv.hostPlatform.isBigEndian;

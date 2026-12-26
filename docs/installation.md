@@ -53,14 +53,24 @@ exist; encrypted devices must accept the configured key or already be unlocked.
 
 ### Confirm disk operations
 
-Default mode prints the target address and configured disks before requesting
-confirmation. It first tries Disko's `format,mount` operation, which can reuse
-matching layouts. If that fails, it falls back to a full wipe of the configured
-disks. Existing data is therefore not guaranteed to survive.
+The default mode (`disko`) tries Disko's `format,mount` operation, which can
+reuse matching layouts. An ordinary failure triggers a full wipe and retry.
+Use `mount` when you need to preserve existing data. To stop the installation
+at a disk tool's prompt, press Ctrl-C. Answering no can trigger the wipe.
+
+To reinstall from scratch, use `wipe`. It skips the reuse attempt and runs
+Disko's destroy, format and mount steps directly.
+
+```sh
+idr-anywhere some-machine --disko-mode wipe
+```
+
+Both `disko` and `wipe` print the target address and configured disks before
+requesting confirmation.
 
 | Confirmation | Required when |
 |---|---|
-| `WIPE_ALL_DISKS` | Default mode; authorizes wiping all disks in the target configuration. |
+| `WIPE_ALL_DISKS` | Required for `disko` and `wipe`. Authorizes wiping the configured disks. |
 | `WIPE_LINUX` | Those disks are in use by the running non-NixOS Linux environment. |
 | `WIPE_NIXOS` | Those disks are in use by the running NixOS environment. |
 
@@ -69,11 +79,14 @@ advance, use uppercase, comma-separated values with `--allow`. For example, when
 the configured disks are not in use:
 
 ```sh
-idr-anywhere some-machine --allow WIPE_ALL_DISKS -n
+idr-anywhere some-machine --disko-mode wipe --allow WIPE_ALL_DISKS -n
 ```
 
-Missing confirmations cause an error when `-n` (`--non-interactive`) is given or
-no terminal is available.
+With `-n` (`--non-interactive`) or without a terminal, missing confirmations
+cause an error. Disko's formatting and wipe steps receive no input. For LUKS,
+set `passwordFile` to the path of a key from `preFormatFiles`. If LVM asks
+to remove an old signature in default mode, it reads no answer and declines.
+The failed attempt then triggers the authorized wipe.
 
 ### Build and transfer options
 
@@ -87,14 +100,17 @@ idr-anywhere some-machine --build-on remote -L
 - `--substitute-on-destination` lets the target obtain store paths from its binary caches.
 - `--no-substitute-on-destination` disables substitution when copying store paths;
   those paths come from the controller.
+- `--no-disko-deps` uses the disk tools already installed on the target. Check
+  that the installer has the tools for your layout before using this option.
 
 IDR defaults to `fastConnection = true`, so `idr-anywhere` uses
 `--no-substitute-on-destination` unless you override it.
 
 ### First boot
 
-The default mode reboots after installation. Mount mode leaves recovery running;
-unmount the target filesystems and export ZFS pools before rebooting manually.
+Both `disko` and `wipe` reboot after installation by default. Mount mode leaves
+recovery running. Unmount the target filesystems and export ZFS pools before
+rebooting manually.
 Unlock encrypted disks through the initrd SSH server:
 
 ```sh

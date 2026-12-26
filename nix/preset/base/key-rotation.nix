@@ -8,10 +8,10 @@ top: {
   cfg = config.idr.preset;
   diskKey = cfg.base.preFormatFiles."/disk-key.txt" or null;
   secrets = lib.optionalAttrs (diskKey != null) (lib.importJSON diskKey.sopsFile);
-  luksDevices = lib.collect (device: (device.type or null) == "luks") (
-    # Disko's internal attributes include references back to parent devices.
-    lib.filterAttrsRecursive (name: _: !lib.hasPrefix "_" name) config.disko.devices
-  );
+  luksDevices = import ./luks-devices.nix {
+    inherit lib;
+    inherit (config.disko) devices;
+  };
   devices =
     map (disk: let
       device = config.boot.initrd.luks.devices.${disk.name};

@@ -109,7 +109,7 @@ top: {lib, ...}: {
                   before = machine.succeed(shell + inspect, timeout=150)
 
               with subtest("noninteractive installation refuses all missing confirmations"):
-                  for options in ["-n", ""]:
+                  for options in ["-n", "", "--disko-mode wipe -n"]:
                       output = refuse("Missing confirmations: WIPE_ALL_DISKS,WIPE_NIXOS", options)
                       assert "Disks currently in use by nixos:" in output, output
                       for disk in disks:
@@ -117,6 +117,7 @@ top: {lib, ...}: {
 
               with subtest("allowing a wipe still refuses to overwrite a running NixOS system"):
                   refuse("Missing confirmations: WIPE_NIXOS", "--allow WIPE_ALL_DISKS -n")
+                  refuse("Missing confirmations: WIPE_NIXOS", "--disko-mode wipe --allow WIPE_ALL_DISKS -n")
                   assert machine.succeed(
                       shell + "timeout --kill-after=10s 120s ssh -n vm-test-machine hostname", timeout=150,
                   ).strip() == "test-machine"

@@ -125,7 +125,15 @@ def installation-ssh-config [arguments: list<string>, directory: path] {
   {config: $config, user: $connection.user, port: $connection.port}
 }
 
-def with-installation-flake [node: string, target: record, directory: path, callback: closure, --live-project, --disko-mode: string = "disko"] {
+def with-installation-flake [
+  node: string
+  target: record
+  directory: path
+  callback: closure
+  --live-project
+  --disko-mode: string
+  --non-interactive
+] {
   let directory = $directory | path expand --strict | path join "installation"
   let project_root = $env.PRJ_ROOT | path expand --strict
   let relative_directory = if $live_project {
@@ -151,8 +159,10 @@ def with-installation-flake [node: string, target: record, directory: path, call
     mkdir $directory
     cp $installation_file ($directory | path join "idr-anywhere.nix")
     cp ($installation_file | path dirname | path join "idr-target.nix") ($directory | path join "idr-target.nix")
-    {node: $node, projectRoot: $project_root, expectedDisks: $target.disks, diskoMode: $disko_mode}
-      | to json | save ($directory | path join "target.json")
+    {
+      node: $node, projectRoot: $project_root, expectedDisks: $target.disks,
+      diskoMode: $disko_mode, nonInteractive: $non_interactive
+    } | to json | save ($directory | path join "target.json")
     '
 {
   inputs.project.url = "@project@";
@@ -192,7 +202,7 @@ def confirm-installation [required: list<string>, allowed: list<string>, non_int
   if ($missing | is-empty) {
     return
   }
-  if $non_interactive or not (is-terminal --stdin) {
+  if $non_interactive {
     error make {msg: $"Missing confirmations: ($missing | str join ','). Use --allow ($required | str join ',')."}
   }
   for confirmation in $missing {
@@ -227,19 +237,20 @@ def missing-facter-report [target: record, directory: path] {
 def --wrapped main [
   node: string
   --allow: string = "" # Comma-separated confirmations: WIPE_ALL_DISKS,WIPE_LINUX,WIPE_NIXOS
-  --non-interactive(-n) # Fail instead of prompting for missing confirmations
+  --non-interactive(-n) # Require confirmations up front and run disk formatting without input
   --host: string
   --user: string
   --port(-p): int
-  --disko-mode: string = "disko" # disko: format with wipe fallback; mount: use existing filesystems
+  --disko-mode: string = "disko" # Choose disko (wipe on format failure), wipe (start over) or mount (reuse only)
   --substitute-on-destination # Allow the target to download paths from its binary caches
   --no-substitute-on-destination # Copy paths directly from the local store
   --help(-h)
   ...nixos_anywhere_options: string
 ] {
-  if $disko_mode not-in [disko mount] {
-    error make {msg: "Unsupported disko mode. Use disko or mount."}
+  if $disko_mode not-in [disko wipe mount] {
+    error make {msg: "Unsupported disko mode. Use disko, wipe or mount."}
   }
+  let unattended = $non_interactive or not (is-terminal --stdin)
   let allowed = $allow | split row "," | str trim | where {|value| $value != "" } | uniq
   let unknown = $allowed | where {|value| $value not-in [WIPE_ALL_DISKS WIPE_LINUX WIPE_NIXOS] }
   if not ($unknown | is-empty) {
@@ -279,14 +290,19 @@ def --wrapped main [
     if $disko_mode == "mount" {
       print $"Will install ($node) on ($hostname), mounting existing filesystems without formatting: ($target.disks | str join ', ')."
     } else {
-      print $"Will install ($node) on ($hostname), using best-effort formatting with a full-wipe fallback: ($target.disks | str join ', ')."
+      let action = if $disko_mode == "wipe" {
+        "wiping the configured disks before formatting"
+      } else {
+        "using best-effort formatting with a full-wipe fallback"
+      }
+      print $"Will install ($node) on ($hostname), ($action): ($target.disks | str join ', ')."
       let required = if ($status.used | is-empty) {
         [WIPE_ALL_DISKS]
       } else {
         print $"Disks currently in use by ($status.os): ($status.used | str join ', ')."
         [WIPE_ALL_DISKS (if $status.os == "nixos" { "WIPE_NIXOS" } else { "WIPE_LINUX" })]
       }
-      confirm-installation $required $allowed $non_interactive
+      confirm-installation $required $allowed $unattended
     }
 
     # A mount-only installation may target disks attached to a recovery VM.
@@ -297,7 +313,8 @@ def --wrapped main [
       ["--generate-hardware-config" "nixos-facter" $report]
     } else { [] }
     let connection = installation-ssh-config $arguments $files.temporary_directory
-    with-installation-flake $node $target $files.temporary_directory --disko-mode=$disko_mode --live-project=($options.generates_hardware or $report != null) {|flake|
+    let live = $options.generates_hardware or $report != null
+    with-installation-flake $node $target $files.temporary_directory --disko-mode=$disko_mode --non-interactive=$unattended --live-project=$live {|flake|
       with-env {TMPDIR: $files.temporary_directory, IDR_SSH_CONFIG: $connection.config} {
         # ssh-copy-id uses SSH_OPTS internally, with a different format.
         hide-env --ignore-errors SSH_OPTS
@@ -308,7 +325,7 @@ def --wrapped main [
           ...($pre_format_files | each {|file| ["--disk-encryption-keys" $file.dst $file.src]} | flatten)
           --target-host $"($connection.user)@($hostname)"
           ...$identity
-          --disko-mode $disko_mode
+          --disko-mode (if $disko_mode == "mount" { "mount" } else { "disko" })
           ...(if $disko_mode == "mount" and not $options.has_phases { ["--phases" "disko,install"] } else { [] })
           ...$options.anywhere
           ...$hardware_options
