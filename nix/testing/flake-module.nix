@@ -20,6 +20,7 @@ in {
       ../livekit/checks/cluster.nix
       ../livekit/checks/rotation.nix
       ../livekit/checks/standalone.nix
+      ../livekit-sip/checks/bridge.nix
     ]
     ++ lib.concatMap (directory: top.idr-lib.importModules directory top) [
       ../goose/checks

@@ -11,7 +11,7 @@ top: {lib, ...}: {
     gatewayId = "555555555555";
     # LiveKit as the application: its server, its SIP service, and the
     # credentials of its API.
-    livekit-sip = pkgsLinux.callPackage ./livekit-sip.nix {};
+    livekit-sip = top.self.packages.${pkgsLinux.stdenv.hostPlatform.system}.livekit-sip;
     apiKey = "gateway-test";
     apiSecret = "secretsecretsecretsecretsecretsecret";
     livekitServer = pkgsLinux.writeText "livekit.yaml" (builtins.toJSON {
