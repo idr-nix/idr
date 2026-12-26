@@ -579,6 +579,7 @@ top: {
     }
     #!define BAN_TABLE "ban=>size=12;autoexpire=${toString cfg.protection.banTime};updateexpire=0;"
     #!define DIALOG_SCHEMA "${dialogSchema}"
+    #!define DIALOG_LIFETIME ${toString cfg.dialogTimeout}
     #!define CHECKS_TIMER "name=checks;interval=${toString cfg.trunkChecks.interval};mode=1;"
     #!define CHECK_FAILURES ${toString cfg.trunkChecks.failures}
     #!define CHECKS_TABLE "checks=>size=8;autoexpire=${toString checksExpire};initval=0;"
@@ -588,6 +589,7 @@ top: {
     ${lib.optionalString cfg.cdrs.enable ''
       #!define CDRS
       #!define CDRS_DIR "${cfg.cdrs.directory}"
+      #!define CDR_CLAIM "SET %s %s NX EX ${toString (lib.max 172800 (cfg.dialogTimeout + 86400))}"
     ''}
     ${lib.optionalString cfg.captures.enable ''
       #!define CAPTURES
@@ -1234,6 +1236,17 @@ in {
         '';
       };
     };
+    dialogTimeout = mkOption {
+      # DIALOG_TIMEOUT recognizes failed pings by their ten-second lifetime.
+      # A restored dialog's lifetime includes time before its last refresh.
+      type = types.ints.between 11 2147483647;
+      default = 43200;
+      description = ''
+        Seconds Kamailio tracks a SIP dialog. In-dialog requests from either
+        endpoint reset the timer. Media and the gateway's own keepalives
+        leave it running.
+      '';
+    };
     drainLimit = mkOption {
       type = types.nullOr types.ints.positive;
       default = 86400;
@@ -1242,8 +1255,7 @@ in {
         Seconds for which a replaced Kamailio keeps serving the connections
         of phones, browsers and providers that it had; then it stops, and
         they connect to the new one. It stops earlier once they have closed.
-        A deployment does not wait for it. A day by default, twice the longest
-        call, so that one that hangs frees its place too. `null` sets no limit.
+        A deployment does not wait for it. `null` sets no limit.
       '';
     };
     replicas.psk = mkOption {

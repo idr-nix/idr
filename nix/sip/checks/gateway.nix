@@ -539,8 +539,8 @@ top: {lib, ...}: {
               };
               # A changed setting of Kamailio, whose replaced generation drains
               # for a while.
-              specialisation.banned.configuration.system.services.gateway.idr.sip.gateway = {
-                protection.banTime = 7200;
+              specialisation.dialogs.configuration.system.services.gateway.idr.sip.gateway = {
+                dialogTimeout = 86400;
                 drainLimit = 40;
               };
             };
@@ -947,6 +947,7 @@ top: {lib, ...}: {
                 calls = [("phone", 5556, "sip:1001@sip.example.test"), ("dtls-phone", 5560, "sip:1001@srtp.example.test")]
                 for call in calls:
                     dial_phone(*call)
+                beta.succeed(rpc + "dlg.list | grep -qw 'lifetime: 43200'")
                 alpha.sleep(2)
                 steps = [
                     replace("systemctl reload gateway-rtpengine"),
@@ -984,7 +985,7 @@ top: {lib, ...}: {
                     + " -trace_msg -message_file /tmp/ringing.log"
                 )
                 alpha.wait_until_succeeds("grep -q 'SIP/2.0 180 Ringing' /tmp/slow.log && grep -q 'SIP/2.0 180 Ringing' /tmp/ringing.log", timeout=30)
-                steps.append(replace("/run/booted-system/specialisation/banned/bin/switch-to-configuration test"))
+                steps.append(replace("/run/booted-system/specialisation/dialogs/bin/switch-to-configuration test"))
                 beta.wait_until_succeeds(f"jq -e '(.content | length == 2) and any(.content[]; .state == \"draining\")' {generations}", timeout=60)
                 assert beta.succeed("systemctl show gateway --property=MainPID --value").strip() == supervisor
                 # Still ringing when the new one took over, and answered then.
@@ -993,6 +994,7 @@ top: {lib, ...}: {
                 # The new one has the call's dialog, with the address that the
                 # answer came from for its private Contact, where pings go.
                 beta.wait_until_succeeds(rpc + "dlg.list | grep -q 'alias=192.168.1.1~5070~1'", timeout=45)
+                beta.succeed(rpc + "dlg.list | grep -qw 'lifetime: 86400'")
                 for unit in ["ringing", "slow"]:
                     alpha.wait_until_fails(f"systemctl is-active {unit}", timeout=60)
                     result = alpha.succeed(f"systemctl show {unit} --property=Result --value").strip()
@@ -1061,6 +1063,13 @@ top: {lib, ...}: {
                 leave("to-tcpphone")
                 # The replaced one stops after the drain limit.
                 beta.wait_until_succeeds(f"jq -e '.content | length == 1' {generations}", timeout=90)
+
+            with subtest("the new Kamailio gives a fresh call the configured dialog timeout"):
+                # The TCP call starts on the generation holding the connection.
+                # A fresh UDP INVITE goes straight to the new one.
+                dial_phone(*calls[0])
+                beta.succeed(rpc + "dlg.list | grep -qw 'lifetime: 86400'")
+                command(alpha, calls[0][1], "/hangup")
           ''
           + lib.optionalString main ''
             with subtest("requests for no party get no answer"):
