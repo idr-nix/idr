@@ -5,7 +5,8 @@ import Data.ByteString.Char8 qualified as B
 import Data.List (isSuffixOf, nub, sort)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as M
-import Data.Maybe (catMaybes)
+import Data.Maybe (mapMaybe)
+import Data.Set qualified as S
 import IDR.Common.File (optionalFile, removeIfExists)
 import System.Directory (doesFileExist)
 import System.FilePath ((</>))
@@ -50,15 +51,22 @@ revoke old next = forM_ (entries old) $ \(d, n, g) -> do
 bindPath :: String -> String
 bindPath = concatMap (\c -> if c == ':' then "\\x3a" else [c])
 
-rules :: Consumer -> [Access] -> [(String, [String])]
-rules c nodes =
-  [(c.target, allow), (c.unit ++ ".service", groups ++ mounts ++ child)]
+-- A native device's group is known without its nodes. A process that keeps
+-- it through the device's absence can use the device again without a restart.
+groups :: Device -> [Access] -> [String]
+groups d nodes
+  | d.managePermissions = [d.gid]
+  | otherwise = map show (mapMaybe (.grant) nodes)
+
+rules :: Device -> Consumer -> [Access] -> [(String, [String])]
+rules d c nodes =
+  [(c.target, allow), (c.unit ++ ".service", supplementary ++ mounts ++ child)]
   where
     allow = ["DeviceAllow=" ++ n.resolved ++ " " ++ n.mode | n <- nodes]
     -- An allow list on an otherwise unrestricted child would also deny
     -- unrelated devices which the parent slice permits.
     child = if c.filtered || c.private then allow else []
-    groups = map (("SupplementaryGroups=" ++) . show) (catMaybes (map (.grant) nodes))
+    supplementary = map ("SupplementaryGroups=" ++) (groups d nodes)
     mounts = ["BindPaths=" ++ bindPath n.path | c.private, n <- nodes]
 
 dropins :: Receipt -> Map String [String]
@@ -71,20 +79,20 @@ dropins receipt =
         | (key, d) <- M.toList receipt.plan,
           c <- d.consumers,
           let nodes = M.findWithDefault [] key receipt.access,
-          pair <- rules c nodes
+          pair <- rules d c nodes
         ]
 
 changedMounts :: Receipt -> Receipt -> String -> Bool
 changedMounts old next unit = bindings old /= bindings next
   where
     bindings r =
-      sort
-        [ (n.grant, if c.private then Just n else Nothing)
-        | (d, ns) <- assigned r unit,
+      S.fromList
+        [ binding
+        | (key, d) <- M.toList r.plan,
           c <- d.consumers,
           c.unit == unit,
-          n <- ns,
-          c.private || n.grant /= Nothing
+          let nodes = M.findWithDefault [] key r.access,
+          binding <- map Left (groups d nodes) ++ [Right n | c.private, n <- nodes]
         ]
 
 install :: Map String [String] -> Receipt -> IO Bool

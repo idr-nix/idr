@@ -27,8 +27,9 @@ settings directly in the claim.
 Enable the IOMMU in the firmware for VFIO. Deploy the boot configuration
 and reboot for the initial reservation or when a host driver still owns a
 function. IDR checks the optional vendor and device IDs before binding.
-Declare every function in the IOMMU group for the same consumers. Include
-companion functions that the guest does not use in `bindOnlyDevices`.
+Declare every function in the IOMMU group, except PCI bridges, for the same
+consumers. Include companion functions that the guest does not use in
+`bindOnlyDevices`.
 
 IDR grants the service access to its VFIO group and mounts the device
 nodes in its private `/dev`. Declare additional devices such as `/dev/kvm`
@@ -92,6 +93,9 @@ last claim is removed. Each consuming unit still needs access to the
 device files. A restricted ancestor slice must also permit the devices.
 
 Drain the old owner's work and close device handles before reassignment.
+Also stop a service before removing one of its device nodes, narrowing a
+node's mode or taking a unit out of `idr.pci.units`: a deployment refuses
+these while the service has the node open.
 Use [drain checks](../systemd/README.md#services-with-surviving-workers)
 for work outside the service cgroup. A machine declaration retains its
 driver while unclaimed. Remove the declaration to release the function.
@@ -100,7 +104,8 @@ A required device blocks startup and deployment when absent. A running
 consumer continues after loss unless `onLoss = "stop"` asks IDR to stop
 it until recovery. On a change, `onChange` selects `"none"` (the default),
 `"reload"` or `"restart"`. A new private mount or supplementary group
-requires a restart. IDR reconciles at boot, on switch and on hardware
+requires a restart, and so does a consumer that is still starting. IDR
+reconciles at boot, on switch and on hardware
 events. A timer retries recoverable failures every 15 minutes.
 
 The telemetry source `pci` reports presence, identity, driver and readiness

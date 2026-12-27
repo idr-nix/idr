@@ -3,15 +3,15 @@ module Devices (inspect, prepare, restore, releaseCheck) where
 import Control.Concurrent (threadDelay)
 import Control.Monad (filterM, forM, forM_, unless, when)
 import Data.Char (isDigit, toLower)
-import Data.List (isPrefixOf, sort)
+import Data.List (isPrefixOf, sort, stripPrefix)
 import Data.Map.Strict qualified as M
-import Data.Maybe (catMaybes)
+import Data.Maybe (catMaybes, fromMaybe)
 import Data.Set qualified as S
 import IDR.Common.File (listIfPresent, optionalFile)
 import IDR.Common.Log (describe, trySync)
 import MAlonzo.Code.ForeignPolicy qualified as Policy
 import System.Directory (canonicalizePath, doesDirectoryExist, doesFileExist, listDirectory)
-import System.FilePath (takeFileName, (</>))
+import System.FilePath (splitDirectories, takeFileName, (</>))
 import System.IO (readFile')
 import System.IO.Error (catchIOError, isDoesNotExistError)
 import System.Posix.Files
@@ -33,8 +33,12 @@ identity d = do
         pure (found == ["0x" ++ map toLower expected])
   (&&) <$> matches "vendor" d.vendorId <*> matches "device" d.deviceId
 
+-- The kernel accepts a PCI bridge with its own driver in a VFIO group, and
+-- vfio-pci cannot bind to one.
 members :: String -> IO [String]
-members address = listDirectory (pci address </> "iommu_group/devices")
+members address =
+  listDirectory (pci address </> "iommu_group/devices")
+    >>= filterM (fmap (not . isPrefixOf "0x0604") . readFile' . (</> "class") . pci)
 
 -- A companion may be in a different group. Verify the entire connected
 -- set before reserving even one function.
@@ -143,21 +147,37 @@ prepare early plan = do
     )
     plan
 
--- Opening a device survives both chmod and cgroup revocation.
-releaseCheck :: [Access] -> IO ()
+-- Opening a device survives both chmod and cgroup revocation. Without a list
+-- of units and slices, no process may hold the node.
+releaseCheck :: [(Access, Maybe [String])] -> IO ()
 releaseCheck [] = pure ()
 releaseCheck nodes = do
-  let busy file = do
-        status <- optionalFile (getFileStatus file)
+  let device file = do
+        status <-
+          optionalFile (getFileStatus file) `catchIOError` \e ->
+            -- A FUSE mount of another user refuses even root.
+            optionalFile (readSymbolicLink file) >>= \case
+              Just target | "/dev/" `isPrefixOf` target -> ioError e
+              _ -> pure Nothing
         pure $ case status of
-          Just s -> (isCharacterDevice s || isBlockDevice s) && any (\n -> n.number == fromIntegral (specialDeviceID s)) nodes
-          _ -> False
+          Just s | isCharacterDevice s || isBlockDevice s -> Just (fromIntegral (specialDeviceID s))
+          _ -> Nothing
   pids <- filter (all isDigit) <$> listDirectory "/proc"
   forM_ pids $ \pid -> do
     let dir = "/proc" </> pid </> "fd"
     fds <- listIfPresent dir
-    open <- filterM busy (map (dir </>) fds)
-    unless (null open) (fail ("Device still open by PID " ++ pid ++ ". Drain the previous owner."))
+    open <- catMaybes <$> traverse (device . (dir </>)) fds
+    let losers = [names | (n, names) <- nodes, n.number `elem` open]
+    unless (null losers) $ do
+      cgroup <-
+        readFile' ("/proc" </> pid </> "cgroup") `catchIOError` \e ->
+          if isDoesNotExistError e then pure "" else ioError e
+      -- systemd prefixes a name that could clash with a kernel file, such as
+      -- io.service, with an underscore.
+      let unescaped name = fromMaybe name (stripPrefix "_" name)
+          within = map unescaped (concatMap splitDirectories (lines cgroup))
+      when (any (maybe True (any (`elem` within))) losers) $
+        fail ("Device still open by PID " ++ pid ++ ". Drain the previous owner.")
 
 restore :: Plan -> Plan -> IO ()
 restore old desired = forM_ removed $ \addr -> do

@@ -48,7 +48,10 @@ data Access = Access
 data Receipt = Receipt
   { plan :: Plan,
     access :: Map String [Access],
-    stopped :: S.Set String
+    stopped :: S.Set String,
+    -- Units that run without a change that needs their restart. A state that
+    -- an earlier release wrote lacks the field.
+    deferred :: Maybe (S.Set String)
   }
   deriving (Generic, FromJSON, ToJSON, Eq, Show)
 

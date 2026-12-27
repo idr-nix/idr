@@ -137,7 +137,14 @@ top: {
       lib.mkIf c.enabled {
         wants = [ctl];
         after = [ctl];
-        unitConfig.AssertPathExists = ["/run/idr-pci/ready/${c.unit}"];
+        unitConfig =
+          if lib.any (key: devices.${key}.required) c.keys
+          then {AssertPathExists = ["/run/idr-pci/ready/${c.unit}"];}
+          else {
+            # A local VM has none of the devices and skips the reconciliation.
+            # Two assertions with | would form one alternative with the unit's own.
+            AssertPathExistsGlob = ["/run/{idr-pci/ready/${c.unit},credentials/@system/idr.workspace-id}"];
+          };
         serviceConfig.DevicePolicy = lib.mkIf (!c.slice) (lib.mkDefault "closed");
       };
   };
@@ -217,8 +224,7 @@ in {
       boot.initrd.systemd.services.idr-pci-reserve = lib.mkIf (config.boot.initrd.enable && vfio) {
         description = "Reserve verified PCI groups before host driver probing";
         wantedBy = ["initrd.target"];
-        before = ["systemd-udev-trigger.service"];
-        after = ["systemd-udevd.service"];
+        before = ["systemd-modules-load.service" "systemd-udev-trigger.service"];
         unitConfig.DefaultDependencies = false;
         unitConfig.ConditionCredential = "!idr.workspace-id";
         serviceConfig.Type = "oneshot";

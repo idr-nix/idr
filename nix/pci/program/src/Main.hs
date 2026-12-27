@@ -2,7 +2,7 @@ module Main (main) where
 
 import Control.Monad (filterM, forM_, unless, void, when)
 import Data.ByteString.Char8 qualified as B
-import Data.List (nub, (\\))
+import Data.List (isSubsequenceOf, nub, partition, (\\))
 import Data.Map.Strict qualified as M
 import Data.Maybe (fromMaybe, isJust)
 import Data.Set qualified as S
@@ -14,7 +14,7 @@ import IDR.Common.Log (describe, trySync)
 import IDR.Common.State (encodeState)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist)
 import System.Environment (getArgs)
-import System.Exit (ExitCode (..), exitFailure)
+import System.Exit (exitFailure)
 import System.FileLock (SharedExclusive (Exclusive), withFileLock)
 import System.FilePath ((</>))
 import System.Process (callProcess, readProcess, readProcessWithExitCode)
@@ -23,21 +23,15 @@ import Types
 control :: [String] -> IO ()
 control = callProcess "systemctl"
 
-running :: String -> IO Bool
-running unit = do
-  (code, _, _) <- readProcessWithExitCode "systemctl" ["is-active", "--quiet", unit ++ ".service"] ""
-  pure (code == ExitSuccess)
-
--- A timer or socket may never have requested its helper. Only retry a
--- blocked start when systemd actually tested the unit's assertions.
-blockedStart :: String -> IO Bool
-blockedStart unit = do
-  authorized <- doesFileExist (readyPath unit)
-  if authorized
-    then pure False
-    else do
-      fields <- lines <$> readProcess "systemctl" ["show", "-p", "AssertResult,AssertTimestampMonotonic", unit ++ ".service"] ""
-      pure ("AssertResult=no" `elem` fields && "AssertTimestampMonotonic=0" `notElem` fields)
+observe :: [String] -> IO (M.Map String (M.Map String String))
+observe [] = pure M.empty
+observe names =
+  M.fromList . zip names . blocks . lines
+    <$> readProcess "systemctl" (["show", "-p", "ActiveState,AssertResult,AssertTimestampMonotonic,Requires,WantedBy"] ++ map (++ ".service") names) ""
+  where
+    blocks out =
+      let (block, rest) = break null out
+       in M.fromList (map (fmap (drop 1) . break (== '=')) block) : if null rest then [] else blocks (drop 1 rest)
 
 readyPath :: String -> FilePath
 readyPath unit = stateDir </> "ready" </> unit
@@ -53,20 +47,30 @@ ready r unit =
       any (\c -> c.unit == unit) d.consumers
     ]
 
--- A changed owner, address, or set of participants withdraws the old
--- grant even if the logical device name survives.
-withdrawing :: Receipt -> Plan -> [Access]
+-- The nodes that no continuing claim grants. A claim continues while its
+-- device, owner and consumers stay, whatever its logical name. Several
+-- devices can list one node. If another claim still grants the node, its
+-- users may keep it open, and only the named units and slices lose it. A unit
+-- can lose a node that its slice keeps.
+withdrawing :: Receipt -> Plan -> [(Access, Maybe [String])]
 withdrawing old plan =
   nub
-    [ node
-    | (key, d) <- M.toList old.plan,
-      not (null d.consumers),
-      (identity <$> M.lookup key plan) /= Just (identity d),
-      node <- M.findWithDefault [] key old.access,
-      node.path `notElem` ["/dev/vfio/vfio", "/dev/iommu"]
+    [ (node, if null keeping then Nothing else Just (filter (`notElem` retained) (targets d)))
+    | (d, node) <- withdrawn,
+      node.path `notElem` ["/dev/vfio/vfio", "/dev/iommu"],
+      let keeping = [(e, n) | (e, n) <- kept, n.resolved == node.resolved]
+          retained = concat [targets e | (e, n) <- keeping, node.mode `isSubsequenceOf` n.mode]
     ]
   where
-    identity d = (d.owner, d.address, d.driver, d.bindOnlyDevices, d.consumers, d.deviceNodes)
+    (kept, withdrawn) = partition (\(d, node) -> any (continues d node) plan) held
+    held = [(d, node) | (key, d) <- M.toList old.plan, not (null d.consumers), node <- M.findWithDefault [] key old.access]
+    targets d = concat [[c.target, c.unit ++ ".service"] | c <- d.consumers]
+    continues d node next =
+      identity d == identity next
+        && all (`elem` participants next) (participants d)
+        && (passthrough d || any (node.mode `isSubsequenceOf`) (M.lookup node.path next.deviceNodes))
+    identity d = (d.owner, d.address, d.driver, d.bindOnlyDevices)
+    participants d = [(c.unit, c.target) | c <- d.consumers]
 
 preflight :: Plan -> IO ()
 preflight plan = forM_ (M.toList plan) $ \(key, d) -> do
@@ -130,13 +134,30 @@ publish old pending next = do
             absent (d, _) = d `elem` M.elems next.plan && d.onLoss == CONTINUE
          in length current < length prior && all (`elem` prior) current && all absent (prior \\ current)
       previous = maybe [old] (\r -> [old, r]) pending
-  active <- filterM running affected
-  blocked <- filterM blockedStart [u | u <- incoming, u `notElem` active, u `elem` units old.plan, ready next u]
-  let stop = filter losing active
+  properties <- observe affected
+  let property name u = M.findWithDefault "" name (M.findWithDefault M.empty u properties)
+      state = property "ActiveState"
+      active = filter ((`elem` ["active", "reloading", "refreshing", "activating"]) . state) affected
+      inactive = [u | u <- incoming, u `notElem` active, ready next u]
+  -- A timer or socket may never have requested its helper. Only retry a
+  -- blocked start when systemd actually tested the unit's assertions.
+  refused <- filterM (fmap not . doesFileExist . readyPath) [u | u <- inactive, property "AssertResult" u == "no", property "AssertTimestampMonotonic" u /= "0"]
+  let -- systemd fails a start for a refused requirement before it tests the
+      -- unit's own assertions, also when its own devices are ready.
+      requires found u = any (`elem` map (++ ".service") found) (words (property "Requires" u))
+      failed found = case filter (requires found) (inactive \\ found) of
+        [] -> found
+        more -> failed (found ++ more)
+      blocked = [u | u <- failed refused, u `elem` refused || property "WantedBy" u /= ""]
+      stop = filter losing active
       restartingSet = S.fromList stop `S.union` stopped
       record = next {stopped = restartingSet}
-      restart u = ready record u && not (lostOnly u) && (changedMounts old next u || RESTART `elem` changed u)
-      restarting = filter restart active
+      -- systemd drops the reload of a unit that is still starting.
+      interrupts u = RESTART : [RELOAD | state u == "activating"]
+      -- An earlier release gave a process no group for an absent device.
+      ungrouped u = or [d.managePermissions && M.notMember key old.access | (key, d) <- M.toList old.plan, any (\c -> c.unit == u) d.consumers]
+      outdated u = maybe (ungrouped u) (S.member u) old.deferred || not (lostOnly u) && (changedMounts old next u || any (`elem` interrupts u) (changed u))
+      (restarting, deferred) = partition (ready record) (filter outdated active)
   forM_ (nub (concatMap (units . (.plan)) previous ++ affected)) $ \u ->
     unless (u `elem` incoming && ready record u) (removeIfExists (readyPath u))
   drain (stop ++ restarting)
@@ -159,7 +180,7 @@ publish old pending next = do
   forM_ affected $ \u -> when (ready record u) $
     forM_ (action u) $
       \verb -> control ["--no-block", verb, u ++ ".service"]
-  pure (next {stopped = S.filter (not . ready record) restartingSet})
+  pure (next {stopped = S.filter (not . ready record) restartingSet, deferred = Just (S.fromList deferred)})
 
 reconcile :: Maybe FilePath -> IO [String]
 reconcile source = do
@@ -168,7 +189,7 @@ reconcile source = do
     -- A concurrent switch can replace /etc while a udev job waits.
     plan <- maybe (pure M.empty) readPlan source
     let retire = not (isJust source)
-    old <- fromMaybe (Receipt M.empty M.empty S.empty) <$> load stateFile
+    old <- fromMaybe (Receipt M.empty M.empty S.empty Nothing) <$> load stateFile
     pending <- load pendingFile
     let previous = old : maybe [] pure pending
         claims u = M.filter (any (\c -> c.unit == u) . (.consumers))
@@ -177,7 +198,12 @@ reconcile source = do
     forM_ previous $ \r -> when (r.plan /= plan) $
       forM_ (units r.plan) $ \u ->
         when (claims u r.plan /= claims u plan) (removeIfExists (readyPath u))
-    releaseCheck (nub (concatMap (\r -> withdrawing r plan) previous))
+    -- A device grants none of its nodes while one that a change added is missing.
+    -- Refuse this before a function returns to its host driver, as only a reboot
+    -- reserves it again.
+    added <- prepare False (M.filter (\d -> d `notElem` M.elems old.plan && not (passthrough d)) plan)
+    let granted = plan `M.difference` M.filter (\case Incomplete _ -> True; _ -> False) added
+    releaseCheck (nub (concatMap (`withdrawing` granted) previous))
     mapM_ (\r -> restore r.plan plan) previous
     -- Remember the driver assignments before probing the first function.
     -- On retry a removed assignment must still return to its host driver.
@@ -188,7 +214,7 @@ reconcile source = do
     inventory <- prepare False plan
     let access = M.mapMaybe (\case Available ns -> Just ns; _ -> Nothing) inventory
         requiredMissing = [key | (key, d) <- M.toList plan, d.required, not (M.member key access)]
-        next = Receipt plan access S.empty
+        next = Receipt plan access S.empty Nothing
     receipt <- publish old pending next
     void $ writeChanged stateFile (encodeState 1 receipt)
     removeIfExists pendingFile
