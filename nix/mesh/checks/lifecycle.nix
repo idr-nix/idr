@@ -57,7 +57,13 @@ top: {lib, ...}: {
             idr.mesh.peers."333333333333".names = ["replicas.example.test" "*.replicas.example.test"];
             systemd.service.wantedBy = ["multi-user.target"];
           };
-          replica = lib.recursiveUpdate replica {idr.mesh.weight = 7000;};
+          replica = lib.recursiveUpdate replica {
+            idr.mesh.weight = 7000;
+            idr.mesh.dnsFallback = {
+              value = "places";
+              field = "voters";
+            };
+          };
         };
         specialisation = {
           # alpha as the RBAC host, deployed for a change that removes beta's
@@ -79,6 +85,18 @@ top: {lib, ...}: {
             idr-network-dns-zones.restartTriggers = [(pkgs.writeText "dns-revision" "updated")];
           };
           updated-units.configuration.system.services.replica.idr.mesh.weight = lib.mkForce 70;
+          # These follow updated-units with the same weight and shared values, so
+          # the agent has nothing to send.
+          fallback.configuration.system.services.replica.idr.mesh = {
+            weight = lib.mkForce 70;
+            dnsFallback.field = lib.mkForce "masters";
+          };
+          no-labels.configuration.system.services.replica.idr.mesh = {
+            weight = lib.mkForce 70;
+            aliases = lib.mkForce null;
+            dnsFallback = lib.mkForce null;
+            shared = lib.mkForce ["places" "places"];
+          };
           revoke.configuration.system.services.app = lib.mkForce (client "222222222222" ["333333333333"]);
           disable-replica.configuration = {
             system.services.replica.systemd.service.enable = false;
@@ -384,10 +402,10 @@ top: {lib, ...}: {
                   return [str(ipaddress.IPv6Address(line.split()[0])) for line in text.splitlines() if line.endswith(f" {name}")] == [address]
 
               # The labels of the service's instances, proposed where one runs.
-              def label(machine, unit, aliases):
+              def label(machine, unit, aliases, **lists):
                   home = f"/var/lib/idr-mesh/shared/{unit}/{mesh_prefix.replace(':', '-')}-333333333333"
                   revision = machine.succeed(f"jq .revision {home}/values/333333333333/places.json 2>/dev/null || echo null")
-                  proposal = json.dumps({"replaces": json.loads(revision), "value": {"aliases": aliases}})
+                  proposal = json.dumps({"replaces": json.loads(revision), "value": {"aliases": aliases, **lists}})
                   machine.succeed(
                       f"printf %s '{proposal}' | install -m 0640 -g idr-mesh /dev/stdin /var/lib/idr-mesh/drafts/places.json",
                       f"mv -T /var/lib/idr-mesh/drafts/places.json {home}/proposals/places.json",
@@ -396,17 +414,29 @@ top: {lib, ...}: {
               retry(lambda _: resolves(replica), timeout_seconds=30)
               expect_dns(alpha, "orders-1.333333333333", [replica])
               expect_dns(alpha, "orders-1.333333333333", [replica], "replica")
-              label(alpha, "replica", {"seat-1": "orders-1"})
+              label(alpha, "replica", {"seat-1": "orders-1"}, voters=["orders-2"], masters=["orders-3"])
               expect_dns(beta, "seat-1.333333333333", [replica])
               expect_dns(alpha, "seat-1.333333333333", [replica], "replica")
               retry(lambda _: resolves(replica, "seat-1", beta), timeout_seconds=30)
+              expect_dns(alpha, "orders-2.333333333333", ["ff00::"], "replica")
               # Another service reads the names, not the labels.
-              expect_dns(alpha, "seat-1.333333333333", [])
+              for name in ["seat-1", "orders-2"]:
+                  expect_dns(alpha, f"{name}.333333333333", [])
+              # Nothing but the configuration tells of this change.
+              deploy(alpha, "fallback")
+              expect_dns(alpha, "orders-3.333333333333", ["ff00::"], "replica")
+              expect_dns(alpha, "orders-2.333333333333", [], "replica")
+              # As after netd exits while idle.
+              alpha.succeed("systemctl stop idr-mesh-netd.service")
+              deploy(alpha, "no-labels")
+              expect_dns(alpha, "orders-3.333333333333", [], "replica")
+              expect_dns(alpha, "seat-1.333333333333", [], "replica")
               srv = inside("${lib.getExe' pkgs.pkgsLinux.dig "dig"} +short SRV _orders._tcp.seed.333333333333.mesh")
               alpha.wait_until_succeeds(srv + " | grep -Fx '0 0 8080 orders-1.333333333333.mesh.'")
               saved = registration(beta)
               deploy(beta, "replica-name")
               wait_records(3, {saved["publicKey"]})
+              beta.wait_until_succeeds("journalctl -u idr-mesh-agent.service --grep 'instance name is in use'", timeout=30)
               assert resolves(replica)
               alpha.succeed("systemctl stop idr-mesh-netns@replica.service")
               retry(lambda _: resolves(saved["address"]), timeout_seconds=60)

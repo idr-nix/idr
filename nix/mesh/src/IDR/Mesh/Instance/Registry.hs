@@ -12,8 +12,10 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.Int (Int64)
+import Data.List (find)
 import Data.Maybe (isJust)
 import Data.Text (Text)
+import Data.Text qualified as T
 import Effectful
 import Effectful.Exception (onException, throwIO, trySync)
 import IDR.Mesh.Common (describe, durableWrite, encodeState, logLine)
@@ -96,14 +98,13 @@ claim leaseTTL journal idFile singleton label identity value checkSelection = do
           registeredName e = decodeStrict' (E.entryValue e) >>= parseMaybe (withObject "mesh registration" (.: "instanceName"))
       (revision, ((current, retired), others)) <- readSnapshot ((,) <$> slots attempt <*> registrations)
       ours <- ownedByUs attempt current
-      if any taken others
-        then pure Nothing
-        else
-          if not ours
-            then if singleton then pure Nothing else allocate >>= tryClaim (remaining - 1)
-            else do
-              result <- write attempt (ownership attempt current) retired [E.PrefixThrough prefix revision | isJust label]
-              if singleton then pure result else maybe (tryClaim (remaining - 1) ident) (pure . Just) result
+      forM_ (find taken others) $ \e ->
+        liftIO (fail ("Its instance name is in use by " ++ T.unpack (E.entryKey e)))
+      if not ours
+        then if singleton then pure Nothing else allocate >>= tryClaim (remaining - 1)
+        else do
+          result <- write attempt (ownership attempt current) retired [E.PrefixThrough prefix revision | isJust label]
+          if singleton then pure result else maybe (tryClaim (remaining - 1) ident) (pure . Just) result
 
     -- After a reboot the slot can still hold this registrar's previous key
     -- until that lease expires. Its journal entry proves the slot is ours.

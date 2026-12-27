@@ -219,6 +219,9 @@ in {
           after =
             map (name: "${name}.service") (lib.attrNames (removeAttrs synchronous (lib.attrNames conditional)))
             ++ lib.optional (deferred != {} && config.idr.network.enable && !handoff) "idr-network-commit.service";
+          # A switch that was cut short can leave this waiting for a start
+          # that never finishes. The next one stops it for other definitions.
+          restartTriggers = lib.optional (deferred != {}) config.environment.etc."idr-mesh/deferred.json".source;
           # A forced switch can skip all pre-switch checks. Still submit
           # changed definitions after systemd has reloaded the units.
           unitConfig.ConditionPathExists =
@@ -236,7 +239,8 @@ in {
               else "infinity";
           };
         };
-        "idr-mesh-turn@" = config.idr.mesh.etcdClient {
+        # A stop hook waits for its answer, and holds up the targets meanwhile.
+        "idr-mesh-turn@" = config.idr.mesh.etcdClient (lib.recursiveUpdate order.independent {
           description = "Process one local mesh turn request";
           after = meshEtcd.targets;
           serviceConfig = {
@@ -252,10 +256,10 @@ in {
             CapabilityBoundingSet = "CAP_DAC_READ_SEARCH";
             RuntimeMaxSec = "60s";
           };
-        };
-      }
-      (lib.optionalAttrs (enabled != {}) {
-        "idr-mesh-drain@" = {
+        });
+        # Also on a machine without such workloads: a deployment that turns
+        # off the last one's rollouts can find a turn that is still held.
+        "idr-mesh-drain@" = lib.recursiveUpdate order.independent {
           description = "Coordinate stopping mesh workload %i";
           # Only for an invocation that started with its rollouts, whose
           # readiness the agent publishes.
@@ -278,8 +282,8 @@ in {
           };
         };
         "idr-mesh-roll-finish@" = template "Reconcile the mesh turn for %i" "finish";
-        "idr-mesh-roll-failed@" = template "Report the outcome of a mesh rollout of %i" "verdict";
-      })
+        "idr-mesh-roll-failed@" = order.independent // template "Report the outcome of a mesh rollout of %i" "verdict";
+      }
       (lib.mapAttrs (name: service: {
           wants = ["idr-mesh-drain@${name}.service"];
           restartIfChanged = lib.mkIf (service.rolling.wait != null) false;

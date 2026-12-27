@@ -19,6 +19,14 @@
   systemctl = lib.getExe' config.systemd.package "systemctl";
   ca = lib.getExe (pkgs.callPackage ./ca {});
   invalidate = pkgs.writers.writeNu "idr-mesh-step-result" (builtins.readFile ./step-result.nu);
+  # A process can have read the previous certificates while its unit still
+  # starts. Before that, the unit has no main process.
+  started = pkgs.writers.writeNu "idr-mesh-tls-started" ''
+    def main [unit: string] {
+      let shown = ^${systemctl} show --property=ActiveState,MainPID $unit | lines
+      if ("ActiveState=active" not-in $shown) and ("MainPID=0" in $shown) { exit 1 }
+    }
+  '';
   issuers = lib.filterAttrs (_: service: service.tls.caSecret != null) meshServices;
   issuedDirectory = name: "/var/lib/idr-mesh/tls/issued/${name}";
   # A group's name has at most 31 characters.
@@ -136,7 +144,10 @@ in {
             unitConfig.StartLimitIntervalSec = 0;
             serviceConfig = {
               Type = "oneshot";
-              ExecCondition = "${systemctl} is-active --quiet ${name}.service";
+              ExecCondition =
+                if service.tls.onRenew == "restart"
+                then "${started} ${name}.service"
+                else "${systemctl} is-active --quiet ${name}.service";
               # Every unit of the workload may hold the certificates.
               ExecStart = map (unit: "-${systemctl} --no-block --job-mode=fail ${
                 if service.tls.onRenew == "restart"
@@ -157,7 +168,11 @@ in {
           wants = ["idr-mesh-netd.socket"];
           after = ["idr-mesh-netd.socket"];
           before = ["idr-mesh-prepare@%i.service"];
-          unitConfig.StartLimitIntervalSec = 0;
+          unitConfig = {
+            # The timer and the path also exist for a disabled workload.
+            ConditionPathExists = "/etc/idr-mesh/enabled/%i";
+            StartLimitIntervalSec = 0;
+          };
           serviceConfig = {
             Type = "oneshot";
             # The shared CA can trigger a second run while a workload

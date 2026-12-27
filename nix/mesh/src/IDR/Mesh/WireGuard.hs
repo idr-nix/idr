@@ -10,10 +10,11 @@ module IDR.Mesh.WireGuard
     removePeers,
     addConfiguration,
     setPrivateKey,
+    announce,
   )
 where
 
-import Control.Monad (guard, mfilter, unless)
+import Control.Monad (forM_, guard, mfilter, unless)
 import Data.Char (isDigit)
 import Data.IP (IP (IPv6), fromIPv6)
 import Data.Map.Strict (Map)
@@ -131,3 +132,16 @@ setPrivateKey :: NS.Workload -> FilePath -> IO ()
 setPrivateKey ns path = do
   _ <- wireguard ns ["set", "idr-mesh", "private-key", path] ""
   pure ()
+
+-- Sends every peer a keepalive, from which it learns this end's changed port.
+-- The kernel sends one when it turns a peer's keepalives on.
+announce :: NS.Workload -> IO ()
+announce ns = do
+  shown <- wireguard ns ["show", "idr-mesh", "persistent-keepalive"] ""
+  let peers = [(T.unpack key, T.unpack configured) | [key, configured] <- map T.words (T.lines shown)]
+      keepalive (key, seconds) = ["peer", key, "persistent-keepalive", seconds]
+      changes batch = [(key, "off") | (key, _) <- batch] ++ [(key, "25") | (key, _) <- batch] ++ batch
+      -- The peers of a large mesh do not fit in one command line.
+      batches [] = []
+      batches rest = let (now, later) = splitAt 1000 rest in now : batches later
+  forM_ (batches peers) $ \batch -> wireguard ns (["set", "idr-mesh"] ++ concatMap keepalive (changes batch)) ""

@@ -48,11 +48,12 @@
       '';
     grpc = name: g:
       shell name g.host ''
-        exec ${lib.getExe pkgs.grpc-health-probe} -addr="$authority:${toString g.port}" -service=${quote g.service}
+        exec ${lib.getExe pkgs.grpc-health-probe} -addr="$authority:${toString g.port}" -service=${quote g.service} \
+          -connect-timeout=${toString g.timeoutSeconds}s -rpc-timeout=${toString g.timeoutSeconds}s
       '';
     dns = name: d:
       shell name d.host ''
-        ${lib.getExe' pkgs.bind.dnsutils "dig"} "@$host" -p ${toString d.port} +tries=1 +nocmd +noall +comments +answer \
+        ${lib.getExe' pkgs.bind.dnsutils "dig"} "@$host" -p ${toString d.port} +tries=1 +time=${toString d.timeoutSeconds} +nocmd +noall +comments +answer \
           ${quote d.name} ${quote d.type} | ${lib.getExe pkgs.gawk} -v type=${quote d.type} '
           /^;; ->>HEADER<<-/ && /status: NOERROR,/ { good=1 }
           !/^;/ && $4 == type { answer=1 }
@@ -69,7 +70,7 @@
       exec =
         if kind == "exec"
         then probe.exec
-        else helpers.${kind} name probe.${kind};
+        else helpers.${kind} name (probe.${kind} // {inherit (probe) timeoutSeconds;});
     })
   checks;
 in

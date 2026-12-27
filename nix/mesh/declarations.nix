@@ -71,7 +71,8 @@ in {
               ];
               ExecStart = [
                 "${exe} record /etc/idr-mesh/declarations/${name}.json"
-                "${systemctl} --no-block start idr-mesh-declare@${name}.service"
+                # A start would join a run that has read the previous settings.
+                "${systemctl} --no-block restart idr-mesh-declare@${name}.service"
               ];
             };
           };
@@ -82,11 +83,28 @@ in {
           {
             wants = ["idr-mesh-declared@${name}.service"];
             after = ["idr-mesh-declared@${name}.service"];
-            serviceConfig.BindReadOnlyPaths = ["${given name}:/run/idr-mesh/declarations"];
+            serviceConfig = {
+              BindReadOnlyPaths = ["${given name}:/run/idr-mesh/declarations"];
+              # The start that the workload wants joins a run that goes on
+              # already, which may have found the workload stopped and proposes
+              # nothing. A restart runs once the workload has started.
+              ExecStartPost = lib.mkIf (unit == name) (lib.mkAfter ["-+${systemctl} --no-block restart idr-mesh-declare@${name}.service"]);
+            };
           }
           // lib.optionalAttrs (unit == name) {wants = ["idr-mesh-declared@${name}.service" "idr-mesh-declare@${name}.service"];}))
       declaring
       // {
+        # A stored value that changes while idr-mesh-declare@ runs can be one
+        # that it has already read. This waits for that run, and has another.
+        "idr-mesh-declare-again@" = {
+          description = "Look at the changed stored declarations of %i";
+          after = ["idr-mesh-declare@%i.service"];
+          unitConfig.StartLimitIntervalSec = 0;
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = "${systemctl} --no-block start idr-mesh-declare@%i.service";
+          };
+        };
         # No RemainAfterExit: each start of the workload and each change of a
         # stored value runs it again.
         "idr-mesh-declare@" = {
@@ -98,6 +116,9 @@ in {
             Type = "oneshot";
             ExecStartPre = "/etc/idr-mesh/bin/idr-mesh ctl ensure %i";
             ExecStart = "${exe} note /etc/idr-mesh/declarations/%i.json";
+            # A restart ends a run that goes on, which is no failure: a
+            # deployment that ends before the next run would report it.
+            SuccessExitStatus = "SIGTERM";
             # While etcd does not take a proposal.
             Restart = "on-failure";
             RestartSec = "30s";
@@ -109,8 +130,11 @@ in {
       lib.nameValuePair "idr-mesh-declare@${name}" {
         description = "Stored declarations of ${name}";
         wantedBy = ["paths.target"];
-        # And once the values are marked fresh for the running namespace.
-        pathConfig.PathChanged = map (value name service) (lib.attrNames service.declarations) ++ ["${shared name service}/values/.fresh.json"];
+        pathConfig = {
+          Unit = "idr-mesh-declare-again@${name}.service";
+          # And once the values are marked fresh for the running namespace.
+          PathChanged = map (value name service) (lib.attrNames service.declarations) ++ ["${shared name service}/values/.fresh.json"];
+        };
       })
     declaring;
   };

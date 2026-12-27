@@ -114,6 +114,16 @@ submit mode background = withFileLock (directory </> "submit.lock") Exclusive $ 
 
 decide :: Mode -> String -> (Text, Integer) -> Maybe Text -> Maybe Owner -> (Maybe UnitState, Maybe UnitState) -> IO Action
 decide mode name (g, seconds) current owner = \case
+  -- A start can wait forever for what only the wanted definition has. The
+  -- mesh sends the unit no work yet, so replacing it needs no turn. One from
+  -- before the unit adopted rolling restarts has no credential. Nor has a unit
+  -- that waits for its next automatic restart, but no job either.
+  (Just b, Just a)
+    | maybe (mode == Switch && unitJobType b == "start") (/= g) current,
+      starting b && outdated a,
+      Just old <- unitInvocation b,
+      unitInvocation a == Just old ->
+        replace outdated old
   -- Do not start explicitly stopped units. A first start requested by
   -- a target still needs local startup, even before its job is runnable.
   (_, Just u) | unitJobType u == "start" && unitJob u /= 0 -> pure (follow (unitJob u) Nothing)
@@ -132,18 +142,23 @@ decide mode name (g, seconds) current owner = \case
               (Retry, Nothing) -> logLine (name ++ ": cannot read the running generation") >> pure Current
               _ -> do
                 when (isJust current) (ensureArmed name)
-                again <- unitState name
-                case again of
-                  Just u | steady u && unitInvocation u == Just old -> do
-                    queued <- tryRestart name
-                    logLine (name ++ ": queued restart job " ++ show queued)
-                    pure (follow queued (Just old))
-                  _ -> pure (Background owner)
+                replace steady old
   _ -> do
     seen <- doesFileExist (reportPath name)
     if seen then fail ("Cannot confirm the state of " ++ name) else pure Current
   where
     steady u = unitActive u == "active" && unitJob u == 0
+    starting u = unitActive u == "activating" && unitJobType u `elem` ["", "start"]
+    -- A retry would leave a start without a credential that finishes meanwhile.
+    outdated u = starting u || (isNothing current && steady u)
+    replace expected old = do
+      again <- unitState name
+      case again of
+        Just u | expected u && unitInvocation u == Just old -> do
+          queued <- tryRestart name
+          logLine (name ++ ": queued restart job " ++ show queued)
+          pure (follow queued (Just old))
+        _ -> pure (Background owner)
     follow ident old
       | seconds > 0 = Follow (Watch g seconds ident old)
       | otherwise = Background ((ident,) <$> old)

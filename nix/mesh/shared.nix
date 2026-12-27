@@ -35,6 +35,28 @@
   trusted = lib.filterAttrs (_: files: files != []) (lib.mapAttrs (name: service:
     lib.concatLists (lib.mapAttrsToList (id: peer: map (value: "${directory name service}/trust/${id}/${value}.pem") peer.trust) service.peers))
   meshServices);
+  # A timed-out systemctl leaves its jobs queued. Starting prepare@ here
+  # would hold up the workload's reload for the full startup wait.
+  fetchTrust = pkgs.writers.writeNu "idr-mesh-trust-configured" ''
+    let lacking = ${builtins.toJSON trusted} | transpose name files
+      | where {|workload| $workload.files | any {|file| not ($file | path exists) } }
+    if ($lacking | is-empty) { return }
+    let states = ^${systemctl} is-active ...($lacking.name | each {|name| $"($name).service" }) | complete | get stdout | lines
+    let running = $lacking | zip $states | where {|pair| $pair.1 in [active reloading] } | each { first }
+    if ($running | is-empty) { return }
+    ^${systemctl} reload idr-mesh-agent.service | complete | ignore
+
+    # Leave time for netd to finish writing the bundle and queuing reloads.
+    mut pending = $running.files | flatten
+    for _ in 1..50 {
+      $pending = $pending | where {|file| not ($file | path exists) }
+      if ($pending | is-empty) { break }
+      sleep 500ms
+    }
+    $running.name | par-each --threads 8 {|name| ^${setupExe} ctl ensure $name | complete | ignore } | ignore
+    let settled = $running.name | each {|name| $"idr-mesh-settled@($name).service" }
+    ^${systemctl} start ...$settled | complete | ignore
+  '';
   invalidate = pkgs.writers.writeNu "idr-mesh-step-result" (builtins.readFile ./step-result.nu);
 in {
   config = lib.mkIf cfg.enable {
@@ -194,22 +216,14 @@ in {
           serviceConfig = {
             Type = "oneshot";
             RemainAfterExit = true;
-            ExecStart = pkgs.writers.writeNu "idr-mesh-trust-configured" ''
-              let lacking = ${builtins.toJSON trusted} | transpose name files
-                | where {|workload| $workload.files | any {|file| not ($file | path exists) } } | get name
-              if ($lacking | is-empty) { return }
-              let states = ^${systemctl} is-active ...($lacking | each {|name| $"($name).service" }) | complete | get stdout | lines
-              let running = $lacking | zip $states | where {|pair| $pair.1 in [active reloading] } | each { first }
-              if ($running | is-empty) { return }
-              ^${systemctl} reload idr-mesh-agent.service | complete | ignore
-              let steps = $running | each {|name| [$"idr-mesh-prepare@($name).service" $"idr-mesh-settled@($name).service"] } | flatten
-              ^${pkgs.coreutils}/bin/timeout 30 ${systemctl} start ...$steps | complete | ignore
-            '';
+            ExecStart = "${pkgs.coreutils}/bin/timeout 30 ${fetchTrust}";
+            SuccessExitStatus = "124";
           };
         };
         # Applies a deployment's configuration and system certificates to the
         # files of running workloads, also of one that no longer follows or
-        # trusts any value.
+        # trusts any value, and moves their transports out of the ports that a
+        # changed range leaves out.
         idr-mesh-shared-refresh = {
           description = "Mesh shared values and trust bundles of the current configuration";
           wantedBy = ["multi-user.target"];
@@ -223,7 +237,11 @@ in {
           serviceConfig = {
             Type = "oneshot";
             RemainAfterExit = true;
-            ExecStart = "${setupExe} ctl refresh";
+            ExecStart = [
+              "${setupExe} ctl refresh"
+              # A transport may have held a changed health port until now.
+              "${systemctl} start idr-mesh-health.socket"
+            ];
             TimeoutStartSec = "15min";
             Restart = "on-failure";
             RestartSec = "30s";

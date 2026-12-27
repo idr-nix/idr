@@ -87,6 +87,14 @@ top: {lib, ...}: {
           };
           second.configuration.systemd.services.voice.environment.REVISION = "second";
           third.configuration.systemd.services.voice.environment.REVISION = "third";
+          stuck.configuration.systemd.services.voice = {
+            environment.REVISION = "stuck";
+            serviceConfig.ExecStartPost = ["${guest.coreutils}/bin/sleep infinity"];
+          };
+          unrolled.configuration = {
+            system.services.voice.idr.mesh.rolling.enable = lib.mkForce false;
+            systemd.services.voice.serviceConfig.ExecStartPost = ["-${guest.coreutils}/bin/cat /run/start-voice"];
+          };
           clients.configuration = {
             system.services.app.idr.mesh.rolling.restartCheck = ["${guest.coreutils}/bin/cat" "/run/admit"];
             systemd.services = {
@@ -201,6 +209,23 @@ top: {lib, ...}: {
               alpha.wait_until_succeeds("jq -e '.checks.serving == \"fail\"' /run/idr-mesh-readiness/voice/status.json")
               alpha.succeed("rm /run/unhealthy")
               current("third")
+          with subtest("a deployment replaces a start that never finishes, for which a cut-short switch waited"):
+              old = value("InvocationID")
+              deploy("stuck", "stuck")
+              alpha.wait_until_succeeds(f"test $(systemctl show voice -P SubState) = start-post && test $(systemctl show voice -P InvocationID) != {old}", timeout=30)
+              alpha.succeed("systemctl stop stuck.service")
+              deploy("unstuck", "third")
+              complete("unstuck", 30)
+              current("third")
+          with subtest("a deployment that enables rolling restarts replaces a start that never finishes"):
+              deploy("unrolled", "unrolled")
+              complete("unrolled", 30)
+              alpha.succeed("mkfifo /run/start-voice", "systemctl --no-block restart voice")
+              alpha.wait_until_succeeds("test $(systemctl show voice -P SubState) = start-post", timeout=20)
+              deploy("adopted", "third")
+              complete("adopted")
+              current("third")
+              alpha.succeed("rm /run/start-voice")
           with subtest("a fast restart of a healthy member fails verification without killing the replacement"):
               old = value("InvocationID")
               deploy("bad-health", "second")
@@ -214,6 +239,14 @@ top: {lib, ...}: {
               alpha.succeed("rm /run/unhealthy", "systemctl reset-failed")
               current("second")
               assert value("InvocationID") == replacement
+
+          with subtest("a deployment replaces a background start that never finishes"):
+              deploy("background", "stuck")
+              complete("background")
+              alpha.wait_until_succeeds("test $(systemctl show voice -P SubState) = start-post", timeout=20)
+              deploy("replaced", "second")
+              complete("replaced")
+              current("second")
 
           with subtest("an unavailable dependency leaves restart and startup to systemd"):
               old = alpha.succeed("systemctl show app -P InvocationID")

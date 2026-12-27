@@ -19,8 +19,10 @@
   workloadTemplates = [
     "idr-mesh-active@.target"
     "idr-mesh-apply@.service"
+    "idr-mesh-candidate@.target"
     "idr-mesh-declare@.path"
     "idr-mesh-declare@.service"
+    "idr-mesh-declare-again@.service"
     "idr-mesh-declared@.service"
     "idr-mesh-drain@.service"
     "idr-mesh-fence@.service"

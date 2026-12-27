@@ -355,6 +355,11 @@ in
     };
 
     /**
+    An IPv4 or IPv6 address without brackets or a prefix length.
+    */
+    types.ipAddress = lib.types.addCheck lib.types.str (value: idr-lib.isIPv4 value || idr-lib.isIPv6 value) // {description = "IPv4 or IPv6 address literal";};
+
+    /**
     A bare IPv4 or IPv6 address accepted by `ip.isUnicast`.
     */
     types.unicastAddress = lib.types.addCheck lib.types.str idr-lib.ip.isUnicast // {description = "unicast IPv4 or IPv6 address";};

@@ -62,6 +62,8 @@ data Workload = Workload
   { service :: ServiceId,
     -- netd has its namespace up.
     up :: Bool,
+    -- One elected candidate at a time registers and runs.
+    singleton :: Bool,
     -- The instance the agent holds a registration for.
     instance' :: Maybe Text,
     discoveredRevision :: Maybe Integer,
@@ -100,7 +102,7 @@ data Workload = Workload
     -- Only while the workload is up: its firewall is not that of the
     -- configuration, as when applying a deployment's rules failed.
     firewallOutdated :: Maybe Bool,
-    -- New connections from the mesh that its firewall refused since its rules
+    -- Packets from the mesh that its firewall refused since its rules
     -- last changed.
     firewallRefused :: Maybe Int,
     -- By value of its service, the instances, as "<service id>/<instance
@@ -237,6 +239,7 @@ workload nft now units counters waits name (declared, rolling) = do
     Workload
       { service = Inventory.id declared,
         up = maybe False (const True) status,
+        singleton = isJust (Inventory.singleton declared),
         instance' = instanceIdText <$> registered,
         discoveredRevision = snapshot >>= parseMaybe revision,
         appliedRevision = desired >>= parseMaybe revision,
@@ -309,6 +312,8 @@ metrics host =
         each (\w -> [([], n) | n <- maybeToList (restarts w)]),
       family "idr_mesh_workload_registered" "Whether the agent holds the workload's registration in etcd." $
         each (\w -> [([], flag (isJust (instance' w)))]),
+      family "idr_mesh_workload_singleton" "Whether only one elected candidate of the workload's service registers and runs at a time." $
+        each (\w -> [([], flag (singleton w))]),
       family "idr_mesh_roll_phase" "Latest phase of a coordinated restart." $
         each (\w -> [([("phase", rollPhase result)], 1) | result <- maybeToList (roll w)]),
       family "idr_mesh_rollout_current" "Whether the workload's running invocation started with the definition that the system wants, and serves." $
@@ -341,7 +346,7 @@ metrics host =
         each (\w -> [([], flag f) | f <- maybeToList (reloadFailed w)]),
       family "idr_mesh_firewall_outdated" "Whether the up workload's firewall is not that of the configuration." $
         each (\w -> [([], flag f) | Just f <- [firewallOutdated w]]),
-      counter "idr_mesh_firewall_refused_total" "New connections from the mesh that the workload's firewall refused since its rules last changed." $
+      counter "idr_mesh_firewall_refused_total" "Packets from the mesh that the workload's firewall refused since its rules last changed." $
         each (\w -> [([], n) | Just n <- [firewallRefused w]]),
       family "idr_mesh_holdouts" "Instances that do not rely on the first certificate of a value of the workload's service yet." $
         each (\w -> [([("value", value)], length held) | Just byValue <- [holdouts w], (value, held) <- Map.toList byValue]),

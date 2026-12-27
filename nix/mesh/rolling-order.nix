@@ -8,7 +8,8 @@
   # A restart in its stop phase holds up any job ordered against it,
   # including starts of already active targets during a later switch.
   # Keep shutdown ordering and let the existing prepare unit order the
-  # replacement after basic.target and sysinit.target.
+  # replacement after basic.target and sysinit.target. The drain companion's
+  # stop hook also waits for units that such targets would hold up in turn.
   independent = {
     unitConfig.DefaultDependencies = false;
     requires = ["sysinit.target"];
@@ -31,13 +32,13 @@
       after = prerequisites;
       wants = prerequisites;
     };
-    "idr-mesh-drain@${name}" = lib.mkIf service.rolling.enable (lib.recursiveUpdate independent {
+    "idr-mesh-drain@${name}" = lib.mkIf service.rolling.enable {
       overrideStrategy = "asDropin";
       enableDefaultPath = false;
       # Switching back to synchronous restarts removes this drop-in.
       # The running invocation still needs its stop hook.
       unitConfig.X-StopOnRemoval = false;
-    });
+    };
   };
   published = config.idr.network.publishedUnits;
   # Keep the ordinary ordering in the system. During a switch, only
@@ -52,6 +53,7 @@
       Before=${lib.concatStringsSep " " before}
     '';
 in {
+  inherit independent;
   packages = lib.mapAttrsToList order conditional;
   # The early generator directory takes precedence over /etc. Removing
   # the implicit ordering before a target still leaves its Wants intact.

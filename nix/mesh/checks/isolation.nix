@@ -32,6 +32,29 @@ top: {lib, ...}: {
     ];
     probeRoot = pkgsLinux.writeTextDir "index.html" "reachable";
     httpd = root: port: "${lib.getExe pkgsLinux.busybox} httpd -f -p [::]:${toString port} -h ${root}";
+    media = {
+      proto = "udp";
+      port = 9000;
+    };
+    udpClient = pkgsLinux.writeText "mesh-udp.py" ''
+      import socket
+      import sys
+      import time
+      from pathlib import Path
+
+      address, service = sys.argv[1:]
+      with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock:
+          sock.settimeout(2)
+          for phase in ("before", "withdrawn", "restored"):
+              while not Path(f"/run/udp-{phase}").exists():
+                  time.sleep(0.1)
+              sock.sendto(phase.encode(), (address, 9000))
+              try:
+                  reply = sock.recv(64)
+              except (TimeoutError, PermissionError):
+                  reply = b"refused"
+              Path(f"/run/udp-{phase}-{service}").write_bytes(reply)
+    '';
   in {
     checks.mesh-isolation = pkgs.testers.runNixOSTest ({meshFixture, ...}: {
       imports = [
@@ -61,31 +84,44 @@ top: {lib, ...}: {
           ];
           # Keep iptables coverage on the peer without published etcd ports.
           networking.nftables.enable = lib.mkIf (name == "beta") (lib.mkForce false);
-          # Its TLS server gets a second name; or another port for alpha's app, in a
-          # range, without the rule and the table.
-          specialisation = lib.mkIf (name == "beta") {
-            named.configuration.system.services.tlsd.idr.mesh.tls.certificates.server.names = lib.mkForce ["tls.example.test" "more.example.test"];
-            firewall.configuration.system.services.app.idr.mesh = {
-              peers.${meshFixture.instances.alpha.id}.inbound.extra = {
-                proto = "tcp";
-                port = {
-                  from = 8081;
-                  to = 8082;
+          specialisation =
+            if name == "alpha"
+            then {
+              trust.configuration = {
+                system.services.app.idr.mesh.peers.${meshFixture.instances.beta.id} = {
+                  trust = ["late-ca"];
+                  shared = ["late-ca"];
                 };
+                systemd.services.app.reloadTriggers = ["trust"];
+                systemd.services.mesh-isolation-host-probe.environment.REVISION = "trust";
               };
-              firewall.input = lib.mkForce "";
-            };
-            firewall.configuration.system.services.app.idr.network.nftables.tables = lib.mkForce {};
-            # A deployment that changes a workload's rules and restarts it:
-            # its start finds the new rules.
-            firewall.configuration.system.services.tlsd = {
-              idr.mesh.peers."666666666666".inbound.extra = {
-                proto = "tcp";
-                port = 8444;
+            }
+            else {
+              named.configuration.system.services.tlsd.idr.mesh.tls.certificates.server.names = lib.mkForce ["tls.example.test" "more.example.test"];
+              firewall.configuration.system.services.app.idr.mesh = {
+                peers.${meshFixture.instances.alpha.id}.inbound = {
+                  media.enable = false;
+                  extra = {
+                    proto = "tcp";
+                    port = {
+                      from = 8081;
+                      to = 8082;
+                    };
+                  };
+                };
+                firewall.input = lib.mkForce "";
               };
-              systemd.service.serviceConfig.ExecStartPre = "+${lib.getExe pkgsLinux.bash} -c '${lib.getExe' pkgsLinux.util-linux "nsenter"} --net=/run/idr-mesh-netns/tlsd/namespace ${lib.getExe pkgsLinux.nftables} list chain inet idr_mesh_firewall mesh_input | ${lib.getExe pkgsLinux.gnugrep} -q 8444'";
+              firewall.configuration.system.services.app.idr.network.nftables.tables = lib.mkForce {};
+              # A deployment that changes a workload's rules and restarts it:
+              # its start finds the new rules.
+              firewall.configuration.system.services.tlsd = {
+                idr.mesh.peers."666666666666".inbound.extra = {
+                  proto = "tcp";
+                  port = 8444;
+                };
+                systemd.service.serviceConfig.ExecStartPre = "+${lib.getExe pkgsLinux.bash} -c '${lib.getExe' pkgsLinux.util-linux "nsenter"} --net=/run/idr-mesh-netns/tlsd/namespace ${lib.getExe pkgsLinux.nftables} list chain inet idr_mesh_firewall mesh_input | ${lib.getExe pkgsLinux.gnugrep} -q 8444'";
+              };
             };
-          };
           systemd.services.nscd.unitConfig.ConditionPathExists = lib.mkIf (name == "alpha") "/run/mesh-test-start-nscd";
           system.services = lib.mkMerge [
             # On beta, a TLS server with certificates of its service's own CA,
@@ -129,7 +165,7 @@ top: {lib, ...}: {
               caller = lib.mkMerge [
                 (meshFixture.mkService {
                   id = "666666666666";
-                  peers = ["555555555555"];
+                  peers = ["555555555555" meshFixture.instances.beta.id];
                   body = "caller";
                 })
                 {
@@ -141,11 +177,18 @@ top: {lib, ...}: {
               ];
             })
             # Root on beta shares certificates that alpha's app trusts.
-            {app.idr.mesh.shared = lib.mkIf (name == "beta") ["ca" "extra-ca" "greeting"];}
+            {app.idr.mesh.shared = lib.mkIf (name == "beta") ["ca" "extra-ca" "late-ca" "greeting"];}
             # beta's app opens a port to every peer by a rule of its own, and
             # has a table of its own.
             (lib.mkIf (name == "beta") {
               app.idr.mesh.firewall.input = "tcp dport 8083 accept";
+              app.idr.mesh.peers = {
+                ${meshFixture.instances.alpha.id}.inbound.media = media;
+                "666666666666" = {
+                  psk = meshFixture.secret "psk";
+                  inbound.media = media;
+                };
+              };
               app.idr.network = {
                 nftables.tables.custom.content = ''
                   chain input {
@@ -221,11 +264,11 @@ top: {lib, ...}: {
           alpha.wait_for_unit("idr-etcd-rbac-main.service")
           beta.succeed("systemctl start app.service")
           wait_registered(beta)
-          # alpha's app trusts ca, which beta has not shared yet: its start waits.
+          # An actual start waits past the deployment's trust deadline.
           alpha.succeed("systemctl start --no-block app.service")
           active = "systemctl show idr-mesh-prepare@app.service --property=ActiveState --value"
           alpha.wait_until_succeeds(f"test $({active}) = activating", timeout=30)
-          alpha.succeed("sleep 5")
+          alpha.succeed("sleep 31")
           assert alpha.succeed(active).strip() == "activating"
           propose(None, {"certificates": []})
           propose(None, {"certificates": []}, name="extra-ca")
@@ -395,6 +438,25 @@ top: {lib, ...}: {
               # A rule of the workload's own opens a port to every peer.
               assert alpha.succeed(inside(http(beta_app, 8083))).strip() == "reachable"
               assert "table inet custom" in tables()
+
+              # Keep the same two sockets while the firewall goes from two UDP
+              # peers to one and back. Replies never need an inbound grant.
+              beta.succeed("systemd-run --unit=udp-echo ip netns exec idr-mesh-app ${lib.getExe pkgsLinux.socat} UDP6-RECVFROM:9000,fork EXEC:${pkgsLinux.coreutils}/bin/cat")
+              beta.wait_until_succeeds(namespace("idr-mesh-app", "ss -lun | grep :9000"))
+              for service in ("app", "caller"):
+                  alpha.wait_until_succeeds(request("beta", service))
+                  alpha.succeed(f"systemd-run --unit=udp-{service} ip netns exec idr-mesh-{service} ${pkgsLinux.python3}/bin/python3 ${udpClient} {beta_app} {service}")
+
+              def datagrams(phase):
+                  alpha.succeed(f"touch /run/udp-{phase}")
+                  for service in ("app", "caller"):
+                      expected = "refused" if phase == "withdrawn" and service == "app" else phase
+                      alpha.wait_until_succeeds(f"grep -Fx {expected} /run/udp-{phase}-{service}", timeout=10)
+
+              datagrams("before")
+              # Expiring the flow during the switch would mask stale access.
+              flows = namespace("idr-mesh-app", "${pkgsLinux.conntrack-tools}/bin/conntrack")
+              beta.succeed(flows + " -U -f ipv6 -p udp --dport 9000 -t 600")
               # A change applies to the running workload; a table that is no
               # longer declared goes.
               tls_server = "systemctl show tlsd.service --property=MainPID --value"
@@ -407,11 +469,15 @@ top: {lib, ...}: {
               assert "idr-mesh-firewall-refresh.service" in beta.succeed("systemctl show tlsd.service --property=After")
               beta.wait_for_unit("tlsd.service")
               assert beta.succeed(tls_server) != before[0] and beta.succeed(restarts) == before[1]
+              assert beta.succeed(flows + " -L -f ipv6 -p udp --dport 9000 2>/dev/null | grep -c dport=9000").strip() == "2"
+              datagrams("withdrawn")
+              beta.succeed("idr-mesh status | jq -e '.workloads.app.firewallRefused >= 1'")
               assert alpha.succeed(inside(http(beta_app, 8082))).strip() == "reachable"
               refused(8083)
               assert "table inet custom" not in tables()
               assert "table inet idr_mesh_firewall" in tables()
               beta.succeed("/run/booted-system/bin/switch-to-configuration test", timeout=180)
+              datagrams("restored")
               refused(8082)
               assert alpha.succeed(inside(http(beta_app, 8083))).strip() == "reachable"
               assert beta.succeed(main) == running
@@ -535,6 +601,23 @@ top: {lib, ...}: {
               app = alpha.succeed("systemctl show app.service --property=MainPID --value").strip()
               alpha.succeed(f"cmp <(nsenter --target {app} --mount cat /etc/ssl/certs/ca-certificates.crt) /etc/ssl/certs/ca-certificates.crt")
 
+          with subtest("a missing new CA delays a reload only briefly and reaches the running workload later"):
+              probe = "systemctl show mesh-isolation-host-probe.service -P InvocationID"
+              old_probe = alpha.succeed(probe)
+              alpha.succeed("rm -f /run/mesh-test-reloaded")
+              alpha.succeed("/run/booted-system/specialisation/trust/bin/switch-to-configuration test", timeout=60)
+              alpha.succeed("test -e /run/mesh-test-reloaded", "systemctl is-active mesh-isolation-host-probe.service")
+              assert alpha.succeed(probe) != old_probe
+              timing = "systemctl show idr-mesh-trust-configured.service -P "
+              waited = int(alpha.succeed(timing + "ExecMainExitTimestampMonotonic")) - int(alpha.succeed(timing + "ExecMainStartTimestampMonotonic"))
+              assert 20_000_000 < waited < 31_000_000, waited
+              pem = f"/run/idr-mesh/trust/{beta_id}/late-ca.pem"
+              alpha.succeed(f"nsenter --target {app} --mount test ! -e {pem}", "rm /run/mesh-test-reloaded")
+              propose(None, {"certificates": [certificate]}, name="late-ca")
+              alpha.wait_until_succeeds("test -e /run/mesh-test-reloaded", timeout=30)
+              assert alpha.succeed(f"nsenter --target {app} --mount cat {pem}").strip() == certificate
+              assert delivered("/etc/ssl/certs/ca-certificates.crt")
+
           with subtest("workloads read the values of their service and of the peers they read"):
               beta_id = instances["beta"]["id"]
               app = alpha.succeed("systemctl show app.service --property=MainPID --value").strip()
@@ -644,6 +727,7 @@ top: {lib, ...}: {
               assert "DNS:tls.example.test" in limits and "IP:0.0.0.0/0.0.0.0" in limits, limits
               assert json.loads(beta.succeed(f"jq -c .value.limits {value}")) == [["tls.example.test"]]
 
+              tlsd = beta.succeed(tls_server).strip()
               # A second preparation can run between the first one and
               # the application's check of its startup prerequisites.
               for step, result in [("tls", "tls"), ("prepare", "prepared")]:
@@ -667,17 +751,16 @@ top: {lib, ...}: {
                                f"systemctl start {unit}", f"test -r {marker}")
               # A run within a day of the last one issues nothing, and the
               # workload goes on.
+              assert beta.succeed(tls_server).strip() == tlsd
               served = "openssl s_client -connect [::1]:8443 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint"
-              tlsd = beta.succeed("systemctl show tlsd.service --property=MainPID --value").strip()
               first_served = beta.succeed(inside(served, "tlsd"))
-              assert beta.succeed("systemctl show tlsd.service --property=MainPID --value").strip() == tlsd
               # Without the certificate on record, as a day later, it issues
               # another, and the workload restarts to serve it.
               beta.succeed(
                   f"rm /var/lib/idr-mesh-ca/tls/tlsd/{mesh_prefix.replace(':', '-')}-555555555555/leaves/server.json",
                   "systemctl start idr-mesh-tls@tlsd.service",
               )
-              beta.wait_until_succeeds(f"test \"$(systemctl show tlsd.service --property=MainPID --value)\" != {tlsd}", timeout=30)
+              beta.wait_until_succeeds(f"test \"$({tls_server})\" != {tlsd}", timeout=30)
               beta.wait_until_succeeds(inside(served, "tlsd") + f" | grep -vF '{first_served.strip()}'", timeout=30)
               alpha.wait_until_succeeds(fetch.format("tls.example.test"), timeout=30)
 

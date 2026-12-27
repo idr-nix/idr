@@ -217,7 +217,7 @@ top: {lib, ...}: {
         + ''
           start_all()
           alpha.wait_for_unit("idr-etcd-rbac-main.service")
-          alpha.succeed("systemctl start ceph", "systemctl restart idr-mesh-declare@ceph")
+          alpha.succeed("systemctl start ceph")
 
           api = "/_matrix/client/v3"
           bot = "@telegrambot:example.test"

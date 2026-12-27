@@ -16,6 +16,7 @@ import Control.Exception qualified as E
 import Control.Monad (forM_, guard, unless, void, when)
 import Data.Aeson
 import Data.Aeson.Types (parseEither)
+import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import Data.ByteString.Lazy qualified as BL
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
@@ -83,13 +84,14 @@ import System.FilePath (dropExtension, takeExtension, (</>))
 import System.Posix.Files (readSymbolicLink, setFileMode)
 import System.Posix.Signals (Handler (Catch), installHandler, sigTERM)
 import System.Timeout (timeout)
-import UnliftIO.Async (pooledForConcurrentlyN)
+import UnliftIO.Async (pooledForConcurrentlyN, pooledForConcurrentlyN_)
 
 -- The inclusive WireGuard port range.
 data Config = Config {firstPort, lastPort :: Int}
 
 data Env = Env
-  { config :: Config,
+  { -- A deployment can change it while this process runs.
+    config :: IORef Config,
     -- The systemd invocation and credentials of its main process.
     agentIdentity :: IORef (Maybe (String, Integer, Integer)),
     -- Port allocation runs one workload at a time.
@@ -102,9 +104,6 @@ data Env = Env
     newestDelivery :: TVar (Map String Integer),
     -- Each workload's key store contents that are not written yet, by path.
     pending :: TVar (Map String (Map FilePath ByteString)),
-    -- The members' further labels that each workload's zone and hosts file
-    -- last told of.
-    published :: TVar (Map String Shared.Labels),
     selection :: IO (IP -> Maybe Transport.Selected)
   }
 
@@ -116,27 +115,42 @@ serve settings = withActivatedSockets $ \case
     requireSocket [AF_UNIX] Stream listener
     stopped <- STM.newTVarIO False
     _ <- installHandler sigTERM (Catch (STM.atomically (STM.writeTVar stopped True))) Nothing
-    env <- Env settings <$> newIORef Nothing <*> newMVar () <*> STM.newTVarIO 0 <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty <*> Transport.selectedReader
+    env <- Env <$> newIORef settings <*> newIORef Nothing <*> newMVar () <*> STM.newTVarIO 0 <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty <*> STM.newTVarIO Map.empty <*> Transport.selectedReader
     runEff . runConcurrent . runLog . runLocks . runReader env $ do
-      republishUnreadable
+      republishUnusable
       acceptUntilIdle stopped listener 0
   _ -> fail "idr-mesh netd requires exactly one activated socket"
+
+-- Port allocation runs one workload at a time, and each keeps its lock while it
+-- waits for that. The others can meanwhile confirm the leases of singletons.
+republishUnusable :: (Server es) => Eff es ()
+republishUnusable = do
+  files <- liftIO (listIfPresent statusDirectory)
+  let running = [ns | file <- files, takeExtension file == ".json", Right ns <- [NS.parseService (dropExtension file)]]
+  background $ withEffToIO (ConcUnlift Persistent Unlimited) $ \run ->
+    pooledForConcurrentlyN_ 8 running $ \ns -> run (trySync (republish ns) >>= either (logLine . describe) pure)
 
 -- A status this release cannot read, for example one an older or newer
 -- release wrote before a switch, is published again from the applied state.
 -- Until then the agent neither registers nor retires that workload. The DNS
--- zone stays as it is until the agent's next desired state.
-republishUnreadable :: (Server es) => Eff es ()
-republishUnreadable = do
-  files <- liftIO (listIfPresent statusDirectory)
-  forM_ files $ \file -> case NS.parseService (dropExtension file) of
-    Right ns | takeExtension file == ".json" -> do
-      current <- liftIO (readSaved statusVersion (statusFile (NS.serviceName ns)))
-      unless (isJust (current :: Maybe Status)) . background . workload ns $ do
-        outcome <- liftIO (stored ns) >>= applyState PSK.KeepLast ns Nothing
-        persist ns outcome
-        liftIO (publish ns outcome)
-    _ -> pure ()
+-- zone stays as it is until the agent's next desired state. A running workload
+-- whose port a changed range leaves out gets another one the same way: the
+-- firewall no longer lets peers reach the old port.
+republish :: (Server es) => NS.Workload -> Eff es ()
+republish ns = workload ns $ do
+  Config {firstPort, lastPort} <- asks config >>= liftIO . readIORef
+  let file = statusFile (NS.serviceName ns)
+  up' <- liftIO (doesFileExist file)
+  current <- liftIO (readSaved statusVersion file)
+  let usable = any (\s -> port s >= firstPort && port s <= lastPort) (current :: Maybe Status)
+  when (up' && not usable) $ do
+    allocatePort ns
+    outcome <- liftIO (stored ns) >>= applyState PSK.KeepLast ns Nothing
+    persist ns outcome
+    liftIO (publish ns outcome)
+    -- Its peers send to the old port until they hear from the new one or
+    -- read it in etcd.
+    when (isJust current) $ liftIO (WG.announce ns)
 
 data Wake = Stopped | Pending | Idle
 
@@ -302,19 +316,29 @@ keysDirectory ns = "/run/idr-mesh-keys" </> NS.serviceName ns
 instanceVersion :: Int
 instanceVersion = 1
 
-runtime, desiredFile, instanceFile, reportsFile :: NS.Workload -> FilePath
+runtime, desiredFile, instanceFile, reportsFile, labelsFile :: NS.Workload -> FilePath
 runtime = appliedDirectory . NS.serviceName
 desiredFile ns = runtime ns </> "desired.json"
 instanceFile ns = runtime ns </> "instance-id.json"
 -- What the workload relies on of shared values, for its status.
 reportsFile ns = runtime ns </> "reports.json"
+-- The members' further labels that the workload's zone and hosts file last told
+-- of, which outlive netd as they do.
+labelsFile ns = runtime ns </> "labels.json"
 
 -- See `encodeState`.
 reportsVersion :: Int
 reportsVersion = 1
 
+-- See `encodeState`.
+labelsVersion :: Int
+labelsVersion = 1
+
 readReports :: NS.Workload -> IO (Map Text [Text])
 readReports ns = fromMaybe Map.empty <$> readSaved reportsVersion (reportsFile ns)
+
+readLabels :: NS.Workload -> IO Shared.Labels
+readLabels ns = maybe mempty (first Map.fromList) <$> readSaved labelsVersion (labelsFile ns)
 
 -- Stores the workload's reports and publishes them in its status, if it is
 -- up.
@@ -357,9 +381,8 @@ up :: (Server es) => NS.Workload -> Eff es ()
 up ns = do
   liftIO (Shared.stale (NS.serviceName ns))
   liftIO (keys (keysDirectory ns) >> Netns.create ns (keysDirectory ns </> "private-key"))
-  Config {firstPort, lastPort} <- asks config
-  lock <- asks ports
-  liftIO (withMVar lock (\_ -> Netns.allocatePort ns firstPort lastPort) >> prepare ns)
+  allocatePort ns
+  liftIO (prepare ns)
   configured <- liftIO (readJson (Apply.settings (paths ns)))
   let service = settingsId configured
   registered <- liftIO (readState instanceVersion (instanceFile ns))
@@ -372,6 +395,13 @@ up ns = do
   -- Up is not ordered after the secrets, so it keeps the last readable keys.
   liftIO (stored ns) >>= converge PSK.KeepLast ns Nothing
 
+-- Keeps a port in the range.
+allocatePort :: (Server es) => NS.Workload -> Eff es ()
+allocatePort ns = do
+  Config {firstPort, lastPort} <- asks config >>= liftIO . readIORef
+  lock <- asks ports
+  liftIO (withMVar lock (\_ -> Netns.allocatePort ns firstPort lastPort))
+
 -- Only the opt-in live migration installs this helper. Serialize the cutover
 -- with peer updates, singleton grants and namespace removal.
 migrateTransport :: (Server es) => NS.Workload -> Eff es ()
@@ -383,9 +413,7 @@ migrateTransport ns = do
     result <- liftIO (readChild helper ["replace", name])
     unless (result == "completed\n") $ do
       liftIO (WG.setPrivateKey ns (keysDirectory ns </> "private-key"))
-      Config {firstPort, lastPort} <- asks config
-      lock <- asks ports
-      liftIO $ withMVar lock (\_ -> Netns.allocatePort ns firstPort lastPort)
+      allocatePort ns
       liftIO (callChild helper ["restore", name])
       liftIO (stored ns) >>= converge PSK.KeepLast ns Nothing
       liftIO (callChild helper ["finish", name])
@@ -472,9 +500,8 @@ deliverValues n ns delivery = do
       claim seen = (Map.lookup name seen, Map.insertWith max name n seen)
   before <- atomically (stateTVar newest claim)
   unless (any (> n) before) $ do
-    told <- Map.lookup name <$> (asks published >>= readTVarIO)
-    relabelled <- liftIO $ do
-      service <- inventoryEntry ns
+    service <- liftIO (inventoryEntry ns)
+    liftIO $ do
       prepare ns
       -- Fresh only for the namespace that now runs: a convergence that served
       -- an earlier one, before the agent noticed its new key, delivers its own.
@@ -482,15 +509,22 @@ deliverValues n ns delivery = do
       let fresh = isJust (Sharing.deliveryFresh delivery) && (publicKey <$> current) == Sharing.deliveryFresh delivery
       due <- Shared.deliver name service delivery fresh
       when due $ Shared.reload name
-      now <- Shared.labels name service
-      -- The zone and hosts file outlive netd. Even an empty mapping may
-      -- withdraw labels the previous process published.
-      pure (isJust current && maybe (isJust (Inventory.aliases service)) (/= now) told)
-    when relabelled $ do
-      written <- flush name
-      if written
-        then liftIO (stored ns) >>= converge PSK.KeepLast ns Nothing
-        else liftIO (fail ("The new labels of " ++ name ++ " wait for its key stores"))
+    relabel ns service
+
+-- Publishes a running workload's labels where they changed.
+relabel :: (Server es) => NS.Workload -> Inventory.Service -> Eff es ()
+relabel ns service = do
+  let name = NS.serviceName ns
+  changed <- liftIO $ do
+    up' <- doesFileExist (statusFile name)
+    now <- Shared.labels name service
+    told <- readLabels ns
+    pure (up' && told /= now)
+  when changed $ do
+    written <- flush name
+    if written
+      then liftIO (stored ns) >>= converge PSK.KeepLast ns Nothing
+      else liftIO (fail ("The new labels of " ++ name ++ " wait for its key stores"))
 
 -- A workload starts: it relies on the certificates that it now trusts. The
 -- reports on its own service's values stay.
@@ -518,20 +552,28 @@ prepareValues ns = liftIO $ do
 
 -- Each workload reads the inventory under its lock, so a delivery for a newer
 -- one is never undone. One workload's files that cannot be refreshed leave
--- the others, and fail the request.
+-- the others, and fail the request. So does a workload that still has no port
+-- in a changed range, for the caller to try again.
 refresh :: (Server es) => Eff es ()
 refresh = do
   inventoryNow <- liftIO Inventory.cachedReader
-  names <- liftIO (Map.keys . Inventory.services <$> inventoryNow)
+  configured <- liftIO inventoryNow
+  settings <- asks config
+  liftIO . forM_ (Inventory.transportPorts configured) $ writeIORef settings . uncurry Config
+  let names = Map.keys (Inventory.services configured)
   failed <- withEffToIO (ConcUnlift Persistent Unlimited) $ \run ->
     fmap concat . pooledForConcurrentlyN 8 names $ \name -> run $ do
-      refreshed <- trySync . locked name . liftIO $ do
-        ns <- either fail pure (NS.parseService name)
-        inventory <- inventoryNow
-        forM_ (Map.lookup name (Inventory.services inventory)) $ \service -> do
-          prepare ns
-          due <- Shared.refresh name service
-          when due $ Shared.reload name
+      refreshed <- trySync $ do
+        ns <- liftIO (either fail pure (NS.parseService name))
+        locked name $ do
+          inventory <- liftIO inventoryNow
+          forM_ (Map.lookup name (Inventory.services inventory)) $ \service -> do
+            liftIO $ do
+              prepare ns
+              due <- Shared.refresh name service
+              when due $ Shared.reload name
+            relabel ns service
+        republish ns
       case refreshed of
         Right () -> pure []
         Left err -> [name] <$ logLine ("Could not refresh the shared values of " ++ name ++ ": " ++ describe err)
@@ -594,25 +636,24 @@ persist ns outcome = do
 -- Publishes the workload's status and DNS zones, including those of the
 -- services it forwards in its linked workloads' views.
 finish :: (Server es) => NS.Workload -> Apply.Outcome -> Eff es ()
-finish ns outcome = do
-  known <- liftIO $ do
-    publish ns outcome
-    service <- describePeers ns outcome
-    dns <- readDns
-    let serving = Apply.serving outcome
-        name = NS.serviceName ns
-        own = [(owner, at, Just label) | Just (owner, at, label) <- [Apply.localName outcome]]
-        members = Apply.installed outcome ++ own
-    -- A failure here leaves the members' own names in the zone.
-    known <- Common.trySync (maybe (pure Map.empty) (Shared.labels name) service) >>= either (\err -> Map.empty <$ Common.logLine ("Could not label the members of " ++ name ++ ": " ++ describe err)) pure
-    forM_ (Map.lookup name (views dns)) $ \z -> do
-      let labelled = [(Inventory.id entry, at, Just label) | Just entry <- [service], (at, label) <- Shared.further known [(at, n) | (owner, at, Just n) <- members, owner == Inventory.id entry]]
-      Dns.writeZone (srv z) (serverAddress z) (zone z) serving members labelled
-      Dns.writeNames (serverAddress z) (namesZone z) (Apply.named outcome) serving
-    writeRouted dns ns (Apply.forwarding outcome) serving (Apply.installed outcome)
-    pure known
-  told <- asks published
-  atomically (modifyTVar' told (Map.insert (NS.serviceName ns) known))
+finish ns outcome = liftIO $ do
+  publish ns outcome
+  service <- describePeers ns outcome
+  dns <- readDns
+  let serving = Apply.serving outcome
+      name = NS.serviceName ns
+      own = [(owner, at, Just label) | Just (owner, at, label) <- [Apply.localName outcome]]
+      members = Apply.installed outcome ++ own
+  -- A failure here leaves the members' own names in the zone.
+  known <- Common.trySync (maybe (pure mempty) (Shared.labels name) service) >>= either (\err -> mempty <$ Common.logLine ("Could not label the members of " ++ name ++ ": " ++ describe err)) pure
+  forM_ (Map.lookup name (views dns)) $ \z -> do
+    let labelled = [(Inventory.id entry, at, Just label) | Just entry <- [service], (at, label) <- Shared.further known [(at, n) | (owner, at, Just n) <- members, owner == Inventory.id entry]]
+    Dns.writeZone (srv z) (serverAddress z) (zone z) serving members labelled
+    Dns.writeNames (serverAddress z) (namesZone z) (Apply.named outcome) serving
+  writeRouted dns ns (Apply.forwarding outcome) serving (Apply.installed outcome)
+  told <- readLabels ns
+  unless (told == known) $
+    atomicWritePrivate (labelsFile ns) (encodeState labelsVersion (first Map.toList known))
 
 -- The workload's peer instances and the host's public addresses, for the
 -- workload to read. A workload not in the inventory, as one being removed,

@@ -88,20 +88,28 @@ top: {lib, ...}: {
                 OnUnitInactiveSec = lib.mkForce "3s";
               };
             };
-          in {
-            rollback.configuration = rollback;
-            parallel.configuration.system.services.rolling.idr.mesh.rolling.maxUnavailable = 2;
-            parallel.configuration.system.services.rolling-2.idr.mesh.rolling.maxConcurrency = null;
-            verify.configuration.systemd.services.rolling-2.environment.ROLLING_TEST_VERSION = "verify";
-            verify.configuration.idr.mesh.verificationTimeoutSeconds = 15;
-            firewall.configuration.systemd.services.idr-network-dns.environment.IDR_MESH_TEST_GENERATION = "firewall";
-            firewall.configuration.system.services = lib.genAttrs ["rolling" "rolling-2"] (_: {
+            firewall.systemd.services.idr-network-dns.environment.IDR_MESH_TEST_GENERATION = "firewall";
+            firewall.system.services = lib.genAttrs ["rolling" "rolling-2"] (_: {
               idr.mesh.peers."333333333333".inbound.health = {
                 proto = "tcp";
                 port = 18080;
               };
               systemd.service.environment.ROLLING_TEST_VERSION = "firewall";
             });
+          in {
+            rollback.configuration = rollback;
+            parallel.configuration.system.services.rolling.idr.mesh.rolling.maxUnavailable = 2;
+            parallel.configuration.system.services.rolling-2.idr.mesh.rolling.maxConcurrency = null;
+            verify.configuration.systemd.services.rolling-2.environment.ROLLING_TEST_VERSION = "verify";
+            verify.configuration.idr.mesh.verificationTimeoutSeconds = 15;
+            firewall.configuration = firewall;
+            ordinary.configuration = {
+              imports = [firewall];
+              system.services = lib.genAttrs ["rolling" "rolling-2"] (_: {
+                idr.mesh.rolling.enable = lib.mkForce false;
+                idr.secrets.marker.template = lib.mkForce "three";
+              });
+            };
             # After it, only the secret changes: of the instance whose
             # rollouts a deployment does not wait for, and of the one whose
             # it does.
@@ -123,6 +131,38 @@ top: {lib, ...}: {
         meshFixture.script
         + ''
           setup_mesh()
+
+          def declared(machine, unit="rolling"):
+              settings = f"/etc/idr-mesh/declarations/{unit}.json"
+              return f"idr-mesh-declaration check $(jq -r '.declarations[0] | .file, .current, .own' {settings})"
+
+          def follows(machine, unit="rolling"):
+              machine.wait_until_succeeds(declared(machine, unit), timeout=60)
+
+          with subtest("a declaration is proposed although its workload started during an earlier look"):
+              proposal = "idr-mesh-declare@rolling.service"
+              alpha.wait_until_succeeds("ls /var/lib/idr-mesh/shared/rolling/*/values/.fresh.json", timeout=60)
+              alpha.succeed(
+                  f"mkdir -p /run/systemd/system/{proposal}.d",
+                  "printf '[Service]\\nExecStartPost=/bin/sh -c \"while test -e /run/hold-proposal; do sleep 0.1; done\"\\n'"
+                  f" > /run/systemd/system/{proposal}.d/hold.conf",
+                  "systemctl daemon-reload",
+                  "touch /run/hold-proposal",
+                  f"systemctl --no-block restart {proposal}",
+              )
+              alpha.wait_until_succeeds(f"test $(systemctl show {proposal} -P SubState) = start-post")
+              alpha.succeed("systemctl start rolling.service", "rm /run/hold-proposal")
+              follows(alpha)
+              # So is one whose stored value is lost during a look.
+              stored = "test -e $(jq -r '.declarations[0].current' /etc/idr-mesh/declarations/rolling.json)"
+              alpha.succeed("touch /run/hold-proposal", f"systemctl --no-block restart {proposal}")
+              alpha.wait_until_succeeds(f"test $(systemctl show {proposal} -P SubState) = start-post")
+              alpha.succeed(f"{admin} del {scope}${serviceId}/shared/order")
+              alpha.wait_until_fails(stored, timeout=30)
+              alpha.succeed("sleep 1", "rm /run/hold-proposal")
+              follows(alpha)
+              alpha.succeed(f"rm -r /run/systemd/system/{proposal}.d", "systemctl daemon-reload")
+
           for machine in members.values():
               machine.succeed("systemctl start rolling.service")
           alpha.succeed("systemctl start rolling-2.service")
@@ -137,6 +177,11 @@ top: {lib, ...}: {
           def held(machine, unit="rolling"):
               machine.wait_until_succeeds(f"jq -e '.phase == \"waiting\" and .reason == \"Another operation holds the service turn\"' /run/idr-mesh-roll/{unit}/result.json", timeout=75)
 
+          def rearmed(machine, unit="rolling"):
+              # A refusal leaves the companion failed until systemd starts it
+              # again, which wait_for_unit takes for the end.
+              machine.wait_until_succeeds(f"systemctl is-active idr-mesh-drain@{unit}.service", timeout=30)
+
           def all_ready():
               alpha.wait_until_succeeds(f"{admin} get {prefix}health/ --prefix --print-value-only | jq -es 'length == 3 and all(.state == \"ready\")'", timeout=90)
 
@@ -146,13 +191,6 @@ top: {lib, ...}: {
           wait_registered(alpha, "rolling-2")
           alpha.wait_for_unit("idr-mesh-drain@rolling-2.service")
           all_ready()
-
-          def declared(machine, unit="rolling"):
-              settings = f"/etc/idr-mesh/declarations/{unit}.json"
-              return f"idr-mesh-declaration check $(jq -r '.declarations[0] | .file, .current, .own' {settings})"
-
-          def follows(machine, unit="rolling"):
-              machine.wait_until_succeeds(declared(machine, unit), timeout=60)
 
           def ignores(machine, unit="rolling"):
               machine.wait_until_succeeds(f"test \"$({declared(machine, unit)} > /dev/null; echo $?)\" = 1", timeout=60)
@@ -308,7 +346,7 @@ top: {lib, ...}: {
               alpha.fail("systemctl restart rolling.service")
               assert inv(alpha) == before
               phase(alpha, "failed")
-              alpha.wait_for_unit("idr-mesh-drain@rolling.service")
+              rearmed(alpha)
               beta.succeed("rm /run/mesh-test-unready-beta")
               all_ready()
               alpha.succeed("systemctl restart rolling.service")
@@ -321,9 +359,21 @@ top: {lib, ...}: {
               alpha.fail("systemctl restart rolling-2.service")
               assert inv(alpha, "rolling-2") == second
               phase(alpha, "failed", "rolling-2")
-              alpha.wait_for_unit("idr-mesh-drain@rolling-2.service")
+              rearmed(alpha, "rolling-2")
               alpha.wait_until_succeeds(f"test -z \"$({turn})\"", timeout=15)
-              alpha.succeed("rm /run/refuse-restart")
+              # A deployment ends with the refusal too, even when the machine
+              # is too busy to report it at once.
+              busy = "/run/systemd/system/idr-mesh-roll-failed@.service.d"
+              alpha.succeed(
+                  "printf '[Unit]\\nDefaultDependencies=no\\n[Service]\\nType=oneshot\\nExecStart=/run/current-system/sw/bin/sleep 4\\n' > /run/systemd/system/busy.service",
+                  f"mkdir -p {busy} && printf '[Unit]\\nWants=busy.service\\nAfter=busy.service\\n' > {busy}/busy.conf",
+                  "systemctl daemon-reload",
+              )
+              status, output = alpha.execute("/run/booted-system/specialisation/verify/bin/switch-to-configuration test 2>&1", timeout=60)
+              assert status == 4 and "idr-mesh-roll-failed@rolling-2.service" in output, (status, output)
+              assert inv(alpha, "rolling-2") == second
+              alpha.succeed("rm /run/refuse-restart", f"rm -r {busy}", "systemctl daemon-reload", "systemctl reset-failed",
+                            "/run/booted-system/bin/switch-to-configuration test")
               all_ready()
 
           with subtest("maintenance turns are operation specific"):
@@ -431,6 +481,22 @@ top: {lib, ...}: {
               for unit, previous in before.items():
                   assert inv(alpha, unit) != previous
                   alpha.succeed(inside("nft list ruleset", unit) + " | grep 18080")
+
+          with subtest("turning off a machine's rolling restarts releases its turn and allows ordinary restarts"):
+              assert alpha.succeed(marker.format("rolling-2")).strip() == "one"
+              alpha.succeed("touch /run/mesh-test-unready-alpha-2", "systemctl restart rolling-2.service")
+              other = inv(alpha)
+              old = inv(alpha, "rolling-2")
+              alpha.succeed(f"{turn} | grep .")
+              alpha.succeed("/run/booted-system/specialisation/ordinary/bin/switch-to-configuration test")
+              changed = inv(alpha, "rolling-2")
+              assert changed != old and inv(alpha) != other
+              alpha.wait_until_succeeds(f"test -z \"$({turn})\"", timeout=15)
+              alpha.succeed("rm /run/mesh-test-unready-alpha-2")
+              assert alpha.succeed(marker.format("rolling-2")).strip() == "three"
+              alpha.succeed("systemctl restart rolling-2.service")
+              assert inv(alpha, "rolling-2") != changed
+              all_ready()
         '';
     });
   };

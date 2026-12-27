@@ -188,6 +188,7 @@ top: {lib, ...}: {
           services.openssh.listenAddresses = lib.mkForce [];
           idr.network.physical.ssh.sources = sshSources;
           system.services.probe.idr.network.placement = "physical";
+          networking.search = ["corp.example"];
           networking.hosts."127.0.0.1" = ["second-http.test"];
           idr.network.namespaces.physical.links.root.proxies.second = {
             host = "second-http.test";
@@ -342,7 +343,6 @@ top: {lib, ...}: {
                     time.sleep(0.1)
           ''}")
           alpha.wait_until_succeeds("test -e /run/continuity-ready")
-          networkd = beta.succeed("systemctl show idr-physical-networkd -p InvocationID --value")
           beta.fail("ip link show uplink0")
           pid = beta.succeed("systemctl show -p InvocationID --value app")
           port = beta.succeed("ip netns exec idr-mesh-app wg show idr-mesh listen-port").strip()
@@ -434,7 +434,10 @@ top: {lib, ...}: {
           agent = beta.succeed("systemctl show -p InvocationID --value idr-mesh-agent")
           resolvers = "systemctl show -p InvocationID --value systemd-resolved idr-physical-resolved"
           resolver_ids = beta.succeed(resolvers)
+          stub = "stat -L -c %i /etc/resolv.conf"
+          old_stub = beta.succeed(stub)
           beta.succeed("/run/booted-system/specialisation/migration/bin/switch-to-configuration test")
+          networkd = beta.succeed("systemctl show idr-physical-networkd -p InvocationID --value")
           ${time.switched}
           beta.wait_for_unit("sshd.service")
           beta.fail("systemctl is-active sshd.socket")
@@ -451,6 +454,8 @@ top: {lib, ...}: {
               assert beta.succeed(inside(f"curl --noproxy '*' -fsS --max-time 3 http://{host}:8084/", "probe")).strip() == "root"
           with subtest("reload separate DNS delegates for root and physical"):
               assert beta.succeed(resolvers) == resolver_ids
+              assert beta.succeed(stub) != old_stub
+              beta.succeed("grep -F 'search corp.example' /etc/resolv.conf", lookup(f"{instances['alpha']['id']}.mesh", "app"))
               root_domains = beta.succeed("resolvectl domain")
               physical_domains = beta.succeed(inside("resolvectl domain", "probe"))
               assert "~." in root_domains and "~split.physical.test" not in root_domains, root_domains

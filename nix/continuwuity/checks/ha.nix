@@ -63,7 +63,7 @@ top: {lib, ...}: {
         + ''
           start_all()
           alpha.wait_for_unit("idr-etcd-rbac-main.service")
-          alpha.succeed("systemctl start app ceph", "systemctl restart idr-mesh-declare@ceph")
+          alpha.succeed("systemctl start app ceph")
           url = "http://${id}.mesh:8008"
           client = Matrix(alpha, "app", url)
           curl = "curl --noproxy '*' -fsS --max-time 15 "

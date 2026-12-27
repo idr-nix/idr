@@ -22,18 +22,22 @@
       inherit service;
       workload = name;
     };
-  # A workload's state, each value constant: up, registered, running.
-  state = labels: up: registered: active: [
+  # A workload's state, each value constant: singleton, up, registered, running.
+  state = labels: singleton: up: registered: active: [
+    (series "idr_mesh_workload_singleton" labels "${toString singleton}x20")
     (series "idr_mesh_workload_up" labels "${toString up}x20")
     (series "idr_mesh_workload_registered" labels "${toString registered}x20")
     (series "idr_mesh_workload_active" labels "${toString active}x20")
   ];
   # A singleton that m1 holds and m2 waits for, one that no machine holds,
-  # and a workload of many instances that runs on m1 unregistered.
+  # and a workload of many instances that runs on m1 unregistered, serves on
+  # m2 and does not start on m3.
   owner = workload "m1" "gateway" "5e0000000001";
   standby = workload "m2" "gateway" "5e0000000001";
   unheld = machine: workload machine "vpn" "5e0000000002";
   unregistered = workload "m1" "app" "a00000000001";
+  serving = workload "m2" "app" "a00000000001";
+  stopped = workload "m3" "app" "a00000000001";
   alert = name: labels: summary: {
     eval_time = "10m";
     alertname = name;
@@ -63,23 +67,26 @@ in {
     {
       interval = "1m";
       input_series =
-        state owner 1 1 1
-        ++ state standby 1 0 0
-        ++ state (unheld "m1") 1 0 0
-        ++ state (unheld "m2") 1 0 0
-        ++ state unregistered 1 0 1
+        state owner 1 1 1 1
+        ++ state standby 1 1 0 0
+        ++ state (unheld "m1") 1 1 0 0
+        ++ state (unheld "m2") 1 1 0 0
+        ++ state unregistered 0 1 0 1
+        ++ state serving 0 1 1 1
+        ++ state stopped 0 1 0 0
         ++ [
           (series "idr_mesh_workload_ready" owner "1x20")
           (series "idr_mesh_workload_ready" standby "0x20")
+          (series "idr_mesh_workload_ready" stopped "0x20")
           (series "idr_mesh_psk_mismatches" standby "2x20")
           (series "idr_mesh_psk_mismatches" unregistered "1x20")
           (series "idr_mesh_wireguard_peers" standby "2x20")
           (series "idr_mesh_wireguard_recent_handshakes" standby "0x20")
         ];
       alert_rule_test = [
-        (alert "IdrMeshUnregistered" [unregistered (unheld "m1") (unheld "m2")] (labels: "The mesh agent cannot register ${labels.workload} on ${labels.machine} in etcd."))
-        (alert "IdrMeshWorkloadInactive" [(unheld "m1") (unheld "m2")] (labels: "${labels.workload} on ${labels.machine} does not run."))
-        (alert "IdrMeshWorkloadUnready" [] (_: ""))
+        (alert "IdrMeshUnregistered" [unregistered stopped (unheld "m1") (unheld "m2")] (labels: "The mesh agent cannot register ${labels.workload} on ${labels.machine} in etcd."))
+        (alert "IdrMeshWorkloadInactive" [stopped (unheld "m1") (unheld "m2")] (labels: "${labels.workload} on ${labels.machine} does not run."))
+        (alert "IdrMeshWorkloadUnready" [stopped] (labels: "${labels.workload} on ${labels.machine} takes no new work."))
         (alert "IdrMeshPskMismatch" [unregistered] (labels: "Peers of ${labels.workload} on ${labels.machine} have not agreed on its PSK."))
         (alert "IdrMeshPeersUnreachable" [] (_: ""))
       ];

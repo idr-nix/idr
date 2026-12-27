@@ -36,6 +36,15 @@ top: {lib, ...}: {
                 port = port + 1;
                 service = "voice";
               };
+              # Answers after more than a second.
+              slow = {
+                timeoutSeconds = 4;
+                grpc = {
+                  inherit host;
+                  port = port + 1;
+                  service = "slow";
+                };
+              };
             };
           }
         ];

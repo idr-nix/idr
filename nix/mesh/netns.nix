@@ -41,17 +41,32 @@
   # before any of their units start, apart from their environments.
   placeholders = lib.filterAttrs (_: service: service.ipv4Placeholder) meshServices;
   units = name: meshServices.${name}.networkUnits;
+  steps = name: ["idr-mesh-apply@${name}.service" "idr-mesh-firewall@${name}.service"];
   namespaceServices = lib.mapAttrs' (name: service:
     lib.nameValuePair "idr-mesh-netns@${name}" {
       overrideStrategy = "asDropin";
       enable = config.systemd.services.${name}.enable;
       wantedBy = lib.optional config.systemd.services.${name}.enable "multi-user.target";
-      wants = ["idr-mesh-apply@${name}.service" "idr-mesh-firewall@${name}.service"];
+      wants =
+        if service.singleton.enable
+        then ["idr-mesh-candidate@${name}.target"]
+        else steps name;
       enableDefaultPath = false;
-      serviceConfig = lib.mkIf (service.nameFile != null) {
-        RuntimeDirectory = "idr-mesh-names/${name}";
-        ExecStartPre = utils.escapeSystemdExecArgs [setupExe "instance-name" name service.nameFile];
-      };
+      serviceConfig = lib.mkMerge [
+        (lib.mkIf (service.nameFile != null) {
+          RuntimeDirectory = "idr-mesh-names/${name}";
+          ExecStartPre = utils.escapeSystemdExecArgs [setupExe "instance-name" name service.nameFile];
+        })
+        # A workload's own restarts start a failed namespace again. A standby
+        # runs no workload until it has one.
+        (lib.mkIf service.singleton.enable {
+          Restart = "on-failure";
+          RestartSec = "5s";
+        })
+      ];
+      # Starts by hand or for a unit that needs the namespace count towards
+      # the limit too. At the default they would end its restarts for good.
+      unitConfig = lib.mkIf service.singleton.enable {StartLimitIntervalSec = 0;};
       # Recreate the transport when the service changes identity or mesh.
       environment = withoutStorePaths // {IDR_MESH_IDENTITY = "${service.id} ${toString service.ipv6Prefix}${lib.optionalString service.singleton.enable " singleton"}";};
     })
@@ -84,6 +99,22 @@ in {
         message = "${unit} must hold no store path: an update of nixpkgs would change it and restart every workload.";
       })
       (["idr-mesh-netns@.service"] ++ map (name: "idr-mesh-netns@${name}.service") (lib.attrNames meshServices));
+
+    # While a failed unit waits for its restart, systemd already starts the
+    # units that it wants, except those it is ordered after. The steps require
+    # the namespace, so it would start again at once instead. A candidate's
+    # namespace therefore wants them through a target that is ordered before it,
+    # and before them, as a target otherwise comes after what it wants.
+    systemd.targets = lib.mapAttrs' (name: _:
+      lib.nameValuePair "idr-mesh-candidate@${name}" {
+        description = "Mesh secrets and firewall of the candidate ${name}";
+        wants = steps name;
+        before = ["idr-mesh-netns@${name}.service"] ++ steps name;
+        # The target stays active between the attempts, and systemd drops the
+        # start of an active unit with all that it pulls in, but not a restart.
+        partOf = ["idr-mesh-netns@${name}.service"];
+        unitConfig.StopWhenUnneeded = true;
+      }) (lib.filterAttrs (_: service: service.singleton.enable) meshServices);
 
     systemd.services =
       namespaceServices

@@ -334,7 +334,7 @@ in {
     portMapping.enable = lib.mkEnableOption "automatic PCP, NAT-PMP and UPnP mappings for the shared UDP port";
     listenPort = port 61009 "UDP port reserved for authenticated checks and shared datagrams.";
     publicAddresses = mkOption {
-      type = types.listOf types.nonEmptyStr;
+      type = types.listOf top.idr-lib.types.ipAddress;
       default = [];
       description = "Advertised direct addresses in addition to local candidates. These must be numeric IP literals.";
     };

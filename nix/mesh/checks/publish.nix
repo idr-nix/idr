@@ -118,6 +118,8 @@ top: {lib, ...}: {
           # A workload with internet access, which beta stands in for, also
           # for names.
           idr.network.dns.nameservers = ["2001:db8:1::2"];
+          # As many ports as alpha's workloads need.
+          idr.mesh.portRange.to = lib.mkIf (name == "alpha") 30005;
           system.services.outbound = lib.mkIf (name == "alpha") {
             idr.network.onResolversChange = "restart";
             imports = [top.self.modules.service.mesh];
@@ -155,7 +157,7 @@ top: {lib, ...}: {
           # Leaves port 53 to CoreDNS.
           services.resolved.settings.Resolve.DNSStubListener = lib.mkIf (name == "beta") false;
           # Changes front's ports to a range, gives app its first one and
-          # internet access, and adds a resolver.
+          # internet access, adds a resolver, and moves the mesh to other ports.
           specialisation = lib.mkIf (name == "alpha") {
             ipv6.configuration.system.services.jobs = {
               imports = [top.self.modules.service.mesh];
@@ -172,6 +174,10 @@ top: {lib, ...}: {
               };
             };
             ports.configuration.idr.network.dns.nameservers = lib.mkForce ["2001:db8:1::2" "192.168.1.2"];
+            ports.configuration.idr.mesh.portRange = {
+              from = 30004;
+              to = lib.mkForce 30009;
+            };
             ports.configuration.system.services = {
               front.idr.network.links.physical.publish = lib.mkForce {
                 range = {
@@ -395,6 +401,17 @@ top: {lib, ...}: {
               def main_pid(unit):
                   return alpha.succeed(f"systemctl show {unit}.service --property=MainPID --value").strip()
 
+              def answers_probes(port):
+                  beta.wait_until_succeeds(f"printf idr-mesh-health-v1 | socat -T2 - UDP4:192.168.1.1:{port} | grep -Fx idr-mesh-health-v1", timeout=30)
+
+              def transports_in(first, last):
+                  listen_ports = "for name in app front leader outbound; do ip netns exec idr-mesh-$name wg show idr-mesh listen-port; done"
+                  alpha.wait_until_succeeds(f"({listen_ports}) | awk '$1 <= {first} || $1 > {last} {{ outside = 1 }} END {{ exit outside || NR != 4 }}'", timeout=60)
+                  assert beta.succeed(request("alpha")).strip() == "alpha"
+                  record = f"get {scope}{instances['alpha']['id']}/instances/ --prefix --print-value-only"
+                  alpha.wait_until_succeeds(admin + record + f" | jq -e '.port > {first} and .port <= {last}'", timeout=30)
+                  answers_probes(first)
+
               before = invocations()
               outbound = main_pid("outbound")
               def check_jobs(current, previous):
@@ -417,9 +434,17 @@ top: {lib, ...}: {
                   check_jobs("idr-mesh-jobs", "idr-jobs")
                   alpha.wait_until_succeeds("test -z \"$(ip -n idr-mesh-front -4 -o addr show dev idr-local)\"", timeout=30)
                   beta.succeed(connected, "systemctl stop client6")
+              # One of the workloads holds the new port for the health checks,
+              # which peers probe now.
+              alpha.succeed("ss -Hlun 'sport = :30004' | grep .")
+              answers_probes(30000)
+              # A moved transport itself tells beta, which reads no registration.
+              beta.succeed("systemctl freeze idr-mesh-agent.service")
               alpha.succeed("/run/booted-system/specialisation/ports/bin/switch-to-configuration test", timeout=180)
               check_jobs("idr-jobs", "idr-mesh-jobs")
               assert invocations() == before
+              transports_in(30004, 30009)
+              beta.succeed("systemctl thaw idr-mesh-agent.service")
               # CoreDNS picks up the upstream change. Its address stays stable.
               assert main_pid("outbound") == outbound
               alpha.succeed("grep -F '192.168.1.2:53' /etc/systemd/system/idr-network-resolver-*.service")
@@ -437,11 +462,18 @@ top: {lib, ...}: {
               reply = alpha.wait_until_succeeds(inside("curl --fail --silent --max-time 4 'http://internet.test:8081/'", "app"), timeout=30)
               assert reply.strip() == "reachable", reply
 
-              alpha.succeed("/run/booted-system/bin/switch-to-configuration test", timeout=180)
+              # Most ports of the old range are taken until after the deployment.
+              for port in range(30001, 30004):
+                  alpha.succeed(f"systemd-run --unit=occupied-{port} socat -u UDP6-RECV:{port} /dev/null")
+              alpha.wait_until_succeeds("test $(ss -Hlun | grep -c ':3000[1-3] ') = 3", timeout=15)
+              status, output = alpha.execute("/run/booted-system/bin/switch-to-configuration test 2>&1", timeout=180)
+              assert status == 4 and "units failed: idr-mesh-shared-refresh.service\n" in output, (status, output)
+              alpha.succeed("systemctl stop 'occupied-*.service'")
               assert invocations() == before
+              transports_in(30000, 30005)
               assert "gateway-only.test" not in app_hosts()
               alpha.fail("ip netns exec idr-mesh-app ip link show dev idr-publish")
-              assert "2001:db8:1::2" not in alpha.succeed(inside("cat /etc/resolv.conf", "app"))
+              alpha.wait_until_fails(inside("getent ahosts internet.test", "app"), timeout=30)
               for address in ["2001:db8:1::1", "192.168.1.1"]:
                   beta.fail(echo("TCP", address, 8444))
                   beta.fail(http(address))

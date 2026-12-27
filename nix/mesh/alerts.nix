@@ -5,7 +5,7 @@ let
   # A candidate of a singleton that waits while another machine holds the
   # service: up, but neither registered nor running, and so without the
   # sessions and keys that peers agree on with a registered instance.
-  standby = "(${own "idr_mesh_workload_up"} == 1 and ${own "idr_mesh_workload_registered"} == 0 and ${own "idr_mesh_workload_active"} == 0 and on (service) ${own "idr_mesh_workload_registered"} == 1)";
+  standby = "(${own "idr_mesh_workload_singleton"} == 1 and ${own "idr_mesh_workload_up"} == 1 and ${own "idr_mesh_workload_registered"} == 0 and ${own "idr_mesh_workload_active"} == 0 and on (service) ${own "idr_mesh_workload_registered"} == 1)";
   workload = "{{ $labels.workload }} on {{ $labels.machine }}";
 in {
   IdrMeshUnregistered = {
@@ -50,7 +50,7 @@ in {
   };
   IdrMeshFirewallRefused = {
     expr = "increase(${own "idr_mesh_firewall_refused_total"}[15m]) > 0";
-    annotations.summary = "The firewall of ${workload} refused connections from peers.";
+    annotations.summary = "The firewall of ${workload} refused packets from peers.";
   };
   IdrMeshWorkloadInactive = {
     expr = "${own "idr_mesh_workload_active"} == 0 unless ${standby}";

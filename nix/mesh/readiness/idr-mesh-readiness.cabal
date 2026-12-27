@@ -7,7 +7,13 @@ synopsis:      Invocation-scoped, workload-local mesh readiness
 
 executable idr-mesh-readiness
   default-language: GHC2021
-  ghc-options:      -Wall -Werror=incomplete-patterns -threaded
+
+  -- Preserve systemd's IgnoreSIGPIPE across exec and leave GHCRTS and
+  -- +RTS arguments to the application.
+  ghc-options:
+    -Wall -Werror=incomplete-patterns -threaded -rtsopts=ignoreAll
+    -with-rtsopts=--install-signal-handlers=no
+
   main-is:          Main.hs
   hs-source-dirs:   app
   c-sources:        cbits/launch.c

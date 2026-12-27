@@ -87,15 +87,20 @@ serviceStates names = querySystemd Map.empty $ \systemd ->
     ServiceState (fromIntegral restarts) <$> property systemd name "org.freedesktop.systemd1.Service" "ReloadResult"
 
 -- For a service stopped directly by signal, systemd leaves active when
--- sending the signal. Its timestamp uses monotonic microseconds.
+-- sending the signal. Its timestamp uses monotonic microseconds. An invocation
+-- that never became active still has the timestamp of an earlier one, and gets
+-- its signal at its latest change of state.
 stopTiming :: String -> Text -> IO (Maybe (Word32, Word64))
 stopTiming name expected = querySystemd Nothing $ \systemd -> do
   before <- invocationOf systemd name
   if before /= Just expected
     then pure Nothing
     else do
+      let time = property systemd name "org.freedesktop.systemd1.Unit"
       pid <- property systemd name "org.freedesktop.systemd1.Service" "MainPID"
-      exitTime <- property systemd name "org.freedesktop.systemd1.Unit" "ActiveExitTimestampMonotonic"
+      started <- time "InactiveExitTimestampMonotonic"
+      left <- time "ActiveExitTimestampMonotonic"
+      exitTime <- if left > started then pure left else time "StateChangeTimestampMonotonic"
       after <- invocationOf systemd name
       pure (if after == before then Just (pid, exitTime) else Nothing)
 

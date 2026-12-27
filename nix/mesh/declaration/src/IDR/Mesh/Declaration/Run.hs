@@ -212,7 +212,9 @@ note path = do
 
 -- The record of when this instance first saw its declaration: kept while the
 -- declaration stays the same, and taken anew for any other, also for an
--- older one that a rollback brings back.
+-- older one that a rollback brings back. It is always later than the record
+-- that it replaces and than the shared value of that same declaration, which a
+-- clock that was ahead, here or on another machine, can have dated in the future.
 ownNote :: Entry -> Declaration -> IO Noted
 ownNote entry mine = do
   held <- readHeld recordVersion parseJSON (recordFile entry)
@@ -223,7 +225,11 @@ ownNote entry mine = do
     Unusable reason -> fail (recordFile entry ++ ": " ++ reason)
     _ -> do
       now <- floor <$> getPOSIXTime
-      let fresh = Noted mine now
+      shared <- (>>= storedNote) <$> readOptionalFile (current entry)
+      let earliest = case held of
+            Held n -> 1 + maximum (since n : [since s | Just s <- [shared], declared s == declared n])
+            _ -> 0
+          fresh = Noted mine (max earliest now)
           directory = takeDirectory (recordFile entry)
       createDirectoryIfMissing True directory
       setFileMode directory 0o700
@@ -280,7 +286,7 @@ check json declarationFile valueFile ownFile = do
           let stored = maybe T.Absent (\d -> fst (observe d raw)) mine
               -- When the stored value is fresh and a declaration, its time.
               storedSince = case stored of
-                T.Own -> since <$> (raw >>= noted)
+                T.Own -> since <$> (raw >>= storedNote)
                 T.Other at -> Just at
                 _ -> Nothing
            in case Kernel.answer (fresh && isJust mine) stored of
@@ -309,7 +315,8 @@ check json declarationFile valueFile ownFile = do
           ]
     else putStrLn message
   pure code
-  where
-    noted bytes = case eitherDecodeStrict' bytes of
-      Right (Stored _ value') | Success n <- fromJSON value' -> Just n
-      _ -> Nothing
+
+storedNote :: ByteString -> Maybe Noted
+storedNote bytes = case eitherDecodeStrict' bytes of
+  Right (Stored _ value') | Success n <- fromJSON value' -> Just n
+  _ -> Nothing

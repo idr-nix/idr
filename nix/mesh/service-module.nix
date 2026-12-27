@@ -124,6 +124,26 @@ in {
       '';
     };
 
+    dnsFallback = mkOption {
+      type = types.nullOr (types.submodule {
+        options.value = mkOption {
+          type = sharedName;
+          description = "Shared value of this service that lists the instance names.";
+        };
+        options.field = mkOption {
+          type = types.nonEmptyStr;
+          description = "Field of the value containing the list of instance names.";
+        };
+      });
+      default = null;
+      description = ''
+        For TCP clients that need every member's name to resolve at startup.
+        When a listed name has no address, this workload's DNS alone answers
+        with `ff00::`, which TCP cannot reach. The service name, SRV records
+        and peer files still list only actual members.
+      '';
+    };
+
     etcd = mkOption {
       type = types.nullOr types.str;
       default = null;
@@ -297,7 +317,7 @@ in {
             names = mkOption {
               type = types.nonEmptyListOf types.nonEmptyStr;
               example = ["valkey.internal"];
-              description = "Names and IP addresses that the certificate is for: those by which peers reach this service.";
+              description = "Names and IP addresses that the certificate is for: those by which peers reach this service. Clients built on BoringSSL, such as Envoy, refuse a certificate of an authority that is limited to an IP address, for its other names too: set `limitNames = false` with an address.";
             };
             days = mkOption {
               type = top.idr-lib.types.atLeast 3;
@@ -349,8 +369,10 @@ in {
         default = true;
         description = ''
           Whether the authority may sign only for the names of `certificates`,
-          so that a peer that trusts it accepts it for nothing else. A name
-          that the authority may not sign for replaces the authority.
+          the names below them and the names listed there before, so that a
+          peer that trusts it accepts it for little else. A name that the
+          authority may not sign for replaces the authority. An authority
+          made without the limit keeps none until its passphrase changes.
         '';
       };
       onRenew = mkOption {
@@ -552,7 +574,7 @@ in {
         example = ''
           tcp dport 9100 accept
         '';
-        description = "nftables rules for the new connections that reach this workload over the mesh, from any peer, before the peers' `inbound` ports. What no rule decides and no peer's `inbound` allows is rejected.";
+        description = "nftables rules for new mesh connections and every UDP datagram in flows initiated by a peer, before checking the peer's `inbound` ports. What no rule decides and no peer's `inbound` allows is rejected.";
       };
       output = mkOption {
         type = types.lines;
@@ -627,7 +649,7 @@ in {
       # The instances share their authority as the value ca, and each
       # declaration as a value of its name.
       idr.mesh.leases = lib.filter (lease: lease != null) (map (declared: declared.lease) (lib.attrValues cfg.declarations));
-      idr.mesh.shared = lib.optional (cfg.tls.caSecret != null) "ca" ++ lib.optional (cfg.initialInstance != null) cfg.initialInstance ++ lib.optional (cfg.aliases != null) cfg.aliases ++ lib.attrNames cfg.declarations;
+      idr.mesh.shared = lib.optional (cfg.tls.caSecret != null) "ca" ++ lib.optional (cfg.initialInstance != null) cfg.initialInstance ++ lib.optional (cfg.aliases != null) cfg.aliases ++ lib.optional (cfg.dnsFallback != null) cfg.dnsFallback.value ++ lib.attrNames cfg.declarations;
 
       # A network provider has no daemon. Its active oneshot reports completion
       # of the same network setup as an application.

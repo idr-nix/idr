@@ -5,7 +5,7 @@
 -- to, and those that the service declares. Each carries the workload's alias
 -- as its comment, which tells them from tables of anyone else, so that no
 -- state is kept: the tables with the alias that are no longer declared go.
--- One transaction replaces them all, so no packet sees half of a change.
+-- One transaction makes a change, so no packet sees half of it.
 module IDR.Mesh.Firewall (apply, unmark, refresh, State (..), state) where
 
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
@@ -47,19 +47,27 @@ instance FromJSON Table where
         [] -> False
       word c = isAsciiLower c || isAsciiUpper c || isDigit c || c == '_'
 
--- The version names the rules, so that those a namespace has are known.
-data Profile = Profile {alias, version :: String, rules :: FilePath, tables :: [Table]}
+-- The version names the table's rules, so that those a namespace has are known.
+data Declared = Declared {table :: Table, version :: String, rules :: FilePath} deriving (Eq)
+
+instance FromJSON Declared where
+  parseJSON = withObject "mesh firewall table" $ \o -> do
+    d <- Declared <$> parseJSON (Object o) <*> o .: "version" <*> o .: "rules"
+    unless (lowerHex 32 (T.pack (version d))) $ fail "Invalid mesh firewall version"
+    pure d
+
+data Profile = Profile {alias :: String, tables :: [Declared]} deriving (Eq)
 
 instance FromJSON Profile where
   parseJSON = withObject "mesh firewall" $ \o -> do
-    p <- Profile <$> o .: "alias" <*> o .: "version" <*> o .: "rules" <*> o .: "tables"
-    unless (maybe False (lowerHex 32 . T.pack) (stripPrefix "idr-mesh-firewall-" (alias p)) && lowerHex 32 (T.pack (version p))) $
-      fail "Invalid mesh firewall alias or version"
+    p <- Profile <$> o .: "alias" <*> o .: "tables"
+    unless (maybe False (lowerHex 32 . T.pack) (stripPrefix "idr-mesh-firewall-" (alias p))) $
+      fail "Invalid mesh firewall alias"
     pure p
 
--- The comment of the profile's tables: whose they are, and of which rules.
-mark :: Profile -> String
-mark p = alias p ++ " " ++ version p
+-- The comment of a declared table: whose it is, and of which rules.
+mark :: Profile -> Declared -> String
+mark p d = alias p ++ " " ++ version d
 
 -- The namespace's tables, each with its comment.
 installed :: MVar () -> NS.Handle -> IO [(Table, Maybe String)]
@@ -80,52 +88,59 @@ profileFile service = "/etc/idr-mesh/firewall" </> NS.serviceName service <.> "j
 stepFile service = "/run/idr-mesh-steps" </> NS.serviceName service </> "firewall"
 
 -- What a namespace's tables are to a profile: tables of its names that are
--- someone else's, tables of its own that it no longer has, and whether those
--- it has are all of its rules.
-data Found = Found {unowned, stale :: [Table], current :: Bool}
+-- someone else's, tables of its own that it no longer has, and those that the
+-- namespace lacks or has with other rules.
+data Found = Found {unowned, stale :: [Table], due :: [Declared]}
+
+current :: Found -> Bool
+current found = null (stale found) && null (due found)
 
 compare' :: Profile -> [(Table, Maybe String)] -> Found
 compare' p found =
   Found
-    { unowned = [t | (t, comment) <- found, t `elem` tables p, not (owned comment)],
-      stale = [t | (t, comment) <- found, owned comment, t `notElem` tables p],
-      current = all (\t -> (t, Just (mark p)) `elem` found) (tables p)
+    { unowned = [t | (t, comment) <- found, t `elem` names, not (owned comment)],
+      stale = [t | (t, comment) <- found, owned comment, t `notElem` names],
+      due = [d | d <- tables p, (table d, Just (mark p d)) `notElem` found]
     }
   where
+    names = map table (tables p)
     owned comment = (takeWhile (/= ' ') <$> comment) == Just (alias p)
 
--- Replaces the workload's tables with those of its rules file, and removes
--- the ones it had that the file no longer has. Never adopts or removes a
--- table merely because its name matches. Tables that already are of these
--- rules stay as they are, with their counters and sets. A deployment may
--- replace the profile meanwhile, and its own run may finish first: the
--- profile is read again afterwards, until the namespace has its rules.
+-- Replaces the workload's tables whose rules changed, and removes the ones it
+-- had that are no longer declared. Never adopts or removes a table merely
+-- because its name matches. A table that already is of its rules stays as it
+-- is, with its counters and sets. A deployment may replace the profile
+-- meanwhile, and its own run may finish first: the profile is read again
+-- afterwards, until the namespace has its rules.
 install :: MVar () -> NS.Workload -> IO ()
 install lock service = do
   p <- readJson (profileFile service)
   let pin = NS.Pinned service
   present <- NS.available pin
   unless present $ fail ("Missing mesh workload namespace " ++ NS.path pin)
-  source <- canonicalizePath (rules p)
-  unless ("/nix/store/" `isPrefixOf` source && all (`notElem` ("\"\\\n" :: String)) source) $
-    fail "Expected mesh firewall rules from the Nix store"
   before <- compare' p <$> installed lock pin
   unless (null (unowned before)) $
     fail ("Refusing to replace unowned nftables tables in " ++ NS.path pin ++ ": " ++ names (unowned before))
-  unless (null (stale before) && current before) $ do
-    let script = unlines (["delete table " ++ shown t | t <- stale before] ++ ["include \"" ++ source ++ "\""])
+  unless (current before) $ do
+    sources <- traverse (source . rules) (due before)
+    let script = unlines (["delete table " ++ shown t | t <- stale before] ++ ["include \"" ++ file ++ "\"" | file <- sources])
     (status, _, err) <- NS.tryRun pin ["nft", "--file", "-"] script
     unless (status == ExitSuccess) $ fail ("Could not apply the mesh firewall in " ++ NS.path pin ++ ": " ++ err)
     after <- compare' p <$> installed lock pin
-    unless (current after) $
-      fail ("Mesh firewall tables were not installed in " ++ NS.path pin ++ ": " ++ names (tables p))
+    unless (null (due after)) $
+      fail ("Mesh firewall tables were not installed in " ++ NS.path pin ++ ": " ++ names (map table (due after)))
   latest <- readJson (profileFile service)
-  unless (mark latest == mark p) $ install lock service
+  unless (latest == p) $ install lock service
   where
     names = intercalate ", " . map shown
+    source declared = do
+      file <- canonicalizePath declared
+      unless ("/nix/store/" `isPrefixOf` file && all (`notElem` ("\"\\\n" :: String)) file) $
+        fail "Expected mesh firewall rules from the Nix store"
+      pure file
 
 -- For the status of a workload that is up: whether its tables are not those
--- of the configuration's rules, and how many new connections from the mesh
+-- of the configuration's rules, and how many packets from the mesh
 -- its firewall refused since its rules last changed.
 data State = State {outdated :: Bool, refused :: Int}
 
@@ -136,7 +151,7 @@ state lock service = do
   found <- compare' p <$> installed lock pin
   -- Without the configured tables, there is no chain to read, and the
   -- workload is still told apart from one whose state cannot be read.
-  if not (null (stale found) && current found)
+  if not (current found)
     then pure (State True 0)
     else do
       raw <- withMVar lock (const (Nft.chain (NS.path pin) ("inet", "idr_mesh_firewall", "mesh_input")))

@@ -56,7 +56,7 @@ top: {
         dataDir = service.idr.dataDirs.default.path or null;
         stateDirectory = service.idr.stateDirectories.default or null;
         inherit (service.idr.network) restartOnAddressChange restartUnitsOnAddressChange;
-        inherit (service.idr.mesh) id instanceName initialInstance aliases etcd srv peers firewall shared reloadOnShared ipv4Placeholder units weight leases tls declarations healthChecks healthChecked rolling;
+        inherit (service.idr.mesh) id instanceName initialInstance aliases dnsFallback etcd srv peers firewall shared reloadOnShared ipv4Placeholder units weight leases tls declarations healthChecks healthChecked rolling;
         singleton = service.idr.mesh.singleton or {enable = false;};
       };
     });
@@ -208,10 +208,10 @@ in {
     enable = lib.mkEnableOption "the service WireGuard mesh";
 
     publicAddresses = mkOption {
-      type = types.listOf types.nonEmptyStr;
+      type = types.listOf top.idr-lib.types.ipAddress;
       default = [];
       example = ["2001:db8::10" "203.0.113.10"];
-      description = "Advertise the first 129 distinct WireGuard endpoint addresses in the supplied order. An empty list discovers publicly routable addresses on active interfaces, with IPv6 first.";
+      description = "Advertise the first 129 distinct WireGuard endpoint addresses in the supplied order, each a plain IPv4 or IPv6 address without brackets or a prefix length. An empty list discovers publicly routable addresses on active interfaces, with IPv6 first.";
     };
 
     portRange = {
@@ -363,8 +363,9 @@ in {
       (lib.attrValues meshServices);
     # The agent and netd read the enabled services from one generation.
     environment.etc."idr-mesh/services.json".text = builtins.toJSON {
+      transportPorts = [(cfg.portRange.from + 1) cfg.portRange.to];
       services = lib.mapAttrs (name: service: {
-        inherit (service) id ipv6Prefix initialInstance aliases;
+        inherit (service) id ipv6Prefix initialInstance aliases dnsFallback;
         restartOnAddressChange = lib.optional service.restartOnAddressChange name ++ map (unit: "${name}-${unit}") service.restartUnitsOnAddressChange ++ lib.attrNames (lib.filterAttrs (_: member: member.restartOnAddressChange) service.joined);
         instanceName =
           if service.nameFile == null

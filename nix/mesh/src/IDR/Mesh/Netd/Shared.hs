@@ -520,42 +520,53 @@ peerFile peer = T.unpack (serviceIdText peer) <.> "json"
 hostsFile :: ServiceId -> FilePath
 hostsFile peer = T.unpack (serviceIdText peer) <.> "hosts"
 
--- The further labels of the instances of the workload's own service, by
--- instance name.
-type Labels = Map InstanceName [InstanceName]
+-- The further labels of the workload's own instances, by instance name,
+-- and the names to keep in DNS even when the member is absent.
+type Aliases = Map InstanceName [InstanceName]
 
--- As the value that the service's `aliases` names gives them, in the file
--- that the workload reads. An entry that is not a label for a name is left
--- out.
+type Labels = (Aliases, Set InstanceName)
+
 labels :: String -> Inventory.Service -> IO Labels
-labels name service = case Inventory.aliases service of
+labels name service =
+  (,) <$> aliases name service <*> case Inventory.dnsFallback service of
+    Nothing -> pure Set.empty
+    Just (value, field) -> fromMaybe Set.empty <$> sharedField name service value (Key.fromText field)
+
+sharedField :: (FromJSON a) => String -> Inventory.Service -> Text -> Key -> IO (Maybe a)
+sharedField name service value field = do
+  let (owner, file) = valueFile (Inventory.id service, value)
+  bytes <- readOptionalFile (valuesDirectory (home name service) </> owner </> file)
+  pure $ do
+    Stored _ content <- bytes >>= decodeStrict'
+    parseMaybe (withObject "labelled shared value" (.: field)) content
+
+aliases :: String -> Inventory.Service -> IO Aliases
+aliases name service = case Inventory.aliases service of
   Nothing -> pure Map.empty
   Just value -> do
-    let (owner, file) = valueFile (Inventory.id service, value)
-    bytes <- readOptionalFile (valuesDirectory (home name service) </> owner </> file)
-    pure . fromMaybe Map.empty $ do
-      Stored _ content <- bytes >>= decodeStrict'
-      listed <- parseMaybe (withObject "labelled shared value" (.: "aliases")) content
-      pure (Map.fromListWith (++) [(target, [label]) | (given, String to) <- Map.toList listed, Just label <- [named given], Just target <- [named to]])
+    listed <- fromMaybe Map.empty <$> sharedField name service value "aliases"
+    pure (Map.fromListWith (++) [(target, [label]) | (given, String to) <- Map.toList listed, Just label <- [named given], Just target <- [named to]])
   where
     named :: Text -> Maybe InstanceName
     named = parseMaybe parseJSON . String
 
--- Named members again under their further labels. A label that is also a
--- member's name stays that member's alone.
-further :: Labels -> [(a, InstanceName)] -> [(a, InstanceName)]
-further known members = [(at, label) | (at, n) <- members, label <- Map.findWithDefault [] n known, Set.notMember label taken]
+-- Real names win over aliases, and both win over fallback records.
+-- Linux rejects TCP connections to multicast addresses before routing.
+further :: Labels -> [(Text, InstanceName)] -> [(Text, InstanceName)]
+further (known, fallback) members = named ++ [("ff00::", label) | label <- Set.toList fallback, Set.notMember label taken, Set.notMember label claimed]
   where
     taken = Set.fromList (map snd members)
+    named = [(at, label) | (at, n) <- members, label <- Map.findWithDefault [] n known, Set.notMember label taken]
+    claimed = Set.fromList (map snd named)
 
 -- Consumers of hosts(5) can need to reach other members
 -- before they are ready. An instance can always reach itself on loopback.
-writeHosts :: FilePath -> Inventory.Service -> Labels -> ServiceId -> [(Text, InstanceName)] -> IO ()
+writeHosts :: FilePath -> Inventory.Service -> Aliases -> ServiceId -> [(Text, InstanceName)] -> IO ()
 writeHosts directory service known peer remote = do
   let own = peer == Inventory.id service
       members = [("::1", n) | own, Just n <- [Inventory.instanceName service]] ++ remote
       line (address, label) = address <> " " <> instanceNameText label <> "\n"
-  replace 0o644 (directory </> hostsFile peer) (T.encodeUtf8 (foldMap line (members ++ if own then further known members else [])))
+  replace 0o644 (directory </> hostsFile peer) (T.encodeUtf8 (foldMap line (members ++ if own then further (known, Set.empty) members else [])))
 
 ownTable :: Inventory.Service -> [ServiceId]
 ownTable service = [Inventory.id service | Just _ <- [Inventory.instanceName service]]
@@ -586,7 +597,7 @@ describeAtStart name configured = do
   forM_ (ownTable service) $ \peer -> do
     let peers = peersDirectory directory
     present <- doesFileExist (peers </> hostsFile peer)
-    unless present $ labels name service >>= \known -> writeHosts peers service known peer []
+    unless present $ aliases name service >>= \known -> writeHosts peers service known peer []
   forM_ (Inventory.leases service) $ \lease -> do
     let path = leasesDirectory directory </> leaseFile lease
     present <- doesFileExist path
@@ -624,7 +635,7 @@ describePeers name configured installed weights readiness absent public = do
         instances = [object entry | (entry, h) <- listed, R.eligible h]
         members = [object (entry ++ ["state" .= R.state h, "checks" .= R.checks h]) | (entry, h) <- listed]
     replace 0o644 (peers </> peerFile peer) (BL.toStrict (encode (object ["version" .= fileVersion, "instances" .= instances, "members" .= members])))
-  known <- labels name service
+  known <- aliases name service
   forM_ tables $ \peer ->
     writeHosts peers service known peer [(address, label) | (owner, address, Just label) <- installed, owner == peer]
   let keep = map peerFile declared ++ map hostsFile tables

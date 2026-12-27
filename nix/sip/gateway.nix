@@ -1617,6 +1617,9 @@ in {
           inbound = top.idr-lib.portRules (signalling ++ [mediaRule]);
         }))
       ];
+      # A changed mediaPorts withdraws the grant of the ports that calls in
+      # progress keep. The flows that an application started for them go on.
+      firewall.input = "meta l4proto udp ct state established accept";
       units = ["rtpengine" "valkey" "recording"];
       leases = lib.attrNames registrations;
     };

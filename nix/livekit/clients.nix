@@ -156,9 +156,6 @@ in {
       format = "prometheus";
       file = metrics;
     };
-    # A proposal can finish while LiveKit is still waiting for its
-    # address or Redis. The proposal unit runs after the main unit.
-    systemd.service.serviceConfig.ExecStartPost = ["+${systemdPackage}/bin/systemctl --no-block restart idr-mesh-declare@${unit}.service"];
     # Only root can submit a proposal from the mesh's private drafts.
     idr.preset.units.livekit-activation.enable = false;
     systemd.services.livekit-activation = {

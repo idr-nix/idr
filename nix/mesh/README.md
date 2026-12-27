@@ -49,7 +49,7 @@ machines update their own permissions during deployment.
 ```nix
 idr.etcd.clusters.main.rbac = lib.mkMerge [
   {...}
-  (top.idr-lib.meshRbac "main" self.nixosConfigurations)
+  (top.idr-lib.meshRbac "main" top.self.nixosConfigurations)
 ];
 ```
 
@@ -68,7 +68,10 @@ This also lets the workload firewall accept tagged probe requests on
 WireGuard after the workload's own input rules.
 
 `portRange` defaults to `30000`-`32767`. The first port is reserved for UDP health
-checks; WireGuard instances use the remaining ports.
+checks; WireGuard instances use the remaining ports. When the range changes,
+each running workload moves to a port in the new one and keeps its
+connections. A new first port also restarts the agent, and with it the
+workload of an active singleton.
 
 Give each cluster its own `ipv6Prefix`: `fd` and ten random hexadecimal digits, as
 three groups. Use the same prefix on all machines in the cluster.
@@ -353,6 +356,7 @@ system.services.svc-a = {config, ...}: {
   };
   idr.mesh.units = ["apply"];
   systemd.services.apply.serviceConfig = {
+    Type = "oneshot";
     ExecCondition = lib.escapeShellArgs config.idr.mesh.declarations.users.check;
     ExecStart = "...";
   };
@@ -395,8 +399,9 @@ way and prints one object in place of the line:
 - `own` tells whether the stored declaration is this instance's. It is null
   with `unknown`.
 - `generation` is when an instance first saw the stored declaration, in
-  seconds since 1970. A larger value is newer. It is null with `unknown`, and
-  while no declaration is stored.
+  seconds since 1970. A larger value is newer, and it lies ahead of the real
+  time if that instance's clock did. It is null with `unknown`, and while no
+  declaration is stored.
 
 Each machine records when its instance first saw the declaration, and keeps
 the record across reboots. An instance proposes its declaration while its
@@ -489,15 +494,17 @@ The peer's trust bundle at `/etc/ssl/certs/ca-certificates.crt` includes the
 authority's certificate. The peer can read that certificate alone at
 `/run/idr-mesh/trust/<peer id>/ca.pem`.
 
-With `limitNames = true` (the default), the authority may sign only for names
-listed in the service's `certificates.<name>.names`. Adding a new name replaces
-the authority. The new name appears on the certificate once every peer relies
+With `limitNames = true` (the default), the authority may sign only for the
+names that the service's `certificates.<name>.names` list or have listed, and
+for the names below them. Adding a name outside that limit replaces the
+authority. The new name appears on the certificate once every peer relies
 on the new authority. Run `idr-mesh status` as root. It lists instances that
 still rely on the old authority under `holdouts`. Restart peers that read their
 trust only at startup. Existing names keep working throughout.
 
 Changing the passphrase also replaces the authority. Peers keep accepting the
-service during the change.
+service during the change. An authority made with `limitNames = false` keeps
+no limit until then.
 
 ### Several clusters
 
@@ -595,8 +602,11 @@ imported module, set `idr.mesh.peers."222222222222".inbound.media.enable = false
 Use the service's own ID for connections between replicas. The same setting
 applies to [linked peers](#links) in another cluster.
 
-To accept or refuse new mesh connections from any peer before checking that
-peer's ports, add nftables rules to `idr.mesh.firewall.input`.
+To accept or refuse traffic from any peer before checking that peer's
+ports, add nftables rules to `idr.mesh.firewall.input`. Both the rules and
+the port grants apply to new TCP connections and to every datagram in a
+UDP flow the peer started. Withdrawing a grant leaves established TCP
+connections and replies to the workload's own requests alone.
 
 ```nix
 idr.mesh.firewall.input = ''
@@ -744,7 +754,8 @@ If the old process exits after one second and the replacement takes a
 minute to start, the switch waits for that minute. If a call lasts an
 hour, systemd continues the same restart after the switch finishes.
 If another deployment arrives during shutdown, the replacement starts
-with the latest definition.
+with the latest definition. One that arrives while the replacement is still
+starting replaces it.
 
 If there is no room to restart, `null` waits for admission and fails after
 `admissionTimeoutSeconds` (480 by default). A numeric `wait` leaves the
@@ -849,7 +860,8 @@ registration expired, as on a machine that is cut off from etcd.
 Clients that cache answers or reuse connections can see a different traffic split.
 
 List additional units that run with the main unit in `idr.mesh.units`.
-For a helper that needs only the workload's network and DNS, use
+Give a unit that runs once `Type = "oneshot"`: the others start again
+whenever they exit. For a helper that needs only the workload's network and DNS, use
 `idr.network.units`. This keeps the workload's shared files private.
 Set their [network capabilities](../network/README.md#filter-traffic-and-confine-services)
 in the same service.
@@ -933,6 +945,18 @@ idr.mesh.aliases = "places";
 The service's instances then resolve `node-1.333333333333.mesh` and read
 `node-1` in the hosts file, as they do the member's name. A changed value
 restarts nothing. Other services see the names only.
+
+Some TCP clients resolve every member before starting. If the shared value
+`members` holds `{"voters": ["orders-1", "orders-2", "orders-3"]}`, keep
+those names resolvable in this workload while their owners are away.
+
+```nix
+system.services.orders.idr.mesh.dnsFallback = {value = "members"; field = "voters";};
+```
+
+TCP connections to a missing member fail immediately. Use this only
+when the client looks up the name again on retries, so it picks up the
+member's mesh address on its return.
 
 The address can change in a running namespace. Store names for peer
 identities. If the program binds or advertises its own address at startup,

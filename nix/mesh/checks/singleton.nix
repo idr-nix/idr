@@ -60,6 +60,7 @@ top: {lib, ...}: {
             };
             process.argv = [(lib.getExe' pkgs.pkgsLinux.coreutils "sleep") "infinity"];
           };
+          specialisation.rules.configuration.system.services.owner.idr.mesh.firewall.input = "tcp dport 9100 accept";
           systemd.tmpfiles.rules = ["f /run/ready-for-election 0644 root root -"];
           systemd.services.host-resource.serviceConfig = {
             Type = "oneshot";
@@ -80,6 +81,9 @@ top: {lib, ...}: {
         testScript =
           meshFixture.script
           + ''
+            import signal
+            import time
+
             alpha.start()
             alpha.wait_for_unit("idr-etcd-rbac-main.service")
             key = scope + "${id}/singleton"
@@ -99,7 +103,12 @@ top: {lib, ...}: {
                 shared = "mountpoint /run/idr-mesh/shared"
                 alpha.succeed(inside(shared, "owner"))
                 alpha.fail(inside(shared, "owner-helper"))
+                # The readiness launcher must pass systemd's ignored SIGPIPE to sleep.
+                status = alpha.succeed("grep '^SigIgn:' /proc/$(systemctl show owner -P MainPID)/status")
+                assert int(status.split()[1], 16) & (1 << (signal.SIGPIPE - 1)), status
                 assert held is not None
+                metrics = alpha.succeed("idr-mesh metrics /run/mesh-test.prom && cat /run/mesh-test.prom")
+                assert 'idr_mesh_workload_singleton{workload="owner",service="${id}"} 1' in metrics, metrics
                 return held
 
             def yielding():
@@ -128,6 +137,36 @@ top: {lib, ...}: {
                 alpha.succeed("sleep 3")
                 assert lease() == held, "revoked the lease after failed host cleanup"
                 retry(lambda _: lease() != held, timeout_seconds=20)
+
+            with subtest("a candidate whose namespace fails to come up for a while still takes over"):
+                alpha.succeed("rm /run/fail-host-stop")
+                # The candidate takes over once the lease has expired. That
+                # needs the namespace, so it cancels a stop still under way.
+                alpha.wait_until_succeeds("systemctl stop idr-mesh-netns@owner.service")
+                # The table of the permits outlives the units. After a boot the
+                # namespace has none until its firewall runs.
+                alpha.succeed("ip netns exec idr-mesh-owner nft delete table inet idr_singleton")
+                # netd cannot create the directory of its keys.
+                alpha.succeed("touch /run/ready-for-election", "chattr +i /run/idr-mesh-keys")
+                # More starts than systemd's default limit allows within 10 s
+                # end neither the retries nor the pause of 5 s between them.
+                for _ in range(6):
+                    alpha.fail("systemctl start idr-mesh-netns@owner.service")
+                restarts = "systemctl show idr-mesh-netns@owner.service -P NRestarts"
+                seen = int(alpha.succeed(restarts))
+                began = time.monotonic()
+                alpha.wait_until_succeeds(f"test $({restarts}) -ge {seen + 2}", timeout=60)
+                assert time.monotonic() - began > 5, "retried the namespace without a pause"
+                alpha.succeed("chattr -i /run/idr-mesh-keys")
+                owner()
+
+            with subtest("a change of the firewall leaves the fence with its permit in place"):
+                # A table that is replaced gets another handle.
+                fence = "ip netns exec idr-mesh-owner nft -j list tables | jq -e '.nftables[].table | select(.name? == \"idr_singleton\") | .handle'"
+                before = alpha.succeed(fence)
+                alpha.succeed("/run/current-system/specialisation/rules/bin/switch-to-configuration test")
+                alpha.succeed("ip netns exec idr-mesh-owner nft list table inet idr_mesh_firewall | grep 9100")
+                assert alpha.succeed(fence) == before
           '';
       });
   };

@@ -8,7 +8,8 @@
 module IDR.Mesh.Rolling (commands) where
 
 import Control.Concurrent (threadDelay)
-import Control.Monad (unless, void, when)
+import Control.Exception (finally)
+import Control.Monad (forM_, mfilter, unless, void, when)
 import Data.Aeson hiding (Result)
 import Data.ByteString.Lazy qualified as BL
 import Data.Text (Text)
@@ -27,6 +28,7 @@ import System.Directory (doesFileExist)
 import System.Environment (getEnv, lookupEnv)
 import System.Exit
 import System.FilePath ((</>))
+import System.Posix.Files (getSymbolicLinkStatus)
 import System.Process (readProcessWithExitCode)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
@@ -73,8 +75,19 @@ instance FromJSON Settings where
   parseJSON = withObject "rollout settings" $ \o ->
     Settings <$> o .: "generation" <*> o .: "drainSeconds" <*> o .: "admissionTimeoutSeconds" <*> o .:? "restartCheck" .!= [] <*> o .: "waitForRollout"
 
+profilePath :: NS.Workload -> FilePath
+profilePath ns = "/etc/idr-mesh/rolling" </> NS.serviceName ns ++ ".json"
+
 profile :: NS.Workload -> IO Settings
-profile ns = readJson ("/etc/idr-mesh/rolling" </> NS.serviceName ns ++ ".json")
+profile = readJson . profilePath
+
+-- A switch can remove the profile while the old invocation still has
+-- its drain companion. A broken or unreadable link must not grant a restart.
+profileRemoved :: NS.Workload -> IO Bool
+profileRemoved ns =
+  trySync (optionalFile (getSymbolicLinkStatus (profilePath ns))) >>= \case
+    Right Nothing -> pure True
+    _ -> pure False
 
 file :: NS.Workload -> String -> FilePath
 file ns name = "/run/idr-mesh-roll" </> NS.serviceName ns </> name
@@ -212,10 +225,9 @@ drain ns = do
   stop <- shuttingDown
   unless stop $ do
     asked <- pending ns
-    mapM_ takeTurn asked
+    forM_ asked $ \j -> optionalFile (profile ns) >>= mapM_ (takeTurn j)
   where
-    takeTurn j = do
-      settings <- profile ns
+    takeTurn j settings = do
       inv <- property ns "InvocationID"
       unless (lowerHex 32 inv) $ fail "The running workload has no invocation ID"
       op <- opOf j
@@ -296,7 +308,7 @@ drain ns = do
     isServing = (`elem` ["active", "reloading", "refreshing"]) <$> property ns "ActiveState"
 
 -- An errored or killed drain helper can reach here with a leased grant.
--- Cancel first: returning a failure from ExecStop does not veto systemd's
+-- Cancel in any case: returning a failure from ExecStop does not veto systemd's
 -- waiting job. The retained result lets reconciliation release the exact grant
 -- if etcd was unavailable during cancellation.
 guardJob :: NS.Workload -> IO ()
@@ -306,12 +318,29 @@ guardJob ns = do
   where
     guard j = do
       op <- opOf j
-      status <- lookupEnv "SERVICE_RESULT"
       cached <- trySync (loadResult ns)
-      let found = either (const Nothing) id cached
+      let found = either (const Nothing) (mfilter ((== op) . operation)) cached
+      removed <- profileRemoved ns
+      if removed then mapM_ release found else check j op found
+    release r =
+      request Turn.Release ns r Nothing >>= \case
+        Turn.Granted _ -> removeIfExists (file ns "result.json")
+        _ -> do
+          saveResult ns r {phase = "failed", reason = "Could not release a superseded restart"}
+          -- Without a new companion, start the retry ourselves.
+          removed <- profileRemoved ns
+          when removed (arm ns)
+    check j op found = do
+      let result = case found of
+            Just r -> pure r
+            Nothing -> do
+              inv <- property ns "InvocationID"
+              settings <- profile ns
+              pure (Result op inv j (generation settings) "waiting" "" False)
+      status <- lookupEnv "SERVICE_RESULT"
       allowed <- case found of
-        Just r | operation r == op && phase r == "starting" && reason r == unannounced -> pure (Right False)
-        Just r | operation r == op && phase r == "starting" && status == Just "success" -> do
+        Just r | phase r == "starting" && reason r == unannounced -> pure (Right False)
+        Just r | phase r == "starting" && status == Just "success" -> do
           inv <- property ns "InvocationID"
           if inv == invocation r
             then tryBegin ns r Turn.ValidateDrain
@@ -321,47 +350,40 @@ guardJob ns = do
       -- reservation or runs its restart check. Only the still-blocked
       -- job is safe to cancel. Never cancel a manual restart.
       obsolete <- case found of
-        Just r | operation r == op && kind j /= "stop" -> either (const False) id <$> trySync (superseded ns r)
+        Just r | kind j /= "stop" -> either (const False) id <$> trySync (superseded ns r)
         _ -> pure False
       case allowed of
         _
           | obsolete,
-            Just r <- found -> do
-              still <- pending ns
-              when (still == Just j) $ void (checked ["cancel", show (number j)])
-              request Turn.Release ns r Nothing >>= \case
-                Turn.Granted _ -> removeIfExists (file ns "result.json")
-                _ -> saveResult ns r {phase = "failed", reason = "Could not release a superseded restart"}
+            Just r <- found ->
+              cancel j >> release r
         Right _ -> pure ()
         -- Removing the workload or stopping it by hand is never vetoed. It
         -- goes ahead without a turn.
         Left why | kind j == "stop" -> do
-          inv <- property ns "InvocationID"
-          settings <- profile ns
-          let r = case found of
-                Just old | operation old == op -> old
-                _ -> Result op inv j (generation settings) "waiting" "" False
-              unadmitted = r {phase = "failed", reason = "Stopped without a service turn: " ++ why}
+          r <- result
+          let unadmitted = r {phase = "failed", reason = "Stopped without a service turn: " ++ why}
           saveResult ns unadmitted
           logLine (unitName ns ++ ": " ++ reason unadmitted)
           void (request Turn.Release ns unadmitted Nothing)
         Left why -> do
-          -- A superseding transaction has a different ID. Cancel only the
-          -- captured job and only while it is blocked by this companion.
-          still <- pending ns
-          when (still == Just j) $ void (checked ["cancel", show (number j)])
-          inv <- property ns "InvocationID"
-          settings <- profile ns
-          let r = case found of
-                Just old | operation old == op -> old
-                _ -> Result op inv j (generation settings) "waiting" "" False
-              failed = r {phase = "failed", reason = why ++ ": " ++ reason r}
-          saveResult ns failed
-          logLine ("Canceled " ++ unitName ns ++ " " ++ show j ++ ": " ++ reason failed)
           -- A failing independent oneshot is visible to the NixOS switch,
-          -- which otherwise ignores systemd's canceled job result.
-          void (ctl ["start", "idr-mesh-roll-failed@" ++ unitName ns])
+          -- which otherwise ignores systemd's canceled job result. It fails
+          -- before the switch goes on, which waits for the job until then.
+          failed <- report why result `finally` cancel j
           void (request Turn.Release ns failed Nothing)
+    report why result = do
+      r <- result
+      let failed = r {phase = "failed", reason = why ++ ": " ++ reason r}
+      saveResult ns failed
+      logLine ("Refused " ++ unitName ns ++ " " ++ show (job r) ++ ": " ++ reason failed)
+      void (ctl ["start", "idr-mesh-roll-failed@" ++ unitName ns])
+      pure failed
+    -- A superseding transaction has a different ID. Cancel only the captured
+    -- job and only while it is blocked by this companion.
+    cancel j = do
+      still <- pending ns
+      when (still == Just j) $ void (checked ["cancel", show (number j)])
 
 arm :: NS.Workload -> IO ()
 arm ns =
@@ -382,13 +404,19 @@ finish ns = do
   where
     await r = do
       current <- loadResult ns
+      removed <- profileRemoved ns
       case current of
         -- Cancellation restores the old invocation's health. A concurrent
         -- probe update can invalidate that transaction after the guard ran.
+        -- Once its restarts take no turns, a workload keeps none for a
+        -- replacement that is not ready yet.
         Just same
-          | operation same == operation r && phase same == "failed" ->
+          | operation same == operation r && (phase same == "failed" || removed && phase same == "starting") ->
               request Turn.Release ns same Nothing >>= \case
-                Turn.Granted _ -> pure ()
+                Turn.Granted _ ->
+                  when removed $ do
+                    latest <- loadResult ns
+                    when (any ((== operation same) . operation) latest) $ removeIfExists (file ns "result.json")
                 _ -> threadDelay 1000000 >> await same
         Just same | operation same == operation r && phase same == "starting" -> do
           inv <- property ns "InvocationID"

@@ -85,9 +85,11 @@ top: {lib, ...}: {
               machine.wait_until_succeeds("jq -se 'all(.state | length == 1)' /var/lib/idr-mesh-psk/app/[0-9a-f]*.json")
 
       def cut_from_etcd(machine):
+          # The machine of the member reaches it through destination NAT, after
+          # which the address no longer matches.
           machine.succeed(
               "nft add table inet mesh_test_outage",
-              "nft 'add chain inet mesh_test_outage output { type filter hook output priority -50; policy accept; }'",
+              "nft 'add chain inet mesh_test_outage output { type filter hook output priority raw; policy accept; }'",
               "nft add rule inet mesh_test_outage output ip daddr 192.168.1.1 tcp dport 2379 drop",
           )
           name = next(n for n, m in members.items() if m is machine)

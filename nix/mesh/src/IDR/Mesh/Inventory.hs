@@ -60,7 +60,11 @@ instance FromJSON Availability where
       (Nothing, Just n) -> pure (AtMostUnavailable n)
       _ -> fail "Expected exactly one restart limit"
 
-newtype Inventory = Inventory {services :: Map FilePath Service}
+data Inventory = Inventory
+  { services :: Map FilePath Service,
+    -- The first and the last port for WireGuard.
+    transportPorts :: Maybe (Int, Int)
+  }
   deriving (Generic)
 
 -- A service, the prefix of the mesh it registers in, its declared peer
@@ -89,6 +93,7 @@ data Service = Service
     initialInstance :: Maybe Text,
     -- The value of its service whose `aliases` name its instances further.
     aliases :: Maybe Text,
+    dnsFallback :: Maybe (Text, Text),
     restartOnAddressChange :: [String]
   }
   deriving (Generic)
@@ -115,6 +120,7 @@ instance FromJSON Service where
       <*> o .:? "generated" .!= False
       <*> o .:? "initialInstance"
       <*> o .:? "aliases"
+      <*> (o .:? "dnsFallback" >>= traverse (withObject "DNS fallback" $ \d -> (,) <$> d .: "value" <*> d .: "field"))
       <*> o .:? "restartOnAddressChange" .!= []
 
 -- A single active replica, whose packet paths share a kernel-enforced

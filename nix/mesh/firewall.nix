@@ -11,14 +11,23 @@
   mtu = config.idr.network.wireguardMTU;
   probing = lib.groupBy (d: d.namespace) (lib.filter (d: d.enable && d.interface == "idr-mesh") (lib.attrValues mtu.interfaces));
   # The addresses of a service's instances.
-  range = prefix: id: "${prefix}:${lib.concatMapStringsSep ":" (offset: builtins.substring offset 4 id) [0 4 8]}::/96";
+  address = prefix: id: "${prefix}:${lib.concatMapStringsSep ":" (offset: builtins.substring offset 4 id) [0 4 8]}::";
   # A port, or a range of ports, in nftables.
   ports = port:
     if lib.isInt port
     then toString port
     else "${toString port.from}-${toString port.to}";
   # One rule for each port or range: a set would refuse those that overlap.
-  allowed = source: map (entry: "ip6 saddr ${range source.prefix source.id} meta l4proto ${entry.proto} ct original proto-dst ${ports entry.port} accept") (lib.unique (map (entry: {inherit (entry) proto port;}) source.inbound));
+  grants = source: let
+    peer = address source.prefix source.id;
+  in
+    lib.unique (map (entry: {
+        inherit peer;
+        inherit (entry) proto;
+        rule = "ct original proto-dst ${ports entry.port} accept";
+      })
+      source.inbound);
+  direct = entry: "ip6 saddr ${entry.peer}/96 meta l4proto ${entry.proto} ${entry.rule}";
   # Peers over WireGuard, and linked ones, in the workload's mesh or others,
   # whose clusters give their prefixes. A cluster that is not declared fails
   # an assertion instead.
@@ -40,6 +49,7 @@
   lines = text: lib.filter (line: line != "") (lib.splitString "\n" text);
   indented = lib.concatMapStrings (line: "  ${line}\n");
   chain = name: body: ["chain ${name} {"] ++ map (line: "  ${line}") body ++ ["}"];
+  digest = text: builtins.substring 0 32 (builtins.hashString "sha256" text);
   # Removes a table's chains and sets as well, which flushing it would leave.
   table = mark: family: name: content: ''
     table ${family} ${name} {}
@@ -49,30 +59,56 @@
     ${indented content}}
   '';
   # The workload's WireGuard interface and its links to peers on this machine
-  # carry the mesh's traffic. A new connection from there passes only to a
-  # port that its peer may connect to, or as the workload's own rules decide;
-  # others fail at once instead of timing out. A peer's addresses are its
-  # own: WireGuard and the links' firewalls take no other source from it. What
+  # carry the mesh's traffic. WireGuard and the links' firewalls accept
+  # only a peer's own addresses as the source of its traffic. What
   # a link forwards is the link's firewall's to decide. The workload sends
   # what its own rules do not refuse.
   mesh = name: service: let
-    local = range service.ipv6Prefix service.id;
+    local = "${address service.ipv6Prefix service.id}/96";
+    inbound = lib.groupBy (entry: entry.proto) (lib.concatMap grants (sources service));
+    # Every original UDP datagram needs the current grants. Look up its
+    # service once, ignoring the low 32 bits that distinguish replicas.
+    udp = lib.groupBy (entry: entry.peer) (inbound.udp or []);
+    peers = lib.imap0 (i: peer: {
+      inherit peer;
+      name = "udp_${toString i}";
+    }) (lib.attrNames udp);
+    indexed = lib.length peers > 1;
+    reject = "counter reject with icmpx admin-prohibited";
   in
-    chain "mesh_input" (
+    lib.optionals indexed (
+      lib.concatMap (p: chain p.name (map (entry: entry.rule) udp.${p.peer})) peers
+      ++ [
+        "map udp_peers {"
+        "  type ipv6_addr : verdict"
+        "  elements = { ${lib.concatMapStringsSep ", " (p: "${p.peer} : jump ${p.name}") peers} }"
+        "}"
+      ]
+    )
+    ++ chain "mesh_input" (
       lines service.firewall.input
-      ++ lib.concatMap allowed (sources service)
+      ++ (
+        if indexed
+        then ["meta l4proto udp ip6 saddr & ffff:ffff:ffff:ffff:ffff:ffff:: vmap @udp_peers"]
+        else map direct (inbound.udp or [])
+      )
+      # A UDP miss skips all TCP grants. Keep all rejection counters in
+      # mesh_input, the chain that idr-mesh status reads.
+      ++ lib.optional (inbound ? tcp) "meta l4proto udp ${reject}"
+      ++ map direct (inbound.tcp or [])
       # Only tagged MTU echoes addressed to this service, inside WireGuard.
       ++ lib.optional (config.idr.network.enable && mtu.enable && probing ? ${name})
       ''iifname "idr-mesh" ip6 daddr ${local} icmpv6 type echo-request @th,64,64 0x6964722d6d747531 accept''
-      # Counted, for whoever looks for a refused connection.
-      ++ ["meta l4proto tcp counter reject with tcp reset" "counter reject with icmpx admin-prohibited"]
+      ++ ["meta l4proto tcp counter reject with tcp reset" reject]
     )
     ++ chain "input" [
       "type filter hook input priority filter; policy accept;"
       ''iifname != "idr-mesh" iifname != "idrn*" accept''
       ''iifname "idrn*" meta nfproto != ipv6 accept''
       ''iifname "idrn*" ip6 daddr != ${local} accept''
-      "ct state established,related accept"
+      # A peer can keep an answered UDP flow alive after its grant is withdrawn.
+      "ct state established,related meta l4proto != udp accept"
+      "ct state established,related ct direction reply accept"
       # Not answered: a reset for a late segment would end its connection.
       "ct state invalid drop"
       "jump mesh_input"
@@ -86,37 +122,31 @@
       ++ lines service.firewall.output);
   profiles =
     lib.mapAttrs (name: service: let
-      alias = "idr-mesh-firewall-${builtins.substring 0 32 (builtins.hashString "sha256" name)}";
-      own = lib.optional service.singleton.enable {
-        family = "inet";
-        name = "idr_singleton";
-        content = (import ./singleton-rules.nix {inherit lib;}).workload;
+      alias = "idr-mesh-firewall-${digest name}";
+      # Each table's comment tells whose it is and of which rules, so that a
+      # table of the same rules stays as it is while another one changes. The
+      # permits of a singleton's lease are in such a table.
+      declared = family: tableName: content: let
+        version = digest (table alias family tableName content);
+      in {
+        inherit family version;
+        name = tableName;
+        # Checked when built, as the system's own ruleset, so that a rule that
+        # nftables refuses fails the build instead of the deployment.
+        rules = pkgs.writeTextFile {
+          name = "idr-mesh-firewall-${builtins.substring 0 16 (digest name)}.nft";
+          text = table "${alias} ${version}" family tableName content;
+          checkPhase = ''
+            LD_PRELOAD=${pkgs.buildPackages.lklWithFirewall.lib}/lib/liblkl-hijack.so \
+              ${lib.getExe' pkgs.buildPackages.nftables "nft"} --check --file $out
+          '';
+        };
       };
-      # Each table's comment tells whose it is and of which rules, so that tables
-      # of the same rules stay as they are.
-      text = mark:
-        table mark "inet" "idr_mesh_firewall" (mesh name service)
-        + lib.concatMapStrings (entry: table mark entry.family entry.name (lines entry.content)) own;
-      version = builtins.substring 0 32 (builtins.hashString "sha256" (text alias));
     in {
-      inherit alias version;
-      tables = map (table: {inherit (table) family name;}) ([
-          {
-            family = "inet";
-            name = "idr_mesh_firewall";
-          }
-        ]
-        ++ own);
-      # Checked when built, as the system's own ruleset, so that a rule that
-      # nftables refuses fails the build instead of the deployment.
-      rules = pkgs.writeTextFile {
-        name = "idr-mesh-firewall-${builtins.substring 0 16 (builtins.hashString "sha256" name)}.nft";
-        text = text "${alias} ${version}";
-        checkPhase = ''
-          LD_PRELOAD=${pkgs.buildPackages.lklWithFirewall.lib}/lib/liblkl-hijack.so \
-            ${lib.getExe' pkgs.buildPackages.nftables "nft"} --check --file $out
-        '';
-      };
+      inherit alias;
+      tables =
+        [(declared "inet" "idr_mesh_firewall" (mesh name service))]
+        ++ lib.optional service.singleton.enable (declared "inet" "idr_singleton" (lines (import ./singleton-rules.nix {inherit lib;}).workload));
     })
     meshServices;
   profile = name: pkgs.writeText "idr-mesh-firewall.json" (builtins.toJSON profiles.${name});
@@ -163,8 +193,7 @@ in {
           };
       };
       # A deployment's rules, for the workloads that have a namespace: each
-      # replaces its tables at once and keeps running, with the connections
-      # it has.
+      # replaces its tables at once and keeps its TCP connections.
       idr-mesh-firewall-refresh = {
         description = "Mesh firewalls of the current configuration";
         wantedBy = ["multi-user.target"];

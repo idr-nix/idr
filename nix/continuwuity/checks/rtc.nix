@@ -318,6 +318,10 @@ top: {lib, ...}: {
 
           with subtest("the SFU deploys C while the homeserver only knows A and B"):
               deploy(alpha, "final")
+              # The homeserver asks the SFU for its rooms every 30s. If it did
+              # while the SFU restarted, it holds the missing name for the
+              # 5s TTL of the mesh's records.
+              expect(beta, "matrix", ["--globoff", "--json", json.dumps(call), "-H", f"Authorization: Bearer {alice}", server.base_url + rtc + "/livekit/get_token"], 200, 15)
               assert claims(issue(alice))["iss"] == claims(b)["iss"]
               validate(b, 200)
               webhook("${final}", 401, late)
