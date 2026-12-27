@@ -61,8 +61,9 @@ top: {
     else machine.package;
 
   # A setting of nix.conf. An `extra-` setting adds to a list: its
-  # definitions add up, whether each is a string or a list. Two of another
-  # setting conflict, as they would in a option of their own.
+  # definitions add up, whether each is a string or a list. Of another
+  # setting, lists add up and other values conflict, as they would in an
+  # option of their own.
   plain = types.oneOf [types.bool types.int types.str (types.listOf (types.either types.str types.int))];
   setting =
     plain
@@ -133,13 +134,16 @@ top: {
   # machine's daemon runs for its builds, such as a niks3-upload hook, and
   # files that only root reads, as signing keys and the build machines'
   # credentials. The daemon's user would run them or fail to read them, so
-  # the daemon has none unless its own settings give them.
+  # the daemon has none unless its own settings give them. Nor can that user
+  # write the machine's build-dir or, for use-cgroups, its unit's cgroup.
   rootSettings = {
     builders = "";
     post-build-hook = "";
     pre-build-hook = "";
     diff-hook = "";
     secret-key-files = [];
+    use-cgroups = false;
+    build-dir = "";
   };
   # The machine's nix.conf, then this daemon's settings over it, and last
   # what it needs.
@@ -164,10 +168,12 @@ in {
       };
       description = ''
         Settings for the service's `nix.conf`. They override the machine's
-        settings, except those IDR manages. Only definitions of an `extra-`
-        setting concatenate. IDR clears inherited `builders`,
-        `post-build-hook`, `pre-build-hook`, `diff-hook` and `secret-key-files`
-        before it applies these settings.
+        settings, except those IDR manages. Definitions of an `extra-`
+        setting concatenate, and so do lists of another setting; its other
+        values conflict. IDR clears inherited `builders`,
+        `post-build-hook`, `pre-build-hook`, `diff-hook`, `secret-key-files`
+        and `build-dir`, and turns `use-cgroups` off, before it applies these
+        settings.
       '';
     };
     trusted = mkOption {

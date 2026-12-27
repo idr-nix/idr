@@ -335,8 +335,9 @@ daemon's `post-build-hook`: list other hooks in `beforeHooks` and
 The builder uploads with a [token of its own](../oidc-tokens/README.md#a-machines-token),
 which it gets from the issuer as the client `builder`, registered there as
 that guide shows, with the audience `cache`. The worker reads the token's
-file again while it runs. The cache grants the client uploads and nothing
-more, beside the rules for its [readers](#log-in-to-read) if it has them:
+file again while it runs. The cache grants the client `write` and nothing
+more, beside the rules for its [readers](#log-in-to-read) if it has them.
+That scope uploads, and also creates and moves pins:
 
 ```nix
 # nix/role/cache/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }

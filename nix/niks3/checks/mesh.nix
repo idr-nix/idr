@@ -311,6 +311,7 @@ top: {lib, ...}: {
           from urllib.parse import urlsplit
           import base64
           import re
+          import time
 
           setup_mesh()
           alpha.wait_for_unit("postgresql.service")
@@ -520,25 +521,26 @@ top: {lib, ...}: {
           beta.succeed("test \"$(cat /tmp/cache-test-store" + store_path + ")\" = " + quote(dependency))
           beta.succeed("cat /tmp/cache-test-store" + dependency + " | grep 'mesh binary cache fixture'")
 
-          # A push and a read while one of the two members restarts.
+          # Pushes and reads while one of the two members restarts, which
+          # drains before it stops, until it is back.
           cache_scope = scope + "${cacheId}/health/"
           ready = admin + f"get {cache_scope} --prefix --print-value-only | jq -es 'length == 2 and all(.state == \"ready\")'"
           alpha.wait_until_succeeds(ready, timeout=90)
           invocation = alpha.succeed("systemctl show cache.service -p InvocationID --value").strip()
           alpha.succeed("systemctl --no-block restart cache.service")
-          beta.succeed("printf 'artifact during rolling restart\\n' > /tmp/rolling-output")
-          pushed = beta.succeed("nix store add-file /tmp/rolling-output").strip()
-          beta.succeed(
-              "niks3 push --retry-timeout 30s --server-url ${cacheURL} "
-              "--auth-token-path /run/mesh-test-secrets/cache-token " + pushed
-          )
-          beta.succeed(copy + pushed)
-          alpha.wait_until_succeeds(
-              "test $(systemctl show cache.service -p InvocationID --value) != " + invocation,
-              timeout=90,
-          )
+          deadline = time.monotonic() + 90
+          back = False
+          while not back:
+              assert time.monotonic() < deadline
+              back = alpha.execute(f"test $(systemctl show cache.service -p InvocationID --value) != {invocation} && {ready}")[0] == 0
+              beta.succeed("date +'artifact during rolling restart at %s.%N' > /tmp/rolling-output")
+              pushed = beta.succeed("nix store add-file /tmp/rolling-output").strip()
+              beta.succeed(
+                  "niks3 push --retry-timeout 30s --server-url ${cacheURL} "
+                  "--auth-token-path /run/mesh-test-secrets/cache-token " + pushed
+              )
+              beta.succeed(copy + pushed)
           alpha.succeed("systemctl is-active cache-standby.service")
-          alpha.wait_until_succeeds(ready, timeout=90)
 
           alpha.fail("systemctl show cache.service -p ExecStart | grep -F " + quote(${builtins.toJSON dbPassword}))
           alpha.fail("journalctl -b -u cache.service --output=cat | grep -F '${storageKey}'")

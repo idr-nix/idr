@@ -518,7 +518,9 @@ cache signed them.
 
 Upgrade the farm's niks3 first. A release of nix-grpc-store may need a newer
 niks3. Deploy the farm's machines together, including its gateways. Their
-instances restart in turn, and each builder restarts after its drain.
+instances restart in turn, and each builder restarts after its drain. A
+changed `nix.conf`, of the machine or of the daemon's service, restarts the
+nodes behind it in the same way.
 
 The node's token for niks3 renews while the node runs. A deployment that
 changes only the node's `clientSecret` or the cache's password restarts no

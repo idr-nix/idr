@@ -73,6 +73,11 @@ top: {
     // cacheSettings served
     // lib.optionalAttrs (netrc != null) {netrc-file = toString netrc.path;};
 
+  # The machine's entries in /etc with their paths, to find a nix.conf. Paths
+  # end in a slash: a directory's begins those of what is in it, and no others.
+  plainPath = path: "/" + lib.concatMapStrings (part: "${part}/") (lib.filter (part: part != "") (lib.splitString "/" path));
+  etcFiles = map (file: file // {path = plainPath "/etc/${file.target}";}) (lib.filter (file: file.enable) (lib.attrValues machine.environment.etc));
+
   # A workload learns the nix-daemon service that it names; a nix-daemon
   # service learns what the workloads behind it need.
   serviceModule = prefix: {
@@ -83,6 +88,7 @@ top: {
   }: let
     unit = top.idr-lib.serviceUnitName prefix name;
     named = config.idr.nix-grpc-store.backend.daemon;
+    inherit (config.idr.nix-grpc-store.backend) nixConfDir nixDaemon;
     target = machine.system.services.${named};
     served = behind unit;
     netrc = netrcOf served;
@@ -95,10 +101,27 @@ top: {
     };
     config = lib.mkMerge [
       (lib.optionalAttrs (options ? idr.nix-grpc-store.backend.nixDaemon) {
-        idr.nix-grpc-store.backend.nixDaemon =
-          if named != null && machine.system.services ? ${named} && (target.idr or {}) ? nix-daemon
-          then target.idr.nix-daemon
-          else null;
+        idr.nix-grpc-store.backend = {
+          nixDaemon =
+            if named != null && machine.system.services ? ${named} && (target.idr or {}) ? nix-daemon
+            then target.idr.nix-daemon
+            else null;
+          nixConfFiles = let
+            # The entry is the file or a directory above it.
+            fileIn = directory: let
+              path = plainPath "${directory}/nix.conf";
+            in
+              lib.filter (file: lib.hasPrefix file.path path) etcFiles;
+            own = lib.optionals (nixConfDir != null) (fileIn nixConfDir);
+            generated = fileIn "/etc/nix" ++ lib.optionals (nixDaemon != null) (fileIn nixDaemon.nixConfDir);
+            # A nix-daemon service's nix.conf includes the machine's, and one
+            # of the operator's may include either, unless its text shows that
+            # it does not. An entry keeps its text when its source is another.
+            includes = line: builtins.match "[[:space:]]*!?include[[:space:]].*" line != null;
+            mayInclude = file: file.text == null || file.source.text or null != file.text || lib.any includes (lib.splitString "\n" file.text);
+          in
+            lib.unique (map (file: file.source) (lib.optionals (lib.all mayInclude own) generated ++ own));
+        };
       })
       (lib.optionalAttrs (options ? idr.nix-daemon.settings && prefix == "") {
         idr.nix-daemon = lib.mkIf (served != []) {

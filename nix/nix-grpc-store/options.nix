@@ -151,7 +151,16 @@ in {
         trusted keys that it offers and trusts are those, and not the
         daemon's own. Give that of a nix-daemon of your own whose settings
         differ from the machine's. `/etc/nix` when null.
+        A deployment that changes this file, or the `nix.conf` of the
+        machine or of `backend.daemon` where this one can include it,
+        restarts the workload.
       '';
+    };
+    nixConfFiles = mkOption {
+      type = types.listOf types.path;
+      default = [];
+      internal = true;
+      description = "The store files of the `nix.conf` that the workload reads, which the machine gives.";
     };
     trusted = mkOption {
       type = types.bool;

@@ -51,8 +51,7 @@ def series [all, name: string] {
 }
 
 def last-drain [unit: string] {
-  let lines = ^journalctl --unit $unit --output cat --lines 200 --no-pager | complete | get stdout | lines | where {|line| $line =~ '^event=drain_' }
-  if ($lines | is-empty) { null } else { $lines | last }
+  ^journalctl --unit $unit --output cat --grep '^event=drain_' --lines 1 --no-pager | complete | get stdout | lines | get --optional 0
 }
 
 # State of each workload, or of one: its unit, health, scheduler leadership
@@ -204,7 +203,13 @@ def "main export" [unit: string, directory: string] {
   }
   {version: $roots_version, roots: ($roots | update name {|row| $row.name | path basename })} | to json | save --force ($directory | path join "roots.json")
   if ($logs | path join "drvs" | path exists) {
-    as-log-owner $unit [tar "--create" "--file" "-" "--directory" $logs "drvs"] | save --force --raw ($directory | path join "logs.tar")
+    try {
+      as-log-owner $unit [tar "--create" "--file" "-" "--directory" $logs "drvs"] | save --force --raw ($directory | path join "logs.tar")
+    } catch {|error|
+      # tar exits with 1 when something changed while it read it, as the logs
+      # do while builds run: the archive is whole.
+      if $error.exit_code? != 1 { error make $error.raw }
+    }
   }
   print $"Saved ($roots | length) roots in ($directory)"
 }

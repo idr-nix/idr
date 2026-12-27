@@ -219,9 +219,10 @@ def --wrapped "main copy-from" [profile: string, ...arguments] {
   ^(nix-command) --extra-experimental-features nix-command copy --from (uri-of $profile) ...$arguments
 }
 
-# Run any Nix command against the store, which follows as --store.
+# Run any Nix command against the store. --store comes first: after `--` or
+# `-c`, it would be an argument of the program that Nix runs.
 def --wrapped "main nix" [profile: string, ...arguments] {
-  ^(nix-command) --extra-experimental-features nix-command ...$arguments --store (uri-of $profile)
+  ^(nix-command) --extra-experimental-features nix-command --store (uri-of $profile) ...$arguments
 }
 
 def main [] {

@@ -681,7 +681,7 @@ in {
         wants = cfg.backend.units;
         after = cfg.backend.units;
         # Nix reads its configuration when the daemon starts.
-        restartTriggers = lib.optional (netrc != null) config.configData."nix.conf".source;
+        restartTriggers = cfg.backend.nixConfFiles ++ lib.optional (netrc != null) config.configData."nix.conf".source;
         # niks3's client asks Nix for the paths that it uploads.
         path = lib.optional (cfg.niks3 != null) pkgs.nix;
         environment =

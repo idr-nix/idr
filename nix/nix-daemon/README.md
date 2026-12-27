@@ -111,3 +111,11 @@ or `nix.settings.id-count` can affect every service daemon.
 The machine's garbage collection does not reach the service's store.
 Use `min-free` and `max-free` for automatic collection. Any client can
 run `nix-store --store <store> --gc`.
+
+A `result` link or profile protects its paths from collection only if the
+daemon's user can reach it. Keep these links outside private homes,
+`/var/lib/private`, `/tmp` and `/var/tmp`, in a directory that the machine
+[keeps over a reboot](../preset/README.md#persistent-data). For example,
+give `alice` write access to such a directory `/srv/results/alice` and let
+the daemon's user enter every directory along that path. Then `alice` can
+run `nix build --out-link /srv/results/alice/app`.

@@ -144,7 +144,8 @@ top: {lib, ...}: {
                 pushFlags = ["--retry-timeout" "5s"];
               };
               backend.daemon = daemon;
-              maxJobs = 2;
+              # Behind a daemon of its own, as many as that daemon's max-jobs.
+              maxJobs = lib.mkIf (daemon == null) 2;
               metricsListen = "[::]:9464";
             };
             # The test starts the nodes, in its order.
@@ -275,7 +276,15 @@ top: {lib, ...}: {
           specialisation.reassign.configuration.system.services.farm-builds.idr.nix-daemon.idSlot = 0;
           specialisation.undersized.configuration = {
             idr.nix-daemon.buildSlots = 1;
-            system.services.farm-builds.idr.nix-daemon.settings.max-jobs = "auto";
+            system.services.farm-builds.idr.nix-daemon.settings.max-jobs = lib.mkForce "auto";
+          };
+          specialisation.grown.configuration.system.services.farm-builds.idr.nix-daemon.settings.max-jobs = lib.mkForce 3;
+          # The machine's own daemon runs as root and can use these, farm-builds
+          # cannot.
+          nix.settings = {
+            experimental-features = ["cgroups"];
+            use-cgroups = true;
+            build-dir = "/var/lib/machine-builds";
           };
           # Room for the builder's default minFree on the daemon's root, in a
           # sparse image.
@@ -297,6 +306,10 @@ top: {lib, ...}: {
             idr.nix-daemon = {
               egress = "outbound";
               forwardProxy = "downloads";
+              settings = {
+                max-jobs = 2;
+                extra-system-features = ["gamma"];
+              };
             };
           };
         };
@@ -409,8 +422,8 @@ top: {lib, ...}: {
                 return [a["local"] for i in json.loads(out) for a in i["addr_info"] if a["scope"] == "global" and a["prefixlen"] == 128][0]
 
             # Starts a build on delta; returns the node that runs it.
-            def background(name, sleep):
-                spawn(delta, name, nix('build', '--store', q(dev), '--eval-store', 'auto', '--impure', '-f', DERIVATIONS, f'--argstr name {name} --arg sleep {sleep}', '--no-link', '--print-out-paths'))
+            def background(name, sleep, args=""):
+                spawn(delta, name, nix('build', '--store', q(dev), '--eval-store', 'auto', '--impure', '-f', DERIVATIONS, f'--argstr name {name} --arg sleep {sleep}', args, '--no-link', '--print-out-paths'))
                 for _ in range(90):
                     for machine in nodes:
                         if machine.execute(f"pgrep -f '[e]cho {name} '")[0] == 0:
@@ -630,15 +643,21 @@ top: {lib, ...}: {
                 assert delta.succeed(f"cat {MACHINE}") != first
                 delta.succeed(nix("store", "info", "--store", q(grpc(FARM, token=MACHINE))))
 
-            with subtest("a drained node finishes and publishes its build"):
-                owner = background("drained", 8)
-                other = gamma if owner == beta else beta
-                owner.succeed("systemctl stop node.service")
-                owner.succeed("journalctl -u node --invocation=0 | grep -q 'event=drain_done outcome=drained'")
+            with subtest("a deployment that changes nix.conf drains the node, whose replacement offers the new max-jobs"):
+                previous = "journalctl -u node --invocation=" + gamma.succeed("systemctl show node -P InvocationID").strip()
+                assert background("drained", 30, "--arg features '[\"gamma\"]'") == gamma
+                gamma.succeed("/run/booted-system/specialisation/grown/bin/switch-to-configuration test")
+                gamma.wait_until_succeeds(f"{previous} | grep -q event=drain_started", timeout=60)
+                gamma.succeed("pgrep -f '[e]cho drained '")
+                gamma.wait_until_succeeds(f"{previous} | grep -q 'event=drain_done outcome=drained'", timeout=60)
                 out = finished("drained")
                 published(out)
-                # Built where it was drained, not again after a reschedule.
-                assert not has(other, out)
+                # Built by the drained node, not again by its replacement.
+                assert re.search(r"method=BuildDerivation .*-drained\.drv .*outputs=1 ", gamma.succeed(previous))
+                # beta schedules by now.
+                beta.wait_until_succeeds("journalctl -u node | grep -q 'event=worker_hello.* max_jobs=3 '", timeout=60)
+                # A node says hello also while it takes no builds.
+                gamma.wait_until_succeeds("nix-grpc-store-ops status node | jq -e '.[0].unavailable == []'", timeout=60)
           '';
       });
     };
