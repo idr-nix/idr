@@ -277,6 +277,9 @@ def "main start" [parameters: path, template: path, server: path, log_dir: path,
   # The automatic assignment can wait for other controllers.
   if $cfg.controllers != null { prepare $cfg $template }
   $env.LOG_DIR = $log_dir
+  # The script's default adds -loggc, which writes up to 1.1 GB to the log
+  # directory. That is in RAM.
+  $env.EXTRA_ARGS = ($env.EXTRA_ARGS? | default "-name kafkaServer")
   $env.KAFKA_LOG4J_OPTS = ($env.KAFKA_LOG4J_OPTS? | default $"-Dlog4j2.configurationFile=($logging)")
   $env.KAFKA_OPTS = ([$env.KAFKA_OPTS? $"-javaagent:($agent)"] | compact | str join " ")
   exec $server $cfg.configFile

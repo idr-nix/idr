@@ -255,7 +255,7 @@ in {
     tls-cert-file = certificate.cert;
     tls-key-file = certificate.certKey;
     # People's certificates, from step-ca; applications have none.
-    tls-ca-cert-file = ./ca-root.crt;
+    tls-ca-cert-file = "${./ca-root.crt}";
     tls-auth-clients = "optional";
     tls-auth-clients-user = "URI";
   };
@@ -411,7 +411,22 @@ Keep `replicasPerShard` fixed. Each shard needs that many replicas plus
 its primary, all on distinct machines. The mesh keeps assignments by
 persistent instance name in `valkey-shards`. To replace a member, stop
 the original and move its data directory, including `instance-name.json`,
-to the replacement. A fresh instance gets a new place.
+to the replacement. A fresh instance gets a new place. If the original's
+disk is lost, make sure that its machine cannot start again, and give the
+replacement the original's name before it first starts the service: under
+a fresh name it is a new member, and enough new members form another shard,
+which stays. The name is the one in the groups of `valkey-shards`, apart
+from retired shards, that no other member has in its
+`/persist/sessions/instance-name.json`. Deploy the replacement with the
+role disabled, write the name as root, then enable the role and deploy:
+
+```console
+# mkdir -p -m 0700 /persist/sessions
+# echo '{"version":1,"state":"<name>"}' | install -m 0600 /dev/stdin /persist/sessions/instance-name.json
+```
+
+Give each of several replacements a name of its own. Then forget the former
+node, as for a retired one [below](#operating-a-cluster).
 
 For each additional shard, start another complete group of VMs. With
 one replica per shard, the seventh VM waits for the eighth. The new
@@ -495,8 +510,9 @@ The members restart by turns, and a stopping
 primary hands its shard to a replica in sync. When a primary's machine fails,
 a replica takes over after `cluster-node-timeout` (15 seconds by default).
 A preferred primary takes its role back at its start and at a reload, once it
-is in sync. A member that lost its data joins again as a replica, under a new
-node ID, and the members forget the former one.
+is in sync. A member that lost its data but kept its `instance-name.json`
+joins again as a replica, under a new node ID, and the members forget the
+former one.
 
 Applications connect with a cluster client, from `host` and `port`, and
 follow its redirects to the members' mesh addresses:

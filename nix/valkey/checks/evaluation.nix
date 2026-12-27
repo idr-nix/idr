@@ -68,6 +68,7 @@ top: {lib, ...}: {
               notify-keyspace-events = null;
               tls-port = 6380;
               tls-cert-file = secret "cert";
+              tls-ca-cert-file = secret "ca";
               masterauth = secret "upstream";
               rename-command = ["FLUSHALL" ""];
               "json.max-document-size" = 1024;
@@ -167,7 +168,7 @@ top: {lib, ...}: {
       # Applications reach the ports that the settings give; members each
       # other's server and Sentinel.
       assert lib.assertMsg (ports standalone shopId == [6379 6380] && !(standalone.idr.mesh.peers ? ${id}) && standalone.idr.mesh.units == ["exporter"] && !standalone.idr.mesh.rolling.enable) "A standalone service opens its ports to its clients only.";
-      assert lib.assertMsg (ports replicated shopId == [6379 26379] && ports replicated id == [6379 26379] && replicated.idr.mesh.units == ["join" "sentinel" "exporter" "sentinel-exporter"] && replicated.idr.mesh.rolling.enable) "With Sentinel, clients reach the Sentinels, and members each other.";
+      assert lib.assertMsg (ports replicated shopId == [6379 26379] && ports replicated id == [6379 26379] && replicated.idr.mesh.units == ["sentinel" "exporter" "sentinel-exporter"] && replicated.idr.mesh.rolling.enable) "With Sentinel, clients reach the Sentinels, and members each other.";
       assert lib.assertMsg ((declaration replicated).sentinel.quorum == 2 && (declaration replicated).members == ["2"]) "Sentinel's defaults.";
       assert lib.attrNames standalone.idr.telemetry.metrics == ["valkey"];
       assert lib.attrNames replicated.idr.telemetry.metrics == ["valkey" "valkey-sentinel"];
@@ -219,13 +220,13 @@ top: {lib, ...}: {
         (declaration replicated).passwords == gathered.path && lib.attrNames gathered.source.secrets == ["VALKEY_PASSWORD_0" "VALKEY_PASSWORD_1" "VALKEY_PASSWORD_2"] && replicated.idr.secrets-reloads == [gathered.reloadTarget]) "Passwords are gathered in one secret, which applies by reload.";
       # A new value of a directive that Valkey changes while it runs reloads
       # the server; others restart it.
-      assert lib.assertMsg (lib.sort lib.lessThan (declaration standalone).live == ["masterauth" "maxmemory-policy" "protected-mode" "save" "tls-auto-reload-interval" "tls-cert-file"]) "The live directives.";
+      assert lib.assertMsg (lib.sort lib.lessThan (declaration standalone).live == ["masterauth" "maxmemory-policy" "protected-mode" "save" "tls-auto-reload-interval" "tls-ca-cert-file" "tls-cert-file"]) "The live directives.";
       assert lib.assertMsg (let
         changed = {maxmemory-policy = "allkeys-lru";};
       in
         (triggers changed).restartTriggers == (triggers {}).restartTriggers && (triggers changed).reloadTriggers != (triggers {}).reloadTriggers) "A live value reloads.";
       assert lib.assertMsg (lib.all (settings: (triggers settings).restartTriggers != (triggers {}).restartTriggers) [{databases = 4;} {"json.max-document-size" = 2048;} {maxmemory = "1gb";} {tls-port = 6381;}]) "Directives that Valkey reads at its start, and a directive added, restart.";
-      assert lib.assertMsg (standalone.idr.secrets-restarts == ["cert-restart.target"] && lib.elem "upstream-reload.target" standalone.idr.secrets-reloads) "A secret's content in a live directive reloads; a secret's file restarts.";
+      assert lib.assertMsg (standalone.idr.secrets-restarts == ["ca-restart.target"] && lib.all (target: lib.elem target standalone.idr.secrets-reloads) ["cert-reload.target" "upstream-reload.target"]) "A secret's content in a live directive and a certificate reload; a secret's other file restarts.";
       # The application gets its peer, its password and where to connect.
       assert lib.assertMsg (
         client.host

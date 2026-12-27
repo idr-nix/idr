@@ -81,7 +81,7 @@ top: {
   # with a password that is new at each start of that unit.
   exporterUnit = description: bound: target: listen: runtimeDirectory: {
     inherit description;
-    bindsTo = ["${bound}.service"];
+    partOf = ["${bound}.service"];
     after = ["${bound}.service"];
     serviceConfig =
       removeAttrs sandbox ["SupplementaryGroups" "StateDirectory" "StateDirectoryMode"]
@@ -190,12 +190,18 @@ top: {
     // lib.optionalAttrs (tlsPort != 0) {tls-auto-reload-interval = 60;}
     # A stopping primary hands its shard over to a replica in sync.
     // lib.optionalAttrs cluster {shutdown-on-sigterm = "failover";}
+    # Rebalancing needs every shard as the mesh placed it, so no shard gives a
+    # replica to another that lost its own, also while it has further ones from
+    # a shard that is being removed.
+    // lib.optionalAttrs automatic {cluster-migration-barrier = 16384;}
     // cfg.settings;
   live = lib.filter s.live (s.given settings);
   settingSecrets = s.secretsIn cfg.settings;
-  # A secret's new content applies by CONFIG SET; a file at the same path
-  # Valkey reads again only at its start.
-  reloaded = name: lib.elem name live && !(s.takesPath name);
+  # A secret's new content applies by CONFIG SET, for which Valkey also reads
+  # certificates and keys at the same path again. By itself it misses a chain
+  # whose first certificate stays. A changed CA file restarts the server, to
+  # end the sessions of clients that it no longer admits.
+  reloaded = name: lib.elem name live && (!(s.takesPath name) || lib.elem name ["tls-cert-file" "tls-key-file" "tls-client-cert-file" "tls-client-key-file"]);
   reloadedSecrets = s.secretsIn (lib.filterAttrs (name: _: reloaded name) cfg.settings);
   restartingSecrets = s.secretsIn (lib.filterAttrs (name: _: !(reloaded name)) cfg.settings);
   sentinelSecrets = lib.optionals sentinel (s.secretsIn cfg.sentinel.settings ++ s.secretsIn cfg.sentinel.monitor);
@@ -363,15 +369,18 @@ in {
         `appendonly`, `dbfilename`, `appendfilename` and `appenddirname` take a
         single literal value. By default, `protected-mode` is `no`, with `tls-port`,
         `tls-auto-reload-interval` is 60 seconds, so that renewed
-        certificates apply, and with a cluster, `shutdown-on-sigterm` is
-        `failover`.
+        certificates apply, with a cluster, `shutdown-on-sigterm` is
+        `failover`, and with automatic placement,
+        `cluster-migration-barrier` is 16384, so that Valkey moves no
+        replica to another shard by itself.
 
         A new value applies with `CONFIG SET`, without a restart, and so
         does a secret's new content. A restart of the server applies a
         directive given or removed, a module's directive, one that Valkey
         reads only at its start, such as `databases`, `include` or
         `loadmodule`, the literals above, and the new content of a secret
-        whose path Valkey reads.
+        whose path Valkey reads. The exception is a certificate or key of
+        the server or the client pair, which Valkey reads again at a reload.
       '';
     };
 
@@ -697,6 +706,10 @@ in {
         message = "Valkey Sentinel requires a mesh instance name.";
       }
       {
+        assertion = !sentinel || !(lib.elem "idr-first-copy" [declaration.persistence.dbfilename declaration.persistence.appenddirname declaration.persistence.appendfilename]);
+        message = "idr.valkey.settings of service ${unit}: dbfilename, appenddirname and appendfilename must leave ${state}/idr-first-copy for the first copy of a replica's data.";
+      }
+      {
         assertion = !sentinel || (lib.isInt cfg.sentinel.monitor.quorum && cfg.sentinel.voters >= cfg.sentinel.monitor.quorum);
         message = "idr.valkey.sentinel of service ${unit}: voters must cover the monitor quorum.";
       }
@@ -825,7 +838,7 @@ in {
     };
 
     systemd.services = lib.mkMerge [
-      (lib.mkIf (replicated && !arbiter) {
+      (lib.mkIf cluster {
         join = {
           description = "Place of Valkey ${unit} among its members";
           bindsTo = ["${unit}.service"];
@@ -860,6 +873,9 @@ in {
           description = "Slot transfers to new shards of Valkey ${unit}";
           after = ["${unit}.service"];
           partOf = ["${unit}.service"];
+          # It reads the declaration only at its start, and a new password of
+          # a client moves the members' among the numbered ones.
+          restartTriggers = [(builtins.toJSON declaration.members)];
           serviceConfig =
             removeAttrs sandbox ["StateDirectory" "StateDirectoryMode"]
             // {
@@ -920,7 +936,7 @@ in {
       reloadOnShared = lib.mkIf automatic (lib.mkDefault false);
       instanceName = lib.mkIf (sentinel || automatic) (lib.mkDefault {generate = true;});
       initialInstance = lib.mkIf (sentinel && cfg.sentinel.initialPrimary) "valkey-founder";
-      units = lib.optional (replicated && !arbiter) "join" ++ lib.optional rebalance "rebalance" ++ lib.optional (sentinel && !arbiter) "sentinel" ++ lib.optionals exporter (lib.optional (!arbiter) "exporter" ++ lib.optional sentinel "sentinel-exporter");
+      units = lib.optional cluster "join" ++ lib.optional rebalance "rebalance" ++ lib.optional (sentinel && !arbiter) "sentinel" ++ lib.optionals exporter (lib.optional (!arbiter) "exporter" ++ lib.optional sentinel "sentinel-exporter");
       peers = lib.mkMerge (
         lib.mapAttrsToList (_: client: {
           ${client.meshId} = {

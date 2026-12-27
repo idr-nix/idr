@@ -2,7 +2,7 @@
 -- Sentinel deployment; its configuration and users as it starts; its place
 -- in a cluster and first copy of the data; reloads of users, passwords and
 -- settings; the hand-over of a primary's role before it stops; and its
--- readiness.
+-- readiness, which also ends the first copy.
 module IDR.Valkey.Server
   ( await,
     serve,
@@ -14,16 +14,17 @@ module IDR.Valkey.Server
 where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (SomeException, try)
+import Control.Exception (SomeException, bracket, try)
 import Control.Monad (forM_, unless, void, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
+import Data.List (find)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as M
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text.Encoding qualified as TE
-import IDR.Common.File (readOptionalFile)
+import IDR.Common.File (Durability (Durable), optionalFile, privateFile, readOptionalFile, removeIfExists, syncPath, write)
 import IDR.Common.Log (describe, logLine)
 import IDR.Valkey.Cluster (clusterSettings, forgetReplaced, form, nodename, takeBack)
 import IDR.Valkey.Declaration
@@ -33,9 +34,11 @@ import IDR.Valkey.Placement (awaitPlacement, resolve)
 import IDR.Valkey.Render
 import IDR.Valkey.Resp
 import MAlonzo.Code.IDR.Valkey.Foreign (role)
-import System.Directory (doesFileExist)
+import System.Directory (doesFileExist, renameFile)
 import System.Exit (ExitCode (..), exitWith)
 import System.FilePath ((</>))
+import System.IO (SeekMode (AbsoluteSeek))
+import System.Posix.IO (LockRequest (WriteLock), OpenFileFlags (cloexec, nofollow), OpenMode (ReadWrite), closeFd, defaultFileFlags, openFd, waitToSetLock)
 import System.Posix.Process (executeFile)
 import System.Systemd.Daemon (notifyReady)
 import Text.Read (readMaybe)
@@ -108,8 +111,25 @@ serve target declared = do
     Just _ -> do
       -- A replica without data takes no part in a failover until it holds
       -- its primary's: Sentinel would promote it, empty, should the primary
-      -- be down a moment. `joinMembers` restores the priority.
+      -- be down a moment. `ready` restores the priority.
       host <- ownHost d
+      if isJust target && found == K.Empty
+        then do
+          marker <- privateFile (firstCopyPath d)
+          write Durable (Just 0o600) marker ""
+          holds <- snapshotHolds d
+          if holds
+            then do
+              -- With an append-only file, Valkey does not load this copy, and
+              -- saves an empty snapshot over it as it stops. It is the last
+              -- copy if the primary loses its data now.
+              logLine ("Keeping the copy of an interrupted synchronization as " <> receivedPath d <> " until the next one is complete")
+              renameFile (snapshotPath d) (receivedPath d)
+            else
+              -- A diskless load does not replace an empty snapshot, which
+              -- must not outlive the marker.
+              removeIfExists (snapshotPath d)
+        else removeIfExists (firstCopyPath d)
       pure $
         line ["replica-announce-ip", host] <> case target of
           Nothing -> ""
@@ -173,37 +193,54 @@ joinMembers :: Declaration -> IO ()
 joinMembers declared = do
   loaded
   d <- resolve declared
-  local d $ \c -> do
-    forM_ d.cluster $ \cl -> do
-      form d cl c
-      forgetReplaced d c
-      when cl.primary (takeBack d cl c 60)
-    forM_ d.sentinel $ \_ -> do
-      excluded <- withheld d c
-      when excluded $ do
-        logLine "Waiting for the first copy of the primary's data before taking part in failovers"
-        synced c
-        void (command_ 10 c ["CONFIG", "SET", "replica-priority", declaredPriority d])
+  local d $ \c -> forM_ d.cluster $ \cl -> do
+    form d cl c
+    forgetReplaced d c
+    when cl.primary (takeBack d cl c 60)
   where
     loaded = do
       result <- try (local declared (\c -> info c ["persistence"]))
       let serving = either (\(_ :: SomeException) -> False) ((/= Just "1") . M.lookup "loading") result
       unless serving $ threadDelay 1000000 >> loaded
-    synced c = do
-      i <- info c ["replication"]
-      unless (M.lookup "role" i /= Just "slave" || (M.lookup "master_link_status" i == Just "up" && M.lookup "master_sync_in_progress" i == Just "0")) $
-        threadDelay 1000000 >> synced c
 
-declaredPriority :: Declaration -> ByteString
-declaredPriority d = case [a | x <- d.directives, x.name == "replica-priority", Text a <- x.arguments] of
-  (value : _) -> TE.encodeUtf8 value
-  [] -> "100"
+-- A copy that Valkey received and did not finish loading.
+receivedPath :: Declaration -> FilePath
+receivedPath d = snapshotPath d <> ".received"
 
--- Whether a member that started without data stays out of failovers.
-withheld :: Declaration -> Connection -> IO Bool
-withheld d c = do
-  priority <- bulks <$> command_ 10 c ["CONFIG", "GET", "replica-priority"]
-  pure (priority == ["replica-priority", "0"] && declaredPriority d /= "0")
+-- Whether the server's replication and persistence show a complete copy.
+copied :: Declaration -> Map ByteString ByteString -> Bool
+copied d i = received && (not d.persistence.appendonly || saved)
+  where
+    has key value = M.lookup key i == Just value
+    -- Also once the primary is lost, whose place this member may have to take:
+    -- without a copy, or while it loads one, Valkey gives the offset 1.
+    received = has "role" "slave" && has "master_sync_in_progress" "0" && (has "master_link_status" "up" || number "slave_repl_offset" i > 1)
+    -- Valkey may still be rewriting the append-only file after link-up.
+    saved = has "aof_enabled" "1" && has "aof_rewrite_in_progress" "0" && has "aof_rewrite_scheduled" "0" && has "aof_last_bgrewrite_status" "ok"
+
+endFirstCopy :: Declaration -> Connection -> IO ()
+endFirstCopy d c = withPriorityLock d $ do
+  settings <- readApplied d >>= maybe (fail "Missing Valkey settings at first sync") pure
+  -- Of a repeated directive, Valkey takes the last line.
+  let priority = maybe "100" (snd . BC.breakEnd (== ' ') . snd) (find (isPriority . fst) (reverse settings))
+  void (command_ 10 c ["CONFIG", "SET", "replica-priority", priority])
+  removeIfExists (receivedPath d)
+  removeIfExists (firstCopyPath d)
+  syncPath d.paths.state
+
+isPriority :: ByteString -> Bool
+isPriority name = name `elem` ["replica-priority", "slave-priority"]
+
+-- A reload during the copy records the new priority for its end. Serialize
+-- that update with restoring the priority and removing the marker.
+withPriorityLock :: Declaration -> IO a -> IO a
+withPriorityLock d action
+  | Nothing <- d.sentinel = action
+  | otherwise = bracket (optionalFile open) (mapM_ closeFd) $ \marker -> do
+      forM_ marker $ \fd -> waitToSetLock fd (WriteLock, AbsoluteSeek, 0, 0)
+      action
+  where
+    open = openFd (firstCopyPath d) ReadWrite defaultFileFlags {cloexec = True, nofollow = True}
 
 -- Users, passwords and settings apply live: the ACL files again, with the
 -- same local administrators, the members' password where it is in use, and
@@ -220,14 +257,17 @@ reload d =
       forM_ d.sentinel (\_ -> readPasswords d >>= syncSentinel d)
 
 reloadServer :: Declaration -> IO ()
-reloadServer d = do
+reloadServer d = withPriorityLock d $ do
   passwords <- readPasswords d
   password <- readLocalPassword d.paths.runtime
   metrics <- exporterLogin d d.paths.runtime
   writePrivate (d.paths.runtime </> "users.acl") =<< serverAcl passwords d password metrics
   settings <- liveSettings d
-  applied <- maybe [] (fromMaybe [] . readMaybe . BC.unpack) <$> readOptionalFile (appliedPath d)
-  let changed = [setting | setting@(name, value) <- settings, lookup name applied /= Just value]
+  applied <- fromMaybe [] <$> readApplied d
+  copying <- firstCopyPending d
+  -- Setting the same path again makes Valkey read the file again.
+  let files = [TE.encodeUtf8 x.name | x <- d.directives, not (null [() | Path _ <- x.arguments])]
+      changed = [setting | setting@(name, value) <- settings, lookup name applied /= Just value || name `elem` files, not (copying && isPriority name)]
   local d $ \c -> do
     void (command_ 10 c ["ACL", "LOAD"])
     unless (null changed) $ do
@@ -242,9 +282,12 @@ reloadServer d = do
   writeApplied d settings
   forM_ d.sentinel (\_ -> syncSentinel d passwords)
 
--- The live settings as the server last took them, for the next reload.
+-- The live settings, including the priority deferred until the first sync.
 appliedPath :: Declaration -> FilePath
 appliedPath d = d.paths.runtime </> "settings"
+
+readApplied :: Declaration -> IO (Maybe [(ByteString, ByteString)])
+readApplied d = (>>= readMaybe . BC.unpack) <$> readOptionalFile (appliedPath d)
 
 writeApplied :: Declaration -> [(ByteString, ByteString)] -> IO ()
 writeApplied d = writePrivate (appliedPath d) . BC.pack . show
@@ -322,7 +365,9 @@ handOver d s = do
 
 -- The mesh's readiness: the server answers and has loaded its data, a
 -- replica follows its primary and may replace it, the Sentinel beside it
--- answers, and the cluster is ok; an arbiter's Sentinel answers.
+-- answers, and the cluster is ok; an arbiter's Sentinel answers. With a
+-- published port, the server's unit waits for this before it has started,
+-- so the step that ends the first copy cannot be in a unit after it.
 ready :: Declaration -> IO ()
 ready d = do
   -- The unit logs what it waits for.
@@ -339,11 +384,13 @@ serverReady :: Declaration -> IO ()
 serverReady d = do
   result <- try $ do
     let clustered = isJust d.cluster || isJust d.automatic
-    (i, state, excluded) <- local d $ \c ->
-      (,,)
-        <$> info c ["persistence", "replication"]
-        <*> (if clustered then Just <$> report c ["CLUSTER", "INFO"] else pure Nothing)
-        <*> (if isJust d.sentinel then withheld d c else pure False)
+    (i, state, excluded) <- local d $ \c -> do
+      i <- info c ["persistence", "replication"]
+      pending <- firstCopyPending d
+      let done = pending && copied d i
+      when done (endFirstCopy d c)
+      state <- if clustered then Just <$> report c ["CLUSTER", "INFO"] else pure Nothing
+      pure (i, state, pending && not done)
     forM_ d.sentinel $ \_ -> with 2 (Socket (sentinelSocket d)) NoLogin $ \c -> void (command_ 2 c ["PING"])
     pure $
       ["loading its data" | M.lookup "loading" i == Just "1"]

@@ -671,7 +671,9 @@ in {
 
     idr.mesh = {
       instanceName = lib.mkDefault {generate = true;};
-      initialInstance = lib.mkIf clustered bootstrap;
+      # Reserve the founder before clustering so fresh members wait for the
+      # broker holding the data even if they start before its deployment.
+      initialInstance = bootstrap;
       healthChecks.amqp = lib.mkIf (amqpPorts ++ tlsPorts != []) {
         tcp.port = lib.mkDefault (lib.head (amqpPorts ++ tlsPorts));
       };

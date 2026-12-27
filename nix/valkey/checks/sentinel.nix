@@ -4,7 +4,8 @@
 # Sentinels while it writes: the formation of three members with an isolated first machine,
 # a restart of the primary that hands its role over without losing a
 # write, the loss of the primary's machine and its return as a replica, and
-# a member that lost its data, which waits for a failover and joins again;
+# a member that lost its data, which waits for a failover and restarts
+# before completing its first copy as a replica;
 # after each, the member's exporters serve its metrics.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: {
@@ -58,6 +59,7 @@ top: {lib, ...}: {
         {
           gamma = gamma;
           beta = {
+            system.services.orders.idr.valkey.settings.slave-priority = 42;
             system.services.shop = {
               imports = [top.self.modules.service.mesh nodes.alpha.system.services.orders.idr.valkey.clients.shop.module application];
               idr.mesh.id = shopId;
@@ -81,8 +83,11 @@ top: {lib, ...}: {
         def address(machine):
             return machine.succeed("jq -r .state /srv/orders/instance-name.json").strip() + ".${dbId}.mesh"
 
-        def info(machine, field):
-            return next(l.split(":", 1)[1].strip() for l in admin(machine, "INFO replication").splitlines() if l.startswith(field + ":"))
+        def info(machine, field, section="replication"):
+            return next(l.split(":", 1)[1].strip() for l in admin(machine, f"INFO {section}").splitlines() if l.startswith(field + ":"))
+
+        def priority(machine):
+            return admin(machine, "CONFIG GET replica-priority").splitlines()[-1]
 
         # The member that the running Sentinels name, once they agree.
         def primary():
@@ -155,11 +160,18 @@ top: {lib, ...}: {
             for machine in members.values():
                 wait_ready(machine, 240)
             assert wait_primary() == "alpha"
+            assert priority(beta) == "42"
             alpha.wait_until_succeeds("idr-valkey-cli orders --raw INFO replication | grep -q connected_slaves:1", timeout=60)
             for machine in members.values():
                 machine.wait_until_succeeds("idr-valkey-cli orders --sentinel --raw SENTINEL PRIMARY valkey | grep -A1 -x num-other-sentinels | tail -n 1 | grep -x 2", timeout=60)
                 exported(machine)
             beta.wait_for_unit("shop.service")
+
+        with subtest("the exporter follows a Sentinel that restarts by itself"):
+            crashed = beta.succeed("systemctl show orders-sentinel -P InvocationID").strip()
+            beta.succeed("systemctl kill --signal=KILL orders-sentinel.service")
+            beta.wait_until_succeeds(f"test $(systemctl show orders-sentinel -P InvocationID) != {crashed}", timeout=30)
+            exported(beta)
 
         with subtest("a restart of the primary hands its role over without losing a write"):
             write("handover:", 25)
@@ -200,16 +212,42 @@ top: {lib, ...}: {
         with subtest("a member that lost its data waits for a failover and joins as a replica"):
             lost = primary()
             machine = members[lost]
+            previous_priority = priority(machine)
             write("loss:", 10)
             keys = written("loss:")
             assert int(admin(machine, "WAIT 1 5000")) == 1
+            # Hold back the first snapshot from the new primary until the
+            # empty replica has restarted with its append-only files.
+            admin(beta if machine is alpha else alpha, "CONFIG SET repl-diskless-sync-delay 120")
             # Restarted before the Sentinels see it down, it would start
             # empty as the primary that they still name.
             machine.succeed("systemctl kill --signal=KILL orders.service && rm -rf /srv/orders/data/*")
             machine.wait_until_succeeds("journalctl -u orders.service --grep 'fail over from this member'", timeout=60)
             new = wait_primary(other_than=lost)
+            members[new].wait_until_succeeds("idr-valkey-cli orders --raw INFO replication | grep -q state=wait_bgsave", timeout=60)
+            machine.succeed("test -f /srv/orders/data/appendonlydir/appendonly.aof.manifest")
+            assert priority(machine) == "0"
+
+        with subtest("a crash during the first copy keeps the snapshot that Valkey received"):
+            machine.succeed("systemctl kill --signal=KILL orders.service && head -c 8192 /dev/urandom > /srv/orders/data/dump.rdb")
+            machine.wait_until_succeeds("test -s /srv/orders/data/dump.rdb.received", timeout=60)
+            received = machine.succeed("sha256sum /srv/orders/data/dump.rdb.received")
+
+        with subtest("a restart during the first copy keeps the empty replica out of failovers"):
+            machine.succeed("systemctl restart orders.service")
+            machine.wait_until_succeeds("idr-valkey-cli orders --raw INFO replication | grep -q master_link_status:down", timeout=60)
+            assert admin(machine, "DBSIZE") == "0"
+            assert priority(machine) == "0"
+            run_id = info(machine, "run_id", "server")
+            gamma.wait_until_succeeds(f"idr-valkey-cli orders --sentinel --raw SENTINEL REPLICAS valkey | grep -Fx {run_id}", timeout=30)
+            assert "NOGOODSLAVE" in admin(gamma, "SENTINEL FAILOVER valkey", sentinel=True)
+            assert machine.succeed("sha256sum /srv/orders/data/dump.rdb.received") == received
+            admin(members[new], "CONFIG SET repl-diskless-sync-delay 0")
             wait_ready(machine, 120)
+            assert priority(machine) == previous_priority != "0"
+            machine.fail("test -e /srv/orders/data/dump.rdb.received")
             kept(members[new], keys)
+            kept(machine, keys)
             assert admin(machine, "DBSIZE") == admin(members[new], "DBSIZE")
             exported(machine)
       '';

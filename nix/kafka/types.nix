@@ -22,7 +22,7 @@ in {
           "retention.ms" = 86400000;
           "cleanup.policy" = ["compact" "delete"];
         };
-        description = "The topic's configuration, with Kafka's topic-level keys, such as `retention.ms`. Lists become comma-separated values, and null values are omitted. Keys that the topic overrides and this omits go back to the brokers' defaults.";
+        description = "The topic's configuration, with Kafka's topic-level keys, such as `retention.ms`. Lists become comma-separated values, and null values are omitted. Keys that the topic overrides and this omits go back to the brokers' defaults, except the throttle of a reassignment (`leader.replication.throttled.replicas` and `follower.replication.throttled.replicas`).";
       };
     };
   };

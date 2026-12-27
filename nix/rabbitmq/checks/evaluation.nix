@@ -110,7 +110,7 @@ in
   assert lib.hasInfix "/run/idr-mesh/peers/${brokerId}.hosts" environment.ERL_INETRC.text;
   assert lib.hasInfix "cluster_formation.k8s.seed_node = $(</run/rabbitmq/seed)" conf;
   assert !(cli.environment ? RABBITMQ_NODENAME);
-  assert (single {}).system.services.rabbitmq.idr.mesh.initialInstance == null;
+  assert (single {}).system.services.rabbitmq.idr.mesh.initialInstance == service.idr.mesh.initialInstance;
   # The members reach each other; the client reaches AMQP and AMQPS.
   assert lib.mapAttrs (_: entry: entry.port) service.idr.mesh.peers.${brokerId}.inbound
   == {

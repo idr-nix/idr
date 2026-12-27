@@ -44,6 +44,7 @@ import org.apache.kafka.common.acl.AclBinding;
 import org.apache.kafka.common.acl.AclBindingFilter;
 import org.apache.kafka.common.acl.AclOperation;
 import org.apache.kafka.common.acl.AclPermissionType;
+import org.apache.kafka.common.config.ConfigDef;
 import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.common.errors.TopicExistsException;
 import org.apache.kafka.common.internals.Topic;
@@ -67,6 +68,9 @@ import org.apache.kafka.storage.internals.log.LogConfig;
 public final class Access {
   private static final ObjectMapper JSON = new ObjectMapper();
   private static final int VERSION = 1;
+  // An operator's reassignment sets these on the topic, and its --verify
+  // removes them. Without them, its throttle limits nothing.
+  private static final Set<String> THROTTLES = Set.of("leader.replication.throttled.replicas", "follower.replication.throttled.replicas");
 
   private record Declared(int partitions, short replicationFactor, Map<String, String> config) {}
 
@@ -260,6 +264,8 @@ public final class Access {
 
   private void topics(Pass pass) throws Stop, IOException, ExecutionException, InterruptedException {
     Admin admin = admin();
+    // Read before the topics' replicas, which a move that ends meanwhile changes.
+    Set<String> moving = moving(admin);
     Set<String> present = admin.listTopics(new ListTopicsOptions().listInternal(true)).names().get();
     Set<String> existing = new TreeSet<>(declaration.topics().keySet());
     existing.retainAll(present);
@@ -284,11 +290,16 @@ public final class Access {
       }
       List<TopicPartitionInfo> partitions = described.get(name).partitions();
       Set<Integer> factors = partitions.stream().map(partition -> partition.replicas().size()).collect(Collectors.toCollection(TreeSet::new));
+      // A moving partition has its old and new replicas, and Kafka would give
+      // an added partition as many for good.
+      boolean settled = !moving.contains(name);
       if (topic.partitions() < partitions.size()) {
         pass.refused.put(name, "it has " + partitions.size() + " partitions, more than the declared " + topic.partitions() + ", and Kafka removes none");
-      } else if (!factors.equals(Set.of((int) topic.replicationFactor()))) {
+      } else if (settled && !factors.equals(Set.of((int) topic.replicationFactor()))) {
         pass.refused.put(name, "its replication factor is " + factors + ", not the declared " + topic.replicationFactor() + ": change it by a reassignment");
-      } else if (topic.partitions() > partitions.size()) {
+      } else if (settled && topic.partitions() > partitions.size() && !moving(admin).contains(name)) {
+        // A move can start during the pass. A later pass adds them then. That
+        // read comes before the step, whose checks directly precede the write.
         step(pass, "add partitions to topic " + name + ", up to " + topic.partitions(), () ->
             admin.createPartitions(Map.of(name, NewPartitions.increaseTo(topic.partitions()))).all().get());
       }
@@ -301,12 +312,12 @@ public final class Access {
       }
       List<AlterConfigOp> changes = new ArrayList<>();
       topic.config().forEach((key, value) -> {
-        if (!value.equals(overridden.get(key))) {
+        if (!reported(key, value).equals(overridden.get(key)) && (settled || !THROTTLES.contains(key))) {
           changes.add(new AlterConfigOp(new ConfigEntry(key, value), AlterConfigOp.OpType.SET));
         }
       });
       for (String key : overridden.keySet()) {
-        if (!topic.config().containsKey(key)) {
+        if (!topic.config().containsKey(key) && !THROTTLES.contains(key)) {
           changes.add(new AlterConfigOp(new ConfigEntry(key, ""), AlterConfigOp.OpType.DELETE));
         }
       }
@@ -318,9 +329,14 @@ public final class Access {
       pass.refused.forEach((name, reason) -> log("Topic " + name + " is refused: " + reason));
       refused = pass.refused;
     }
-    if (registry != null && pass.failed == 0 && existing.size() == declaration.topics().size()) {
+    // The described replicas can include those of a move that has ended since.
+    if (registry != null && pass.failed == 0 && moving.isEmpty() && existing.size() == declaration.topics().size()) {
       expand(pass, described);
     }
+  }
+
+  private static Set<String> moving(Admin admin) throws ExecutionException, InterruptedException {
+    return admin.listPartitionReassignments().reassignments().get().keySet().stream().map(TopicPartition::topic).collect(Collectors.toSet());
   }
 
   // Move only to brokers admitted by this expansion. An operator can
@@ -444,6 +460,12 @@ public final class Access {
       log("Kafka: " + what + ": " + cause(e));
       return false;
     }
+  }
+
+  // Kafka reports the parsed value: 0.5 for 0.500000, and a list without spaces.
+  private static String reported(String key, String value) {
+    ConfigDef.Type type = LogConfig.configType(key).orElseThrow();
+    return ConfigDef.convertToString(ConfigDef.parseType(key, value, type), type);
   }
 
   private static String keys(Collection<AlterConfigOp> ops) {

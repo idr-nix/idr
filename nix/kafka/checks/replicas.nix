@@ -37,7 +37,10 @@ top: {lib, ...}: {
             idr.mesh.id = kafkaId;
             idr.kafka = {
               inherit clusterId;
-              topics.expansion.partitions = 4;
+              topics.expansion = {
+                partitions = 4;
+                config."min.cleanable.dirty.ratio" = 0.25;
+              };
               replicas = {
                 enable = true;
                 psk = meshFixture.secret "psk";
@@ -47,6 +50,7 @@ top: {lib, ...}: {
             systemd.service.wantedBy = lib.mkIf (!isolated) (lib.mkOverride 900 []);
           };
           isolated = name == "kafka-replicas" && node == "alpha";
+          expands = name == "kafka-replicas" && node == "beta";
           # These short-lived JVMs spend most of their time starting.
           heap = "-Xms128m -Xmx512m -XX:TieredStopAtLevel=1";
         in {
@@ -59,8 +63,8 @@ top: {lib, ...}: {
               "${pkgs.writers.writeNu "hold-broker" "while not ('/run/form-quorum' | path exists) { sleep 1sec }"}"
             ]);
           };
-          system.services.extra = lib.mkIf (node == "beta") (lib.recursiveUpdate broker {idr.dataDirs.default.path = "/var/lib/extra-test";});
-          systemd.services.extra.environment.KAFKA_HEAP_OPTS = lib.mkIf (node == "beta") heap;
+          system.services.extra = lib.mkIf expands (lib.recursiveUpdate broker {idr.dataDirs.default.path = "/var/lib/extra-test";});
+          systemd.services.extra = lib.mkIf expands {environment.KAFKA_HEAP_OPTS = heap;};
           # Every machine runs Kafka's tools, so that checks run on several at once.
           environment.systemPackages = [pkgs.apacheKafka];
           environment.etc."kafka-test-admin.properties".text = ''
@@ -239,6 +243,8 @@ top: {lib, ...}: {
                   label = machine.succeed("jq -r .state /var/lib/kafka-test/instance-name.json").strip()
                   advertised = f"advertised.listeners=PLAINTEXT://[{address}]:9092,CONTROLLER://{label}.${kafkaId}.mesh:9093"
                   machine.succeed(f"grep -Fx {shlex.quote(advertised)} /run/kafka-kafka/server.properties")
+                  # The directory is in RAM.
+                  assert machine.succeed("ls /run/kafka-kafka").split() == ["server.properties"]
               brokers = {name: f"[{address}]:9092" for name, address in addresses.items()}
               controller = f"nc -6 -z -w 2 {addresses['alpha']} 9093"
               gamma.succeed(inside(controller, "kafka"))
@@ -322,13 +328,25 @@ top: {lib, ...}: {
                                                "--principal", "User:${strangerId}"]), "kafka")
                   alpha.wait_until_succeeds(f"test \"$({listing} | grep -ci describe)\" = 0", timeout=60)
 
+              # So does an override, but not the throttle of a reassignment.
+              throttle = "leader.replication.throttled.replicas=0:1"
+
+              def override():
+                  beta.succeed(kafka("configs", bootstrap, "--alter", "--entity-type", "topics", "--entity-name", "roundtrip",
+                                     "--add-config", f"max.message.bytes=2000000,{throttle}", *admin_config, service="kafka"))
+
               def declared():
+                  assert "roundtrip" in gamma.succeed(listed["app"]).split()
                   configs = kafka("configs", bootstrap, "--describe", "--entity-type", "topics",
                                   "--entity-name", "roundtrip", *admin_config, service="kafka")
-                  gamma.succeed(f"{configs} | grep -F retention.ms=3600000")
-                  assert "roundtrip" in gamma.succeed(listed["app"]).split()
+                  gamma.wait_until_succeeds(
+                      f"test \"$({configs} | sed -n 's/^  \\(.*\\) sensitive=.*/\\1/p' | sort | xargs)\" = '{throttle} retention.ms=3600000'",
+                      timeout=60)
 
-              together(by_hand, declared)
+              together(by_hand, override, declared)
+              # Kafka reports a float in another form than the declaration has.
+              for machine in members.values():
+                  machine.fail("journalctl -u kafka-access | grep -F 'update min.cleanable.dirty.ratio'")
               holder().wait_until_succeeds(f"grep -Eqx 'idr_kafka_access_applied_time_seconds [1-9][0-9]*' {metrics}", timeout=30)
 
           with subtest("a stopped bootstrap broker leaves a quorum and rejoins on empty storage"):

@@ -5,10 +5,12 @@ Enable one role on three or more VMs. Use one cluster ID from
 
 ```nix
 # nix/role/kafka/nixos-module.nix
-top: {config, lib, ...}: {
+top: {config, lib, pkgs, ...}: {
   options.idr.roles.kafka.enable = lib.mkEnableOption "the Kafka broker";
 
   config = lib.mkIf config.idr.roles.kafka.enable {
+    # Kafka's own tools, for the commands below.
+    environment.systemPackages = [pkgs.apacheKafka];
     system.services.kafka = {config, ...}: {
       imports = [top.inputs.idr.modules.service.kafka];
       idr.mesh.id = "4b61666b6101";
@@ -35,9 +37,12 @@ to claim Kafka IDs are both brokers and controllers.
 They wait for all three names before forming the KRaft quorum. The unit is
 active during that wait, and clients reach the broker once its
 [health check](../mesh/README.md#health-checks-and-rolling-restarts) passes. Keep
-`controllers`, the cluster ID and both ports fixed. From a client
-workload, check the voters with
-`kafka-metadata-quorum.sh --bootstrap-server 4b61666b6101.mesh:9092 describe --status`.
+`controllers`, the cluster ID and both ports fixed. Check the voters on a
+broker host, in the brokers' workload. A client workload is denied.
+
+```console
+# nsenter --target "$(systemctl show -P MainPID kafka.service)" --mount --net kafka-metadata-quorum.sh --bootstrap-server 4b61666b6101.mesh:9092 describe --status
+```
 
 Set `idr.dataDirs.default.path` for every replica. Use a directory as above with
 the [preset's persistent filesystem](../preset/README.md#persistent-data),
@@ -65,10 +70,18 @@ present only while the expansion is pending. Check from a broker host:
 ```
 
 To retire a broker-only VM, wait for expansion to finish, reassign
-its partitions away, stop it and unregister its ID with
-`kafka-cluster.sh unregister`. IDs remain reserved. To replace a controller,
-stop the original and preserve its identity. A fresh name adds a broker
-and cannot replace a lost voter.
+its partitions away, stop it and unregister its ID, here 4, in the brokers'
+workload:
+
+```console
+# nsenter --target "$(systemctl show -P MainPID kafka.service)" --mount --net kafka-cluster.sh unregister --bootstrap-server 4b61666b6101.mesh:9092 --id 4
+```
+
+IDs remain reserved. The brokers keep the throttle of a reassignment that
+you limit with `--throttle`: run `kafka-reassign-partitions.sh --verify`
+afterwards to remove it. To replace a controller, stop the original and
+preserve its identity. A fresh name adds a broker and cannot replace a lost
+voter.
 
 For explicit assignments instead, replace `controllers` in the role
 with the shared assignment and each machine's name. The designated
@@ -90,6 +103,14 @@ accepts writes with one broker offline. A change to `idr.kafka.settings` or
 its secrets takes effect on restart. A rolling restart waits until the
 returning controller is in the quorum again and its broker is in sync on its
 partitions. Only then does the next broker restart.
+
+Kafka stores `min.insync.replicas` in the cluster when the cluster forms, so
+a later change in the settings alone has no effect. Change it there and
+also in the brokers' workload:
+
+```console
+# nsenter --target "$(systemctl show -P MainPID kafka.service)" --mount --net kafka-configs.sh --bootstrap-server 4b61666b6101.mesh:9092 --alter --entity-type brokers --entity-default --add-config min.insync.replicas=2
+```
 
 ### Clients, topics and ACLs
 
@@ -144,7 +165,8 @@ The Kafka service can also declare topics and bindings itself, as
 apply the declarations:
 
 - They create each declared topic, add the partitions that it lacks, and
-  keep its configuration as declared.
+  keep its configuration as declared. While a topic's partitions move,
+  they add none and leave the reassignment's throttle in place.
 - A topic that is no longer declared stays as it is.
 - Kafka keeps the replication factor of an existing topic. To change it, an
   operator reassigns the partitions.

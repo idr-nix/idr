@@ -131,8 +131,13 @@ in {
 };
 ```
 
-Start the VMs together or separately. The mesh records which member can
-form the cluster in etcd. Keep that record for the life of the cluster.
+The mesh records the first broker's instance name in etcd as the
+[shared value](../mesh/README.md#shared-values) `rabbitmq-bootstrap`, even
+for a single broker. Keep that record for the life of the cluster.
+Start the VMs together or separately. If an existing broker has no such
+record, deploy it first with clustering enabled and wait until it accepts
+connections before starting the other VMs.
+
 Fresh VMs join a running member. If all members are down, fresh VMs wait
 for one to return. Returning members recover their membership from disk
 once a majority is back.
@@ -208,7 +213,9 @@ import.
 A user, permission, topic permission, policy, parameter or global parameter
 that leaves the configuration is removed; objects made by hand are left
 alone. Vhosts, exchanges, queues and bindings stay, as they hold or route
-messages. `idr-rabbitmq` removes a vhost, with all that it holds, or a queue,
+messages. An exchange or queue that exists also keeps its type, durability
+and arguments when its declaration changes: set limits with `policies`.
+`idr-rabbitmq` removes a vhost, with all that it holds, or a queue,
 with its bindings, by `rabbitmqctl delete_vhost` or `delete_queue`. An
 exchange or a binding alone has no such command: an application removes it
 over AMQP, or the management plugin's UI or HTTP API does.
@@ -295,7 +302,9 @@ previousCookie = {sopsFile = ./cookie.enc.json; key = "cookie";};
 
 Members keep using the previous cookie, even across restarts, until all
 are online with the new one. After they switch, remove `previousCookie`
-in a later deployment.
+in a later deployment, before you add or replace a member: a fresh member
+cannot join while it is declared. One that already waits to join also needs
+`systemctl restart rabbitmq.service` after that deployment.
 
 ### Settings and plugins
 
@@ -393,7 +402,8 @@ Enable either route independently. For AMQP, the ingress publishes port
 matcher, as its `https` listener in
 [Envoy's example](../envoy/README.md#example-an-ingress-for-a-public-status-page).
 Authelia's client `rabbitmq` is public, with the audience
-`rabbitmq`, JWT access tokens and a claims policy that puts `groups` and
+`rabbitmq`, `requested_audience_mode = "implicit"`, JWT access tokens and a
+claims policy that puts `groups` and
 `preferred_username` in them; its redirect URIs are the UI's
 `https://mq.example.com/js/oidc-oauth/login-callback.html` and
 `http://127.0.0.1:18581/callback`, where `idr-oidc-login` takes a token for

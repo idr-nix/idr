@@ -14,7 +14,11 @@ module IDR.Valkey.Discovery
     answers,
     best,
     classify,
+    firstCopyPath,
+    firstCopyPending,
     dataFound,
+    snapshotPath,
+    snapshotHolds,
   )
 where
 
@@ -25,19 +29,21 @@ import Data.Aeson qualified as A
 import Data.Aeson.Types (Parser, parseMaybe)
 import Data.ByteString.Char8 qualified as BC
 import Data.IP (IPv6, toIPv6w)
-import Data.List (nub, sortOn)
-import Data.Maybe (catMaybes, mapMaybe)
+import Data.List (isSuffixOf, nub, sortOn)
+import Data.Maybe (catMaybes, isJust, mapMaybe)
 import Data.Ord (Down (..))
-import IDR.Common.File (readOptionalFile)
+import IDR.Common.File (optionalFile, readOptionalFile)
 import IDR.Common.Log (logLine)
 import IDR.Common.State qualified as State
 import IDR.Valkey.Declaration
 import IDR.Valkey.Kernel.Types qualified as K
 import IDR.Valkey.Resp
 import Numeric (readHex)
-import System.Directory (doesFileExist)
-import System.Exit (ExitCode (ExitFailure), exitWith)
-import System.FilePath (takeBaseName, (</>))
+import System.Directory (doesFileExist, getFileSize)
+import System.Exit (ExitCode (..), exitWith)
+import System.FilePath (takeBaseName, takeDirectory, (</>))
+import System.Posix.Files (getSymbolicLinkStatus)
+import System.Process (readProcessWithExitCode)
 import Text.Read (readMaybe)
 
 -- Sentinel persists the primary and its peers. Use the same name in
@@ -52,11 +58,12 @@ founder :: Declaration -> Sentinel -> BC.ByteString -> IO Bool
 founder d s host
   | not s.initialPrimary = pure False
   | otherwise = do
+      copying <- firstCopyPending d
       raw <- readOptionalFile ("/run/idr-mesh/shared" </> takeBaseName d.peers </> "valkey-founder.json")
       let first = withObject "founder" $ \o -> do
             version <- o .: "version"
             if version == (1 :: Int) then o .: "value" else fail "Unknown mesh value version"
-      pure ((raw >>= A.decodeStrict' >>= parseMaybe first) == Just (BC.unpack (BC.takeWhile (/= '.') host)))
+      pure (not copying && (raw >>= A.decodeStrict' >>= parseMaybe first) == Just (BC.unpack (BC.takeWhile (/= '.') host)))
 
 data Endpoint = Endpoint {address :: BC.ByteString, port :: Int}
   deriving (Eq, Ord, Show)
@@ -96,14 +103,14 @@ awaitOwnAddress = go (60 :: Int)
           | n > 0 -> threadDelay 1000000 >> go (n - 1)
           | otherwise -> fail "the workload has no mesh address"
 
--- The service's registered instances, ready or not, from the mesh's peer
--- file of its own ID.
+-- The service's instances, ready or not, from the mesh's peer file of its own
+-- ID, except those that lack the field, as a replaced member lacks its name.
 peerFields :: FilePath -> (A.Object -> Parser a) -> IO [a]
 peerFields file field = do
   bytes <- readOptionalFile file
   let peers = withObject "peers" $ \o -> do
         version <- o .: "version"
-        if version == (1 :: Int) then o .: "members" >>= mapM (withObject "member" field) else pure []
+        if version == (1 :: Int) then mapMaybe (parseMaybe (withObject "member" field)) <$> o .: "members" else pure []
   pure $ maybe [] id (bytes >>= A.decodeStrict' >>= parseMaybe peers)
 
 -- What the Sentinel at the target says of the primary `valkey`; nothing
@@ -147,16 +154,44 @@ classify own (Just a)
   | a.primary.address == own = K.Me a.replicas
   | otherwise = K.Another
 
--- Data that Valkey would load: a snapshot, or an append-only file's
--- manifest.
+-- Valkey can create an empty append-only file on startup and save an empty
+-- snapshot on shutdown, both before the first copy has arrived.
+firstCopyPending :: Declaration -> IO Bool
+firstCopyPending d
+  | Nothing <- d.sentinel = pure False
+  | otherwise = isJust <$> optionalFile (getSymbolicLinkStatus (firstCopyPath d))
+
+firstCopyPath :: Declaration -> FilePath
+firstCopyPath d = d.paths.state </> "idr-first-copy"
+
+snapshotPath :: Declaration -> FilePath
+snapshotPath d = d.paths.state </> d.persistence.dbfilename
+
+-- Whether there is a snapshot with data. Before the first copy is complete,
+-- it is one that Valkey received whole and had yet to load. An empty one
+-- takes some hundred bytes, so a large one needs no reading.
+snapshotHolds :: Declaration -> IO Bool
+snapshotHolds d =
+  optionalFile (getFileSize (snapshotPath d)) >>= \case
+    Nothing -> pure False
+    Just size | size > 4096 -> pure True
+    Just _ -> do
+      (code, output, _) <- readProcessWithExitCode (takeDirectory d.server </> "valkey-check-rdb") [snapshotPath d] ""
+      let printed = lines output
+          libraries = any (\l -> " functions" `isSuffixOf` l && l /= "[info] 0 functions") printed
+      pure (code /= ExitSuccess || "[info] 0 keys read" `notElem` printed || libraries)
+
 dataFound :: Declaration -> IO K.Found
 dataFound d = do
-  rdb <- doesFileExist (d.paths.state </> d.persistence.dbfilename)
+  copying <- firstCopyPending d
+  rdb <- doesFileExist (snapshotPath d)
   aof <- doesFileExist (d.paths.state </> d.persistence.appenddirname </> (d.persistence.appendfilename <> ".manifest"))
   case (d.persistence.appendonly, rdb, aof) of
     (True, True, False) -> incompatible "appendonly would ignore the existing snapshot. Convert the data before switching."
     (False, _, True) -> incompatible "appendonly is off but an append-only file remains. Migrate it before switching."
     (_, False, False) -> pure K.Empty
+    (True, _, _) | copying -> pure K.Empty
+    (False, _, _) | copying -> (\holds -> if holds then K.Present else K.Empty) <$> snapshotHolds d
     _ -> pure K.Present
   where
     incompatible reason = logLine reason >> exitWith (ExitFailure 78)

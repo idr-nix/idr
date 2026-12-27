@@ -197,16 +197,17 @@ top: {lib, ...}: {
             alpha.succeed("systemctl stop rabbitmq.service")
             beta.succeed("sync")
             beta.crash()
+            # Until its registration expires, a deployment on alpha would wait
+            # for readiness as beside a ready member, and gamma could select it.
+            alpha.wait_until_succeeds(
+                "jq -e 'any(.state.peers[]; .serviceId == \"${brokerId}\" and (.registrationPresent | not))' /run/idr-mesh-agent/peers/rabbitmq.json", timeout=60
+            )
             deploy_waiting(alpha)
             waiting = pid(alpha)
             alpha.succeed("systemctl restart rabbitmq.service", timeout=180)
             assert pid(alpha) != waiting
             assert_waiting(alpha)
             waiting = pid(alpha)
-            # Until its lease expires, gamma could still select beta.
-            alpha.wait_until_succeeds(
-                f"{admin} get {scope}${brokerId}/instances/ --prefix -w json | jq -e '.count == 1'", timeout=60
-            )
             gamma.start()
             gamma.wait_for_unit("multi-user.target", timeout=120)
             system[gamma] = gamma.succeed("readlink -f /run/current-system").strip()
@@ -279,6 +280,15 @@ top: {lib, ...}: {
                 assert pid(machine) != before[machine], machine.name
                 assert cookie(machine) == changed
                 assert running(machine) == nodes, running(machine)
+            # When each member left the state active and entered it again, in microseconds.
+            turns = sorted(
+                [
+                    int(machine.succeed(f"date -d \"$(systemctl show rabbitmq -P {edge}Timestamp --timestamp=us+utc)\" +%s%6N"))
+                    for edge in ("ActiveExit", "ActiveEnter")
+                ]
+                for machine in brokers
+            )
+            assert all(first[1] < second[0] for first, second in zip(turns, turns[1:])), turns
             alpha.succeed(inside("touch /tmp/publisher-stop", "orders"))
             alpha.wait_until_fails("systemctl is-active publisher.service", timeout=30)
             print(alpha.succeed(app("drain", amqp, "orders.jobs", "/tmp/publisher.log")))
