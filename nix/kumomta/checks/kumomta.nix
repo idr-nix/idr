@@ -300,6 +300,7 @@ top: {lib, ...}: {
           alpha.wait_for_unit("idr-etcd-rbac-main.service")
           for unit in ["mx", "provider", "dnsmasq"]:
               alpha.wait_for_unit(f"{unit}.service")
+          beta.succeed("test ! -e /data/mail/data/spool")
           services = ["mail", "billing", "shop"]
           for service in services:
               beta.succeed(f"systemctl start --no-block {service}.service")
@@ -308,6 +309,10 @@ top: {lib, ...}: {
               wait_registered(beta, service)
           for workload in ["billing", "shop"]:
               beta.wait_until_succeeds(inside("swaks -6 --server ${gatewayId}.mesh --port 25 --quit-after EHLO", workload), timeout=90)
+
+          with subtest("disk monitoring finds both spools on the first start"):
+              journal = beta.succeed("journalctl -b -u mail.service -o cat --no-pager")
+              assert "statvfs(/var/lib/kumomta-mail/spool/" not in journal, journal
 
           with subtest("a client's mail goes out signed, over a connection without STARTTLS"):
               ehlo = beta.succeed(inside("swaks -6 --server ${gatewayId}.mesh --port 25 --quit-after EHLO 2>&1", "billing"))

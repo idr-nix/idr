@@ -22,6 +22,16 @@ top: {lib, ...}: {
   flake.modules.service.mailpit = lib.modules.importApply ./mailpit.nix top;
   flake.modules.service.kumomta = lib.modules.importApply ./service-module.nix top;
 
+  idr.reminders.kumomta-spool-directories = {
+    description = ''
+      Check whether kumod creates its spool directories before registering
+      them with the disk monitor. Once it does, remove mkdir from the mail
+      gateway's ExecStartPre and run the kumomta check.
+    '';
+    lastReviewedAt = 1798329600; # 2026-12-27 UTC
+    reviewIntervalSec = 90 * 24 * 60 * 60;
+  };
+
   idr.reminders.kumomta-mime-children = {
     description = ''
       Check whether KumoMTA exposes the immediate children of a MIME part to

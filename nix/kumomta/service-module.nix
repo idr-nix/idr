@@ -696,7 +696,11 @@ in {
         StateDirectoryMode = "0700";
         RuntimeDirectory = [instance];
         SupplementaryGroups = groups;
-        ExecStartPre = "${lib.getExe' pkgs.coreutils "cp"} --force ${config.configData."idr.json".path} ${pinned}";
+        ExecStartPre = [
+          # kumod starts monitoring disk space before opening each spool.
+          "${lib.getExe' pkgs.coreutils "mkdir"} -p \${STATE_DIRECTORY}/spool/data \${STATE_DIRECTORY}/spool/meta"
+          "${lib.getExe' pkgs.coreutils "cp"} --force ${config.configData."idr.json".path} ${pinned}"
+        ];
         # A reload before kumod listens leaves the new epoch to its config
         # monitor, which starts with one.
         ExecReload = [
