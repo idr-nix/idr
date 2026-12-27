@@ -790,6 +790,8 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    (top.idr-lib.blockSecretRotation "Ceph on ${unit} must unlock each OSD with its previous key before changing the LUKS key."
+      (lib.concatMap (osd: [osd.encryption.key osd.encryption.previousKey]) (lib.attrValues cfg.daemons.osd)))
     top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
@@ -1185,7 +1187,7 @@ in {
         ssl.cert = mkOption {
           type = types.nullOr secretType;
           default = null;
-          example = lib.literalExpression ''top.config.idr.certs."tls-storage".cert'';
+          example = lib.literalExpression ''top.config.idr.secrets."tls-storage".certificate.cert'';
           description = "The certificate chain that the dashboard serves with. Without one, set `cluster.config.mgr.\"mgr/dashboard/ssl\" = false`.";
         };
         ssl.certKey = mkOption {

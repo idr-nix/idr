@@ -28,17 +28,21 @@ an [egress](../envoy/README.md#gateways):
 ```nix
 # nix/role/builder/nixos-module.nix
 config = lib.mkIf cfg.enable {
-  system.services.builder = {
+  system.services.builder = {config, ...}: {
     imports = [top.inputs.idr.modules.service.nix-grpc-store];
     idr.mesh.id = "b1b1b1b1b1b1";
+    idr.secrets = {
+      ingress-psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+      egress-psk = {sopsFile = ./egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+    };
     idr.envoy.gateways = {
       public = {
         id = "e1e1e1e1e1e1";
-        psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
+        psk = top.idr-lib.secretSourceOf config.idr.secrets.ingress-psk;
       };
       outbound = {
         id = "e2e2e2e2e2e2";
-        psk = {sopsFile = ./egress-psk.enc.json; key = "psk";};
+        psk = top.idr-lib.secretSourceOf config.idr.secrets.egress-psk;
       };
     };
     idr.nix-grpc-store = {
@@ -137,16 +141,72 @@ the cache's key. Give niks3 an audience of its own.
 
 ### Client certificates
 
-When the store verifies client certificates, assign roles by common name
-or SPIFFE ID. Each enabled rule needs a distinct priority. The first match
-wins, starting with the lowest number.
+For a store that terminates TLS itself, omit `ingress.gateways` and
+use [private certificates](../idr/certs/README.md#certificate-authorities).
+Issue the store and CI runner credentials into separate files. Only the
+issuer needs the CA key.
 
 ```nix
-system.services.builder.idr.nix-grpc-store.accessRules = {
-  ci = {priority = 10; cn = "ci-*"; role = "write";};
-  readers = {priority = 20; cn = "*"; role = "read-only";};
-};
+# In the builder role's flake-module.nix
+top: {config, lib, ...}: let
+  inherit (lib.importJSON ./meta.json) id;
+  issuer = config.idr.secrets."builder-ca-${id}";
+in {
+  idr.secrets = {
+    "builder-ca-${id}" = {
+      sopsFile = ./ca.enc.json;
+      generate.ca.commonName = "Build service";
+    };
+    "builder-${id}" = {
+      sopsFile = ./builder.enc.json;
+      generate.certificate = {
+        inherit issuer;
+        subjectAltNames.dns = ["builder.internal"];
+      };
+    };
+    "runner-${id}" = {
+      sopsFile = ./runner.enc.json;
+      generate.certificate = {
+        inherit issuer;
+        usages = ["client"];
+        commonName = "ci-1";
+      };
+    };
+  };
+}
 ```
+
+Assign roles by common name or SPIFFE ID. Each enabled rule needs a
+distinct priority. The first match wins, starting with the lowest number.
+
+```nix
+# In the builder role's nixos-module.nix
+top: {lib, ...}: let
+  inherit (lib.importJSON ./meta.json) id;
+  s = top.config.idr.secrets;
+in {
+  system.services.builder = {
+    imports = [top.inputs.idr.modules.service.nix-grpc-store];
+    idr.mesh.id = "b1b1b1b1b1b1";
+    idr.nix-grpc-store = {
+      tls = {
+        certFile = s."builder-${id}".certificate.cert;
+        keyFile = s."builder-${id}";
+        clientCaFile = s."builder-ca-${id}".certificate.caBundle;
+      };
+      accessRules = {
+        ci = {priority = 10; cn = "ci-*"; role = "write";};
+        readers = {priority = 20; cn = "*"; role = "read-only";};
+      };
+    };
+  };
+}
+```
+
+Give the CI client the `runner-<id>` key and its `certificate.cert`
+chain. Have it verify `builder.internal` with the same `caBundle`.
+The bundle includes earlier authorities through the expiry of the
+client and server certificates they issued.
 
 Set `accessRules.ci.enable = false;` to give CI clients the reader role
 too. With rules, unmatched callers are refused. An empty set gives every
@@ -168,7 +228,7 @@ config = lib.mkIf cfg.enable {
   idr.network.namespaces.root.links.host.proxies =
     lib.genAttrs ["builder.example.com" "auth.example.com"] (host: {inherit host; port = 443;});
   system.services.host.idr.mesh.peers."e1e1e1e1e1e1" = {
-    psk = {sopsFile = ./ci-psk.enc.json; key = "psk";};
+    psk = {sopsFile = ./ci-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     names = ["builder.example.com" "auth.example.com"];
   };
   idr.oidc-tokens.builder = {
@@ -282,17 +342,21 @@ config = lib.mkIf cfg.enable {
       egress = "outbound";
       files.token.template = "$ACCESS_TOKEN";
     };
+    idr.secrets = {
+      ingress-psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+      egress-psk = {sopsFile = ./egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+    };
     idr.envoy.gateways = {
       # The farm's balancer over the mesh. It reaches the active
       # scheduler and the builder of each build. It serves
       # farm.example.com.
       public = {
         id = "e1e1e1e1e1e1";
-        psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
+        psk = top.idr-lib.secretSourceOf config.idr.secrets.ingress-psk;
       };
       outbound = {
         id = "e2e2e2e2e2e2";
-        psk = {sopsFile = ./egress-psk.enc.json; key = "psk";};
+        psk = top.idr-lib.secretSourceOf config.idr.secrets.egress-psk;
         # Where niks3 sends uploads.
         egress.hosts = ["s3.example.com:443"];
       };
@@ -324,12 +388,13 @@ config = lib.mkIf cfg.enable {
       backend.daemon = "farm-builds";
     };
   };
-  system.services.farm-builds = {
+  system.services.farm-builds = {config, ...}: {
     imports = [top.inputs.idr.modules.service.nix-daemon];
+    idr.secrets.egress-psk = {sopsFile = ./egress-psk.enc.json; key = "builds"; generate.wireguard.psk = true;};
     idr.mesh.id = "f2f2f2f2f2f2";
     idr.envoy.gateways.outbound = {
       id = "e2e2e2e2e2e2";
-      psk = {sopsFile = ./egress-psk.enc.json; key = "builds";};
+      psk = top.idr-lib.secretSourceOf config.idr.secrets.egress-psk;
       egress.forwardProxies.downloads.allowPublic = true;
     };
     idr.nix-daemon = {

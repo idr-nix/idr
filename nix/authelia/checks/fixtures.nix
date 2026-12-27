@@ -31,7 +31,6 @@ pkgs.runCommand "authelia-test-fixtures" {nativeBuildInputs = [pkgs.openssl pkgs
   printf 'synthetic-storage-key-0123456789abcdef' > storage-key
   printf 'synthetic-storage-key-rotated-0123456789' > storage-key-rotated
   printf 'synthetic-session-secret-0123456789abcdefghijklmnopqrstuvwxyz' > session-secret
-  printf 'authelia-ldap-password' > ldap-password
   printf 'synthetic-postgres-password' > postgres-password
   printf 'synthetic-redis-password' > redis-password
   printf 'synthetic-oidc-hmac-0123456789abcdefghijklmnopqrstuvwxyz' > oidc-hmac

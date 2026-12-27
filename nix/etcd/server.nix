@@ -152,6 +152,8 @@ top: {
       issueCertificate
       (tlsState name)
       "${instance.ca.caCert}"
+      (instance.ca.caChain or "")
+      (lib.boolToString (instance.ca.isRoot or false))
       (toString instance.ca.caKey.path)
       (tlsGroup name)
       (toString instance.crossCertificates)
@@ -243,6 +245,10 @@ top: {
     + "${rule.protocol} dport ${toString rule.port} accept")
   rules;
 in {
+  imports = [
+    (top.idr-lib.blockSecretRotation "The etcd Raft network accepts just one WireGuard key and PSK per peer."
+      (lib.optionals raft (lib.attrValues networkSecrets)))
+  ];
   options.system.services = services;
   options.idr.etcd.enable = mkOption {
     type = types.bool;
@@ -264,6 +270,16 @@ in {
         }
       ];
     }
+    (lib.optionalAttrs (options ? idr.secrets-issuer-retention) {
+      # Until the last host switches it can still issue a full-lifetime
+      # leaf. Allow one day for rollout and two for deployment delays.
+      idr.secrets-issuer-retention = lib.optionals cfg.enable (lib.concatMap (member:
+        lib.optional (member.ca ? caChain) {
+          file = member.ca.sopsFile;
+          key = member.ca.name;
+          seconds = (member.certDays + 3) * 86400;
+        }) (lib.attrValues issuing));
+    })
     (lib.mkIf (cfg.enable && hasMembers) {systemd.services = lib.mkMerge (map controllerStartup clustered);})
     (lib.mkIf (cfg.enable && hasMembers) {
       assertions =

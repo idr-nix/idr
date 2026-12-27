@@ -13,6 +13,11 @@ top: {config, ...}: let
   worker = config.system.services.worker;
   adapter = config.system.services.worker-socks.idr.gost;
 in {
+  idr.secrets.egress-psk = {
+    sopsFile = ./egress-psk.enc.json;
+    key = "psk";
+    generate.wireguard.psk = true;
+  };
   system.services = {
     worker = {
       imports = [
@@ -22,7 +27,7 @@ in {
       idr.mesh.id = "bbbbbbbbbbbb";
       idr.envoy.gateways.outbound = {
         id = "cccccccccccc";
-        psk.sopsFile = ./egress-psk.enc.json;
+        psk = top.idr-lib.secretSourceOf config.idr.secrets.egress-psk;
         egress.listeners = [];
         egress.forwardProxy = {
           hostnames = ["stream.example.com"];

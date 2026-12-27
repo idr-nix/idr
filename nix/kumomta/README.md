@@ -26,7 +26,7 @@ top: {config, lib, pkgs, ...}: let
   inherit (lib.importJSON ./meta.json) id;
   roleName = "mail-${id}";
   cfg = config.idr.roles.${roleName};
-  billingId = (lib.importJSON ../billing/meta.json).id;
+  billingId = "aaaaaaaaaaaa";
 in {
   key = toString ./nixos-module.nix;
   options.idr.roles.${roleName} = {
@@ -57,7 +57,7 @@ in {
         spool.flush = true;
         clients.billing = {
           meshId = billingId;
-          psk = {sopsFile = ./billing-psk.enc.json; key = "psk";};
+          psk = {sopsFile = ./billing-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
           senders = ["example.com"];
         };
         dkim.domain."example.com" = {
@@ -107,7 +107,7 @@ top: {config, lib, ...}: let
   inherit (lib.importJSON ./meta.json) id;
   roleName = "billing-${id}";
   cfg = config.idr.roles.${roleName};
-  mail = top.self.nixosConfigurations.mail-1.config.system.services.mail.idr.kumomta.clients.billing;
+  mail = top.self.nixosConfigurations.mail-1.config.system.services.mail;
 in {
   key = toString ./nixos-module.nix;
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the billing application";
@@ -115,9 +115,8 @@ in {
   config = lib.mkIf cfg.enable {
     system.services.billing = {config, ...}: {
       imports = [
-        mail.module
+        mail.idr.kumomta.clients.billing.module
       ];
-      idr.mesh.id = id;
       # ... process.argv of the application
       systemd.service.environment = {
         SMTP_HOST = config.idr.kumomta-client.billing.host;
@@ -150,9 +149,11 @@ idr.kumomta = {
     domains = ["billing.example.com" "*.billing.example.com"];
     port = 2525;
   };
-  listener = {
-    tls_certificate = top.config.idr.certs."tls-${id}".cert;
-    tls_private_key = top.config.idr.certs."tls-${id}".certKey;
+  listener = let
+    key = top.config.idr.secrets."tls-${id}";
+  in {
+    tls_certificate = key.certificate.cert;
+    tls_private_key = key;
   };
 };
 ```
@@ -250,7 +251,7 @@ idr.kumomta = {
 
 ```nix
 # nix/role/billing/nixos-module.nix, in system.services.billing
-idr.mesh.peers.${(lib.importJSON ../mail/meta.json).id}.inbound.http = {proto = "tcp"; port = 8080;};
+idr.mesh.peers.${mail.idr.mesh.id}.inbound.http = {proto = "tcp"; port = 8080;};
 ```
 
 All mail goes to the provider on port 587 with SMTP AUTH, except the mail of
@@ -287,11 +288,12 @@ SMTP settings. This gateway uses two accounts through an
 
 ```nix
 # In the mail role, with the gateway and clients as above
-system.services.mail = {
+system.services.mail = {config, ...}: {
   imports = [top.inputs.idr.modules.service.envoy-gateways];
+  idr.secrets.outbound-psk = {sopsFile = ./outbound-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
   idr.envoy.gateways.outbound = {
     id = envoyId;
-    psk = {sopsFile = ./outbound-psk.enc.json; key = "psk";};
+    psk = top.inputs.idr.lib.secretSourceOf config.idr.secrets.outbound-psk;
     egress.hosts = ["comms.twilio.com:443"];
   };
   idr.network = {
@@ -303,9 +305,14 @@ system.services.mail = {
   };
   idr.kumomta = {
     twilio = {
-      "company.invalid" = {
-        apiKeySid = companyKeySid;
-        apiKeySecret = {sopsFile = ./company.enc.json; key = "secret";};
+      "company.invalid".apiKeySecret = {
+        sopsFile = ./company.enc.json;
+        key = "secret";
+        generate.public = true;
+        generate.script = ''
+          issue-company-key --request-id "$IDR_REQUEST_ID" \
+            --sid-file "$publicOut" --secret-file "$out"
+        '';
       };
       "billing.invalid" = {
         apiKeySid = billingKeySid;
@@ -319,6 +326,15 @@ system.services.mail = {
   };
 };
 ```
+
+For `company.invalid`, `issue-company-key` stands for your own
+[idempotent CI generator](../secrets/README.md#run-a-generator-in-ci).
+Write the SID alone to `$publicOut` and its secret to `$out`. The
+generator must be able to return the same pair after a lost response.
+IDR stores the SID in `secret_pub_unencrypted` and delivers both values
+together. Leave `apiKeySid` unset for this account. For a key supplied
+manually, set `apiKeySid` alongside the secret as shown for
+`billing.invalid`.
 
 Import the gateway's `idr.envoy.gateways.outbound.module` on Envoy. The
 account name is local to the mail gateway. Use distinct names under
@@ -349,8 +365,9 @@ unconfirmed requests, paused accounts and delayed tracking.
 
 Set `queues.tenant.<client>.retry_interval` and `max_age` to suit the
 application. Keep the queue age shorter than the lifetime of a login code.
-To rotate a key, deploy its new SID and secret together and retire the old
-pair once all replicas use the new one. To retire a route, direct new mail
+To rotate the generated pair, run `idr-rotate-keys --generated` in CI.
+Deploy the new SID and secret together. Retire the old pair at Twilio
+once all replicas use the new one. To retire a route, direct new mail
 elsewhere and keep the account configured until its queues drain and any
 pending receipts settle. Adding the first account or removing the last
 restarts kumod.
@@ -374,13 +391,13 @@ top: {config, ...}: {
       spool.flush = true;
       clients.billing = {
         meshId = "aaaaaaaaaaaa";
-        psk = {sopsFile = ./billing-psk.enc.json; key = "psk";};
+        psk = {sopsFile = ./billing-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         senders = ["example.com"];
       };
       capture = {
         mode = "local";
         meshId = "bbbbbbbbbbbb";
-        psk = {sopsFile = ./mailpit.enc.json; key = "psk";};
+        psk = {sopsFile = ./mailpit.enc.json; key = "psk"; generate.wireguard.psk = true;};
         port = 1025;
       };
     };
@@ -407,7 +424,7 @@ keeping its MX or provider configuration.
 system.services.mail.idr.kumomta.capture = {
   mode = "copy";
   meshId = "bbbbbbbbbbbb";
-  psk = {sopsFile = ./mailpit.enc.json; key = "psk";};
+  psk = {sopsFile = ./mailpit.enc.json; key = "psk"; generate.wireguard.psk = true;};
 };
 ```
 
@@ -465,7 +482,7 @@ the inbox's [peer module](../mesh/README.md) and opens
 
 ```nix
 system.services.inbox.idr.mesh.peers."cccccccccccc" = {
-  psk = {sopsFile = ./viewer.enc.json; key = "psk";};
+  psk = {sopsFile = ./viewer.enc.json; key = "psk"; generate.wireguard.psk = true;};
   inbound.mailpit = {proto = "tcp"; port = 8025;};
 };
 ```
@@ -476,11 +493,24 @@ that selects TLS chains by server name. Here the ingress already serves
 hosts. Only the ingress gets HTTP access.
 
 ```nix
-# In the inbox role
-system.services.inbox = {
+# In the inbox role's flake-module.nix
+top: {lib, ...}: {
+  idr.secrets."mailpit-cookie-${(lib.importJSON ./meta.json).id}" = {
+    sopsFile = ./mailpit-oidc.enc.json;
+    key = "cookie";
+    generate.random.bytes = 32;
+    rotate = null;
+  };
+}
+```
+
+```nix
+# In the inbox role's nixos-module.nix
+system.services.inbox = {config, ...}: {
+  idr.secrets.ingress-psk = {sopsFile = ./ingress.enc.json; key = "psk"; generate.wireguard.psk = true;};
   idr.envoy.gateways.public = {
     id = "444444444444";
-    psk = {sopsFile = ./ingress.enc.json; key = "psk";};
+    psk = top.inputs.idr.lib.secretSourceOf config.idr.secrets.ingress-psk;
     ingress.tlsListeners = ["https"];
   };
   idr.mailpit.oidc = {
@@ -489,7 +519,7 @@ system.services.inbox = {
     issuer = "https://auth.example.com";
     clientId = "mailpit";
     clientSecret = {sopsFile = ./mailpit-oidc.enc.json; key = "client";};
-    cookieSecret = {sopsFile = ./mailpit-oidc.enc.json; key = "cookie";};
+    cookieSecret = top.inputs.idr.lib.secretSourceOf top.config.idr.secrets."mailpit-cookie-${(lib.importJSON ./meta.json).id}";
     readGroups = ["staff"];
     writeGroups = ["admins"];
   };
@@ -501,7 +531,8 @@ system.services.ingress.imports = [
 ];
 ```
 
-Give the ingress replicas the same random cookie key and client secret.
+Only the ingress replicas need the cookie key and client secret. Give
+them the same SOPS file.
 Envoy uses the key to protect encrypted session cookies. Rotating the key
 makes users sign in again. Envoy verifies the ID token's signature, issuer,
 audience and expiry before checking its groups.

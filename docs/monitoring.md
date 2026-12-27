@@ -59,7 +59,8 @@ Each guide starts with this setup. A single instance on local storage suits a
 trial.
 
 Each connection between two services has a PSK of its own. Give it once, as a
-secret source that both machines read. This applies to collector and gateway,
+[generated WireGuard PSK](../nix/secrets/README.md#generate-a-sops-value)
+whose source both machines read. This applies to collector and gateway,
 Grafana and query gateway, and ruler and Alertmanager. The build of a backend's
 machine evaluates every machine that runs the collector.
 

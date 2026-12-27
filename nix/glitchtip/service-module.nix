@@ -57,7 +57,17 @@ top: {
     else if lib.isList x
     then lib.concatMap find x
     else [];
-  settingsSecrets = lib.unique (find s ++ c.secretKeyFallbacks);
+  sessionAge = s.SESSION_COOKIE_AGE or 1209600;
+  lifetime =
+    if lib.isInt sessionAge
+    then sessionAge
+    else if lib.isString sessionAge && builtins.match "[0-9]+" sessionAge != null
+    then lib.toIntBase10 sessionAge
+    else 1209600;
+  # An old replica can sign a token until the end of the deployment.
+  managed = top.idr-lib.passwordOverlapFor (c.maxSignedLifetime + 172800) s.SECRET_KEY;
+  fallbacks = lib.tail managed ++ c.secretKeyFallbacks;
+  settingsSecrets = lib.unique (find s ++ fallbacks);
   raw = {
     version = 1;
     organizations = orgs;
@@ -105,7 +115,7 @@ top: {
       GLITCHTIP_DOMAIN = domain;
       DJANGO_SETTINGS_MODULE = "idr_gt.settings";
       IDR_SECRET_ENV = builtins.toJSON (lib.mapAttrs (_: cred "setting" settingsSecrets) (lib.filterAttrs (_: isSecret) s));
-      IDR_FALLBACKS = builtins.toJSON (map (cred "setting" settingsSecrets) c.secretKeyFallbacks);
+      IDR_FALLBACKS = builtins.toJSON (map (cred "setting" settingsSecrets) fallbacks);
       IDR_OIDC = lib.boolToString oidc;
       GLITCHTIP_VERSION = pkg.version;
       GRANIAN_HOST = "::";
@@ -124,7 +134,14 @@ top: {
 in {
   _class = "service";
   key = toString ./service-module.nix;
-  imports = with top.self.modules.service; [preset mesh envoy-gateways telemetry];
+  imports = with top.self.modules.service; [
+    preset
+    mesh
+    envoy-gateways
+    telemetry
+    (top.idr-lib.blockSecretRotation "GlitchTip on ${unit} needs the signing keys of unexpired sessions and tokens. Stage new keys in secretKeyFallbacks."
+      (lib.optional (!top.idr-lib.rotatingPassword s.SECRET_KEY) s.SECRET_KEY ++ c.secretKeyFallbacks))
+  ];
   options.idr.envoy.gateways = mkOption {
     type = attrs (types.submodule {
       options.ingress = mkOption {
@@ -187,6 +204,12 @@ in {
         };
       };
       description = "GlitchTip environment variables, including secret references.";
+    };
+    maxSignedLifetime = mkOption {
+      type = types.ints.unsigned;
+      default = lib.max lifetime 259200;
+      defaultText = "The longer of SESSION_COOKIE_AGE (14 days by default) and 3 days.";
+      description = "Longest lifetime in seconds of sessions and tokens signed with SECRET_KEY. IDR retains the previous generated key for this interval plus two days.";
     };
     secretKeyFallbacks = mkOption {
       type = types.listOf top.idr-lib.types.secret;

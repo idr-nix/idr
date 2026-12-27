@@ -16,20 +16,30 @@ system.services.store = {
     cluster = "main";
     name = "alpha";
     clusterToken = "application-etcd";
-    clients.workers.psk = {sopsFile = ./workers.enc.json; key = "psk";};
+    clients.workers.psk = {
+      sopsFile = ./workers.enc.json;
+      key = "psk";
+      generate.wireguard.psk = true;
+    };
     clientNetwork = {
-      privateKey = {sopsFile = ./alpha.enc.json; key = "private";};
-      publicKey = "<WireGuard public key>";
+      privateKey = {
+        sopsFile = ./alpha.enc.json;
+        key = "private";
+        generate.wireguard = {};
+        rotate = null;
+      };
       addresses = ["192.0.2.11" "2001:db8::11"];
     };
   };
 };
 ```
 
-Make the private key with `wg genkey`, its public key with `wg pubkey` and the
-preshared key of each group with `wg genpsk`. Give each group a file of
-its own. For changing addresses use [LAN discovery or rendezvous](../../connectivity/README.md)
-in place of `addresses`.
+The member advertises its generated `privateKey.publicKey` automatically.
+For manual keys, set `publicKey` to the output of `wg pubkey` and use
+`wg genpsk` for the group PSK.
+Give each group a file of its own. For changing addresses use
+[LAN discovery or rendezvous](../../connectivity/README.md) in place of
+`addresses`.
 
 In the client's role, give the proxy the endpoint of each member.
 
@@ -72,11 +82,12 @@ each project whose access you want to end separately.
 ### Rotate keys
 
 Change a group's preshared key and deploy the member and its clients, in any
-order. Both ends accept the previous key for `previousPskSeconds` after their
-own deployment, a day by default. Deploy all of them within that time. After a
-leak, set it to zero and replace the key in the same deployment. Changing
-the duration alone leaves a running overlap in place. A client can reconnect
-once it has the new key.
+order. Both ends accept the previous key for `previousPskSeconds`. The
+default is two days from promotion for a generated key and one day from
+local installation for a manual key. Finish the deployment within that time. After a leak, use
+`--force` for a generated key. For a manual key, set the overlap to zero and
+replace the key in the same deployment. Changing the duration alone leaves a
+running overlap in place. A client can reconnect once it has the new key.
 
 The member's WireGuard key pair is its pinned identity. Keep it across
 deployments and rotate the group PSKs for routine credential changes. If

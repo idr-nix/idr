@@ -16,7 +16,12 @@ in {
       ipv6Prefix = "fd5a:1c3e:9b27";
       endpoints.alpha = member.clients.beta.endpoint;
       username = "mesh-${config.networking.hostName}";
-      password = {sopsFile = ./mesh-etcd.enc.json; key = "password";};
+      password = {
+        sopsFile = ./mesh-etcd.enc.json;
+        key = "password";
+        generate.password = {};
+        rotate = null;
+      };
     };
   };
 }
@@ -32,7 +37,9 @@ configure `endpoint = "http://main.etcd.internal:1023";` in place of
 Keep each machine's password in a SOPS file of its own: the RBAC machines read
 it and become recipients of the file. List RBAC machines of other projects in
 the password's `recipientMachines`. A password passed as a reference stays
-local, so also set that user's `password` on the RBAC machines.
+local, so also set that user's `password` on the RBAC machines. Set
+`rotate = null` for a generated login password. The etcd user accepts one
+password at a time.
 
 On the RBAC machines, derive the etcd
 [users and roles](../etcd/README.md#users-and-roles):
@@ -74,12 +81,16 @@ by default. Set `idr.preset.enable = false` on the service to opt out.
 ```nix
 system.services."222222222222" = {
   idr.mesh.id = "222222222222";
-  idr.mesh.peers."333333333333".psk =
-    config.idr.secrets."222222222222-333333333333-psk";
+  idr.mesh.peers."333333333333".psk = {
+    sopsFile = ./mesh-psk.enc.json;
+    key = "psk";
+    generate.wireguard.psk = true;
+  };
 };
 ```
 
-To share the PSK, import the module that `222222222222` provides for
+The [generator](../secrets/README.md#generate-a-sops-value) creates one
+PSK for the pair of services. To share it, import the module that `222222222222` provides for
 `333333333333`. The PSK must have a [secret source](../secrets/README.md#secrets-in-module-options)
 that both machines can read.
 
@@ -138,7 +149,7 @@ Resolve domain names to a peer's instances in this workload:
 
 ```nix
 idr.mesh.peers."333333333333" = {
-  psk = {sopsFile = ./mesh-psk.enc.json; key = "psk";};
+  psk = {sopsFile = ./mesh-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
   names = ["vault.example.com" "*.example.com"];
 };
 ```
@@ -354,12 +365,19 @@ addresses peers use to reach the service.
 ```nix
 # svc-a, 333333333333
 idr.mesh.tls = {
-  caSecret = config.idr.secrets.svc-a-ca;
+  caSecret = {
+    sopsFile = ./svc-a-ca.enc.json;
+    key = "passphrase";
+    generate.password = {};
+  };
   certificates.server.names = ["svc-a.internal"];
 };
 ```
 
-Each instance renews its certificates daily. Set `certificates.<name>.days` to
+`generate.password` creates the passphrase that protects the shared
+signing key. The mesh issues and renews each instance's certificates
+daily. For a stable identity issued before deployment, see
+[private authorities](../idr/certs/README.md#certificate-authorities). Set `certificates.<name>.days` to
 the number of days the certificate is valid (default 7, minimum 3). The
 workload reads the certificate and chain from `/run/idr-mesh/tls/<name>.pem`
 and the private key from `/run/idr-mesh/tls/<name>.key`. In the workload
@@ -421,6 +439,8 @@ idr.mesh = {
     password = {
       sopsFile = ./mesh-etcd-other.enc.json;
       key = "password";
+      generate.password = {};
+      rotate = null;
     };
   };
 };
@@ -796,7 +816,7 @@ system.services.orders = {
   idr.mesh = {
     id = "333333333333";
     instanceName.generate = true;
-    peers."333333333333".psk = {sopsFile = ./members.enc.json; key = "psk";};
+    peers."333333333333".psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
     # ... inbound ports for the other instances
   };
   # ... process and other settings

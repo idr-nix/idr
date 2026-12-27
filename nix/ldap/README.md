@@ -24,9 +24,9 @@ in {
       idr.ldap = {
         domain = "example.com";
         clients.authelia = {
-          meshId = (lib.importJSON ../auth/meta.json).id;
-          psk = {sopsFile = ./auth.enc.json; key = "psk";};
-          passwords = [{sopsFile = ./auth.enc.json; key = "bind";}];
+          meshId = "aaaaaaaaaaaa";
+          psk = {sopsFile = ./auth.enc.json; key = "psk"; generate.wireguard.psk = true;};
+          passwords = [{sopsFile = ./auth.enc.json; key = "bind"; generate.password = {};}];
         };
       };
     };
@@ -41,8 +41,9 @@ connection. For clients outside the mesh use an
 [Envoy ingress](../envoy/README.md#gateways) with TLS.
 
 Keep each application's preshared key and bind password in a separate
-[SOPS file](../secrets/README.md). Both the directory machines and the
-application's machines can decrypt that file.
+[SOPS file](../secrets/README.md#generate-a-sops-value). IDR generates
+both once for all replicas. The directory and application machines can
+decrypt that application's file.
 
 ### Users and groups
 
@@ -139,9 +140,14 @@ The application's main unit can read `password.path` and restarts when it
 changes. The reader can read the directory except for password hashes.
 Anonymous binds are disabled.
 
-To rotate a reader's password, append the new secret to `passwords` and
-deploy. Move it to the front and deploy, then remove the old one and deploy.
-Complete each deployment across all machines before starting the next.
+For a rotating `generate.password` or `generate.random` reader secret,
+LDAP handles the [overlap](../../docs/key-rotation.md#generated-secrets).
+Deploy all readers and directory machines together.
+
+For a manually supplied password, append the new secret to `passwords`
+and deploy. Move it to the front and deploy, then remove the old one and
+deploy. Complete each deployment across all machines before starting
+the next.
 
 ### Replicas
 

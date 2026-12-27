@@ -1,3 +1,5 @@
+use idr-sops.nu [patch]
+
 def main [
   --no-disk-key # Skip the disk encryption key for an unencrypted machine template.
   machine_name: string
@@ -7,6 +9,7 @@ def main [
     exit 1
   }
 
+  ulimit --core-size 0
   cd $env.PRJ_ROOT
   let idr_args = if $env.IDR_PATH? != null { ["--override-input" "idr" $env.IDR_PATH] } else { [] }
 
@@ -20,6 +23,7 @@ def main [
   let disk_key_path = $machine_dir | path join "disk-key.enc.json"
   let secrets = if ($secrets_path | path exists) {open $secrets_path} else {{}}
 
+  mut changes = {}
   mkdir ($env.PRJ_DATA_DIR | path join "machine-host-key")
   let ssh_key_path = ($env.PRJ_DATA_DIR | path join $"machine-host-key/($machine_name)")
   if "ssh_host_ed25519_key" not-in $secrets {
@@ -29,62 +33,55 @@ def main [
     chmod 0600 $ssh_key_path $"($ssh_key_path).pub"
 
     let ssh_pub_key = open --raw $"($ssh_key_path).pub" | lines | first
-    if ($secrets_path | path exists) and "sops" in $secrets {
-      sops --in-place --set $"[("ssh_host_ed25519_key_pub_unencrypted" | to json --raw)] ($ssh_pub_key | to json --raw)" $secrets_path
-      sops --in-place --set $"[("ssh_host_ed25519_key_age_pub_unencrypted" | to json --raw)] ($ssh_pub_key | ssh-to-age | to json --raw)" $secrets_path
-    } else {
-      $secrets
-        | merge {
-            "ssh_host_ed25519_key_pub_unencrypted": $ssh_pub_key
-            "ssh_host_ed25519_key_age_pub_unencrypted": ($ssh_pub_key | ssh-to-age)
-          }
-        | save -f $secrets_path
+    let public = {
+      ssh_host_ed25519_key_pub_unencrypted: $ssh_pub_key
+      ssh_host_ed25519_key_age_pub_unencrypted: ($ssh_pub_key | ssh-to-age)
+    }
+    # The first SOPS policy needs the machine's public identity. Publish
+    # that alone before adding any private values with the encrypted editor.
+    if "sops" not-in $secrets {
+      $secrets | merge $public | save -f $secrets_path
       git add $secrets_path
-      # Regenerate .sops.yaml
-      nix --offline -L develop --no-write-lock-file ...$idr_args -c true
       try {
-        sops --encrypt --in-place $secrets_path
-        do --capture-errors { sops --decrypt $secrets_path } | ignore
+        do --capture-errors {
+          nix --offline -L develop --no-write-lock-file ...$idr_args -c true
+          sops --encrypt --in-place $secrets_path
+          sops --decrypt $secrets_path | ignore
+        }
       } catch {|err|
         $secrets | save -f $secrets_path
         error make $err.raw
       }
     }
 
-    let ssh_key = (open --raw $ssh_key_path)
-    sops --in-place --set $"[("ssh_host_ed25519_key" | to json --raw)] ($ssh_key | to json --raw)" $secrets_path
+    $changes = $public | insert ssh_host_ed25519_key (open --raw $ssh_key_path)
   }
 
-  if ("initrd_ssh_host_ed25519_key" not-in $secrets) {
-    let tmp_dir = $nu.temp-dir | path join $"idr-initrd-ssh-(random chars)"
-    let initrd_ssh_key_path = $tmp_dir | path join "ssh_host_ed25519_key"
-
-    try {
-      do --capture-errors {
-        mkdir $tmp_dir
-        chmod 0700 $tmp_dir
-        ssh-keygen -t ed25519 -N "" -C $machine_name -f $initrd_ssh_key_path
-        chmod 0600 $initrd_ssh_key_path $"($initrd_ssh_key_path).pub"
-
-        let initrd_ssh_key = (open --raw $initrd_ssh_key_path)
-        let initrd_ssh_pub_key = open --raw $"($initrd_ssh_key_path).pub" | lines | first
-
-        sops --in-place --set $"[("initrd_ssh_host_ed25519_key_pub_unencrypted" | to json --raw)] ($initrd_ssh_pub_key | to json --raw)" $secrets_path
-        sops --in-place --set $"[("initrd_ssh_host_ed25519_key" | to json --raw)] ($initrd_ssh_key | to json --raw)" $secrets_path
+  if "initrd_ssh_host_ed25519_key" not-in $secrets {
+    let tmp_dir = ^mktemp --directory --tmpdir idr-initrd-ssh.XXXXXXXXXX | str trim
+    let key = $tmp_dir | path join "ssh_host_ed25519_key"
+    let pair = try {
+      do --capture-errors { ssh-keygen -q -t ed25519 -N "" -C $machine_name -f $key }
+      {
+        initrd_ssh_host_ed25519_key: (open --raw $key)
+        initrd_ssh_host_ed25519_key_pub_unencrypted: (open --raw $"($key).pub" | lines | first)
       }
-    } catch {|err|
-      rm -rf $tmp_dir
-      error make $err.raw
+    } finally {
+      ^rm --recursive --force -- $tmp_dir
     }
-
-    rm -rf $tmp_dir
+    $changes = $changes | merge $pair
   }
 
-  if ("root_password" not-in $secrets) {
+  if "root_password" not-in $secrets {
     let root_password = random chars --length 64
-    let root_hashed_password = $root_password | mkpasswd --stdin
-    sops --in-place --set $"[("root_password_hash_unencrypted" | to json --raw)] ($root_hashed_password | to json --raw)" $secrets_path
-    sops --in-place --set $"[("root_password" | to json --raw)] ($root_password | to json --raw)" $secrets_path
+    $changes = $changes | merge {
+      root_password_hash_unencrypted: ($root_password | mkpasswd --stdin)
+      root_password: $root_password
+    }
+  }
+
+  if ($changes | is-not-empty) and not (patch $secrets_path $changes --sort) {
+    error make {msg: $"Cannot initialize ($secrets_path) with this SOPS identity."}
   }
 
   if not $no_disk_key and (not ($disk_key_path | path exists) or "disk_key" not-in (open $disk_key_path)) {

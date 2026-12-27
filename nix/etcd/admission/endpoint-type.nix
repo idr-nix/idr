@@ -8,6 +8,7 @@
   field = type: description: mkOption {inherit type description;};
 in
   types.submodule {
+    imports = [./psk.nix];
     options = {
       cluster = field label "The etcd cluster's name.";
       member = field label "The member's name.";
@@ -41,10 +42,5 @@ in
         description = "UDP port of idr.connectivity on the member's machine.";
       };
       psk = field top.idr-lib.types.secretSource "Source of the group's preshared key.";
-      previousPskSeconds = mkOption {
-        type = types.ints.unsigned;
-        default = 86400;
-        description = "Seconds for which the client can still use the preshared key before a change.";
-      };
     };
   }

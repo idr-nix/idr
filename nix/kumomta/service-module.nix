@@ -56,7 +56,27 @@ top: {
 
   isObject = value: lib.isAttrs value && !(value ? outPath) && !(isSecret value);
   twilio = cfg.twilio != {};
-  datasets = {inherit (cfg) listener spool logs queues shaping dkim listenerDomains twilio;};
+  paired = account: account.apiKeySecret.source.rotationKey.publicId or false;
+  # A Lua session can outlive a deployment. Give it one atomic snapshot
+  # of the matching generated SID and secret at request time.
+  accounts = lib.mapAttrs (provider: account:
+    if paired account
+    then let
+      sid = account.apiKeySecret.publicKey;
+    in {
+      apiKeySid = sid;
+      apiKeySecret = top.idr-lib.secretFrom "svc-${unit}--twilio-${top.idr-lib.shortHash 16 provider}" {
+        secrets.KEY = account.apiKeySecret;
+        template = "${sid}\n$KEY";
+      };
+      paired = true;
+    }
+    else account)
+  cfg.twilio;
+  datasets = {
+    inherit (cfg) listener spool logs queues shaping dkim listenerDomains;
+    twilio = lib.mapAttrs (_: account: account.apiKeySecret) accounts;
+  };
   # A client module declares the gateway as its peer with this.
   peerModule = id: config.idr.mesh.peers.${id}.module;
   secrets =
@@ -106,7 +126,7 @@ top: {
           senders = map lib.toLower client.senders;
         })
         cfg.clients;
-      twilio = mapSettingsSecrets secretPath cfg.twilio;
+      twilio = mapSettingsSecrets secretPath accounts;
       received = lib.listToAttrs (map (entry:
         lib.nameValuePair (lib.toLower entry.domain) {
           domain = lib.toLower entry.domain;
@@ -247,7 +267,14 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   # The client's options too, for the option reference.
-  imports = [top.self.modules.service.preset top.self.modules.service.mesh top.self.modules.service.telemetry clientOptions];
+  imports = [
+    top.self.modules.service.preset
+    top.self.modules.service.mesh
+    top.self.modules.service.telemetry
+    clientOptions
+    (top.idr-lib.blockSecretRotation "KumoMTA on ${unit} needs a matching Twilio SID and secret. Issue them together with generate.public."
+      (lib.concatMap (account: lib.optional (!paired account) account.apiKeySecret) (lib.attrValues cfg.twilio)))
+  ];
 
   options.idr.kumomta = {
     package = mkOption {
@@ -324,7 +351,7 @@ in {
           };
           psk = mkOption {
             type = top.idr-lib.types.secret;
-            description = "WireGuard preshared key of the gateway and the client: a secret source, as `{sopsFile = ...; key = ...;}`, which `module` carries to the client's machine.";
+            description = "WireGuard preshared key shared with the client. Use `generate.wireguard.psk = true` on its secret. The client module carries its source to the client machine.";
           };
           senders = mkOption {
             type = types.listOf types.str;
@@ -448,12 +475,13 @@ in {
       type = types.attrsOf (types.submodule {
         options = {
           apiKeySid = mkOption {
-            type = types.nonEmptyStr;
-            description = "Twilio API key SID for email submission and delivery status queries.";
+            type = types.nullOr types.nonEmptyStr;
+            default = null;
+            description = "Twilio API key SID for email submission and delivery status queries. Leave null to use the public output of apiKeySecret's generator.";
           };
           apiKeySecret = mkOption {
             type = top.idr-lib.types.secret;
-            description = "Runtime file containing the secret of this Twilio API key.";
+            description = "Runtime file containing the secret of this Twilio API key. A script with generate.public also supplies the SID.";
           };
         };
       });
@@ -532,6 +560,14 @@ in {
       {
         assertion = (capture == null && !twilio && (cfg.spool.flush or false) != true) || !deferred (mapSettingsSecrets (secret: toString secret.path) cfg.listener);
         message = "idr.kumomta of service ${unit}: capture, Twilio and spool.flush require deferred_queue and deferred_spool to be off throughout listener, including peer and via blocks.";
+      }
+      {
+        assertion = lib.all (account:
+          if paired account
+          then account.apiKeySid == null && builtins.match "SK[0-9a-fA-F]{32}" account.apiKeySecret.publicKey != null
+          else account.apiKeySid != null)
+        (lib.attrValues cfg.twilio);
+        message = "idr.kumomta.twilio of service ${unit}: provide apiKeySid for a manual secret. With generate.public, leave apiKeySid unset and output the Twilio key SID.";
       }
       {
         assertion = lib.all (name: builtins.match "[a-zA-Z0-9._-]+" name != null && !lib.hasSuffix ".idr-twilio.invalid" name) (lib.attrNames cfg.twilio);

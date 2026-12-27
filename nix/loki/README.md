@@ -22,7 +22,7 @@ buckets in the Ceph storage role, with the URL of its
 # nix/role/storage/nixos-module.nix, in the role's config
 system.services.ceph.idr.ceph.cluster.rgw = {
   endpoint = "http://b2b2b2b2b2b2.mesh";
-  users.loki.keys.AKIAEXAMPLE000000001 = {sopsFile = ./loki-s3.enc.json; key = "secret";};
+  users.loki.keys.AKIAEXAMPLE000000001 = {sopsFile = ./loki-s3.enc.json; key = "secret"; generate.password.length = 40; rotate = null;};
   buckets = {
     loki-logs.owner = "loki";
     loki-rules.owner = "loki";
@@ -38,7 +38,7 @@ system.services.s3 = {config, ...}: {
   # ... the RADOS gateway's imports and client
   idr.mesh.id = "b2b2b2b2b2b2";
   idr.mesh.peers."10c100000001" = {
-    psk = {sopsFile = ./loki-psk.enc.json; key = "psk";};
+    psk = {sopsFile = ./loki-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     inbound.rgw = {proto = "tcp"; inherit (config.idr.ceph-rgw) port;};
   };
 };
@@ -86,7 +86,7 @@ in {
         gateway.id = lokiGatewayId;
         replicas = {
           enable = true;
-          psk = {sopsFile = ./replicas.enc.json; key = "psk";};
+          psk = {sopsFile = ./replicas.enc.json; key = "psk"; generate.wireguard.psk = true;};
         };
         settings = {
           schema_config.configs = [{
@@ -222,11 +222,12 @@ own.
 
 ```nix
 # nix/role/logs/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.loki = {
+system.services.loki = {config, ...}: {
   # ...
+  idr.secrets.alerts-psk = {sopsFile = ./alerting-psk.enc.json; key = "loki"; generate.wireguard.psk = true;};
   idr.loki.alertmanager = {
     id = "a1e100000001";
-    psk = {sopsFile = ./alerting-psk.enc.json; key = "loki";};
+    psk = top.idr-lib.secretSourceOf config.idr.secrets.alerts-psk;
   };
   idr.loki.rules.anonymous.operations.ssh.rules = [{
     alert = "SshUnknownUsers";

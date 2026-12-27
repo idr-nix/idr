@@ -131,9 +131,10 @@
         their mesh address, in `Proxy-Authorization`. They are for a workload
         shared by callers the gateway cannot distinguish by address. The
         callers use the first, under the user name `idr-` and the first 16
-        hexadecimal digits of its SHA-256. To rotate one without a pause,
-        list the new one second, then first, then omit the old one, each
-        in a deployment. The gateway's machine reads them too.
+        hexadecimal digits of its SHA-256. For rotating generated passwords
+        the gateway also accepts the next value and keeps the previous one
+        for two days. To rotate a manual password, list its replacement
+        second, then first, then omit the old one, each in a deployment.
       '';
     };
     envoy = mkOption {
@@ -332,6 +333,12 @@ in {
     # named after its hash, so that any listed password counts.
     usersOf = proxy: "forward-proxy-users-${meshId}-${toString proxy.port}";
     guarded = lib.filter (proxy: proxy.passwords != []) proxies;
+    accepted = proxy:
+      lib.concatLists (lib.imap0 (i: password:
+        if password.rotationKey.password or false
+        then top.idr-lib.passwordOverlap (top.idr-lib.secretFrom "${config.systemd.unitName}-${usersOf proxy}-${toString i}" password)
+        else [password])
+      proxy.passwords);
     # This service's own filter chains name a listener too, without its
     # address.
     listenerNames = map (listener: listener.name or null) (lib.filter (listener: listener ? address) config.idr.envoy.resources.listeners);
@@ -401,12 +408,12 @@ in {
     };
     idr.secrets = lib.listToAttrs (map (proxy:
       lib.nameValuePair (usersOf proxy) {
-        secrets = lib.listToAttrs (lib.imap0 (index: password: lib.nameValuePair "PASSWORD_${toString index}" password) proxy.passwords);
+        secrets = lib.listToAttrs (lib.imap0 (index: password: lib.nameValuePair "PASSWORD_${toString index}" password) (accepted proxy));
         exec = pkgs.writers.writeNu "forward-proxy-users" ''
           $env | transpose name value | where name =~ '^PASSWORD_[0-9]+$' | each {|entry|
             let password = $entry.value | str trim --right --char "\n"
             $"idr-($password | hash sha256 | str substring 0..15):{SHA}($password | ^${lib.getExe' pkgs.coreutils "sha1sum"} | split row " " | first | decode hex | encode base64)"
-          } | str join "\n"
+          } | uniq | str join "\n"
         '';
       })
     guarded);

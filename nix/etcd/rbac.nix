@@ -22,7 +22,12 @@ top: {
   userCredential = name: "user-${top.idr-lib.shortHash 16 name}";
   managed = lib.filterAttrs (_: cluster: cluster.rbac != null) cfg.clusters;
   passwords = rbac: [rbac.rootPassword] ++ lib.mapAttrsToList (_: user: user.password) rbac.users;
+  credentials = lib.concatMap (cluster: passwords cluster.rbac) (lib.attrValues managed);
 in {
+  imports = [
+    (top.idr-lib.blockSecretRotation "etcd accepts only one password per user. Coordinate changes to root and stage a second login for clients."
+      (lib.optionals cfg.enable credentials))
+  ];
   config = lib.mkMerge [
     (lib.mkIf cfg.enable {
       assertions =
@@ -31,7 +36,7 @@ in {
           message = "idr.etcd.clusters.${clusterName}.rbac: without endpoints, the controller needs a host member of ${clusterName} on this machine that serves private HTTP. Set endpoints for a member with HTTPS only or on another machine.";
         })
         managed;
-      idr.secrets-used = lib.concatMap (cluster: passwords cluster.rbac) (lib.attrValues managed);
+      idr.secrets-used = credentials;
       # A changed password is set in the cluster.
       idr.secrets-restarts = lib.concatLists (lib.mapAttrsToList (clusterName: cluster:
         map (password: {
@@ -71,6 +76,9 @@ in {
                 ETCDCTL_WRITE_OUT = "json";
                 ETCDCTL_DIAL_TIMEOUT = "5s";
                 ETCDCTL_COMMAND_TIMEOUT = "10s";
+              }
+              // lib.optionalAttrs (!access.local && rbac.caBundle != null) {
+                ETCDCTL_CACERT = "${rbac.caBundle}";
               }
               // lib.optionalAttrs (verifies rbac) {
                 ETCDCTL_CACERT = "${trustState name}/trust.pem";

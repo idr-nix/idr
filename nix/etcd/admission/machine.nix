@@ -281,6 +281,13 @@ top: {
     lib.nameValuePair "${interface}-${top.idr-lib.shortHash 8 namespace}" {inherit namespace interface fallbackMTU;};
 in {
   key = toString ./machine.nix;
+  imports = [
+    (top.idr-lib.blockSecretRotation "etcd clients pin the member's WireGuard public key. Replace one member identity at a time."
+      (map (server: server.net.privateKey) servers))
+    (top.idr-lib.blockSecretRotation "A generated etcd client PSK needs more than a day of overlap. Increase previousPskSeconds."
+      (lib.concatMap (group: lib.optional (group.previousPskSeconds <= 86400) group.psk)
+        (map (group: group.settings) (lib.attrValues served) ++ lib.attrValues peers)))
+  ];
 
   options.system.services = extended;
 

@@ -2,7 +2,8 @@
 -- that holds the lease. The shared value `rustfs-applied` remembers what the
 -- members created, each with a mark of how it was declared: a pass touches
 -- only what is missing or declared otherwise since, and removes only users
--- and policies of that record. Buckets stay.
+-- and policies of that record or access keys expressly reserved for a
+-- rotating client. Buckets stay.
 module IDR.RustFS.Access
   ( Settings (..),
     Outcome (..),
@@ -11,7 +12,7 @@ module IDR.RustFS.Access
 where
 
 import Control.Concurrent (threadDelay)
-import Control.Monad (foldM, forM, unless)
+import Control.Monad (foldM, forM, forM_, unless, when)
 import Crypto.Hash (Digest, MD5, hash)
 import Crypto.Hash.Algorithms (SHA256)
 import Crypto.MAC.HMAC (HMAC, hmac, hmacGetDigest)
@@ -32,12 +33,13 @@ import Data.Scientific (floatingOrInteger)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
+import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Vector qualified as V
 import IDR.Common.File (handOff, private, readOptionalFile)
 import IDR.Common.Log (logLine)
 import IDR.Common.MeshValue (Proposal (..), Revision, Stored (..))
 import IDR.RustFS.Http
-import System.FilePath ((</>))
+import System.FilePath (takeDirectory, (</>))
 
 data Settings = Settings
   { api :: Api,
@@ -76,15 +78,20 @@ newtype User = User {attached :: [Text]}
 instance FromJSON User where
   parseJSON = withObject "user" $ \o -> User <$> o .:? "policies" .!= []
 
+data Retiring = Retiring {user :: Text, nextUser :: Text, expires :: Integer, credential :: FilePath}
+
+instance FromJSON Retiring where
+  parseJSON = withObject "retiring key" $ \o -> Retiring <$> o .: "user" <*> o .: "nextUser" <*> o .: "expires" <*> o .: "credential"
+
 -- `roots`: the root element of each configuration that S3 takes as XML, by
 -- its subresource.
-data Declared = Declared {buckets :: Map Text Value, policies :: Map Text Value, users :: Map Text Value, roots :: Map Text Text}
+data Declared = Declared {buckets :: Map Text Value, policies :: Map Text Value, users :: Map Text Value, roots :: Map Text Text, retiring :: Map Text Retiring}
 
 instance FromJSON Declared where
   parseJSON = withObject "declared access" $ \o -> do
     version <- o .: "version"
     unless (version == (1 :: Int)) $ fail "declared access of another version"
-    Declared <$> o .:? "buckets" .!= Map.empty <*> o .:? "policies" .!= Map.empty <*> o .:? "users" .!= Map.empty <*> o .: "configurations"
+    Declared <$> o .:? "buckets" .!= Map.empty <*> o .:? "policies" .!= Map.empty <*> o .:? "users" .!= Map.empty <*> o .: "configurations" <*> o .:? "retiring" .!= Map.empty
 
 -- What the members created, each with the mark of its declaration, and the
 -- mark of the whole declaration once the cluster is as it says.
@@ -174,8 +181,11 @@ apply s thorough = do
   secrets <- BS.readFile s.keys
   declared <- either (fail . ((s.file <> ": ") <>)) pure (eitherDecodeStrict' raw) :: IO Declared
   secretOf <- either (fail . ("the users' keys: " <>)) pure (eitherDecodeStrict' secrets) :: IO (Map Text Text)
-  let stored = s.directory </> "values" </> T.unpack s.owner </> "rustfs-applied.json"
-      entire = mark s.rootKey [raw, secrets]
+  now <- floor <$> getPOSIXTime
+  let expired = Map.filter (\r -> r.expires <= now) declared.retiring
+      wantedUsers = Map.difference declared.users expired
+      stored = s.directory </> "values" </> T.unpack s.owner </> "rustfs-applied.json"
+      entire = mark s.rootKey (raw : secrets : map TE.encodeUtf8 (Map.keys expired))
   saved <- readOptionalFile stored
   (revision, applied) <- case saved of
     Nothing -> pure (Nothing :: Maybe Revision, Applied "" Map.empty Map.empty Map.empty)
@@ -199,12 +209,23 @@ apply s thorough = do
               bucketItems <- forM (Map.toList declared.buckets) $ \(name, v) -> do
                 b <- either (fail . (("bucket " <> T.unpack name <> ": ") <>)) pure (parseEither parseJSON v) :: IO Bucket
                 pure (Item name (mark s.rootKey [BL.toStrict (encode v)]) (name `elem` haveBuckets) [] (bucket declared.roots (name `elem` haveBuckets) name b))
-              userItems <- forM (Map.toList declared.users) $ \(name, v) -> do
+              userItems <- forM (Map.toList wantedUsers) $ \(name, v) -> do
                 u <- either (fail . (("user " <> T.unpack name <> ": ") <>)) pure (parseEither parseJSON v) :: IO User
-                let secret = Map.lookup name secretOf
-                pure (Item name (mark s.rootKey [BL.toStrict (encode v), maybe "" TE.encodeUtf8 secret]) (Map.member name users) u.attached (user name u secret))
+                let retiring = Map.lookup name declared.retiring
+                secret <- case retiring of
+                  Nothing -> pure (Map.lookup name secretOf)
+                  Just r -> do
+                    -- previousOf returns the current bytes outside the
+                    -- overlap. Never install them under a second login.
+                    prior <- TE.decodeUtf8 <$> BS.readFile (takeDirectory s.keys </> r.credential)
+                    pure $ if Just prior `elem` [Map.lookup r.user secretOf, Map.lookup r.nextUser secretOf] then Nothing else Just prior
+                pure (Item name (mark s.rootKey [BL.toStrict (encode v), maybe "" TE.encodeUtf8 secret]) (Map.member name users) u.attached (user name u secret retiring))
               let policyItems = [Item name (mark s.rootKey [BL.toStrict (encode document)]) (Map.member name policies) [] (policy name document) | (name, document) <- Map.toList declared.policies]
-                  pending = Applied "" (prepare applied.buckets bucketItems) (prepare applied.policies policyItems) (prepare applied.users userItems)
+                  -- A missing shared inventory must not resurrect a reserved
+                  -- login. RustFS may also omit a live user from its IAM cache.
+                  cleanup = if applied.digest == entire then Map.intersection expired users else expired
+                  owned = Map.union applied.users ("" <$ cleanup)
+                  pending = Applied "" (prepare applied.buckets bucketItems) (prepare applied.policies policyItems) (prepare owned userItems)
                   -- A pass can lose the lease or stop between any two
                   -- requests, even between creating a key and attaching its
                   -- policies. Record the whole change before the first one.
@@ -272,14 +293,19 @@ apply s thorough = do
                 Right b | Right () <- success b -> (>>= success) <$> delete
                 other -> pure (other >>= success)
         other -> pure (other >>= success)
-    user :: Text -> User -> Maybe Text -> IO (Either String ())
-    user name u = \case
-      Nothing -> pure (Left "its secret key is missing")
-      Just secret -> do
-        added <- put "/rustfs/admin/v3/add-user" [("accessKey", TE.encodeUtf8 name)] (BL.toStrict (encode (object ["secretKey" .= secret, "status" .= ("enabled" :: Text)])))
-        case added of
-          Left err -> pure (Left err)
-          Right () -> put "/rustfs/admin/v3/set-user-or-group-policy" [("policyName", TE.encodeUtf8 (T.intercalate "," u.attached)), ("userOrGroup", TE.encodeUtf8 name), ("isGroup", "false")] ""
+    user :: Text -> User -> Maybe Text -> Maybe Retiring -> IO (Either String ())
+    user name u secretKey retiring = do
+      -- Bucket reconciliation can take longer than the remaining overlap.
+      forM_ retiring $ \r -> do
+        now <- floor <$> getPOSIXTime
+        when (r.expires <= now) (fail "the previous access key expired during reconciliation")
+      case secretKey of
+        Nothing -> pure (Left "its secret key is missing")
+        Just secret -> do
+          added <- put "/rustfs/admin/v3/add-user" [("accessKey", TE.encodeUtf8 name)] (BL.toStrict (encode (object ["secretKey" .= secret, "status" .= ("enabled" :: Text)])))
+          case added of
+            Left err -> pure (Left err)
+            Right () -> put "/rustfs/admin/v3/set-user-or-group-policy" [("policyName", TE.encodeUtf8 (T.intercalate "," u.attached)), ("userOrGroup", TE.encodeUtf8 name), ("isGroup", "false")] ""
     bucket :: Map Text Text -> Bool -> Text -> Bucket -> IO (Either String ())
     bucket roots present name b = do
       let path = "/" <> TE.encodeUtf8 name

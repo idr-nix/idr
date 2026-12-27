@@ -22,7 +22,7 @@ top: {config, lib, pkgs, ...}: let
   inherit (lib.importJSON ./meta.json) id;
   roleName = "orders-${id}";
   cfg = config.idr.roles.${roleName};
-  shopId = (lib.importJSON ../shop/meta.json).id;
+  shopId = top.self.nixosConfigurations.shop-1.config.system.services.shop.idr.mesh.id;
 in {
   key = toString ./nixos-module.nix;
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the orders store";
@@ -44,8 +44,8 @@ in {
         };
         clients.shop = {
           meshId = shopId;
-          psk = {sopsFile = ./shop.enc.json; key = "psk";};
-          passwords = [{sopsFile = ./shop.enc.json; key = "password";}];
+          psk = {sopsFile = ./shop.enc.json; key = "psk"; generate.wireguard.psk = true;};
+          passwords = [{sopsFile = ./shop.enc.json; key = "password"; generate.password = {};}];
         };
       };
     };
@@ -152,7 +152,7 @@ Valkey reads the renewed certificate every 60 seconds.
 # nix/role/orders/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
 system.services.orders = {config, ...}: {
   idr.mesh.tls = {
-    caSecret = {sopsFile = ./orders-ca.enc.json; key = "passphrase";};
+    caSecret = {sopsFile = ./orders-ca.enc.json; key = "passphrase"; generate.random = {};};
     certificates.valkey.names = ["${id}.mesh"];
   };
   idr.valkey.settings = {
@@ -168,6 +168,36 @@ The application connects to `tlsPort` and verifies the certificate with its
 trust bundle, `/etc/ssl/certs/ca-certificates.crt`. With Sentinel, the
 Sentinels name the primary at its plaintext port, which the mesh encrypts:
 TLS serves only connections made straight to `tlsPort`.
+
+To issue the server certificate in the checkout, declare the root and
+server in the role's flake module as in [private PKI](../idr/certs/README.md#certificate-authorities).
+Use `subjectAltNames.dns = ["${id}.mesh"];` on the server certificate.
+Replace the mesh TLS settings above with the following.
+
+```nix
+# nix/role/orders/nixos-module.nix
+system.services.orders.idr.valkey.settings = {
+  tls-port = 6380;
+  tls-cert-file = top.config.idr.secrets."server-chain-${id}";
+  tls-key-file = top.config.idr.secrets."server-${id}";
+  tls-auth-clients = "no";
+};
+```
+
+Give the application the public `trustBundleOf` output. Here `ordersId`
+is the orders role's mesh ID. Configure the client library to read the CA
+file from its systemd credentials.
+
+```nix
+# nix/role/shop/nixos-module.nix
+system.services.shop = {config, ...}: let
+  roots = config.idr.secrets.orders-roots;
+in {
+  idr.secrets.orders-roots = top.idr-lib.secretSourceOf top.config.idr.secrets."roots-${ordersId}";
+  idr.secrets-restarts = [roots.restartTarget];
+  systemd.service.serviceConfig.LoadCredential = "orders-ca.pem:${roots.path}";
+};
+```
 
 ### Users and passwords
 
@@ -187,17 +217,21 @@ Passwords never enter the store: write a rule with a password as
 `gateways`, it asks for the role alone. A program that is not on the mesh is
 one of `users`, with its rules and passwords.
 
-To change a password, add the new one after the current one and deploy,
-move it to the front and deploy, then remove the old one and deploy. Each
-step works whatever the order in which machines deploy, and the server
+For rotating `generate.password` or `generate.random` secrets, Valkey
+handles the [overlap](../../docs/key-rotation.md#generated-secrets) for
+users, clients and members. Deploy the servers and clients together.
+
+For a manual change, append the new password and deploy. Move it to the
+front and deploy, then remove the old one and deploy. Each step works
+whatever the order in which machines deploy, and the server
 applies passwords and rules without a restart. Connections keep the login
 that they made: close those of a user with `CLIENT KILL USER <name>`.
 
 ```nix
 # nix/role/orders/nixos-module.nix, in system.services.orders
 idr.valkey.clients.shop.passwords = [
-  {sopsFile = ./shop.enc.json; key = "password";}
-  {sopsFile = ./shop.enc.json; key = "password-next";}
+  {sopsFile = ./manual.enc.json; key = "password";}
+  {sopsFile = ./manual.enc.json; key = "password-next";}
 ];
 ```
 
@@ -214,7 +248,7 @@ ingress passes their TLS through, by its server name, to the primary's
 # nix/role/orders/nixos-module.nix, in system.services.orders
 idr.valkey = let
   # Declared in the role's flake-module.nix.
-  certificate = top.config.idr.certs."valkey-${(lib.importJSON ./meta.json).id}";
+  certificate = top.config.idr.secrets."valkey-${(lib.importJSON ./meta.json).id}".certificate;
 in {
   settings = {
     tls-port = 6380;
@@ -234,8 +268,8 @@ idr.envoy.gateways.public = {
 };
 ```
 
-The server's certificate names `valkey.example.com`, as
-[`idr.certs`](../idr/certs/README.md) issues it, also by step-ca. The ingress
+[Issue the server's certificate](../idr/certs/README.md) for
+`valkey.example.com`, for example through step-ca. The ingress
 imports the gateway's module, as for any application. A person connects
 with the certificate that step-ca gave them:
 
@@ -258,7 +292,6 @@ top: {config, lib, pkgs, ...}: let
   inherit (lib.importJSON ./meta.json) id;
   roleName = "orders-${id}";
   cfg = config.idr.roles.${roleName};
-  shopId = (lib.importJSON ../shop/meta.json).id;
 in {
   key = toString ./nixos-module.nix;
   options.idr.roles.${roleName} = {
@@ -270,13 +303,13 @@ in {
     system.services.orders = {
       # ... imports, mesh ID, data directory, settings and clients as above
       # The members' connections to each other: replication and Sentinels.
-      idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk";};
+      idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.valkey.sentinel = {
         enable = true;
         voters = 3;
         monitor.down-after-milliseconds = 5000;
       };
-      idr.valkey.memberPasswords = [{sopsFile = ./members.enc.json; key = "password";}];
+      idr.valkey.memberPasswords = [{sopsFile = ./members.enc.json; key = "password"; generate.password = {};}];
     };
   };
 }
@@ -362,10 +395,10 @@ primary and one replica. They wait for all six before taking slots.
 system.services.sessions = {
   imports = [top.inputs.idr.modules.service.valkey];
   idr.mesh.id = id;
-  idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk";};
+  idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
   idr.dataDirs.default = {path = "/persist/sessions"; requiredMount = "/persist";};
   idr.valkey = {
-    memberPasswords = [{sopsFile = ./members.enc.json; key = "password";}];
+    memberPasswords = [{sopsFile = ./members.enc.json; key = "password"; generate.password = {};}];
     cluster = {
       enable = true;
       replicasPerShard = 1;
@@ -415,11 +448,11 @@ top: {config, lib, ...}: let
     imports = [top.inputs.idr.modules.service.valkey];
     idr.mesh.id = id;
     # The members' connections to each other: replication and the cluster bus.
-    idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk";};
+    idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
     idr.dataDirs.default = {path = "/p1/sessions-${shard}"; requiredMount = true;};
     idr.valkey = {
       # ... settings and clients as above
-      memberPasswords = [{sopsFile = ./members.enc.json; key = "password";}];
+      memberPasswords = [{sopsFile = ./members.enc.json; key = "password"; generate.password = {};}];
       cluster = {
         enable = true;
         shards = {a = 2; b = 2; c = 2;};

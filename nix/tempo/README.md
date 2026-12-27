@@ -33,7 +33,7 @@ its [RADOS gateway](../ceph/README.md#rados-gateways).
 # nix/role/storage/nixos-module.nix, in the role's config
 system.services.ceph.idr.ceph.cluster.rgw = {
   endpoint = "http://b2b2b2b2b2b2.mesh";
-  users.tempo.keys.AKIAEXAMPLE000000002 = {sopsFile = ./tempo-s3.enc.json; key = "secret";};
+  users.tempo.keys.AKIAEXAMPLE000000002 = {sopsFile = ./tempo-s3.enc.json; key = "secret"; generate.password.length = 40; rotate = null;};
   buckets.tempo-traces.owner = "tempo";
 };
 ```
@@ -47,7 +47,7 @@ system.services.s3 = {config, ...}: {
   # ... the RADOS gateway's imports and client
   idr.mesh.id = "b2b2b2b2b2b2";
   idr.mesh.peers = lib.genAttrs ["7e3900000001" "7e3900000002"] (_: {
-    psk = {sopsFile = ./tempo-psk.enc.json; key = "psk";};
+    psk = {sopsFile = ./tempo-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     inbound.rgw = {proto = "tcp"; inherit (config.idr.ceph-rgw) port;};
   });
 };
@@ -88,7 +88,8 @@ in {
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the trace store role";
 
   config = lib.mkIf cfg.enable {
-    system.services.tempo = {
+    system.services.tempo = {config, ...}: {
+      idr.secrets.kafka-psk = {sopsFile = ./kafka-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       imports =
         [
           top.inputs.idr.modules.service.tempo
@@ -102,11 +103,11 @@ in {
         gateway.id = tempoGatewayId;
         replicas = {
           enable = true;
-          psk = {sopsFile = ./replicas.enc.json; key = "psk";};
+          psk = {sopsFile = ./replicas.enc.json; key = "psk"; generate.wireguard.psk = true;};
           inherit backendId;
           kafka = {
             id = "4b61666b6101";
-            psk = {sopsFile = ./kafka-psk.enc.json; key = "psk";};
+            psk = top.idr-lib.secretSourceOf config.idr.secrets.kafka-psk;
           };
         };
         settings = {
@@ -269,12 +270,13 @@ object store:
 
 ```nix
 # nix/role/traces/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.tempo = {
+system.services.tempo = {config, ...}: {
   # ...
   imports = [top.inputs.idr.modules.service.envoy-gateways];
+  idr.secrets.egress-psk = {sopsFile = ./egress-psk.enc.json; key = "egress"; generate.wireguard.psk = true;};
   idr.envoy.gateways.outbound = {
     id = "c3c3c3c3c3c3";
-    psk = {sopsFile = ./tempo-psk.enc.json; key = "egress";};
+    psk = top.idr-lib.secretSourceOf config.idr.secrets.egress-psk;
     egress.hosts = ["s3.example.com:443"];
   };
   idr.tempo.settings.storage.trace = {

@@ -5,10 +5,10 @@ top: {
 }: let
   cfg = config.idr.etcd;
   rbac = lib.filterAttrs (_: cluster: cluster.rbac != null) cfg.clusters;
-  endpoints =
-    lib.concatMap (client: client.endpoints)
-    ((lib.attrValues (lib.filterAttrs (_: proxy: proxy.enable) cfg.proxy))
-      ++ map (cluster: cluster.rbac) (lib.attrValues rbac));
+  clients =
+    lib.attrValues (lib.filterAttrs (_: proxy: proxy.enable) cfg.proxy)
+    ++ map (cluster: cluster.rbac) (lib.attrValues rbac);
+  endpoints = lib.concatMap (client: client.endpoints) clients;
 in {
   key = toString ./nixos-module.nix;
 
@@ -32,6 +32,10 @@ in {
 
     assertions =
       [
+        {
+          assertion = lib.all (client: client.caCert == null || client.caBundle == null) clients;
+          message = "Set at most one of caCert and caBundle on each etcd proxy or RBAC controller.";
+        }
         {
           # The proxy and member peer listeners use port 1023 so that no other
           # local process can take it over.

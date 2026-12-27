@@ -32,17 +32,23 @@ top: {
     });
     description = "Cluster client endpoints.";
   };
+  caBundle = mkOption {
+    type = types.nullOr types.path;
+    default = null;
+    example = lib.literalExpression ''top.config.idr.secrets."etcd-<id>".certificate.caBundle'';
+    description = "Complete public trust bundle for HTTPS endpoints, including any retained and prepared CAs. Replaced as a whole on deployment. Leave caCert unset.";
+  };
   caCert = mkOption {
     type = types.nullOr types.path;
     default = null;
-    description = "Public CA certificate for cluster endpoints; null uses system trust. When it changes, the certificates before it stay trusted until every endpoint is accepted with the new one.";
+    description = "A single public CA certificate for HTTPS endpoints. When it changes, earlier certificates stay trusted until every endpoint is accepted with the new one. Leave both caCert and caBundle unset for system trust.";
   };
   rbac = mkOption {
     default = null;
     description = "Authoritative users and roles; configure on one host per cluster.";
     type = types.nullOr (types.submodule {
       options = {
-        inherit package caCert;
+        inherit package caCert caBundle;
         endpoints =
           endpoints
           // {
@@ -173,7 +179,7 @@ in {
       description = "Local gRPC proxies, exposed at <name>.etcd.internal:1023.";
       type = types.attrsOf (types.submodule {
         options = {
-          inherit endpoints caCert;
+          inherit endpoints caCert caBundle;
           package =
             package
             // {

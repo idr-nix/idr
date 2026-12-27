@@ -28,6 +28,16 @@ in {
           readOnly = true;
           description = "The client's user.";
         };
+        onChange = mkOption {
+          type = types.enum ["restart" "reload"];
+          default = "restart";
+          description = "Action when the selected RabbitMQ login or password changes. A reloading application reads credentials again.";
+        };
+        credentials = mkOption {
+          type = types.nullOr top.idr-lib.types.secret;
+          readOnly = true;
+          description = "Runtime JSON file with user and password for reload mode, null for restart mode.";
+        };
         password = mkOption {
           type = top.idr-lib.types.secret;
           readOnly = true;

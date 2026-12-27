@@ -59,12 +59,11 @@ top: {
       certificates = mkOption {
         type = top.idr-lib.types.certificates;
         default = {};
-        example = lib.literalExpression ''[top.config.idr.certs."tls-<role id>"]'';
+        example = lib.literalExpression ''[top.config.idr.secrets."tls-<role id>".certificate]'';
         description = ''
-          Certificates for this service's domains, chosen by the role: their
-          declarations in `idr.certs`, or their JSON
-          SOPS files by name. The ingress's machine reads them, and so do the
-          `recipientMachines` of their declarations.
+          The `certificate` attributes of the generated secrets for this
+          service's domains, or their JSON SOPS files by name. The ingress's
+          machine reads them, as do the declared `recipientMachines`.
         '';
       };
       tlsListeners = mkOption {

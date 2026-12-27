@@ -147,6 +147,8 @@ in {
     mesh
     telemetry
     (lib.modules.importApply ./telemetry.nix top)
+    (top.idr-lib.blockSecretRotation "Matrix on ${unit} and its bridges accept only one token per direction. Change the registration together."
+      (lib.concatMap (app: [(app.as_token or null) (app.hs_token or null)]) (lib.attrValues cfg.appservices)))
   ];
 
   options.idr.continuwuity = {

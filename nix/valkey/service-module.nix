@@ -174,9 +174,10 @@ top: {
         rules = ["on" "nopass" "-@all" "+role"];
       };
     };
+  accepted = lib.concatMap top.idr-lib.passwordOverlap;
   numbered = lib.imap0 (key: entry: entry // {key = toString key;}) (
-    lib.concatMap (name: map (secret: {inherit name secret;}) users.${name}.passwords) (lib.attrNames users)
-    ++ lib.optionals replicated (map (secret: {inherit secret;}) cfg.memberPasswords)
+    lib.concatMap (name: map (secret: {inherit name secret;}) (accepted users.${name}.passwords)) (lib.attrNames users)
+    ++ lib.optionals replicated (map (secret: {inherit secret;}) (accepted cfg.memberPasswords))
   );
   keys = name: map (entry: entry.key) (lib.filter (entry: entry.name or null == name) numbered);
   passwords =
@@ -308,6 +309,9 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    (top.idr-lib.blockSecretRotation "Valkey on ${unit} needs overlapping passwords before changing the active login."
+      (lib.filter (s: !top.idr-lib.rotatingPassword s)
+        (lib.concatMap (c: lib.take 1 c.passwords) (lib.attrValues users) ++ lib.optionals replicated (lib.take 1 cfg.memberPasswords))))
     top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.telemetry

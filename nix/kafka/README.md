@@ -14,7 +14,7 @@ top: {config, lib, ...}: {
       idr.mesh.id = "4b61666b6101";
       idr.dataDirs.default.path = "/persist/kafka";
       idr.secrets = {
-        replicas = {sopsFile = ./replicas-psk.enc.json; key = "psk";};
+        replicas = {sopsFile = ./replicas-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       };
       idr.kafka = {
         clusterId = "kQMBc5tiRbisTBRjHmF4FQ";
@@ -104,8 +104,13 @@ ACL bindings. The principal is this service's own by default.
 system.services.orders = {config, ...}: {
   imports = [top.inputs.idr.modules.service.kafka-client];
   idr.mesh.id = "0d0e00000001";
+  idr.secrets.kafka-psk = {
+    sopsFile = ./kafka-psk.enc.json;
+    key = "psk";
+    generate.wireguard.psk = true;
+  };
   idr.kafkaClients."4b61666b6101" = {
-    psk = {sopsFile = ./kafka-psk.enc.json; key = "psk";};
+    psk = top.idr-lib.secretSourceOf config.idr.secrets.kafka-psk;
     topics.orders = {
       partitions = 3;
       config."retention.ms" = 604800000;

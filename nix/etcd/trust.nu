@@ -65,24 +65,7 @@ def "main settle" [state: string, authority: string, unit: string, metrics: stri
   if not ($trust | path exists) or (not ($remembered | path exists) and $metrics == "") {
     return
   }
-  let probes = $endpoints | each {|endpoint|
-    let host = $endpoint | str replace --regex ':[0-9]+$' '' | str trim --char '[' | str trim --char ']'
-    let named = if $host =~ '^[0-9.]+$' or $host =~ ':' { ["-verify_ip" $host] } else { ["-servername" $host "-verify_hostname" $host] }
-    let alone = "" | ^timeout 5 openssl s_client -connect $endpoint ...$named -partial_chain -CAfile $authority -verify_return_error | complete
-    # Asked again with all that is trusted only where the configured
-    # authority alone does not do.
-    let through = if $alone.exit_code == 0 { $alone } else {
-      "" | ^timeout 5 openssl s_client -connect $endpoint ...$named -partial_chain -CAfile $trust -verify_return_error | complete
-    }
-    # The trusted certificate is the deepest; between it and the endpoint's
-    # are the authority and its signatures by earlier ones.
-    let depths = $through.stderr | parse --regex 'depth=(?<depth>[0-9]+)' | get depth | each {|depth| $depth | into int }
-    {
-      alone: ($alone.exit_code == 0)
-      accepted: ($through.exit_code == 0)
-      crosses: (if $through.exit_code == 0 and ($depths | is-not-empty) { [(($depths | math max) - 1) 0] | math max } else { 0 })
-    }
-  }
+  let probes = probe $authority $trust $endpoints
   if ($remembered | path exists) and ($probes | all {|probe| $probe.alone }) {
     # Noted first: a run cut short after this still has the unit restarted.
     if $unit != "" { touch $owed }
@@ -96,24 +79,55 @@ def "main settle" [state: string, authority: string, unit: string, metrics: stri
   }
   if $metrics != "" {
     let count = if ($remembered | path exists) { open --raw $remembered | lines | where {|line| $line =~ 'BEGIN CERTIFICATE' } | length } else { 0 }
-    let fresh = $"($metrics).new"
-    [
-      "# HELP idr_etcd_trust_remembered Replaced certificate authorities that the client still trusts."
-      "# TYPE idr_etcd_trust_remembered gauge"
-      $"idr_etcd_trust_remembered{client=\"($unit)\"} ($count)"
-      "# HELP idr_etcd_trust_cross_certificates Replacements of the certificate authority through which the client accepts its furthest endpoint."
-      "# TYPE idr_etcd_trust_cross_certificates gauge"
-      $"idr_etcd_trust_cross_certificates{client=\"($unit)\"} ($probes | get crosses | append 0 | math max)"
-      "# HELP idr_etcd_trust_refused_endpoints Endpoints that the client does not accept with all that it trusts."
-      "# TYPE idr_etcd_trust_refused_endpoints gauge"
-      $"idr_etcd_trust_refused_endpoints{client=\"($unit)\"} ($probes | where {|probe| not $probe.accepted } | length)"
-      ""
-    ] | str join "\n" | save --force --raw $fresh
-    ^chmod 0644 $fresh
-    ^mv -T $fresh $metrics
+    report $unit $metrics $count $probes
   }
 }
 
+# A configured trust bundle carries all authorized generations. Never
+# recover a removed issuer from a machine's previous deployments.
+def "main observe" [authority: string, unit: string, metrics: string, ...endpoints: string] {
+  report $unit $metrics 0 (probe $authority $authority $endpoints)
+}
+
+def probe [authority: string, trust: string, endpoints: list<string>] {
+  $endpoints | each {|endpoint|
+    let host = $endpoint | str replace --regex ':[0-9]+$' '' | str trim --char '[' | str trim --char ']'
+    let named = if $host =~ '^[0-9.]+$' or $host =~ ':' { ["-verify_ip" $host] } else { ["-servername" $host "-verify_hostname" $host] }
+    let alone = "" | ^timeout 5 openssl s_client -connect $endpoint ...$named -partial_chain -CAfile $authority -verify_return_error | complete
+    # Asked again with all that is trusted only where the configured
+    # authority alone does not do.
+    let through = if $alone.exit_code == 0 or $authority == $trust { $alone } else {
+      "" | ^timeout 5 openssl s_client -connect $endpoint ...$named -partial_chain -CAfile $trust -verify_return_error | complete
+    }
+    # The trusted certificate is the deepest; between it and the endpoint's
+    # are the authority and its signatures by earlier ones.
+    let depths = $through.stderr | parse --regex 'depth=(?<depth>[0-9]+)' | get depth | each {|depth| $depth | into int }
+    {
+      alone: ($alone.exit_code == 0)
+      accepted: ($through.exit_code == 0)
+      crosses: (if $through.exit_code == 0 and ($depths | is-not-empty) { [(($depths | math max) - 1) 0] | math max } else { 0 })
+    }
+  }
+}
+
+def report [unit: string, metrics: string, count: int, probes: list] {
+  let fresh = $"($metrics).new"
+  [
+    "# HELP idr_etcd_trust_remembered Replaced certificate authorities that the client still trusts."
+    "# TYPE idr_etcd_trust_remembered gauge"
+    $"idr_etcd_trust_remembered{client=\"($unit)\"} ($count)"
+    "# HELP idr_etcd_trust_cross_certificates Replacements of the certificate authority through which the client accepts its furthest endpoint."
+    "# TYPE idr_etcd_trust_cross_certificates gauge"
+    $"idr_etcd_trust_cross_certificates{client=\"($unit)\"} ($probes | get crosses | append 0 | math max)"
+    "# HELP idr_etcd_trust_refused_endpoints Endpoints that the client does not accept with all that it trusts."
+    "# TYPE idr_etcd_trust_refused_endpoints gauge"
+    $"idr_etcd_trust_refused_endpoints{client=\"($unit)\"} ($probes | where {|probe| not $probe.accepted } | length)"
+    ""
+  ] | str join "\n" | save --force --raw $fresh
+  ^chmod 0644 $fresh
+  ^mv -T $fresh $metrics
+}
+
 def main [] {
-  error make {msg: "Usage: idr-etcd-trust prepare|settle ..."}
+  error make {msg: "Usage: idr-etcd-trust prepare|settle|observe ..."}
 }

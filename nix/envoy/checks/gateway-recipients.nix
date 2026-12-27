@@ -47,11 +47,14 @@
             key = "psk";
           };
           ingress.certificates = [
-            {
-              name = "tls-app";
+            (top.idr-lib.secretFrom "tls-app" {
               sopsFile = role + "/certs.enc.json";
+              generate.acme = {
+                domains = ["app.example.test"];
+                email = "operator@example.test";
+              };
               recipientMachines = recipients.recipientMachines or [];
-            }
+            }).certificate
           ];
         };
         idr.envoy.gateways.external = {
@@ -100,10 +103,12 @@
         ];
         systems = [];
         # A certificate that no machine of the project uses.
-        idr.certs.tls-issued = {
+        idr.secrets.tls-issued = {
           sopsFile = role + "/issued.enc.json";
-          domains = ["issued.example.test"];
-          email = "operator@example.test";
+          generate.acme = {
+            domains = ["issued.example.test"];
+            email = "operator@example.test";
+          };
           recipientMachines = [gateway];
         };
         flake.rules = config.idr.sops.creation_rules;

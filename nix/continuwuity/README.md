@@ -26,9 +26,10 @@ in {
     port = 8008;
   };
   idr.mesh.peers.${edgeId}.inbound.http = {proto = "tcp"; inherit port;};
+  idr.secrets.edge-psk = {sopsFile = ./edge-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
   idr.envoy.gateways.edge = {
     id = edgeId;
-    psk.sopsFile = ./edge-psk.enc.json;
+    psk = top.inputs.idr.lib.secretSourceOf config.idr.secrets.edge-psk;
     ingress.envoy = {
       meshClusters.${cluster} = {peer = matrixId; inherit port;};
       resources.routes = [{
@@ -222,14 +223,14 @@ and exclusive namespaces.
 ```nix
 system.services.matrix = {
   idr.mesh.peers.${telegramId} = {
-    psk.sopsFile = ./telegram-psk.enc.json;
+    psk = {sopsFile = ./telegram-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     inbound.http = {proto = "tcp"; port = 8008;};
   };
   idr.continuwuity.appservices.telegram = {
     url = "http://${telegramId}.mesh:29317";
     sender_localpart = "telegrambot";
-    as_token = {sopsFile = ./telegram.enc.json; key = "as_token";};
-    hs_token = {sopsFile = ./telegram.enc.json; key = "hs_token";};
+    as_token = {sopsFile = ./telegram.enc.json; key = "as_token"; generate.random.bytes = 32; rotate = null;};
+    hs_token = {sopsFile = ./telegram.enc.json; key = "hs_token"; generate.random.bytes = 32; rotate = null;};
     namespaces.users = [{exclusive = true; regex = "^@telegram_.*:example[.]com$";}];
   };
 };
@@ -254,8 +255,9 @@ registration discards its queued deliveries.
 ### Calls
 
 For legacy one-to-one calls, use an [internet TURN relay](../coturn/README.md)
-and share its REST secret. Allow clients' credentials to expire before
-retiring the [old secret](../coturn/README.md#rotate-a-rest-secret).
+and share its REST secret. Set the gateway's
+[`database.maxCredentialLifetime`](../coturn/README.md#rotate-a-rest-secret)
+to at least `turn_ttl` so clients' credentials remain valid through rotation.
 
 ```nix
 system.services.matrix = {config, ...}: let
@@ -276,7 +278,7 @@ Continuwuity checks membership and issues tokens.
 Use a dedicated [LiveKit](../livekit/README.md) deployment, since automatic
 room creation and webhook signing apply to the whole cluster. Set up
 [public signaling and media](../livekit/README.md#signaling-and-media)
-for `calls.example.com`. Generate one random API secret of at least 32 bytes.
+for `calls.example.com`. IDR generates one shared API secret from 32 random bytes.
 
 ```nix
 # In the LiveKit role
@@ -286,8 +288,8 @@ system.services.media = {config, ...}: {
   idr.livekit = {
     clients.matrix = {
       meshId = matrixId;
-      psk.sopsFile = ./matrix-psk.enc.json;
-      apiSecret = {sopsFile = ./matrix.enc.json; key = "api-secret";};
+      psk = {sopsFile = ./matrix-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+      apiSecret = {sopsFile = ./matrix.enc.json; key = "api-secret"; generate.random.bytes = 32;};
     };
     settings = {
       room.auto_create = false;
@@ -301,7 +303,7 @@ system.services.media = {config, ...}: {
   };
   idr.secrets.events = {
     previousOf = config.idr.livekit.clients.matrix.apiSecret;
-    retainFor = 86400;
+    retainFor = 172800;
   };
 };
 ```
@@ -315,7 +317,7 @@ in {
   imports = [media.idr.livekit.clients.matrix.module];
   idr.mesh.peers.${media.idr.mesh.id}.inbound.events = {proto = "tcp"; port = 8008;};
   idr.secrets.events = top.inputs.idr.lib.secretSourceOf media.idr.livekit.clients.matrix.apiSecret;
-  idr.secrets.previous = {previousOf = config.idr.secrets.events; retainFor = 259200;};
+  idr.secrets.previous = {previousOf = config.idr.secrets.events; retainFor = 432000;};
   idr.continuwuity.settings.global.matrix_rtc.livekit = {
     url = "wss://calls.example.com";
     api_url = client.url;
@@ -332,10 +334,10 @@ participants who leave a room. Remote users publish through their own SFU
 by default. Set `allow_remote_publishing = true` in `matrix_rtc.livekit`
 to let them publish here.
 
-[Rotate the API secret](../livekit/README.md#key-rotation) once in SOPS
+[Rotate the API secret](../livekit/README.md#key-rotation) with `idr-rotate-keys --generated`
 and deploy every candidate and server within 24 hours, in either order.
-Here LiveKit signs webhooks with the retained value for one day and
-Continuwuity accepts both values for three days. Size the first interval
+Here LiveKit signs webhooks with the retained value for two days and
+Continuwuity accepts both values for five days. Size the first interval
 to cover deployment skew and the second to also cover that interval,
 LiveKit drains and pending deliveries. Keep the same machines through
 rotation and wait for all old keys to retire before rotating again.

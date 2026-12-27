@@ -24,7 +24,7 @@ top: {config, lib, pkgs, ...}: let
   inherit (lib.importJSON ./meta.json) id;
   roleName = "orders-db-${id}";
   cfg = config.idr.roles.${roleName};
-  shopId = (lib.importJSON ../shop/meta.json).id;
+  shopId = top.self.nixosConfigurations.shop-1.config.system.services.shop.idr.mesh.id;
 in {
   key = toString ./nixos-module.nix;
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the orders database";
@@ -36,7 +36,7 @@ in {
     system.services.orders-db = {
       imports = [top.inputs.idr.modules.service.yugabytedb];
       idr.mesh.id = id;
-      idr.mesh.peers.${id}.psk = {sopsFile = ./cluster-psk.enc.json; key = "psk";};
+      idr.mesh.peers.${id}.psk = {sopsFile = ./cluster-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.dataDirs.default = {
         path = "/p1/orders-db";
         requiredMount = true;
@@ -47,7 +47,7 @@ in {
         replicaCatchUpSeconds = 120;
         clients.shop = {
           meshId = shopId;
-          psk = {sopsFile = ./shop-psk.enc.json; key = "psk";};
+          psk = {sopsFile = ./shop-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         };
         backup.schedule = "daily";
       };
@@ -61,7 +61,7 @@ in {
 idr.roles."orders-db-<id>".enable = true;
 ```
 
-Generate each PSK with `wg genpsk` and keep it in a SOPS file of its own.
+Keep each [generated PSK](../secrets/README.md#generate-a-sops-value) in a SOPS file of its own.
 Deploy the same machine configuration on three VMs, each with its own
 empty disk and network address. Each VM generates its own mesh name. The
 nodes wait for three members, agree on the masters and start the cluster.
@@ -168,8 +168,8 @@ default of no authentication, so such a client has every right there.
 ```nix
 # nix/role/orders-db/nixos-module.nix, in system.services.orders-db
 idr.yugabytedb.clients.events = {
-  meshId = (lib.importJSON ../events/meta.json).id;
-  psk = {sopsFile = ./events-psk.enc.json; key = "psk";};
+  meshId = top.self.nixosConfigurations.events-1.config.system.services.events.idr.mesh.id;
+  psk = {sopsFile = ./events-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
   ycql = true;
 };
 ```
@@ -186,7 +186,7 @@ the cluster's service:
 # nix/role/orders-db/nixos-module.nix, in system.services.orders-db
 idr.yugabytedb = {
   ysql.roles.report = {
-    password = {sopsFile = ./report.enc.json; key = "password";};
+    password = {sopsFile = ./report.enc.json; key = "password"; generate.password = {}; rotate = null;};
     options."CONNECTION LIMIT" = 5;
   };
   ysql.databases.shop = {
@@ -242,7 +242,7 @@ idr.envoy.gateways.public = {
   id = "b2b2b2b2b2b2";
   psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
   # The role declares ysql.example.com's certificate in its flake-module.nix.
-  ingress.certificates = [top.config.idr.certs."ysql-${(lib.importJSON ./meta.json).id}"];
+  ingress.certificates = [top.config.idr.secrets."ysql-${(lib.importJSON ./meta.json).id}".certificate];
 };
 # The provider's keys, behind the same ingress.
 idr.mesh.peers."b2b2b2b2b2b2".names = ["auth.example.com"];

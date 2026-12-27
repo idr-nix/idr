@@ -105,17 +105,21 @@ The deployment role imports the worker module and binds the two names to
 mesh peers. The worker continues to run its own application process.
 
 ```nix
-system.services.worker = {
+system.services.worker = {config, ...}: {
   imports = [top.self.modules.service.worker];
   idr.mesh.id = "aaaaaaaaaaaa";
+  idr.secrets = {
+    public-psk = {sopsFile = ./public-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+    partner-psk = {sopsFile = ./partner-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  };
   idr.envoy.gateways = {
     public = {
       id = "bbbbbbbbbbbb";
-      psk = {sopsFile = ./public-psk.enc.json; key = "psk";};
+      psk = top.idr-lib.secretSourceOf config.idr.secrets.public-psk;
     };
     partner = {
       id = "cccccccccccc";
-      psk = {sopsFile = ./partner-psk.enc.json; key = "psk";};
+      psk = top.idr-lib.secretSourceOf config.idr.secrets.partner-psk;
     };
   };
 };
@@ -141,7 +145,7 @@ The following options are relative to `idr.envoy.gateways.<name>`.
 | Option | Purpose |
 |---|---|
 | `id`, `psk` | The gateway's mesh ID and the source of the pre-shared key that it shares with the workload. |
-| `ingress.certificates` | Certificates the ingress presents for the application's domains. Pass declarations from `idr.certs` or map certificate names to the JSON SOPS files written by [`idr-update-certs`](../idr/certs/README.md). |
+| `ingress.certificates` | Certificates the ingress presents for the application's domains. Pass the `certificate` attributes of [generated secrets](../idr/certs/README.md) or map certificate names to their JSON SOPS files. |
 | `ingress.tlsListeners` | Listeners that present those certificates. Defaults to `["https" "http3"]`. |
 | `ingress.routes` | Route table for the application. Defaults to `"https"`. Use this name when adding virtual hosts in `ingress.envoy`. |
 | `ingress.chain` | A filter chain of the application's own on the TCP listeners of `ingress.tlsListeners`, for connection settings such as HTTP/2 windows. It copies the chain that its `serverNames` select, with `connectionManager` merged in. |
@@ -213,10 +217,11 @@ in {
         top.self.modules.service.webhook-worker
         top.inputs.idr.modules.service.envoy-gateways
       ];
+      idr.secrets.egress-psk = {sopsFile = ./webhook-egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.mesh.id = "bbbbbbbbbbbb";
       idr.envoy.gateways.outbound = {
         id = "cccccccccccc";
-        psk.sopsFile = ./webhook-egress-psk.enc.json;
+        psk = top.idr-lib.secretSourceOf config.idr.secrets.egress-psk;
         egress.listeners = [];
         egress.forwardProxies = {
           public.allowPublic = true;
@@ -265,7 +270,7 @@ in {
       ];
       idr.mesh.id = "cccccccccccc";
       idr.forwardProxy.enable = true;
-      idr.secrets.egress-ca = {sopsFile = ./egress-ca.enc.json; key = "passphrase";};
+      idr.secrets.egress-ca = {sopsFile = ./egress-ca.enc.json; key = "passphrase"; generate.password = {};};
       idr.envoy.caSecret = config.idr.secrets.egress-ca;
     };
   };
@@ -360,15 +365,25 @@ in {
     idr.mesh.id = "dddddddddddd";
     idr.envoy.gateways.outbound = {
       id = "cccccccccccc";
-      psk = {sopsFile = ./host-psk.enc.json; key = "psk";};
+      psk = top.idr-lib.secretSourceOf config.idr.secrets.host-psk;
       egress.listeners = [];
       egress.forwardProxy = {
         hostnames = ["auth.example.com"];
         tls = false;
         exposeTo = ["root"];
-        passwords = [{sopsFile = ./proxy.enc.json; key = "password";}];
+        passwords = [(top.idr-lib.secretSourceOf config.idr.secrets.proxy-password)];
       };
     };
+  };
+  idr.secrets.host-psk = {
+    sopsFile = ./host-psk.enc.json;
+    key = "psk";
+    generate.wireguard.psk = true;
+  };
+  idr.secrets.proxy-password = {
+    sopsFile = ./proxy.enc.json;
+    key = "password";
+    generate.password = {};
   };
   idr.oidc-tokens.ci.proxy = grant.exposed.root.environment;
 }
@@ -381,8 +396,14 @@ excludes [transparent proxy names](../network/README.md#proxy-individual-sockets
 from the forward proxy. With TLS inspection, clients also need to trust
 the gateway CA.
 
-Clients use the first password. To rotate it, deploy with the new password
-second, deploy with it first, then remove the old password.
+Clients use the first password. With `generate.password` or
+`generate.random` the gateway also accepts the next value and retains
+the previous one for two days. Deploy the initial set before the first
+[rotation](../../docs/key-rotation.md#generated-secrets). For a gateway
+in a different project, declare `nextOf` in the owning project too.
+For manual
+passwords, deploy with the new one second, deploy with it first, then
+remove the old one.
 
 #### Add an API key at the egress
 
@@ -561,18 +582,19 @@ in {
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the monitoring role";
 
   config = lib.mkIf cfg.enable {
-    system.services.public-status = {
+    system.services.public-status = {config, ...}: {
       imports = [top.inputs.ops-services.modules.service.uptime-monitor];
       idr.mesh.id = "a1a1a1a1a1a1";
       uptime-monitor = {
         dashboardDomain = "status.example.com";
         checkHosts = ["api.example.com" "auth.example.com"];
       };
+      idr.secrets.ingress-psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.envoy.gateways.public = {
         id = "b2b2b2b2b2b2";
-        psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
+        psk = top.idr-lib.secretSourceOf config.idr.secrets.ingress-psk;
         # The monitoring role declares this certificate in its flake-module.nix.
-        ingress.certificates = [top.config.idr.certs."tls-${(lib.importJSON ./meta.json).id}"];
+        ingress.certificates = [top.config.idr.secrets."tls-${(lib.importJSON ./meta.json).id}".certificate];
       };
     };
   };
@@ -606,7 +628,9 @@ project. The ingress role imports the module generated by `public-status`
 from `monitor-1`'s NixOS configuration. It terminates TLS and publishes port
 443 over both TCP and UDP, with HTTP/3 on UDP. The ingress also supplies a
 `*.example.com` certificate for applications on matching subdomains that do
-not supply their own certificate.
+not supply their own certificate. Declare `wildcard-<id>` in the ingress
+role's `flake-module.nix` with [`generate.acme`](../idr/certs/README.md)
+and a DNS challenge for `*.example.com`.
 
 When a visitor opens `status.example.com`, the listener selects the status
 page's certificate during the TLS handshake, then uses the shared `https`
@@ -688,7 +712,8 @@ in {
         https = {proto = "tcp"; port = 443; sources = top.idr-lib.allNetworks;};
         http3 = {proto = "udp"; port = 443; sources = top.idr-lib.allNetworks;};
       };
-      idr.secrets.wildcard-tls = {sopsFile = ./tls.enc.json; key = "wildcard_pem";};
+      idr.secrets.wildcard-tls.combinedPemOf =
+        top.config.idr.secrets."wildcard-${(lib.importJSON ./meta.json).id}";
 
       idr.envoy.resources = {
         # Each with a filter chain for each certificate, named after it.
@@ -1000,11 +1025,12 @@ in {
   # ... generated role declarations
 
   config = lib.mkIf cfg.enable {
-    system.services.public-status = {
+    system.services.public-status = {config, ...}: {
       # ... imports, mesh ID, uptime-monitor settings and ingress
+      idr.secrets.egress-psk = {sopsFile = ./egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.envoy.gateways.outbound = {
         id = "c3c3c3c3c3c3";
-        psk = {sopsFile = ./egress-psk.enc.json; key = "psk";};
+        psk = top.idr-lib.secretSourceOf config.idr.secrets.egress-psk;
       };
     };
   };
@@ -1035,7 +1061,7 @@ in {
         dns.upstream = "physical";
         links.physical.routes = top.idr-lib.uplinkRoutes {https = {proto = "tcp"; port = 443;};};
       };
-      idr.secrets.egress-ca = {sopsFile = ./egress-ca.enc.json; key = "passphrase";};
+      idr.secrets.egress-ca = {sopsFile = ./egress-ca.enc.json; key = "passphrase"; generate.password = {};};
       idr.envoy = {
         # Use the same long, randomly generated, single-line passphrase on every egress instance.
         caSecret = config.idr.secrets.egress-ca;
@@ -1105,7 +1131,7 @@ in {
     system.services.proxy = {
       imports = [top.inputs.idr.modules.service.envoy];
       # ... mesh ID, listeners and a route to the cluster orders
-      idr.mesh.peers."d4d4d4d4d4d4".psk = {sopsFile = ./orders-psk.enc.json; key = "psk";};
+      idr.mesh.peers."d4d4d4d4d4d4".psk = {sopsFile = ./orders-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.envoy.meshClusters.orders = {
         peer = "d4d4d4d4d4d4";
         port = 8080;
@@ -1160,7 +1186,7 @@ system.services.proxy = {config, ...}: let
   };
 in {
   # ... mesh ID, listeners and the cluster orders, as above
-  idr.secrets.proxy-ca = {sopsFile = ./proxy-ca.enc.json; key = "passphrase";};
+  idr.secrets.proxy-ca = {sopsFile = ./proxy-ca.enc.json; key = "passphrase"; generate.password = {};};
   idr.mesh.tls.caSecret = config.idr.secrets.proxy-ca;
   # The peer's authority, read again when it changes.
   idr.mesh.peers."d4d4d4d4d4d4" = {trust = ["ca"]; shared = ["ca"];};

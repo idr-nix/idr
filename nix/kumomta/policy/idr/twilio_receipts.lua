@@ -36,14 +36,14 @@ local function retry_time(value)
   return kumo.time.parse_rfc2822(value).unix_timestamp
 end
 
-function mod.pause(provider, account, status, after)
+function mod.pause(provider, sid, status, after)
   local auth = status == 401
   local valid, resume = pcall(retry_time, after)
   if not valid then resume = os.time() + (auth and 60 or 1) end
   sql([[INSERT INTO pauses VALUES (?,?,?,?) ON CONFLICT(provider) DO UPDATE
     SET sid=excluded.sid, status=excluded.status, resume=excluded.resume
     WHERE pauses.resume < excluded.resume OR pauses.sid <> excluded.sid]],
-    provider, account.apiKeySid, status, resume)
+    provider, sid, status, resume)
   return kumo.time.from_unix_timestamp(resume).rfc3339
 end
 

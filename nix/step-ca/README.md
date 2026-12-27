@@ -8,42 +8,71 @@ services their certificates by ACME, in place of Let's Encrypt.
 
 ### An authority
 
-Make the root and an intermediate once, on a machine of your own, and keep the
-root's key offline:
-
-```console
-$ step certificate create "Example Root" root.crt root.key --profile root-ca
-$ step certificate create "Example Intermediate" intermediate.crt intermediate.key \
-    --profile intermediate-ca --ca root.crt --ca-key root.key
-```
-
-The intermediate's key and its password go in the role's SOPS file; both
-certificates go in the role's folder.
+Give step-ca a [generated intermediate](../idr/certs/README.md#certificate-authorities).
+Keep the signing root in a separate file for the issuing operators. Pin
+that root with `rotate = null` for clients that bootstrap once by
+fingerprint. Keep the root pinned when step-ca signs directly with it. The intermediate
+rotates with `idr-update-certs`.
 
 ```nix
-# nix/role/ca/nixos-module.nix
-config = lib.mkIf cfg.enable {
-  system.services.ca = {
-    imports = [top.inputs.idr.modules.service.step-ca];
-    idr.mesh.id = "5c5c5c5c5c5c";
-    idr.dataDirs.default.path = "/persist/ca";
-    idr.step-ca = {
-      rootCertificate = ./root.crt;
-      certificate = ./intermediate.crt;
-      key = {sopsFile = ./ca.enc.json; key = "intermediate_key";};
-      password = {sopsFile = ./ca.enc.json; key = "intermediate_password";};
-      settings = {
-        dnsNames = ["ca.example.com"];
-        authority.provisioners = [{
-          type = "ACME";
-          name = "acme";
-          claims = {defaultTLSCertDuration = "2160h"; maxTLSCertDuration = "2160h";};
-        }];
+# nix/role/ca/flake-module.nix
+top: {config, lib, ...}: let
+  inherit (lib.importJSON ./meta.json) id;
+in {
+  flake.modules.nixos.role-ca = lib.modules.importApply ./nixos-module.nix top;
+  idr.secrets = {
+    "root-${id}" = {
+      sopsFile = ./root.enc.json;
+      generate.ca.commonName = "Example Root";
+      rotate = null;
+    };
+    "signer-${id}" = {
+      sopsFile = ./intermediate.enc.json;
+      generate.ca = {
+        commonName = "Example Intermediate";
+        issuer = config.idr.secrets."root-${id}";
       };
     };
   };
-};
+}
 ```
+
+```nix
+# nix/role/ca/nixos-module.nix
+top: {config, lib, ...}: let
+  inherit (lib.importJSON ./meta.json) id;
+  cfg = config.idr.roles."ca-${id}";
+  s = top.config.idr.secrets;
+in {
+  # ... role options
+  config = lib.mkIf cfg.enable {
+    system.services.ca = {config, ...}: {
+      imports = [top.inputs.idr.modules.service.step-ca];
+      idr.mesh.id = "5c5c5c5c5c5c";
+      idr.dataDirs.default.path = "/persist/ca";
+      idr.step-ca = {
+        rootCertificate = s."root-${id}".certificate.caCert;
+        key = s."signer-${id}";
+        settings = {
+          dnsNames = ["ca.example.com"];
+          authority.provisioners = [{
+            type = "ACME";
+            name = "acme";
+            claims = {defaultTLSCertDuration = "2160h"; maxTLSCertDuration = "2160h";};
+          }];
+        };
+      };
+    };
+  };
+}
+```
+
+Omit `certificate` to use the chain issued with the signing key. For an
+externally issued intermediate, give its PEM file as `certificate` and
+supply the matching `key` and, if encrypted, `password` as secrets. Change
+all three together. Before replacing a root, distribute the new trust to
+all clients and retain the old root through the last certificate step-ca
+issued under it.
 
 `settings` is step-ca's `ca.json`; a secret can stand for any value in it.
 The module sets the certificates, the key and the address, port 9000 on the
@@ -57,7 +86,7 @@ successful query before starting. A deployment that changes
 key's password or `db`, including its secrets, with a restart.
 
 Peers reach the authority at `ca.example.com` with
-`idr.mesh.peers.<id>.names`, and trust `root.crt`, as its clients check
+`idr.mesh.peers.<id>.names`, and trust `s."root-${id}".certificate.caBundle`, as its clients check
 step-ca's own certificate against it.
 
 ### People's certificates
@@ -106,7 +135,7 @@ A person trusts the root once, then logs in in the browser for each
 certificate:
 
 ```console
-$ step ca bootstrap --ca-url https://ca.example.com --fingerprint <SHA-256 of root.crt>
+$ step ca bootstrap --ca-url https://ca.example.com --fingerprint <SHA-256 of the root certificate>
 $ step ca certificate alice@example.com alice.crt alice.key --provisioner people
 ```
 
@@ -132,9 +161,10 @@ through on its `https` listener:
 
 ```nix
 # nix/role/ca/nixos-module.nix, in system.services.ca
+idr.secrets.ingress-psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
 idr.envoy.gateways.public = {
   id = "b2b2b2b2b2b2";
-  psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
+  psk = top.idr-lib.secretSourceOf config.idr.secrets.ingress-psk;
 };
 idr.step-ca.gateways = ["public"];
 ```

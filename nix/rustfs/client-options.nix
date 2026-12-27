@@ -38,10 +38,15 @@ in {
           readOnly = true;
           description = "The secret with the access key's secret key, which the service's main unit reads.";
         };
+        onChange = mkOption {
+          type = types.enum ["restart" "reload"];
+          default = "restart";
+          description = "Restart the client for a changed login or reload it if it rereads AWS_SHARED_CREDENTIALS_FILE.";
+        };
         environment = mkOption {
           type = types.attrsOf types.str;
           readOnly = true;
-          description = "`AWS_ENDPOINT_URL`, `AWS_REGION` and `AWS_ACCESS_KEY_ID`, as AWS's SDKs and command line read them. The secret key is not among them.";
+          description = "`AWS_ENDPOINT_URL`, `AWS_REGION` and either `AWS_ACCESS_KEY_ID` for restart or `AWS_SHARED_CREDENTIALS_FILE` for reload. The secret key stays in a file.";
         };
       };
     });

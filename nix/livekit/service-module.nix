@@ -136,6 +136,8 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    (top.idr-lib.blockSecretRotation "LiveKit on ${unit} needs a second key ID before replacing an explicit signing secret. Use clients for managed rotation."
+      (lib.attrValues (settings.keys or {})))
     top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.envoy-gateways

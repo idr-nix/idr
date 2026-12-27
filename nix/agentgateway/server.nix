@@ -302,6 +302,8 @@ in {
   _class = "service";
   key = toString ./server.nix;
   imports = [
+    (top.idr-lib.blockSecretRotation "Agentgateway on ${unit} needs the same key on all replicas to read session cookies."
+      ([cfg.oidcCookieSecret] ++ map (entry: entry.secret) (lib.filter (entry: entry.path == session) found)))
     top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.coraza
@@ -388,7 +390,7 @@ in {
           description = ''
             Secret with the key that protects the session cookies of
             `oidc` policies, 64 hexadecimal characters as
-            `openssl rand -hex 32` prints. agentgateway takes it from its
+            `generate.random = {bytes = 32; encoding = "hex";};` produces. agentgateway takes it from its
             environment as `OIDC_COOKIE_SECRET`, and needs it for any `oidc`
             policy. A changed key starts a new process.
           '';

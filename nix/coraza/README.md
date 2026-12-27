@@ -49,13 +49,17 @@ credentials, with a bypass on its named `internal-status` route.
 # nix/role/api-worker/nixos-module.nix
 top: {config, ...}: {
   config.system.services = {
-    api-worker = {
+    api-worker = {config, ...}: {
+      idr.secrets = {
+        ingress-psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+        egress-psk = {sopsFile = ./egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+      };
       imports = [top.inputs.idr.modules.service.envoy-gateways];
       idr.mesh.id = "aaaaaaaaaaaa";
       # ... application process
       idr.envoy.gateways.public = {
         id = "bbbbbbbbbbbb";
-        psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
+        psk = top.idr-lib.secretSourceOf config.idr.secrets.ingress-psk;
         # ... certificates and Envoy routes named "events" and "health"
         ingress.coraza = {};
         ingress.corazaRoutes = {
@@ -68,7 +72,7 @@ top: {config, ...}: {
       };
       idr.envoy.gateways.outbound = {
         id = "cccccccccccc";
-        psk = {sopsFile = ./egress-psk.enc.json; key = "psk";};
+        psk = top.idr-lib.secretSourceOf config.idr.secrets.egress-psk;
         # ... domains and envoy listener and route configuration
         egress.coraza = {
           mode = "block";
@@ -169,13 +173,14 @@ applications' modules on the same machine.
 # nix/role/llm/nixos-module.nix
 top: {config, ...}: {
   config.system.services = {
-    chat = {
+    chat = {config, ...}: {
       imports = [top.inputs.idr.modules.service.agentgateway];
+      idr.secrets.gateway-psk = {sopsFile = ./chat-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.mesh.id = "dddddddddddd";
       # ... application process
       idr.agentgateway = {
         id = "eeeeeeeeeeee";
-        psk = {sopsFile = ./chat-psk.enc.json; key = "psk";};
+        psk = top.idr-lib.secretSourceOf config.idr.secrets.gateway-psk;
         # ... names and other client settings
         coraza = {mode = "block";};
         corazaRoutes.health = null;
@@ -186,13 +191,14 @@ top: {config, ...}: {
         };
       };
     };
-    reporting = {
+    reporting = {config, ...}: {
       imports = [top.inputs.idr.modules.service.agentgateway];
+      idr.secrets.gateway-psk = {sopsFile = ./reporting-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.mesh.id = "ffffffffffff";
       # ... application process
       idr.agentgateway = {
         id = "eeeeeeeeeeee";
-        psk = {sopsFile = ./reporting-psk.enc.json; key = "psk";};
+        psk = top.idr-lib.secretSourceOf config.idr.secrets.gateway-psk;
         # ... names and other client settings
       };
     };

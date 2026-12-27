@@ -52,6 +52,8 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    (top.idr-lib.blockSecretRotation "etcd membership on ${unit} needs overlapping logins during a password change."
+      (lib.optional (cfg.mode == "mesh" && cfg.initialMembers != null) cfg.membership.password))
     top.self.modules.service.preset
     top.self.modules.service.mesh
     (lib.modules.importApply ./admission/service.nix top)

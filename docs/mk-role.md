@@ -38,7 +38,10 @@ Update the team input:
 nix flake update team
 ```
 
-Then enter the development shell again and create the secrets file:
+Then enter the development shell again. For
+[generated secrets](../nix/secrets/README.md#generate-a-sops-value),
+the shell initializes missing local values. To supply a credential
+yourself, edit the encrypted file.
 
 ```sh
 sops nix/role/some-role/secrets.enc.json

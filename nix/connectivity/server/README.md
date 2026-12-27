@@ -28,16 +28,16 @@ in {
       imports = [top.inputs.idr.modules.service.connectivity-server];
       idr.connectivity = {
         domain = "connectivity.example.com";
-        certificate = top.config.idr.certs."tls-${id}";
+        certificate = top.config.idr.secrets."tls-${id}".certificate;
         public.sources = top.idr-lib.allNetworks;
         clients = {
           beta = {
-            natsPassword = {sopsFile = ./beta.enc.json; key = "nats";};
-            turnPassword = {sopsFile = ./beta.enc.json; key = "turn";};
+            natsPassword = {sopsFile = ./beta.enc.json; key = "nats"; generate.password = {};};
+            turnPassword = {sopsFile = ./beta.enc.json; key = "turn"; generate.password = {};};
           };
           alpha = {
-            natsPassword = {sopsFile = ./alpha.enc.json; key = "nats";};
-            turnPassword = {sopsFile = ./alpha.enc.json; key = "turn";};
+            natsPassword = {sopsFile = ./alpha.enc.json; key = "nats"; generate.password = {};};
+            turnPassword = {sopsFile = ./alpha.enc.json; key = "turn"; generate.password = {};};
           };
         };
       };
@@ -55,8 +55,9 @@ publishes the following ports to `public.sources`.
 | `port` | 3478, UDP | STUN and TURN |
 | `tlsPort` | 5349, UDP and TCP | STUN and TURN with DTLS and TLS |
 
-If clients verify the certificate with an authority of your own, set `caFile`
-to its public certificate.
+For a [private issuer](../../idr/certs/README.md#certificate-authorities),
+set `caFile` to `top.config.idr.secrets."root-${id}".certificate.caBundle`.
+Clients receive the public trust bundle through the endpoint.
 
 ### Groups
 
@@ -66,9 +67,9 @@ and WireGuard keys still decide who can connect.
 
 Both passwords are optional. Without `turnPassword`, a group can still use STUN,
 but gets no relays. Without `natsPassword`, it has no access to NATS. If no group
-has one, the server runs coturn alone and publishes no NATS port. Generate
-passwords as a single line that does not end with a semicolon, for example with
-`openssl rand -hex 32`.
+has one, the server runs coturn alone and publishes no NATS port. The development
+shell initializes the generated passwords. Manual passwords must fit on
+one line and cannot end with a semicolon.
 
 Each machine takes the endpoint of its group from the server's configuration.
 It becomes a recipient of the group's SOPS file.
@@ -92,11 +93,13 @@ lets them find each other before either knows a working address.
 
 ### Rotate a password
 
-Change the password in the SOPS file and deploy the server and the group's
-machines, in any order. NATS and TURN rotate independently.
+Run [`idr-rotate-keys --generated`](../../../docs/key-rotation.md#generated-secrets)
+and deploy the server and the group's machines in any order. NATS and TURN rotate independently.
 
 The server gives the new password to the user that does not have the old one.
-Sessions with the old password go on for `retainFor` seconds, one day by default,
+Sessions with the old password go on for `retainFor` seconds, by default
+two days from promotion for generated credentials and one day from
+installation otherwise,
 and clients can still connect with it. After that, only the new password works,
 and NATS ends the sessions that still use the old one. Deploy all of the group's
 machines within that time, and wait for it to pass before the next rotation.

@@ -145,7 +145,17 @@ top: {
 in {
   _class = "service";
   key = toString ./service-module.nix;
-  imports = with top.self.modules.service; [mesh telemetry envoy-gateways (lib.modules.importApply ./gateways.nix top)];
+  imports = with top.self.modules.service; [
+    mesh
+    telemetry
+    envoy-gateways
+    (lib.modules.importApply ./gateways.nix top)
+    (top.idr-lib.blockSecretRotation "Forgejo on ${unit} reads local account passwords only when creating users."
+      (map (user: user.password) (lib.attrValues cfg.users)))
+    (top.idr-lib.blockSecretRotation "Forgejo on ${unit} needs security.SECRET_KEY to decrypt existing data." [
+      (settings.security.SECRET_KEY or null)
+    ])
+  ];
   options.idr.forgejo =
     resources.options
     // {

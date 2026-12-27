@@ -11,6 +11,21 @@ def main [] {
 
   cd $env.PRJ_ROOT
 
+  # A prepared value shares its owner's schedule. Certificates keep
+  # their own issue and key dates.
+  let related = if "IDR_GENERATORS_FILE" in $env {
+    open --raw $env.IDR_GENERATORS_FILE | from json | group-by file | update cells {|rules|
+      $rules | each {|r|
+        let suffixes = if $r.generate.ca? != null { [_ca_key _next_ca_key] } else if $r.generate.certificate? != null {
+          [_cert _cert_key _cert_pem _leaf]
+        } else if $r.generate.acme? != null {
+          [_cert _cert_key _cert_pem]
+        } else { [_next _previous] }
+        $suffixes | each {|suffix| $r.key + $suffix }
+      } | flatten
+    }
+  } else { {} }
+
   let pending_files_path = $env.PRJ_DATA_DIR | path join "pending-rotation-files.json"
   let pending_files = if ($pending_files_path | path exists) {open $pending_files_path} else {[]}
   let changed_files_path = $env.PRJ_DATA_DIR | path join "last-changed-files.json"
@@ -29,7 +44,7 @@ def main [] {
       if ("sops" in $raw_secrets) {
         let columns = $raw_secrets | columns | where $it != "sops"
         let need_rotation_metadata = {|col|
-          not ($col | str ends-with "@_unencrypted") and ($"($col)@_unencrypted" not-in $raw_secrets)
+          not ($col | str ends-with "_unencrypted") and $col not-in ($related | get -o $file | default []) and ($"($col)@_unencrypted" not-in $raw_secrets)
         }
 
         if ($columns | any $need_rotation_metadata) or ($columns != ($columns | sort)) {

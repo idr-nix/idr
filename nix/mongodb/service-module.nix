@@ -34,20 +34,38 @@ top: {
       security.authorization = "enabled";
     });
   };
+  # MongoDB accepts at most two member keys and retries with the second.
+  # [current, next] and its successor have one key in common in both directions.
+  managedKeys = lib.length cfg.memberKeys == 1 && top.idr-lib.rotatingPassword (lib.head cfg.memberKeys);
   keys = top.idr-lib.secretSettings {
     inherit pkgs;
     name = "${unit}-keys";
-    settings = cfg.memberKeys;
+    settings =
+      if managedKeys
+      then lib.take 2 (top.idr-lib.passwordOverlap (lib.head cfg.memberKeys))
+      else cfg.memberKeys;
   };
+  rotating = c: c.rotation != null;
+  login = c: top.idr-lib.rotatingLogin c.rotation c.password;
   users =
     cfg.users
-    // lib.concatMapAttrs (_: c:
-      lib.mapAttrs (_: password: {
-        inherit password;
-        inherit (c) roles;
-      })
+    // lib.concatMapAttrs (_: c: let
+      active = login c;
+    in
+      lib.mapAttrs (name: password:
+        {
+          inherit password;
+          inherit (c) roles;
+        }
+        // lib.optionalAttrs (rotating c && name == active.previousUser) {
+          inherit (active) expires generation nextUser;
+          currentUser = active.user;
+        })
       c.passwords)
     cfg.clients;
+  # Expiring a previousOf file must not republish the local declaration.
+  # Its public generation and deadline fence the previous login on every host.
+  previousPaths = map (c: (login c).previous.path) (lib.filter rotating (lib.attrValues cfg.clients));
   plan = top.idr-lib.secretSettings {
     inherit pkgs;
     name = "${unit}-apply";
@@ -121,6 +139,11 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    (top.idr-lib.blockSecretRotation "MongoDB on ${unit} needs overlapping member keys and the preceding administrator password during rotation."
+      ([cfg.adminPassword] ++ lib.optionals (!managedKeys) cfg.memberKeys))
+    (top.idr-lib.blockSecretRotation "MongoDB on ${unit} needs overlapping logins. Enable client rotation or coordinate the password change."
+      (lib.mapAttrsToList (_: user: user.password) cfg.users
+        ++ lib.concatMap (c: lib.optionals (!rotating c) (lib.attrValues c.passwords)) (lib.attrValues cfg.clients)))
     top.self.modules.service.preset
     top.self.modules.service.mesh
     (lib.modules.importApply ./gateways.nix top)
@@ -144,7 +167,7 @@ in {
     memberSettings = option (types.attrsOf (types.attrsOf json)) {} "Replica set member configuration by persistent mesh name, applied on admission. MongoDB assigns the numeric ID and IDR supplies the host.";
     previousAdminPassword = option (types.nullOr secret) null "Previous provisioning password during administrator credential rotation.";
     replicaConfig = option (types.attrsOf json) {} "Additional replica set initiation options, including settings.";
-    memberKeys = option (types.listOf secret) [] "Internal authentication keys in send order, shared by every component.";
+    memberKeys = option (types.listOf secret) [] "Internal authentication keys in send order, shared by every component. For a single rotating generated key, IDR also supplies its prepared successor.";
     adminPassword = mkOption {
       type = secret;
       description = "Initial password for the local provisioning account idr in admin.";
@@ -179,7 +202,17 @@ in {
           description = "Password of the default login.";
         };
         otherPasswords = option (types.attrsOf secret) {} "Additional logins with the same roles for overlapping rotation.";
-        activeUser = option types.str name "Login supplied to the application.";
+        rotation = top.idr-lib.loginRotationOption;
+        activeUser = mkOption {
+          type = types.str;
+          default =
+            if rotating config
+            then (login config).user
+            else name;
+          defaultText = lib.literalMD "The active login of `rotation`, or the client name.";
+          readOnly = rotating config;
+          description = "Login supplied to the application. With rotation, IDR selects it at promotion.";
+        };
         passwords = mkOption {
           type = types.attrsOf secret;
           internal = true;
@@ -193,7 +226,10 @@ in {
         };
       };
       config = {
-        passwords = {${name} = config.password;} // config.otherPasswords;
+        passwords =
+          if rotating config
+          then (login config).passwords
+          else {${name} = config.password;} // config.otherPasswords;
         module = lib.modules.importApply ./client.nix {
           inherit top name id replicaSet port tls;
           client = config;
@@ -232,6 +268,10 @@ in {
       {
         assertion = !router || (!replicated && cfg.memberKeys != []);
         message = "MongoDB routers require memberKeys and no replication.replSetName.";
+      }
+      {
+        assertion = lib.all (c: !rotating c || c.otherPasswords == {}) (lib.attrValues cfg.clients);
+        message = "MongoDB client rotation manages all three logins. Omit otherPasswords.";
       }
       {
         assertion = lib.all (name: !(cfg.clients.${name}.otherPasswords ? ${name})) (lib.attrNames cfg.clients);
@@ -279,7 +319,7 @@ in {
       declarations.mongodb = {
         file = plan.placeholders;
         lease = lib.mkIf router "mongodb-apply";
-        secrets = plan.secrets;
+        secrets = lib.filter (s: !lib.elem s.path previousPaths) plan.secrets;
       };
       peers = lib.mkMerge ([
           (lib.mkIf replicated {

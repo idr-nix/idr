@@ -18,6 +18,7 @@ system.services.etcd-app-client = {
   idr.etcd.proxy.endpoints."aaaaaaaaaaaa".psk = {
     sopsFile = ./etcd-client.enc.json;
     key = "psk";
+    generate.wireguard.psk = true;
   };
   idr.network.links = let
     grpc = { proto = "tcp"; port = 2379; };
@@ -91,6 +92,8 @@ idr.mesh.etcd.main = {
   password = {
     sopsFile = ./mesh-etcd.enc.json;
     key = "password";
+    generate.password = {};
+    rotate = null;
   };
 };
 ```

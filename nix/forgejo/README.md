@@ -8,13 +8,14 @@ that serves both public names.
 
 ```nix
 # In the role
-system.services.forge = {
+system.services.forge = {config, ...}: {
   imports = [top.inputs.idr.modules.service.forgejo];
   idr.mesh.id = id;
   idr.mesh.peers.${ingressId}.names = ["auth.example.com"];
+  idr.secrets.ingress-psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
   idr.envoy.gateways.public = {
     id = ingressId;
-    psk = {sopsFile = ./forge.enc.json; key = "ingress";};
+    psk = top.inputs.idr.lib.secretSourceOf config.idr.secrets.ingress-psk;
   };
   idr.forgejo = {
     ingress.gateways = ["public"];
@@ -97,7 +98,7 @@ Forgejo keeps omitted sources and their login mappings in its database.
 system.services.forge.idr.forgejo = {
   users.build = {
     settings = {email = "build@example.com"; admin = false;};
-    password = {sopsFile = ./forge.enc.json; key = "build";};
+    password = {sopsFile = ./forge.enc.json; key = "build"; generate.password.length = 64; rotate = null;};
     repositories.tools = {
       create.auto_init = true;
       settings.private = true;
@@ -107,7 +108,9 @@ system.services.forge.idr.forgejo = {
 };
 ```
 
-Local passwords initialize new accounts. Change them thereafter in Forgejo.
+Local passwords initialize new accounts. Keep `rotate = null` on the
+[generated password](../secrets/README.md#generate-a-sops-value) and change
+the account password thereafter in Forgejo.
 To manage an existing local account, verify its identity in Forgejo and
 replace `password` with its numeric ID, for example `existingId = 42;`.
 Give a human account its immutable `subject` instead of a password to
@@ -200,10 +203,11 @@ on an Envoy gateway and import each gateway's module there. Keep uplink
 routes on the gateway.
 
 ```nix
-system.services.forge = {
+system.services.forge = {config, ...}: {
+  idr.secrets.outbound-psk = {sopsFile = ./outbound-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
   idr.envoy.gateways.outbound = {
     id = outboundId;
-    psk = {sopsFile = ./forge.enc.json; key = "outbound";};
+    psk = top.inputs.idr.lib.secretSourceOf config.idr.secrets.outbound-psk;
     egress = {
       listeners = [];
       forwardProxy.hostnames = ["codeberg.org"];
@@ -225,7 +229,7 @@ name, account numbers, IDs, image, application settings and secrets.
 # In the role, alongside the settings above
 users.groups.forge.gid = 15102;
 users.users.forge = {isSystemUser = true; uid = 15102; group = "forge";};
-system.services.forge = {
+system.services.forge = {config, ...}: {
   imports = [db.idr.postgresql.clients.forge.module];
   idr.postgresql-client.forge.replicas.enable = true;
   idr.forgejo = {

@@ -161,12 +161,58 @@ top: {
     else if lib.isList value
     then lib.concatMap found value
     else [];
+  # Merge manual definitions as before. Rotation owns all three user
+  # identities, so an additional raw definition cannot change just one.
+  fixed = lib.filterAttrs (_: client: client.rotation == null) cfg.clients;
+  rotating = lib.filterAttrs (_: client: client.rotation != null) cfg.clients;
+  rotation = client: top.idr-lib.rotatingLogin client.rotation client.password;
+  rotations = lib.mapAttrs (_: client: let
+    login = rotation client;
+  in {inherit (login) generation user nextUser previousUser expires;})
+  rotating;
+  rotationDeclaration = pkgs.writeText "rabbitmq-logins.json" (builtins.toJSON {
+    version = 1;
+    inherit rotations;
+  });
+  manualPasswords = name: client: client.otherPasswords // {${name} = client.password;};
+  logins = clients:
+    lib.concatLists (lib.mapAttrsToList (name: client:
+      lib.mapAttrsToList (user: password: {
+        name = user;
+        inherit password client;
+      })
+      (
+        if client.rotation == null
+        then manualPasswords name client
+        else (rotation client).passwords
+      ))
+    clients);
+  usersOf = map ({
+    name,
+    password,
+    client,
+  }:
+    removeAttrs client ["_module" "meshId" "psk" "permissions" "module" "activeUser" "otherPasswords" "rotation"] // {inherit name password;});
+  permissionsOf = lib.concatMap ({
+    name,
+    client,
+    ...
+  }:
+    lib.mapAttrsToList (vhost: permission: {
+      user = name;
+      inherit vhost;
+      inherit (permission) configure write read;
+    })
+    client.permissions);
+  rollingLogins = logins rotating;
+  reserved = map (login: login.name) rollingLogins;
   definitions =
     cfg.definitions
-    // lib.optionalAttrs (cfg.definitions ? users) {
-      # Upstream refuses a user without tags.
-      users = map (user: {tags = [];} // user) cfg.definitions.users;
-    };
+    // {
+      users = map (user: {tags = [];} // user) ((cfg.definitions.users or []) ++ usersOf rollingLogins);
+      permissions = (cfg.definitions.permissions or []) ++ permissionsOf rollingLogins;
+    }
+    // lib.optionalAttrs (rotating != {}) {"_idr_login_rotation" = rotations;};
   definitionSecrets = lib.unique (found definitions);
   # A secret's input to the generator, by its file.
   inputOf = secret: "S_${builtins.substring 0 16 (builtins.hashString "sha256" (toString secret.path))}";
@@ -186,14 +232,6 @@ top: {
   server = "${cfg.package}/sbin/rabbitmq-server";
   declared = config.idr.secrets.definitions;
   cookies = config.idr.secrets.cookies;
-  passwords = name: client: client.otherPasswords // {${name} = client.password;};
-  logins = lib.concatLists (lib.mapAttrsToList (name: client:
-    lib.mapAttrsToList (user: password: {
-      name = user;
-      inherit password client;
-    })
-    (passwords name client))
-  cfg.clients);
   # The Prometheus plugin takes either an ip:port listener or separate
   # tcp.ip and tcp.port settings. Its TLS listener can run alongside it.
   prometheus = let
@@ -247,6 +285,10 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    (top.idr-lib.blockSecretRotation "RabbitMQ on ${unit} must retain its previous Erlang cookie until all members have changed."
+      (lib.optional (clustered && ((cfg.previousCookie.source.previousOf.path or null) != cfg.cookie.path || (cfg.previousCookie.source.retainFor or 0) <= 86400)) cfg.cookie))
+    (top.idr-lib.blockSecretRotation "RabbitMQ on ${unit} needs client rotation to replace generated passwords. Clients using a manual login can still need its preceding value."
+      (map (login: login.password) (logins fixed)))
     top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
@@ -317,11 +359,20 @@ in {
             type = secretType;
             description = "WireGuard preshared key between the broker and the client's service.";
           };
+          rotation = top.idr-lib.loginRotationOption;
           activeUser = mkOption {
-            type = types.nonEmptyStr;
-            default = name;
-            defaultText = lib.literalMD "the client's name";
-            description = "Login used by the application, either the client's name or a login from `otherPasswords`.";
+            type = types.nullOr types.nonEmptyStr;
+            default = null;
+            apply = selected:
+              if client.rotation == null
+              then
+                if selected == null
+                then name
+                else selected
+              else if selected != null
+              then throw "RabbitMQ client ${name}: omit activeUser when rotation selects the login."
+              else (rotation client).user;
+            description = "Login used by the application. Null selects the client's name or the current generated login. Set a login from `otherPasswords` for manual rotation.";
           };
           otherPasswords = mkOption {
             type = types.attrsOf secretType;
@@ -374,7 +425,11 @@ in {
           client = {
             inherit (client) psk meshId;
             user = client.activeUser;
-            password = (passwords name client).${client.activeUser} or (throw "RabbitMQ client ${name} has no password for ${client.activeUser}.");
+            rotating = client.rotation != null;
+            password =
+              if client.rotation != null
+              then client.password
+              else (manualPasswords name client).${client.activeUser} or (throw "RabbitMQ client ${name} has no password for ${client.activeUser}.");
           };
           broker = {
             inherit (mesh) id;
@@ -476,14 +531,25 @@ in {
         message = "RabbitMQ global parameter idr-declared is reserved for definition ownership.";
       }
       {
-        assertion = lib.all (name: let client = cfg.clients.${name}; in (passwords name client) ? ${client.activeUser}) (lib.attrNames cfg.clients);
+        assertion = lib.all (name: let client = cfg.clients.${name}; in (manualPasswords name client) ? ${client.activeUser}) (lib.attrNames fixed);
         message = "RabbitMQ clients of ${unit} must select their own name or a login from otherPasswords as activeUser.";
       }
       {
         assertion =
-          lib.allUnique (map (login: login.name) logins)
+          lib.allUnique (map (login: login.name) (logins cfg.clients))
           && lib.all (name: !(cfg.clients.${name}.otherPasswords ? ${name})) (lib.attrNames cfg.clients);
         message = "RabbitMQ clients of ${unit} need distinct login names, including otherPasswords.";
+      }
+      {
+        assertion = lib.all (client: client.otherPasswords == {} && client.activeUser == (rotation client).user) (lib.attrValues rotating);
+        message = "RabbitMQ login rotation on ${unit} chooses activeUser and reserves its three names. Omit otherPasswords and activeUser.";
+      }
+      {
+        assertion =
+          !(cfg.definitions ? _idr_login_rotation)
+          && lib.all (u: !(lib.elem u.name reserved)) (cfg.definitions.users or [])
+          && lib.all (p: !(lib.elem p.user reserved)) ((cfg.definitions.permissions or []) ++ (cfg.definitions.topic_permissions or []));
+        message = "RabbitMQ on ${unit}: use client permissions for rotating logins. Their users and permissions cannot also be defined in definitions.";
       }
       {
         assertion = lib.all (gateway: gateway.amqp || gateway.management != []) (lib.attrValues cfg.gateways);
@@ -531,25 +597,8 @@ in {
     };
 
     idr.rabbitmq.definitions = {
-      users = map ({
-        name,
-        password,
-        client,
-      }:
-        removeAttrs client ["_module" "meshId" "psk" "permissions" "module" "activeUser" "otherPasswords"] // {inherit name password;})
-      logins;
-      permissions = lib.concatMap ({
-        name,
-        client,
-        ...
-      }:
-        lib.mapAttrsToList (vhost: permission: {
-          user = name;
-          inherit vhost;
-          inherit (permission) configure write read;
-        })
-        client.permissions)
-      logins;
+      users = usersOf (logins fixed);
+      permissions = permissionsOf (logins fixed);
       vhosts =
         lib.mapAttrsToList (name: vhost: vhost // {inherit name;}) cfg.vhosts
         ++ lib.concatMap (client: map (name: {inherit name;}) (lib.attrNames client.permissions)) (lib.attrValues cfg.clients);
@@ -645,6 +694,9 @@ in {
         );
       };
       units = ["definitions"];
+      # Also publish an empty set so removing the last rotating client
+      # supersedes earlier members' declarations.
+      declarations.rabbitmq-logins = lib.mkIf clustered {file = rotationDeclaration;};
       # A definition per client, so that clients of one service must agree on
       # its PSK.
       peers = lib.mkMerge (lib.mapAttrsToList (_: client: {
@@ -700,6 +752,10 @@ in {
 
     idr.stateDirectories.default = "/var/lib/private/${unit}";
 
+    idr.rabbitmq.previousCookie = lib.mkIf (clustered && top.idr-lib.rotatingPassword cfg.cookie) (lib.mkDefault {
+      previousOf = cfg.cookie;
+      retainFor = 172800;
+    });
     idr.secrets.cookies = {
       secrets = {CURRENT = cfg.cookie;} // lib.optionalAttrs (cfg.previousCookie != null) {PREVIOUS = cfg.previousCookie;};
       template = "$CURRENT" + lib.optionalString (cfg.previousCookie != null) "\n$PREVIOUS";
@@ -725,6 +781,7 @@ in {
           then "/run/idr-mesh/peers/${mesh.id}.json"
           else null;
         inherit managed;
+        loginCheck = lib.optionals clustered mesh.declarations.rabbitmq-logins.check;
         rotate = "${./rotate.erl}";
       };
     };

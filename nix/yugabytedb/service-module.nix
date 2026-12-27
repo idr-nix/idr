@@ -232,6 +232,8 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    (top.idr-lib.blockSecretRotation "YSQL on ${unit} accepts one password per role. Give clients a second role before changing their login."
+      (lib.mapAttrsToList (_: role: role.password) passwordRoles))
     top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.telemetry

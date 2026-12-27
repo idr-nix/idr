@@ -40,6 +40,12 @@ top: {
         type = lib.types.listOf lib.types.raw;
         default = [];
       };
+      idr.secrets-rotation-blocked = lib.mkOption {
+        type = lib.types.listOf lib.types.raw;
+        default = [];
+        internal = true;
+        description = "Credentials whose consumers require a coordinated migration.";
+      };
       idr.secrets-recipients = lib.mkOption {
         description = "As the machine's idr.secrets-recipients.";
         type = lib.types.listOf lib.types.raw;
@@ -92,6 +98,7 @@ top: {
     ++ lib.concatLists (lib.mapAttrsToList (collect full) service.services);
   declared = lib.concatLists (lib.mapAttrsToList (collect "") machine.system.services);
   used = service: service.idr.secrets-used ++ lib.concatMap used (lib.attrValues service.services);
+  blocked = service: service.idr.secrets-rotation-blocked ++ lib.concatMap blocked (lib.attrValues service.services);
   recipients = service: service.idr.secrets-recipients ++ lib.concatMap recipients (lib.attrValues service.services);
   # Each service's unit is named as its secrets are.
   subscribers = parent: name: service: let
@@ -141,6 +148,7 @@ in {
   config = {
     idr.secrets = lib.listToAttrs declared;
     idr.secrets-used = lib.concatMap used (lib.attrValues machine.system.services);
+    idr.secrets-rotation-blocked = lib.concatMap blocked (lib.attrValues machine.system.services);
     idr.secrets-recipients = lib.concatMap recipients (lib.attrValues machine.system.services);
     idr.secrets-reloads = entries (sub: sub.reloads);
     idr.secrets-restarts = entries (sub: sub.restarts) ++ lib.concatLists (lib.mapAttrsToList (units "") machine.system.services);

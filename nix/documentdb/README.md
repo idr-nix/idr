@@ -20,9 +20,9 @@ system.services.history = {
   ];
   idr.mesh = {
     inherit id;
-    peers.${storeId}.psk = {sopsFile = ./store-client.enc.json; key = "psk";};
-    peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk";};
-    tls.caSecret = {sopsFile = ./members.enc.json; key = "ca";};
+    peers.${storeId}.psk = {sopsFile = ./store-client.enc.json; key = "psk"; generate.wireguard.psk = true;};
+    peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
+    tls.caSecret = {sopsFile = ./members.enc.json; key = "ca"; generate.random = {};};
   };
   idr.dataDirs.default = {path = "/p1/history"; requiredMount = true;};
   idr.postgresql = {
@@ -34,9 +34,9 @@ system.services.history = {
   idr.documentdb = {
     backend = "postgresql";
     clients.messages = {
-      meshId = (lib.importJSON ../messages/meta.json).id;
-      psk = {sopsFile = ./messages.enc.json; key = "psk";};
-      password = {sopsFile = ./messages.enc.json; key = "password";};
+      meshId = top.self.nixosConfigurations.messages-1.config.system.services.messages.idr.mesh.id;
+      psk = {sopsFile = ./messages.enc.json; key = "psk"; generate.wireguard.psk = true;};
+      password = {sopsFile = ./messages.enc.json; key = "password"; generate.password = {}; rotate = null;};
       access = "readWriteAnyDatabase";
     };
   };
@@ -102,9 +102,9 @@ system.services.history.idr.documentdb = {
   backend = "yugabytedb";
   allowPreview = true;
   clients.reports = {
-    meshId = (lib.importJSON ../reports/meta.json).id;
-    psk = {sopsFile = ./reports.enc.json; key = "psk";};
-    password = {sopsFile = ./reports.enc.json; key = "password";};
+    meshId = top.self.nixosConfigurations.reports-1.config.system.services.reports.idr.mesh.id;
+    psk = {sopsFile = ./reports.enc.json; key = "psk"; generate.wireguard.psk = true;};
+    password = {sopsFile = ./reports.enc.json; key = "password"; generate.password = {}; rotate = null;};
     access = "readAnyDatabase";
   };
 };
@@ -125,7 +125,7 @@ a client, without a mesh peer.
 
 ```nix
 system.services.history.idr.documentdb.users.alice = {
-  password = {sopsFile = ./alice.enc.json; key = "password";};
+  password = {sopsFile = ./alice.enc.json; key = "password"; generate.password = {}; rotate = null;};
   access = "readAnyDatabase";
 };
 ```

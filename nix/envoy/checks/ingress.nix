@@ -543,7 +543,6 @@ top: {lib, ...}: {
                   crs = false;
                   afterCRS = [''SecRule REQUEST_HEADERS:X-Policy-Test "@streq marked" "id:10001,phase:1,deny,status:403,log"''];
                 };
-                # As a declaration in idr.certs.
                 ingress.certificates = [
                   {
                     name = "tls-vault";

@@ -155,8 +155,17 @@ top: {
   accessKeyPattern = "[^=,]{3,128}";
   # Each of a client's keys is a user with the client's policies.
   clientPolicy = name: "client-${name}";
-  activeKey = client:
-    if client.activeKey != null
+  rotations = lib.mapAttrs (name: client: let
+    owner = lib.head client.rotation.names;
+  in
+    assert lib.assertMsg (client.activeKey == null && lib.attrNames client.keys == [owner]) "RustFS client ${name} with rotation needs only keys.${owner}, the first reserved access key, and no activeKey.";
+      top.idr-lib.rotatingLogin client.rotation client.keys.${owner})
+  (lib.filterAttrs (_: client: client.rotation != null) cfg.clients);
+  clientKeys = lib.mapAttrs (name: client: rotations.${name}.passwords or client.keys) cfg.clients;
+  activeKey = name: client:
+    if rotations ? ${name}
+    then rotations.${name}.user
+    else if client.activeKey != null
     then client.activeKey
     else lib.head (lib.attrNames client.keys);
   clientUsers = lib.concatMapAttrs (name: client:
@@ -164,14 +173,14 @@ top: {
       inherit secretKey;
       policies = lib.optional (client.policy != null) (clientPolicy name) ++ client.policies;
     })
-    client.keys)
+    clientKeys.${name})
   cfg.clients;
   users = cfg.users // clientUsers;
   invalidKeys = lib.filter (key: key == cfg.accessKey || builtins.match accessKeyPattern key == null || builtins.match "[^[:space:]/\\]+" key == null) (lib.attrNames users);
   clientPolicies = lib.concatMapAttrs (name: client: lib.optionalAttrs (client.policy != null) {${clientPolicy name} = client.policy;}) cfg.clients;
   policies = cfg.policies // clientPolicies;
   duplicatePolicies = lib.attrNames (builtins.intersectAttrs cfg.policies clientPolicies);
-  shared = lib.intersectLists (lib.attrNames cfg.users) (lib.attrNames clientUsers) ++ lib.filter (key: lib.length (lib.filter (client: client.keys ? ${key}) (lib.attrValues cfg.clients)) > 1) (lib.attrNames clientUsers);
+  shared = lib.intersectLists (lib.attrNames cfg.users) (lib.attrNames clientUsers) ++ lib.filter (key: lib.length (lib.filter (keys: keys ? ${key}) (lib.attrValues clientKeys)) > 1) (lib.attrNames clientUsers);
   builtin = ["readwrite" "readonly" "writeonly" "diagnostics" "consoleAdmin" "KMSKeyAdministrator" "KMSKeyUser" "KMSAuditor"];
   attached = lib.concatMap (user: user.policies) (lib.attrValues users);
   # RustFS normalizes the path of a stored policy and splits an assignment
@@ -184,14 +193,24 @@ top: {
   unknownPolicies = lib.unique (lib.filter (name: !(policies ? ${name}) && !lib.elem name builtin) attached);
   # A secret key's input to the generator, by its access key.
   inputOf = key: "K_${builtins.substring 0 16 (builtins.hashString "sha256" key)}";
+  # At expiry previousOf changes locally. Keep its bytes out of the
+  # mesh declaration shared by members with independent clocks.
+  retiring = lib.mapAttrs' (_: login:
+    lib.nameValuePair login.previousUser {
+      inherit (login) user nextUser expires;
+      credential = inputOf login.previousUser;
+    })
+  rotations;
+  issued = removeAttrs users (lib.attrNames retiring);
   userKeys = config.idr.secrets.access-keys;
   previousKey = config.idr.secrets.previous-secret-key;
-  accessDeclaration = pkgs.writeText "${instance}-access.json" (builtins.toJSON {
-    version = 1;
-    buckets = lib.mapAttrs (_: bucket: lib.filterAttrs (_: value: value != null) {inherit (bucket) objectLock versioning quota policy configuration;}) cfg.buckets;
-    inherit policies configurations;
-    users = lib.mapAttrs (_: user: {inherit (user) policies;}) users;
-  });
+  accessDeclaration = pkgs.writeText "${instance}-access.json" (builtins.toJSON ({
+      version = 1;
+      buckets = lib.mapAttrs (_: bucket: lib.filterAttrs (_: value: value != null) {inherit (bucket) objectLock versioning quota policy configuration;}) cfg.buckets;
+      inherit policies configurations;
+      users = lib.mapAttrs (_: user: {inherit (user) policies;}) users;
+    }
+    // lib.optionalAttrs (retiring != {}) {inherit retiring;}));
   secrets = [cfg.secretKey] ++ lib.optional clustered cfg.cluster.rpcSecret ++ lib.attrValues settingSecrets;
   s3Cluster = "${mesh.id}-s3";
   consoleCluster = "${mesh.id}-console";
@@ -325,6 +344,12 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    (top.idr-lib.blockSecretRotation "Replacing the RustFS root key on ${unit} invalidates temporary credentials and console sessions." [cfg.secretKey])
+    (top.idr-lib.blockSecretRotation "RustFS members of ${unit} must use the same RPC secret."
+      (lib.optional clustered cfg.cluster.rpcSecret))
+    (top.idr-lib.blockSecretRotation "RustFS on ${unit} needs overlapping access keys. Use client rotation or coordinate the change with all callers."
+      (lib.mapAttrsToList (_: user: user.secretKey) cfg.users
+        ++ lib.concatMap (client: lib.attrValues client.keys) (lib.attrValues (removeAttrs cfg.clients (lib.attrNames rotations)))))
     top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
@@ -505,6 +530,7 @@ in {
             example = lib.literalExpression ''{orders-2026 = {sopsFile = ./orders-s3.enc.json; key = "secret";};}'';
             description = "The client's access keys, each with its secret key. All of them are accepted, so a second one replaces the first without an interruption.";
           };
+          rotation = top.idr-lib.loginRotationOption;
           activeKey = mkOption {
             type = types.nullOr types.nonEmptyStr;
             default = null;
@@ -537,8 +563,9 @@ in {
           inherit top name;
           client = {
             inherit (client) psk meshId;
-            accessKey = activeKey client;
-            secretKey = client.keys.${activeKey client} or (throw "RustFS client ${name} has no key ${activeKey client}.");
+            rotating = client.rotation != null;
+            accessKey = activeKey name client;
+            secretKey = clientKeys.${name}.${activeKey name client} or (throw "RustFS client ${name} has no key ${activeKey name client}.");
           };
           server = {
             inherit (mesh) id;
@@ -743,8 +770,8 @@ in {
 
     # The users' secret keys for the unit that applies the declared access.
     idr.secrets.access-keys = {
-      secrets = lib.mapAttrs' (key: user: lib.nameValuePair (inputOf key) user.secretKey) users;
-      exec = lib.concatStringsSep " " ([(toString (pkgs.writers.writeNu "rustfs-access-keys" (builtins.readFile ./keys.nu)))] ++ lib.mapAttrsToList (key: _: lib.escapeShellArg "${key}=${inputOf key}") users);
+      secrets = lib.mapAttrs' (key: user: lib.nameValuePair (inputOf key) user.secretKey) issued;
+      exec = lib.concatStringsSep " " ([(toString (pkgs.writers.writeNu "rustfs-access-keys" (builtins.readFile ./keys.nu)))] ++ lib.mapAttrsToList (key: _: lib.escapeShellArg "${key}=${inputOf key}") issued);
     };
     # The members take a new root key by turns. The unit that changes the
     # cluster asks all of them meanwhile, so it also has the key before.
@@ -752,7 +779,9 @@ in {
     idr.secrets-used = secrets ++ userSecrets ++ lib.mapAttrsToList (_: client: client.psk) cfg.clients;
     idr.secrets-restarts = lib.unique (map (secret: secret.restartTarget) secrets);
     # A changed key of a user reaches RustFS through the API.
-    idr.secrets-restarts-units.control = [userKeys.restartTarget cfg.secretKey.restartTarget previousKey.restartTarget];
+    idr.secrets-restarts-units.control =
+      [userKeys.restartTarget cfg.secretKey.restartTarget previousKey.restartTarget]
+      ++ lib.mapAttrsToList (_: login: login.previous.restartTarget) rotations;
 
     idr.mesh = {
       instanceName = lib.mkIf clustered (mkDefault {generate = true;});
@@ -972,7 +1001,9 @@ in {
         ExecStartPre = lib.escapeShellArgs [(lib.head accessCheck) "seal" loadedAccess accessDeclaration "%d/access-keys"];
         ExecStart = "${idr-rustfs} control ${declarationPath}";
         RuntimeDirectory = "${instance}-control";
-        LoadCredential = ["secret-key:${cfg.secretKey.path}" "previous-secret-key:${previousKey.path}" "access-keys:${userKeys.path}"];
+        LoadCredential =
+          ["secret-key:${cfg.secretKey.path}" "previous-secret-key:${previousKey.path}" "access-keys:${userKeys.path}"]
+          ++ lib.mapAttrsToList (key: previous: "${previous.credential}:${users.${key}.secretKey.path}") retiring;
         Restart = "always";
         RestartSec = 5;
       };

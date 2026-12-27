@@ -1,165 +1,319 @@
 ## Certificates
 
-Manage certificates in the role that uses them. Before issuing, configure the
-role's [secret recipients](../../../docs/mk-role.md#optional-secrets).
+Declare certificates under [`idr.secrets`](../../secrets/README.md) in
+the role that owns them. The project can issue one certificate for all
+replicas. Give operators [SOPS access](../../../docs/mk-role.md#optional-secrets)
+before issuing it. Deploy the encrypted certificate and key so each
+machine can start without contacting an issuer.
 
-Declare the certificate in the role's `flake-module.nix`. Include the role ID in
-certificate names to avoid collisions between projects. For example:
+For a shared declaration in the role's `flake-module.nix`, include the role
+ID in its name.
 
 ```nix
-idr.certs."tls-${(lib.importJSON ./meta.json).id}" = {
-  sopsFile = ./certs.enc.json;
-  domains = ["example.com" "*.example.com"];
-  email = "ops@example.com";
-  legoFlags = ["--dns" "cloudflare"];
-  envRename.CLOUDFLARE_DNS_API_TOKEN = "CLOUDFLARE_PROJECT_TOKEN";
-};
+# nix/role/web/flake-module.nix
+top: {lib, ...}: let
+  inherit (lib.importJSON ./meta.json) id;
+in {
+  flake.modules.nixos.role-web = lib.modules.importApply ./nixos-module.nix top;
+
+  idr.secrets."tls-${id}" = {
+    sopsFile = ./certs.enc.json;
+    generate.acme = {
+      domains = ["example.com" "*.example.com"];
+      email = "ops@example.com";
+      legoFlags = ["--dns" "cloudflare"];
+      envRename.CLOUDFLARE_DNS_API_TOKEN = "CLOUDFLARE_PROJECT_TOKEN";
+    };
+  };
+}
 ```
 
-`legoFlags` selects the challenge provider and other [Lego](https://go-acme.github.io/lego/)
-options. `envRename` is optional; it maps the provider's variable names to variables in the calling
-environment, allowing different certificates to use different provider accounts.
-In this example, supply `CLOUDFLARE_PROJECT_TOKEN` when running the updater.
-List machines of other projects that use the certificate in its
-`recipientMachines`.
-
+`legoFlags` selects the challenge provider and other
+[Lego](https://go-acme.github.io/lego/) options. `envRename` maps the
+provider's variable names to variables in the calling environment.
+Supply `CLOUDFLARE_PROJECT_TOKEN` to the updater in this example.
 For HTTP-01, set `legoFlags = ["--http" "--http.webroot" "/srv/acme"];`.
 Give the updater write access to the webroot and let the HTTP server
-traverse it. The server can read new challenge tokens under its own user.
+traverse it.
 
 ### Issue and update
 
-From the development shell, run:
+Run `idr-update-certs` in the development shell to issue missing and due
+certificates. To select one or more, give their names. If two files use
+the same name, include the project-relative SOPS path.
 
 ```sh
 idr-update-certs
-```
-
-The command issues missing certificates. It replaces a certificate when it has
-been in use for at least `renewAfter` days or when its `domains` or ACME directory change.
-`renewAfter` defaults to 30 days for an ACME certificate and 90 days for a
-certificate authority. For an ACME certificate, set it well below the validity
-that the authority issues. Pass certificate names to update only those
-certificates.
-
-```sh
 idr-update-certs "tls-<id>"
+idr-update-certs 'nix/role/web/certs.enc.json#tls-<id>'
 ```
 
-For ACME certificates, the updater saves the certificate, private key, and
-combined PEM file in the configured SOPS JSON or YAML file. The domains and
-issue date are unencrypted.
-Certificates can share a file; unrelated entries are preserved. Changed files
-are staged in Git for review.
+For ACME, the updater renews after `generate.acme.renewAfter` days, or
+when the declared domains or ACME directory change. Renew early enough
+to deploy the new certificate to every consumer before the old one expires.
+By default the key is due after the same interval as the certificate.
+Set `rotate.interval` on the secret for an independent private key
+schedule or `rotate = null` to keep the private key across renewals.
+A certificate still expires even when its key stays the same. ACME
+uses the current certificate and has no `nextOf`.
 
-Another ACME authority, such as a private step-ca, issues a certificate
-whose `acmeServer` names its directory; `acmeRoot` is the root of its TLS
-where the system does not trust it. The directory URL is saved
-unencrypted. Configure the [provisioner](../../step-ca/README.md#an-authority)
-to issue certificates for longer than the renewal and deployment interval.
+IDR saves the chain, private key and combined PEM in the declared SOPS
+JSON or YAML file. Domains, issuer and issue date are public metadata.
+Use JSON when a consumer reads that metadata during evaluation. Several
+certificates can share a file with the same recipients. Review and commit
+the staged changes, then deploy the machines that use the certificates.
+
+To use another ACME authority such as [step-ca](../../step-ca/README.md),
+set its directory URL and, if needed, a PEM file containing its trust root.
+Configure the provisioner to issue certificates that cover the renewal
+and deployment intervals.
 
 ```nix
-idr.certs."db-${(lib.importJSON ./meta.json).id}" = {
-  sopsFile = ./certs.enc.json;
-  domains = ["db.internal.example.com"];
-  email = "ops@example.com";
-  acmeServer = "https://ca.example.com/acme/acme/directory";
-  acmeRoot = ./ca-root.crt;
-  legoFlags = ["--dns" "cloudflare"];
-  envRename.CLOUDFLARE_DNS_API_TOKEN = "CLOUDFLARE_PROJECT_TOKEN";
-};
+# In the database role's flake-module.nix
+top: {lib, ...}: {
+  idr.secrets."db-${(lib.importJSON ./meta.json).id}" = {
+    sopsFile = ./certs.enc.json;
+    generate.acme = {
+      domains = ["db.internal.example.com"];
+      email = "ops@example.com";
+      acmeServer = "https://ca.example.com/acme/acme/directory";
+      acmeRoot = ./ca-root.crt;
+      legoFlags = ["--dns" "cloudflare"];
+      renewAfter = 14;
+    };
+  };
+}
 ```
 
 Lego stores its account and certificate state under `$PRJ_DATA_DIR/lego`
-(normally `.data/lego`). Preserve that directory between runs to reuse accounts.
-`LEGO_PATH` can select a different directory.
+(normally `.data/lego`). Preserve that directory between runs to reuse
+accounts. `LEGO_PATH` can select a different directory.
 
 ### Certificate authorities
 
-Set `ca = true` in the role's `flake-module.nix` to declare a certificate
-authority. `idr-update-certs` creates the authority without an ACME account or
-challenge. Omit `email` and `legoFlags`. The authority's certificate never
-expires.
+Use `generate.ca` for a root or an intermediate and `generate.certificate`
+for a server or client. Set `issuer` to the signing CA's secret in the
+same project. Omit it for a self-signed root.
+
+This role issues certificates for mutual TLS between a server and a client.
+Each gets a separate SOPS file. Use JSON for the authorities so any machine
+can read their public certificates without receiving their signing keys.
+Give the issuing job SOPS access to the CA files and all files under the
+same root, even for a targeted update.
 
 ```nix
-idr.certs."internal-${(lib.importJSON ./meta.json).id}" = {
-  ca = true;
-  sopsFile = ./authority.enc.json;
-  domains = ["internal.example" "192.0.2.1"];
-};
+# In the issuing role's flake-module.nix
+top: {
+  config,
+  lib,
+  ...
+}: let
+  inherit (lib.importJSON ./meta.json) id;
+  s = config.idr.secrets;
+  root = s."root-${id}";
+  signer = s."signer-${id}";
+in {
+  idr.secrets = {
+    "root-${id}" = {
+      sopsFile = ./root.enc.json;
+      generate.ca = {
+        commonName = "Example Root";
+        domains = ["internal.example" "192.0.2.1"];
+        crossCertificates = 2;
+        retainFor = "10day";
+      };
+    };
+    "signer-${id}" = {
+      sopsFile = ./signer.enc.json;
+      generate.ca = {
+        issuer = root;
+        commonName = "Example Services";
+      };
+    };
+    "server-${id}" = {
+      sopsFile = ./server.enc.json;
+      generate.certificate = {
+        issuer = signer;
+        usages = ["server"];
+        subjectAltNames.dns = ["orders.internal.example"];
+        subjectAltNames.ips = ["192.0.2.1"];
+      };
+    };
+    "client-${id}" = {
+      sopsFile = ./client.enc.json;
+      generate.certificate = {
+        issuer = signer;
+        usages = ["client"];
+        commonName = "reader";
+        organizations = ["Orders"];
+        subjectAltNames.uris = ["spiffe://internal.example/reader"];
+        subjectAltNames.emails = ["reader@internal.example"];
+        validDays = 7;
+        renewAfter = 3;
+      };
+    };
+    "root-cert-${id}".certificateOf = root;
+    "next-root-cert-${id}".nextOf = s."root-cert-${id}";
+    "roots-${id}".trustBundleOf = root;
+    "server-cert-${id}".certificateOf = s."server-${id}";
+    "server-chain-${id}".chainOf = s."server-${id}";
+    "client-chain-${id}".chainOf = s."client-${id}";
+  };
+}
 ```
 
-Use `domains` to limit the DNS names and IP addresses the authority may sign
-for. Omit it or set it to `[]` to allow any name or IP address.
+Configure each peer to present its own chain with its private key and
+verify the other peer with `roots-<id>`. Use `certificateOf` for a single
+certificate, `chainOf` for the certificate followed by its issuers and
+`trustBundleOf` for the authorities a verifier trusts. For a certificate
+used in both directions set `usages = ["server" "client"];`.
 
-Programs that hold the authority's key issue their own certificates.
+A peer that trusts the intermediate directly can use a shorter path.
+Give it `trustBundleOf = signer;` and let the server present
+`issuerChainOf = s."server-${id}";`. This chain carries that intermediate's
+cross-certificates. The verifier must support an intermediate trust
+anchor.
 
-| Value in the same project | Content |
-|---|---|
-| `top.config.idr.certs.<name>.caKey` | Secret with the signing key |
-| `top.config.idr.certs.<name>.caCert` | Public PEM file in the Nix store |
+Use `subjectAltNames` for the DNS names and IP addresses clients connect
+to. A CA's `domains` limits the names and addresses it can sign for. An
+empty list allows all. A CA with `validDays = null` requests the longest
+validity its issuer allows.
 
-Configure connecting programs to trust the public certificate at `caCert`. From
-another project, use `idr-lib.certificateAuthority "<name>" <SOPS file>`.
-Both forms require a JSON `sopsFile`. A machine can read the public certificate
-without becoming a recipient of the key.
+The development shell prepares missing private certificates unless `CI`
+is set. Run `idr-update-certs --initialize` to prepare them explicitly.
+`idr-update-certs` also reissues certificates when their declarations or
+issuing authorities change. Updating an authority updates its descendants
+in the same run. Set `rotate = null` to keep a key across reissuance or
+`rotate.interval` for a separate key schedule.
 
-When replacement is due, run `idr-update-certs` once and deploy once. The
-documentation for the module that uses the authority describes how its programs
-handle replacement.
+### Rotate a private authority
+
+Deploy the bundle containing the current and prepared CA before the
+first promotion. On routine rotation, `idr-update-certs` promotes the
+prepared CA and prepares its successor. Commit the updated files together.
+Deploy all issuers and verifiers in any order within 24 hours. Allow
+enough time for the last machine to switch before certificates expire.
+
+- **New verifier, old peer.** The bundle includes earlier public authorities,
+  even on a newly provisioned machine. `retainFor` sets a minimum. IDR
+  keeps trust through the expiry of certificates it issued. Use `null`
+  to keep all previous public authorities.
+- **Old verifier, new peer.** The bundle already includes the next CA
+  when the owner declares [`nextOf`](../../secrets/README.md#prepare-the-next-value).
+  Cross-signing also lets a peer present a chain back to an earlier CA.
+  `crossCertificates` counts the preceding authorities to reach. Use `0`
+  to disable it or `null` for all available links. Each retiring CA signs
+  its successor while its key is still available.
+
+If another program issues certificates with the CA key, allow for the
+last issuance under the old CA. For a seven-day credential issued 24
+hours into the rollout, allow at least eight days plus time before
+deployment, reload delays and clock margin. For
+[host etcd](../../etcd/README.md#certificates-from-the-clusters-own-authority),
+the members manage their own cross-certificates.
+
+For emergency replacement, run `idr-update-certs --force "root-<id>"`
+and deploy every affected machine. This drops earlier trust and
+cross-signatures, replaces the current and prepared authorities and
+reissues descendants.
+Peers still on the old configuration can lose access, including quorum.
+Ordinary rotation keeps earlier trust through the overlap, including any
+broader permissions of previously issued certificates. Earlier signing
+keys can still be recovered from Git by their original recipients. Replacing only a
+leaf key leaves its old certificate valid under the same trusted root.
+`rotate = null` keeps a key even on a forced run.
 
 ### Run in CI
 
-Schedule the following command, for example daily. Supply the SOPS decryption
-identities and any credentials your ACME challenge provider requires.
+Schedule the following command, for example daily. Supply the SOPS
+decryption identities and the credentials each ACME challenge requires.
 
 ```sh
 nix develop -c idr-update-certs
 ```
 
-Shell startup generates the SOPS recipient policy. Have CI commit the staged
-certificate changes or open a pull request when files changed. Deploy the updated
-configuration to load the certificates into services.
+Shell startup generates the SOPS recipient policy. Have CI commit the
+staged certificate changes or open a pull request when files changed.
+Deploy the updated configuration to load the certificates into services.
 
 ### Use a certificate
 
-A role's `nixos-module.nix` receives the flake's `top`, and with it the
-declaration. For an ACME certificate, `top.config.idr.certs.<name>` has three
-[secrets](../../secrets/README.md) and the domains:
+For a flake declaration, `top.config.idr.secrets.<name>` is the private
+key reference. Its `certificate` attribute groups related outputs for
+options that accept a certificate, such as
+[Envoy ingress](../../envoy/README.md#gateways).
 
-| Field | Content |
-|---|---|
-| `cert` | Certificate chain |
-| `certKey` | Private key |
-| `certPem` | Combined private key and certificate chain |
-| `domains` | The certificate's domains |
+| Field under `certificate` | Content |
+| --- | --- |
+| `cert` | Presentation chain for an issued server or client certificate |
+| `certKey` | Private key for the chain |
+| `certPem` | Combined private key and chain |
+| `domains` | Declared domains |
+| `caKey` | Private signing key of a CA |
+| `caCert` | Current public CA certificate |
+| `caChain` | Public path to the CA certificate followed by its presentation chain |
+| `caBundle` | Public path to the trust bundle, including retained and prepared authorities |
+| `isRoot` | Whether the authority is a self-signed root |
 
-Give them to the options that take secrets, as in
-[Valkey's TLS settings](../../valkey/README.md#team-access).
+To issue certificates on a machine, give its signing service the CA's
+`caKey`. Use `caBundle` for a verifier that takes a PEM path and `caCert`
+when the verifier explicitly pins the current authority. From another project, `idr-lib.certificateAuthority "<name>" <SOPS file>`
+reads that same public certificate.
 
-The machine that uses a certificate becomes a recipient of its SOPS file.
-Services receive paths, access groups, and reload/restart targets through these
-secrets. Issuance runs on the operator machine or in CI; servers and local VMs
-use the deployed certificates.
-
-To read a certificate's file in a service of your own, list the secret in
-[`idr.secrets-used`](../../secrets/README.md#take-a-secret-in-your-own-module),
-so that the machine provides it:
+A machine or modular service can select individual outputs in its own
+`idr.secrets`. Use `combinedPemOf` when a program needs both parts in
+one file. Here Envoy uses separate files for the listener's `portal`
+secret.
 
 ```nix
 # nix/role/web/nixos-module.nix
-top: {config, lib, ...}: let
-  roleName = "web-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
-  cert = top.config.idr.certs."tls-${(lib.importJSON ./meta.json).id}".certPem;
+top: {
+  config,
+  lib,
+  ...
+}: let
+  inherit (lib.importJSON ./meta.json) id;
+  cfg = config.idr.roles."web-${id}";
 in {
-  # ...
+  # ... role options
   config = lib.mkIf cfg.enable {
-    idr.secrets-used = [cert];
-    systemd.services.web.serviceConfig.LoadCredential = "cert:${cert.path}";
+    system.services.ingress = {config, ...}: let
+      s = config.idr.secrets;
+    in {
+      imports = [top.inputs.idr.modules.service.envoy];
+      idr.mesh.id = id;
+      idr.secrets = {
+        portalKey = top.config.idr.secrets."tls-${id}";
+        portalChain.chainOf = s.portalKey;
+      };
+      idr.envoy.resources.secrets = [
+        {
+          name = "portal";
+          tls_certificate = {
+            certificate_chain = s.portalChain;
+            private_key = s.portalKey;
+          };
+        }
+      ];
+    };
   };
 }
 ```
 
-From another project, `idr-lib.certificate {name = "<name>"; sopsFile = <SOPS file>;}`
-gives the same fields.
+To read a certificate in your own module, use
+[`idr.secrets-used`](../../secrets/README.md#take-a-secret-in-your-own-module)
+and [connect the service](../../secrets/README.md#connect-a-service).
+List machines of other projects that read the SOPS file in the owner's
+`recipientMachines`. From another project, use
+`idr-lib.certificate {name = "<name>"; sopsFile = <SOPS file>;}`
+to read the issued outputs.
+
+### Migrate existing certificates
+
+Move each `idr.certs.<name>` declaration to `idr.secrets.<name>`, keeping
+the name, `sopsFile` and `recipientMachines`. Move issuance settings into
+`generate.acme` or, for an entry with `ca = true`, into `generate.ca`
+and drop the `ca` flag. Change consumers of the old declaration to
+`top.config.idr.secrets.<name>.certificate` in the same change. Keep
+the existing SOPS file and Lego state. The updater can reuse issued
+material and renew it on schedule.

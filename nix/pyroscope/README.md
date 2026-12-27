@@ -48,7 +48,7 @@ in {
         gateway.id = pyroscopeGatewayId;
         replicas = {
           enable = true;
-          psk = {sopsFile = ./profiles.enc.json; key = "replica-psk";};
+          psk = {sopsFile = ./profiles.enc.json; key = "replica-psk"; generate.wireguard.psk = true;};
         };
         settings = {
           metastore.raft.bootstrap_expect_peers = 3;
@@ -82,7 +82,7 @@ system.services.ceph.idr.ceph.cluster.rgw = {
   endpoint = "http://b2b2b2b2b2b2.mesh";
   users.pyroscope = {
     display_name = "Pyroscope";
-    keys.PYROSCOPEPROFILES001 = {sopsFile = ./profiles.enc.json; key = "s3";};
+    keys.PYROSCOPEPROFILES001 = {sopsFile = ./profiles.enc.json; key = "s3"; generate.password.length = 40; rotate = null;};
   };
   buckets.profiles.owner = "pyroscope";
 };
@@ -92,7 +92,7 @@ system.services.s3 = {config, ...}: {
   # ... RADOS gateway imports and Ceph client
   idr.mesh.id = "b2b2b2b2b2b2";
   idr.mesh.peers.aaaaaaaaaaaa = {
-    psk = {sopsFile = ./profiles.enc.json; key = "gateway-psk";};
+    psk = {sopsFile = ./profiles.enc.json; key = "gateway-psk"; generate.wireguard.psk = true;};
     inbound.rgw = {proto = "tcp"; inherit (config.idr.ceph-rgw) port;};
   };
 };
@@ -138,13 +138,14 @@ in {
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the collector role";
 
   config = lib.mkIf cfg.enable {
-    system.services.alloy = {
+    system.services.alloy = {config, ...}: {
       imports = [top.inputs.idr.modules.service.alloy];
+      idr.secrets.pyroscope-psk = {sopsFile = ./pyroscope-psk.enc.json; key = "pyroscope"; generate.wireguard.psk = true;};
       idr.mesh.id = "cccccccccccc";
       idr.alloy.sinks.profiles = {
         kind = "pyroscope";
         id = "aaaaaaaaaaab";
-        psk = {sopsFile = ./monitoring.enc.json; key = "pyroscope";};
+        psk = top.idr-lib.secretSourceOf config.idr.secrets.pyroscope-psk;
       };
       idr.alloy.routes = [{signals = ["profiles"]; to = ["profiles"];}];
     };

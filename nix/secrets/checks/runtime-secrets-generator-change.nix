@@ -16,9 +16,14 @@ top: {lib, ...}: {
         ...
       }: {
         idr.secrets = {
+          api-token.generate.password = {};
           auth-header = {
             secrets.TOKEN = config.idr.secrets.api-token;
             template = "Authorization: Bearer $TOKEN";
+          };
+          previous-header.previousOf = {
+            secrets.TOKEN = config.idr.secrets.api-token;
+            template = "Bearer $TOKEN";
           };
           # Generated without inputs.
           salt.exec = "echo one";
@@ -111,7 +116,13 @@ top: {lib, ...}: {
           generator-updated.configuration.idr.secrets = generator;
           root-updated.configuration.idr.secrets = generator // {salt.exec = lib.mkForce "echo two";};
           rotated.configuration.idr.secrets.api-token.sopsFile = lib.mkForce ../../testing/fixtures/runtime-secrets/updated.enc.json;
+          published.configuration.idr.secrets = {
+            api-token.sopsFile = lib.mkForce ./fixtures/published.enc.json;
+            previous-header = lib.mkForce {template = "retired";};
+          };
+          forced.configuration.idr.secrets.api-token.sopsFile = lib.mkForce ./fixtures/forced.enc.json;
           retired.configuration = {
+            idr.secrets.previous-header = lib.mkForce {template = "retired";};
             idr.secrets.copy = lib.mkForce {template = "retired";};
             system.services.holder.idr.secrets.previous = lib.mkForce {template = "retired";};
           };
@@ -214,6 +225,7 @@ top: {lib, ...}: {
             assert started() == original
             check_consumers(original_token_hash)
             machine.succeed(f"cmp {previous} {copy}")
+            machine.fail("cmp -s /run/idr-secrets/previous-header /run/idr-secrets/previous-header-current")
             machine.wait_for_unit(waiter)
             due = deadline()
             machine.succeed("systemctl stop " + waiter)
@@ -254,8 +266,31 @@ top: {lib, ...}: {
             machine.wait_until_fails("systemctl is-active " + waiter, timeout=20)
             machine.succeed(f"cmp {previous} {copy}")
 
+        with subtest("a forced replacement discards local, imported and derived history"):
+            switch(base + "/specialisation/forced")
+            check_consumers(updated)
+            machine.succeed(f"cmp {previous} {copy}", f"cmp {previous} /run/secrets/api-token",
+                            "cmp /run/idr-secrets/previous-header /run/idr-secrets/previous-header-current")
+            machine.fail("systemctl is-active " + waiter)
+
         with subtest("retiring the last declaration removes its private history"):
             switch(base + "/specialisation/retired")
+            machine.fail(f"test -e {history}")
+
+        with subtest("a fresh verifier uses the published predecessor until its original deadline"):
+            promoted = 4102444800
+            machine.succeed(f"date -s @{promoted + 600}")
+            switch(base + "/specialisation/published")
+            check_consumers(original_token_hash)
+            machine.succeed(f"cmp {previous} {copy}")
+            machine.fail(f"test -e {history}")
+            assert deadline() == (promoted + 3600) * 10**9
+            machine.succeed(f"date -s @{promoted + 3601}")
+            check_consumers(updated)
+            machine.fail(f"cmp -s {previous} {copy}")
+            machine.succeed(f"date -s @{promoted + 86401}")
+            machine.wait_until_succeeds(f"cmp {previous} {copy}", timeout=20)
+            machine.wait_until_fails("systemctl is-active " + waiter, timeout=20)
             machine.fail(f"test -e {history}")
       '';
     };

@@ -30,7 +30,7 @@ top: {
   # fields have other names, and the maps that it takes hold text.
   # `asPath = true` asks for its file's path wherever it is, as of a
   # reference.
-  fields = ["key" "sopsFile" "format" "path" "restartUnits" "reloadUnits" "exec" "template" "secrets" "previousOf" "retainFor" "asPath"];
+  fields = lib.attrNames (top.idr-lib.types.secretSource.getSubOptions []) ++ ["asPath"];
   isFile = value: lib.isPath value || value ? outPath || (lib.isString value && lib.hasPrefix "/" value);
   isSource = value:
     isObject value

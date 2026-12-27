@@ -15,9 +15,15 @@ top @ {lib, ...}: let
     ["defaultBuildInputs"]
     ["defaultNativeBuildInputs"]
   ];
-  secretSourceWith = inputType:
-    lib.types.submodule ({name, ...}: {
-      options = {
+  secretSourceWith = extra: inputType:
+    lib.types.submodule ({name, ...}: let
+      fields = {
+        rotationKey = lib.mkOption {
+          type = lib.types.nullOr lib.types.raw;
+          default = null;
+          internal = true;
+          description = "Owner file and field carrying the rotation reset identifier.";
+        };
         key = lib.mkOption {
           description = ''
             SOPS secret key.
@@ -112,7 +118,7 @@ top @ {lib, ...}: let
           visible = "shallow";
         };
         retainFor = lib.mkOption {
-          description = "Seconds to keep the previous value of previousOf, measured from the change on this machine.";
+          description = "Seconds to keep the previous value from promotion in the owning project, or from local installation for machine-local history.";
           type = lib.types.ints.unsigned;
           default = 86400;
         };
@@ -126,20 +132,21 @@ top @ {lib, ...}: let
           visible = "shallow";
         };
       };
-    });
-  # Projects may deploy different IDR revisions. Only a source that uses
-  # retention requires its receiver to understand retention options.
+    in {options = extra // fields;});
+  # Export only the source features in use. A recipient of generated
+  # material can request overlap without inheriting the issuance recipe.
   exportedSource = source:
-    if (source.previousOf or null) == null
-    then removeAttrs source ["previousOf" "retainFor"]
-    else source;
+    removeAttrs source (["generation"]
+      ++ lib.optional ((source.rotationKey or null) == null) "rotationKey"
+      ++ lib.optionals ((source.previousOf or null) == null) ["previousOf" "retainFor"]);
   # A secret as an option takes it: one that is resolved already stays as it
   # is, and a source becomes the secret of the name that `identityOf` gives
   # the option's location. So do several definitions that are not one and the
   # same secret: their sources are merged, as those of a source written in
   # parts are.
   secretWith = idr-lib: identityOf: let
-    source = secretSourceWith (secretInput idr-lib);
+    generator = import ./generation.nix {inherit lib idr-lib;};
+    source = secretSourceWith generator.options (secretInput idr-lib);
   in
     lib.mkOptionType {
       name = "secret";
@@ -150,10 +157,12 @@ top @ {lib, ...}: let
         values = map (def: def.value) defs;
         carried = lib.all (value: !(idr-lib.isSecret value) || value ? source) values;
       in
-        if lib.all idr-lib.isSecret values && (lib.all (value: value == lib.head values) values || !carried)
+        if lib.length values == 1 && idr-lib.isSecret (lib.head values)
+        then lib.head values
+        else if lib.all idr-lib.isSecret values && (lib.all (value: value == lib.head values) (lib.tail values) || !carried)
         then lib.mergeEqualOption loc defs
         else
-          idr-lib.secretAt (identityOf loc) (source.merge loc (map (def:
+          generator.secret (identityOf loc) (source.merge loc (map (def:
             def
             // lib.optionalAttrs (idr-lib.isSecret def.value) {value = idr-lib.secretSourceOf def.value;})
           defs));
@@ -162,7 +171,7 @@ top @ {lib, ...}: let
   # An input of a generated secret: a secret, or a source that its parent
   # names after itself and the input.
   secretInput = idr-lib: let
-    source = secretSourceWith input;
+    source = secretSourceWith {} input;
     input =
       lib.types.either (lib.types.addCheck idr-lib.types.secret idr-lib.isSecret) source
       // {
@@ -189,7 +198,12 @@ top @ {lib, ...}: let
       else "-") (lib.stringToCharacters (builtins.substring 0 32 name));
   in "file-${word}-${builtins.substring 0 8 (builtins.hashString "sha512" path)}";
 
-  # A declaration in idr.certs, rather than a SOPS file or its derivation.
+  publicField = file: key:
+    if !lib.hasSuffix ".json" (toString file)
+    then throw "Reading ${key} during evaluation requires a JSON SOPS file."
+    else (lib.importJSON file).${key} or (throw "Missing public field ${key} in ${toString file}. Run idr-rotate-keys --initialize in the owning project.");
+
+  # A declaration in idr.secrets, rather than a SOPS file or its derivation.
   isDeclaration = value: lib.isAttrs value && !(value ? outPath);
   # One certificate from several mentions, each a declaration or its SOPS
   # file. They must name the same certificate and file; the declarations'
@@ -565,28 +579,179 @@ in
         if idr-lib.isSecret input
         then input
         else idr-lib.secretAt "${identity}-${variable}" input;
-    in {
-      path =
-        if file
-        then source.path
-        else if source.sopsFile == null
-        then "/run/idr-secrets/${identity}"
-        else if source.path != null
-        then source.path
-        else "/run/secrets/${identity}";
-      group =
-        if source.group != null
-        then source.group
-        else idr-lib.secretGroup identity;
-      reloadTarget = "op-key-${identity}-reload.target";
-      restartTarget = "op-key-${identity}-restart.target";
-      source =
-        source
-        // {
-          inherit identity;
-          secrets = lib.mapAttrs resolve source.secrets;
-          previousOf = lib.mapNullable (resolve "current") (source.previousOf or null);
+    in
+      {
+        path =
+          if file
+          then source.path
+          else if source.sopsFile == null
+          then "/run/idr-secrets/${identity}"
+          else if source.path != null
+          then source.path
+          else "/run/secrets/${identity}";
+        group =
+          if source.group != null
+          then source.group
+          else idr-lib.secretGroup identity;
+        reloadTarget = "op-key-${identity}-reload.target";
+        restartTarget = "op-key-${identity}-restart.target";
+        source =
+          source
+          // {
+            inherit identity;
+            secrets = lib.mapAttrs resolve source.secrets;
+            previousOf = lib.mapNullable (resolve "current") (source.previousOf or null);
+          };
+      }
+      // lib.optionalAttrs (source.rotationKey.hasPublicKey or false) {
+        publicKey = publicField source.sopsFile "${source.key}_pub_unencrypted";
+      }
+      // lib.optionalAttrs (source.rotationKey.nixSigningKey or false) {
+        publicKeys = publicField source.sopsFile "${source.key}_trust_unencrypted";
+      }
+      // lib.optionalAttrs (source ? generation) (let
+        inherit (source) generation;
+        inherit (generation) generate;
+        ca = generate ? ca;
+        public = suffix: publicField source.sopsFile "${name}_${suffix}_unencrypted";
+        pem = part: builtins.toFile (lib.strings.sanitizeDerivationName "${name}-${part}.pem") (public part);
+        name = generation.key + lib.optionalString generation.next "_next";
+      in
+        {
+          inherit generation;
+        }
+        // lib.optionalAttrs ((ca || generate ? acme || generate ? certificate) && generation.part == "private") {
+          certificate =
+            (idr-lib.certificate {
+              inherit name ca;
+              inherit (source) sopsFile recipientMachines rotationKey;
+            })
+            // {
+              inherit name ca;
+              inherit (source) sopsFile recipientMachines;
+              domains = generate.certificate.subjectAltNames.dns or (generate.ca or generate.acme).domains;
+            }
+            // lib.optionalAttrs (ca && !generation.next) {
+              isRoot = generate.ca.issuer == null;
+              caChain = pem "chain";
+              caBundle = pem "trust";
+            };
+        });
+
+    # A consuming machine can request published history or advance credentials
+    # without receiving the recipe for issuing them.
+    secretGenerationRequests = source: let
+      parent = source.previousOf.source.rotationKey or null;
+    in
+      lib.optional (source ? generation) source.generation
+      ++ lib.optional (!(source ? generation) && (source.rotationKey.next or false)) source.rotationKey
+      ++ lib.optional ((parent.history or false) && source.retainFor > 0) {
+        inherit (parent) file key public;
+        inherit (source) retainFor;
+        next = false;
+      };
+
+    # Multiple verifiers can consume a generated password in any deploy
+    # order while the previous password covers the last client's switch.
+    rotatingPassword = secret:
+      (secret.source.rotationKey.password or false) && !secret.source.rotationKey.next;
+    passwordOverlap = idr-lib.passwordOverlapFor 172800;
+    passwordOverlapFor = retainFor: secret: let
+      inherit (secret.source) identity sopsFile format rotationKey;
+    in
+      [secret]
+      ++ lib.optionals (idr-lib.rotatingPassword secret) [
+        (idr-lib.secretFrom "${identity}-next" {
+          inherit sopsFile format;
+          key = "${rotationKey.key}_next";
+          rotationKey =
+            rotationKey
+            // {
+              next = true;
+              history = false;
+            };
+        })
+        (idr-lib.secretFrom "${identity}-previous${lib.optionalString (retainFor != 172800) "-${toString retainFor}"}" {
+          previousOf = secret;
+          inherit retainFor;
+        })
+      ];
+
+    # A reloading client needs to read both parts from a single generation.
+    loginCredentials = pkgs: identity: user: password:
+      idr-lib.secretFrom identity {
+        secrets.PASSWORD = password;
+        exec = pkgs.writers.writeNu "idr-login" ''
+          {user: ${builtins.toJSON user}, password: $env.PASSWORD} | to json --raw
+        '';
+      };
+
+    loginRotationOption = lib.mkOption {
+      type = lib.types.nullOr (lib.types.submodule {
+        options = {
+          names = lib.mkOption {
+            type = lib.types.addCheck (lib.types.listOf lib.types.nonEmptyStr) (ns: lib.length ns == 3 && lib.allUnique ns);
+            description = "Three distinct login names reserved for this client. The first is used at enrollment.";
+          };
+          retainFor = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 172800;
+            description = "Seconds to retain the outgoing login from promotion. Include rollout time and the lifetime of outstanding requests.";
+          };
         };
+      });
+      default = null;
+      description = "Rotate a generated credential together with its public login. Deploy the prepared login everywhere before the first promotion. Null keeps manual login selection.";
+    };
+
+    # The public counter advances with promotion, never on a metadata edit or
+    # expiry. Each deployment selects the same login for the same password.
+    rotatingLogin = rotation: secret: let
+      inherit (secret.source.rotationKey) key file;
+      doc =
+        if builtins.pathExists file
+        then lib.importJSON file
+        else {};
+      stamp = doc."${key}_generation_unencrypted" or {};
+      generation = stamp.generation or 0;
+      at = doc."${key}_previous_at_unencrypted" or 0;
+      start = stamp.loginBase or generation;
+      slot = offset: lib.elemAt rotation.names (lib.mod (generation - start + offset) 3);
+      parts = idr-lib.passwordOverlapFor rotation.retainFor secret;
+      prepared = lib.elemAt parts 1;
+    in
+      assert lib.assertMsg (idr-lib.rotatingPassword secret) "Login rotation requires a rotating generate.random or generate.password secret.";
+      assert lib.assertMsg (lib.hasSuffix ".enc.json" (toString file)) "Rotating logins read the public generation from a JSON SOPS file."; rec {
+        inherit generation;
+        user = slot 0;
+        nextUser = slot 1;
+        previousUser = slot 2;
+        current = secret;
+        next =
+          prepared
+          // {
+            source =
+              prepared.source
+              // {
+                rotationKey = prepared.source.rotationKey // {login = true;};
+              };
+          };
+        previous = lib.elemAt parts 2;
+        expires =
+          if at == 0 || generation == start
+          then 0
+          else at + lib.min rotation.retainFor (stamp.retainFor or rotation.retainFor);
+        passwords = {
+          ${user} = current;
+          ${nextUser} = next;
+          ${previousUser} = previous;
+        };
+      };
+
+    blockSecretRotation = reason: secrets: {options, ...}: {
+      config = lib.optionalAttrs (options ? idr.secrets-rotation-blocked) {
+        idr.secrets-rotation-blocked = map (secret: {inherit secret reason;}) (lib.filter lib.isAttrs secrets);
+      };
     };
 
     /**
@@ -625,7 +790,7 @@ in
     input is itself a source, so another machine can resolve the same tree.
     */
     types.secretSource = let
-      source = secretSourceWith idr-lib.types.secretSource;
+      source = secretSourceWith {} idr-lib.types.secretSource;
     in
       lib.mkOptionType {
         name = "secretSource";
@@ -1184,11 +1349,14 @@ in
 
     /**
     A secret in place of a value in settings that are otherwise free-form:
-    one that is resolved already, or a source that `sopsFile` or `previousOf`
-    tells from the settings around it. A module lists those it
+    one that is resolved already, or a source that `sopsFile`, `previousOf`
+    or a relation to a generated credential distinguishes from the settings around it. A module lists those it
     finds in `idr.secrets-used`.
     */
-    types.settingsSecret = lib.types.addCheck idr-lib.types.secret (value: idr-lib.isSecret value || (builtins.isAttrs value && (value ? sopsFile || builtins.isAttrs (value.previousOf or null))));
+    types.settingsSecret = let
+      inherit (import ./generation.nix {inherit lib idr-lib;}) isRelation;
+    in
+      lib.types.addCheck idr-lib.types.secret (value: idr-lib.isSecret value || (builtins.isAttrs value && (value ? sopsFile || builtins.isAttrs (value.previousOf or null) || isRelation value)));
 
     /**
     Check whether a value is a resolved secret: one with the fields that tell
@@ -1552,7 +1720,7 @@ in
     # Arguments
 
     name
-    : The certificate's name, as in `idr.certs`
+    : The certificate's name, as in `idr.secrets`
 
     sopsFile
     : The JSON SOPS file holding the certificate
@@ -1566,7 +1734,7 @@ in
       else throw "Certificate ${name}: domains can only be read from a JSON file, not ${toString sopsFile}.";
 
     /**
-    The public certificate of a certificate authority of `idr.certs`, as a PEM
+    The public certificate of a certificate authority of `idr.secrets`, as a PEM
     file in the store, for programs that connect to holders of certificates
     that it signed. It changes when the authority is replaced, which restarts
     a unit that names it at the next deployment. Reading it makes no machine a
@@ -1579,7 +1747,7 @@ in
     # Arguments
 
     name
-    : The authority's name, as in `idr.certs`
+    : The authority's name, as in `idr.secrets`
 
     sopsFile
     : The JSON SOPS file holding the authority
@@ -1621,9 +1789,8 @@ in
     What `idr-update-certs` saved for a certificate in a SOPS file, for a
     machine to use: the secrets `cert`, `certKey` and `certPem` and the
     `domains` of a certificate, or the secret `caKey` and the public `caCert`
-    of a certificate authority. A project's `idr.certs.<name>` has the same
-    fields; this is for a file without a declaration, such as another
-    project's.
+    of a certificate authority. Use `idr.secrets.<name>.certificate` for
+    declared certificates and this function for a SOPS file alone.
 
     # Example
 
@@ -1656,10 +1823,11 @@ in
       sopsFile,
       ca ? lib.hasSuffix ".json" (toString sopsFile) && (lib.importJSON sopsFile) ? "${name}_ca_cert_unencrypted",
       recipientMachines ? [],
+      rotationKey ? null,
     }: let
       secret = field:
         idr-lib.secretFrom "${name}_${field}" {
-          inherit sopsFile recipientMachines;
+          inherit sopsFile recipientMachines rotationKey;
           format =
             if lib.hasSuffix ".json" (toString sopsFile)
             then "json"
@@ -1713,13 +1881,13 @@ in
         types.certificate :: OptionType
 
 
-    A certificate declared in a project's `idr.certs`, as
-    `top.config.idr.certs.<name>`: its name, SOPS file and the machines of
+    A certificate declared in a project's `idr.secrets`, as
+    `top.config.idr.secrets.<name>.certificate`: its name, SOPS file and the machines of
     other projects that read it.
     */
     types.certificate = lib.mkOptionType {
       name = "certificate";
-      description = "certificate declared in idr.certs";
+      description = "certificate declared in idr.secrets";
       check = value: lib.isAttrs value && value ? name && value ? sopsFile && value ? recipientMachines;
       # Several modules may name the same certificate.
       merge = loc: defs: oneCertificate "The option `${lib.showOption loc}' in ${lib.showFiles (lib.getFiles defs)}" (map (def: def.value) defs);
@@ -1742,7 +1910,7 @@ in
       (certificates: lib.mapAttrs (name: oneCertificate "Certificate ${name}") (lib.groupBy (certificate: certificate.name) certificates))
       (lib.types.attrsOf (lib.mkOptionType {
         name = "certificateOrFile";
-        description = "certificate declared in idr.certs, or its SOPS file";
+        description = "certificate declared in idr.secrets, or its SOPS file";
         check = value: lib.types.path.check value || idr-lib.types.certificate.check value;
         merge = loc: defs: oneCertificate "The option `${lib.showOption loc}' in ${lib.showFiles (lib.getFiles defs)}" (map (def: def.value) defs);
       }));

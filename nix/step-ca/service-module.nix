@@ -41,6 +41,24 @@ top: {
     else if lib.isList value
     then map marked value
     else value;
+  # A new project's public signing chain arrives after the shell has
+  # collected the secret inputs. Force its path only when rendering ca.json.
+  certificates = {
+    root = "${cfg.rootCertificate}";
+    crt =
+      if cfg.certificate != null
+      then "${cfg.certificate}"
+      else if managedSigner
+      then "${pkgs.runCommand "step-ca-intermediate.pem" {
+          nativeBuildInputs = [pkgs.openssl];
+          root = cfg.rootCertificate;
+          chain = cfg.key.certificate.caChain;
+        } ''
+          openssl verify -no_check_time -trusted "$root" -untrusted "$chain" "$chain"
+          cp "$chain" "$out"
+        ''}"
+      else cfg.key.certificate.caChain or (throw "step-ca on ${unit}: set certificate or use a key declared with generate.ca.");
+  };
   template = pkgs.writeText "${instance}-ca.json" (builtins.toJSON (marked cfg.settings));
   render = pkgs.writers.writeNu "step-ca-render" ''
     # Prints ca.json with the text of each secret, which the environment
@@ -67,11 +85,13 @@ top: {
       sleep 1sec
     }
   '';
+  settingsSecrets = secretsIn (removeAttrs cfg.settings ["root" "crt"]);
   configFile = config.idr.secrets.step-ca;
   retry = pkgs.writers.writeNu "step-ca-retry" {
     makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.systemd pkgs.coreutils])];
   } (builtins.readFile ./retry.nu);
   secrets = [cfg.key] ++ lib.optional (cfg.password != null) cfg.password;
+  managedSigner = cfg.key ? certificate.caChain && !cfg.key.certificate.isRoot && cfg.certificate == null && cfg.password == null;
   cluster = "${config.idr.mesh.id}-step-ca";
   metricsPort =
     if cfg.port == 9001
@@ -109,6 +129,8 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    (top.idr-lib.blockSecretRotation "The step-ca signing key and its password must match the deployed certificate and key file."
+      (lib.optionals (!managedSigner) secrets))
     top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
@@ -133,8 +155,9 @@ in {
       description = "The root certificate, in PEM, which the authority's clients trust.";
     };
     certificate = mkOption {
-      type = types.path;
-      description = "The certificate, in PEM, of the key that signs: an intermediate of `rootCertificate`, or the root itself.";
+      type = types.nullOr types.path;
+      default = null;
+      description = "The signing certificate in PEM, an intermediate of `rootCertificate` or the root itself. Leave null to follow the chain of a signing key declared with `generate.ca`.";
     };
     key = mkOption {
       type = top.idr-lib.types.secret;
@@ -157,6 +180,7 @@ in {
     };
     settings = mkOption {
       type = types.attrsOf json;
+      apply = settings: settings // lib.optionalAttrs (cfg.certificate == null) certificates;
       default = {};
       example = lib.literalExpression ''
         {
@@ -175,19 +199,19 @@ in {
   };
 
   config = {
-    idr.step-ca.settings = {
-      root = "${cfg.rootCertificate}";
-      crt = "${cfg.certificate}";
-      key = toString cfg.key.path;
-      address = "[::]:${toString cfg.port}";
-      metricsAddress = lib.mkIf config.idr.telemetry.collecting (lib.mkDefault "127.0.0.1:${toString metricsPort}");
-      db = lib.mkDefault {
-        type = "badgerv2";
-        dataSource = "${state}/db";
+    idr.step-ca.settings =
+      lib.optionalAttrs (cfg.certificate != null) certificates
+      // {
+        key = toString cfg.key.path;
+        address = "[::]:${toString cfg.port}";
+        metricsAddress = lib.mkIf config.idr.telemetry.collecting (lib.mkDefault "127.0.0.1:${toString metricsPort}");
+        db = lib.mkDefault {
+          type = "badgerv2";
+          dataSource = "${state}/db";
+        };
+        # Each request in the journal, with the reason of a refusal.
+        logger.format = lib.mkDefault "text";
       };
-      # Each request in the journal, with the reason of a refusal.
-      logger.format = lib.mkDefault "text";
-    };
 
     idr.telemetry = lib.mkIf (metrics != null) {
       metrics.step-ca = {
@@ -202,10 +226,10 @@ in {
     };
 
     idr.secrets.step-ca = {
-      secrets = lib.listToAttrs (map (secret: lib.nameValuePair (variable secret) secret) (lib.unique (secretsIn cfg.settings)));
+      secrets = lib.listToAttrs (map (secret: lib.nameValuePair (variable secret) secret) (lib.unique settingsSecrets));
       exec = "${render} ${template}";
     };
-    idr.secrets-used = secrets ++ secretsIn cfg.settings;
+    idr.secrets-used = secrets ++ settingsSecrets;
     # A reload keeps the key's password and the database of step-ca's start.
     idr.secrets-reloads = [configFile.reloadTarget cfg.key.reloadTarget];
     idr.secrets-restarts =

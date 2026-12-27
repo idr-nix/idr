@@ -2,12 +2,8 @@
 # root: before etcd starts, each day, and when the authority changes. etcd
 # reads the served files again at each handshake, so nothing restarts.
 #
-# The state holds the authority that the member last issued with, and its key.
-# When the configured authority is another one, the member signs the new
-# authority's certificate with that key, which it then no longer has, and
-# serves the result after its certificate: clients that still trust only the
-# replaced authority accept the member through it. It keeps the last few such
-# cross-certificates, each leading one authority further back.
+# A generated authority supplies the whole presentation chain. With a
+# bare authority file, the member keeps its key to sign the next one.
 
 def must [what: string] {
   let result = $in
@@ -42,35 +38,27 @@ def alternative [name: string] {
   if $bare =~ '^[0-9]+(\.[0-9]+){3}$' or $bare =~ ':' { $"IP:($bare)" } else { $"DNS:($bare)" }
 }
 
-def main [
-  directory: string    # the member's directory
-  authority: string    # the authority's certificate
-  key: string          # the authority's key
-  group: string        # the group that reads the served key
-  keep: int            # cross-certificates to keep
-  days: int            # the certificate's validity
-  metrics: string      # a file for the certificate's expiry as a metric, or ""
-  ...names: string     # the names and addresses that clients connect to
-] {
-  umask rwx------ | ignore
-  # Only root enters the state; the group reads what is served.
-  let state = $directory | path join state
-  let served = $directory | path join served
+def presentation [state: string, authority: string, bundle: string, root: bool, key: string, keep: int] {
   let crosses = $state | path join cross
-  mkdir $directory $state $served $crosses
-  ^chmod 0755 $directory
-  ^chmod 0700 $state $crosses
-  ^chgrp $group $served
-  ^chmod 0750 $served
-  # The key as of now, read once: a deployment may replace it meanwhile. A
-  # run of a deployment that another has replaced may find the key of another
-  # authority than its own: it changes nothing.
-  let incoming = $state | path join ca.key.incoming
-  open --raw $key | put $incoming "0600"
-  if (^openssl x509 -in $authority -noout -pubkey | complete).stdout != (^openssl pkey -in $incoming -pubout | complete).stdout {
-    rm --force $incoming
-    error make {msg: "The certificate authority's key is not that of its certificate; a newer deployment issues with them."}
+  if $bundle != "" {
+    # A self-signed root would terminate verification before a client
+    # could find the signature by its preceding authority.
+    let pem = open --raw $bundle
+    let first = open --raw $authority | str trim
+    if not ($pem | str starts-with $first) { error make {msg: "Inconsistent authority chain"} }
+    let chain = if $root { $pem | str substring ($first | str length).. | str trim --left } else { $pem }
+    rm -f ($state | path join ca.key) ($state | path join ca.key.incoming)
+    # A member adopting its existing root may already serve signatures
+    # for older clients. Keep only those public links until this root
+    # changes or a published chain replaces them.
+    let held = $state | path join ca.pem
+    if $root and ($chain | is-empty) and ($held | path exists) and ($crosses | path exists) and (fingerprint $held) == (fingerprint $authority) {
+      return (numbered $crosses | first $keep | each {|file| open --raw $file } | str join)
+    }
+    rm -rf $crosses $held
+    return $chain
   }
+  mkdir $crosses
   let held = $state | path join ca.pem
   let held_key = $state | path join ca.key
 
@@ -91,7 +79,10 @@ def main [
     let cross = $crosses | path join $"($last + 1 | fill --alignment right --character '0' --width 12).pem"
     # Valid from an hour ago, for clients whose clock is behind.
     let since = (date now) - 1hr | date to-timezone UTC | format date "%Y%m%d%H%M%SZ"
-    (^openssl x509 -in $authority -CA $held -CAkey $held_key -not_before $since -not_after 99991231235959Z -out $"($cross).new"
+    # The new root's own key identifier would point clients at itself.
+    let extensions = $state | path join cross.ext
+    "authorityKeyIdentifier=keyid,issuer" | save --force $extensions
+    (^openssl x509 -in $authority -CA $held -CAkey $held_key -extfile $extensions -not_before $since -not_after 99991231235959Z -out $"($cross).new"
       | complete | must "sign the new authority with the replaced one" | ignore)
     ^mv -T $"($cross).new" $cross
     print "The certificate authority changed: clients of the replaced one are served through a cross-certificate."
@@ -99,20 +90,53 @@ def main [
   # The certificate first: with only it replaced, the pair does not match,
   # and the next run signs nothing with it.
   open --raw $authority | put $held "0644"
-  ^mv -T $incoming $held_key
+  $key | put $held_key "0600"
   let kept = numbered $crosses
   $kept | skip $keep | each {|file| rm $file } | ignore
+
+  numbered $crosses | first $keep | each {|file| open --raw $file } | str join
+}
+
+def main [
+  directory: string    # the member's directory
+  authority: string    # the authority's certificate
+  bundle: string       # published chain, or empty for a bare authority
+  root: bool           # whether the first certificate is a root
+  key: string          # the authority's key
+  group: string        # the group that reads the served key
+  keep: int            # cross-certificates to keep
+  days: int            # the certificate's validity
+  metrics: string      # a file for the certificate's expiry as a metric, or ""
+  ...names: string     # the names and addresses that clients connect to
+] {
+  umask rwx------ | ignore
+  # Only root enters the state; the group reads what is served.
+  let state = $directory | path join state
+  let served = $directory | path join served
+  mkdir $directory $state $served
+  ^chmod 0755 $directory
+  ^chmod 0700 $state
+  ^chgrp $group $served
+  ^chmod 0750 $served
+  # Check the same key snapshot that will sign the leaf. A deployment
+  # may replace the file while this run is in progress.
+  let signing = open --raw $key
+  let pub = $signing | ^openssl pkey -pubout -passin pass: | complete | must "read the authority key"
+  if (^openssl x509 -in $authority -noout -pubkey | complete | must "read the authority") != $pub {
+    error make {msg: "The signing key does not match the configured etcd authority."}
+  }
+  let chain = presentation $state $authority $bundle $root $signing $keep
 
   let leaf = $state | path join leaf.pem
   let leaf_key = $state | path join leaf.key
   let leaf_names = $state | path join leaf.names
   # What the certificate is issued for: with other names or another validity,
   # it is issued again.
-  let issued_for = $"($days) ($names | str join ',')"
+  let issued_for = $"(fingerprint $authority) ($days) ($names | str join ',')"
   let usable = (
     ($leaf | path exists) and ($leaf_key | path exists) and ($leaf_names | path exists)
     and (open --raw $leaf_names | str trim) == $issued_for
-    and (^openssl verify -CAfile $held $leaf | complete).exit_code == 0
+    and (^openssl verify -partial_chain -CAfile $authority $leaf | complete).exit_code == 0
     # The key of this certificate, not of one that a run cut short began.
     and (^openssl x509 -in $leaf -noout -pubkey | complete).stdout == (^openssl pkey -in $leaf_key -pubout | complete).stdout
     # Issued less than half a day ago: each daily run, whenever it starts
@@ -131,16 +155,21 @@ def main [
       $"subjectAltName=($names | each {|name| alternative $name } | str join ',')"
     ] | str join "\n" | save --force $extensions
     let from = (date now) - 1hr | date to-timezone UTC | format date "%Y%m%d%H%M%SZ"
-    let until = (date now) + ($days * 1day) | date to-timezone UTC | format date "%Y%m%d%H%M%SZ"
-    (^openssl x509 -req -in $request -CA $held -CAkey $held_key -not_before $from -not_after $until -extfile $extensions
+    let deadline = if (^openssl x509 -in $authority -noout -checkend ($days * 86400) | complete).exit_code == 0 {
+      (date now) + ($days * 1day)
+    } else {
+      ^openssl x509 -in $authority -noout -enddate | complete | must "read the authority's expiry" | str trim | str replace "notAfter=" "" | into datetime
+    }
+    let until = $deadline | date to-timezone UTC | format date "%Y%m%d%H%M%SZ"
+    ($signing | ^openssl x509 -req -in $request -CA $authority -CAkey /dev/stdin -not_before $from -not_after $until -extfile $extensions
       -out $"($leaf).new" | complete | must "issue the member's certificate" | ignore)
+    ^openssl verify -partial_chain -CAfile $authority $"($leaf).new" | complete | must "verify the member's certificate" | ignore
     ^mv -T $"($leaf_key).new" $leaf_key
     ^mv -T $"($leaf).new" $leaf
     $issued_for | save --force $leaf_names
     rm --force $request $extensions
   }
 
-  let chain = [$leaf] ++ (numbered $crosses | first $keep)
   let served_key = $served | path join key.pem
   let before = if ($served_key | path exists) { open --raw $served_key } else { "" }
   if $before != (open --raw $leaf_key) {
@@ -149,7 +178,7 @@ def main [
   # Each time: a run cut short may have left the key to root alone.
   ^chgrp $group $served_key
   ^chmod 0640 $served_key
-  $chain | each {|file| open --raw $file } | str join | put ($served | path join cert.pem) "0644"
+  (open --raw $leaf) + $chain | put ($served | path join cert.pem) "0644"
 
   if $metrics != "" {
     let ends = ^openssl x509 -in $leaf -noout -enddate | complete | must "read the certificate's end" | str trim | str replace "notAfter=" "" | into datetime | format date "%s"

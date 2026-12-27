@@ -141,6 +141,11 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    (top.idr-lib.blockSecretRotation "The Telegram bridge on ${unit} and the homeserver accept only one token per direction. Change the registration together."
+      [(appservice.as_token or null) (appservice.hs_token or null)])
+    (top.idr-lib.blockSecretRotation "The Telegram bridge on ${unit} needs encryption.pickle_key to read existing encrypted state." [
+      (encryption.pickle_key or null)
+    ])
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
     (lib.modules.importApply ./telemetry.nix top)

@@ -1,25 +1,34 @@
 # Copied into the generated role by the test, as the documented example.
-top: {lib, ...}: let
-  certificate = domain: file: {
+top: {
+  lib,
+  config,
+  ...
+}: let
+  certificate = domain: file: extra: {
     sopsFile = file;
-    domains = [domain];
-    email = "operator@example.test";
-    legoFlags = ["--http" "--http.webroot" "/var/lib/acme-http"];
-    envRename.LEGO_CA_CERTIFICATES = "IDR_TEST_ACME_CA";
+    generate.acme =
+      {
+        domains = [domain];
+        email = "operator@example.test";
+        legoFlags = ["--http" "--http.webroot" "/var/lib/acme-http"];
+        envRename.LEGO_CA_CERTIFICATES = "IDR_TEST_ACME_CA";
+      }
+      // extra;
   };
 in {
   flake.modules.nixos.role-tls = lib.modules.importApply ./nixos-module.nix top;
-  idr.certs = {
-    tls-first = certificate "first.example.test" ./certs.enc.yaml;
-    tls-second = certificate "second.example.test" ./certs.enc.yaml;
-    tls-third = certificate "third.example.test" ./certs.enc.json;
+  idr.secrets = {
+    tls-first = certificate "first.example.test" ./certs.enc.yaml {} // {rotate = null;};
+    tls-second = certificate "second.example.test" ./certs.enc.yaml {};
+    tls-third = certificate "third.example.test" ./certs.enc.json {};
     # As from a private authority, which the fixture's ACME server stands for.
-    tls-fourth = certificate "second.example.test" ./certs.enc.yaml // {acmeServer = "https://acme.test:14000/dir?private";};
+    tls-fourth = certificate "second.example.test" ./certs.enc.yaml {acmeServer = "https://acme.test:14000/dir?private";};
     # Made by the updater itself, with no ACME account.
     tls-authority = {
       sopsFile = ./authority.enc.json;
-      domains = ["internal.example.test" "192.0.2.1"];
-      ca = true;
+      generate.ca.domains = ["internal.example.test" "192.0.2.1"];
     };
+    root.certificateOf = config.idr.secrets.tls-authority;
+    next-root.nextOf = config.idr.secrets.root;
   };
 }

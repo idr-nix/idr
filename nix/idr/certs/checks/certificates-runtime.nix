@@ -15,10 +15,7 @@ top: {lib, ...}: {
         pkgs,
         ...
       }: let
-        cert = top.idr-lib.certificate {
-          name = "tls-first";
-          sopsFile = "${issued}/certs.enc.yaml";
-        };
+        cert = config.idr.secrets;
         references = [cert.cert cert.certKey cert.certPem];
       in {
         imports = with top.self.modules.nixos; [sops secrets];
@@ -38,7 +35,18 @@ top: {lib, ...}: {
           "C /var/lib/sops-nix/key.txt 0400 root root - ${issued}/operator.age"
         ];
         systemd.services.sops-install-secrets.after = ["systemd-tmpfiles-setup.service"];
-        idr.secrets-used = references;
+        idr.secrets = {
+          certKey = {
+            key = "tls-first";
+            sopsFile = "${issued}/certs.enc.yaml";
+            generate.acme = {
+              domains = ["first.example.test"];
+              email = "operator@example.test";
+            };
+          };
+          cert.certificateOf = cert.certKey;
+          certPem.combinedPemOf = cert.certKey;
+        };
         environment.systemPackages = [pkgs.curl pkgs.openssl];
         networking.hosts."127.0.0.1" = ["first.example.test"];
         users.users.tls-app = {

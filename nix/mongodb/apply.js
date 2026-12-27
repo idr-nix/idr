@@ -7,13 +7,16 @@ const mesh = path => {
   return record;
 };
 const check = JSON.parse(process.env.IDR_MONGO_CHECK);
+let generation;
 function current() {
   if (plan.router) {
     const lease = mesh("leases/mongodb-apply");
     if (!lease.held || Date.now() >= lease.until * 1000) quit();
   }
   const result = require("child_process").execFileSync(check[0], [...check.slice(1), "--json"]);
-  return JSON.parse(result.toString()).generation;
+  const observed = JSON.parse(result.toString()).generation;
+  if (generation !== undefined && generation !== observed) quit();
+  return observed;
 }
 const own = mesh("host/instance").state;
 const host = name => name + "." + plan.id + ".mesh:" + plan.port;
@@ -46,7 +49,7 @@ if (plan.replicaSet && !hello.setName) {
   quit();
 }
 if (!hello.isWritablePrimary) quit();
-const generation = current();
+generation = current();
 try {
   db.auth("idr", plan.adminPassword);
 } catch (error) {
@@ -62,9 +65,14 @@ try {
 }
 // Revocations must still run when a new member or shard is unreachable.
 const managed = "idr-" + plan.id;
-const existing = db.getUsers().users;
-for (const user of existing) {
-  if (user.customData?.managed === managed && !Object.hasOwn(plan.users, user.user)) {
+const existing = new Map(db.getUsers().users.map(u => [u.user, u]));
+function expired(grant) {
+  return grant.expires !== undefined && (Date.now() >= grant.expires * 1000 ||
+    grant.password === plan.users[grant.currentUser]?.password ||
+    grant.password === plan.users[grant.nextUser]?.password);
+}
+for (const user of existing.values()) {
+  if (user.customData?.managed === managed && (!Object.hasOwn(plan.users, user.user) || expired(plan.users[user.user]))) {
     current();
     db.dropUser(user.user);
   }
@@ -141,17 +149,17 @@ if (plan.pbm && !db.getRole("idr-pbm")) {
   ], roles: []});
 }
 for (const [user, grant] of Object.entries(plan.users)) {
-  const before = existing.find(u => u.user === user);
+  if (expired(grant)) continue;
+  const before = existing.get(user);
+  if (before && before.customData?.managed !== managed) throw Error("Unmanaged login " + user);
+  const roles = grant.roles.map(r => typeof r === "string" ? {role:r, db:"admin"} : r);
+  const replace = !before || generation !== before.customData.generation;
+  if (!replace && roles.length === before.roles.length &&
+      roles.every(r => before.roles.some(b => b.role === r.role && b.db === r.db))) continue;
+
   current();
-  if (!before) {
-    db.createUser({user, pwd: grant.password, roles: grant.roles, customData: {managed, generation}});
-  } else {
-    if (before.customData?.managed !== managed) throw Error("Unmanaged login " + user);
-    const roles = grant.roles.map(r => typeof r === "string" ? {role:r, db:"admin"} : r);
-    if (generation !== before.customData.generation) {
-      db.updateUser(user, {roles, pwd: grant.password, customData: {managed, generation}});
-    } else if (roles.length !== before.roles.length || roles.some(r => !before.roles.some(b => b.role === r.role && b.db === r.db))) {
-      db.updateUser(user, {roles});
-    }
-  }
+  if (expired(grant)) continue;
+  const update = replace ? {roles, pwd: grant.password, customData: {managed, generation}} : {roles};
+  if (!before) db.createUser({user, ...update});
+  else db.updateUser(user, update);
 }

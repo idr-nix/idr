@@ -9,8 +9,9 @@ stay on the mesh. One bridge can serve many Telegram accounts.
 
 Register a [Telegram application](https://core.telegram.org/api/obtaining_api_id).
 Replace `12345678` with its numeric ID and put its API hash in SOPS.
-Run `openssl rand -hex 32` separately for each application service token
-and for the bridge's encryption key. The Matrix and bridge machines need
+IDR [generates](../secrets/README.md#generate-a-sops-value) both application
+service tokens and the bridge's encryption key once. Each side accepts
+one token per direction, so keep `rotate = null`. The Matrix and bridge machines need
 the registration file and their shared mesh PSK. Keep the API hash and
 encryption key on the bridge machines.
 
@@ -28,7 +29,7 @@ system.services = {
     ];
     idr.mesh.id = telegramId;
     idr.mesh.peers.${matrixId} = {
-      psk.sopsFile = ./matrix-psk.enc.json;
+      psk = {sopsFile = ./matrix-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       inbound.appservice = {
         proto = "tcp";
         inherit (config.idr.mautrix-telegram.settings.appservice) port;
@@ -40,8 +41,8 @@ system.services = {
         address = "http://${matrixId}.mesh:8008";
       };
       appservice = {
-        as_token = {sopsFile = ./registration.enc.json; key = "as_token";};
-        hs_token = {sopsFile = ./registration.enc.json; key = "hs_token";};
+        as_token = {sopsFile = ./registration.enc.json; key = "as_token"; generate.random.bytes = 32; rotate = null;};
+        hs_token = {sopsFile = ./registration.enc.json; key = "hs_token"; generate.random.bytes = 32; rotate = null;};
       };
       network = {
         api_id = 12345678;
@@ -53,12 +54,13 @@ system.services = {
         allow = true;
         default = true;
         msc4190 = true;
-        pickle_key = {sopsFile = ./telegram.enc.json; key = "pickle_key";};
+        pickle_key = {sopsFile = ./telegram.enc.json; key = "pickle_key"; generate.random.bytes = 32; rotate = null;};
       };
     };
+    idr.secrets.edge-psk = {sopsFile = ./edge-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     idr.envoy.gateways.edge = {
       id = edgeId;
-      psk.sopsFile = ./edge-psk.enc.json;
+      psk = top.inputs.idr.lib.secretSourceOf config.idr.secrets.edge-psk;
       egress.listeners = [];
       egress.forwardProxy = {allowPublic = true; tls = false;};
     };

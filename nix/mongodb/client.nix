@@ -10,11 +10,15 @@
 }: {
   config,
   lib,
+  systemdPackage,
   ...
 }: let
   cfg = config.idr.mongodb-client.${name};
+  pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
   key = "mongodb-${name}";
   password = config.idr.secrets.${key};
+  reload = cfg.onChange == "reload";
+  credentials = top.idr-lib.loginCredentials pkgs "${password.source.identity}-credentials" client.activeUser password;
   query = lib.concatStringsSep "&" (lib.mapAttrsToList (k: v: "${lib.escapeURL k}=${lib.escapeURL (
       if lib.isBool v
       then lib.boolToString v
@@ -34,12 +38,18 @@ in {
     ];
     idr.mesh.srv.${id}."_mongodb._tcp.seed" = port;
     idr.secrets.${key} = top.idr-lib.secretSourceOf client.passwords.${client.activeUser};
-    idr.secrets-used = [password];
-    idr.secrets-restarts = [password.restartTarget];
-    systemd.service.serviceConfig.SupplementaryGroups = [password.group];
+    idr.secrets-used = [password] ++ lib.optional reload credentials;
+    idr.secrets-restarts = lib.mkIf (!reload) [password.restartTarget];
+    idr.secrets-reloads = lib.mkIf reload [credentials.reloadTarget];
+    systemd.service.restartTriggers = lib.mkIf (!reload && client.rotation != null) [client.activeUser];
+    systemd.service.serviceConfig.SupplementaryGroups = [password.group] ++ lib.optional reload credentials.group;
     idr.mongodb-client.${name} = {
       host = "seed.${id}.mesh";
       inherit password replicaSet;
+      credentials =
+        if reload
+        then credentials
+        else null;
       inherit (client) database;
       user = client.activeUser;
       options =

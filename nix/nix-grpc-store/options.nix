@@ -319,7 +319,7 @@ in {
     certFile = mkOption {
       type = types.nullOr file;
       default = null;
-      example = lib.literalExpression "top.config.idr.certs.\"tls-<role id>\".cert";
+      example = lib.literalExpression "top.config.idr.secrets.\"tls-<role id>\".certificate.cert";
       description = "nix-grpc-daemon's certificate with its chain, in PEM, as a path or a runtime secret. nix-grpc-daemon reads a renewed one within seconds. It presents the same certificate to its scheduler, and to niks3 unless `niks3.clientCertFile` names another. Uploads to niks3 take a renewed one only when nix-grpc-daemon starts again, so give niks3 that option when it verifies the certificate.";
     };
     keyFile = mkOption {
@@ -330,6 +330,7 @@ in {
     clientCaFile = mkOption {
       type = types.nullOr types.path;
       default = null;
+      example = lib.literalExpression ''top.config.idr.secrets."builder-ca-<role id>".certificate.caBundle'';
       description = ''
         PEM certificates of the authority that signs callers' certificates.
         A caller's certificate is then verified, and `accessRules` tell its

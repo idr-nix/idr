@@ -14,7 +14,7 @@ PostgreSQL 15 or newer. Use the application role's mesh ID.
 system.services.errors-db.idr.postgresql = {
   clients.errors = {
     meshId = "aaaaaaaaaaaa";
-    psk = {sopsFile = ./errors.enc.json; key = "psk";};
+    psk = {sopsFile = ./errors.enc.json; key = "psk"; generate.wireguard.psk = true;};
   };
   databases.errors.extensions = ["pg_trgm"];
 };
@@ -30,6 +30,7 @@ application on that port with the same PSK.
 top: {config, lib, ...}: let
   role = "errors-${(lib.importJSON ./meta.json).id}";
   db = top.self.nixosConfigurations.db-1.config.system.services.errors-db;
+  storage = top.self.nixosConfigurations.storage-1.config.system.services.gateway;
   secret = key: {sopsFile = ./errors.enc.json; inherit key;};
 in {
   key = toString ./nixos-module.nix;
@@ -39,22 +40,23 @@ in {
       imports = [
         top.inputs.idr.modules.service.glitchtip
         db.idr.postgresql.clients.errors.module
+        storage.idr.mesh.peers."aaaaaaaaaaaa".module
       ];
       idr.mesh.id = "aaaaaaaaaaaa";
-      idr.mesh.peers."cccccccccccc".psk = secret "storage-psk";
       idr.mesh.peers."bbbbbbbbbbbb".names = ["auth.example.com"];
+      idr.secrets.ingress-psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.envoy.gateways.public = {
         id = "bbbbbbbbbbbb";
-        psk = secret "ingress-psk";
-        ingress.certificates = [top.config.idr.certs."tls-${(lib.importJSON ./meta.json).id}"];
+        psk = top.inputs.idr.lib.secretSourceOf config.idr.secrets.ingress-psk;
+        ingress.certificates = [top.config.idr.secrets."tls-${(lib.importJSON ./meta.json).id}".certificate];
       };
       idr.glitchtip = {
         port = 8000;
         settings = {
           GLITCHTIP_DOMAIN = "https://errors.example.com";
           DATABASE_URL = config.idr.postgresql-client.errors.url;
-          SECRET_KEY = secret "signing";
-          AWS_S3_ENDPOINT_URL = "http://cccccccccccc.mesh";
+          SECRET_KEY = secret "signing" // {generate.password.length = 64;};
+          AWS_S3_ENDPOINT_URL = "http://${storage.idr.mesh.id}.mesh";
           AWS_STORAGE_BUCKET_NAME = "errors";
           AWS_ACCESS_KEY_ID = "AKIAEXAMPLE000000001";
           AWS_SECRET_ACCESS_KEY = secret "storage";
@@ -169,7 +171,7 @@ happen in GlitchTip. Configure mail for recovery.
 ```nix
 system.services.errors.idr.glitchtip.settings = {
   INITIAL_USER_EMAIL = "alice@example.com";
-  INITIAL_USER_PASSWORD = {sopsFile = ./bootstrap.enc.json; key = "password";};
+  INITIAL_USER_PASSWORD = {sopsFile = ./bootstrap.enc.json; key = "password"; generate.password = {}; rotate = null;};
   EMAIL_HOST = "mail.example.com";
   EMAIL_PORT = 587;
   EMAIL_USE_TLS = true;
@@ -241,12 +243,25 @@ A crash can interrupt in-flight requests. Keep PostgreSQL backups and
 corresponding object storage or local uploads. Back up before upgrades
 and review upstream schema compatibility before rolling across versions.
 
-Rotate credentials in stages. Finish each deployment on all affected
-machines before starting the next.
+For a rotating `generate.password` or `generate.random` signing key, IDR
+gives Django the [next key](../secrets/README.md#prepare-the-next-value)
+and retains the previous key. Deploy this configuration on every replica
+before the first rotation. Then run `idr-rotate-keys --generated` and
+deploy all replicas within 24 hours in any order.
 
-- Add the new signing key to `secretKeyFallbacks`. Once every replica
-  accepts it, swap it with `settings.SECRET_KEY`. Keep the old fallback
-  until sessions and tokens signed before the last switch have expired.
+Set `idr.glitchtip.maxSignedLifetime` to the longest session or signed
+token lifetime in seconds. It defaults to the longer of `SESSION_COOKIE_AGE`
+(14 days by default) and three days for account links. The previous key
+remains valid for this duration plus two days for the rollout and clock
+margin. Keep `rotate = null` if a custom authentication backend reads
+only the current key.
+
+For staged changes, finish each deployment before starting the next.
+
+- For a manual signing key, add its successor to `secretKeyFallbacks`.
+  Once every replica accepts it, swap it with `settings.SECRET_KEY`.
+  Keep the old fallback until sessions and tokens signed before the
+  last switch have expired.
 - Add a second DSN or storage key. Verify the new DSN by sending an event
   or the storage key by reading and writing an object. Switch consumers.
   Remove the old key after every consumer has switched.

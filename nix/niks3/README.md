@@ -21,28 +21,33 @@ top: {config, lib, ...}: let
   inherit (lib.importJSON ./meta.json) id;
   roleName = "cache-${id}";
   cfg = config.idr.roles.${roleName};
-  ingressId = (lib.importJSON ../ingress/meta.json).id;
-  postgresId = (lib.importJSON ../postgres/meta.json).id;
-  objectsId = (lib.importJSON ../objects/meta.json).id;
+  ingressId = top.self.nixosConfigurations.ingress-1.config.system.services.ingress.idr.mesh.id;
+  postgresId = top.self.nixosConfigurations.postgres-1.config.system.services.postgres.idr.mesh.id;
+  objectsId = top.self.nixosConfigurations.objects-1.config.system.services.objects.idr.mesh.id;
 in {
   key = toString ./nixos-module.nix;
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the binary cache";
 
   config = lib.mkIf cfg.enable {
-    system.services.cache = {
+    system.services.cache = {config, ...}: {
       imports = [top.inputs.idr.modules.service.niks3];
       idr.mesh.id = id;
       idr.mesh.peers.${postgresId} = {
-        psk = {sopsFile = ./cache.enc.json; key = "postgres-psk";};
+        psk = {sopsFile = ./postgres-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         names = ["postgres.internal.example.com"];
       };
       idr.mesh.peers.${objectsId} = {
-        psk = {sopsFile = ./cache.enc.json; key = "objects-psk";};
+        psk = {sopsFile = ./objects-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         names = ["objects.internal.example.com"];
+      };
+      idr.secrets.ingress-psk = {
+        sopsFile = ./ingress-psk.enc.json;
+        key = "psk";
+        generate.wireguard.psk = true;
       };
       idr.envoy.gateways.public = {
         id = ingressId;
-        psk = {sopsFile = ./cache.enc.json; key = "ingress-psk";};
+        psk = top.idr-lib.secretSourceOf config.idr.secrets.ingress-psk;
       };
 
       idr.niks3 = {
@@ -50,7 +55,11 @@ in {
         # Everyone who reaches the cache reads it.
         public = true;
         databasePassword = {sopsFile = ./cache.enc.json; key = "database-password";};
-        signingKeys."cache.example.com-1" = {sopsFile = ./cache.enc.json; key = "signing-key";};
+        signingKeys.cache = {
+          sopsFile = ./signing.enc.json;
+          key = "signer";
+          generate.nixSigningKey.name = "cache.example.com";
+        };
         settings = {
           server-url = "https://cache.example.com";
           cache-url = "https://cache.example.com";
@@ -61,7 +70,7 @@ in {
           s3-bucket = "cache";
           s3-access-key = "cache";
           s3-secret-key-path = {sopsFile = ./cache.enc.json; key = "s3-secret";};
-          api-token-path = {sopsFile = ./cache.enc.json; key = "api-token";};
+          api-token-path = {sopsFile = ./cache.enc.json; key = "api-token"; generate.random = {}; rotate = null;};
         };
       };
     };
@@ -73,14 +82,21 @@ Each machine, such as `cache-1`, sets `idr.roles."cache-<id>".enable = true`.
 The ingress role imports
 `top.self.nixosConfigurations.cache-1.config.system.services.cache.idr.envoy.gateways.public.module`.
 
-`cache.enc.json` holds, besides the PSKs:
+The development shell generates a named Nix signing key and prepares
+its successor in `signing.enc.json`. Give only the cache machines and
+signing operators access to this file. Deploy the [reader configuration](#read-the-cache)
+before the first rotation. To keep a manually supplied signing key, use
+`signingKeys."cache.example.com-1"` and store just the base64 part of the
+private key in its secret.
+
+Keep the PSKs in separate files so the peer machines receive only
+their own PSKs. The cache machines use `cache.enc.json` for the following.
 
 | Key | Value |
 |---|---|
 | `database-password` | The password of the database user `cache` |
 | `s3-secret` | The secret key of the S3 access key |
-| `api-token` | A random token with every permission, of at least 36 characters: for example the 64 of `openssl rand -hex 32` |
-| `signing-key` | The part after the colon of `nix key generate-secret --key-name cache.example.com-1` |
+| `api-token` | Generated 64-character token with every permission |
 
 ### Settings
 
@@ -146,18 +162,34 @@ which of the two is meant.
 
 ### Read the cache
 
-A machine reads the cache as any Nix substituter, with the public key of the
-cache's signing key, which `nix key convert-secret-to-public` prints:
+Read the public keys from the cache's declaration. The reader does not
+need to decrypt the signing file.
 
 ```nix
-# nix/role/workstation/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-nix.settings = {
-  extra-substituters = ["https://cache.example.com"];
-  extra-trusted-public-keys = ["cache.example.com-1:<base64-public-key>"];
-  # For a cache that asks its readers for a token.
-  netrc-file = "/home/alice/.config/nix/netrc";
-};
+# nix/role/workstation/nixos-module.nix
+top: {lib, config, ...}: let
+  inherit (lib.importJSON ./meta.json) id;
+  cache = top.self.nixosConfigurations.cache-1.config.system.services.cache;
+in {
+  # ... role options
+  config = lib.mkIf config.idr.roles."workstation-${id}".enable {
+    nix.settings = {
+      extra-substituters = ["https://cache.example.com"];
+      extra-trusted-public-keys = cache.idr.niks3.signingKeys.cache.publicKeys;
+      # For a cache that asks its readers for a token.
+      netrc-file = "/home/alice/.config/nix/netrc";
+    };
+  };
+}
 ```
+
+With [`idr-rotate-keys --generated`](../../docs/key-rotation.md#generated-secrets)
+the prepared key becomes current. Deploy the cache and its readers in
+either order. `publicKeys` includes the current and prepared keys and
+keeps earlier keys for previously signed paths. Retire an old public key
+only after its paths have been signed again or retired. A forced
+replacement drops previous trust and prepares a new successor. Readers
+can reject paths signed only by the discarded keys.
 
 On a machine without NixOS, the same settings go into the `nix.conf` of the
 Nix that downloads: the daemon's, on a multi-user installation.

@@ -40,11 +40,12 @@ in {
   signingKeys = mkOption {
     type = types.attrsOf idr-lib.types.secret;
     default = {};
-    example = lib.literalExpression ''{"cache.example.com-1" = config.idr.secrets.cache-signing-key;}'';
+    example = lib.literalExpression ''{cache = config.idr.secrets.cache-signing-key;}'';
     description = ''
-      Keys that the server signs with, by their names. Each secret is the
-      part after the colon of what `nix key generate-secret` prints. IDR
-      adds the keys to `settings.sign-key-path`.
+      Keys to add to `settings.sign-key-path`. With `generate.nixSigningKey`
+      each generation has its own name and the attribute is a local label.
+      For a manual key use its Nix key name as the attribute and put the
+      part after the colon of `nix key generate-secret` in the secret.
     '';
   };
   settings = mkOption {

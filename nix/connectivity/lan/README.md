@@ -77,8 +77,9 @@ machine that advertises itself, `port` for the challenges.
 ### Rotate the key
 
 [`idr-rotate-keys`](../../../docs/key-rotation.md) replaces the key when
-it is due, by default after 90 days. Commit the result and deploy the machine and all machines that
-trust it, in any order, within `retainFor` of the first, one day by default.
+it is due, by default after 90 days. Commit the result and deploy the machine
+and all machines that trust it in any order, within `retainFor` of the first.
+The default of 48 hours leaves a day of margin for a 24-hour deployment.
 Machines of other projects first need the updated flake input. Each machine
 goes on using the previous key for that long after its own deployment, so
 the addresses stay available. Rotate again only once all have been deployed

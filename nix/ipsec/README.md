@@ -26,7 +26,11 @@ in {
     imports = [top.inputs.idr.modules.service.ipsec];
     idr.mesh = {
       id = "111111111111";
-      peers.${sipId}.psk = {sopsFile = ./sip-mesh.enc.json; key = "psk";};
+      peers.${sipId}.psk = {
+        sopsFile = ./sip-mesh.enc.json;
+        key = "psk";
+        generate.wireguard.psk = true;
+      };
     };
     idr.ipsec = {
       localAddress = "203.0.113.1";
@@ -66,7 +70,8 @@ between its addresses and the customer's networks, such as ICMP.
 
 Allow UDP 500 and 4500 between the IKE endpoints, plus IP protocol 50 for
 native ESP. Set `forceEncapsulation = true` if the peer requires ESP over
-UDP. The IPsec gateway initiates by default. Set `initiate = false` for a responder.
+UDP. Coordinate changes of `authentication.psk` with the customer. If IDR
+generates it, set `rotate = null`. The IPsec gateway initiates by default. Set `initiate = false` for a responder.
 
 For certificate authentication, replace `authentication.psk` with
 `authentication.certificate` (leaf-first PEM chain), `authentication.privateKey`

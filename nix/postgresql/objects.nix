@@ -228,6 +228,10 @@ top: {
       \gexec
     '');
 in {
+  imports = [
+    (top.idr-lib.blockSecretRotation "PostgreSQL on ${config.systemd.unitName} accepts one password per role. Give clients a second role before changing their login."
+      (lib.mapAttrsToList (_: role: role.password) withPassword))
+  ];
   options.idr.postgresql = {
     roles = mkOption {
       type = types.attrsOf (types.submodule {

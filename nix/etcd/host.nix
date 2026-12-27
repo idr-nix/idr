@@ -52,26 +52,25 @@ in {
     ca = mkOption {
       type = types.nullOr types.raw;
       default = null;
-      example = lib.literalExpression ''top.config.idr.certs."etcd-<id>"'';
+      example = lib.literalExpression ''top.config.idr.secrets."etcd-<id>".certificate'';
       description = ''
-        The cluster's certificate authority from `idr.certs`,
-        declared with `ca = true`. The host member issues its own
-        certificate with it, for `publicHostname`, and issues it
-        again each day. This or `cert` and `certKey` make the
-        member serve HTTPS.
+        The signing authority for daily local issuance. A generated authority
+        supplies its own cross-certificates. To keep the signing key off the
+        member, leave this unset and provide `cert` and `certKey`.
       '';
     };
     certDays = mkOption {
       type = top.idr-lib.types.atLeast 3;
       default = 7;
-      description = "Days for which a certificate that the member issues with `ca` is valid.";
+      description = "Days for which a certificate that the member issues with `ca` is valid. In the issuing project the public trust bundle keeps prior authorities for at least this many days plus three days.";
     };
     crossCertificates = mkOption {
       type = types.ints.positive;
       default = 4;
       description = ''
-        How many replacements of `ca` back the member still serves
-        clients that trust only an earlier authority.
+        How many authorities back to cross-sign with a bare authority
+        file. For a generated CA, set `generate.ca.crossCertificates`
+        on the issuer instead.
       '';
     };
     cert = mkOption {

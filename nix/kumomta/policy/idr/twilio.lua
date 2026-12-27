@@ -78,11 +78,15 @@ end
 
 local function request(client, account, query)
   local key = kumo.secrets.load(account.apiKeySecret):gsub('[\r\n]+$', '')
-  if key == '' then error 'Empty Twilio API key' end
+  local sid = account.apiKeySid
+  if account.paired then
+    sid, key = key:match '^([^\r\n]+)\n([^\r\n]+)$'
+  end
+  if not key or key == '' then error 'Invalid Twilio API key' end
   local req = query and client:get(kumo.http.build_url(endpoint, query)) or client:post(endpoint)
-  req:basic_auth(account.apiKeySid, key)
+  req:basic_auth(sid, key)
   req:header('Content-Type', 'application/json')
-  return req
+  return req, sid
 end
 
 local function send(req, phase)
@@ -91,12 +95,13 @@ local function send(req, phase)
 end
 
 local function lookup(client, account, provider, query)
-  local res = send(request(client, account, query), 'lookup')
+  local req, sid = request(client, account, query)
+  local res = send(req, 'lookup')
   if not res then return end
   local status = res:status_code()
   if status == 200 then return kumo.serde.json_parse(res:text()) end
   if status == 429 or status == 503 then
-    receipts.pause(provider, account, status, res:headers()['retry-after'])
+    receipts.pause(provider, sid, status, res:headers()['retry-after'])
   end
 end
 
@@ -147,7 +152,7 @@ local function deliver(http, msg)
     receipts.record(msg:id(), job)
     kumo.reject(550, 'Twilio queue deadline passed')
   end
-  local req = request(http, account)
+  local req, sid = request(http, account)
   req:body(payload(msg, job.batch))
   -- A crash after this save, including one before reading the reply, must
   -- resume with a lookup. Only a definitive refusal can unlock another POST.
@@ -166,7 +171,7 @@ local function deliver(http, msg)
   if status == 429 or status == 503 or status == 401 or status == 403 or status == 404 then
     -- A forbidden sender need not affect other clients of the same account.
     if status ~= 403 and status ~= 404 then
-      local resume = receipts.pause(job.provider, account, status, response:headers()['retry-after'])
+      local resume = receipts.pause(job.provider, sid, status, response:headers()['retry-after'])
       msg:set_scheduling { first_attempt = resume, expires = job.expires }
     end
     retry(msg, job, 'Twilio HTTP ' .. status)

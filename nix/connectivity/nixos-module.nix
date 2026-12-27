@@ -52,7 +52,7 @@ top: {
     };
   };
   groups = client:
-    types.attrsOf (types.submodule {
+    types.attrsOf (types.submodule ({config, ...}: {
       options =
         {
           psk = mkOption {
@@ -61,7 +61,14 @@ top: {
           };
           previousPsk = mkOption {
             type = types.nullOr top.idr-lib.types.secret;
-            default = null;
+            default =
+              if (config.psk.source.rotationKey or null) != null
+              then {
+                previousOf = config.psk;
+                retainFor = 172800;
+              }
+              else null;
+            defaultText = "The previous PSK for 48 hours for a generated key, null otherwise.";
             description = "The retained introduction secret, when the publisher allows an overlap during rotation.";
           };
           ports = mkOption {
@@ -88,7 +95,7 @@ top: {
           };
           port = port 61009 "Connectivity listener of the remote machine.";
         };
-    });
+    }));
   slots = lib.filter (n: server != null && server."${n}Password" != null) ["nats" "turn"];
   credential = n: "idr-connectivity-${n}";
   current = n: config.idr.secrets.${credential n};

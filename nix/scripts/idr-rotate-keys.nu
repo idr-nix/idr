@@ -1,4 +1,6 @@
 use idr-common.nu [save-atomic]
+use idr-generate-secrets.nu [generate-secrets rotation-metadata]
+use idr-sops-stage.nu [selected-rule file-policy]
 use idr-sops-write-lan-keys.nu [lan-discovery-key]
 use idr-target.nu [resolve-target]
 
@@ -12,14 +14,6 @@ def checked [message: string] {
 
 def ssh-key [] {
   idr-generate-ssh-key | complete | checked "Could not generate an SSH key" | from json
-}
-
-def rotation-metadata [secrets: record, field: string] {
-  let annotation = $secrets | get -o $"($field)@_unencrypted"
-  if $annotation == null {
-    return null
-  }
-  $annotation | parse 'interval={interval} modified_ts={modified_ts}' | first
 }
 
 def expired [secrets: record, field: string, timestamp: int] {
@@ -48,22 +42,6 @@ def replace-rule-age [rule: record, old: string, new: string] {
   }
 }
 
-def selected-rule [policy: record, filename: string] {
-  $policy.creation_rules
-    | where {|rule| $filename =~ ($rule.path_regex? | default "") }
-    | first
-}
-
-def file-policy [policy: record, rule: record, directory: path] {
-  mkdir $directory
-  let config = $directory | path join ".sops.yaml"
-  $policy
-    | update creation_rules [($rule | upsert path_regex '^secrets\.enc\.(json|yaml|bin)$')]
-    | to yaml
-    | save $config
-  $config
-}
-
 def writable-file [path: path, root: path] {
   let file = $path | path expand
   $file | path relative-to $root | ignore
@@ -74,8 +52,22 @@ def writable-file [path: path, root: path] {
   $file
 }
 
-def main [node: string, --force] {
+def main [
+  node?: string   # Machine to rotate, or a filter for --generated.
+  --force         # Replace active and prepared values of rotatable credentials.
+  --generated     # Rotate credentials with generation rules instead of machine keys.
+  --only: string  # One generated credential, by project-relative file#key.
+  --initialize    # Fill missing local values, without running provider scripts.
+] {
   ulimit --core-size 0
+  if $initialize and ($force or $generated or $only != null) {
+    error make {msg: "Use --initialize separately from a rotation."}
+  }
+  if $generated or $only != null or $initialize {
+    generate-secrets $node $initialize $force $only
+    return
+  }
+  if $node == null { error make {msg: "Supply a machine name, --generated or --only file#key."} }
   let timestamp = date now | format date "%s" | into int
   let target = resolve-target $node
   if $target.sourceSopsFile? == null {

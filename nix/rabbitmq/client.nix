@@ -9,8 +9,12 @@
 }: {
   config,
   lib,
+  systemdPackage,
   ...
 }: let
+  pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
+  reload = config.idr.rabbitmq-client.${name}.onChange == "reload";
+  credentials = top.idr-lib.loginCredentials pkgs "${password.source.identity}-credentials" client.user password;
   password = config.idr.secrets."rabbitmq-${name}";
 in {
   _class = "service";
@@ -38,10 +42,17 @@ in {
       inherit (broker) port tlsPort;
       inherit (client) user;
       inherit password;
+      credentials =
+        if reload
+        then credentials
+        else null;
     };
 
     idr.secrets."rabbitmq-${name}" = top.idr-lib.secretSourceOf client.password;
-    idr.secrets-restarts = [password.restartTarget];
-    systemd.service.serviceConfig.SupplementaryGroups = [password.group];
+    idr.secrets-used = lib.optional reload credentials;
+    idr.secrets-restarts = lib.optional (!reload) password.restartTarget;
+    idr.secrets-reloads = lib.mkIf reload [credentials.reloadTarget];
+    systemd.service.restartTriggers = lib.mkIf (!reload && client.rotating) [client.user];
+    systemd.service.serviceConfig.SupplementaryGroups = [password.group] ++ lib.optional reload credentials.group;
   };
 }

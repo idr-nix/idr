@@ -6,7 +6,13 @@ top: {lib, ...}: {
       meshFixture,
       ...
     }: let
-      inherit (autheliaFixture) file psk ingressId autheliaId;
+      inherit (autheliaFixture) psk ingressId autheliaId;
+      # Two generations of the same public test password, including each successor.
+      reader = key: {
+        inherit key;
+        sopsFile = ./reader.enc.json;
+        generate.password = {};
+      };
       # Public test passwords: <uid>-ldap-password.
       user = uid: groups: hash: {
         firstName = uid;
@@ -35,7 +41,7 @@ top: {lib, ...}: {
           clients.authelia = {
             meshId = autheliaId;
             inherit psk;
-            passwords = [(file "ldap-password")];
+            passwords = [(reader "reader")];
           };
           users = {
             alice = removeAttrs (user "alice" ["admins"] initial) ["passwordHashes"];
@@ -69,7 +75,10 @@ top: {lib, ...}: {
             ExecStop = "${pkgs.util-linux}/bin/umount /srv/ldap";
           };
         };
-        specialisation.reset.configuration.system.services.directory.idr.ldap.users.alice.initialPasswordHash = lib.mkForce "{CRYPT}$6$reset-alice$7ytEFFpLUAsOQ25mGCzSiqoEvPCQ43.Nz3EqHKWNPdlDmjdFYEvU6AnpDx.UFSuWRmDh12EDgL1h7Vmy6xrdK/";
+        specialisation.reset.configuration.system.services.directory.idr.ldap = {
+          clients.authelia.passwords = lib.mkForce [(reader "promoted")];
+          users.alice.initialPasswordHash = lib.mkForce "{CRYPT}$6$reset-alice$7ytEFFpLUAsOQ25mGCzSiqoEvPCQ43.Nz3EqHKWNPdlDmjdFYEvU6AnpDx.UFSuWRmDh12EDgL1h7Vmy6xrdK/";
+        };
       };
 
       nodes = {
@@ -142,6 +151,9 @@ top: {lib, ...}: {
           def ldap_ready():
               beta.wait_until_succeeds(inside(f"ldapwhoami -x -o nettimeout=3 -H {url} -D {bob} -w bob-ldap-password", "auth"), timeout=90)
 
+          def bind(password):
+              return inside(f"ldapwhoami -x -o nettimeout=3 -H {url} -D {reader} -w {password}", "auth")
+
           def change(old, new):
               return https("auth.example.test", "/api/firstfactor", "change",
                            data={"username": "alice", "password": old, "newPassword": new})[0]
@@ -166,6 +178,8 @@ top: {lib, ...}: {
               owner.wait_until_fails("mountpoint /srv/ldap")
               standby.wait_until_succeeds("systemctl is-active --quiet directory.service", timeout=100)
               ldap_ready()
+              beta.succeed(bind("staged-reader"))
+              beta.fail(bind("future-reader"))
               assert login("alice", "alice", chosen)[0] == 200
               status, _, body = https("app.example.test", "/", "alice")
               assert status == 200 and "Remote-User: alice" in body and "Remote-Groups: admins" in body, body
@@ -194,11 +208,13 @@ top: {lib, ...}: {
               ready()
               assert login("late", "alice", chosen)[0] == 200
               assert https("app.example.test", "/", "late")[0] == 200
-          with subtest("a different deployed hash resets the password and requires a change again"):
+          with subtest("LDAP rotates its reader ahead of Authelia and resets a user's password"):
               standby.succeed("/run/current-system/specialisation/reset/bin/switch-to-configuration test", timeout=120)
               standby.wait_until_succeeds("systemctl is-active --quiet directory.service", timeout=100)
               ready()
               ldap_ready()
+              for password in ("authelia-ldap-password", "staged-reader", "future-reader"):
+                  beta.succeed(bind(password))
               assert login("old", "alice", chosen)[0] == 401
               assert login("reset", "alice", "reset-ldap-password")[0] == 428
         '';

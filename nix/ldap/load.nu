@@ -60,10 +60,16 @@ def main [directory: path, config: path, suffix: string, server: path, url: stri
       let file = $line | str replace "userPassword: " ""
       let value = open --raw ($env.CREDENTIALS_DIRECTORY | path join $file) | str trim --right --char "\n"
       if ($file | str starts-with 'password-') {
-        if ($value | is-empty) or ($value | str contains "\n") {
-          error make {msg: 'An LDAP reader password must be one nonempty line'}
-        }
-        password-line ($value | ^slappasswd -o module-load=argon2 -h '{ARGON2}' -T /dev/stdin | str trim)
+        let previous = $env.CREDENTIALS_DIRECTORY | path join $"previous-($file)"
+        let values = if ($previous | path exists) {
+          [$value (open --raw $previous | str trim --right --char "\n")] | uniq
+        } else { [$value] }
+        $values | each {|password|
+          if ($password | is-empty) or ($password | str contains "\n") {
+            error make {msg: 'An LDAP reader password must be one nonempty line'}
+          }
+          password-line ($password | ^slappasswd -o module-load=argon2 -h '{ARGON2}' -T /dev/stdin | str trim)
+        } | str join "\n"
       } else {
         password-line $value
       }

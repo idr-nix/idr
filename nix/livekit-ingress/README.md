@@ -37,7 +37,7 @@ in {
       idr.livekit-ingress = {
         replicas = {
           enable = true;
-          psk = {sopsFile = ./workers.enc.json; key = "psk";};
+          psk = {sopsFile = ./workers.enc.json; key = "psk"; generate.wireguard.psk = true;};
         };
         settings = {
           api_key = lk.apiKey;
@@ -102,16 +102,17 @@ system.services.ingest = {config, ...}: let
     healthy_threshold = 1;
     http_health_check = {inherit path;};
   };
-  certificate = top.config.idr.certs.publish;
+  certificate = top.config.idr.secrets.publish.certificate;
 in {
+  idr.secrets.public-psk = {sopsFile = ./public.enc.json; key = "psk"; generate.wireguard.psk = true;};
   idr.mesh.peers.${public.id}.inbound = {
     rtmp = {proto = "tcp"; port = cfg.rtmp_port;};
     whip = {proto = "tcp"; port = cfg.whip_port;};
     availability = {proto = "tcp"; port = cfg.health_port;};
   };
   idr.envoy.gateways.public = {
-    id = (lib.importJSON ../public/meta.json).id;
-    psk = {sopsFile = ./public.enc.json; key = "psk";};
+    id = "bbbbbbbbbbbb"; # Public gateway mesh ID.
+    psk = top.idr-lib.secretSourceOf config.idr.secrets.public-psk;
     ingress.certificates = [certificate];
     ingress.envoy = {
       meshClusters = {whip-start = whip; whip-control = whip;};
@@ -224,9 +225,10 @@ requires a proxy URL without credentials.
 ```nix
 # In the ingest role
 system.services.ingest = {config, ...}: {
+  idr.secrets.sources-psk = {sopsFile = ./sources.enc.json; key = "psk"; generate.wireguard.psk = true;};
   idr.envoy.gateways.sources = {
-    id = (lib.importJSON ../sources/meta.json).id;
-    psk = {sopsFile = ./sources.enc.json; key = "psk";};
+    id = "cccccccccccc"; # Source gateway mesh ID.
+    psk = top.idr-lib.secretSourceOf config.idr.secrets.sources-psk;
     egress.listeners = [];
     egress.forwardProxy = {
       hostnames = ["media.example.com" "cdn.example.com"];

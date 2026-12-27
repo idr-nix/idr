@@ -12,9 +12,24 @@ top: {
   runtime = "ldap-${unit}";
   directory = import ./directory.nix {
     inherit lib;
-    instance = cfg;
+    instance =
+      cfg
+      // {
+        clients = lib.mapAttrs (_: client:
+          client
+          // {
+            passwords = lib.concatMap (s: lib.take 2 (top.idr-lib.passwordOverlap s)) client.passwords;
+          })
+        cfg.clients;
+      };
   };
-  inherit (directory) suffix secrets;
+  inherit (directory) suffix;
+  # Only the current and staged passwords belong to the shared declaration.
+  # Each machine has its own expiry time for the previous password.
+  previous = lib.mapAttrs' (name: s:
+    lib.nameValuePair "previous-${name}" (lib.last (top.idr-lib.passwordOverlap s)))
+  (lib.filterAttrs (name: s: lib.hasPrefix "password-" name && top.idr-lib.rotatingPassword s) directory.secrets);
+  secrets = directory.secrets // previous;
   userType = types.submodule (import ./user.nix top);
   fields = removeAttrs (userType.getSubOptions []) ["_module" "passwordHashes"];
   defaults = _: member:
@@ -46,7 +61,12 @@ top: {
 in {
   _class = "service";
   key = toString ./service-module.nix;
-  imports = [top.self.modules.service.preset top.self.modules.service.mesh];
+  imports = [
+    top.self.modules.service.preset
+    top.self.modules.service.mesh
+    (top.idr-lib.blockSecretRotation "LDAP readers of ${unit} need overlapping passwords. Prepare a second password before switching clients."
+      (lib.filter (s: !top.idr-lib.rotatingPassword s) (lib.mapAttrsToList (_: c: lib.head c.passwords) cfg.clients)))
+  ];
   options.idr.ldap = {
     passwordVolume = mkOption {
       default = null;
@@ -144,7 +164,7 @@ in {
       singleton.enable = lib.mkIf persistent true;
       declarations.directory = lib.mkIf persistent {
         file = contents;
-        secrets = lib.attrValues secrets;
+        secrets = lib.attrValues directory.secrets;
       };
       healthChecks.ready.tcp.port = cfg.port;
       rolling.enable = lib.mkDefault (!persistent);

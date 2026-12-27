@@ -12,17 +12,21 @@ config = lib.mkIf cfg.enable {
   system.services.history = {
     imports = [top.inputs.idr.modules.service.mongodb];
     idr.mesh.id = id;
-    idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk";};
+    idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
     idr.dataDirs.default = {path = "/p1/history"; requiredMount = true;};
     idr.mongodb = {
       settings.replication.replSetName = "history";
       initialMembers = 3;
-      memberKeys = [{sopsFile = ./members.enc.json; key = "key";}];
-      adminPassword = {sopsFile = ./members.enc.json; key = "admin";};
+      memberKeys = [{sopsFile = ./members.enc.json; key = "key"; generate.random = {bytes = 48; encoding = "base64";};}];
+      adminPassword = {sopsFile = ./members.enc.json; key = "admin"; generate.password = {}; rotate = null;};
       clients.messages = {
-        meshId = (lib.importJSON ../messages/meta.json).id;
-        psk = {sopsFile = ./messages.enc.json; key = "psk";};
-        password = {sopsFile = ./messages.enc.json; key = "password";};
+        meshId = top.self.nixosConfigurations.messages-1.config.system.services.messages.idr.mesh.id;
+        psk = {sopsFile = ./messages.enc.json; key = "psk"; generate.wireguard.psk = true;};
+        password = {sopsFile = ./messages.enc.json; key = "password"; generate.password = {};};
+        rotation = {
+          names = ["messages" "messages-b" "messages-c"];
+          retainFor = 172800;
+        };
         database = "history";
         roles = [{role = "readWrite"; db = "history";}];
       };
@@ -31,8 +35,10 @@ config = lib.mkIf cfg.enable {
 };
 ```
 
-Use `wg genpsk` for each PSK and `openssl rand -base64 48` for each key
-and password. Keep application secrets apart from member secrets.
+IDR [generates](../secrets/README.md#generate-a-sops-value) the PSKs,
+member key and passwords. The mesh rotates its PSKs. Keep `rotate = null`
+for credentials that need a coordinated change and separate application
+secrets from member secrets.
 
 ### Applications
 
@@ -70,13 +76,48 @@ await mongoose.connect(process.env.MONGODB_URI, {
 });
 ```
 
-To rotate a login, add a second secret under `otherPasswords.messages2`
-on the client declaration. Deploy, then select `activeUser = "messages2"`
+The client module restarts the application when its password changes.
+For an application that reloads both fields together, give it the JSON
+file containing `user` and `password` and configure its reload command.
+
+```nix
+# In the application service, with the same client module imported
+idr.mongodb-client.messages.onChange = "reload";
+systemd.service.environment.MONGODB_CREDENTIALS_FILE = client.credentials.path;
+```
+
+### Rotate a login
+
+`clients.messages.rotation` reserves three logins with identical roles.
+Put the existing login first when enabling rotation. IDR starts there
+even if the password has previously rotated.
+Deploy once and confirm the prepared login works before promoting it. Read both
+`client.user` and `client.password` or the JSON file on every change.
+
+Run [`idr-rotate-keys --generated`](../../docs/key-rotation.md#generated-secrets)
+in the database project. Deploy all servers and clients in either order
+within 24 hours. The prepared login becomes current. MongoDB keeps the
+outgoing login for `retainFor` seconds from promotion (two days by default)
+and removes it on the next reconciliation after expiry. Allow for the
+rollout and any client drain. Confirm the next login before rotating again.
+
+For manual rotation, omit `rotation` and add a second secret under
+`otherPasswords.messages2`. Deploy, then select `activeUser = "messages2"`
 and deploy. Keep the old login until every application has switched.
+
+### Rotate administrative and member credentials
+
 When replacing `adminPassword`, retain the old value under
 `previousAdminPassword` until the new login works.
-For member keys, deploy both with the current key first, then reverse
-their order and deploy again before removing the old key.
+
+For one rotating `generate.random` or `generate.password` member key, IDR
+gives each server and router the current and [next key](../secrets/README.md#prepare-the-next-value).
+Deploy that pair everywhere before the first rotation. Run
+`idr-rotate-keys --generated` and deploy the whole cluster in any order.
+During the rollout both pairs share the promoted key. Finish the rollout
+before another rotation. For manual keys, deploy both with the current
+key first, then reverse their order and deploy again before removing
+the old key.
 
 ### Operations
 
@@ -137,9 +178,9 @@ privileges. Connect external storage through an [egress gateway](../envoy/README
 
 ```nix
 system.services.history.idr.mongodb = {
-  exporter.password = {sopsFile = ./members.enc.json; key = "metrics";};
+  exporter.password = {sopsFile = ./members.enc.json; key = "metrics"; generate.password = {}; rotate = null;};
   backup = {
-    password = {sopsFile = ./members.enc.json; key = "backup";};
+    password = {sopsFile = ./members.enc.json; key = "backup"; generate.password = {}; rotate = null;};
     schedule = "daily";
     settings = {
       storage = {
@@ -204,7 +245,7 @@ authenticates with a database login.
 system.services.history = {
   idr.mongodb = {
     users.alice = {
-      password = {sopsFile = ./alice.enc.json; key = "password";};
+      password = {sopsFile = ./alice.enc.json; key = "password"; generate.password = {}; rotate = null;};
       roles = [{role = "read"; db = "history";}];
     };
     gateways.public = {
@@ -215,7 +256,7 @@ system.services.history = {
   idr.envoy.gateways.public = {
     id = "b2b2b2b2b2b2";
     psk = {sopsFile = ./ingress.enc.json; key = "psk";};
-    ingress.certificates = [top.config.idr.certs.history];
+    ingress.certificates = [top.config.idr.secrets.history.certificate];
   };
 };
 ```

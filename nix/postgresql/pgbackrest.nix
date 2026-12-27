@@ -71,6 +71,12 @@ top: {
     makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [package])];
   } (builtins.readFile ./scripts/backup.nu);
 in {
+  imports = [
+    (top.idr-lib.blockSecretRotation "pgBackRest on ${config.systemd.unitName} needs the repository cipher passphrase to restore backups."
+      (lib.optionals backup.enable (lib.concatMap (section:
+        shared.secretsIn (lib.filterAttrs (key: _: lib.hasSuffix "-cipher-pass" key) section))
+      (lib.attrValues backup.settings))))
+  ];
   options.idr.postgresql.pgbackrest = {
     enable = lib.mkEnableOption "WAL archiving and backups with pgBackRest";
     settings = mkOption {

@@ -120,6 +120,11 @@ route, and the gateway role chooses the listener and the clients it serves.
 
 ```nix
 top: {config, ...}: {
+  idr.secrets.nginx-psk = {
+    sopsFile = ./nginx-psk.enc.json;
+    key = "psk";
+    generate.wireguard.psk = true;
+  };
   system.services.application = {
     imports = [
       top.self.modules.service.application
@@ -129,7 +134,7 @@ top: {config, ...}: {
     idr.nginx.gateways.frontend = {
       mesh = {
         id = "bbbbbbbbbbbb";
-        psk = {sopsFile = ./nginx-psk.enc.json; key = "psk";};
+        psk = top.idr-lib.secretSourceOf config.idr.secrets.nginx-psk;
         upstreams.application.port = 9000;
       };
       settings.http.server.website.location."/api/".proxy_pass =
@@ -173,17 +178,19 @@ file argument. For example, add TLS to the first server with a certificate
 chain and a private key.
 
 ```nix
-{
+top: {config, lib, ...}: {
+  idr.secrets.web-key = top.config.idr.secrets."tls-${(lib.importJSON ./meta.json).id}";
+  idr.secrets.web-chain.chainOf = config.idr.secrets.web-key;
   system.services.web.idr.nginx.settings.http.server.website = {
     listen.tls = "127.0.0.1:8443 ssl";
-    ssl_certificate = ./chain.pem;
-    ssl_certificate_key = {sopsFile = ./tls.enc.json; key = "key";};
+    ssl_certificate = config.idr.secrets.web-chain;
+    ssl_certificate_key = config.idr.secrets.web-key;
   };
 }
 ```
 
-Nginx receives the file path. You can also pass a declared secret such as
-`config.idr.secrets.web-key`. For a source without `sopsFile`, put it in
+Declare [`tls-<id>`](../idr/certs/README.md) in the role's
+`flake-module.nix`. Nginx receives both runtime paths. For a source without `sopsFile`, put it in
 the occurrence's `value`, for example `ssl_certificate_key.default.value`.
 A secret contributed through a gateway needs a source that the gateway's
 machine can provide. List gateway machines from other projects in the

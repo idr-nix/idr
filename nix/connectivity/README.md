@@ -11,9 +11,8 @@ default.
 
 Alpha hosts etcd. Beta and Gamma each get a client group. Keep
 the member's private key and root password in a file only Alpha can
-read. Generate the WireGuard key pair and the two group PSKs as described
-in [Clients of a host member](../etcd/admission/README.md). Give each
-group its own SOPS file.
+read. The [member](../etcd/admission/README.md) exports the public part of
+its generated WireGuard identity. Give each group its own SOPS file.
 
 ```nix
 # Alpha
@@ -33,16 +32,18 @@ in {
       cluster = "main";
       name = "alpha";
       clusterToken = "example-main";
-      clientNetwork = {
-        privateKey = {sopsFile = ./member.enc.json; key = "private";};
-        publicKey = "<WireGuard public key>";
+      clientNetwork.privateKey = {
+        sopsFile = ./member.enc.json;
+        key = "private";
+        generate.wireguard = {};
+        rotate = null;
       };
-      clients.beta.psk = {sopsFile = ./beta.enc.json; key = "psk";};
-      clients.gamma.psk = {sopsFile = ./gamma.enc.json; key = "psk";};
+      clients.beta.psk = {sopsFile = ./beta.enc.json; key = "psk"; generate.wireguard.psk = true;};
+      clients.gamma.psk = {sopsFile = ./gamma.enc.json; key = "psk"; generate.wireguard.psk = true;};
     };
   };
   idr.etcd.clusters.main.rbac = lib.mkMerge [
-    {rootPassword = {sopsFile = ./member.enc.json; key = "root";};}
+    {rootPassword = {sopsFile = ./member.enc.json; key = "root"; generate.password = {}; rotate = null;};}
     (top.idr-lib.meshRbac "main" machines)
   ];
   idr.mesh = {
@@ -51,7 +52,7 @@ in {
       ipv6Prefix = "fddf:31c2:9a73";
       endpoints.alpha = member.localEndpoint;
       username = "alpha-mesh";
-      password = {sopsFile = ./alpha.enc.json; key = "mesh";};
+      password = {sopsFile = ./alpha.enc.json; key = "mesh"; generate.password = {}; rotate = null;};
     };
   };
 }
@@ -76,7 +77,7 @@ in {
       ipv6Prefix = "fddf:31c2:9a73";
       endpoints.alpha = member.clients.beta.endpoint;
       username = "beta-mesh";
-      password = {sopsFile = ./beta.enc.json; key = "mesh";};
+      password = {sopsFile = ./beta.enc.json; key = "mesh"; generate.password = {}; rotate = null;};
     };
   };
 }
@@ -177,11 +178,7 @@ top: {config, ...}: {
   idr.connectivity = {
     enable = true;
     publish.tunnel = {
-      psk = {sopsFile = ./tunnel.enc.json; key = "psk";};
-      previousPsk = {
-        previousOf = config.idr.connectivity.publish.tunnel.psk;
-        retainFor = 86400;
-      };
+      psk = {sopsFile = ./tunnel.enc.json; key = "psk"; generate.wireguard.psk = true;};
       ports = [61101];
       setupPorts = [61102];
     };
@@ -200,10 +197,6 @@ in {
     enable = true;
     peers.tunnel = {
       psk = top.idr-lib.secretSourceOf grant.psk;
-      previousPsk = {
-        previousOf = config.idr.connectivity.peers.tunnel.psk;
-        retainFor = 86400;
-      };
       inherit (grant) ports setupPorts;
       port = host.idr.connectivity.listenPort;
       addresses = ["192.0.2.11"];
@@ -212,10 +205,12 @@ in {
 }
 ```
 
-For rotation, both machines use [the previous value](../secrets/README.md#keep-the-previous-value-during-rotation)
-alongside the current PSK. Change the PSK and deploy both sides within
-`retainFor`, in either order. Wait for the overlap to finish before
-rotating again.
+For a generated PSK, both machines keep
+[the previous value](../secrets/README.md#keep-the-previous-value-during-rotation)
+for 48 hours. Run `idr-rotate-keys --generated` in the owning project and
+deploy both sides in either order within 24 hours. For a manual key, set
+`previousPsk.previousOf` and `previousPsk.retainFor` on both sides to
+choose the overlap. Wait for it to finish before rotating again.
 
 Use `setupPorts` only for separate exchanges such as peer registration.
 Answers there do not confirm that data is getting through. Use the
@@ -241,16 +236,11 @@ top: {config, lib, ...}: let
   me = config.idr.preset.base.id;
   grant = {
     psk = config.idr.secrets.votes;
-    previousPsk = config.idr.secrets.votes-previous;
     ports = [7000];
   };
 in {
   imports = [top.inputs.idr.modules.nixos.connectivity];
-  idr.secrets.votes = {sopsFile = ./votes.enc.json; key = "psk";};
-  idr.secrets.votes-previous = {
-    previousOf = config.idr.secrets.votes;
-    retainFor = 86400;
-  };
+  idr.secrets.votes = {sopsFile = ./votes.enc.json; key = "psk"; generate.wireguard.psk = true;};
   idr.connectivity = {
     enable = true;
     ipv4Prefix = "10.249";

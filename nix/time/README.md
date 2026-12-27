@@ -87,7 +87,7 @@ to the [PSK source](../secrets/README.md#secrets-in-module-options).
       port = 123;
       clients.cluster = {
         meshId = "222222222222";
-        psk = {sopsFile = ./time.enc.json; key = "psk";};
+        psk = {sopsFile = ./time.enc.json; key = "psk"; generate.wireguard.psk = true;};
       };
     };
   };

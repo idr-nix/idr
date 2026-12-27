@@ -42,7 +42,7 @@ in {
       idr.livekit-egress = {
         replicas = {
           enable = true;
-          psk = {sopsFile = ./workers.enc.json; key = "psk";};
+          psk = {sopsFile = ./workers.enc.json; key = "psk"; generate.wireguard.psk = true;};
         };
         settings = {
           api_key = lk.apiKey;

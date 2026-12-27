@@ -1,12 +1,11 @@
 ## Runtime secrets
 
-IDR uses [sops-nix](https://github.com/Mic92/sops-nix) to read encrypted secrets
-and can generate configuration files from them at runtime.
-
-Avoid making service startup depend on external provisioning. For example, issue
-and renew certificates in a controlled environment such as CI, and store the
-certificates and private keys in SOPS. Production and local VMs can then use the
-same certificates without requiring issuance at boot.
+Declare a secret once in the role or machine that owns it. IDR can
+[generate a persistent value](#generate-a-sops-value) in the project checkout
+or read a value you already have. At deployment
+[sops-nix](https://github.com/Mic92/sops-nix) provides the secret as a file.
+On the machine, `template` and `exec` can
+[derive more files](#generate-files-from-secrets) from these inputs.
 
 The examples below belong in a role or machine's NixOS configuration, with
 `config` and `pkgs` available as module arguments.
@@ -34,6 +33,148 @@ that read one file must give the same `format`.
 For a SOPS source, `path` changes the runtime file location, and `restartUnits`
 and `reloadUnits` add systemd units to notify when the secret changes.
 
+### Generate a SOPS value
+
+Set `generate` on the secret that owns the SOPS field. This machine module
+declares a password, a storage key and a signing identity.
+
+```nix
+top: {config, ...}: let
+  s = config.idr.secrets;
+in {
+  idr.secrets = {
+    reader = {
+      sopsFile = ./reader.enc.json;
+      key = "password";
+      generate.password.length = 64;
+      rotate.interval = "60day";
+    };
+    installationKey = {
+      sopsFile = ./storage.enc.json;
+      key = "storage";
+      generate.random = {
+        bytes = 32;
+        encoding = "hex";
+      };
+      rotate = null;
+    };
+    signer = {
+      sopsFile = ./signing.enc.json;
+      key = "signer";
+      generate.ssh.type = "ed25519";
+    };
+    signerPublic.publicKeyOf = s.signer;
+    nextSignerPublic.nextOf = s.signerPublic;
+  };
+}
+```
+
+Use `generate.password.length` for alphanumeric characters or
+`generate.random` for a byte count encoded as `hex` or `base64`.
+`generate.ssh.type` accepts `ed25519`, `ecdsa` or `rsa`. Use
+`generate.wireguard = {};` for a WireGuard pair or
+`generate.wireguard.psk = true;` for a preshared key. Use a JSON SOPS
+file for public key metadata. A generated SSH or WireGuard pair exposes
+its public string at `config.idr.secrets.<name>.publicKey` for Nix options
+such as the public key of a WireGuard peer. For a Nix cache use
+[`generate.nixSigningKey.name`](../niks3/README.md). Its `publicKeys`
+list includes the prepared key and earlier keys needed to verify cached
+paths. Passwords and random values can also share a YAML file.
+
+The development shell initializes missing local values unless `CI` is set.
+In CI, run `idr-rotate-keys --initialize` in the job that prepares the
+encrypted files. Commit them before deploying from other checkouts. By default
+[`idr-rotate-keys --generated`](../../docs/key-rotation.md#generated-secrets)
+replaces each value when due. Set `rotate = null` to generate a value once
+and keep it, for example when changing it requires a data migration.
+
+You can also declare a generated value in a [modular service](#modular-services)
+or, for a shared declaration, in a role's `flake-module.nix`. Read the
+latter as `top.config.idr.secrets.<name>` in the role. Give replicas the
+same SOPS file and field to share one credential and rotation schedule.
+Use [`generate.acme`](../idr/certs/README.md) for ACME or
+[`generate.ca` and `generate.certificate`](../idr/certs/README.md#certificate-authorities)
+for private authorities and TLS certificates. Select the presentation
+chain with `chainOf` or the chain and key together with `combinedPemOf`.
+`certificateOf` gives the current certificate for a private CA or a
+certificate it issues. For ACME it gives the issued chain.
+
+### Prepare the next value
+
+In the example, `signerPublic` and `nextSignerPublic` give verifiers the
+two public keys as files. In SOPS the private keys are `signer` and
+`signer_next`. The public keys are `signer_pub_unencrypted` and
+`signer_next_pub_unencrypted`. Share the public references through role
+attributes. Only the signer's machines and authorized operators should be
+recipients of the file holding the private keys.
+
+`nextOf` prepares one replacement in advance. Every reference to it gives
+the same value. To prepare another password, set
+`idr.secrets.nextReader.nextOf = config.idr.secrets.reader;` on the owner.
+On routine rotation IDR promotes the exact prepared value and generates
+its successor. Prepare only credentials that can coexist. For a signing
+service, have each verifier trust the current and next keys and retain
+the previous one for the [overlap](../../docs/key-rotation.md#generated-secrets).
+When adding `nextOf`, deploy the new trust material before the first
+promotion.
+
+### Run a generator in CI
+
+Use `generate.script` for a provider or a local generator of your own.
+The script is Bash text and can run any program available to the job.
+Here `vendor-cli` stands for a provider tool that reads `VENDOR_API_TOKEN`
+from the environment and can issue a second token while the first works.
+
+```nix
+top: {config, ...}: {
+  idr.secrets = {
+    vendorToken = {
+      sopsFile = ./vendor.enc.json;
+      key = "token";
+      generate.public = true;
+      generate.script = ''
+        : "''${VENDOR_API_TOKEN:?VENDOR_API_TOKEN is required}"
+        vendor-cli issue --request-id "$IDR_REQUEST_ID" --id-out "$publicOut" > "$out"
+      '';
+    };
+    vendorId.publicKeyOf = config.idr.secrets.vendorToken;
+    nextToken.nextOf = config.idr.secrets.vendorToken;
+  };
+}
+```
+
+Run the [rotation command](../../docs/key-rotation.md#generated-secrets)
+in a trusted checkout with only the credentials needed for that job.
+For this example in `nix/role/web`, run
+`idr-rotate-keys --only 'nix/role/web/vendor.enc.json#token'`.
+The script runs at the project root. It inherits the runner's environment
+with `SOPS_*`, `IDR_*` and SSH agent settings removed before IDR supplies
+the request variables. The development shell's startup, deployment and
+boot never invoke the script.
+
+Script text enters the Nix store. Keep credentials in the CI environment
+and out of Nix expressions, command arguments and logs. Write one
+nonempty UTF-8 value to the protected file `$out`. Return a nonzero
+status on failure.
+
+For a provider with a public identifier, set `generate.public = true` and
+write the identifier alone to `$publicOut`. In the example the public
+field is `token_pub_unencrypted`. Use `vendorToken.publicKey` in Nix or
+`vendorId` as a runtime file. IDR promotes the identifier together with
+the secret. Omit the setting and `$publicOut` for a secret alone.
+
+The generator receives `IDR_SLOT` (`current` or `next`) and `IDR_REQUEST_ID`.
+Retry with the same command and unchanged input. Have the provider recover
+the same result for that request ID. Use a new SOPS key when provisioning
+a separate credential. Deleting a field and its history can repeat the
+initial request ID.
+
+With `nextOf` the first run issues two credentials. Routine
+rotation calls the script once for the new `next`. The provider must
+allow the old, current and prepared credentials to coexist until the
+last client has switched. Retire old credentials at the provider after
+verifying the new one with the running application.
+
 ### Keep the previous value during rotation
 
 For a service that accepts two passwords, give it the current password
@@ -45,10 +186,10 @@ system.services.gateway = {config, ...}: let
   inherit (config.idr.secrets) password previous;
 in {
   idr.secrets = {
-    password = {sopsFile = ./gateway.enc.json; key = "password";};
+    password = {sopsFile = ./gateway.enc.json; key = "password"; generate.password = {};};
     previous = {
       previousOf = password;
-      retainFor = 86400;
+      retainFor = 172800;
     };
   };
   idr.secrets-restarts = [password.restartTarget previous.restartTarget];
@@ -59,24 +200,31 @@ in {
 };
 ```
 
-Initially both files hold the current value. Change only the current
-password and deploy once. Each machine keeps its last value for
-`retainFor` seconds from the change, one day by default. When the time
-is up, the second file matches the current one again. Its reload and
-restart targets follow changes to that file. Redeploying unchanged
-bytes leaves the deadline alone. A new `retainFor` applies to the next
-rotation.
+Both files initially contain the current credential. During rotation the
+second file contains the value that was just replaced. After `retainFor`
+seconds it returns to the current value and triggers its reload or restart
+targets, even without another deployment.
 
-Another rotation, including a rollback, replaces the oldest value.
-Wait until all users have switched before rotating again. A newly
-provisioned machine starts with only the current value.
+For generated passwords, random values, SSH, WireGuard and Nix signing
+keys and script outputs, declare `previousOf` in the owning project.
+IDR publishes the predecessor in the same SOPS file, encrypted for private
+outputs. A request for only the previous public key retains only public
+material. The clock starts at promotion in the checkout. A newly provisioned
+machine sees the same predecessor and deadline as an existing one.
+Reboots and deployments do not restart the clock. To cover the full
+24-hour rollout, include the delay before deployment and any credential
+lifetime in the interval. The default is one day.
 
-`previousOf` takes a secret or a source, including a generated one.
-Passing its source to another project carries the recipe. Each machine
-keeps its own history under `/var/lib/nixos/idr-secret-history`. This
-root-only file contains the current and any retained value without
-encryption. Protect that directory and its backups like the secrets
-themselves. IDR preserves it across root resets.
+The issuer keeps the longest requested interval. Each reader uses its own
+interval up to that limit. Routine rotation waits until the overlap ends.
+The next maintenance run can replace the expired field in SOPS. Expiry
+changes what the service reads, without erasing earlier Git revisions.
+
+Use [`trustBundleOf`](../idr/certs/README.md#rotate-a-private-authority)
+for certificates. For manual secrets, derived files and sources without
+published history, each machine remembers the last value it installed.
+That local history is private state under `/var/lib/nixos/idr-secret-history`.
+A fresh machine has no such state. Protect this directory and its backups.
 
 With [telemetry](../telemetry/README.md), the `idr-secrets` source reports
 how many files each phase handles and its elapsed and CPU time. The

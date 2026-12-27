@@ -16,7 +16,7 @@ top: {
   # while the proxy is down.
   port = "1023";
   deviceUnit = "sys-subsystem-net-devices-${utils.escapeSystemdPath interface}.device";
-  trusting = lib.filterAttrs (_: proxy: proxy.caCert != null) proxies;
+  trusting = lib.filterAttrs (_: proxy: proxy.caCert != null || (collecting && proxy.caBundle != null)) proxies;
   # What the proxy trusts: the configured certificate, and those before it
   # while an endpoint still needs them. See trust.nu.
   trust = pkgs.writers.writeNu "idr-etcd-trust" (builtins.readFile ./trust.nu);
@@ -63,8 +63,11 @@ in {
             after = [deviceUnit "network.target"] ++ lib.optional physical.enabled "idr-etcd-proxy-addresses.service";
             path = [pkgs.coreutils];
             # grpc-proxy's --cacert also checks an absent client certificate. Use Go's trust store.
-            environment = lib.optionalAttrs (proxy.caCert != null) {
-              SSL_CERT_FILE = "${trustState name}/trust.pem";
+            environment = lib.optionalAttrs (proxy.caCert != null || proxy.caBundle != null) {
+              SSL_CERT_FILE =
+                if proxy.caBundle != null
+                then "${proxy.caBundle}"
+                else "${trustState name}/trust.pem";
               # Nothing else: Go would add the certificates of the system's
               # directories.
               SSL_CERT_DIR = "/var/empty";
@@ -74,7 +77,7 @@ in {
               ExecStartPre =
                 if proxy.caCert != null
                 then "+" + utils.escapeSystemdExecArgs (locked name ++ [trust "prepare" (trustState name) "${proxy.caCert}"])
-                # With the system's trust, nothing of an earlier certificate is kept.
+                # A bundle already holds all authorized roots, including after an emergency replacement.
                 else "+${lib.getExe' pkgs.coreutils "rm"} --recursive --force ${trustState name}";
               Restart = "on-failure";
               RestartSec = "5s";
@@ -123,12 +126,17 @@ in {
           proxies)
         // lib.mapAttrs' (name: proxy:
           lib.nameValuePair "idr-etcd-trust-proxy-${name}" (physical.client {
-            description = "Forget replaced certificates of etcd proxy ${name}";
+            description = "Check the certificates of etcd proxy ${name}";
             path = [pkgs.coreutils pkgs.openssl config.systemd.package];
             serviceConfig = {
               Type = "oneshot";
               ExecStart = utils.escapeSystemdExecArgs (locked name
-                ++ [trust "settle" (trustState name) "${proxy.caCert}" "idr-etcd-proxy-${name}.service" (lib.optionalString collecting (metricsFile name))]
+                ++ (
+                  if proxy.caBundle != null
+                  then [trust "observe" "${proxy.caBundle}"]
+                  else [trust "settle" (trustState name) "${proxy.caCert}"]
+                )
+                ++ ["idr-etcd-proxy-${name}.service" (lib.optionalString collecting (metricsFile name))]
                 ++ map (endpoint: "${top.idr-lib.normalizeHost endpoint.domain}:${toString endpoint.port}") proxy.endpoints);
               # Kept after a run, for the metrics in it.
               RuntimeDirectory = lib.mkIf collecting (metricsDirectory name);
@@ -138,7 +146,7 @@ in {
         trusting;
       systemd.timers = lib.mapAttrs' (name: _:
         lib.nameValuePair "idr-etcd-trust-proxy-${name}" {
-          description = "Forget replaced certificates of etcd proxy ${name}";
+          description = "Check the certificates of etcd proxy ${name}";
           wantedBy = ["timers.target"];
           timerConfig = {
             OnBootSec = "2min";

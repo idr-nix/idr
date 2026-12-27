@@ -248,7 +248,14 @@ top: {
     else "renewal";
   plainFiles = lib.filter (key: lib.any (entry: !(isSecret entry)) (fileEntries key)) fileKeys;
 
-  database = cfg.database;
+  # Issuers can still produce credentials for a day after the first gateway
+  # changes. Keep another day of margin for the deployment and clock skew.
+  database = lib.mapNullable (db:
+    db
+    // {
+      secrets = lib.mapAttrs (_: lib.concatMap (top.idr-lib.passwordOverlapFor (db.maxCredentialLifetime + 172800))) db.secrets;
+    })
+  cfg.database;
   databaseSecrets = lib.optionals (database != null) (
     lib.concatLists (lib.attrValues database.secrets)
     ++ lib.concatMap lib.attrValues (lib.attrValues database.users)
@@ -364,7 +371,15 @@ top: {
 in {
   _class = "service";
   key = toString ./gateway.nix;
-  imports = [top.self.modules.service.preset top.self.modules.service.mesh top.self.modules.service.telemetry];
+  imports = [
+    top.self.modules.service.preset
+    top.self.modules.service.mesh
+    top.self.modules.service.telemetry
+    (top.idr-lib.blockSecretRotation "Coturn on ${unit} needs overlapping REST secrets. Use database.secrets for generated credentials or stage static-auth-secret changes manually."
+      (staticSecrets
+        ++ lib.optionals (cfg.database != null)
+        (lib.filter (s: !top.idr-lib.rotatingPassword s) (lib.concatLists (lib.attrValues cfg.database.secrets)))))
+  ];
 
   options.idr.coturn = {
     package = mkOption {
@@ -476,6 +491,11 @@ in {
     database = mkOption {
       type = types.nullOr (types.submodule {
         options = {
+          maxCredentialLifetime = mkOption {
+            type = types.ints.unsigned;
+            default = 86400;
+            description = "Longest lifetime in seconds of credentials signed by any REST issuer. The gateway retains the previous generated secret for this interval plus two days. This does not limit what an issuer can sign.";
+          };
           secrets = mkOption {
             type = types.attrsOf (types.listOf secretType);
             default = {};

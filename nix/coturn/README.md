@@ -22,8 +22,9 @@ host.
 The `turn` role below relays to a mesh media server and accepts time-limited
 credentials. Point `turn.example.com` in public DNS at the public address
 of each gateway machine. In the `turn` role, declare a certificate for that
-name and put the TURN REST secret and mesh preshared key (PSK) in separate
-SOPS files.
+name. Generate the TURN REST secret and mesh preshared key (PSK) in
+separate SOPS files. The gateway keeps overlapping keys for
+[REST credentials](#rotate-a-rest-secret).
 See [roles](../../docs/mk-role.md) and [certificates](../idr/certs/README.md#use-a-certificate).
 
 Import `inputs.idr.modules.service.coturn` in the gateway service. For an
@@ -36,8 +37,8 @@ top: {config, lib, ...}: let
   inherit (lib.importJSON ./meta.json) id;
   roleName = "turn-${id}";
   cfg = config.idr.roles.${roleName};
-  mediaId = (lib.importJSON ../media/meta.json).id;
-  certificate = top.config.idr.certs."tls-${id}";
+  mediaId = "bbbbbbbbbbbb"; # Media mesh ID.
+  tlsKey = top.config.idr.secrets."tls-${id}";
 in {
   key = toString ./nixos-module.nix;
   options.idr.roles.${roleName} = {
@@ -50,8 +51,9 @@ in {
     system.services.turn = {config, ...}: {
       imports = [top.inputs.idr.modules.service.coturn];
       idr.mesh.id = id;
-      idr.mesh.peers.${mediaId}.psk = {sopsFile = ./media-psk.enc.json; key = "psk";};
-      idr.secrets.rest = {sopsFile = ./rest.enc.json; key = "rest";};
+      idr.mesh.peers.${mediaId}.psk = {sopsFile = ./media-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+      idr.secrets.rest = {sopsFile = ./rest.enc.json; key = "rest"; generate.random.bytes = 32;};
+      idr.secrets.chain.chainOf = tlsKey;
 
       idr.coturn = {
         relay = "mesh";
@@ -60,11 +62,12 @@ in {
         settings = {
           realm = cfg.realm;
           listening-port = cfg.listeningPort;
-          cert = certificate.cert;
-          pkey = certificate.certKey;
+          cert = config.idr.secrets.chain;
+          pkey = tlsKey;
           use-auth-secret = true;
           no-tcp-relay = true;
         };
+        database.maxCredentialLifetime = 86400;
         database.secrets.${cfg.realm} = [config.idr.secrets.rest];
       };
     };
@@ -86,7 +89,7 @@ top: {config, lib, ...}: let
   inherit (lib.importJSON ./meta.json) id;
   roleName = "media-${id}";
   cfg = config.idr.roles.${roleName};
-  gatewayId = (lib.importJSON ../turn/meta.json).id;
+  gatewayId = top.self.nixosConfigurations.turn-1.config.system.services.turn.idr.mesh.id;
 in {
   key = toString ./nixos-module.nix;
   options.idr.roles.${roleName} = {
@@ -109,7 +112,7 @@ in {
 
 Set `idr.roles."turn-<id>".enable` to `true` on `turn-1` and any replicas.
 Set `idr.roles."media-<id>".enable` to `true` on the media machine. Use the
-ID from each role's `meta.json`.
+ID from each role's `meta.json`, including the media role's ID for `mediaId`.
 
 ### Private TURN over IPsec
 
@@ -135,7 +138,7 @@ system.services.turn = {config, ...}: {
     top.inputs.idr.modules.service.coturn
     ipsec.idr.ipsec.attachments."777777777777".module
   ];
-  idr.secrets.rest = {sopsFile = ./turn-rest.enc.json; key = "rest";};
+  idr.secrets.rest = {sopsFile = ./turn-rest.enc.json; key = "rest"; generate.random.bytes = 32; rotate = null;};
   idr.coturn = {
     relay = "private";
     privateAddresses = config.idr.ipsecAttachment.addresses;
@@ -204,7 +207,7 @@ file and gives the service the same key.
 
 ```nix
 # In nix/role/app/nixos-module.nix
-system.services.app.idr.secrets.rest =
+system.services.app.idr.secrets.rest = top.idr-lib.secretSourceOf
   top.self.nixosConfigurations.turn-1.config.system.services.turn.idr.secrets.rest;
 ```
 
@@ -304,7 +307,7 @@ its `database.secrets` entry with a setting that takes the secret reference.
 
 ```nix
 # In system.services.turn in nix/role/turn/nixos-module.nix
-idr.secrets.rest = {sopsFile = ./rest.enc.json; key = "rest";};
+idr.secrets.rest = {sopsFile = ./rest.enc.json; key = "rest"; generate.random.bytes = 32; rotate = null;};
 idr.coturn.settings.static-auth-secret = config.idr.secrets.rest;
 ```
 
@@ -368,6 +371,19 @@ For another backend, give the whole connection string as a secret
 reference.
 
 #### Rotate a REST secret
+
+For a rotating `generate.random` or `generate.password` entry in
+`database.secrets`, every gateway accepts the [next key](../secrets/README.md#prepare-the-next-value)
+in advance. Deploy this configuration on all gateways before promoting
+a key. Run `idr-rotate-keys --generated` and deploy the gateways and
+issuers in any order within 24 hours.
+
+Set `database.maxCredentialLifetime` to the longest credential lifetime
+any issuer uses, in seconds. It defaults to a day. The previous key
+remains valid for that duration plus two days for the rollout and clock
+margin. Issuers still choose the expiry of each credential.
+
+Keep `rotate = null` for a manually coordinated change.
 
 1. Deploy both the old and new references in `database.secrets.<realm>`
    on every gateway instance.

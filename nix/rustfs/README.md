@@ -20,8 +20,8 @@ top: {config, lib, pkgs, ...}: let
   inherit (lib.importJSON ./meta.json) id;
   roleName = "storage-${id}";
   cfg = config.idr.roles.${roleName};
-  shopId = (lib.importJSON ../shop/meta.json).id;
-  secret = key: {sopsFile = ./storage.enc.json; inherit key;};
+  shopId = top.self.nixosConfigurations.shop-1.config.system.services.shop.idr.mesh.id;
+  secret = key: {sopsFile = ./storage.enc.json; inherit key; generate.random = {}; rotate = null;};
 in {
   key = toString ./nixos-module.nix;
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the object storage";
@@ -33,7 +33,7 @@ in {
     system.services.storage = {
       imports = [top.inputs.idr.modules.service.rustfs];
       idr.mesh.id = id;
-      idr.mesh.peers.${id}.psk = secret "members-psk";
+      idr.mesh.peers.${id}.psk = {sopsFile = ./storage.enc.json; key = "members-psk"; generate.wireguard.psk = true;};
       idr.dataDirs.default = {path = "/p1/storage"; requiredMount = true;};
       idr.rustfs = {
         accessKey = "admin";
@@ -45,8 +45,12 @@ in {
         buckets.reports.versioning = true;
         clients.shop = {
           meshId = shopId;
-          psk = {sopsFile = ./shop.enc.json; key = "psk";};
-          keys.shop-2026 = {sopsFile = ./shop.enc.json; key = "secret-key";};
+          psk = {sopsFile = ./shop.enc.json; key = "psk"; generate.wireguard.psk = true;};
+          keys.shop-a = {sopsFile = ./shop.enc.json; key = "secret-key"; generate.random = {};};
+          rotation = {
+            names = ["shop-a" "shop-b" "shop-c"];
+            retainFor = 172800;
+          };
           policy = {
             Version = "2012-10-17";
             Statement = [{
@@ -67,9 +71,9 @@ in {
 idr.roles."storage-<id>".enable = true;
 ```
 
-Generate each PSK with `wg genpsk` and the other secrets with
-`openssl rand -hex 32`. Keep the shop's PSK and secret key in a SOPS file of
-their own: the shop's machines read it too.
+The mesh rotates its [generated PSKs](../secrets/README.md#generate-a-sops-value).
+Use `rotate = null` for the root and RPC secrets.
+Only the storage machines and the shop's machines need the shop's file.
 
 The first four members that start form the first pool. Fewer wait: a pool
 has `cluster.members` members, on machines of their own. A member's start
@@ -171,13 +175,35 @@ The shop reads the key from `$CREDENTIALS_DIRECTORY/s3-secret-key`.
 | `host`, `port`, `region` | The endpoint's parts, and the region to sign for |
 | `accessKey` | The client's active access key |
 | `secretKey` | Its secret key as a secret, with `path` and `group` |
-| `environment` | `AWS_ENDPOINT_URL`, `AWS_REGION` and `AWS_ACCESS_KEY_ID` |
+| `environment` | `AWS_ENDPOINT_URL`, `AWS_REGION` and `AWS_ACCESS_KEY_ID`, or `AWS_SHARED_CREDENTIALS_FILE` in reload mode |
+| `onChange` | `"restart"` by default, or `"reload"` for a client that rereads the credentials file |
 
 Address buckets in the path, as `http://<id>.mesh:9000/reports/key`.
 WireGuard encrypts the connections. Another module's S3 settings take the
 same values, such as Loki's `storage_config.aws`.
 
-To replace a client's key, add the new one to `keys`, keep the old one as
+### Rotate client credentials
+
+For automatic rotation, give `rotation.names` three distinct access keys
+dedicated to the same client. RustFS manages and can delete all three users.
+Give only the first a rotating generated secret in `keys`. Each user gets
+the client's policies. Use policies that work with all three names.
+
+First deploy the storage members and verify that `shop-a` and `shop-b`
+can both access the application's objects. Each subsequent
+[rotation](../../docs/key-rotation.md#generated-secrets) promotes the prepared
+pair and prepares the next one. Deploy members and clients in any order
+within 24 hours. The controller retires the outgoing user after `retainFor`
+seconds from promotion. Include deployment time, the lifetime of presigned
+URLs and a margin. Verify each prepared key before its promotion.
+
+For a shop that reloads the default AWS profile, set
+`idr.rustfs-client.shop.onChange = "reload";` in the shop service above,
+keep `systemd.service.environment = s3.environment;` and omit `LoadCredential`.
+The service reloads with a single file containing both keys.
+
+For manual rotation, omit `rotation` and pin generated keys with `rotate = null`.
+Add the new key to `keys`, keep the old one as
 `activeKey`, and deploy the cluster. Once
 `idr-rustfs-cli storage rc admin user info rustfs <new key>` shows the key,
 name it in `activeKey` and deploy the cluster and the application, in any
@@ -266,11 +292,11 @@ cluster from outside, with the domains of the S3 API and of the web console:
 
 ```nix
 # nix/role/storage/nixos-module.nix, in system.services.storage
-# ingressId = (lib.importJSON ../ingress/meta.json).id;
+# ingressId = top.self.nixosConfigurations.ingress-1.config.system.services.ingress.idr.mesh.id;
 idr.envoy.gateways.public = {
   id = ingressId;
   psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
-  ingress.certificates = [top.config.idr.certs."tls-${id}"];
+  ingress.certificates = [top.config.idr.secrets."tls-${id}".certificate];
 };
 idr.rustfs = {
   console.enable = true;

@@ -516,6 +516,9 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    (top.idr-lib.blockSecretRotation "Grafana on ${unit} needs security.secret_key to read credentials already in its database." [
+      (setting "security" "secret_key")
+    ])
     top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.envoy-gateways
@@ -559,7 +562,7 @@ in {
       example = lib.literalExpression ''
         {
           server.root_url = "https://grafana.example.com/";
-          security.secret_key = {sopsFile = ./grafana.enc.json; key = "secret_key";};
+          security.secret_key = {sopsFile = ./grafana.enc.json; key = "secret_key"; generate.random.bytes = 32; rotate = null;};
           "auth.generic_oauth".enabled = true;
         }
       '';

@@ -23,15 +23,11 @@ in {
         config,
         ...
       }: {
+        imports = [./psk.nix];
         options = {
           psk = mkOption {
             type = secret;
             description = "The group's preshared key, for example from `wg genpsk`. Clients register with it. etcd still asks for their credentials.";
-          };
-          previousPskSeconds = mkOption {
-            type = types.ints.unsigned;
-            default = 86400;
-            description = "Seconds for which the member and its clients accept the previous key after the next change of psk. Set to 0 when rotating to end access with the old key immediately.";
           };
           maxRegistrations = mkOption {
             type = types.ints.positive;
@@ -72,6 +68,8 @@ in {
       };
       publicKey = mkOption {
         type = types.strMatching "[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=";
+        default = network.privateKey.publicKey or (throw "Set idr.etcd.clientNetwork.publicKey when privateKey is not a generated WireGuard key.");
+        defaultText = lib.literalMD "the public part of the generated `privateKey`";
         description = "Public key of privateKey. The clients trust only this one, and the member refuses to serve with another.";
       };
       address = mkOption {

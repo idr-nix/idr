@@ -36,7 +36,7 @@ in {
         requiredMount = true;
       };
       idr.authelia = {
-        secrets."storage.encryption_key" = {sopsFile = ./authelia.enc.json; key = "storage_key";};
+        secrets."storage.encryption_key" = {sopsFile = ./authelia.enc.json; key = "storage_key"; generate.password.length = 64; rotate = null;};
         users.alice = {
           displayname = "Alice";
           email = "alice@example.com";
@@ -132,12 +132,14 @@ system.services.auth = {config, ...}: {
 };
 ```
 
-Authelia reads the secrets on the machine; trailing newlines are dropped.
-Make the values with Authelia's own commands:
+Authelia reads the secrets on the machine and drops trailing newlines.
+Use [generated passwords](../secrets/README.md#generate-a-sops-value)
+for storage, sessions and the OIDC HMAC. Keep `rotate = null` to preserve
+database access, sessions and unexpired tokens. Use Authelia for hashes
+and signing keys.
 
 | Secret | Command |
 |---|---|
-| Storage key, session and HMAC secrets | `authelia crypto rand --length 64 --charset alphanumeric` |
 | A user's password hash | `authelia crypto hash generate argon2` |
 | An OIDC signing key | `authelia crypto pair rsa generate --directory .` |
 | An OIDC client secret and its digest | `authelia crypto hash generate pbkdf2 --variant sha512 --random --random.length 72 --random.charset rfc3986` |
@@ -170,12 +172,13 @@ in {
   # ... generated role declarations
 
   config = lib.mkIf cfg.enable {
-    system.services.auth = {
+    system.services.auth = {config, ...}: {
       # ... the instance as above
+      idr.secrets.ingress-psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.envoy.gateways.public = {
         id = "b2b2b2b2b2b2";
-        psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
-        ingress.certificates = [top.config.idr.certs."tls-${(lib.importJSON ./meta.json).id}"];
+        psk = top.inputs.idr.lib.secretSourceOf config.idr.secrets.ingress-psk;
+        ingress.certificates = [top.config.idr.secrets."tls-${(lib.importJSON ./meta.json).id}".certificate];
       };
     };
   };
@@ -427,7 +430,7 @@ system.services.auth = {config, ...}: {
     agentgateway-client-digest = {sopsFile = ./authelia.enc.json; key = "agentgateway_digest";};
   };
   idr.authelia = {
-    secrets."identity_providers.oidc.hmac_secret" = {sopsFile = ./authelia.enc.json; key = "oidc_hmac";};
+    secrets."identity_providers.oidc.hmac_secret" = {sopsFile = ./authelia.enc.json; key = "oidc_hmac"; generate.password.length = 64; rotate = null;};
     settings.identity_providers.oidc = {
       jwks = [{key_id = "main"; key = config.idr.secrets.oidc-jwk;}];
       authorization_policies.operators = {
@@ -470,7 +473,7 @@ system.services.gateway = {config, ...}: {
   # ... mesh ID, and idr.envoy.gateways.public.ingress serving the UI at gateway.example.com
   idr.mesh.peers.${config.idr.envoy.gateways.public.id}.names = ["auth.example.com"];
   idr.secrets = {
-    oidc-cookie = {sopsFile = ./gateway.enc.json; key = "cookie";};
+    oidc-cookie = {sopsFile = ./gateway.enc.json; key = "cookie"; generate.random.bytes = 32; rotate = null;};
     oidc-client = {sopsFile = ./gateway.enc.json; key = "agentgateway_client";};
   };
   idr.agentgateway-server = {
@@ -509,13 +512,13 @@ know. idr does not provision the database or Redis.
 system.services.auth = {
   # ...
   idr.mesh.peers = {
-    "dddddddddddd".psk = {sopsFile = ./redis-psk.enc.json; key = "psk";};
-    "eeeeeeeeeeee".psk = {sopsFile = ./postgres-psk.enc.json; key = "psk";};
+    "dddddddddddd".psk = {sopsFile = ./redis-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+    "eeeeeeeeeeee".psk = {sopsFile = ./postgres-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
   };
   idr.authelia = {
     secrets = {
       "storage.postgres.password" = {sopsFile = ./authelia.enc.json; key = "postgres";};
-      "session.secret" = {sopsFile = ./authelia.enc.json; key = "session";};
+      "session.secret" = {sopsFile = ./authelia.enc.json; key = "session"; generate.password.length = 64; rotate = null;};
       "session.redis.password" = {sopsFile = ./authelia.enc.json; key = "redis";};
     };
     settings = {
@@ -530,7 +533,8 @@ system.services.auth = {
 };
 ```
 
-The database and Redis services list Authelia's ports in their own `inbound`
+The database and Redis services import the corresponding mesh peer modules
+from Authelia and list the ports in their own `inbound`
 for Authelia's service ID. Reach a server outside the mesh through an
 egress instead, as for [external LDAP](#ldap); so too for SMTP. Authelia checks its clock
 against `ntp.address` at start, and only logs a warning when it cannot reach

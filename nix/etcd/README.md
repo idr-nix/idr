@@ -41,9 +41,19 @@ config = lib.mkIf cfg.enable {
     idr.network.links.jobs.inbound.etcd = { proto = "tcp"; port = 2379; };
   };
   idr.etcd.clusters.main.rbac = {
-    rootPassword = { sopsFile = ./etcd.enc.json; key = "root-password"; };
+    rootPassword = {
+      sopsFile = ./root.enc.json;
+      key = "root-password";
+      generate.password = {};
+      rotate = null;
+    };
     users.application = {
-      password = { sopsFile = ./etcd.enc.json; key = "application-password"; };
+      password = {
+        sopsFile = ./application.enc.json;
+        key = "application-password";
+        generate.password = {};
+        rotate = null;
+      };
       roles = ["application"];
     };
     roles.application.permissions = [
@@ -79,6 +89,23 @@ of `beta` and `gamma`. Keep its data, cluster token and RBAC configuration.
 On `alpha`, declare both new peers and name `alpha` as the coordinator.
 
 ```nix
+idr.secrets = let
+  pair = file: {
+    sopsFile = file;
+    key = "psk";
+    generate.wireguard.psk = true;
+    rotate = null;
+  };
+in {
+  etcd-wireguard-key = {
+    sopsFile = ./alpha-wireguard.enc.json;
+    key = "identity";
+    generate.wireguard = {};
+    rotate = null;
+  };
+  etcd-alpha-beta-psk = pair ./alpha-beta.enc.json;
+  etcd-alpha-gamma-psk = pair ./alpha-gamma.enc.json;
+};
 idr.etcd = {
   privateNetwork = {
     listenPort = 61010;
@@ -86,13 +113,13 @@ idr.etcd = {
     peers = [
       {
         endpoint = { address = "192.0.2.12"; port = 61010; };
-        pubKey = "<beta WireGuard public key>";
+        pubKey = top.self.nixosConfigurations.beta.config.idr.secrets.etcd-wireguard-key.publicKey;
         psk = config.idr.secrets.etcd-alpha-beta-psk;
         etcdPeers.main = ["beta"];
       }
       {
         endpoint = { address = "2001:db8::13"; port = 61010; };
-        pubKey = "<gamma WireGuard public key>";
+        pubKey = top.self.nixosConfigurations.gamma.config.idr.secrets.etcd-wireguard-key.publicKey;
         psk = config.idr.secrets.etcd-alpha-gamma-psk;
         etcdPeers.main = ["gamma"];
       }
@@ -145,9 +172,13 @@ On `beta` and `gamma`, keep `membershipCoordinator = "alpha"` and
 client hostname, certificate and WireGuard keys. List the other two members
 as peers on each host. Use the same cluster name, `clusterToken`,
 `heartbeat-interval` and `election-timeout` within a cluster, and the same
-preshared key for each pair of hosts. The example's timings suit members with a
-long round trip between them, such as in different regions; without them, etcd
-uses 100 and 1000 milliseconds, as its
+preshared key for each pair of hosts. Give only that pair the PSK's SOPS
+file. Keep `rotate = null;` on both the private keys and these PSKs.
+Each Raft link accepts only one key at a time.
+
+The example's timings suit members with a long round trip between them,
+such as in different regions. Without them, etcd uses 100 and 1000
+milliseconds, as its
 [tuning guide](https://etcd.io/docs/v3.7/tuning/#time-parameters) describes.
 
 Deploy the hosts together. The coordinator admits one learner at a time and
@@ -181,47 +212,76 @@ Check clients on every machine before setting `trusted-ca-file` or enabling
 
 ### Certificates from the cluster's own authority
 
-Declare a [certificate authority](../idr/certs/README.md#certificate-authorities)
-in `idr.certs`. Set `ca = true` and list the members' endpoint names in
-`domains`. Set the service's `idr.etcd.ca` to
-`top.config.idr.certs.<name>`. Omit `cert` and `certKey`.
+Use a [private authority](../idr/certs/README.md#certificate-authorities)
+to issue each member's certificate in the project. Keep its signing key
+with the operators. Each member reads its own key file, and clients
+receive only public trust.
 
 ```nix
-# flake-module.nix
-idr.certs."etcd-${(lib.importJSON ./meta.json).id}" = {
-  sopsFile = ./etcd-ca.enc.json;
-  domains = ["etcd-alpha.example.com" "etcd-beta.example.com" "etcd-gamma.example.com"];
-  ca = true;
-};
-
-# nixos-module.nix
-system.services.store.idr.etcd.ca = top.config.idr.certs."etcd-${(lib.importJSON ./meta.json).id}";
+# In the cluster role's flake-module.nix
+top: {config, lib, ...}: let
+  inherit (lib.importJSON ./meta.json) id;
+  members = ["alpha" "beta" "gamma"];
+  domain = name: "etcd-${name}.example.com";
+  ca = config.idr.secrets."etcd-${id}";
+in {
+  idr.secrets = {
+    "etcd-${id}" = {
+      sopsFile = ./etcd-ca.enc.json;
+      generate.ca = {
+        domains = map domain members;
+        crossCertificates = 4;
+      };
+    };
+    "next-etcd-${id}".nextOf = ca;
+  } // lib.listToAttrs (map (name: lib.nameValuePair "etcd-${id}-${name}" {
+    sopsFile = ./. + "/etcd-${name}.enc.json";
+    generate.certificate = {
+      issuer = ca;
+      subjectAltNames.dns = [ (domain name) ];
+    };
+  }) members);
+}
 ```
 
-Each member issues its own certificate for `publicHostname` and renews it
-daily without restarting. Set `certDays` to its validity in days (default 7,
-minimum 3).
-
-For each proxy and for `rbac`, set `caCert` to
-`top.config.idr.certs.<name>.caCert`.
+In the same role, provide the two secrets in the cluster example. On a
+machine with a proxy or a remote RBAC controller, give it the authority's
+`caBundle`.
 
 ```nix
-caCert = top.config.idr.certs."etcd-${(lib.importJSON ./meta.json).id}".caCert;
+# In the cluster role's NixOS module
+top: {config, lib, ...}: let
+  inherit (lib.importJSON ./meta.json) id;
+  s = top.config.idr.secrets;
+  name = config.system.services.store.idr.etcd.name;
+in {
+  idr.secrets = {
+    etcd-cert-key = s."etcd-${id}-${name}";
+    etcd-cert.chainOf = config.idr.secrets.etcd-cert-key;
+  };
+}
 ```
 
-Run `idr-update-certs` to replace the authority after `renewAfter` days (default
-90). Deploy to the members and to machines with proxies in any order or
-together. Members keep running. Each proxy restarts when you deploy to its
-machine and once more when every member has the new authority. Without a
-deployment, a proxy keeps working through `crossCertificates` replacements
-(default 4).
+Run `idr-update-certs` and deploy members and clients in any order within
+24 hours. Members read the new certificate on each handshake. Proxies
+restart for a new trust bundle. Even a new proxy can verify credentials
+issued before the rotation. A forced authority replacement cuts earlier
+trust immediately on updated clients and can interrupt access.
 
-Whenever `caCert` changes, proxies and the RBAC controller keep trusting the
-previous certificates until they can verify every endpoint with the new one
-alone.
+For daily issuance on the member itself, give `idr.etcd.ca` the generated
+authority's `certificate` attribute and omit `cert` and `certKey`. Only
+use this mode on machines authorized to sign. Set `certDays` for the
+local certificate's validity (default 7, minimum 3). In the issuing
+project, IDR retains the public authorities for at least `certDays` plus
+three days, including the 24-hour rollout. With the defaults, this is
+ten days. If members live in another project, set `generate.ca.retainFor`
+in the issuing project to cover their lifetimes and rollout.
+The member serves the issuer's published chain. For a bare
+authority file, `idr.etcd.crossCertificates` controls how many previous
+authorities a member signs back to locally (default 4).
 
 On a machine with a [telemetry collector](../telemetry/README.md), members that
-issue their certificates and proxies with `caCert` write metrics. They and the
+issue their certificates and proxies with `caBundle` or `caCert` write metrics. They and the
 journal of the host helpers make up the source `idr-etcd`. Each member's
 journal belongs to its modular service, here `store`.
 
@@ -289,9 +349,13 @@ system.services.app-store = {
   idr.dataDirs.default = {path = "/persist/app-store"; requiredMount = "/persist";};
   idr.mesh = {
     id = "aaaaaaaaaaaa";
-    peers."aaaaaaaaaaaa".psk = {sopsFile = ./members.enc.json; key = "psk";};
+    peers."aaaaaaaaaaaa".psk = {
+      sopsFile = ./members.enc.json;
+      key = "psk";
+      generate.wireguard.psk = true;
+    };
     peers."bbbbbbbbbbbb" = {
-      psk = {sopsFile = ./client.enc.json; key = "psk";};
+      psk = {sopsFile = ./client.enc.json; key = "psk"; generate.wireguard.psk = true;};
       inbound.client = {proto = "tcp"; port = 2379;};
     };
   };
@@ -324,7 +388,35 @@ and `membership.cert` and `membership.key` for client certificates.
 # In the same role, when etcd requires a password
 system.services.app-store.idr.etcd.membership = {
   user = "root";
-  password = {sopsFile = ./membership.enc.json; key = "password";};
+  password = {
+    sopsFile = ./membership.enc.json;
+    key = "password";
+    generate.password = {};
+    rotate = null;
+  };
+};
+```
+
+With mutual TLS, give the member a client credential matching its etcd
+account. Here `issuer` is the role's `generate.ca` declaration. The
+membership client and the HTTPS server trust the same bundle.
+
+```nix
+# In the same role
+system.services.app-store.idr.etcd.membership = let
+  issuer = top.config.idr.secrets."etcd-${(lib.importJSON ./meta.json).id}";
+in {
+  cacert = issuer.certificate.caBundle;
+  key = {
+    sopsFile = ./membership-tls.enc.json;
+    key = "membership";
+    generate.certificate = {
+      inherit issuer;
+      commonName = "membership";
+      usages = ["client"];
+    };
+  };
+  cert.chainOf = config.system.services.app-store.idr.etcd.membership.key;
 };
 ```
 
@@ -352,9 +444,10 @@ system.services.app-store = {
     peers."aaaaaaaaaaaa".psk = {
       sopsFile = ./members.enc.json;
       key = "psk";
+      generate.wireguard.psk = true;
     };
     peers."bbbbbbbbbbbb" = {
-      psk = { sopsFile = ./client.enc.json; key = "psk"; };
+      psk = {sopsFile = ./client.enc.json; key = "psk"; generate.wireguard.psk = true;};
       inbound.client = { proto = "tcp"; port = 2379; };
     };
   };
@@ -403,6 +496,7 @@ Configure RBAC on one host per cluster. For example:
 
 ```nix
 idr.etcd.clusters.main.rbac = {
+  caBundle = top.config.idr.secrets."etcd-${(lib.importJSON ./meta.json).id}".certificate.caBundle;
   endpoints = [
     { domain = "etcd-alpha.example.com"; }
     { domain = "etcd-beta.example.com"; }
@@ -436,7 +530,10 @@ role.
 
 A user's `password` can also be a
 [secret source](../secrets/README.md#secrets-in-module-options), such as a
-SOPS key in another machine's password file.
+SOPS key in another machine's password file. Set `rotate = null` for generated
+etcd passwords, including mesh logins. Each user has only one password.
+To replace an application's password without interrupting service, move
+its clients to a second account before retiring the first.
 
 A new `rootPassword` changes the root password: the controller logs in with the
 one that last worked, which it remembers until the machine reboots. After a
@@ -451,9 +548,10 @@ Without `to`, the range has no end.
 
 Endpoint ports default to `2379`. An endpoint's optional `ip` adds a local hosts
 entry for its `domain`. Without it, the clients in `physical` resolve the
-`domain` with the uplinks' DNS servers. For a private authority, set `caCert` to its public
-certificate file. For an authority declared in `idr.certs`, use
-`top.config.idr.certs.<name>.caCert`. Omit `caCert` to use system trust.
+`domain` with the uplinks' DNS servers. With `caBundle` the controller trusts
+exactly the published bundle. For a single CA file use `caCert` instead.
+The controller then keeps earlier authorities until it can verify every
+endpoint with the new one. Omit both to use system trust.
 
 ### Local proxy
 
@@ -461,6 +559,7 @@ For example, expose a cluster locally as `http://application.etcd.internal:1023`
 
 ```nix
 idr.etcd.proxy.application = {
+  caBundle = top.config.idr.secrets."etcd-${(lib.importJSON ./meta.json).id}".certificate.caBundle;
   endpoints = [
     { domain = "etcd-alpha.example.com"; }
     { domain = "etcd-beta.example.com"; }
@@ -470,8 +569,8 @@ idr.etcd.proxy.application = {
 ```
 
 The proxy binds to its own local IPv6 address and connects to the HTTPS
-endpoints. Clients still supply their etcd credentials. The endpoint and
-`caCert` options are the same as for RBAC; `extraArgs` accepts additional
+endpoints. Clients still supply their etcd credentials. The `endpoints`, `caBundle` and
+`caCert` options work as for RBAC. `extraArgs` accepts additional
 `etcd grpc-proxy start` arguments. When a member's machine loses its power,
 the proxy gives up its connection after 5 to 15 seconds and uses the other
 members. A client whose watch that member served can get the watch canceled:

@@ -305,15 +305,11 @@ in {
         in
           lib.concatMap (shared "a secret of ${reader.name}" recipient) (machine.config.idr.secrets-sops-files or []))
         machines
-        # Certificates name the machines of other projects that read them,
-        # also when no machine of this project does.
-        ++ lib.concatMap (certificate:
-          shared "certificate ${certificate.name}" null {
-            file = certificate.sopsFile;
-            inherit (certificate) recipientMachines;
-            reader = false;
-          })
-        (lib.attrValues (config.idr.certs or {}));
+        # Even an issuer without local consumers can name a recipient
+        # in a different project. Public projections have no SOPS file.
+        ++ lib.concatMap (entry:
+          shared "a project secret" null (entry // {reader = false;}))
+        (top.idr-lib.secretSopsFiles (lib.attrValues (config.idr.secrets or {})));
     in
       lib.mapAttrsToList (file: entries: {
         priority = 1;

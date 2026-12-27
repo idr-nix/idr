@@ -100,7 +100,7 @@ in {
     };
     certificate = mkOption {
       type = types.submodule {
-        # A declaration of idr.certs has more fields than these.
+        # A generated credential’s certificate has more fields than these.
         freeformType = types.lazyAttrsOf types.raw;
         options = {
           cert = mkOption {
@@ -113,8 +113,8 @@ in {
           };
         };
       };
-      example = lib.literalExpression ''top.config.idr.certs."tls-connectivity"'';
-      description = "Certificate for `domain`: one of `idr.certs`, or the secrets `cert` and `certKey`. NATS and TURN load a renewed one without a restart.";
+      example = lib.literalExpression ''top.config.idr.secrets."tls-connectivity".certificate'';
+      description = "Certificate for `domain`: the `certificate` attribute of a generated key, or the secrets `cert` and `certKey`. NATS and TURN load a renewed one without a restart.";
     };
     caFile = mkOption {
       type = types.nullOr types.path;
@@ -167,7 +167,11 @@ in {
           };
           retainFor = mkOption {
             type = types.ints.positive;
-            default = 86400;
+            default =
+              if lib.any (s: (s.source.rotationKey or null) != null) [config.natsPassword config.turnPassword]
+              then 172800
+              else 86400;
+            defaultText = "Two days for generated credentials, one day otherwise.";
             description = "Seconds for which the server and the clients keep accepting and trying a password after it changed.";
           };
           endpoint = mkOption {

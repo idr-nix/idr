@@ -20,15 +20,16 @@ in {
   # ...
   config = {
     # ...
-    system.services.voice = {
+    system.services.voice = {config, ...}: {
       imports = [inputs.idr.modules.service.sip];
+      idr.secrets.gateway-psk = {sopsFile = ./gateway-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.mesh.id = "aaaaaaaaaaaa";
       idr.sip.transport = "tcp";
       idr.sip.mediaPorts = {from = 10000; to = 20000;};
 
       idr.sip.gateways.main = {
         id = "bbbbbbbbbbbb"; # Mesh ID of the gateway service.
-        psk = {sopsFile = ./gateway-psk.enc.json; key = "psk";};
+        psk = top.idr-lib.secretSourceOf config.idr.secrets.gateway-psk;
         trunks.provider = {
           host = "sip.provider.example";
           numbers = ["+4930123456"];
@@ -244,7 +245,7 @@ top: {...}: {
 |---|---|
 | `idr.sip.gateway.udp.port`, `idr.sip.gateway.tcp.port` | UDP and TCP signaling ports for phones and trunks. Both default to `5060`. Set either to `null` to disable it. |
 | `idr.sip.gateway.privateAddresses` | Native addresses on the private carrier network, up to one per family. The default `[]` selects the public network. |
-| `idr.sip.gateway.tls.certificates` | Map each gateway certificate’s name to its JSON SOPS file, for example `{"tls-sip" = ./certs.enc.json;}`. Adding a certificate enables SIP over TLS. |
+| `idr.sip.gateway.tls.certificates` | Give a list of [certificate declarations](../idr/certs/README.md#use-a-certificate) or map each certificate name to its JSON SOPS file. Adding a certificate enables SIP over TLS. |
 | `idr.sip.gateway.tls.clientProfiles`, `idr.sip.gateway.tls.serverProfiles` | Kamailio’s own [TLS profiles](#tls-profiles): towards providers by name, and for the names that clients ask for. Both default to `{}`. |
 | `idr.sip.gateway.tls.port` | Listener port for SIP over TLS, when the gateway has a certificate, from `tls.certificates` or a server profile. Defaults to `5061`. |
 | `idr.sip.gateway.wss.port` | Listener port for SIP signaling over secure WebSocket (WSS), when the gateway has a certificate, from `tls.certificates` or a server profile. Set a port, for example `8443`, to enable the listener. The default `null` disables it. |
@@ -342,7 +343,12 @@ Kamailio's
 [TLS parameters](https://www.kamailio.org/docs/modules/6.1.x/modules/tls.html).
 Its files, `certificate`, `private_key`, `ca_list` and `crl`, are
 [secrets](../secrets/README.md#secrets-in-module-options); public ones can
-come from the repository.
+come from the repository. In the example below, declare `tls-sip` in the
+gateway role with [`generate.acme`](../idr/certs/README.md) for
+`trunks.example.com`. The carrier supplies the client credential and its
+trusted root. For a private carrier using your own CA, use the
+[client chain, private key and trust bundle](../idr/certs/README.md#certificate-authorities)
+as `certificate`, `private_key` and `ca_list`.
 
 ```nix
 # nix/machine/voice-1/configuration.nix
@@ -374,7 +380,7 @@ top: {...}: {
     system.services.gateway = {
       # ...
       idr.sip.gateway.tls = {
-        certificates.tls-sip = ./certs.enc.json;
+        certificates = [top.config.idr.secrets.tls-sip.certificate];
         clientProfiles.carrier = {
           certificate.path = ./carrier-client.pem;
           private_key = {sopsFile = ./carrier.enc.json; key = "client_key";};
@@ -608,16 +614,20 @@ signaling ports, media range and application configuration.
 
 Set `failover = true` on the IPsec attachment. On both gateway machines,
 add the recovery configuration to the private gateway. Generate one shared
-key with `openssl rand -hex 32` and save it in SOPS. Use a separate
-WireGuard PSK for the store.
+key for both candidates and a separate WireGuard PSK for the store.
 
 ```nix
 # In system.services.private-sip on both candidates
 idr.sip.gateway.recovery = {
-  key = {sopsFile = ./sip-recovery.enc.json; key = "key";};
+  key = {
+    sopsFile = ./sip-recovery.enc.json;
+    key = "key";
+    generate.random.bytes = 32;
+    rotate = null;
+  };
   store = {
     id = "c01157a7e001";
-    psk = {sopsFile = ./store-peer.enc.json; key = "psk";};
+    psk = {sopsFile = ./store-peer.enc.json; key = "psk"; generate.wireguard.psk = true;};
   };
 };
 ```

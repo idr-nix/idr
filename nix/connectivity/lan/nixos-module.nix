@@ -107,7 +107,7 @@ in {
     };
     retainFor = mkOption {
       type = types.ints.unsigned;
-      default = 86400;
+      default = 172800;
       description = "Seconds to accept and prove this machine's previous key after a rotation, measured on each machine from its own deployment.";
     };
     interfaces = mkOption {

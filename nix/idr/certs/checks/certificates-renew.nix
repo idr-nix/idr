@@ -33,6 +33,8 @@ top: {lib, ...}: {
                 + shlex.quote(json.dumps(timestamp))
             )
 
+        first_key = saved_public_key("nix/role/tls/certs.enc.yaml", "tls-first_cert_key")
+
         with subtest("leave certificates younger than the days to renew untouched"):
             set_issue_age(29)
             operator("sha256sum nix/role/tls/certs.enc.yaml > /tmp/recent-cert.sha256")
@@ -44,6 +46,7 @@ top: {lib, ...}: {
             operator(update)
             renewed = decrypt("nix/role/tls/certs.enc.yaml")
             assert renewed["tls-first_cert"] != original["tls-first_cert"]
+            assert saved_public_key("nix/role/tls/certs.enc.yaml", "tls-first_cert_key") == first_key
             assert renewed["application_token"] == original["application_token"]
             # Read-only checks must not reload startup metadata after renewal.
             operator("sha256sum --check /tmp/account-before.sha256")
@@ -60,6 +63,7 @@ top: {lib, ...}: {
             changed = decrypt("nix/role/tls/certs.enc.yaml")
             assert changed["tls-first_cert"] != renewed["tls-first_cert"]
             assert changed["tls-first_acme_server_unencrypted"].endswith("/dir?new")
+            assert saved_public_key("nix/role/tls/certs.enc.yaml", "tls-first_cert_key") == first_key
             operator(update)
             renewed = decrypt("nix/role/tls/certs.enc.yaml")
 
@@ -106,6 +110,8 @@ top: {lib, ...}: {
             # Its certificate is readable without decrypting, its key is not.
             made = json.loads(operator("cat " + authority))
             assert made["tls-authority_ca_key"].startswith("ENC["), "the authority's key is not encrypted"
+            assert made["tls-authority_next_ca_key"].startswith("ENC[")
+            future_key = saved_public_key(authority, "tls-authority_next_ca_key")
             text = authority_text(made["tls-authority_ca_cert_unencrypted"])
             assert "notAfter=Dec 31 23:59:59 9999 GMT" in text and "CA:TRUE" in text, text
             assert "DNS:internal.example.test" in text and "IP:192.0.2.1/255.255.255.255" in text, text
@@ -138,9 +144,19 @@ top: {lib, ...}: {
             operator(update_authority)
             replaced = json.loads(operator("cat " + authority))
             assert replaced["tls-authority_ca_cert_unencrypted"] != made["tls-authority_ca_cert_unencrypted"]
+            assert replaced["tls-authority_ca_cert_unencrypted"] == made["tls-authority_next_ca_cert_unencrypted"]
+            assert saved_public_key(authority, "tls-authority_ca_key") == future_key
+            assert saved_public_key(authority, "tls-authority_next_ca_key") != future_key
             operator("direnv exec . sha256sum " + authority + " > /tmp/authority.sha256")
             operator(update_authority)
             operator("sha256sum --check /tmp/authority.sha256")
+
+        with subtest("forced replacement discards the active and prepared signing keys"):
+            operator("direnv exec . idr-update-certs --force " + authority + "#tls-authority")
+            forced = json.loads(operator("cat " + authority))
+            assert forced["tls-authority_force_unencrypted"]
+            for field in ["tls-authority_ca_cert_unencrypted", "tls-authority_next_ca_cert_unencrypted"]:
+                assert forced[field] not in replaced.values()
       '';
     };
   };

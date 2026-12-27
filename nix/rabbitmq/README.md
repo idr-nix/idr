@@ -11,10 +11,9 @@ below also run in the module's checks.
 ### A broker
 
 The `rabbitmq` role runs one broker for the `orders` application. Its data
-lives on the `p1/rabbitmq` dataset. Generate the Erlang cookie with
-`openssl rand -hex 32` in a SOPS file of its own. Keep the client's PSK, from
-`wg genpsk`, and its password, from `openssl rand -hex 32`, in another file:
-the application's machines become its recipients.
+lives on the `p1/rabbitmq` dataset. IDR [generates](../secrets/README.md#generate-a-sops-value)
+the Erlang cookie in its own SOPS file. Only the client's file, containing
+its PSK and password, goes to the application machines.
 
 ```nix
 # nix/role/rabbitmq/nixos-module.nix
@@ -22,11 +21,12 @@ top: {config, lib, pkgs, ...}: let
   inherit (lib.importJSON ./meta.json) id;
   roleName = "rabbitmq-${id}";
   cfg = config.idr.roles.${roleName};
-  ordersId = (lib.importJSON ../orders/meta.json).id;
+  ordersId = "bbbbbbbbbbbb"; # Mesh ID of the orders role.
   secret = key: {
     sopsFile = if key == "cookie" then ./cookie.enc.json else ./orders.enc.json;
     inherit key;
-  };
+  } // (if lib.hasSuffix "-psk" key then {generate.wireguard.psk = true;}
+        else {generate.random = {}; rotate = if key == "cookie" then {} else null;});
 in {
   key = toString ./nixos-module.nix;
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the RabbitMQ broker";
@@ -117,7 +117,7 @@ messages that must outlive a member.
 ### A cluster
 
 Enable clustering in the broker role and give the members a PSK of their
-own, from `wg genpsk`. Run the same machine configuration on each VM.
+own. Run the same machine configuration on each VM.
 Each needs its own persistent disk and a distinct network address.
 Start with three members so that one can stop while the others serve.
 
@@ -125,7 +125,7 @@ Start with three members so that one can stop while the others serve.
 # In the broker role, alongside the broker's existing settings
 system.services.rabbitmq = let
   meshId = id;
-  secret = key: {sopsFile = ./members.enc.json; inherit key;};
+  secret = key: {sopsFile = ./members.enc.json; inherit key; generate.wireguard.psk = true;};
 in {
 {{#include checks/examples.nix:cluster}}
 };
@@ -180,8 +180,9 @@ writes it, by kind: `queues`, `exchanges`, `bindings`, `policies`,
 ```nix
 # nix/role/rabbitmq/nixos-module.nix
 system.services.rabbitmq = {config, ...}: let
-  archiveId = (lib.importJSON ../archive/meta.json).id;
-  secret = key: {sopsFile = ./archive.enc.json; inherit key;};
+  archiveId = top.self.nixosConfigurations.archive-1.config.system.services.archive.idr.mesh.id;
+  secret = key: {sopsFile = ./archive.enc.json; inherit key;}
+    // lib.optionalAttrs (key == "archive-psk") {generate.wireguard.psk = true;};
 in {
 {{#include checks/examples.nix:declarations}}
 };
@@ -212,9 +213,55 @@ with its bindings, by `rabbitmqctl delete_vhost` or `delete_queue`. An
 exchange or a binding alone has no such command: an application removes it
 over AMQP, or the management plugin's UI or HTTP API does.
 
-RabbitMQ accepts one password per user. For uninterrupted rotation, give
-the client a second login ahead of time. Both logins inherit the client's
-permissions, tags and limits. The application always imports the same module.
+### Client password rotation
+
+RabbitMQ accepts one password per user. For an application that can change
+its login, reserve three names. For an existing client, put its current
+login first and keep its SOPS file and field.
+
+```nix
+# In the broker role, in place of the orders password above
+system.services.rabbitmq.idr.rabbitmq.clients.orders = {
+  password = {
+    sopsFile = ./orders.enc.json;
+    key = "orders-password";
+    generate.random = {};
+  };
+  rotation = {
+    names = ["orders" "orders-b" "orders-c"];
+    retainFor = 172800;
+  };
+};
+```
+
+Deploy all members and clients once to prepare the second login. For every
+ordinary [rotation](../../docs/key-rotation.md#generated-secrets) thereafter,
+deploy in either order within 24 hours. The broker accepts the current and
+prepared logins and retains the outgoing one for `retainFor` seconds from
+promotion. All share the client's permissions, tags and limits. Keep the
+names and their order stable. To roll back an application after expiry,
+keep the current credential file. To add a removed client again, use `idr-rotate-keys --only 'path/to/file.enc.json#key' --force`
+to replace its current and prepared credentials first. RabbitMQ keeps
+the removed generation disabled.
+
+The client restarts by default. If it can reload both values, read `user`
+and `password` from the JSON file below on every reload. Configure the
+application's reload command and read that path directly. A systemd
+credential snapshot only updates on restart.
+
+```nix
+# In the application service, alongside the client module import
+idr.rabbitmq-client.orders.onChange = "reload";
+process.argv = [
+  (lib.getExe pkgs.orders)
+  "--credentials" config.idr.rabbitmq-client.orders.credentials.path
+];
+```
+
+For fixed identities, username-specific policy or explicit topic
+permissions, keep manual selection. Give the client a second login ahead
+of time. Both logins inherit the client's permissions, tags and limits.
+The application always imports the same module.
 
 ```nix
 # In the broker's idr.rabbitmq.clients.orders
@@ -230,7 +277,15 @@ After that deployment, you can remove the additional login. Changing an
 active password in place interrupts reconnects until both sides have the
 same value.
 
-To rotate the cluster cookie, deploy both values together on every member.
+### Cluster cookie rotation
+
+With a rotating `generate.password` or `generate.random` secret for
+the cluster cookie, RabbitMQ gets the
+[previous value](../../docs/key-rotation.md#generated-secrets)
+automatically. Deploy all members together.
+
+To rotate a manually supplied cluster cookie, deploy both values
+together on every member.
 
 ```nix
 # In the broker's idr.rabbitmq
@@ -282,7 +337,7 @@ The mesh issues the broker's certificate, which the clients' modules trust.
 # In the broker role
 system.services.rabbitmq = let
   meshId = id;
-  secret = key: {sopsFile = ./ca.enc.json; inherit key;};
+  secret = key: {sopsFile = ./ca.enc.json; inherit key; generate.random = {};};
 in {
 {{#include checks/examples.nix:tls}}
 };
@@ -327,7 +382,7 @@ idr.envoy.gateways.public = {
   id = "b2b2b2b2b2b2";
   psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
   # The role declares mq.example.com's certificate in its flake-module.nix.
-  ingress.certificates = [top.config.idr.certs."mq-${(lib.importJSON ./meta.json).id}"];
+  ingress.certificates = [top.config.idr.secrets."mq-${(lib.importJSON ./meta.json).id}".certificate];
 };
 # The provider's keys, behind the same ingress.
 idr.mesh.peers."b2b2b2b2b2b2".names = ["auth.example.com"];

@@ -19,7 +19,7 @@ in
       };
       retainFor = mkOption {
         type = types.ints.unsigned;
-        default = 86400;
+        default = 172800;
         description = "Seconds for which the machines that trust this one accept its previous key after they learn a new one.";
       };
     };

@@ -12,16 +12,27 @@ as separate mesh services.
 Configure the mesh on each machine. Define `system.services.ceph` in the
 storage role. Set the mesh ID and all `idr.ceph` options inside that service,
 including the cluster's FSID, monitor IDs and keys. Generate the FSID once
-with `uuidgen`, a cephx key for each entity with
-`ceph-authtool --gen-print-key`, and each WireGuard preshared key with
-`wg genpsk`. For kernel RBD maps and CephFS mounts, see [Clients](#clients).
+with `uuidgen`. IDR generates the WireGuard preshared keys. Run
+`idr-rotate-keys --generated` in the owning checkout or in CI to run
+the [cephx key generators](../secrets/README.md#run-a-generator-in-ci)
+before deploying. Each cephx key stays fixed until you
+[replace it](#rotate-keys). For kernel RBD maps and CephFS mounts,
+see [Clients](#clients).
 
 ```nix
 # nix/role/storage/nixos-module.nix
 top: {config, lib, pkgs, ...}: let
   roleName = "storage-${(lib.importJSON ./meta.json).id}";
   cfg = config.idr.roles.${roleName};
-  cephxKey = file: {sopsFile = file; key = "key";};
+  cephxKey = file: {
+    sopsFile = file;
+    key = "key";
+    rotate = null;
+    generate.script = ''
+      key="$(${pkgs.ceph}/bin/ceph-authtool --gen-print-key)"
+      printf %s "$key" > "$out"
+    '';
+  };
 in {
   key = toString ./nixos-module.nix;
 
@@ -45,7 +56,7 @@ in {
         daemons = cfg.daemons;
         settings.global.fsid = "6f1c2a34-9d0e-4b7a-8c15-2e9f0a1b3c4d";
         mons = ["a" "b" "c"];
-        psk = {sopsFile = ./cluster-psk.enc.json; key = "psk";};
+        psk = {sopsFile = ./cluster-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         keys.mon = cephxKey ./mon.enc.json;
         keys.admin = cephxKey ./admin.enc.json;
         cluster.auth = {
@@ -487,7 +498,12 @@ An encrypted OSD must keep its DB and WAL on the main device.
 # nix/machine/storage-b/configuration.nix
 idr.roles."storage-<id>".daemons.osd."3" = {
   device = "/dev/disk/by-id/nvme-example-d";
-  encryption.key = {sopsFile = ./osd-3-luks.enc.json; key = "key";};
+  encryption.key = {
+    sopsFile = ./osd-3-luks.enc.json;
+    key = "key";
+    generate.random = {};
+    rotate = null;
+  };
 };
 ```
 
@@ -626,8 +642,8 @@ automatically.
 # nix/role/storage/nixos-module.nix
 system.services.ceph.idr.ceph.clients.app = {
   meshId = "a1a1a1a1a1a1";
-  psk = {sopsFile = ./app-psk.enc.json; key = "psk";};
-  key = {sopsFile = ./app.enc.json; key = "key";};
+  psk = {sopsFile = ./app-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  key = cephxKey ./app.enc.json;
   caps = {
     mon = "allow r, profile rbd";
     osd = "profile rbd pool=rbd, allow rw tag cephfs data=shared";
@@ -870,8 +886,8 @@ system.services.ceph.idr.ceph = {
   clients.rgw-a = {
     entity = "client.rgw.a";
     meshId = "b2b2b2b2b2b2";
-    psk = {sopsFile = ./rgw-psk.enc.json; key = "psk";};
-    key = {sopsFile = ./rgw-a.enc.json; key = "key";};
+    psk = {sopsFile = ./rgw-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+    key = cephxKey ./rgw-a.enc.json;
     caps = {mon = "allow rw"; osd = "allow rwx";};
   };
   cluster.rgw.users."acme$example" = {
@@ -965,7 +981,7 @@ in {
       ];
       idr.mesh.id = "b2b2b2b2b2b2";
       idr.mesh.peers."a1a1a1a1a1a1" = {
-        psk = {sopsFile = ./app-psk.enc.json; key = "psk";};
+        psk = {sopsFile = ./app-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         inbound.rgw = {proto = "tcp"; inherit (config.idr.ceph-rgw) port;};
       };
       idr.ceph-rgw.client = "rgw-a";
@@ -1092,7 +1108,7 @@ access key and secret as `zone.system_key` in both clusters.
 ```nix
 # nix/role/storage/nixos-module.nix
 system.services.ceph.idr.ceph.cluster.rgw = let
-  secret = {sopsFile = ./sync-s3.enc.json; key = "secret";};
+  secret = {sopsFile = ./sync-s3.enc.json; key = "secret"; generate.random = {}; rotate = null;};
 in {
   realm = "storage";
   zonegroup.name = "main";
@@ -1113,7 +1129,7 @@ join the zone group.
 ```nix
 # nix/role/storage-b/nixos-module.nix
 system.services.ceph-b = {
-  idr.mesh.peers."b2b2b2b2b2b2".psk = {sopsFile = ./sync-psk.enc.json; key = "psk";};
+  idr.mesh.peers."b2b2b2b2b2b2".psk = {sopsFile = ./sync-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
   idr.ceph.cluster.rgw = {
     realm = "storage";
     zonegroup.name = "main";
@@ -1121,7 +1137,8 @@ system.services.ceph-b = {
     zone.endpoints = ["http://e5e5e5e5e5e5.mesh"];
     zone.system_key = {
       access_key = "AKIAEXAMPLESYNC00001";
-      secret_key = {sopsFile = ../storage/sync-s3.enc.json; key = "secret";};
+      secret_key = top.idr-lib.secretSourceOf
+        top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph.cluster.rgw.users.sync.keys.AKIAEXAMPLESYNC00001;
     };
     master = "http://b2b2b2b2b2b2.mesh";
   };
@@ -1141,8 +1158,8 @@ Give NFS-Ganesha a client with access to the filesystem it exports.
 # nix/role/storage/nixos-module.nix
 system.services.ceph.idr.ceph.clients.nfs-a = {
   meshId = "d4d4d4d4d4d4";
-  psk = {sopsFile = ./nfs-psk.enc.json; key = "psk";};
-  key = {sopsFile = ./nfs-a.enc.json; key = "key";};
+  psk = {sopsFile = ./nfs-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  key = cephxKey ./nfs-a.enc.json;
   caps = {
     mon = "allow r";
     osd = "allow rw tag cephfs data=shared";
@@ -1181,7 +1198,7 @@ in {
       ];
       idr.mesh.id = "d4d4d4d4d4d4";
       idr.mesh.peers."a1a1a1a1a1a1" = {
-        psk = {sopsFile = ./app-psk.enc.json; key = "psk";};
+        psk = {sopsFile = ./app-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         inbound.nfs = {proto = "tcp"; port = 2049;};
       };
       idr.ceph-nfs = {
@@ -1235,6 +1252,9 @@ storage role's `daemons.rbd-mirror.a = {}` or `daemons.cephfs-mirror.a = {}`.
 Declare its key in `cluster.auth` as `client.rbd-mirror.a` or
 `client.cephfs-mirror.a`. Both daemons get default capabilities.
 
+The examples use `storage-a` and `storage-b` as machines of the two
+clusters. Both roles use `cephxKey` from the [cluster example](#configure-the-cluster).
+
 For RBD, declare the pool on both clusters. On the sending cluster,
 enable the pool's `mirroring` and give the receiver a client. In the
 default `image` mode, set `mirroring` to `"snapshot"` or `"journal"` on
@@ -1249,8 +1269,8 @@ system.services.ceph.idr.ceph = {
   clients.rbd-peer = {
     entity = "client.rbd-mirror-peer";
     meshId = "d0d0d0d0d0d0";
-    psk = {sopsFile = ./site-b-psk.enc.json; key = "psk";};
-    key = {sopsFile = ./rbd-peer.enc.json; key = "key";};
+    psk = {sopsFile = ./site-b-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+    key = cephxKey ./rbd-peer.enc.json;
     caps = {mon = "profile rbd-mirror-peer"; osd = "profile rbd";};
   };
   cluster.rbd.rbd = {
@@ -1266,17 +1286,20 @@ to receive images, or keep the default `"rx-tx"` to send images too.
 
 ```nix
 # nix/role/storage-b/nixos-module.nix
-system.services.ceph-b.idr.ceph = {
+system.services.ceph-b.idr.ceph = let
+  sender = top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph;
+  client = sender.clients.rbd-peer;
+in {
   peers.site-a = {
     meshId = "c0c0c0c0c0c0";
     fsid = "6f1c2a34-9d0e-4b7a-8c15-2e9f0a1b3c4d";
     mons = ["a" "b" "c"];
-    psk = {sopsFile = ../storage/site-b-psk.enc.json; key = "psk";};
-    entity = "client.rbd-mirror-peer";
-    key = {sopsFile = ../storage/rbd-peer.enc.json; key = "key";};
+    psk = top.idr-lib.secretSourceOf client.psk;
+    inherit (client) entity;
+    key = top.idr-lib.secretSourceOf client.key;
   };
   cluster = {
-    auth."client.rbd-mirror.a".key = {sopsFile = ./rbd-mirror-a.enc.json; key = "key";};
+    auth."client.rbd-mirror.a".key = cephxKey ./rbd-mirror-a.enc.json;
     rbd.rbd.mirroring.peers.site-a = {
       client = "client.rbd-mirror-peer";
       direction = "rx-only";
@@ -1290,11 +1313,13 @@ managers and mirror daemon a client with access to it.
 
 ```nix
 # nix/role/storage-b/nixos-module.nix
-system.services.ceph-b.idr.ceph.clients.fs-peer = {
+system.services.ceph-b.idr.ceph.clients.fs-peer = let
+  sender = top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph;
+in {
   entity = "client.mirror-remote";
   meshId = "c0c0c0c0c0c0";
-  psk = {sopsFile = ../storage/site-b-psk.enc.json; key = "psk";};
-  key = {sopsFile = ./mirror-remote.enc.json; key = "key";};
+  psk = top.idr-lib.secretSourceOf sender.peers.site-b.psk;
+  key = cephxKey ./mirror-remote.enc.json;
   caps = {
     mon = "allow r";
     mds = "allow rwps fsname=backup";
@@ -1316,12 +1341,13 @@ system.services.ceph.idr.ceph = {
     meshId = "d0d0d0d0d0d0";
     fsid = "7c2e1d3a-4b5f-4e6a-9d8c-1f2e3d4c5b6a";
     mons = ["x"];
-    psk = {sopsFile = ./site-b-psk.enc.json; key = "psk";};
+    psk = {sopsFile = ./site-b-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     entity = "client.mirror-remote";
-    key = {sopsFile = ../storage-b/mirror-remote.enc.json; key = "key";};
+    key = top.idr-lib.secretSourceOf
+      top.self.nixosConfigurations.storage-b.config.system.services.ceph-b.idr.ceph.clients.fs-peer.key;
   };
   cluster = {
-    auth."client.cephfs-mirror.a".key = {sopsFile = ./cephfs-mirror-a.enc.json; key = "key";};
+    auth."client.cephfs-mirror.a".key = cephxKey ./cephfs-mirror-a.enc.json;
     fs.shared.mirroring = {
       peers.site-b = {client = "client.mirror-remote"; fs = "backup";};
       directories = ["/projects"];
@@ -1359,7 +1385,9 @@ List the user's `roles` (default `["administrator"]`). Set `name` and
 `email` as needed. Set `enabled = false` to block sign-in.
 
 Give `ssl.cert` the certificate chain and `ssl.certKey` its RSA private
-key. The active manager serves HTTPS on port 8443 by default. To serve
+key. When issuing a dashboard certificate by ACME, include
+`"--key-type" "rsa4096"` in `generate.acme.legoFlags`.
+The active manager serves HTTPS on port 8443 by default. To serve
 HTTP on port 8080 without a certificate, set
 `idr.ceph.cluster.config.mgr."mgr/dashboard/ssl" = false`.
 See [certificates](../idr/certs/README.md).
@@ -1372,7 +1400,7 @@ HTTPS or 8080 for HTTP) in the peer's `inbound` on the cluster service.
 # nix/role/storage/nixos-module.nix
 system.services.ceph = {
   idr.mesh.peers."a7a7a7a7a7a7" = {
-    psk = {sopsFile = ./console-psk.enc.json; key = "psk";};
+    psk = {sopsFile = ./console-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     inbound.https = {proto = "tcp"; port = 8443;};
   };
   idr.ceph.cluster.mgr.dashboard = {
@@ -1380,8 +1408,12 @@ system.services.ceph = {
       password_hash = {sopsFile = ./dashboard.enc.json; key = "operator";};
       roles = ["read-only"];
     };
-    ssl.cert = {sopsFile = ./dashboard-tls.enc.json; key = "cert";};
-    ssl.certKey = {sopsFile = ./dashboard-tls.enc.json; key = "cert_key";};
+    ssl = let
+      tls = top.config.idr.secrets."dashboard-${(lib.importJSON ./meta.json).id}";
+    in {
+      cert = tls.certificate.cert;
+      certKey = tls;
+    };
   };
 };
 ```

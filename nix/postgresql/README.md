@@ -28,7 +28,7 @@ top: {config, lib, pkgs, ...}: let
   cfg = config.idr.roles.${roleName};
   shopId = "bbbbbbbbbbbb"; # The shop role's mesh ID.
   storeId = "aaaaaaaaaaaa";
-  storeKey = {sopsFile = ./store-client.enc.json; key = "psk";};
+  storeKey = {sopsFile = ./store-client.enc.json; key = "psk"; generate.wireguard.psk = true;};
 in {
   key = toString ./nixos-module.nix;
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the shop database";
@@ -43,7 +43,7 @@ in {
       idr.dataDirs.default = {path = "/p1/shop-store"; requiredMount = true;};
       idr.mesh = {
         id = storeId;
-        peers.${storeId}.psk = {sopsFile = ./store-members.enc.json; key = "psk";};
+        peers.${storeId}.psk = {sopsFile = ./store-members.enc.json; key = "psk"; generate.wireguard.psk = true;};
         peers.${id} = {
           psk = storeKey;
           inbound.client = {proto = "tcp"; port = 2379;};
@@ -61,7 +61,7 @@ in {
       idr.mesh.id = id;
       idr.mesh.peers.${storeId}.psk = storeKey;
       # Replication and Patroni's API between database members.
-      idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk";};
+      idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.dataDirs.default = {
         path = "/p1/shop-db";
         requiredMount = true;
@@ -71,7 +71,7 @@ in {
         etcd.meshId = storeId;
         clients.shop = {
           meshId = shopId;
-          psk = {sopsFile = ./shop.enc.json; key = "psk";};
+          psk = {sopsFile = ./shop.enc.json; key = "psk"; generate.wireguard.psk = true;};
         };
       };
     };
@@ -86,7 +86,7 @@ idr.roles."shop-db-<id>".enable = true;
 
 The example bootstraps three etcd instances. For a single machine set
 `initialMembers = 1` before the first start. Keep that value fixed when
-adding machines. Generate each PSK separately with `wg genpsk`.
+adding machines. IDR [generates](../secrets/README.md#generate-a-sops-value) a separate PSK for each link.
 `clients.shop` gives the shop the login role `shop` and the database `shop`,
 which that role owns. `package` sets the major version of the data, so that
 an update of nixpkgs never changes it.
@@ -244,8 +244,8 @@ config = lib.mkIf cfg.enable {
       '';
     };
     clients.reports = {
-      meshId = (lib.importJSON ../reports/meta.json).id;
-      psk = {sopsFile = ./reports.enc.json; key = "psk";};
+      meshId = top.self.nixosConfigurations.reports-1.config.system.services.reports.idr.mesh.id;
+      psk = {sopsFile = ./reports.enc.json; key = "psk"; generate.wireguard.psk = true;};
       database = "shop";
     };
     roles.shop.options."CONNECTION LIMIT" = 50;
@@ -298,7 +298,7 @@ client's workload, where a `pg_hba` line lets it authenticate by password:
 
 ```nix
 # nix/role/shop-db/nixos-module.nix, in system.services.shop-db.idr.postgresql
-roles.analyst.password = {sopsFile = ./analyst.enc.json; key = "password";};
+roles.analyst.password = {sopsFile = ./analyst.enc.json; key = "password"; generate.password = {}; rotate = null;};
 databases.shop.access.analyst = "read";
 patroni.settings.postgresql.pg_hba = ["host shop analyst all scram-sha-256"];
 ```
@@ -329,7 +329,7 @@ system.services.shop-db = {config, ...}: {
     id = "b2b2b2b2b2b2";
     psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
     # The role declares db.example.com's certificate in its flake-module.nix.
-    ingress.certificates = [top.config.idr.certs."db-${(lib.importJSON ./meta.json).id}"];
+    ingress.certificates = [top.config.idr.secrets."db-${(lib.importJSON ./meta.json).id}".certificate];
   };
   # The provider's keys, behind the same ingress.
   idr.mesh.peers.${config.idr.envoy.gateways.public.id}.names = ["auth.example.com"];
@@ -451,7 +451,7 @@ config = lib.mkIf cfg.enable {
         repo1-s3-key = "AKIAIOSFODNN7EXAMPLE";
         repo1-s3-key-secret = {sopsFile = ./backup.enc.json; key = "secret";};
         repo1-cipher-type = "aes-256-cbc";
-        repo1-cipher-pass = {sopsFile = ./backup.enc.json; key = "cipher";};
+        repo1-cipher-pass = {sopsFile = ./backup.enc.json; key = "cipher"; generate.random = {}; rotate = null;};
         repo1-retention-full = 4;
       };
     };

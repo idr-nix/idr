@@ -365,11 +365,11 @@ top: {
     # and the server profiles.
     tls = {
       certificates =
-        lib.mapAttrsToList (name: sopsFile: {
+        lib.mapAttrsToList (name: certificate: {
           path = secretPath "sip-tls-${name}";
-          domains = top.idr-lib.certificateDomains name sopsFile;
+          inherit (certificate) domains;
         })
-        cfg.tls.certificates;
+        certificates;
       mesh = lib.any (app: app.transport == "tls") (lib.attrValues apps);
       clients = lib.mapAttrs' (_: trunk:
         lib.nameValuePair ("trunk:" + trunk.host) (
@@ -1046,17 +1046,27 @@ top: {
   # TLS profiles' secrets are used, not declared: which fields hold one
   # depends on their values.
   profileSecrets = tlsSecrets "client" clientProfiles // tlsSecrets "server" serverProfiles;
+  certificates = lib.mapAttrs (name: entry:
+    if entry.ca or false
+    then throw "idr.sip.gateway.tls.certificates.${name} must be a server certificate."
+    else if entry ? certPem
+    then entry
+    else
+      top.idr-lib.certificate {
+        inherit name;
+        sopsFile = entry.sopsFile or entry;
+        recipientMachines = entry.recipientMachines or [];
+        ca = false;
+      })
+  cfg.tls.certificates;
   # Only the gateway's own secrets belong in its runtime directory. Upload
   # credentials can have any name, including one starting with "sip-".
   gatewaySecrets =
     lib.concatMapAttrs (_: app: app.secrets) apps
     // lib.optionalAttrs (cfg.recovery != null) {sip-recovery-key = cfg.recovery.key;}
-    // lib.mapAttrs' (name: sopsFile:
-      lib.nameValuePair "sip-tls-${name}" {
-        inherit sopsFile;
-        key = "${name}_cert_pem";
-      })
-    cfg.tls.certificates;
+    // lib.mapAttrs' (name: certificate:
+      lib.nameValuePair "sip-tls-${name}" (top.idr-lib.secretSourceOf certificate.certPem))
+    certificates;
   staged = lib.getAttrs (lib.attrNames gatewaySecrets) config.idr.secrets // profileSecrets;
   references = lib.attrValues staged;
 
@@ -1167,12 +1177,12 @@ in {
         description = "Native Kamailio TLS server settings keyed by SNI hostname, wildcard hostname, or default. File parameters take secrets.";
       };
       certificates = mkOption {
-        type = types.attrsOf types.path;
+        type = top.idr-lib.types.certificates;
         default = {};
-        example = lib.literalExpression ''{"tls-sip" = ./certs.enc.json;}'';
+        example = lib.literalExpression ''[top.config.idr.secrets.tls-sip.certificate]'';
         description = ''
-          Certificates of the gateway's names: names of certificates issued by
-          `idr-update-certs`, and their JSON SOPS files. The name that a client
+          Gateway certificates declared through `idr.secrets`, or JSON SOPS
+          files by certificate name. The name that a client
           asks for chooses the certificate, the first by name otherwise. Server
           profiles may also provide a gateway certificate. The gateway's
           machine reads them.

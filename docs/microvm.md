@@ -174,7 +174,7 @@ system.services.ceph.idr.ceph = {
   cluster.rbd.rbd.namespaces.guests = {};
   clients.vms = {
     meshId = "a1a1a1a1a1a1";
-    psk = {sopsFile = ./vms-psk.enc.json; key = "psk";};
+    psk = {sopsFile = ./vms-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     key = {sopsFile = ./vms.enc.json; key = "key";};
     caps = {
       mon = "profile rbd";

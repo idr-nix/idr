@@ -13,17 +13,23 @@ top: {
     makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.coreutils pkgs.openssh])];
   } "/bin/idr-generate-ssh-key" (builtins.readFile (scripts + /idr-generate-ssh-key.nu));
 
-  idr-rotate-keys =
+  rotate =
     pkgs.writers.writeNuBin "idr-rotate-keys" {
       makeWrapperArgs = [
         "--prefix"
         "PATH"
         ":"
-        (lib.makeBinPath [pkgs.coreutils pkgs.gitMinimal pkgs.nix pkgs.sops pkgs.openssh pkgs.openssl pkgs.ssh-to-age pkgs.mkpasswd idr-generate-ssh-key])
+        (lib.makeBinPath [pkgs.coreutils pkgs.gitMinimal pkgs.nix pkgs.sops pkgs.openssh pkgs.openssl pkgs.ssh-to-age pkgs.mkpasswd pkgs.bash pkgs.wireguard-tools idr-generate-ssh-key])
       ];
     } ''
       source ${scripts}/idr-rotate-keys.nu
     '';
+
+  idr-rotate-keys = pkgs.writers.writeNuBin "idr-rotate-keys" ''
+    def --wrapped main [...args: string] {
+      exec idr-with-project-lock ${rotate}/bin/idr-rotate-keys ...$args
+    }
+  '';
 
   idr-revoke-old-disk-keys =
     pkgs.writers.writeNuBin "idr-revoke-old-disk-keys" {
@@ -41,7 +47,7 @@ top: {
   };
   idr-setup-machine = pkgs.writeShellApplication {
     name = "idr-setup-machine";
-    runtimeInputs = with pkgs; [nushell mkpasswd];
+    runtimeInputs = with pkgs; [nushell mkpasswd coreutils];
     text = ''
       export IDR_PATH="${top.self}"
       exec nu -n --no-std-lib --no-history ${scripts}/idr-setup-machine.nu "$@"
@@ -72,7 +78,7 @@ in {
       {
         name = "idr-rotate-keys";
         package = idr-rotate-keys;
-        help = "Rotate expired machine keys and passwords in the repository";
+        help = "Rotate due machine keys or generated secrets in the repository";
       }
       {
         name = "idr-revoke-old-disk-keys";

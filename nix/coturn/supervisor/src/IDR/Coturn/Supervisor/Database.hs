@@ -11,6 +11,7 @@ import Control.Monad (forM)
 import Crypto.Hash (Digest, MD5, hash)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -44,7 +45,8 @@ script at gateway declared = do
     pure . T.unlines $
       -- The schema of this coturn, for tables that the file lacks.
       [T.replace "CREATE TABLE " "CREATE TABLE IF NOT EXISTS " schemaText, "BEGIN IMMEDIATE;"]
-        ++ rows "turn_secret" ["realm", "value"] [[quote (secretRealm entry), quote (secret (realmSecret entry))] | entry <- secrets declared]
+        -- Before a first rotation and after expiry, previous equals current.
+        ++ rows "turn_secret" ["realm", "value"] (Set.toList (Set.fromList [[quote (secretRealm entry), quote (secret (realmSecret entry))] | entry <- secrets declared]))
         ++ rows "turnusers_lt" ["realm", "name", "hmackey"] [[quote (userRealm user), quote (userName user), quote (hmacKey user (secret (userSecret user)))] | user <- users declared, not (T.null (secret (userSecret user)))]
         ++ rows "turn_realm_option" ["realm", "opt", "value"] [[quote (optionRealm option), quote (optionName option), quote (T.pack (show (optionValue option)))] | option <- realmOptions declared]
         ++ rows "allowed_peer_ip" ["realm", "ip_range"] [[quote (rangeRealm entry), quote (range entry)] | entry <- allowedPeerIps declared]

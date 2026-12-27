@@ -47,3 +47,14 @@ def decrypt(path):
     )
     operator("bash -euo pipefail -c " + shlex.quote(command))
     return json.loads(operator("cat /tmp/certificate-metadata.json"))
+
+
+def saved_public_key(file, name):
+    return operator(
+        "bash -euo pipefail -c "
+        + shlex.quote(
+            'SOPS_AGE_KEY_FILE="$HOME/.config/idr/operator.age" sops decrypt --extract '
+            + shlex.quote(json.dumps([name]))
+            + " " + file + " | openssl pkey -pubout"
+        )
+    )

@@ -41,7 +41,7 @@ top: {lib, ...}: {
       globalTimeout = 25 * 60;
       idr.test.storePaths = [top.self.packages.${system}.default];
       defaults = {pkgs, ...}: {
-        environment.systemPackages = [pkgs.python3];
+        environment.systemPackages = [pkgs.python3 pkgs.wireguard-tools];
       };
       containers = lib.optionalAttrs isLinux {machine = {};};
       nodes = lib.optionalAttrs (!isLinux) {
@@ -117,6 +117,13 @@ top: {lib, ...}: {
             assert default["disk_key"]["interval"] == "180day"
             assert default["ssh_host_ed25519_key"]["interval"] == "90day"
             assert default["initrd_ssh_host_ed25519_key"]["interval"] == "90day"
+
+        with subtest("prepare local secrets on shell entry, then rotate local and CI credentials together"):
+            operator(
+                "install -m 0644 ${./fixtures/generated-secrets.nix} nix/machine/test-machine/config/generated.nix && "
+                "git add nix/machine/test-machine/config/generated.nix"
+            )
+            operator("direnv exec . python ${./fixtures/rotate-generated.py}")
       '';
     });
   };

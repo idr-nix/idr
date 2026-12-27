@@ -10,14 +10,15 @@ to grant any LiveKit permission.
 This role runs one server and admits an application called `studio`.
 Keep each client's API secret and WireGuard preshared key (PSK) in a
 file of their own. Both the server's machines and the client's read it.
+Set `studioId` to the mesh ID of the `studio` role.
 
 ```nix
 # nix/role/media/nixos-module.nix
 top: {config, lib, ...}: let
   inherit (lib.importJSON ./meta.json) id;
   role = "media-${id}";
-  studioId = (lib.importJSON ../studio/meta.json).id;
-  secret = key: {sopsFile = ./studio.enc.json; inherit key;};
+  studioId = "bbbbbbbbbbbb"; # Studio mesh ID.
+  sopsFile = ./studio.enc.json;
 in {
   key = toString ./nixos-module.nix;
   options.idr.roles.${role}.enable = lib.mkEnableOption "LiveKit";
@@ -34,8 +35,8 @@ in {
         };
         clients.studio = {
           meshId = studioId;
-          psk = secret "psk";
-          apiSecret = secret "api-secret";
+          psk = {inherit sopsFile; key = "psk"; generate.wireguard.psk = true;};
+          apiSecret = {inherit sopsFile; key = "api-secret"; generate.random.bytes = 32;};
         };
       };
     };
@@ -171,7 +172,7 @@ in {
     replicas = {
       enable = true;
       count = 3;
-      psk = {sopsFile = ./members.enc.json; key = "psk";};
+      psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
     };
     settings.redis = {
       sentinel_master_name = db.sentinel.primaryName;
@@ -208,8 +209,9 @@ life of its process.
 
 ### Key rotation
 
-Use a fresh random secret of at least 32 bytes per client. Replace
-`apiSecret` in SOPS and deploy all affected machines once, in either order.
+Give each client at least 32 random bytes. Run
+[`idr-rotate-keys --generated`](../../docs/key-rotation.md#generated-secrets)
+to rotate due keys, then deploy all affected machines once in either order.
 Each value has a distinct key ID. Servers accept the new and
 [previous](../secrets/README.md#keep-the-previous-value-during-rotation)
 values. Clients start using the new credential as soon as the cluster
@@ -217,8 +219,9 @@ confirms all expected servers accept it and the local secret is available.
 Consumers of the selected file restart or reload through its secret targets.
 
 The previous secret is kept for `idr.livekit.rotation.clientRetention`
-on clients and `serverRetention` on servers, in seconds from installation
-on each machine. The defaults are two and three days. Expiry on a server
+on clients and `serverRetention` on servers. For generated secrets both
+intervals begin at promotion in the checkout. For manual secrets the
+clock starts at installation on each machine. The defaults are two and three days. Expiry on a server
 schedules another restart. If an occupied service turn prevents a
 credential restart, IDR retries it while the running service still has
 the old credentials. Allow time for deployment skew, room drains,
@@ -235,7 +238,7 @@ receiver's port. For an external endpoint, route its host and port through
 ```nix
 # In system.services.media
 idr.livekit.settings = {
-  keys.events = {sopsFile = ./events.enc.json; key = "secret";};
+  keys.events = {sopsFile = ./events.enc.json; key = "secret"; generate.random.bytes = 32; rotate = null;};
   webhook = {
     api_key = "events";
     urls = ["http://${studioId}.mesh:8080/livekit"];
@@ -256,5 +259,6 @@ password-protected endpoint needs a separate authenticated scraper.
 The LiveKit dashboard shows room load, media quality, API latency,
 capacity and deployment progress. Rotation alerts report keys still
 waiting for activation after three hours. The estimate of remaining
-overlap starts when a server sees the change. A client deployed earlier
-can lose its previous key sooner.
+overlap starts when a server sees the change. A generated key's retention
+already started at promotion. Allow for that difference when responding
+to an alert.

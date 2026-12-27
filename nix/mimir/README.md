@@ -15,7 +15,7 @@ through the RADOS gateway.
 # nix/role/storage/nixos-module.nix, in the Ceph role's config
 system.services.ceph.idr.ceph.cluster.rgw = {
   endpoint = "http://b2b2b2b2b2b2.mesh";
-  users.mimir.keys.MIMIRMETRICS000001 = {sopsFile = ./mimir-s3.enc.json; key = "secret";};
+  users.mimir.keys.MIMIRMETRICS000001 = {sopsFile = ./mimir-s3.enc.json; key = "secret"; generate.password.length = 40; rotate = null;};
   buckets.mimir-blocks.owner = "mimir";
 };
 ```
@@ -26,7 +26,7 @@ Add Mimir as a peer of the RADOS gateway's service.
 # nix/role/gateway/nixos-module.nix, in the RADOS gateway role's config
 system.services.s3 = {config, ...}: {
   idr.mesh.peers.cccccccccccc = {
-    psk = {sopsFile = ./mimir-peer.enc.json; key = "psk";};
+    psk = {sopsFile = ./mimir-peer.enc.json; key = "psk"; generate.wireguard.psk = true;};
     inbound.rgw = {proto = "tcp"; inherit (config.idr.ceph-rgw) port;};
   };
 };
@@ -68,7 +68,7 @@ in {
         gateway.id = mimirGatewayId;
         replicas = {
           enable = true;
-          psk = {sopsFile = ./replicas.enc.json; key = "psk";};
+          psk = {sopsFile = ./replicas.enc.json; key = "psk"; generate.wireguard.psk = true;};
         };
         settings = {
           common.storage = {
@@ -140,12 +140,13 @@ of your choice.
 
 ```nix
 # nix/role/metrics/nixos-module.nix, in the role's config
-system.services.mimir.idr.mimir = {
-  alertmanager = {
+system.services.mimir = {config, ...}: {
+  idr.secrets.alerts-psk = {sopsFile = ./alerting-psk.enc.json; key = "mimir"; generate.wireguard.psk = true;};
+  idr.mimir.alertmanager = {
     id = "a1e100000001";
-    psk = {sopsFile = ./alerting-psk.enc.json; key = "mimir";};
+    psk = top.idr-lib.secretSourceOf config.idr.secrets.alerts-psk;
   };
-  rules.anonymous.operations.disks.rules = [{
+  idr.mimir.rules.anonymous.operations.disks.rules = [{
     alert = "DiskAlmostFull";
     expr = "node_filesystem_avail_bytes / node_filesystem_size_bytes < 0.05";
     for = "15m";

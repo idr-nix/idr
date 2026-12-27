@@ -447,6 +447,16 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = [
+    (top.idr-lib.blockSecretRotation "Authelia on ${unit} must re-encrypt its database before replacing storage.encryption_key." [
+      (scalarSecrets."storage.encryption_key" or null)
+    ])
+    (top.idr-lib.blockSecretRotation "Authelia on ${unit} must keep sessions, tokens and OIDC logins valid during a key change."
+      (lib.filter isSecret ([
+          (scalarSecrets."session.secret" or null)
+          (scalarSecrets."identity_providers.oidc.hmac_secret" or null)
+          (scalarSecrets."identity_validation.reset_password.jwt_secret" or null)
+        ]
+        ++ inList "key" jwksPath ++ inList "client_secret" clientsPath)))
     top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.envoy-gateways
@@ -501,7 +511,7 @@ in {
       default = {};
       example = lib.literalExpression ''
         {
-          "storage.encryption_key" = {sopsFile = ./authelia.enc.json; key = "storage";};
+          "storage.encryption_key" = {sopsFile = ./authelia.enc.json; key = "storage"; generate.password.length = 64; rotate = null;};
           "authentication_backend.ldap.password" = config.idr.secrets.ldap-bind;
         }
       '';

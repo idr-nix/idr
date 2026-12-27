@@ -35,8 +35,21 @@ def apply [definitions: path, reconcile: path, profile: record] {
 
   ^rabbitmqctl eval_file $profile.rotate
   for attempt in 1..3 {
-    let result = ^rabbitmqctl eval (open --raw $reconcile) $definitions ($profile.managed | to json --raw) | complete
-    if $result.exit_code == 0 and ($result.stdout | str trim) == "ok" {
+    let fence = if ($profile.loginCheck | is-not-empty) {
+      let check = $profile.loginCheck
+      let result = ^$check.0 ...($check | skip 1) --json | complete
+      let stamp = if $result.exit_code == 0 { $result.stdout | from json | get generation } else { 0 }
+      {file: $check.2, generation: $stamp}
+    }
+    let plan = {fields: $profile.managed, fence: $fence}
+    let result = ^rabbitmqctl eval (open --raw $reconcile) $definitions ($plan | to json --raw) | complete
+    if $result.exit_code == 0 and ($result.stdout | str trim) == "retired" {
+      error make {msg: "RabbitMQ kept a removed client disabled. Use --force to replace its current and prepared credentials before re-enrollment. Other definitions were applied."}
+    }
+    if $result.exit_code == 0 and ($result.stdout | str trim) in ["ok" "stale"] {
+      if ($result.stdout | str trim) == "stale" {
+        print --stderr "A newer RabbitMQ client generation is already in use. Skipping the stale definitions."
+      }
       break
     }
     print --stderr $result.stdout $result.stderr

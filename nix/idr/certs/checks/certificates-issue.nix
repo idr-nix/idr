@@ -49,6 +49,18 @@ top: {lib, ...}: {
             operator("git diff --exit-code -- nix/role/tls/certs.enc.yaml nix/role/tls/certs.enc.json")
             operator("git ls-files --error-unmatch nix/role/tls/certs.enc.yaml nix/role/tls/certs.enc.json")
 
+        with subtest("forced rotation honors a pinned key in the same file"):
+            file = "nix/role/tls/certs.enc.yaml"
+            first_key = saved_public_key(file, "tls-first_cert_key")
+            second_key = saved_public_key(file, "tls-second_cert_key")
+            operator("direnv exec . idr-rotate-keys --only " + file + "#tls-second --force")
+            operator("direnv exec . idr-update-certs --force tls-first")
+            forced = decrypt(file)
+            assert forced["tls-second_force_unencrypted"]
+            assert saved_public_key(file, "tls-second_cert_key") != second_key
+            assert "tls-first_force_unencrypted" not in forced
+            assert saved_public_key(file, "tls-first_cert_key") == first_key
+
         with subtest("export synthetic issued certificates for the runtime TLS check"):
             machine.succeed("cp /home/operator/project/nix/role/tls/certs.enc.yaml /tmp/certs.enc.yaml")
             machine.succeed("cp /home/operator/.config/idr/operator.age /tmp/operator.age")

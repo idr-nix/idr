@@ -10,8 +10,8 @@ Set `driver` and `dbString` for your database. For password authentication,
 include the user name in the URL or MySQL connection string. Supply
 `password` as a [runtime secret](../secrets/README.md#secrets-in-module-options).
 
-The migrator connects to SQL Server on a mesh peer. The peer allows TCP
-port 1433 and presents a [trusted certificate](../mesh/README.md#trusted-certificates)
+The migrator connects to SQL Server on a mesh peer. The peer imports the
+migrator’s [mesh peer module](../mesh/README.md), allows TCP port 1433 and presents a [trusted certificate](../mesh/README.md#trusted-certificates)
 for `sql.example.com`. Run this migrator on one machine because the
 `mssql` driver has no migration lock.
 
@@ -32,7 +32,7 @@ top: {config, lib, pkgs, ...}: let
     idr.mesh = {
       id = "cccccccccccc";
       peers."eeeeeeeeeeee" = {
-        psk = {sopsFile = ./sql-peer.enc.json; key = "psk";};
+        psk = {sopsFile = ./sql-peer.enc.json; key = "psk"; generate.wireguard.psk = true;};
         names = ["sql.example.com"];
       };
     };
@@ -75,7 +75,7 @@ create the database.
 system.services.shop-db.idr.postgresql = {
   clients.shop_migrate = {
     meshId = "cccccccccccc";
-    psk = {sopsFile = ./migrate.enc.json; key = "psk";};
+    psk = {sopsFile = ./migrate.enc.json; key = "psk"; generate.wireguard.psk = true;};
     database = "shop";
   };
   databases.shop.owner = "shop_migrate";

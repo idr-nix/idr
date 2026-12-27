@@ -159,6 +159,8 @@ in {
   key = toString ./nixos-module.nix;
 
   imports = with lib.modules; [
+    (top.idr-lib.blockSecretRotation "The mesh agent and the etcd RBAC controller need overlapping logins during a password change."
+      (lib.optionals cfg.enable (lib.attrValues passwords)))
     top.self.modules.nixos.private-groups
     top.self.modules.nixos.network
     top.self.modules.nixos.connectivity
@@ -262,7 +264,7 @@ in {
           };
           password = mkOption {
             type = top.idr-lib.types.secret;
-            example = lib.literalExpression ''{ sopsFile = ./mesh-etcd.enc.json; key = "password"; }'';
+            example = lib.literalExpression ''{ sopsFile = ./mesh-etcd.enc.json; key = "password"; generate.password = {}; rotate = null; }'';
             description = "The etcd user's password. The RBAC machines also provide it from its source and become recipients of its SOPS file, so keep it in a file of its own; list RBAC machines of other projects in its recipientMachines. A reference stays local: also set the user's password on the RBAC machines.";
           };
           access = mkOption {

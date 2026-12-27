@@ -99,6 +99,10 @@ top: {
   '';
 in {
   _class = "service";
+  imports = [
+    (top.idr-lib.blockSecretRotation "The SIP gateway on ${unit} must drain calls before changing its recovery key."
+      (lib.optional (recovery != null) recovery.key))
+  ];
   options.idr.sip.gateway.recovery = mkOption {
     default = null;
     type = types.nullOr (types.submodule {

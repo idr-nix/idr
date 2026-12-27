@@ -31,7 +31,7 @@ to the sink of its kind.
 top: {config, lib, ...}: let
   roleName = "monitoring-${(lib.importJSON ./meta.json).id}";
   cfg = config.idr.roles.${roleName};
-  psk = key: {sopsFile = ./monitoring.enc.json; inherit key;};
+  psk = key: top.idr-lib.secretSourceOf config.system.services.alloy.idr.secrets."${key}-psk";
 in {
   key = toString ./nixos-module.nix;
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the collector role";
@@ -40,6 +40,12 @@ in {
     system.services.alloy = {
       imports = [top.inputs.idr.modules.service.alloy];
       idr.mesh.id = "a110c0000001";
+      idr.secrets = lib.listToAttrs (map (key:
+        lib.nameValuePair "${key}-psk" {
+          sopsFile = ./. + "/${key}-psk.enc.json";
+          inherit key;
+          generate.wireguard.psk = true;
+        }) ["loki" "mimir" "tempo" "pyroscope"]);
       idr.alloy = {
         sinks = {
           logs = {kind = "loki"; id = "10c100000011"; psk = psk "loki";};
@@ -79,7 +85,8 @@ directory.
 
 In this example, the logs of `workload-1` and `workload-2` go to one Loki, and
 those of `workload-1` and `workload-3` to another. The metrics and traces of
-the team `shop`, but not of its batch jobs, go to Mimir and Tempo:
+the team `shop` go to Mimir and Tempo, excluding its batch jobs.
+Replace `"loki"` with `"loki-alpha" "loki-beta"` in the list of PSKs above.
 
 ```nix
 # nix/role/monitoring/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
@@ -297,25 +304,28 @@ in {
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the collector role";
 
   config = lib.mkIf cfg.enable {
-    system.services.alloy = {
+    system.services.alloy = {config, ...}: {
       imports = [top.inputs.idr.modules.service.alloy];
+      idr.secrets.beta-loki-psk = {
+        sopsFile = ./beta-loki.enc.json;
+        key = "psk";
+        generate.wireguard.psk = true;
+        recipientMachines = [top.inputs.beta.nixosConfigurations.logs-1];
+      };
+      idr.secrets.loki-psk = {sopsFile = ./loki-psk.enc.json; key = "loki"; generate.wireguard.psk = true;};
       idr.mesh.id = "a110c0000001";
       idr.alloy = {
         sinks = {
           logs = {
             kind = "loki";
             id = "10c100000001";
-            psk = {sopsFile = ./monitoring.enc.json; key = "loki";};
+            psk = top.idr-lib.secretSourceOf config.idr.secrets.loki-psk;
           };
           beta-logs = {
             kind = "loki";
             id = "b10c00000001";
             cluster = "beta";
-            psk = {
-              sopsFile = ./beta-loki.enc.json;
-              key = "psk";
-              recipientMachines = [top.inputs.beta.nixosConfigurations.logs-1];
-            };
+            psk = top.idr-lib.secretSourceOf config.idr.secrets.beta-loki-psk;
           };
         };
         routes = [
@@ -420,12 +430,13 @@ in {
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the collector role";
 
   config = lib.mkIf cfg.enable {
-    system.services.alloy = {
+    system.services.alloy = {config, ...}: {
       imports = [top.inputs.idr.modules.service.alloy];
+      idr.secrets.egress-psk = {sopsFile = ./egress-psk.enc.json; key = "egress"; generate.wireguard.psk = true;};
       idr.mesh.id = "a110c0000001";
       idr.envoy.gateways.outbound = {
         id = "e9e55e000001";
-        psk = {sopsFile = ./monitoring.enc.json; key = "egress";};
+        psk = top.idr-lib.secretSourceOf config.idr.secrets.egress-psk;
       };
       idr.alloy = {
         sinks.cloud = {
@@ -468,7 +479,7 @@ in {
       ];
       idr.mesh.id = "e9e55e000001";
       idr.forwardProxy.enable = true;
-      idr.secrets.egress-ca = {sopsFile = ./egress-ca.enc.json; key = "passphrase";};
+      idr.secrets.egress-ca = {sopsFile = ./egress-ca.enc.json; key = "passphrase"; generate.password = {};};
       idr.envoy.caSecret = config.idr.secrets.egress-ca;
     };
   };

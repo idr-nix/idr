@@ -38,8 +38,11 @@ and serves.
 
 ### Rotate a PSK
 
-Change the PSK secret of both services to the new key and deploy their machines
-in any order. Links keep the previous key until both ends have the new one.
+Declare the PSK once with `generate.wireguard.psk = true;` and share
+[the peer module](../nix/mesh/README.md) with the other service. Run
+[`idr-rotate-keys --generated`](key-rotation.md#generated-secrets) in the
+owning project or update a manual PSK in SOPS. Deploy both services in
+any order. Links keep the previous key until both ends have the new one.
 
 ### Revoke a peer link
 

@@ -122,7 +122,12 @@ top: {
 in {
   _class = "service";
   key = toString ./gateway.nix;
-  imports = [top.self.modules.service.preset top.self.modules.service.mesh routing];
+  imports = [
+    top.self.modules.service.preset
+    top.self.modules.service.mesh
+    routing
+    (top.idr-lib.blockSecretRotation "The IKE PSK of ${config.systemd.unitName} must be coordinated with the customer gateway." [cfg.authentication.psk])
+  ];
 
   options.idr.ipsec = {
     enable = mkOption {

@@ -39,22 +39,27 @@ in {
       idr.mesh.id = "9a9a9a9a9a9a";
       idr.envoy.gateways.public = {
         id = "b2b2b2b2b2b2";
-        psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
-        ingress.certificates = [top.config.idr.certs."tls-${(lib.importJSON ./meta.json).id}"];
+        psk = top.inputs.idr.lib.secretSourceOf config.idr.secrets.ingress-psk;
+        ingress.certificates = [top.config.idr.secrets."tls-${(lib.importJSON ./meta.json).id}".certificate];
       };
       # Grafana reaches Authelia through the ingress, by its public name.
       idr.mesh.peers.${config.idr.envoy.gateways.public.id}.names = ["auth.example.com"];
       idr.secrets = {
-        secret-key = {sopsFile = ./grafana.enc.json; key = "secret_key";};
+        ingress-psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+        secret-key = {sopsFile = ./grafana.enc.json; key = "secret_key"; generate.random.bytes = 32; rotate = null;};
         oidc-client = {sopsFile = ./grafana.enc.json; key = "oidc_client";};
-      };
+      } // lib.mapAttrs' (name: _: lib.nameValuePair "backend-${name}" {
+        sopsFile = ./. + "/${name}-psk.enc.json";
+        key = "psk";
+        generate.wireguard.psk = true;
+      }) config.idr.grafana.datasources;
       idr.grafana = {
         replicas = {
           enable = true;
-          psk = {sopsFile = ./replicas-psk.enc.json; key = "psk";};
+          psk = {sopsFile = ./replicas-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         };
         datasources = let
-          psk = key: {sopsFile = ./backends-psk.enc.json; inherit key;};
+          psk = name: top.inputs.idr.lib.secretSourceOf config.idr.secrets."backend-${name}";
         in {
           logs = {kind = "loki"; id = "1a1a1a1a1a1a"; queryGateway = "1a1a1a1a1a1b"; psk = psk "logs";};
           metrics = {kind = "mimir"; id = "2b2b2b2b2b2b"; queryGateway = "2b2b2b2b2b2c"; psk = psk "metrics";};
@@ -190,7 +195,8 @@ the kinds in `datasources`. Add others in `idr.grafana.plugins`, such as
 ### Data sources
 
 Each entry of `idr.grafana.datasources` is a data source with the entry's name
-as its uid. The store's service imports its module, which runs a query gateway
+as its uid. The example generates a separate PSK file for each data source
+so a backend receives only its own key. The store's service imports its module, which runs a query gateway
 alongside the store and gives Grafana access to the gateway with the PSK:
 
 ```nix
@@ -376,7 +382,7 @@ it. The provisioner reads the provisioning secrets. Changing only an alerting
 or plugin secret restarts the provisioner, which writes it again when it
 holds the lease.
 
-- `security.secret_key` is set once. Grafana encrypts the secrets in its
+- Keep `rotate = null` on the generated `security.secret_key`. Grafana encrypts the secrets in its
   database with it, and has no command that encrypts them again with another
   key. A deployment that changes it restarts Grafana without an error and ends
   every session.
