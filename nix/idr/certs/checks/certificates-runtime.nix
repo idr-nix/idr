@@ -7,7 +7,7 @@ top: {lib, ...}: {
     issued = config.checks.certificates-issue;
   in {
     checks.certificates-runtime = pkgs.testers.runNixOSTest {
-      imports = [top.self.modules.nixosTest.disk-storage];
+      imports = with top.self.modules.nixosTest; [disk-storage sops-key];
       name = "certificates-runtime";
       globalTimeout = 15 * 60;
       defaults = {
@@ -21,20 +21,10 @@ top: {lib, ...}: {
         imports = with top.self.modules.nixos; [sops secrets];
         _module.args.inputs = top.inputs;
         # These artifacts contain only disposable keys and certificates issued by the local test CA.
-        sops.age = {
-          keyFile = "/var/lib/sops-nix/key.txt";
-          sshKeyPaths = [];
-        };
-        sops.gnupg.sshKeyPaths = [];
-        sops.useSystemdActivation = true;
+        environment.etc.test-age-key.source = lib.mkForce "${issued}/operator.age";
         # The preceding issuance check produces this encrypted file at build time.
         # Validate its contents through real SOPS decryption and TLS handshakes below.
         sops.validateSopsFiles = false;
-        systemd.tmpfiles.rules = [
-          "d /var/lib/sops-nix 0700 root root -"
-          "C /var/lib/sops-nix/key.txt 0400 root root - ${issued}/operator.age"
-        ];
-        systemd.services.sops-install-secrets.after = ["systemd-tmpfiles-setup.service"];
         idr.secrets = {
           certKey = {
             key = "tls-first";

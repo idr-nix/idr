@@ -2,7 +2,7 @@
   top,
   useVM,
 }: {lib, ...}: {
-  imports = [top.self.modules.nixosTest.disk-storage];
+  imports = with top.self.modules.nixosTest; [disk-storage sops-key];
 
   globalTimeout = 15 * 60;
 
@@ -10,18 +10,6 @@
     imports = with top.self.modules.nixos; [sops secrets systemd];
     _module.args.inputs = top.inputs;
 
-    # This identity is deliberately public and protects only synthetic test data.
-    sops.age = {
-      keyFile = "/var/lib/sops-nix/key.txt";
-      sshKeyPaths = [];
-    };
-    systemd.tmpfiles.rules = [
-      "d /var/lib/sops-nix 0700 root root -"
-      "C /var/lib/sops-nix/key.txt 0400 root root - ${../../../testing/fixtures/runtime-secrets/key.txt}"
-    ];
-    systemd.services.sops-install-secrets.after = ["systemd-tmpfiles-setup.service"];
-    sops.gnupg.sshKeyPaths = [];
-    sops.useSystemdActivation = true;
     idr.secrets.api-token = {
       sopsFile = ../../../testing/fixtures/runtime-secrets/initial.enc.json;
       format = "json";

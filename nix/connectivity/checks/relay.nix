@@ -33,16 +33,6 @@ top: {lib, ...}: {
     };
     decryption = {
       imports = with top.self.modules.nixos; [secrets sops];
-      sops = {
-        age.keyFile = "/etc/test-age-key";
-        age.sshKeyPaths = [];
-        gnupg.sshKeyPaths = [];
-        useSystemdActivation = true;
-      };
-      environment.etc.test-age-key = {
-        source = tokens + "/key.txt";
-        mode = "0400";
-      };
       idr.secrets.api-token = {
         sopsFile = tokens + "/initial.enc.json";
         format = "json";
@@ -208,6 +198,7 @@ top: {lib, ...}: {
       inherit top guest lib server domain port behindNat gateway serverNode;
     });
     checks.connectivity-relay = pkgs.testers.runNixOSTest {
+      imports = [top.self.modules.nixosTest.sops-key];
       name = "connectivity-relay";
       globalTimeout = 15 * 60;
       defaults._module.args.inputs = top.inputs;

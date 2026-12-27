@@ -144,7 +144,7 @@
         )
   '';
 in {
-  imports = with top.self.modules.nixosTest; [disk-storage kvm-clock];
+  imports = with top.self.modules.nixosTest; [disk-storage kvm-clock sops-key];
   _module.args.meshFixture = {inherit prefix instances psk secret mkService script leaseTTLSeconds rbac;};
   globalTimeout = lib.mkDefault (15 * 60);
   requiredFeatures.kvm = hostPkgs.stdenv.hostPlatform.isLinux;
@@ -157,25 +157,12 @@ in {
   defaults = {config, ...}: {
     imports = with top.self.modules.nixos; [mesh sops secrets systemd etcd];
     _module.args.inputs = top.inputs;
-    # This identity is deliberately public and protects only synthetic test data.
-    sops.age = {
-      keyFile = "/var/lib/sops-nix/key.txt";
-      sshKeyPaths = [];
-    };
-    sops.gnupg.sshKeyPaths = [];
-    sops.useSystemdActivation = true;
-    # sops-nix defines the unit only while there are secrets.
-    systemd.services.sops-install-secrets = lib.mkIf (config.sops.secrets != {}) {
-      after = ["systemd-tmpfiles-setup.service"];
-    };
     idr.network.physical.enable = lib.mkDefault false;
     networking.useDHCP = false;
     networking.nftables.enable = true;
-    networking.firewall.filterForward = true;
+    networking.firewall.filterForward = config.networking.nftables.enable;
     environment.systemPackages = [pkgs.curl pkgs.etcd pkgs.jq pkgs.nftables pkgs.wireguard-tools];
     systemd.tmpfiles.rules = [
-      "d /var/lib/sops-nix 0700 root root -"
-      "C /var/lib/sops-nix/key.txt 0400 root root - ${../../testing/fixtures/runtime-secrets/key.txt}"
       # Secret references follow idr's secrets: mode 0440, readable by their group.
       "d /run/mesh-test-secrets 0750 root root -"
       "C /run/mesh-test-secrets/psk 0400 root root - ${pkgs.writeText "mesh-test-psk" psk}"

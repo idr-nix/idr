@@ -148,6 +148,7 @@
     idr.connectivity.peers.demo = grant // {dhtClient = name;};
   };
 in {
+  imports = [top.self.modules.nixosTest.sops-key];
   name = "connectivity-dht";
   globalTimeout = 10 * 60;
   defaults._module.args.inputs = top.inputs;

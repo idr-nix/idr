@@ -83,8 +83,8 @@ top: {lib, ...}: {
             source = fixtures + /server-key;
             mode = "0600";
           };
+          system.activationScripts.setupSecrets.deps = ["etc"];
           sops = {
-            useSystemdActivation = true;
             age.sshKeyPaths = [serverKey];
             gnupg.sshKeyPaths = [];
           };
@@ -179,7 +179,6 @@ top: {lib, ...}: {
         };
 
         testScript = assert nodes.server.system.services."idr-disk-unlock-64997@".idr.network.join == "disk-unlock";
-        assert builtins.elem "sops-install-secrets.service" nodes.server.systemd.services."idr-disk-unlock-64997@".requisite;
         assert nodes.server.idr.telemetry.helperUnits."idr-disk-unlock-64997@" == ["idr-disk-unlock-64997.socket"]; ''
           from datetime import timedelta
 
@@ -188,7 +187,6 @@ top: {lib, ...}: {
           server.succeed("ip netns exec idr-disk-unlock ss -lnt | grep ':64997 '")
           server.fail("ip netns exec physical ss -lnt | grep ':64997 '")
           server.succeed("systemctl cat idr-disk-unlock-64997@.service | grep -F NetworkNamespacePath=/run/idr-network/namespaces/disk-unlock/namespace")
-          server.wait_for_unit("sops-install-secrets.service")
           client.wait_for_unit("prepare-encrypted-root.service")
 
           with subtest("the notification port rejects an unlisted source address"):

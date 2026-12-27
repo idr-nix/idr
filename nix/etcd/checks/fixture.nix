@@ -21,7 +21,7 @@
     then top.idr-lib.certificateAuthority "etcd-ca" ./fixtures/authority.enc.json
     else ./fixtures/ca.pem;
 in {
-  imports = [top.self.modules.nixosTest.disk-storage];
+  imports = with top.self.modules.nixosTest; [disk-storage sops-key];
 
   _module.args.etcdTrust = trust;
 
@@ -57,18 +57,6 @@ in {
       ["${name}-wireguard-key" "${name}-cert" "${name}-cert-key"]
       ++ map (peer: "${pair peer}-psk") others;
   in {
-    # All encrypted values and this identity are deliberately public test fixtures.
-    sops.age = {
-      keyFile = "/var/lib/sops-nix/key.txt";
-      sshKeyPaths = [];
-    };
-    sops.gnupg.sshKeyPaths = [];
-    sops.useSystemdActivation = true;
-    systemd.tmpfiles.rules = [
-      "d /var/lib/sops-nix 0700 root root -"
-      "C /var/lib/sops-nix/key.txt 0400 root root - ${../../testing/fixtures/runtime-secrets/key.txt}"
-    ];
-    systemd.services.sops-install-secrets.after = ["systemd-tmpfiles-setup.service"];
     networking.hosts = lib.mapAttrs' (name: ip: lib.nameValuePair ip ["etcd-${name}.example.test"]) addresses;
     networking.interfaces.eth1.ipv6.addresses = [
       {

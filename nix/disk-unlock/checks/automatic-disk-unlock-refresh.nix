@@ -35,7 +35,6 @@ top: {lib, ...}: {
               testScript = lib.mkForce ''
                 start_all()
                 server.wait_for_unit("idr-disk-unlock.socket")
-                server.wait_for_unit("sops-install-secrets.service")
                 client.wait_for_unit("prepare-encrypted-root.service")
 
                 with subtest("the network is ready before the disk asks for a password"):

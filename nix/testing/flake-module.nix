@@ -61,6 +61,7 @@ in {
     nix = importTestModule ./nix.nix;
     nix-store = importTestModule ./nix-store.nix;
     operator = importTestModule ./operator.nix;
+    sops-key = importTestModule ./sops-key.nix;
     ssh-git = importTestModule ./ssh-git.nix;
   };
 }

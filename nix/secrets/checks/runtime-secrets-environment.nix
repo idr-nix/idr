@@ -39,32 +39,36 @@ top: {lib, ...}: {
           lib.mkForce ../../testing/fixtures/runtime-secrets/updated.enc.json;
       };
 
+      # With userborn, a unit installs the secrets.
+      nodes.userborn.services.userborn.enable = true;
+
       testScript = ''
         start_all()
-        machine.wait_for_unit("my-app.service")
-        machine.wait_until_succeeds("test -s /run/my-app/token.sha256")
-
-        with subtest("generate an EnvironmentFile and preserve the secret's quoting and newlines"):
-            original_hash = machine.succeed("sha256sum < /run/secrets/api-token").split()[0]
-            assert machine.succeed("cat /run/my-app/token.sha256").split()[0] == original_hash
-            original_pid = machine.succeed("systemctl show my-app -p MainPID --value").strip()
-            assert original_pid != "0"
-            environment = machine.succeed("systemctl show my-app -p Environment --value")
-            assert "API_TOKEN=" not in environment
-
-        with subtest("deploy changed encrypted data and restart the service with its new environment"):
-            machine.succeed(
-                "/run/current-system/specialisation/updated/bin/switch-to-configuration test",
-                timeout=180,
-            )
+        for machine in machines:
             machine.wait_for_unit("my-app.service")
-            updated_hash = machine.succeed("sha256sum < /run/secrets/api-token").split()[0]
-            assert updated_hash != original_hash
-            machine.wait_until_succeeds(
-                "test \"$(cut -d ' ' -f 1 /run/my-app/token.sha256)\" = " + updated_hash
-            )
-            updated_pid = machine.succeed("systemctl show my-app -p MainPID --value").strip()
-            assert updated_pid != "0" and updated_pid != original_pid
+            machine.wait_until_succeeds("test -s /run/my-app/token.sha256")
+
+            with subtest("generate an EnvironmentFile and preserve the secret's quoting and newlines"):
+                original_hash = machine.succeed("sha256sum < /run/secrets/api-token").split()[0]
+                assert machine.succeed("cat /run/my-app/token.sha256").split()[0] == original_hash
+                original_pid = machine.succeed("systemctl show my-app -p MainPID --value").strip()
+                assert original_pid != "0"
+                environment = machine.succeed("systemctl show my-app -p Environment --value")
+                assert "API_TOKEN=" not in environment
+
+            with subtest("deploy changed encrypted data and restart the service with its new environment"):
+                machine.succeed(
+                    "/run/current-system/specialisation/updated/bin/switch-to-configuration test",
+                    timeout=180,
+                )
+                machine.wait_for_unit("my-app.service")
+                updated_hash = machine.succeed("sha256sum < /run/secrets/api-token").split()[0]
+                assert updated_hash != original_hash
+                machine.wait_until_succeeds(
+                    "test \"$(cut -d ' ' -f 1 /run/my-app/token.sha256)\" = " + updated_hash
+                )
+                updated_pid = machine.succeed("systemctl show my-app -p MainPID --value").strip()
+                assert updated_pid != "0" and updated_pid != original_pid
       '';
     };
   };

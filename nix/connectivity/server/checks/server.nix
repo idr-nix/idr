@@ -16,29 +16,17 @@ top: {lib, ...}: {
         openssl x509 -req -in $name.csr -CA $out/ca.pem -CAkey ca.key -CAcreateserial -days 3650 -out $out/$name.pem -extfile <(echo subjectAltName=DNS:${domain})
       done
     '';
-    decryption = {
-      imports = with top.self.modules.nixos; [secrets sops];
-      sops = {
-        age.keyFile = "/etc/test-age-key";
-        age.sshKeyPaths = [];
-        gnupg.sshKeyPaths = [];
-        useSystemdActivation = true;
-      };
-      environment.etc.test-age-key = {
-        source = tokens + "/key.txt";
-        mode = "0400";
-      };
-    };
   in {
     checks.connectivity-server = pkgs.testers.runNixOSTest ({config, ...}: let
       inherit (config) nodes;
     in {
+      imports = [top.self.modules.nixosTest.sops-key];
       name = "connectivity-server";
       globalTimeout = 10 * 60;
 
       defaults = {
         _module.args.inputs = top.inputs;
-        imports = [decryption];
+        imports = with top.self.modules.nixos; [secrets sops];
         environment.systemPackages = [top.self.packages.${guest.stdenv.hostPlatform.system}.coturn guest.natscli guest.openssl];
       };
 
