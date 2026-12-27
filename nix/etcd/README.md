@@ -16,7 +16,7 @@ even while it waits for quorum. Check
 `etcdctl endpoint health` before you rely on it. Mesh clients only reach
 members that are ready. If you override `settings.listen-metrics-urls`,
 include an HTTP listener on `127.0.0.1`. Without it, a start waits for
-quorum.
+quorum and host members restart without turns.
 
 ### Single member
 
@@ -192,6 +192,15 @@ Every host member with `peers` must set `membershipCoordinator`. With
 regardless of that value. You can name the coordinator from the start and
 switch to `"existing"` after bootstrap. Set `membershipCoordinator` to `null`
 to manage membership manually in an existing cluster.
+
+Host members of a cluster restart one at a time, so a change deployed to all
+of them keeps the quorum. A member waits for its turn before it stops, for at
+most a minute. A member that has not caught up within 30 seconds loses its
+turn. A stop, a shutdown and a start do not wait. The machine of the member
+whose name sorts first keeps the turns and answers the others over WireGuard
+on TCP 1021. While it is unreachable, a member restarts after ten seconds
+without a turn. Each member's journal says how long it waited and why it went
+on.
 
 Members retain about 24 hours of revision history; current values remain.
 Configure the service's `idr.etcd.autoCompactionRetention`

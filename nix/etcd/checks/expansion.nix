@@ -24,6 +24,14 @@ top: {lib, ...}: {
         };
         initialClusterState = "existing";
       };
+      # `tune` also changes the member's own unit.
+      moving = name: moved: {
+        move.configuration = moved;
+        tune.configuration = {
+          imports = [moved];
+          system.services."idr-etcd-main@${name}".idr.etcd.settings.heartbeat-interval = 120;
+        };
+      };
       follower = name: {config, ...}: let
         unit = "idr-etcd-main@${name}";
       in {
@@ -31,7 +39,7 @@ top: {lib, ...}: {
           membershipCoordinator = "alpha";
           initialClusterState = "existing";
         };
-        specialisation.move.configuration.system.services.${unit}.idr.etcd.membershipCoordinator = lib.mkForce "beta";
+        specialisation = moving name {system.services.${unit}.idr.etcd.membershipCoordinator = lib.mkForce "beta";};
         # Hold the first learner's promotion until the other host has
         # finished local startup while waiting for its turn.
         systemd.services = lib.mkIf (config.system.services.${unit}.idr.etcd.membershipCoordinator == "alpha") {
@@ -52,46 +60,51 @@ top: {lib, ...}: {
           idr.network.physical.enable = true;
           system.services."idr-etcd-main@alpha".idr.etcd.peers = lib.mkForce {};
           idr.etcd.clusters.main.rbac.endpoints = lib.mkForce [{domain = "etcd-alpha.example.test";}];
-          specialisation.previous.configuration.system.services."idr-etcd-main@alpha".idr.etcd = {
-            name = lib.mkForce "previous";
-            membershipCoordinator = lib.mkForce "previous";
-            initialClusterState = lib.mkForce "existing";
-          };
-          specialisation.expand.configuration.system.services."idr-etcd-main@alpha".idr.etcd = expanded // {membershipCoordinator = "alpha";};
-          specialisation.move.configuration = {
-            system.services."idr-etcd-main@alpha".idr.etcd = expanded // {membershipCoordinator = "beta";};
-            idr.etcd.clusters.main.rbac = lib.mkForce null;
-          };
+          specialisation =
+            moving "alpha" {
+              system.services."idr-etcd-main@alpha".idr.etcd = expanded // {membershipCoordinator = "beta";};
+              idr.etcd.clusters.main.rbac = lib.mkForce null;
+            }
+            // {
+              previous.configuration.system.services."idr-etcd-main@alpha".idr.etcd = {
+                name = lib.mkForce "previous";
+                membershipCoordinator = lib.mkForce "previous";
+                initialClusterState = lib.mkForce "existing";
+              };
+              expand.configuration.system.services."idr-etcd-main@alpha".idr.etcd = expanded // {membershipCoordinator = "alpha";};
+            };
         };
         beta = {
           imports = [(follower "beta")];
-          specialisation.move.configuration = {config, ...}: let
-            authority = top.idr-lib.meshAuthority (top.idr-lib.secretFrom "signer" {
-              sopsFile = ../../mesh/checks/fixtures/access.enc.json;
-              generate.ssh.type = "ed25519";
-            });
-            grant = {
-              cluster = "main";
-              ipv6Prefix = "fdb4:cb46:0ef1";
-              machine = "bbbbbbbbbbbb";
-              user = "mesh-beta";
-            };
-          in {
-            imports = [etcdController];
-            idr.etcd.clusters.main.rbac = lib.mkMerge [
-              {mesh.authority = authority;}
-              (top.idr-lib.meshRbac "main" {
-                beta.config.idr.mesh = {
-                  enable = true;
-                  etcd.main.access = {
-                    inherit (grant) user;
-                    password = config.idr.secrets.application-password;
-                    signed = {inherit grant authority;};
+          specialisation = lib.genAttrs ["move" "tune"] (_: {
+            configuration = {config, ...}: let
+              authority = top.idr-lib.meshAuthority (top.idr-lib.secretFrom "signer" {
+                sopsFile = ../../mesh/checks/fixtures/access.enc.json;
+                generate.ssh.type = "ed25519";
+              });
+              grant = {
+                cluster = "main";
+                ipv6Prefix = "fdb4:cb46:0ef1";
+                machine = "bbbbbbbbbbbb";
+                user = "mesh-beta";
+              };
+            in {
+              imports = [etcdController];
+              idr.etcd.clusters.main.rbac = lib.mkMerge [
+                {mesh.authority = authority;}
+                (top.idr-lib.meshRbac "main" {
+                  beta.config.idr.mesh = {
+                    enable = true;
+                    etcd.main.access = {
+                      inherit (grant) user;
+                      password = config.idr.secrets.application-password;
+                      signed = {inherit grant authority;};
+                    };
                   };
-                };
-              })
-            ];
-          };
+                })
+              ];
+            };
+          });
           services.openssh.enable = true;
           users.users.root.openssh.authorizedKeys.keys = [keys.snakeOilEd25519PublicKey];
         };
@@ -100,16 +113,13 @@ top: {lib, ...}: {
           nix.settings.experimental-features = ["nix-command" "flakes"];
           environment.systemPackages = [pkgs.gitMinimal pkgs.nushell pkgs.openssh];
           systemd.tmpfiles.rules = ["C /root/operator 0600 root root - ${keys.snakeOilEd25519PrivateKey}"];
-          specialisation.tune.configuration.system.services."idr-etcd-main@gamma".idr.etcd = {
-            membershipCoordinator = lib.mkForce "beta";
-            settings.heartbeat-interval = 120;
-          };
         };
       };
       testScript = ''
         import json
+        import time
         from concurrent.futures import ThreadPoolExecutor
-        from datetime import timedelta
+        from datetime import datetime, timedelta, timezone
 
         admin = "ip netns exec physical env ETCDCTL_ENDPOINTS=https://etcd-alpha.example.test:2379 etcdctl --user=root:public-test-root "
         client = "ETCDCTL_ENDPOINTS=https://etcd-gamma.example.test:2379 etcdctl --user=application:public-test-application "
@@ -171,16 +181,22 @@ top: {lib, ...}: {
                 for name, vm in members.items()
             }
 
-        def move(vm):
-            vm.succeed("/run/booted-system/specialisation/move/bin/switch-to-configuration test", timeout=timedelta(seconds=120))
+        def switch(vm, configuration):
+            vm.succeed(f"/run/booted-system/specialisation/{configuration}/bin/switch-to-configuration test", timeout=timedelta(seconds=150))
+
+        def switch_all(configuration):
+            with ThreadPoolExecutor(3) as executor:
+                list(executor.map(lambda vm: switch(vm, configuration), members.values()))
+
+        def waits(name):
+            return members[name].execute(f"journalctl -b -o cat -u idr-etcd-main@{name}-turn | grep -E '^(Waited|Restarting)'")[1].splitlines()
 
         with subtest("move admission and the RBAC controller without interrupting any voter"):
             before = invocations()
             gamma.succeed("systemd-run --unit=writing --setenv=PATH --setenv=ETCDCTL_CACERT --collect sh -ec 'while ! test -e /run/done; do "
                           + client + "put /application/moving yes; sleep 0.2; done; touch /run/written'")
             gamma.wait_until_succeeds(client + "get /application/moving --print-value-only | grep -Fx yes", timeout=timedelta(seconds=15))
-            with ThreadPoolExecutor(3) as executor:
-                list(executor.map(move, members.values()))
+            switch_all("move")
             gamma.succeed("touch /run/done")
             gamma.wait_for_file("/run/written", timeout=timedelta(seconds=15))
             assert invocations() == before
@@ -213,7 +229,7 @@ top: {lib, ...}: {
             gamma.succeed(f"mv {certificate}.away {certificate}", "systemctl start --no-block idr-etcd-main@gamma")
             gamma.wait_until_succeeds("systemctl show idr-etcd-main@gamma -P SubState | grep -Fx start-post", timeout=timedelta(seconds=30))
             joining_id = invocations()["gamma"]
-            move(gamma)
+            switch(gamma, "move")
             alpha.wait_until_succeeds(admin + "member list -w json | jq -e '[.members[] | select(.isLearner | not)] | length == 3'", timeout=timedelta(seconds=90))
             after = json.loads(alpha.succeed(admin + "member list -w json"))
             assert after["header"]["cluster_id"] == live["header"]["cluster_id"]
@@ -222,16 +238,53 @@ top: {lib, ...}: {
             assert gamma.wait_until_succeeds(client + "get /application/item --print-value-only", timeout=timedelta(seconds=30)).strip() == "retained"
             assert invocations() == dict(before, gamma=joining_id)
 
-        with subtest("an etcd setting still restarts the affected member"):
+        with subtest("a setting changed on all members restarts them by turns, without a pause in the writes"):
             before = invocations()
-            gamma.succeed("/run/booted-system/specialisation/tune/bin/switch-to-configuration test", timeout=timedelta(seconds=120))
-            assert before["gamma"] != invocations()["gamma"]
+            gamma.succeed("rm /run/done; systemd-run --unit=writing --setenv=PATH --setenv=ETCDCTL_CACERT --setenv=ETCDCTL_ENDPOINTS --collect sh -c '"
+                          "while ! test -e /run/done; do etcdctl --dial-timeout=1s --command-timeout=1s --user=application:public-test-application "
+                          "put /application/turns yes && cat /proc/uptime >> /run/writes; sleep 0.1; done; touch /run/stopped'")
+            gamma.wait_for_file("/run/writes")
+            switch_all("tune")
+            written = int(gamma.succeed("wc -l < /run/writes"))
+            gamma.wait_until_succeeds(f"test $(wc -l < /run/writes) -gt {written}", timeout=timedelta(seconds=30))
+            gamma.succeed("touch /run/done")
+            gamma.wait_for_file("/run/stopped", timeout=timedelta(seconds=15))
+            after = invocations()
+            assert all(before[name] != after[name] for name in members), (before, after)
             gamma.succeed("grep -azx ETCD_HEARTBEAT_INTERVAL=120 /proc/$(systemctl show idr-etcd-main@gamma -P MainPID)/environ")
-            alpha.wait_until_succeeds(admin + "endpoint health --cluster", timeout=timedelta(seconds=30))
+            down = []
+            for name, vm in members.items():
+                asked = time.time()
+                guest = float(vm.succeed("date +%s.%N"))
+                offset = (asked + time.time()) / 2 - guest
+                stamps = vm.succeed(f"systemctl show --timestamp=us+utc idr-etcd-main@{name} -p ActiveExitTimestamp -p ActiveEnterTimestamp --value")
+                start, end = sorted(datetime.strptime(line, "%a %Y-%m-%d %H:%M:%S.%f UTC").replace(tzinfo=timezone.utc).timestamp() + offset for line in stamps.splitlines())
+                down.append((start, end, name))
+            down.sort()
+            writes = [float(line.split()[0]) for line in gamma.succeed("cat /run/writes").splitlines()]
+            pause = max(b - a for a, b in zip(writes, writes[1:]))
+            print(f"down: {down}, longest time without a write: {pause:.2f} s, waits: {[waits(name) for name in members]}")
+            assert all(first[1] < second[0] for first, second in zip(down, down[1:])), down
+            assert pause < 5, pause
 
-        with subtest("voters can restart without the coordinator"):
+        with subtest("a member that does not return holds the next one up for its turn only"):
+            gamma.succeed(f"mv {certificate} {certificate}.away")
+            assert gamma.execute("systemctl restart idr-etcd-main@gamma")[0] == 1
+            before = len(waits("beta"))
+            beta.succeed("systemctl restart idr-etcd-main@beta", timeout=timedelta(seconds=60))
+            assert [line for line in waits("beta")[before:] if line.startswith("Waited") and "gamma" in line], waits("beta")
+            beta.wait_until_succeeds("systemctl show idr-etcd-main@beta-turn -P SubState | grep -Fx exited", timeout=timedelta(seconds=30))
+
+        with subtest("without a leader, a member does not wait for a held turn, and voters restart without the coordinator"):
             beta.shutdown()
+            gamma.succeed(f"mv {certificate}.away {certificate}", "systemctl start idr-etcd-main@gamma")
+            gamma.wait_until_succeeds("systemctl is-active idr-etcd-main@gamma-turn", timeout=timedelta(seconds=30))
+            gamma.succeed(f"mv {certificate} {certificate}.away")
+            assert gamma.execute("systemctl restart idr-etcd-main@gamma")[0] == 1
+            before = len(waits("alpha"))
             alpha.succeed("systemctl restart idr-etcd-main@alpha.service", timeout=timedelta(seconds=60))
+            assert [line.split(": ")[-1] for line in waits("alpha")[before:]] == ["the cluster has no leader."], waits("alpha")
+            gamma.succeed(f"mv {certificate}.away {certificate}", "systemctl restart idr-etcd-main@gamma")
             gamma.wait_until_succeeds(client + "put /application/item recovered")
             assert alpha.wait_until_succeeds(admin + "get /application/item --print-value-only", timeout=30).strip() == "recovered"
       '';

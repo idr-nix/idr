@@ -16,6 +16,7 @@ top: {
   controller = import ./controller.nix {inherit top lib config;};
   cfg = config.idr.etcd;
   metrics = import ./metrics.nix lib;
+  turn = import ./turn.nix {inherit top;};
   connectivity = config.idr.connectivity;
   members = top.idr-lib.concatMapServices (unit: service:
     lib.optional ((service.idr.etcd.mode or null) == "host") (service.idr.etcd // {inherit unit;}))
@@ -85,11 +86,28 @@ top: {
       url = peerURL instance.address;
       peers = lib.mapAttrs (_: peer: peerURL peer.address) instance.peers;
     };
-  admissionListener = instance: "[${instance.address}]:${toString membershipPort}";
   # NixOS leaves active sockets bound to their old address on a switch.
-  admissionUnit = instance: let
-    binding = builtins.toJSON [physical.enabled (admissionListener instance)];
-  in "idr-etcd-admit-${instance.cluster}-${top.idr-lib.shortHash 16 binding}";
+  listener = kind: port: instance: rec {
+    address = "[${instance.address}]:${toString port}";
+    unit = "idr-etcd-${kind}-${instance.cluster}-${top.idr-lib.shortHash 16 (builtins.toJSON [physical.enabled address])}";
+  };
+  admissionListener = listener "admit" membershipPort;
+  admissionUnit = instance: (admissionListener instance).unit;
+  # Apart from admission, which waits for the RBAC controller, and with it for
+  # the restart of the member itself.
+  turnListener = listener "turn" turn.port;
+  keepers = lib.optionals raft (lib.filter turn.keeps members);
+  peerSocket = listener: settings:
+    lib.nameValuePair listener.unit (physical.socket {
+      wantedBy = ["sockets.target"];
+      listenStreams = [listener.address];
+      socketConfig =
+        {
+          FreeBind = true;
+          Accept = true;
+        }
+        // settings;
+    });
   admission = pkgs.writers.writeNu "idr-etcd-admit" (builtins.readFile ./membership.nu);
   # Run an operator's request with admission's network, trust and credential.
   # The transient unit also serializes retirements on this coordinator.
@@ -210,6 +228,12 @@ top: {
         port = membershipPort;
         destinations = [instance.peers.${instance.membershipCoordinator}.address];
       };
+      turn = lib.mkIf (peers != [] && !turn.keeps instance) {
+        inherit interface;
+        proto = "tcp";
+        inherit (turn) port;
+        destinations = [instance.peers.${turn.keeper instance}.address];
+      };
     };
   };
   # A shared WireGuard interface can have several source addresses. The
@@ -217,22 +241,24 @@ top: {
   peerNat = instance: let
     local = config.idr.network.addresses.${namespace instance}.ipv6;
   in ''oifname "${interface}" ip6 saddr ${local} snat to ${instance.address}'';
-  rules =
+  rules = let
+    fromPeers = port:
+      lib.concatMap (instance:
+        map (peer: {
+          source = peer.address;
+          destination = instance.address;
+          inherit interface port;
+          protocol = "tcp";
+        }) (lib.attrValues instance.peers));
+  in
     (map (peer: {
         source = peer.endpoint.address;
         protocol = "udp";
         port = cfg.privateNetwork.listenPort;
       })
       cfg.privateNetwork.peers)
-    ++ lib.concatMap (instance:
-      map (peer: {
-        source = peer.address;
-        destination = instance.address;
-        inherit interface;
-        port = membershipPort;
-        protocol = "tcp";
-      }) (lib.attrValues instance.peers))
-    (lib.attrValues coordinators);
+    ++ fromPeers membershipPort (lib.attrValues coordinators)
+    ++ fromPeers turn.port keepers;
   inputRules = lib.concatMapStringsSep "\n" (rule: let
     family =
       if lib.hasInfix ":" rule.source
@@ -407,17 +433,9 @@ in {
 
       # A connection identifies a single peer by its WireGuard source address.
       # Serialize requests so two first starts cannot both propose a learner.
-      systemd.sockets = lib.mapAttrs' (_: instance:
-        lib.nameValuePair (admissionUnit instance) (physical.socket {
-          wantedBy = ["sockets.target"];
-          listenStreams = [(admissionListener instance)];
-          socketConfig = {
-            FreeBind = true;
-            Accept = true;
-            MaxConnections = 1;
-          };
-        }))
-      coordinators;
+      systemd.sockets =
+        lib.mapAttrs' (_: instance: peerSocket (admissionListener instance) {MaxConnections = 1;}) coordinators
+        // lib.listToAttrs (map (instance: peerSocket (turnListener instance) {}) keepers);
       systemd.network = {
         enable = true;
         netdevs.${interface} = {
@@ -524,6 +542,7 @@ in {
             };
           }))
         controllers
+        // lib.listToAttrs (map (instance: lib.nameValuePair "${(turnListener instance).unit}@" (turn.service pkgs instance)) keepers)
         // lib.mapAttrs' (_: instance:
           lib.nameValuePair instance.unit {
             requires = lib.optional (!physical.enabled) deviceUnit;
@@ -536,7 +555,7 @@ in {
       idr.telemetry.sources.idr-etcd = {
         units =
           lib.optional raft "idr-etcd-wg-keys.service"
-          ++ lib.concatMap (instance: ["${admissionUnit instance}.socket" "${admissionUnit instance}@.service"]) (lib.attrValues coordinators)
+          ++ lib.concatMap (unit: ["${unit}.socket" "${unit}@.service"]) (map admissionUnit (lib.attrValues coordinators) ++ map (instance: (turnListener instance).unit) keepers)
           ++ lib.concatMap (name: ["${tlsUnit name}.service" "idr-etcd-tls-renew-${name}.service" "idr-etcd-tls-renew-${name}.timer"]) (lib.attrNames issuing);
         # One definition each: members whose names become alike conflict
         # instead of one hiding the other.

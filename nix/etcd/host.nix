@@ -10,6 +10,7 @@
   inherit (import ./host-names.nix {inherit top;}) address peerURL membershipPort tlsState tlsGroup tlsUnit serves;
   cfg = config.idr.etcd;
   metrics = import ./metrics.nix lib;
+  turn = import ./turn.nix {inherit top;};
   unit = config.systemd.unitName;
   name = "${cfg.cluster}@${cfg.name}";
   label = types.strMatching "[A-Za-z0-9_.-]+";
@@ -222,8 +223,16 @@ in {
         port = membershipPort;
       };
     };
-    idr.network.units = lib.optional joining "promote";
-    systemd.services = lib.mkIf joining {promote = membership.promote "confirm-join" [];};
+    idr.network.units = lib.optional joining "promote" ++ lib.optional checked "turn";
+    systemd.services = lib.mkMerge [
+      (lib.mkIf joining {promote = membership.promote "confirm-join" [];})
+      (lib.mkIf checked {
+        turn = turn.member {
+          inherit pkgs unit metricsURL;
+          instance = cfg;
+        };
+      })
+    ];
     systemd.service = {
       description = "etcd member ${name}";
       environment.IDR_ETCD_JOIN_WAIT = lib.mkIf (automatic && checked) "/run/${admissionWait}";
