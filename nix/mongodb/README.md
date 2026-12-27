@@ -137,17 +137,31 @@ available during replacement. A stopped machine retains its vote.
 For coordinated restarts, the member checks that the remaining voters
 can elect a primary and acknowledge majority writes. A primary first
 hands over to an electable secondary. An explicit stop still goes ahead.
+A set that cannot keep both without the member, such as two data members
+and an arbiter, restarts it once every other voter is up. Majority writes
+then wait for its return, and other writes reach one data member only. A
+set of two voters loses its primary after the election timeout, 10 seconds
+by default, and a restart of the only electable member leaves no primary
+at once: neither set takes any write until the member returns.
 
 Use `settings` for the upstream server configuration. Set replica-set
 initiation options in `replicaConfig` and give a named member its
 admission options in `memberSettings.<name>`, for example `priority = 2;`.
+Give an arbiter or a member with priority 0 a fixed `idr.mesh.instanceName`
+and keep `memberSettings` the same on every member. Before adding an arbiter
+to an existing set, set its default write concern with `setDefaultRWConcern`:
+where MongoDB refuses the arbiter without it, the primary admits no member
+and adds or updates no login until then.
+For TLS, use `net.tls.mode = "preferTLS"`: the member's own checks, exporter
+and backup agent connect without it, and `requireTLS` would refuse them.
 Use `rs.reconfig()` for changes to existing members. For sharding, use
 separate mesh services for each replica set and for the routers. Set
 `settings.sharding.clusterRole` to `configsvr` or `shardsvr` on the
 respective sets and `settings.sharding.configDB` to the config server
 replica set connection string on the routers. Give these services the
-same member keys and mesh connectivity to one another. Declare clients
-on the routers.
+same member keys and mesh connectivity to one another. Give the routers
+the config servers' `adminPassword` and `previousAdminPassword`. Declare
+clients on the routers.
 
 ```nix
 # In the router service, with the component peers declared
@@ -171,7 +185,9 @@ Removing a shard declaration leaves the shard registered.
 
 ### Monitoring and backups
 
-Set the same passwords on every member. Schedule backups on one replica
+Set the same passwords on every member, also on an arbiter, and add `pbm`
+to `exporter.collectors` on all of them or on none: members that differ
+stop applying logins and admitting members. Schedule backups on one replica
 set per cluster. For a sharded cluster, run agents on all shard and config
 server members. Reserve the backup identity for PBM, which has unrestricted
 privileges. Connect external storage through an [egress gateway](../envoy/README.md#gateways).
@@ -202,7 +218,13 @@ system.services.history.idr.mongodb = {
 ```
 
 Check the local collector for `mongodb_up` and the journal of
-`history-backup` for failed snapshots. The elected member applies the PBM
+`history-backup` for failed snapshots. The exporter reports each member's
+state, health and replication progress in `mongodb_members_state`,
+`mongodb_members_health` and `mongodb_members_optimeDate`. Add
+`diagnosticdata` to `exporter.collectors` for the server's own metrics:
+about 7000 series per member instead of 100. Add `pbm` for the state of the
+backup agents and snapshots: the monitoring login can then read PBM's
+configuration, including the storage credentials. The elected member applies the PBM
 configuration before taking a logical backup. Verify the backup and
 oplog ranges before relying on them. The administration wrapper enters
 the member's network and supplies PBM's credentials.

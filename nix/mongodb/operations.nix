@@ -1,4 +1,7 @@
-top: {
+{
+  top,
+  arbiter,
+}: {
   lib,
   config,
   systemdPackage,
@@ -16,6 +19,8 @@ top: {
     name = "${unit}-pbm";
     settings = backup.settings;
   };
+  # A router's logins are stored on the config servers, next to theirs.
+  monitor = "idr-monitor" + lib.optionalString (cfg.settings ? sharding.configDB) "-${config.idr.mesh.id}";
   scheduled = backup.schedule != null;
   runtime = "mongodb/${unit}-backup";
   option = type: default: description: mkOption {inherit type default description;};
@@ -25,7 +30,7 @@ top: {
     def --wrapped main [name: string, program: string, ...args: string] {
       let password = open --raw ($env.CREDENTIALS_DIRECTORY | path join password) | decode utf-8 | str trim --right --char "\n"
       if $name == "monitor" {
-        with-env {MONGODB_USER: idr-monitor, MONGODB_PASSWORD: $password} {
+        with-env {MONGODB_USER: ${monitor}, MONGODB_PASSWORD: $password} {
           exec $program ...$args
         }
       } else {
@@ -50,13 +55,40 @@ top: {
     }
   '';
   run = "${runner} backup ${lib.getExe' pbm "pbm"}";
+  exporterProgram = lib.getExe pkgs.prometheus-mongodb-exporter;
+  # collstats and indexstats report no collection without it.
+  collectors = "--discovering-mode ${lib.escapeShellArgs (map (name: "--collector.${name}") exporter.collectors)}";
+  # The exporter parses all of its flags before it prints its version.
+  collectorsExist = pkgs.runCommand "mongodb-exporter-collectors" {} "${exporterProgram} ${collectors} --version > $out";
   credentials = secret: "password:${toString secret.path}";
-  timer = pkgs.writers.writeNu "mongodb-snapshot" ''
+  # The main unit also wants all of its mesh helpers on each start. Ask the
+  # start's own job: a later start keeps the TRIGGER_UNIT of an earlier one.
+  triggered = pkgs.writers.writeNu "mongodb-snapshot-triggered" ''
     def main [] {
-      # The main unit also wants all of its mesh helpers on each start.
-      if ($env.TRIGGER_UNIT? | is-empty) { exit 1 }
-      let lease = open /run/idr-mesh/leases/mongodb-backup.json
-      if $lease.version != 1 or not $lease.held or $lease.until <= ((date now | into int) // 1000000000) { exit 1 }
+      let job = ^${lib.getExe' systemdPackage "systemctl"} show --property=Job --value ${unit}-backup.service | str trim
+      let trigger = ^${lib.getExe' systemdPackage "busctl"} --json=short get-property org.freedesktop.systemd1 $"/org/freedesktop/systemd1/job/($job)" org.freedesktop.systemd1.Job ActivationDetails | from json | get data
+      if ($trigger | is-empty) { exit 1 }
+    }
+  '';
+  timer = pkgs.writers.writeNu "mongodb-snapshot" ''
+    # Null while the mesh has not decided, or its report has expired.
+    def holds-lease [] {
+      try {
+        let lease = open /run/idr-mesh/leases/mongodb-backup.json
+        if $lease.version == 1 and $lease.until * 1_000_000_000 > (date now | into int) { $lease.held }
+      }
+    }
+
+    def main [] {
+      # A backup missed while the machine was off is due once MongoDB answers.
+      # The mesh decides on the lease only after that, once the member is ready.
+      mut held = holds-lease
+      for _ in 1..30 {
+        if $held != null { break }
+        sleep 1sec
+        $held = holds-lease
+      }
+      if $held != true { exit 1 }
       ^${lib.head config.idr.mesh.declarations.mongodb-backup.check} ...${builtins.toJSON (lib.tail config.idr.mesh.declarations.mongodb-backup.check)}
     }
   '';
@@ -66,6 +98,7 @@ in {
     exporter = {
       password = password "Set a dedicated monitoring password to collect MongoDB metrics.";
       port = option types.port 9216 "Prometheus exporter port on loopback.";
+      collectors = option (types.listOf types.str) ["replicasetstatus"] "Collectors that the exporter runs, each named as in its `--collector.<name>` flag. The default reports the members' state, health and replication progress. `diagnosticdata` adds the server's own metrics, such as connections, operations and cache use: about 7000 series per member. `pbm` reports the backup agents and snapshots, and lets the exporter's login read the `admin` database, where PBM keeps its configuration with the storage credentials. Select `pbm` on every member of a replica set or on none.";
     };
     backup = {
       password = password "Set a dedicated password for the privileged Percona Backup for MongoDB login to run an agent.";
@@ -91,16 +124,25 @@ in {
       ];
     }
     (lib.mkIf (exporter.password != null) {
-      idr.mongodb.users.idr-monitor = {
+      idr.mongodb.users.${monitor} = {
         inherit (exporter) password;
-        roles = [
-          "clusterMonitor"
-          {
+        roles =
+          [
+            "clusterMonitor"
+            {
+              role = "read";
+              db = "local";
+            }
+          ]
+          # PBM keeps its configuration and the list of backups there.
+          ++ lib.optional (lib.elem "pbm" exporter.collectors) {
             role = "read";
-            db = "local";
-          }
-        ];
+            db = "admin";
+          };
       };
+    })
+    # An arbiter stores no logins, so an exporter there could only report it down.
+    (lib.mkIf (exporter.password != null && !arbiter) {
       idr.mesh.units = ["exporter"];
       idr.telemetry.metrics.mongodb = {
         format = "prometheus";
@@ -115,10 +157,11 @@ in {
       systemd.services.exporter = {
         description = "MongoDB metrics of ${unit}";
         after = ["${unit}.service"];
+        restartTriggers = [collectorsExist];
         serviceConfig = {
           DynamicUser = true;
           LoadCredential = [(credentials exporter.password)];
-          ExecStart = "${runner} monitor ${lib.getExe pkgs.prometheus-mongodb-exporter} --mongodb.uri=mongodb://127.0.0.1:${toString cfg.settings.net.port}/admin --web.listen-address=127.0.0.1:${toString exporter.port}";
+          ExecStart = "${runner} monitor ${exporterProgram} --mongodb.uri=mongodb://127.0.0.1:${toString cfg.settings.net.port}/admin --web.listen-address=127.0.0.1:${toString exporter.port} ${collectors}";
           Restart = "always";
           RestartSec = 10;
         };
@@ -129,6 +172,9 @@ in {
         inherit (backup) password;
         roles = ["backup" "restore" "clusterMonitor" "readWriteAnyDatabase" "idr-pbm"];
       };
+    })
+    # An arbiter has no data to back up. It must not take the backup's lease.
+    (lib.mkIf (backup.password != null && !arbiter) {
       idr.mesh.units = ["pbm"];
       idr.secrets-restarts-units.pbm = [backup.password.restartTarget];
       systemd.services.pbm = {
@@ -143,7 +189,7 @@ in {
         };
       };
     })
-    (lib.mkIf scheduled {
+    (lib.mkIf (scheduled && !arbiter) {
       idr.mesh.units = ["backup"];
       idr.mesh.declarations.mongodb-backup = {
         file = settings.placeholders;
@@ -160,7 +206,7 @@ in {
           Restart = "no";
           RuntimeDirectory = runtime;
           LoadCredential = [(credentials backup.password)] ++ settings.credentials;
-          ExecCondition = timer;
+          ExecCondition = ["+${triggered}" timer];
           ExecStartPre = settings.render "/run/${runtime}/settings.json";
           ExecStart = ["${run} config --wait --file=/run/${runtime}/settings.json" "${run} backup --type=logical --wait"];
           TimeoutStartSec = "infinity";

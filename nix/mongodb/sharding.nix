@@ -43,6 +43,7 @@ top: {lib, ...}: {
         idr.mongodb = {
           adminPassword = value "alpha-secret";
           memberKeys = [(value "SampleClusterKey")];
+          exporter.password = value "metrics-${name}";
         };
       };
       # The replica-set check covers three voting members. Keep the catalog
@@ -203,6 +204,8 @@ top: {lib, ...}: {
           alpha.wait_until_succeeds(inside(f"{shell} '{client}' -u shop -p shop-test --quiet --eval 'db.orders.insertOne({{region:14}})'","shop"))
           check = inside(f"{shell} --quiet -u idr -p alpha-secret --authenticationDatabase admin --eval 'if(!db.getSiblingDB(\"config\").tags.findOne({{ns:\"shop.orders\",tag:\"second\"}})) quit(1)'","router")
           gamma.succeed(check)
+          for machine, service in [(alpha, "catalog"), (gamma, "router")]:
+              machine.wait_until_succeeds(inside("curl --noproxy '*' -fsS 'http://127.0.0.1:9216/metrics'", service) + " | grep -E '^mongodb_up.* 1$'")
           beta.wait_for_unit("ingress.service")
           def person(group, password="personal"):
               return (f"{shell} 'mongodb://db.example.test/shop?tls=true&authSource=admin&serverSelectionTimeoutMS=5000' "

@@ -20,7 +20,10 @@ function current() {
 }
 const own = mesh("host/instance").state;
 const host = name => name + "." + plan.id + ".mesh:" + plan.port;
-const names = () => [...new Set([own, ...mesh("peers/" + plan.id).members.map(m => m.name).filter(Boolean)])].sort();
+// A member is registered before its machine proposes newer memberSettings,
+// which count on admission alone. Its health check fails only later.
+const waiting = () => [...new Set(mesh("peers/" + plan.id).members
+  .filter(m => m.name && m.name !== own && m.registered !== false && m.checks?.mongodb === "fail").map(m => m.name))].sort();
 function member(name, votes) {
   return {
     host: host(name),
@@ -35,13 +38,14 @@ if (plan.replicaSet && !hello.setName) {
   let founder, candidates;
   try {
     founder = mesh("shared/" + plan.id + "/mongodb-founder").value;
-    candidates = [own, ...names().filter(n => n !== own)];
+    candidates = [own, ...waiting()];
   } catch (error) {
     if (error.code === "ENOENT") quit();
     throw error;
   }
   if (founder !== own) quit();
   if (candidates.length < plan.initialMembers) quit();
+  current();
   // Only the persistent founder can initiate.
   rs.initiate({...plan.replicaConfig, _id: plan.replicaSet,
     ...(plan.configServer ? {configsvr: true} : {}),
@@ -79,10 +83,32 @@ for (const user of existing.values()) {
 }
 if (plan.replicaSet) {
   const config = rs.conf();
-  const missing = names().find(name => !config.members.some(m => m.host === host(name)));
+  const missing = waiting().find(name => !config.members.some(m => m.host === host(name)));
   if (missing && !config.members.some(m => m.newlyAdded)) {
     current();
-    rs.add(member(missing, config.members.filter(m => m.votes).length));
+    const voters = config.members.filter(m => m.votes);
+    const added = member(missing, voters.length);
+    const {arbiterOnly, votes = 1, priority = 1} = added;
+    if (voters.length === 2 && voters.some(m => m.arbiterOnly) && !arbiterOnly && votes && priority) {
+      // MongoDB refuses to add an electable member to a primary and an arbiter in one step.
+      rs.add({...added, priority: 0});
+      // A concurrent reconfiguration, such as MongoDB's own once the member has
+      // synced, makes the second step fail, and later passes skip the member.
+      for (let tries = 30; ; tries--) {
+        try {
+          const next = rs.conf();
+          next.version++;
+          next.members.find(m => m.host === added.host).priority = priority;
+          db.adminCommand({replSetReconfig: next});
+          break;
+        } catch (error) {
+          if (!tries) throw error;
+          sleep(1000);
+        }
+      }
+    } else {
+      rs.add(added);
+    }
     quit();
   }
 }

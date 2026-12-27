@@ -26,6 +26,10 @@ top: {
   replicaSet = cfg.settings.replication.replSetName or null;
   port = cfg.settings.net.port;
   tls = lib.elem (cfg.settings.net.tls.mode or "disabled") ["preferTLS" "requireTLS"];
+  # The settings with which this member joins. A generated name is not known here.
+  own = lib.optionalAttrs (lib.isString mesh.instanceName) (cfg.memberSettings.${mesh.instanceName} or {});
+  arbiter = own.arbiterOnly or false;
+  electable = !arbiter && own.priority or 1 != 0;
   settings = top.idr-lib.secretSettings {
     inherit pkgs;
     name = unit;
@@ -81,8 +85,8 @@ top: {
   restartCheck = pkgs.writers.writeNu "mongodb-restart" ''
     def main [] {
       let pid = ^${lib.getExe' systemdPackage "systemctl"} show --property=MainPID --value ${unit}.service | str trim
-      with-env {IDR_MONGO_PLAN: "${runtime}-apply/plan.json"} {
-        exec ${lib.getExe' pkgs.util-linux "nsenter"} --target $pid --net -- ${shell} --norc --quiet "${local}" --file ${./login.js} ${./restart.js}
+      with-env {IDR_MONGO_PLAN: "${runtime}-apply/plan.json", IDR_MONGO_LOGIN: "${./login.js}"} {
+        exec ${lib.getExe' pkgs.util-linux "nsenter"} --target $pid --mount --net -- ${shell} --norc --quiet "${local}" --file ${./restart.js}
       }
     }
   '';
@@ -147,7 +151,7 @@ in {
     top.self.modules.service.preset
     top.self.modules.service.mesh
     (lib.modules.importApply ./gateways.nix top)
-    (lib.modules.importApply ./operations.nix top)
+    (lib.modules.importApply ./operations.nix {inherit top arbiter;})
     (lib.modules.importApply ./client-options.nix top)
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = lib.mkIf (!router) "/var/lib/private/${dir}";};})
   ];
@@ -301,7 +305,8 @@ in {
     idr.secrets-restarts-units.apply = plan.restartTargets;
     idr.mesh = {
       instanceName = lib.mkDefault {generate = true;};
-      initialInstance = lib.mkIf replicated "mongodb-founder";
+      # MongoDB refuses to initiate a set on a member that cannot be elected.
+      initialInstance = lib.mkIf (replicated && electable) "mongodb-founder";
       units = ["apply"];
       rolling.enable = lib.mkDefault (replicated || router);
       rolling.restartCheck = lib.mkIf replicated (lib.mkDefault ["${restartCheck}"]);
@@ -314,7 +319,11 @@ in {
         "--quiet"
         local
         "--eval"
-        "const h = db.hello(); quit(h.isWritablePrimary || h.secondary ? 0 : 1)"
+        "const h = db.hello(); quit(${
+          if arbiter
+          then "h.arbiterOnly"
+          else "h.isWritablePrimary || h.secondary"
+        } ? 0 : 1)"
       ];
       declarations.mongodb = {
         file = plan.placeholders;
