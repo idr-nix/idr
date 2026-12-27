@@ -72,6 +72,9 @@ top: {
     };
   storageDatasets = map (disk: disk.dataset) managedZvols;
   storagePaths = map (disk: disk.path) allDisks;
+  installStatus = unitName: "/var/lib/${unitName}-install/status";
+  persistDir = config.idr.preset.impermanence.persistDir or "/persist";
+  impermanent = config.idr.preset.impermanence.enable or false;
   networkVMs = lib.filterAttrs (_: vm: vm.network.enable) cfgs;
   pciVMs = lib.filterAttrs (_: vm: vm.pci.enable) cfgs;
   pressureVMs = lib.filterAttrs (_: vm: vm.memory.hostPressure.enable) cfgs;
@@ -97,6 +100,7 @@ top: {
     lib.mapAttrs (name: vm: let
       unitName = "idr-microvm-${name}";
       instanceName = "idr-${name}";
+      booted = "${config.microvm.stateDir}/${instanceName}/booted";
       serviceName = "microvm@${instanceName}";
       vmUnits = [
         serviceName
@@ -159,14 +163,13 @@ top: {
         if runtime.managementEnabled
         then
           import ./deployment.nix {
-            inherit lib pkgs inputs unitName instanceName vm machine sshHostKeyPath;
-            inherit (runtime) vsockSocket;
+            inherit lib pkgs inputs unitName instanceName vm machine sshHostKeyPath runtime booted disks;
             hostName = config.networking.hostName;
             vmName = name;
           }
         else null;
     in {
-      inherit unitName instanceName serviceName vmUnits machine runtime provision deployment disks guestDisks managedDisks needsHostKey needsInstallation hasManagedZvol;
+      inherit unitName instanceName booted serviceName vmUnits machine runtime provision deployment disks guestDisks managedDisks needsHostKey needsInstallation hasManagedZvol;
     })
     cfgs;
 
@@ -182,13 +185,12 @@ top: {
   };
 
   servicesFor = name: vm: let
-    inherit (instances.${name}) unitName instanceName serviceName vmUnits provision deployment needsHostKey runtime disks hasManagedZvol;
+    inherit (instances.${name}) unitName instanceName booted serviceName vmUnits provision deployment needsHostKey runtime disks hasManagedZvol;
     unit = "${serviceName}.service";
     storageServices = optional (rbdVMs ? ${name}) "${storageName name}.service";
     storageDevices = storageServices ++ map (disk: "${utils.escapeSystemdPath disk.path}.device") (builtins.filter (disk: disk.provisioning != "zvol" && lib.hasPrefix "/dev/" disk.path) (builtins.attrValues disks));
     storageMounts = map (disk: systemdPath disk.path) (builtins.attrValues disks);
     installationDependencies = optional (provision != null) "${unitName}-install.service";
-    booted = "${config.microvm.stateDir}/${instanceName}/booted";
     bootedCommand = command: {
       # A backend crash after a host deployment must keep using the running
       # VM's exports/devices, until its entire service group is restarted.
@@ -248,6 +250,9 @@ top: {
       (lib.optionalAttrs (deployment != null) {
         "${unitName}-deploy" = deployment.service;
       })
+      (lib.optionalAttrs (deployment != null && vm.deployment.autoUpdate) {
+        "${unitName}-restart" = deployment.restartService;
+      })
       {
         ${serviceName} = bootedCommand "microvm-run";
         "microvm-tap-interfaces@${instanceName}" = bootedCommand "tap-up";
@@ -266,7 +271,7 @@ top: {
           unitConfig = {
             ConditionCredential = "!idr.workspace-id";
             StopWhenUnneeded = true;
-            RequiresMountsFor = storageMounts;
+            RequiresMountsFor = storageMounts ++ [(installStatus unitName)];
           };
           serviceConfig = {
             Type = "oneshot";
@@ -284,8 +289,11 @@ top: {
           requires = ["install-microvm-${instanceName}.service"] ++ installationDependencies ++ storageDevices;
           after = ["install-microvm-${instanceName}.service"] ++ installationDependencies ++ storageDevices;
           partOf = storageServices;
-          restartIfChanged = vm.deployment.restartOnHypervisorChange;
+          inherit (config.microvm.vms.${instanceName}) restartIfChanged;
           unitConfig.RequiresMountsFor = storageMounts;
+          # Switching all disks to attach-only skips the installer. Read the
+          # record without its bind mount, which could be missing unnoticed.
+          unitConfig.AssertPathExists = lib.mkIf (provision == null) "!${lib.optionalString impermanent persistDir}${installStatus unitName}/pending.json";
           serviceConfig = {
             RuntimeDirectory = "${unitName}/private";
             RuntimeDirectoryMode = "0700";
@@ -362,15 +370,19 @@ in {
     {microvm.host.enable = lib.mkDefault (config.microvm.vms != {});}
     {system.services = lib.mapAttrs' storageService rbdVMs;}
     (lib.optionalAttrs (options.environment ? persistence) {
-      environment.persistence = mkIf (config.idr.preset.impermanence.enable or false) {
-        ${config.idr.preset.impermanence.persistDir or "/persist"}.directories =
-          lib.mapAttrsToList (name: _: {
-            directory = instances.${name}.deployment.stateDirectory;
+      environment.persistence = mkIf impermanent {
+        ${persistDir}.directories =
+          map (directory: {
+            inherit directory;
             user = "root";
             group = "root";
             mode = "0700";
-          })
-          managementVMs;
+          }) (
+            lib.mapAttrsToList (name: _: instances.${name}.deployment.stateDirectory) managementVMs
+            # Decrypted bootstrap files in the parent directory stay transient.
+            # Attach-only disks keep the record of an earlier installation.
+            ++ map (vm: installStatus vm.unitName) (lib.attrValues instances)
+          );
       };
     })
     (mkIf (cfgs != {}) {
@@ -551,7 +563,9 @@ in {
       in
         lib.nameValuePair instanceName {
           inherit (vm) autostart;
-          restartIfChanged = vm.deployment.restartOnHypervisorChange;
+          # The automatic updater needs the running VM to decide whether to
+          # restart it before deploying the guest's new mounts.
+          restartIfChanged = vm.deployment.restartOnHypervisorChange && !vm.deployment.autoUpdate;
           # The upstream host module consumes only these fields. Its deployment
           # trigger is the runner, independently of the persistent guest closure.
           evaluatedConfig.config = {
@@ -592,8 +606,8 @@ in {
       environment.systemPackages = lib.mapAttrsToList (name: _: instances.${name}.deployment.package) managementVMs;
       system.build.idrMicrovmDeployments = lib.mapAttrs (name: _: instances.${name}.deployment.worker) managementVMs;
       systemd.tmpfiles.rules = lib.mapAttrsToList (name: _: let
-        inherit (instances.${name}) unitName instanceName;
-      in "L+ /nix/var/nix/gcroots/${unitName}-booted - - - - ${config.microvm.stateDir}/${instanceName}/booted")
+        inherit (instances.${name}) unitName booted;
+      in "L+ /nix/var/nix/gcroots/${unitName}-booted - - - - ${booted}")
       cfgs;
       # Upstream privileged helpers execute through current/booted. Do not let
       # the unprivileged VMM replace those symlinks or their parent directory.
@@ -635,7 +649,7 @@ in {
           map (unit: "${unit}.service") (vmUnits
             ++ ["install-microvm-${instanceName}"]
             ++ optional (provision != null) "${unitName}-install"
-            ++ optional (deployment != null) "${unitName}-deploy"))
+            ++ optionals (deployment != null) ["${unitName}-deploy" "${unitName}-restart"]))
         (lib.attrNames cfgs)
         ++ optional (pressureVMs != {}) "idr-microvm-memory.service";
     }))

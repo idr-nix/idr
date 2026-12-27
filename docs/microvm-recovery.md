@@ -64,6 +64,34 @@ so a later host activation does not reapply it. Rollback restores the system
 generation; application data and copied extra files are not reverted. Reboot the
 guest if the rollback changes its kernel.
 
+### Recover an interrupted installation
+
+If the installer reports an unfinished installation, stop the VM and inspect
+the record on the host.
+
+```sh
+sudo systemctl stop microvm@idr-worker.service idr-microvm-worker-install.service
+sudo cat /var/lib/idr-microvm-worker-install/status/pending.json
+```
+
+Check the listed disks against the host configuration. To start over,
+[prepare fresh storage](#recreate-a-disk) for **every listed disk**, including
+any that look complete. A filesystem spanning disks needs images from the
+same build. Leave other disks in place.
+
+Once all replacements are ready, remove the record before deploying or
+starting the VM.
+
+```sh
+sudo rm -- /var/lib/idr-microvm-worker-install/status/pending.json
+```
+
+A new RBD volume name is the exception: the old image stays partly written,
+and only the record keeps the host from starting it. With the VM stopped and
+the record in place, deploy the new name with `autostart = false`. Then
+remove the record, start the VM, and remove `autostart = false` in the next
+deployment.
+
 ### Recreate a disk
 
 Choose the disk from `idr.microvm.vms.worker.disks`. **Recreating it erases all
@@ -85,7 +113,7 @@ For an image file, remove its `path`. For the `data` disk in the
 [storage example](microvm.md#choose-storage):
 
 ```sh
-sudo rm -- /var/lib/microvm-disks/worker-data.qcow2
+sudo rm -- /p1/microvm-disks/worker-data.qcow2
 ```
 
 For an **IDR-managed ZFS volume**, remove its configured `disks.<name>.dataset`.
@@ -111,20 +139,34 @@ For a supplied physical disk, host partition, or externally managed zvol,
 reset the device explicitly before reinstalling. See the
 [storage initialization rules](microvm.md#choose-storage).
 
-Deploy the desired host configuration from the project development shell. Then,
-on the VM host, start the guest and follow installation:
+If the host configuration is unchanged, start the guest directly. If you
+changed it, for example to select a new RBD volume, deploy the host first,
+in the order above after an interrupted installation on RBD.
+With `autostart = true` (the default), that deployment starts the guest and
+waits for disk installation. Before deploying, allow enough time for the
+installation and the rest of the switch in the host's
+[`activationTimeout`](deployment.md#connection-settings-and-timeouts).
+
+If you skipped deployment or disabled `autostart`, start the guest on the host.
 
 ```sh
 sudo systemctl start --no-block microvm@idr-worker.service
+```
+
+Follow installation on the host, using a second terminal if the deployment
+is still running.
+
+```sh
 sudo journalctl -f -u idr-microvm-worker-install.service -u microvm@idr-worker.service
 ```
 
 ### Check guest networking
 
-Inspect guest addresses, routes, and the host's DHCP logs:
+Inspect the addresses and routes of the guest's uplink, which is in its
+`physical` namespace, and the host's DHCP logs:
 
 ```sh
-sudo idr-microvm-worker-ssh 'ip -brief address; ip route; ip -6 route'
+sudo idr-microvm-worker-ssh 'ip -n physical -brief address; ip -n physical route; ip -n physical -6 route'
 sudo journalctl -b -u dnsmasq --no-pager -n 80
 ```
 

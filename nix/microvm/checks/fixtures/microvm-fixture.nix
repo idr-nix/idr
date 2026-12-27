@@ -82,6 +82,47 @@
         exec ${builder} "$@"
       ''
     else builder;
+  refusedRunner = pkgs.testers.testBuildFailure (import ../../runtime.nix {
+    inherit lib pkgs;
+    inherit (top.inputs) microvm;
+    unitName = "idr-microvm-refused";
+    instanceName = "idr-refused";
+    bridgeName = "refused";
+    disks = {};
+    vm = lib.recursiveUpdate config.nodes.host.idr.microvm.vms.worker {
+      memory = {
+        maximumMiB = 65536;
+        minimumMiB = 1024;
+        initialMiB = null;
+      };
+    };
+  });
+  spanningRoot = "/var/tmp/spanning";
+  spanningInstaller = import ../../provision.nix {
+    inherit lib pkgs;
+    unitName = "idr-microvm-spanning";
+    machine.config.networking.hostName = "spanning";
+    vm.provisioning.buildMemoryMiB = 64;
+    sshHostKeyPath = null;
+    metadata = {
+      preFormatFiles = {};
+      postFormatFiles = {};
+    };
+    disks = lib.genAttrs ["archive" "data" "system"] (name: {
+      inherit name;
+      imageName = name;
+      path = "${spanningRoot}/${name}/disk.raw";
+      provisioning = "image";
+      format = "raw";
+      sizeMiB = null;
+    });
+    imageBuilder = pkgs.writers.writeNu "microvm-spanning-image" ''
+      def main [--build-memory: int] {
+        ^truncate -s 128M data.raw system.raw
+        ^${pkgs.btrfs-progs}/bin/mkfs.btrfs -q -f -d single data.raw system.raw
+      }
+    '';
+  };
   makeGuest = generation: let
     # Give the real IDR image builder the same machine registry as a project.
     project =
@@ -125,6 +166,24 @@
             echo ${generation} > /run/idr-test-activated-generation
           '';
           systemd.services."idr-microvm-deployment@".environment.IDR_TEST_GENERATION = lib.mkIf management generation;
+          systemd.services.slow-boot = lib.mkIf management {
+            wantedBy = ["multi-user.target"];
+            unitConfig.ConditionPathExists = "/var/lib/app/slow-boot";
+            path = [pkgs.procps];
+            serviceConfig.Type = "oneshot";
+            script = ''
+              rm /var/lib/app/slow-boot
+              # Until a deployment waits for the boot, or has switched without.
+              for _ in {1..180}; do
+                pgrep --full 'is-system-running --wait' && exit
+                sleep 1
+              done
+            '';
+          };
+          systemd.services.added = lib.mkIf (generation == "mounts") {
+            wantedBy = ["multi-user.target"];
+            serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
+          };
           idr.microvmGuest.deployment.authorizedKeys = lib.mkIf (management && generation != "initial") [
             "restrict ${keys.snakeOilEd25519PublicKey} management-test"
           ];
@@ -188,6 +247,14 @@
             device = "unusual";
             fsType = "virtiofs";
           };
+          fileSystems."/work" = lib.mkIf (generation == "mounts") {
+            device = "work";
+            fsType = "virtiofs";
+          };
+          fileSystems."/data" = lib.mkIf (generation == "mounts") {
+            device = "/dev/disk/by-id/virtio-idr-data";
+            fsType = "ext4";
+          };
           specialisation.manual.configuration = lib.mkIf (!runtime) {
             environment.etc.generation.text = lib.mkForce "manual";
           };
@@ -209,7 +276,9 @@ in {
   globalTimeout = 15 * 60;
   requiredFeatures.kvm = true;
   qemu.forceAccel = true;
-  idr.test.storePaths = lib.optional (scenario == "deployment") guestActivation;
+  idr.test.storePaths =
+    lib.optional (scenario == "deployment") guestActivation
+    ++ lib.optionals mixedStorage [spanningInstaller pkgs.e2fsprogs];
 
   nodes.host = {
     config,
@@ -232,6 +301,8 @@ in {
     });
     idr.network = lib.mkIf (scenario == "storage-raw") {
       physical.enable = true;
+      # With the same prefix on both machines the guest pings its own physical namespace.
+      addressing.ipv4Prefix = "10.204.0.0/16";
       namespaces.root.links.physical.routes = top.idr-lib.uplinkRoutes {internet = {};};
       namespaces.physical.links.root.firewall.input = "ip protocol icmp accept";
     };
@@ -306,6 +377,11 @@ in {
       device = "tmpfs";
       fsType = "tmpfs";
       options = ["noauto" "mode=0755"];
+    };
+    virtualisation.fileSystems."/var/lib/microvm-disks" = lib.mkIf (scenario == "storage-raw") {
+      device = "tmpfs";
+      fsType = "tmpfs";
+      options = ["size=16M" "mode=0755"];
     };
     services.openssh = {
       enable = true;
@@ -405,6 +481,7 @@ in {
         echo host-data > /dev/disk/by-partlabel/idr-test-guard
         sfdisk --dump ${blockDevice} > /var/lib/test-outer-partitions
         sha256sum /dev/disk/by-partlabel/idr-test-guard > /var/lib/test-guard.sha256
+        ${lib.optionalString (scenario == "storage-block") "blockdev --setro ${diskPath}"}
         touch /var/lib/test-block-device-created
       '';
     };
@@ -425,7 +502,23 @@ in {
     specialisation = lib.mkIf (builtins.elem scenario ["deployment" "lifecycle" "management" "activation" "recreation"]) {
       staged.configuration.idr.microvm.vms.worker = {
         machine = lib.mkForce updatedGuest;
-        vcpu = lib.mkIf (!offlineDeployment) (lib.mkForce 2);
+        vcpu = lib.mkForce 2;
+      };
+      restarting = lib.mkIf management {
+        configuration.idr.microvm.vms.worker = {
+          vcpu = lib.mkForce 2;
+          network.enable = lib.mkForce true;
+        };
+      };
+      mounts = lib.mkIf management {
+        configuration.idr.microvm.vms.worker = {
+          machine = lib.mkForce (makeGuest "mounts");
+          shares.work.source = "/srv/work";
+          disks.data = {
+            path = "/srv/data.raw";
+            provisioning = "none";
+          };
+        };
       };
       managed = lib.mkIf (scenario == "deployment") {
         configuration.idr.microvm.vms.worker = {
@@ -465,10 +558,75 @@ in {
     ''
     + lib.optionalString (!rbd) ''
       host.start(allow_reboot=${
-        if scenario == "lifecycle" || activation
+        if scenario == "lifecycle" || activation || scenario == "storage-block"
         then "True"
         else "False"
       })
+    ''
+    + lib.optionalString (scenario == "storage-block") ''
+      with subtest("a failed write blocks installation even after the host reboots with a writable disk"):
+          install = "idr-microvm-worker-install.service"
+          pending = "/var/lib/idr-microvm-worker-install/status/pending.json"
+          host.wait_until_succeeds(f"systemctl is-failed {install}")
+          host.succeed(f"test -s {pending}", f"journalctl -b -u {install} | grep -F 'qemu-img failed'")
+          host.reboot()
+          host.wait_until_succeeds(f"systemctl is-failed {install}")
+          host.succeed(
+              "test $(blockdev --getro ${diskPath}) = 0",
+              f"journalctl -b -u {install} | grep -F 'Interrupted disk installation'",
+          )
+          host.fail(f"systemctl is-active {vm}")
+          host.succeed(f"rm -- {pending}", f"systemctl start {vm}")
+    ''
+    + lib.optionalString (scenario == "storage-raw") ''
+      with subtest("a full filesystem leaves no disk and the next install reclaims an interrupted copy"):
+          install = "idr-microvm-worker-install.service"
+          directory = "/var/lib/microvm-disks"
+          staging = f"{directory}/.idr-microvm-worker.system.installing"
+          host.wait_until_succeeds(f"systemctl is-failed {install}")
+          host.succeed(
+              f"journalctl -b -u {install} | grep -F 'No space left on device'",
+              f'test -z "$(ls -A {directory})"',
+              f"mount -o remount,size=5G {directory}",
+              f"echo partial > {directory}/sentinel",
+              f"mkdir -m 0700 {staging} && ln {directory}/sentinel {staging}/image",
+              f"systemctl start {vm}",
+              f"grep -Fx partial {directory}/sentinel",
+              f"test ! -e {staging}",
+          )
+    ''
+    + lib.optionalString mixedStorage ''
+      import json
+
+      with subtest("an interruption between disks cannot mix images from different builds"):
+          root = "${spanningRoot}"
+          archive = f"{root}/archive/disk.raw"
+          pending = f"{root}/state/status/pending.json"
+          provision = f"STATE_DIRECTORY={root}/state ${lib.getExe spanningInstaller}"
+
+          def fsid(name):
+              return host.succeed(f"blkid -p -s UUID -o value {root}/{name}/disk.raw").strip()
+
+          host.succeed(
+              f"mkdir -p {root}/state {root}/archive {root}/system",
+              f"${pkgs.e2fsprogs}/bin/mkfs.ext4 -q -F {archive} 16M",
+              f"mount -t tmpfs -o ro,mode=0755 tmpfs {root}/system",
+          )
+          before = host.succeed(f"sha256sum {archive}")
+          host.fail(provision)
+          first = fsid("data")
+          record = json.loads(host.succeed(f"cat {pending}"))
+          assert {d["name"] for d in record["disks"]} == {"data", "system"}, record
+
+          host.succeed(f"umount {root}/system")
+          host.fail(provision)
+          host.succeed(f"test ! -e {root}/system/disk.raw")
+          assert fsid("data") == first
+
+          host.succeed(f"rm {root}/data/disk.raw", f"rm {pending}", provision)
+          assert first != fsid("data") == fsid("system")
+          assert host.succeed(f"sha256sum {archive}") == before
+          host.succeed(f"test ! -e {pending}")
     ''
     + ''
       host.wait_for_unit(vm)
@@ -571,8 +729,6 @@ in {
           check_outer_partitions()
     ''
     + lib.optionalString mixedStorage ''
-      import json
-
       install = "idr-microvm-worker-install.service"
       disks = {
           "system": "/dev/zvol/testpool/idr-microvm-worker",
@@ -645,6 +801,10 @@ in {
           wait_for_host_clock()
           skew = int(host.succeed(ssh("date +%s"))) - int(host.succeed("date +%s"))
           assert abs(skew) < 3, skew
+
+          # A host may get network time only after its guest has started.
+          host.succeed("date --set='1 hour ago'")
+          host.wait_until_succeeds(f"skew=$(( $(date +%s) - $({ssh('date +%s')}) )); test ''${{skew#-}} -lt 3", timeout=90)
     ''
     + lib.optionalString offlineDeployment ''
       import json
@@ -710,7 +870,7 @@ in {
           status, output = host.execute(direct_ssh + " -i /root/guest-key -o HostKeyAlias=vm-host root@worker true 2>&1")
           assert status != 0 and "Host key verification failed" in output, output
 
-      with subtest("host deployment updates the running guest without a reboot"):
+      with subtest("a CPU change stays staged while the guest updates without a reboot"):
           host.succeed(f"nixos-rebuild test --store-path {host_generation}/specialisation/staged --no-reexec")
           host.wait_for_unit(deploy)
           assert host.succeed(ssh("cat /etc/generation")).strip() == "host-updated"
@@ -756,6 +916,32 @@ in {
           host.fail("idr-microvm-worker-deploy --flake /root/missing-project -- --offline")
           assert host.succeed(ssh("cat /etc/generation")).strip() == "host-updated"
           assert host.succeed(ssh("readlink -f /nix/var/nix/profiles/system")).strip() == guest_profile
+
+      with subtest("a single deployment attaches new devices before the guest mounts them"):
+          host.succeed(ssh("cat /proc/sys/kernel/random/boot_id > /var/lib/app/value && touch /var/lib/app/slow-boot"))
+          host.succeed(
+              "mkdir /srv/work && echo shared > /srv/work/value",
+              "${pkgs.e2fsprogs}/bin/mkfs.ext4 -q -F /srv/data.raw 32M",
+              "chown microvm /srv/data.raw",
+              f"nixos-rebuild test --store-path {host_generation}/specialisation/mounts --no-reexec",
+          )
+          restarted_boot_id = host.succeed(ssh("cat /proc/sys/kernel/random/boot_id")).strip()
+          assert restarted_boot_id != boot_id
+          assert host.succeed(ssh("cat /var/lib/app/value")).strip() == boot_id
+          assert host.succeed(ssh("cat /work/value")).strip() == "shared"
+          host.succeed(ssh("mountpoint /data && echo disk > /data/value"))
+          host.succeed(ssh("systemctl is-active added.service"))
+          boot_id = restarted_boot_id
+
+      with subtest("a single deployment unmounts removed devices, then restarts the guest with new CPUs and a network"):
+          host.succeed(ssh("cat /proc/sys/kernel/random/boot_id > /var/lib/app/value"))
+          host.succeed(f"nixos-rebuild test --store-path {host_generation}/specialisation/restarting --no-reexec")
+          assert host.succeed(ssh("nproc")).strip() == "2"
+          assert host.succeed(ssh("cat /etc/generation")).strip() == "initial"
+          host.succeed(ssh("test ! -e /dev/disk/by-id/virtio-idr-data"))
+          host.wait_until_succeeds(ssh("ip -n physical -4 -o addr show | grep -q 10.1.0.2/32"))
+          assert host.succeed(ssh("cat /proc/sys/kernel/random/boot_id")).strip() != boot_id
+          assert host.succeed(ssh("cat /var/lib/app/value")).strip() == boot_id
     ''
     + lib.optionalString activation ''
       deploy = "idr-microvm-worker-deploy.service"
@@ -911,6 +1097,10 @@ in {
           host.succeed(ssh("cat /proc/sys/kernel/random/boot_id > /var/lib/app/value"))
     ''
     + lib.optionalString (scenario == "memory") ''
+      with subtest("memory limits below the boot floor fail the build"):
+          with open("${refusedRunner}/testBuildFailure.log") as output:
+              assert "idr-microvm-refused: require boot floor (1280 MiB) <= minimum (1024 MiB)" in output.read()
+
       with subtest("Hypeman returns memory under host pressure and releases it again"):
           host.wait_for_unit("idr-microvm-memory.service")
           host.wait_until_succeeds(balloon + " | jq -e '.last_update > 0 and .stats.total_memory > 0 and .balloon_actual == 0'")

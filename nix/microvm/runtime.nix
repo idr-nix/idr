@@ -139,8 +139,7 @@
     ++ lib.concatMap (share: ["--fs" "tag=${share.tag},socket=${share.socket}"]) shares
     ++ lib.optionals vm.pci.enable (lib.concatMap (address: ["--device" "path=/sys/bus/pci/devices/${lib.toLower address},iommu=virtio"]) vm.pci.devices);
 
-  memoryScript = ''
-    host_mib=$(${pkgs.gawk}/bin/awk '$1 == "MemTotal:" {print int($2 / 1024)}' /proc/meminfo)
+  memoryLimits = ''
     maximum=${
       if vm.memory.maximumMiB == "host"
       then "$host_mib"
@@ -162,14 +161,29 @@
       echo "${unitName}: require boot floor ($floor MiB) <= minimum ($minimum MiB) <= initial ($initial MiB) <= maximum ($maximum MiB) <= host ($host_mib MiB)" >&2
       exit 1
     fi
-    ${pkgs.jq}/bin/jq -n \
-      --argjson enable ${lib.boolToString vm.memory.enable} \
-      --argjson maximumMiB "$maximum" --argjson minimumMiB "$minimum" \
-      --argjson initialMiB "$initial" --arg apiSocket ${lib.escapeShellArg apiSocket} \
-      '{enable: $enable, maximumMiB: $maximumMiB, minimumMiB: $minimumMiB, initialMiB: $initialMiB, apiSocket: $apiSocket}' \
-      > ${privateDirectory}/memory.json.tmp
-    ${pkgs.coreutils}/bin/mv -f ${privateDirectory}/memory.json.tmp ${privateDirectory}/memory.json
   '';
+  configuredMemory = lib.filter lib.isInt [vm.memory.maximumMiB vm.memory.minimumMiB vm.memory.initialMiB];
+  # The target host's RAM is unknown at build time. The smallest host that
+  # holds the configured sizes has the lowest boot floor, so limits it refuses
+  # cannot start on any host.
+  checkMemoryLimits = lib.optionalString (configuredMemory != []) ''
+    host_mib=${toString (lib.foldl' lib.max 0 configuredMemory)}
+    ${memoryLimits}
+  '';
+  memoryScript =
+    ''
+      host_mib=$(${pkgs.gawk}/bin/awk '$1 == "MemTotal:" {print int($2 / 1024)}' /proc/meminfo)
+    ''
+    + memoryLimits
+    + ''
+      ${pkgs.jq}/bin/jq -n \
+        --argjson enable ${lib.boolToString vm.memory.enable} \
+        --argjson maximumMiB "$maximum" --argjson minimumMiB "$minimum" \
+        --argjson initialMiB "$initial" --arg apiSocket ${lib.escapeShellArg apiSocket} \
+        '{enable: $enable, maximumMiB: $maximumMiB, minimumMiB: $minimumMiB, initialMiB: $initialMiB, apiSocket: $apiSocket}' \
+        > ${privateDirectory}/memory.json.tmp
+      ${pkgs.coreutils}/bin/mv -f ${privateDirectory}/memory.json.tmp ${privateDirectory}/memory.json
+    '';
   validateDisks =
     lib.concatMapStringsSep "\n" (disk: ''
       storage_path=${lib.escapeShellArg disk.path}
@@ -266,9 +280,10 @@ in
       hypervisor = "cloud-hypervisor";
       registerWithMachined = false;
     };
-  } ''
-    mkdir -p "$out/bin" "$out/share/microvm"
-    ${lib.concatMapStrings (name: ''        ln -s ${scriptPackages.${name}} "$out/bin/${name}"
-      '') (builtins.attrNames scriptPackages)}
-    echo cloud-hypervisor > "$out/share/microvm/hypervisor"
-  ''
+  } (checkMemoryLimits
+    + ''
+      mkdir -p "$out/bin" "$out/share/microvm"
+      ${lib.concatMapStrings (name: ''          ln -s ${scriptPackages.${name}} "$out/bin/${name}"
+        '') (builtins.attrNames scriptPackages)}
+      echo cloud-hypervisor > "$out/share/microvm/hypervisor"
+    '')

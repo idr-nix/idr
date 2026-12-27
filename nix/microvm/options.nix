@@ -72,7 +72,7 @@ in {
       hostPressure.enable = mkOption {
         type = types.bool;
         default = config.memory.enable;
-        description = "Include this VM in Hypeman's shared host-pressure balloon policy.";
+        description = "Include this VM in Hypeman's shared host-pressure balloon policy. Turning it off leaves the balloon as inflated as it is: restart the VM to give it back its memory.";
       };
       enable = mkOption {
         type = types.bool;
@@ -87,7 +87,7 @@ in {
       minimumMiB = mkOption {
         type = positiveOrAuto;
         default = "auto";
-        description = "Minimum initial boot budget and required controller floor. Auto accounts for page metadata and boot headroom. Hypeman's global protected floor must cover this value; it is not a resident-memory guarantee.";
+        description = "Minimum initial boot budget and required controller floor. Auto is the boot floor, which accounts for page metadata and boot headroom: 1/64 of the maximum plus 256 MiB, and at least 512 MiB. A lower value is refused, at the VM's start when the maximum is the host's RAM. Hypeman's global protected floor must cover this value; it is not a resident-memory guarantee.";
       };
       initialMiB = mkOption {
         type = types.nullOr types.ints.positive;
@@ -130,11 +130,12 @@ in {
             type = absolutePath;
             default = "/dev/zvol/${disk.dataset}";
             defaultText = lib.literalExpression ''"/dev/zvol/''${config.dataset}"'';
-            example = "/var/lib/microvm-disks/worker.qcow2";
+            example = "/p1/microvm-disks/worker-data.qcow2";
             description = ''
               Host block device or image file attached as
               /dev/disk/by-id/virtio-idr-<disk name> in the guest. The microvm
               user needs read/write access and directory traversal permission.
+              Keep image files on a persistent host filesystem.
             '';
           };
           format = mkOption {
@@ -290,13 +291,15 @@ in {
     deployment.restartOnHypervisorChange = mkOption {
       type = types.bool;
       default = false;
-      description = "Restart the VM when its hypervisor package or runtime configuration changes.";
+      description = "Restart the VM on any change to its hypervisor package or runtime configuration.";
     };
     deployment.autoUpdate = mkOption {
       type = types.bool;
       default = true;
       description = ''
         Deploy the declared guest system to running VMs during host activation.
+        Adding a disk or shared folder restarts the VM before the guest update;
+        removing one restarts it afterwards.
         Host boot and VM starts do not deploy guest updates. Uses management SSH
         over a private Unix socket, independently of guest networking. Disabling
         this retains the host's per-VM SSH and manual deployment commands.

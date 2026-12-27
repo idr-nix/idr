@@ -35,12 +35,13 @@ def connect [config: record, work: path, action: string] {
   $"($config.target) (open --raw $config.desired_pin | str trim)\n" | save --force $"($work)/desired_known_hosts"
   write-config $config $work ssh.conf $"($work)/known_hosts" [$"($work)/identity" $"($config.state_dir)/current/identity" $"($config.state_dir)/previous/identity"]
   write-config $config $work fresh.conf $"($work)/desired_known_hosts" [$"($work)/identity"]
-  let deadline = (date now) + 60sec
+  let wait = if $env.IDR_MICROVM_RESTARTED? == "1" { 2min } else { 60sec }
+  let deadline = (date now) + $wait
   loop {
     let result = ssh -F $"($work)/ssh.conf" -MNf $config.target | complete
     if $result.exit_code == 0 { break }
     if (date now) >= $deadline {
-      error make {msg: $"The guest deployment socket did not become ready within 60 seconds: ($result.stderr)"}
+      error make {msg: $"The guest deployment socket did not become ready within ($wait): ($result.stderr)"}
     }
     sleep 1sec
   }
@@ -127,6 +128,11 @@ def deploy [config: record, work: path] {
     print "Guest already runs the requested generation; skipping activation."
     verify-credentials $config $work
   } else {
+    # A switch starts new services only for targets that are active already.
+    let boot = ssh -n -F $ssh_config $config.target 'timeout 120 systemctl is-system-running --wait' | complete
+    if $boot.exit_code == 124 {
+      print "The guest is still booting after 2 minutes. Services that this update adds may not start before the next boot."
+    }
     activate $config $work
   }
   # Publish credentials only after confirmation, retaining one rollback pair.

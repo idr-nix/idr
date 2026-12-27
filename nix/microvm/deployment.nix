@@ -9,19 +9,23 @@
   vm,
   machine,
   sshHostKeyPath,
-  vsockSocket,
+  runtime,
+  booted,
+  disks,
 }: let
   guest = machine.config;
   meta = guest.system.build.idr.meta;
   stateDirectory = "/var/lib/${unitName}-deploy";
-  deployRs = inputs.deploy-rs.packages.${machine.pkgs.stdenv.hostPlatform.system}.default.overrideAttrs (old: {
+  deployRs = import ../idr/deploy/deploy-rs.nix {
+    inherit inputs;
+    inherit (machine.pkgs.stdenv.hostPlatform) system;
     # A guest may have been updated directly with nixos-rebuild between host
     # deployments. Its previous profile then has no deploy-rs activation wrapper.
-    patches = (old.patches or []) ++ [./deploy-rs-nixos-rollback.patch];
-  });
+    patches = [./deploy-rs-nixos-rollback.patch];
+  };
   activation = guest.idr.microvmGuest.guardActivation {
-    activation = inputs.deploy-rs.lib.${machine.pkgs.stdenv.hostPlatform.system}.activate.nixos machine;
-    activateProgram = lib.getExe' deployRs "activate";
+    activation = deployRs.lib.activate.nixos machine;
+    activateProgram = lib.getExe' deployRs.package "activate";
   };
   activateGuest = machine.pkgs.writeShellScript "${unitName}-activate" ''
     set -euo pipefail
@@ -36,7 +40,7 @@
     ${machine.pkgs.nix}/bin/nix-env --profile /nix/var/nix/profiles/system \
       --set "$(${machine.pkgs.coreutils}/bin/readlink -f /run/current-system)"
     # This entry point checked the guest before setting its profile above.
-    exec ${lib.getExe' deployRs "activate"} activate ${activation} \
+    exec ${lib.getExe' deployRs.package "activate"} activate ${activation} \
       --profile-path /nix/var/nix/profiles/system --auto-rollback --magic-rollback \
       --confirm-timeout 30 --temp-path "$1"
   '';
@@ -75,7 +79,7 @@
     activation = toString activation;
     activate_guest = toString activateGuest;
     receiver = toString receiver;
-    proxy = "${pkgs.systemd}/lib/systemd/systemd-ssh-proxy vsock-mux/${vsockSocket} %p";
+    proxy = "${pkgs.systemd}/lib/systemd/systemd-ssh-proxy vsock-mux/${runtime.vsockSocket} %p";
     stage_files = lib.getExe stageFiles;
     files = toString files;
     ssh_to_age = "${pkgs.ssh-to-age}/bin/ssh-to-age";
@@ -184,6 +188,20 @@
   ssh = pkgs.writeShellScriptBin "${unitName}-ssh" ''
     exec ${lib.getExe worker} ssh "$@"
   '';
+  unit = "microvm@${instanceName}.service";
+  devices = map (disk: "disk ${disk.serial}") (lib.attrValues disks) ++ map (tag: "share ${tag}") (lib.attrNames vm.shares);
+  # No VM name contains a dot, so no other VM's runtime directory has this name.
+  runtimeDirectory = "${unitName}.deploy";
+  restartRequest = "/run/${runtimeDirectory}/restart";
+  updater = name: text:
+    pkgs.writers.writeNu "${unitName}-${name}" ''
+      if (^systemctl is-active --quiet ${unit} | complete).exit_code != 0 {
+        print "Skipping guest update: MicroVM is not running."
+        return
+      }
+      let current = (${builtins.toJSON booted} | path expand --strict) == "${runtime}"
+      ${text}
+    '';
 in {
   inherit activation stateDirectory worker;
   package = pkgs.symlinkJoin {
@@ -195,29 +213,74 @@ in {
     description = "Deploy the installed system of MicroVM ${guest.networking.hostName}";
     requiredBy = lib.optional vm.deployment.autoUpdate "sysinit-reactivation.target";
     before = ["sysinit-reactivation.target"];
-    after = ["microvm@${instanceName}.service" "sshd-keygen.service"];
+    after = [unit "sshd-keygen.service"];
     partOf = ["sysinit-reactivation.target"];
     restartIfChanged = false;
     unitConfig = {
       ConditionCredential = "!idr.workspace-id";
     };
-    script = ''
-      if ! ${pkgs.systemd}/bin/systemctl is-active --quiet microvm@${instanceName}.service; then
-        echo "Skipping guest update: MicroVM is not running."
-        exit 0
-      fi
-      exec ${lib.getExe worker} deploy
-    '';
+    path = [pkgs.systemd];
     serviceConfig = {
       Type = "oneshot";
+      ExecStart = updater "auto-deploy" ''
+        # Compare with the running hypervisor, since earlier changes can still be staged.
+        if not $current {
+          let config = ^${pkgs.coreutils}/bin/timeout 5 ${vm.package}/bin/ch-remote --api-socket ${runtime.apiSocket} info | from json | get config
+          let declared = ${builtins.toJSON devices}
+          let attached = ($config.disks? | default [] | each {|disk| $"disk ($disk.serial)" }) ++ ($config.fs? | default [] | each {|fs| $"share ($fs.tag)" })
+          let added = $declared | any {|device| $device not-in $attached }
+          let removed = $attached | any {|device| $device not-in $declared }
+          # A removed device stays attached until a restart, and the guest would
+          # find it under the name of a device that is added later.
+          if $added or $removed or ${lib.boolToString vm.deployment.restartOnHypervisorChange} {
+            touch ${restartRequest}
+            # A guest cannot switch to mounts of devices that it does not have
+            # yet, or boot with mounts of devices that it has lost.
+            if $added or not $removed {
+              print "The MicroVM restarts later in this deployment and is then updated: see ${unitName}-restart.service."
+              return
+            }
+          }
+        }
+        exec ${lib.getExe worker} deploy
+      '';
       # A skipped guest stays skipped when NixOS starts active targets again
       # later in the switch. Only the next reactivation restarts this service.
       RemainAfterExit = true;
       User = "root";
+      RuntimeDirectory = runtimeDirectory;
+      RuntimeDirectoryMode = "0700";
       StateDirectory = "${unitName}-deploy";
       StateDirectoryMode = "0700";
       UMask = "0077";
       TimeoutStartSec = 600;
+    };
+  };
+  # NixOS starts what active targets miss after it has reloaded and restarted
+  # the changed units, among them those of the VM's network and RBD disks.
+  restartService = {
+    description = "Restart MicroVM ${guest.networking.hostName} for a host deployment and update it";
+    wantedBy = ["microvms.target"];
+    after = [unit "${unitName}-deploy.service"];
+    unitConfig = {
+      ConditionCredential = "!idr.workspace-id";
+      ConditionPathExists = restartRequest;
+    };
+    path = [pkgs.systemd];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStartPre = "${pkgs.coreutils}/bin/rm -- ${restartRequest}";
+      ExecStart = updater "auto-restart" ''
+        # Changed RBD mappings have already restarted it.
+        if not $current {
+          ^${pkgs.util-linux}/bin/flock ${stateDirectory}/deployment.lock systemctl try-restart ${unit}
+        }
+        $env.IDR_MICROVM_RESTARTED = "1"
+        exec ${pkgs.coreutils}/bin/timeout --kill-after=90 600 ${lib.getExe worker} deploy
+      '';
+      User = "root";
+      # A restart installs new disks first.
+      TimeoutStartSec = "infinity";
     };
   };
 }

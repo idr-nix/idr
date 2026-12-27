@@ -328,11 +328,27 @@ def install-plan [manifest: record, plan: record, images: record] {
       }
     }
     "create-image" => {
-      # Exclusive creation and descriptor-based metadata changes prevent a
-      # concurrent file or symlink from being overwritten.
-      (checked env -u POSIXLY_CORRECT cp --update=none-fail --no-target-directory
-        --sparse=always --preserve=mode,ownership -- $plan.source $disk.path) | ignore
-      checked sync -f $disk.path | ignore
+      let parent = $disk.path | path dirname
+      let staging = $parent | path join $".($manifest.unitName).($disk.name).installing"
+      let pending = $staging | path join image
+      # Under the VM lock a copy in this disk's private staging directory
+      # can only be left from an interrupted install.
+      if ($staging | path type) == "dir" and (checked stat --format=%u:%a -- $staging) == "0:700" {
+        checked rm --force -- $pending | ignore
+      } else {
+        checked mkdir --mode=00700 -- $staging | ignore
+      }
+      try {
+        (checked env -u POSIXLY_CORRECT cp --update=none-fail --no-target-directory
+          --sparse=always --preserve=mode,ownership -- $plan.source $pending) | ignore
+        checked sync -- $pending | ignore
+        checked mv --no-copy --update=none-fail --no-target-directory -- $pending $disk.path | ignore
+      } finally {|error|
+        checked rm --force -- $pending | ignore
+        checked rmdir -- $staging | ignore
+        if $error != null { error make $error }
+      }
+      checked sync -- $parent | ignore
     }
     _ => { error make {msg: $"Unsupported disk installation action: ($plan.action)"} }
   }
@@ -347,20 +363,44 @@ def main [manifest_file: path] {
   for previous in (glob ($state | path join ".bootstrap-*")) {
     checked rm --recursive --force -- $previous | ignore
   }
+  let status = $state | path join status
+  let record = $status | path join pending.json
+  # A failed directory read must not look like an absent record.
+  mkdir $status
+  if (ls --all $status | any {|entry| $entry.name == $record }) {
+    error make {msg: $"Interrupted disk installation for ($manifest.machine). Stop the VM and recover the listed disks before removing ($record). (open --raw $record)"}
+  }
+
+  let writes = ["create-zvol" "create-image" "populate"]
   let plans = $manifest.disks | each {|disk| inspect-disk $manifest $disk }
-  let pending = $plans | where {|plan| $plan.action in ["create-zvol" "create-image" "populate"] }
+  let pending = $plans | where {|plan| $plan.action in $writes }
   if ($pending | is-empty) {
     for plan in $plans { install-plan $manifest $plan {} }
     return
   }
   with-images $manifest $state ($pending | get disk) {|images|
     let prepared = $plans | each {|plan|
-      if $plan.action in ["create-zvol" "create-image" "populate"] {
+      if $plan.action in $writes {
         prepare-plan $manifest $plan ($images | get $plan.disk.name)
       } else {
         $plan
       }
     }
+    # Signatures can appear before an in-place copy finishes. Disks built
+    # together can also share a filesystem that a new build cannot reproduce.
+    let targets = $prepared | where {|plan| $plan.action in $writes }
+    let guard = ($targets | length) > 1 or ($targets | any {|plan| $plan.action == "populate" })
+    if $guard {
+      let staged = $status | path join pending.tmp
+      {version: 1, disks: ($targets | get disk | select name path)} | to json --raw | save --raw --force $staged
+      checked sync $staged | ignore
+      checked mv --update=none-fail --no-target-directory -- $staged $record | ignore
+      checked sync -f $status | ignore
+    }
     for plan in $prepared { install-plan $manifest $plan $images }
+    if $guard {
+      checked rm -- $record | ignore
+      checked sync $status | ignore
+    }
   }
 }

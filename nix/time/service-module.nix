@@ -29,6 +29,13 @@ top: {
   network = cfg.uplink || cfg.servers != [] || inMesh;
   control = cfg.uplink || cfg.meshServers != {} || collecting;
   fallback = cfg.uplink && (cfg.meshServers != {} || cfg.servers != [] || cfg.hostClock);
+  # Chrony cannot limit steps to one source. With others beside the host's
+  # clock, each change to one that disagrees would make the clock jump.
+  followsHost = owner && cfg.hostClock && !cfg.uplink && cfg.servers == [] && cfg.meshServers == {};
+  # chronyd rejects a refclock whose samples are far apart, as after a step of
+  # the host's clock. Drop filtered samples that mix the old and the new time,
+  # and keep few of the old ones, or the guest follows only after minutes.
+  refclockOptions = lib.optionalString followsHost " maxsamples 8 maxdispersion 1";
   # Chrony cannot see WireGuard authentication. Its default mix mode would
   # require an NTS source even when only a mesh gateway can answer. Set
   # trust explicitly for both and leave require off.
@@ -45,10 +52,14 @@ top: {
     ntsdumpdir ${state}
     authselectmode ignore
     ${lib.optionalString owner ''
-      makestep 0.1 1
+      makestep 0.1 ${
+        if followsHost
+        then "-1"
+        else "1"
+      }
       rtcsync
     ''}
-    ${lib.optionalString cfg.hostClock "refclock PHC /dev/ptp_virtio poll 2 dpoll -2 optional"}
+    ${lib.optionalString cfg.hostClock "refclock PHC /dev/ptp_virtio poll 2 dpoll -2 optional${refclockOptions}"}
     ${lib.optionalString (serving && (mesh.ipv6Prefix or null) != null) (lib.concatMapStringsSep "\n" (c: "allow ${access c}") clients)}
     sourcedir ${dirOf config.configData."configured.sources".path}
     ${lib.optionalString control "sourcedir ${runtime}"}

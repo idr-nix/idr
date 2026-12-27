@@ -8,7 +8,7 @@
       set -e
       echo build >> "$BUILDER_CALLED"
       for image in $BUILDER_IMAGES; do
-        cp "$SOURCE_IMAGE" "$image.raw"
+        ln "$SOURCE_IMAGE" "$image.raw"
       done
     '';
     probe = pkgs.writeShellScriptBin "wipefs" ''
@@ -34,7 +34,7 @@
           nativeBuildInputs = with pkgs; [coreutils nushell python3 qemu-utils sops util-linux e2fsprogs];
         } ''
           python3 <<'PY'
-          import fcntl, hashlib, json, os, pathlib, stat, subprocess
+          import fcntl, hashlib, json, os, pathlib, resource, stat, subprocess
 
           work = pathlib.Path.cwd()
           state = work / "state"
@@ -54,7 +54,7 @@
           def digest(disk):
               return hashlib.sha256(disk.read_bytes()).digest()
 
-          def provision_disks(disks, error=None, **extra_env):
+          def provision_disks(disks, error=None, interrupt=False, **extra_env):
               manifest = work / "manifest.json"
               manifest.write_text(json.dumps({
                   "machine": "worker", "unitName": "idr-microvm-worker",
@@ -77,7 +77,8 @@
                   env["IDR_MICROVM_DISK_FDS"] = json.dumps(descriptors)
                   result = subprocess.run([
                       "nu", "--no-config-file", "--no-std-lib", "--no-history", "${provision}", str(manifest),
-                  ], env=env, text=True, capture_output=True, pass_fds=tuple(descriptors.values()))
+                  ], env=env, text=True, capture_output=True, pass_fds=tuple(descriptors.values()),
+                     preexec_fn=limit_writes if interrupt else None)
               finally:
                   for descriptor in descriptors.values():
                       os.close(descriptor)
@@ -89,6 +90,9 @@
 
           def provision_disk(disk, fmt="raw", error=None, **env):
               provision_disks([("system", disk, fmt)], error, **env)
+
+          def limit_writes():
+              resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))
 
           def preserved(disk, fmt="raw", error=None, **env):
               before = digest(disk)
@@ -176,6 +180,28 @@
           provision_disk(disk, error="changed after it was locked", SWAP_PATH=str(disk), SWAP_VICTIM=str(victim))
           assert disk.is_symlink() and digest(victim) == victim_hash
           assert digest(work / "swap.raw.original") == blank_hash
+
+          # The builder links its image so the file size limit interrupts the
+          # in-place conversion, after it has written recognizable disk data.
+          with source.open("r+b") as output:
+              output.seek(1024 * 1024)
+              output.write(b"x" * (2 * 1024 * 1024))
+          pending = state / "status/pending.json"
+          for fmt in ["raw", "qcow2"]:
+              disk = work / f"interrupted.{fmt}"
+              run("qemu-img", "create", "-f", fmt, str(disk), "16M")
+              empty = digest(disk)
+              provision_disk(disk, fmt, "qemu-img failed", interrupt=True)
+              assert digest(disk) != empty
+              assert json.loads(pending.read_text()) == {"version": 1, "disks": [{"name": "system", "path": str(disk)}]}
+              preserved(disk, fmt, "Interrupted disk installation")
+              disk.unlink()
+              run("qemu-img", "create", "-f", fmt, str(disk), "16M")
+              preserved(disk, fmt, "Interrupted disk installation")
+              pending.unlink()
+              provision_disk(disk, fmt)
+              assert not pending.exists()
+              run("qemu-img", "compare", "-f", "raw", "-F", fmt, str(source), str(disk))
           print("MicroVM provisioning preserves existing disks, builds missing disks together and rejects unsafe probes/images.")
           PY
           touch "$out"
