@@ -52,7 +52,7 @@ _: {
         # Same shape as the Nixpkgs inventory from inventory.nix.
         outputs = lib.genAttrs (package.outputs or []) (_: null);
         meta = lib.filterAttrs (field: _:
-          builtins.elem field ["description" "longDescription" "mainProgram" "homepage" "license" "platforms" "position" "broken" "unsupported"])
+          builtins.elem field ["description" "longDescription" "mainProgram" "homepage" "license" "position" "broken" "unsupported"])
         (package.meta or {});
       };
     in

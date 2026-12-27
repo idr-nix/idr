@@ -30,6 +30,8 @@ top: {lib, ...}: {
       };
 
       testScript = ''
+        import shlex
+
         start_all()
         machine.wait_for_unit("sshd.service")
 
@@ -43,6 +45,35 @@ top: {lib, ...}: {
             machine.succeed(
                 "su - operator -c 'cd path/to/project && test -f .env && "
                 "git ls-files --error-unmatch flake.nix flake.lock .envrc .gitignore'"
+            )
+
+        with subtest("create a second project from the first project's shell without changing the first"):
+            create = (
+                'state() { git status --porcelain; cat .data/*/ssh/*.conf .data/*/builds/*/request; }; '
+                'before=$(state); '
+                'nix run "git+https://github.com/idr-nix/idr" -- idr-mk-project ../second; '
+                'test "$(state)" = "$before"; '
+                "grep -q 'projectName = \"second\";' ../second/flake.nix; "
+                "test -e ../second/.data/last-changed-files.json"
+            )
+            machine.succeed(
+                "su - operator -c " + shlex.quote("cd path/to/project && nix develop -c bash -euc " + shlex.quote(create)),
+                timeout=600,
+            )
+
+        with subtest("a shell entered from the first project's shell has its own data and leaves the first's VM disks alone"):
+            second = (
+                'test "$PRJ_DATA_DIR" = "$PWD/.data"; '
+                'if PRJ_DATA_DIR=$first idr-mk-machine --recreate web; then exit 1; fi'
+            )
+            first = (
+                'disk=$(dirname "$IDR_GCROOT")/web/qemu/disk.qcow2; mkdir -p "$(dirname "$disk")"; touch "$disk"; '
+                'export first=$PRJ_DATA_DIR; cd ../second; '
+                "nix develop -c bash -euc " + shlex.quote(second) + '; test -e "$disk"'
+            )
+            machine.succeed(
+                "su - operator -c " + shlex.quote("cd path/to/project && nix develop -c bash -euc " + shlex.quote(first)),
+                timeout=600,
             )
       '';
     });

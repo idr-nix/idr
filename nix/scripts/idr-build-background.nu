@@ -78,7 +78,8 @@ def cancel [state: string] {
   for signal in [TERM KILL] {
     if (available $state) { return true }
     ^kill $"-($signal)" -- $"-($group)" | complete | ignore
-    for _ in 1..25 {
+    # A killed evaluator holds the lock until the system has freed its memory.
+    for _ in 1..(if $signal == "KILL" { 1000 } else { 25 }) {
       if (available $state) { return true }
       sleep 10ms
     }

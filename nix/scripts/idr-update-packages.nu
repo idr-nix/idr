@@ -23,10 +23,11 @@ def main [
     # Packages unavailable on this system are only updated.
     if $result.exit_code == 0 and $package.build {
       let built = do { ^nix build --no-link --print-build-logs $".#($name)" } o+e>| complete
-      $result = {stdout: ($result.stdout + $built.stdout) exit_code: $built.exit_code}
+      $result = {stdout: ([$result.stdout $built.stdout] | each { into binary } | bytes collect) exit_code: $built.exit_code}
     }
     let status = if $result.exit_code == 0 { "updated" } else { "failed" }
-    print $"── ($name): ($status)\n($result.stdout)"
+    # A build log can hold bytes that are not UTF-8.
+    print $"── ($name): ($status)\n($result.stdout | into binary | decode utf-8)"
     {name: $name failed: ($result.exit_code != 0)}
   }
 

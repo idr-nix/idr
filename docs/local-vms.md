@@ -14,6 +14,18 @@ idr process start vm-some-machine
 
 The first start builds missing disk images. Later starts reuse them; apply
 system configuration changes through [deployment](deployment.md#local-vms).
+
+The VM starts without network access, once the
+[offline prerequisites](development-services.md#offline-prerequisites) are
+in the store. It then builds from source whatever the store lacks of the
+machine's own packages, and downloading a missing source needs the network.
+Before you work offline, and to take the packages from your binary caches,
+build the machine's system once while connected:
+
+```sh
+nix build --no-link .#nixosConfigurations.some-machine.config.system.build.toplevel
+```
+
 To export a stopped VM in another format, use [image reuse](mk-images.md#reuse-installed-images).
 Exporting preserves the VM's source images.
 
@@ -86,8 +98,12 @@ idr.meta.preset.base.qemu = {
 The VM uses 4096 MiB of RAM by default. Graphics and VNC are disabled by default;
 `graphics = true` opens QEMU's graphical window.
 
-After changing runner settings, re-enter the development shell, restart
-Process Compose, and start the VM again.
+After changing runner settings or recreating the machine with
+`idr-mk-machine --recreate`, re-enter the development shell, restart
+Process Compose, and start the VM again. `--recreate` deletes the VM's
+disks of this checkout on this host only: where another host or checkout
+has disks of the machine,
+[rebuild them with `--force`](#recreate-disks-or-boot-the-installer).
 
 With Process Compose stopped, pass additional QEMU options for its next run:
 

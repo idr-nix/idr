@@ -71,8 +71,11 @@ top: {lib, ...}: {
             assert "OpenSSH" in openssh["results"][0]["description"], openssh
             ripgrep = search("packages", "ripgrep", "-i", "archive", "-e", "--cached", "-j")
             assert ripgrep["total"] == 1 and ripgrep["stale"] is False and ripgrep["results"][0]["input"] == "archive", ripgrep
+            # The store cannot copy a FIFO. Editor completion must ignore local state.
+            operator("mkdir -p .data && mkfifo .data/editor-probe")
             editor = search("editor", "test-machine", "--vscode")
-            assert editor["nix.serverSettings"]["nixd"]["options"]["nixos"]["expr"].endswith('.nixosConfigurations."test-machine".options'), editor
+            expr = editor["nix.serverSettings"]["nixd"]["options"]["nixos"]["expr"]
+            assert operator("nix eval --offline --impure --expr " + shlex.quote(expr + " ? services.openssh.enable")).strip() == "true", editor
 
             live = set(machine.succeed("nix-store --gc --print-live").splitlines())
             for kind in ["package", "option"]:

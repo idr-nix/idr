@@ -99,7 +99,7 @@ in {
     # resolving any such reference. Keep the same service-scoped names
     # and provide these files through idr.secrets-used instead.
     loginFiles = mkOption {
-      type = options.idr.secrets.type;
+      type = options.idr.secrets.type or types.raw;
       internal = true;
       readOnly = true;
       description = "Derived login files for the enabled client groups.";

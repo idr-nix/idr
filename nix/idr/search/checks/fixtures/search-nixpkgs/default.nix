@@ -18,6 +18,7 @@ in {
       unsupported = true;
     };
   };
+  throwing = package "throwing" {version = throw "unsupported system";};
   walked = {
     recurseForDerivations = true;
     nested = package "nested" {meta.description = "Walked package set";};

@@ -33,10 +33,11 @@ def main [] {
       if $file.postWrite != "" {
         try {
           do --capture-errors {
-            bash -o pipefail -eu -c $file.postWrite
+            bash -o pipefail -eu -c $"exec >&2\n($file.postWrite)"
           }
         } catch {|err|
           rm --force $file_path
+          print --stderr $"postWrite of ($entry.name) failed."
           error make $err.raw
         }
       }

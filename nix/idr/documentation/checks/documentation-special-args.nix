@@ -44,6 +44,14 @@ top: {lib, ...}: {
             assert "services.documentationExample.endpoint" in reference, "the custom module option is missing"
             assert "https://api.example.invalid" in reference, "the default from the module argument is missing"
             assert "Endpoint used by the documentation example service." in reference, "the option description is missing"
+            operator("grep -qF https://test.example.invalid result/docs/generated/nixos-test-options.md")
+
+        with subtest("link an inline module to its file"):
+            assert 'href="../../sources/project/nix/documentation/flake-module.nix"' in reference, "the source link is missing"
+            operator("test -f result/html/sources/project/nix/documentation/flake-module.nix")
+
+        with subtest("document a Home Manager option that reads another option of its module"):
+            assert "/example/cache" in operator("cat result/html/docs/generated/home-options.html"), "the derived default is missing"
 
         with subtest("document a modular service whose option type needs systemdPackage"):
             operator("grep -rlF 'Settings of the documentation example modular service.' result/html/docs/generated")

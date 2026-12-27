@@ -30,7 +30,9 @@ system supports it. Packages update in parallel, one per CPU thread; `--threads`
 others are updated. Changes stay in the working tree for review.
 
 The default update script runs `nix-update --flake <name>`, which updates the
-version and the hashes for the current system. When sources differ between
+version and the hashes for the current system. It finds only a package that
+the current system supports: update a Linux-only package from Linux. When
+sources differ between
 systems, set `update` to a script that updates every system's hash. For
 example, expose each system's source as `src-<system>` in `passthru` and pass
 them all to nix-update:

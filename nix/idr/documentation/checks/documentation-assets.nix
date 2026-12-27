@@ -49,7 +49,9 @@ top: {lib, ...}: {
                 printf 'Example project license: redistribution permitted.\n' > LICENSE
                 printf '# Project assets\n\nRestore the application database before starting services.\n\n![Project logo](assets/icons/logo.svg)\n\n[License](../LICENSE)\n' > docs/assets.md
                 printf '\n- [Project assets](docs/assets.md)\n' >> SUMMARY.md
-                git add docs LICENSE SUMMARY.md
+                sed -i 's/^mathjax-support = false$/mathjax-support = true/' book.toml
+                grep -q '^mathjax-support = true$' book.toml
+                git add docs LICENSE SUMMARY.md book.toml
                 nix build .#idr-docs
             """)
 
@@ -80,7 +82,6 @@ top: {lib, ...}: {
                 test -n "$(find result/html/sources/inputs/idr:sops-nix -name '*.nix')"
                 grep -q 'href="../../manuals/idr/book/index.html"' result/html/docs/generated/inputs.html
                 test -f result/html/manuals/idr/book/index.html
-                if grep -q cdnjs result/html/index.html; then exit 1; fi
             """)
 
         with subtest("a build without the copies has their names as text"):

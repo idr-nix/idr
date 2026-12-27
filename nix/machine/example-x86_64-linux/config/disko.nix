@@ -39,7 +39,7 @@ in {
                   type = "filesystem";
                   format = "vfat";
                   mountpoint = "/boot-1";
-                  mountOptions = ["noatime" "umask=177"];
+                  mountOptions = ["noatime" "umask=177" "nofail"];
                 };
               };
               lvm = {
@@ -80,7 +80,7 @@ in {
                   type = "filesystem";
                   format = "vfat";
                   mountpoint = "/boot-2";
-                  mountOptions = ["noatime" "umask=177"];
+                  mountOptions = ["noatime" "umask=177" "nofail"];
                 };
               };
               lvm = {

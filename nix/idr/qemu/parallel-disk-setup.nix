@@ -23,17 +23,37 @@ args: {
     else acc ++ [[device]]) []
   sortedDevices;
 
+  # Disko's legacy table lists its partitions instead of naming them.
+  partitionsOf = content: let
+    partitions = content.partitions or {};
+  in
+    if builtins.isList partitions
+    then partitions
+    else builtins.attrValues partitions;
   asksForPassword = content:
     content
     != null
     && (
       ((content.type or "") == "luks" && ((content.askPassword or false) || (content.enrollFido2 or false) || (content.enrollRecovery or false)))
       || asksForPassword (content.content or null)
-      || lib.any (partition: asksForPassword (partition.content or null)) (builtins.attrValues (content.partitions or {}))
+      || lib.any (partition: asksForPassword (partition.content or null)) (partitionsOf content)
     );
+  # Disko records no dependency on a device that an argument, a setting or a
+  # hook names, as in a Btrfs RAID. It relies on formatting disks in order.
+  # A hook can name a device without its path, as in "cryptsetup status".
+  namesDevice = value:
+    if builtins.isAttrs value
+    then
+      lib.any (hook: (value.${hook} or "") != "") ["preCreateHook" "postCreateHook"]
+      || lib.any namesDevice (partitionsOf value
+        ++ builtins.attrValues (lib.filterAttrs (name: _: !(builtins.elem name ["device" "partitions"]) && !(lib.hasPrefix "_" name)) value))
+    else if builtins.isList value
+    then lib.any namesDevice value
+    else builtins.isString value && lib.hasInfix "/dev/" value;
   independent = group:
     lib.all (device:
-      !(lib.any (dependency: builtins.elem dependency group)
+      !(namesDevice (lib.getAttrFromPath device devices))
+      && !(lib.any (dependency: builtins.elem dependency group)
         (lib.attrByPath device [] dependencies)))
     group;
   interactive = group:

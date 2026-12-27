@@ -82,8 +82,8 @@ def --wrapped main [
   ...ssh_options: string
 ] {
   let target = resolve-target $node
-  if $target.diskKey == null {
-    error make {msg: $"No disk key is configured for ($target.machine)."}
+  if $target.diskKey.key? == null {
+    error make {msg: $"No disk key that names a key of a SOPS file is configured for ($target.machine)."}
   }
   if $target.initrdHostPublicKey == null {
     error make {msg: $"No initrd SSH host key is configured for ($target.machine)."}
@@ -100,9 +100,8 @@ def --wrapped main [
   if ($host_keys | is-empty) {
     error make {msg: $"No recorded initrd SSH host key matches ($host_key_fingerprint)."}
   }
-  let target = $target | update sshOpts ($target.sshOpts ++ ["-p" ($target.initrdPort | into string)])
   let arguments = ssh-arguments $target {
-    host: $host, user: $user, port: $port
+    host: $host, user: $user, port: ($port | default $target.initrdPort)
   }
   unlock $arguments $target.diskKey $host_keys --timeout $timeout --ssh-options $ssh_options
 }

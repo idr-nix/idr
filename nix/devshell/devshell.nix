@@ -23,8 +23,10 @@ top: {
     })
     .overrideAttrs {doCheck = false;};
 
-  ssh = pkgs.writers.writeNuBin "ssh" ''
-    def --wrapped main [...args] {
+  # Nushell would expand '~', '*' and '...' in its own arguments.
+  sshLauncher = pkgs.writers.writeNu "idr-ssh" ''
+    def main [] {
+      let args = open --raw /dev/fd/3 | into binary | decode utf-8 | split row (char nul) | drop 1
       let options = if $env.IDR_SSH_CONFIG? != null {
         ["-F" $env.IDR_SSH_CONFIG]
       } else {
@@ -32,13 +34,16 @@ top: {
         $"[($options)]" | from nuon
       }
       # Preserve explicit caller trust settings, including disk-unlock verification.
-      let options = if ($args | any {|arg| ($arg | describe) == 'string' and $arg =~ '(?i)^(-o)?UserKnownHostsFile[=\s]' }) {
+      let options = if ($args | any {|arg| $arg =~ '(?i)^(-o)?UserKnownHostsFile[=\s]' }) {
         $options | where {|arg| ($arg | describe) != 'string' or $arg !~ '(?i)^-oUserKnownHostsFile[=\s]' }
       } else {
         $options
       }
       exec ${pkgs.openssh}/bin/ssh ...$options ...$args
     }
+  '';
+  ssh = pkgs.writeShellScriptBin "ssh" ''
+    exec ${sshLauncher} 3< <(for argument; do printf '%s\0' "$argument"; done)
   '';
 
   idr-mk-project = pkgs.writeShellApplication {
@@ -62,6 +67,8 @@ top: {
       if ! [[ -f flake.lock ]]; then
         cp ${top.self}/flake.lock flake.lock
       fi
+      # The calling shell's project may have set it to its own directory.
+      unset PRJ_DATA_DIR
       export IDR_GIT_URL="https://github.com/idr-nix/idr?shallow=1"
       export IDR_GIT_REF="refs/heads/main"
       export IDR_GIT_REV="${top.self.rev or ""}"
@@ -164,8 +171,12 @@ in {
     {
       env = lib.mkBefore [
         {
+          name = "IDR_DEFAULT_DATA_DIR";
+          eval = "$([ -w \"$PRJ_ROOT\" ] && echo \"$PRJ_ROOT/.data\" || echo \"$PWD/.data\")";
+        }
+        {
           name = "PRJ_DATA_DIR";
-          eval = "\${PRJ_DATA_DIR:-$([ -w \"$PRJ_ROOT\" ] && echo \"$PRJ_ROOT/.data\" || echo \"$PWD/.data\")}";
+          eval = "\${PRJ_DATA_DIR:-$IDR_DEFAULT_DATA_DIR}";
         }
         {
           name = "IDR_GCROOT";
@@ -245,9 +256,21 @@ in {
           __idr_checkout_root=''${__idr_checkout_root:-/}
           if [[ -n ''${IN_NIX_SHELL:-} || ''${DIRENV_IN_ENVRC:-} = 1 ]]; then
             PRJ_ROOT=$__idr_checkout_root
+            # Another project's shell may have exported its own default.
+            if [[ ''${PRJ_DATA_DIR:-} == "''${IDR_DEFAULT_DATA_DIR:-}" ]]; then
+              unset PRJ_DATA_DIR
+            fi
           fi
         else
           unset __idr_checkout_root
+          # A nested nix run inherits IN_NIX_SHELL and PRJ_DATA_DIR from another
+          # project's shell, which has its SSH configuration and builds there.
+          if [[ -n ''${IN_NIX_SHELL:-} && ''${DIRENV_IN_ENVRC:-} != 1 ]]; then
+            PRJ_ROOT=${lib.escapeShellArg "${cfg.flakeSource}"}
+            PRJ_DATA_DIR=''${PRJ_DATA_DIR:+$PRJ_DATA_DIR/nested}
+            # No later shell entry would replace or release the results.
+            IDR_NO_BACKGROUND_BUILDS=1
+          fi
         fi
       ''}
       if [[ -f "$PRJ_ROOT/.env" ]]; then

@@ -68,12 +68,14 @@ in {
         name = lib.concatStringsSep ":" entry.path;
         inherit (entry) input;
       }) (first ++ second ++ lib.concatMap children second);
-    # Replace store paths in declarations with paths relative to the documented flake,
+    # A flake in a subdirectory has its outPath below its source's store path.
+    sourceTree = flake: flake.sourceInfo.outPath or flake.outPath;
+    # Replace store paths in declarations with paths relative to the documented flake's source,
     # or to one of its inputs as `<input>/path`, so the options JSON has no store paths.
     relativeDeclarations = flake: let
       # listToAttrs keeps the first, nearest name for each source.
       inputNames = builtins.listToAttrs (map (input: {
-        name = builtins.unsafeDiscardStringContext input.input.outPath;
+        name = builtins.unsafeDiscardStringContext (sourceTree input.input);
         value = input.name;
       }) (inputSources flake));
     in
@@ -90,7 +92,7 @@ in {
             then "<nixpkgs>/${declaration}"
             else if match == null
             then declaration
-            else if storePath == builtins.unsafeDiscardStringContext flake.outPath
+            else if storePath == builtins.unsafeDiscardStringContext (sourceTree flake)
             then path
             else if inputNames ? ${storePath}
             then "<${inputNames.${storePath}}>/${path}"
@@ -180,7 +182,14 @@ in {
                       internal = true;
                     };
                   }
-                ];
+                ]
+                # sops-nix derives a default from Home Manager's own option.
+                ++ lib.optional (type.full == "homeManager") {
+                  options.xdg.configHome = lib.mkOption {
+                    default = "";
+                    internal = true;
+                  };
+                };
               specialArgs =
                 {
                   inputs = {idr = top.self;} // inputs;
@@ -194,17 +203,10 @@ in {
                       mkPerSystemOption = prev:
                         if builtins.isFunction prev
                         then
-                          flake-parts-lib.mkPerSystemOption (opts @ {
-                            system,
-                            config,
-                            options,
-                            extendModules,
-                            ...
-                          }:
-                            prev (opts
-                              // {
-                                inherit pkgs;
-                              }))
+                          # The arguments that the option's module gets in this project,
+                          # except those that belong to an evaluation.
+                          flake-parts-lib.mkPerSystemOption (lib.mirrorFunctionArgs prev (args:
+                              prev (args // {inherit system;} // removeAttrs config._module.args ["extendModules" "moduleType"])))
                         else flake-parts-lib.mkPerSystemOption prev;
                     };
                 })
@@ -212,7 +214,7 @@ in {
                 // (lib.optionalAttrs (type.full == "service") {
                   systemdPackage = pkgs.systemd;
                 })
-                // (cfg.specialArgs.${type.full} or {});
+                // cfg.specialArgs.${type.full};
               class = type.full;
             }).options;
         in
@@ -233,8 +235,8 @@ in {
     parallel = builtins.parallel or (_: result: result);
     # Where declarations of documented options are found.
     sourceRoots = {
-      project = "${self}";
-      inputs = builtins.listToAttrs (map (input: lib.nameValuePair input.name "${input.input}") (inputSources self));
+      project = "${sourceTree self}";
+      inputs = builtins.listToAttrs (map (input: lib.nameValuePair input.name "${sourceTree input.input}") (inputSources self));
     };
     # Links declarations to the source copies in the documentation package.
     withSourceLinks = doc: let
@@ -533,18 +535,7 @@ in {
             Attributes which will be passed to evalModules on generating home manager module options documentation.
           '';
           type = types.attrsOf types.unspecified;
-          default = {
-            config = {
-              sops = {
-                defaultSopsFormat = "yaml";
-                defaultSopsKey = "";
-                defaultSymlinkPath = "";
-              };
-              xdg = {
-                configHome = "";
-              };
-            };
-          };
+          default = {};
         };
         devshell = mkOption {
           description = ''
@@ -570,6 +561,13 @@ in {
         generic = mkOption {
           description = ''
             Attributes which will be passed to evalModules on generating nixos generic options documentation.
+          '';
+          type = types.attrsOf types.unspecified;
+          default = {};
+        };
+        nixosTest = mkOption {
+          description = ''
+            Arguments passed to evalModules when generating NixOS test module option documentation.
           '';
           type = types.attrsOf types.unspecified;
           default = {};

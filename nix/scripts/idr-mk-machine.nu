@@ -59,8 +59,23 @@ def microvm-ipv4-address [machine_name: string] {
   [24 16 8 0] | each {|shift| ($chosen // (2 ** $shift)) mod 256} | str join "."
 }
 
+# The directory of the machine's local VM disks. A data directory inherited from
+# another project's shell, or a link, can lead to the disks and the bootstrap key
+# of another machine.
+def local-vm-dir [machine_name: string] {
+  let relative = [(host-data-dir | path basename) $machine_name "qemu"]
+  let own_data_dir = $env.PRJ_ROOT | path expand | path join ".data"
+  # Only the line end goes: a name can end in a blank.
+  let data_dir = ^realpath --canonicalize-missing $env.PRJ_DATA_DIR | str trim --right --char "\n"
+  let vm_dir = ^realpath --canonicalize-missing ($data_dir | path join ...$relative) | str trim --right --char "\n"
+  if $data_dir != $own_data_dir or $vm_dir != ($own_data_dir | path join ...$relative) {
+    error make {msg: $"Refusing to delete data of ($machine_name) outside ($own_data_dir). Its VM disks are in ($vm_dir), its bootstrap key pair is ($data_dir)/machine-host-key/($machine_name) and ($machine_name).pub. Enter the project's development shell from outside any other shell. If PRJ_DATA_DIR or a link leads there on purpose, delete the disks, the key pair and nix/machine/($machine_name) yourself, then run idr-mk-machine without --recreate."}
+  }
+  $vm_dir
+}
+
 def --wrapped main [
-  --recreate (-r) # Recreate the generated machine configuration and setup keys.
+  --recreate (-r) # Recreate the generated machine configuration and setup keys, and delete the disks of its local VM.
   --system (-s): string = "x86_64-linux" # Nix system of the machine.
   --template (-t): string = "machine" # Machine template: machine or microvm.
   --help (-h) # Display the help message for this command.
@@ -85,13 +100,32 @@ def --wrapped main [
 
   cd $env.PRJ_ROOT
 
+  let arguments = (["--system" $system "--template" $template]
+    ++ (if $recreate { ["--recreate"] } else { [] }) ++ [$machine_name] ++ $copier_args)
   if $template == "microvm" and $env.IDR_MK_MACHINE_INTERNAL_LOCKED? != $env.PRJ_ROOT {
     # Use a separate lock: Copier's setup tasks also acquire the project lock.
     mkdir $env.PRJ_DATA_DIR
     $env.IDR_MK_MACHINE_INTERNAL_LOCKED = $env.PRJ_ROOT
-    let arguments = (["--system" $system "--template" $template]
-      ++ (if $recreate { ["--recreate"] } else { [] }) ++ [$machine_name] ++ $copier_args)
     exec flock --close --timeout 30 ($env.PRJ_DATA_DIR | path join ".idr-mk-machine.lock") $nu.current-exe -n --no-std-lib --no-history $script_path ...$arguments
+  }
+
+  let vm_dir = if $recreate { local-vm-dir $machine_name }
+  if $recreate and $env.IDR_MK_MACHINE_INTERNAL_VM_DIR? != $vm_dir {
+    # The VM and image exports hold this lock while they use the disks. Keep it
+    # until the new keys exist: a VM started earlier would build disks with the old.
+    mkdir $vm_dir
+    $env.IDR_MK_MACHINE_INTERNAL_VM_DIR = $vm_dir
+    try {
+      (run-external "flock" "--close" "--nonblock" "--conflict-exit-code" "75" ($vm_dir | path join ".idr-qemu.lock")
+        $nu.current-exe "-n" "--no-std-lib" "--no-history" $script_path ...$arguments)
+    } catch {
+      let code = $env.LAST_EXIT_CODE
+      if $code == 75 {
+        error make {msg: $"The VM disks in ($vm_dir) are in use. Stop the VM and image exports of ($machine_name) first."}
+      }
+      exit $code
+    }
+    return
   }
 
   # Read the current assignment before --recreate removes the machine.
@@ -107,14 +141,11 @@ def --wrapped main [
       rm -rf $machine_dir
     }
 
+    # The new keys cannot unlock the VM's disks. A new lock file would not be held.
+    print $"Clearing the VM disk directory: ($vm_dir)"
+    ^find $vm_dir -mindepth 1 -maxdepth 1 "!" -name ".idr-qemu.lock" -exec rm -rf "{}" "+"
+
     if "PRJ_DATA_DIR" in $env {
-      let data_machine_dir = host-data-dir | path join "machine" $machine_name
-
-      if ($data_machine_dir | path exists) {
-        print $"Removing existing machine data: ($data_machine_dir)"
-        rm -rf $data_machine_dir
-      }
-
       let host_key_dir = $env.PRJ_DATA_DIR | path join "machine-host-key"
 
       if ($host_key_dir | path exists) {

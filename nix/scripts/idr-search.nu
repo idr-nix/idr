@@ -228,10 +228,14 @@ def "main editor" [
   --vscode(-v) # Output settings for the Nix IDE extension
 ] {
   let root = ($env.PRJ_ROOT? | default $env.PWD) | path expand
-  let configuration = do {
-    cd $root
-    ^nix eval --offline --no-write-lock-file --json .#nixosConfigurations --apply builtins.attrNames | complete
+  # A bare path in getFlake also copies ignored files such as .env and host keys.
+  # Nix names the Git repository, and the project's directory in it.
+  let metadata = do { cd $root; ^nix flake metadata --offline --no-write-lock-file --json . | complete }
+  if $metadata.exit_code != 0 {
+    error make {msg: $"Could not read the project's flake.\n($metadata.stderr | str trim)"}
   }
+  let reference = $metadata.stdout | from json | get resolvedUrl
+  let configuration = ^nix eval --offline --no-write-lock-file --json $"($reference)#nixosConfigurations" --apply builtins.attrNames | complete
   if $configuration.exit_code != 0 {
     error make {msg: $"Could not list the project's NixOS machines.\n($configuration.stderr | str trim)"}
   }
@@ -240,7 +244,7 @@ def "main editor" [
     error make {msg: $"Unknown NixOS machine ($machine). Available machines ($machines | str join ', ')."}
   }
 
-  let target = $"(char lparen)builtins.getFlake (nix-string $root)(char rparen).nixosConfigurations.(nix-string $machine)"
+  let target = $"(char lparen)builtins.getFlake (nix-string $reference)(char rparen).nixosConfigurations.(nix-string $machine)"
   let settings = {
     nixd: {
       nixpkgs: {expr: $"($target).pkgs"}

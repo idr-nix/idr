@@ -10,11 +10,13 @@ const links = {
 }
 
 def source-url [declaration: string] {
-  let input = $declaration | parse --regex '^<(?<name>[^>]+)>/(?<path>.+)$'
+  # An inline module is declared in "<file>, via option <name>".
+  let file = $declaration | split row ", via option " | first
+  let input = $file | parse --regex '^<(?<name>[^>]+)>/(?<path>.+)$'
   if ($input | is-not-empty) {
     $"($from_generated)/sources/inputs/($input.0.name)/($input.0.path)"
-  } else if not ($declaration | str starts-with "/") {
-    $"($from_generated)/sources/project/($declaration)"
+  } else if not ($file | str starts-with "/") {
+    $"($from_generated)/sources/project/($file)"
   }
 }
 

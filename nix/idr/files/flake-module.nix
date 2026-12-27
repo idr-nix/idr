@@ -93,7 +93,7 @@ in {
       };
     };
     config = {
-      devshells.default = {
+      devshells.default = {idrNu, ...}: {
         packages = [pkgs.coreutils];
         devshell.startup.idr-write-files.text = let
           files = lib.mapAttrs (k: v:
@@ -107,7 +107,8 @@ in {
           config.idr.files;
         in ''
           export IDR_FILES_PATH="${pkgs.writeText "idr-files.json" (builtins.toJSON files)}"
-          idr-with-project-lock nu -n --no-std-lib --no-history ${scripts}/idr-write-files.nu
+          # Unlike the shell's Nushell, it removes the file when a signal interrupts postWrite.
+          idr-with-project-lock ${lib.getExe idrNu} -n --no-std-lib --no-history ${scripts}/idr-write-files.nu
         '';
       };
     };

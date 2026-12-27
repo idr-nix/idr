@@ -125,7 +125,21 @@ top: {
                   imports = [
                     machine.config.disko.imageBuilder.extraConfig
                     (lib.modules.importApply ./parallel-disk-setup.nix {pkgs = builderPkgs;})
-                    ({config, ...}: {
+                    ({config, ...}: let
+                      # Disko numbers the builder's disks in the order of their
+                      # names. Fail before it formats and fills the images.
+                      refuseMisplacedDisks = script:
+                        script.overrideAttrs (old: {
+                          buildCommand =
+                            lib.concatStrings (lib.mapAttrsToList (name: disk:
+                              lib.optionalString (lib.any (other: other.device == disk.device) (builtins.attrValues (removeAttrs config.disko.devices.disk [name]))) ''
+                                echo ${lib.escapeShellArg "Disk ${name} has the device ${disk.device}, which is another disk in the image builder. Use /dev/disk/by-id paths, or name the disks in the order of their devices."} >&2
+                                exit 1
+                              '')
+                            machine.config.disko.devices.disk)
+                            + old.buildCommand;
+                        });
+                    in {
                       # Include the installed profile in Disko's copied/registered
                       # closure while retaining its temporary partitioning system.
                       system.extraDependencies = [installedProfile];
@@ -133,7 +147,7 @@ top: {
                         # Disko's virtio substitutions are only for partitioning. Persist
                         # the runtime devices and deploy-rs entrypoints for rollback.
                         idr = lib.mkForce machine.config.system.build.idr;
-                        nixos-install = lib.mkForce (hostLinuxPkgs.writeShellScriptBin "nixos-install" ''
+                        nixos-install = lib.mkForce (refuseMisplacedDisks (hostLinuxPkgs.writeShellScriptBin "nixos-install" ''
                           set -euo pipefail
                           ${lib.concatStringsSep "\n" (lib.mapAttrsToList (name: disk: let
                             buildDevice = config.disko.devices.disk.${name}.device;
@@ -150,12 +164,15 @@ top: {
                             '')
                           machine.config.disko.devices.disk)}
                           exec ${machine.config.system.build.nixos-install}/bin/nixos-install "$@" --system ${installedProfile}
-                        '');
+                        ''));
                       };
                     })
                   ];
                 };
                 pkgs = parallelBuilderPkgs;
+                # Without them, Disko would evaluate the installer above without the
+                # disks. The images name the machine's own devices in either case.
+                useVirtualDevices = lib.mkForce true;
               }
               // lib.optionalAttrs (foreignSystem || hostLinuxPkgs.stdenv.hostPlatform.isAarch64) {
                 qemu =
@@ -198,6 +215,9 @@ top: {
         sopsFile = cfg.system.build.idr.meta.defaultSopsFile or null;
       in {
         "vm-${machineName}" = {
+          # Offline: with the devshell's documented prerequisites in the store,
+          # a local VM starts without a network. What the store lacks of the
+          # machine's own packages is then built, not fetched.
           command = ''
             exec ${lib.getExe pkgs.nix} ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux "--offline "}-L run ${lib.escapeShellArg "${self}#vm-${machineName}"} -- "$@"
           '';

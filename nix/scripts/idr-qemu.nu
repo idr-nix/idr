@@ -197,7 +197,7 @@ def main [
   let metadata = nix --offline eval $"($env.PRJ_ROOT)#nixosConfigurations.\"($machine_name)\".config.system.build.idr.meta.disko" --json | from json
   let disks = $metadata.disks | values
   let disk_key_metadata = $metadata.preFormatFiles | get -o "/disk-key.txt"
-  let disk_unlock_configured = $disk_key_metadata != null
+  let disk_unlock_configured = $disk_key_metadata.key? != null
   let auto_unlock = $env.IDR_QEMU_AUTO_UNLOCK? | default true | into bool
   let unsupported_disks = $disks | where {|disk| not $disk.qemu.supported }
 

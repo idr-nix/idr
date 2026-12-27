@@ -68,6 +68,8 @@ def main [node: string] {
     {image: $image, offsets: ([0] ++ $headers)}
   }
 
+  # idr-mk-images must not export the wiped images as an installed system.
+  rm --force ($qemu_dir | path join $".idr-mk-images-($qemu.machine)-qcow2.json")
   for table in $tables {
     # Clear the MBR and both GPT headers, leaving partition contents untouched.
     let commands = $table.offsets | each {|offset| ["-c" $"write -z -q ($offset) 512"] } | flatten

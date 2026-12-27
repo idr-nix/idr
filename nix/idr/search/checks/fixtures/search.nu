@@ -109,7 +109,8 @@ def main [script: path] {
   executable ($bin | path join nix) '
     def --wrapped main [...arguments] {
       match $arguments.0 {
-        "eval" => { print ([alpha beta] | to json --raw) }
+        "flake" => { print ({resolvedUrl: "git+file:///fixture?dir=nested"} | to json --raw) }
+        "eval" if "git+file:///fixture?dir=nested#nixosConfigurations" in $arguments => { print ([alpha beta] | to json --raw) }
         "build" => {
           let expected = [--no-write-lock-file --no-link --print-out-paths $"path:/fixture#packages.($env.TEST_SYSTEM).default.passthru.tools.fixture-tool"]
           if ($arguments | skip 1) != $expected or $env.TEST_DISALLOW_NIX? == "yes" { exit 1 }
@@ -120,10 +121,11 @@ def main [script: path] {
     }
   '
   $env.PATH = $env.PATH | prepend $bin
+  let machines = '(builtins.getFlake "git+file:///fixture?dir=nested").nixosConfigurations'
   let vscode = search editor beta --vscode | json
-  ensure ($vscode."nix.serverPath" == "nixd" and ($vscode."nix.serverSettings".nixd.nixpkgs.expr | str ends-with '.nixosConfigurations."beta".pkgs')) "VS Code settings"
+  ensure ($vscode."nix.serverPath" == "nixd" and $vscode."nix.serverSettings".nixd.nixpkgs.expr == $'($machines)."beta".pkgs') "VS Code settings"
   let settings = search editor alpha | json
-  ensure ($settings.nixd.options.nixos.expr | str ends-with '.nixosConfigurations."alpha".options') "nixd settings"
+  ensure ($settings.nixd.options.nixos.expr == $'($machines)."alpha".options') "nixd settings"
   search editor nonexistent | fails-with "Unknown NixOS machine"
 
   let expected = ["<two words>" "<>" "<--flag>"]

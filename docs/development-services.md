@@ -104,13 +104,18 @@ devshells.default.idr.sshConfig = ''
   Host build-host
     HostName 192.0.2.20
     User deploy
+    ControlMaster auto
+    ControlPath ~/.ssh/idr-%C
 '';
 ```
 
 The shell's `ssh` wrapper applies project settings before user and system
 configuration for all SSH connections. Command-line options take precedence.
+
 Connection multiplexing is disabled by default (`ControlMaster no` and
-`ControlPath none`).
+`ControlPath none`). Enable it only for hosts you do not deploy to, such as
+the builder above. If `deploy` reuses a connection, it can confirm activation
+even when new logins fail, bypassing [magic rollback](deployment.md#rollback).
 
 ### Example: setup on shell entry
 
@@ -145,7 +150,9 @@ pre-commit run --all-files
 ```
 
 Formatting failures reject the commit; stage the formatted changes and commit
-again. A custom `core.hooksPath` is left under your control.
+again. A custom `core.hooksPath` is left under your control: shell entry
+then installs no hooks and does not write `.pre-commit-config.yaml`, which
+manual runs read.
 
 To include enabled hooks in flake checks, set `pre-commit.check.enable = true`.
 

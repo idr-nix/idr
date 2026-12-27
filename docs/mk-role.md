@@ -69,7 +69,18 @@ as `agePublicKey`. Update this entry when the machine's SSH host key rotates.
 
 After publishing the team change, run `nix flake update team` in the role
 repository. Re-enter its development shell with an identity that can decrypt the
-existing role secrets to update their recipients. Commit and push the changes.
+existing role secrets to update their recipients.
+
+If the machine's SSH host key changed, check that the new recipient replaced the
+old one. Updating recipients leaves the SOPS data key unchanged. Rotate it for
+each affected role file and stage the file again.
+
+```sh
+sops rotate --in-place nix/role/some-role/secrets.enc.json
+git add nix/role/some-role/secrets.enc.json
+```
+
+Commit and push the changes before replacing any exposed credentials.
 
 Then update the role repository input in the machine repository:
 

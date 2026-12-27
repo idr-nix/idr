@@ -149,7 +149,7 @@ Generate `facter.json` on the target machine, then copy it into the machine's
 directory. With Nix available on the target, run from the project directory:
 
 ```sh
-ssh root@192.0.2.10 'nix run nixpkgs#nixos-facter -- -o /tmp/facter.json'
+ssh root@192.0.2.10 'nix --extra-experimental-features "nix-command flakes" run nixpkgs#nixos-facter -- -o /tmp/facter.json'
 scp root@192.0.2.10:/tmp/facter.json nix/machine/some-machine/facter.json
 git add nix/machine/some-machine/facter.json
 ```
@@ -164,6 +164,12 @@ The default Disko layout in `config/disko.nix` uses two disks, each with boot
 partitions and a LUKS-encrypted LVM volume group. A ZFS pool mirrors one
 volume of each group, another one holds swap, and the rest of the groups is
 left unallocated for later volumes.
+
+Both EFI partitions use `nofail` so the machine can boot with either disk
+missing. On existing mirrors, add `"nofail"` to the `mountOptions` for
+`/boot-1` and `/boot-2` and deploy while both disks are present. GRUB
+updates every configured boot disk, so a missing disk can block deployment
+while it remains configured.
 
 Replace the example disk IDs and sizes for your hardware. Use stable
 `/dev/disk/by-id/` paths so disk selection does not depend on discovery order.

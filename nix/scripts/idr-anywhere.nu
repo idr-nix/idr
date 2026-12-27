@@ -14,13 +14,13 @@ def installation-options [arguments: list<string>] {
   mut index = 0
   while $index < ($arguments | length) {
     let option = $arguments | get $index
-    if $option in [--target-host --flake -f --store-paths -s --disko-mode] {
+    if $option in [--target-host --flake -f --store-paths -s --disko-mode --extra-files] {
       error make {msg: $"idr-anywhere resolves ($option) from the deploy node; it cannot be overridden."}
     }
     # Group native option values so a value beginning with '-' remains a value.
     let count = if $option in [--ssh-store-setting --chown --disk-encryption-keys --option --generate-hardware-config] {
       3
-    } else if $option in [--ssh-option -i -p --ssh-port --kexec --kexec-extra-flags --post-kexec-ssh-port --build-on --extra-files --phases --from] {
+    } else if $option in [--ssh-option -i -p --ssh-port --kexec --kexec-extra-flags --post-kexec-ssh-port --build-on --phases --from] {
       2
     } else {
       1

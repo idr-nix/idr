@@ -43,9 +43,15 @@
       else if value.recurseForDerivations or false
       then {children = map (attribute: path ++ [attribute]) (builtins.attrNames value);}
       else {};
+    # A package may throw on a system that it does not support.
+    evaluated =
+      builtins.addErrorContext "while evaluating package set attribute path '${name}'"
+      (builtins.tryEval (builtins.deepSeq result result));
   in
-    builtins.addErrorContext "while evaluating package set attribute path '${name}'"
-    (builtins.deepSeq result result);
+    # A failure of the whole package set must fail the index.
+    if path == [] || evaluated.success
+    then result
+    else {};
   results = map visit (builtins.fromJSON (builtins.readFile pathsFile));
 in
   builtins.toJSON {

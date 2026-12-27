@@ -7,6 +7,10 @@ export IDR_PROJECT_NAME={{ name | quote }}
 
 direnv_layout_dir() {
   local data_dir="${PRJ_DATA_DIR:-$PWD/.data}"
+  # Another project's shell may have exported its own default.
+  if [[ "$data_dir" == "${IDR_DEFAULT_DATA_DIR:-}" ]]; then
+    data_dir="$PWD/.data"
+  fi
   local host_id=""
   if [[ -f /etc/machine-id ]]; then
     read -r host_id </etc/machine-id || true
@@ -18,7 +22,9 @@ if [ -f .envrc.local ]; then
   # shellcheck disable=SC1091
   source ".envrc.local"
 else
-  use flake . || return $?
+  # By its path: nix-direnv names the cached shell after this argument, and
+  # projects can share the layout directory through PRJ_DATA_DIR.
+  use flake "$PWD" || return $?
   # nix-direnv restores temp variables after the shell hook.
   if [[ -n "${IDR_TMPDIR:-}" ]]; then
     export TMPDIR="$IDR_TMPDIR"

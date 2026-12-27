@@ -137,8 +137,8 @@ cached catalog.
 
 IDR provides [nixd](https://github.com/nix-community/nixd) in the development
 shell. Generate workspace settings for the NixOS machine you are editing.
-The settings evaluate that machine's options and packages from the live
-checkout using its lockfile. Temporary `--override-input`
+The settings evaluate that machine's options and packages from Git-tracked
+files in the live checkout using its lockfile. Temporary `--override-input`
 arguments apply to the shell and its search catalogs.
 
 ```sh
@@ -152,6 +152,11 @@ extension, merge the second command's output into the workspace settings.
 Start the editor with nixd on its PATH, for example from the IDR devshell.
 See [nixd's editor setup](https://github.com/nix-community/nixd/blob/main/nixd/docs/editor-setup.md)
 for Neovim, Emacs, and other editors.
+
+If your settings pass a plain directory path to `builtins.getFlake`, regenerate
+them and restart nixd. The old settings could copy ignored files into the
+world-readable Nix store. Rotate any exposed [machine keys](key-rotation.md)
+and other credentials, including secrets from `.env`.
 
 Configure search, generated HTML documentation, and nixd independently under
 `perSystem.idr`. All three are enabled by default.

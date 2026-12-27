@@ -131,7 +131,7 @@ top: {lib, ...}: {
 
         with subtest("generate the target hardware report through SSH and copy it into the project"):
             operator("direnv exec . bash -ec " + shlex.quote(
-                "ssh root@192.0.2.10 'nix run nixpkgs#nixos-facter -- -o /tmp/facter.json'\n"
+                "ssh root@192.0.2.10 'nix --extra-experimental-features \"nix-command flakes\" run nixpkgs#nixos-facter -- -o /tmp/facter.json'\n"
                 "scp root@192.0.2.10:/tmp/facter.json nix/machine/test-machine/facter.json\n"
                 "git add nix/machine/test-machine/facter.json\n"
                 "git ls-files --error-unmatch nix/machine/test-machine/facter.json\n"

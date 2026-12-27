@@ -65,7 +65,6 @@
           'mainProgram', value->>'$.meta.mainProgram',
           'homepage', value->'$.meta.homepage',
           'license', value->'$.meta.license',
-          'platforms', value->'$.meta.platforms',
           'position', value->>'$.meta.position',
           'outputs', value->'outputs',
           'broken', value->'$.meta.broken'
