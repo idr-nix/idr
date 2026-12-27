@@ -7,6 +7,7 @@ top: {
   systemdPackage,
   ...
 }: let
+  common = import ./options.nix {inherit lib;};
   inherit (lib) mkOption types;
   cfg = config.idr.ceph-rgw;
   inherit (systemdPackage.stdenv.hostPlatform) system;
@@ -20,7 +21,8 @@ top: {
     '');
   # The service manager names the unit after the service's full name.
   unit = baseNameOf (dirOf config.configData."rgw".path);
-  runtime = "idr-ceph-rgw-${unit}";
+  # Never a client's directory `idr-ceph-<service>-<client>`.
+  runtime = "idr-radosgw-${unit}";
   # The realm and zone that the gateway serves, when its section names them.
   section = client.settings.${client.entity} or {};
   site =
@@ -65,8 +67,10 @@ in {
     configData."rgw".text = "${client.entity}\n";
 
     idr.ceph-rgw.port = let
-      frontends = client.settings.${client.entity}.rgw_frontends or client.settings.client.rgw_frontends or "beast";
-      words = lib.filter lib.isString (builtins.split " +" frontends);
+      # Ceph takes an option from the first of these sections that sets it.
+      frontends = lib.findFirst (value: value != null) "beast" (map (section: client.settings.${section}.rgw_frontends or null) [client.entity "client" "global"]);
+      # Quotes around the value are ceph.conf's own.
+      words = lib.filter lib.isString (builtins.split "[ ,\"']+" (common.render frontends));
       # The ports of `<prefix>port=` and of `<prefix>endpoint=`, whose port
       # is the given one unless it names one.
       portsOf = prefix: implied:

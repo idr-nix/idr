@@ -110,7 +110,7 @@ in {
             });
             default = {};
             example = lib.literalExpression ''{"rbd/vm1" = {};}'';
-            description = "RBD images that the kernel maps for the service, as `<pool>/<image>` or `<pool>/<namespace>/<image>`, with `@<snapshot>` after it for a snapshot, which is mapped for reading only.";
+            description = "RBD images that the kernel maps for the service, as `<pool>/<image>` or `<pool>/<namespace>/<image>`, with `@<snapshot>` after it for a snapshot, which is mapped for reading only. On one machine an image or a snapshot is mapped by one service, and a second one is refused.";
           };
         };
         mounts = mkOption {

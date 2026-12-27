@@ -820,8 +820,9 @@ in {
       description = ''
         Options of the clients' ceph.conf whose values are secrets, by
         section and option, in the section `client` or a client's `entity`
-        section, as `client.rgw.a`: no daemon of the cluster reads a secret
-        option. Ceph does not tell whether an option takes a file or a
+        section, as `client.rgw.a`. The daemons of the cluster take none:
+        a manager module's password has no place here, and `cluster.config`
+        would put it into the Nix store. Ceph does not tell whether an option takes a file or a
         value, so `secretFile` gives the path of the secret's file and
         `secret` the value itself, each with the secret's source. The
         machine of each client whose sections hold an option provides its
@@ -843,7 +844,9 @@ in {
       description = ''
         ceph.conf, by its sections and options. `global.fsid` is required. A
         daemon reads it when it starts: a change restarts the daemons that it
-        concerns, one at a time in the cluster. Options that daemons take at
+        concerns, one at a time in the cluster. A section `osd.<n>` of an
+        OSD that the cluster numbers itself applies at that OSD's next
+        restart. Options that daemons take at
         runtime belong in `cluster.config`. idr sets the monitors' addresses,
         the daemons' addresses, directories and keyrings.
       '';
@@ -1139,7 +1142,13 @@ in {
         description = ''
           The monitors' central configuration, as `ceph config set <section>
           <option> <value>`, applied to running daemons. The cluster has
-          exactly these options: others are unset.
+          exactly these options: others are unset, except the capacity that
+          an OSD measures for itself (`osd_mclock_max_capacity_iops_hdd` or
+          `_ssd` in `osd.<n>`) while the cluster has the OSD and no wider
+          section that applies to it, such as `osd` or `osd/class:ssd`,
+          declares the option. A section for a location, such as
+          `osd/host:a`, counts as applying to every OSD. The values are in
+          the Nix store: keep secrets out of them.
         '';
       };
 
@@ -1326,7 +1335,7 @@ in {
                   };
                 });
                 default = null;
-                description = "The filesystem's snapshot mirroring, through the manager module `mirroring`, which it enables. A filesystem whose mirroring leaves the configuration keeps it as it is.";
+                description = "The filesystem's snapshot mirroring, through the manager module `mirroring`, which it enables. A filesystem whose mirroring leaves the configuration keeps its peers and directories. Once no filesystem declares mirroring, the module is disabled.";
               };
               snap_schedules = mkOption {
                 type = types.attrsOf (types.submodule {
@@ -1529,7 +1538,7 @@ in {
                   };
                 });
                 default = null;
-                description = "The pool's RBD mirroring. A pool whose mirroring leaves the configuration keeps it as it is.";
+                description = "The pool's RBD mirroring. A pool whose mirroring leaves the configuration keeps its mode, its peers and the mirroring of its images, but its mirror snapshot schedules are removed, so the other cluster gets no new snapshots.";
               };
             };
           });
@@ -1842,13 +1851,16 @@ in {
           cluster = {
             inherit meshId fsid;
             inherit (cfg) mons package;
-            settings =
-              # A RADOS gateway serves HTTP at its mesh name, unless its
-              # section says where.
+            settings = let
+              # Ceph reads the white space in an option's name as an underscore.
+              declared = lib.mapAttrs (_: lib.mapAttrs' (name: lib.nameValuePair (lib.concatStringsSep "_" (lib.filter (part: part != "") (lib.splitString " " name))))) (lib.filterAttrs (section: _: lib.elem section ["global" "client" cfg.clients.${name}.entity]) cfg.settings);
+            in
+              # A RADOS gateway serves HTTP at its mesh name, unless a section
+              # that it reads says where.
               lib.recursiveUpdate
               (lib.optionalAttrs (lib.hasPrefix "client.rgw." cfg.clients.${name}.entity) {
                 ${cfg.clients.${name}.entity} =
-                  {rgw_frontends = "beast endpoint=[::]:80";}
+                  lib.optionalAttrs (lib.all (section: (declared.${section}.rgw_frontends or null) == null) ["client" "global"]) {rgw_frontends = "beast endpoint=[::]:80";}
                   # A gateway serves the declared zone of the declared realm.
                   // lib.optionalAttrs (cfg.cluster.rgw.realm != null) {
                     rgw_realm = cfg.cluster.rgw.realm;
@@ -1856,7 +1868,7 @@ in {
                     rgw_zone = cfg.cluster.rgw.zone.name;
                   };
               })
-              (lib.filterAttrs (section: _: lib.elem section ["global" "client" cfg.clients.${name}.entity]) cfg.settings);
+              declared;
             secretSettings = lib.filterAttrs (section: _: lib.elem section ["client" cfg.clients.${name}.entity]) cfg.secretSettings;
           };
           client = cfg.clients.${name};

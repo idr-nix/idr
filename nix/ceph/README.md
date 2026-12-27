@@ -401,7 +401,7 @@ created by hand outside it.
 | Resource left out | What happens in the cluster |
 |---|---|
 | A cephx entity in `cluster.auth` or a client in `clients` | Ceph removes the entity, its key and its capabilities. |
-| An option in `cluster.config` | Ceph unsets it. |
+| An option in `cluster.config` | Ceph unsets it. The capacity that an OSD measures for itself (`osd_mclock_max_capacity_iops_hdd` or `_ssd` in `osd.<n>`) stays while the cluster has the OSD, unless a wider section that applies to the OSD, such as `osd` or `osd/class:ssd`, declares the option. A section for a location, such as `osd/host:a`, counts as applying to every OSD: to set the capacity on one host alone, declare it in the `osd.<n>` sections of its OSDs. So does a value that was declared for a single OSD: remove it with `ceph config rm osd.<n> <option>`. |
 | A manager module | Ceph disables it unless it is always on. |
 | A dashboard user | The dashboard removes omitted users only while at least one user is declared. |
 | A monitor in `mons` | It leaves the monitor map when the remaining monitors can keep quorum. See [Monitors](#monitors). |
@@ -420,7 +420,9 @@ created by hand outside it.
 | A gateway bucket | The gateway keeps the bucket, its objects and its policy. |
 | A peer in a pool's or filesystem's `mirroring.peers` | Ceph removes the peer from that pool or filesystem. |
 | A directory in a filesystem's `mirroring.directories` | Ceph stops copying its snapshots. Both clusters keep the directory and its snapshots. |
-| The `mirroring` block of a pool or filesystem, or an image's `mirroring` | Mirroring stays as it is. |
+| An image's `mirroring` | The image keeps mirroring. |
+| The `mirroring` block of a pool | The pool keeps its mode and peers, and its images keep mirroring. Its mirror snapshot schedules are removed, so the other cluster gets no new snapshots: keep the block while the pool mirrors. |
+| The `mirroring` block of a filesystem | The filesystem keeps its peers and directories. Once no filesystem declares `mirroring`, Ceph disables the `mirroring` manager module. |
 | An RBD snapshot | The cluster keeps it. |
 | A pool, RBD image, RBD namespace or OSD | The cluster keeps the pool, image, namespace or OSD slot. Omitting a pool or image leaves access through existing client capabilities intact. |
 
@@ -539,6 +541,10 @@ With the daemon stopped, run `idr-ceph ceph ceph osd purge 3 --yes-i-really-mean
 
 To replace a failed disk, keep the OSD number, UUID and cephx key. Point
 `device` at the blank replacement, updating the path if its disk ID changed.
+Before the new disk's OSD starts, remove the capacity that the OSD measured
+on the old one, unless `cluster.config` declares it for this OSD:
+`idr-ceph ceph ceph config rm osd.3 osd_mclock_max_capacity_iops_ssd`, or
+`_hdd` for a rotational disk. The OSD then measures the new disk at its start.
 If you marked the slot as destroyed with `ceph osd destroy`, the OSD
 declared with that number reuses it.
 Any separate `db` and `wal` devices must also be blank when the main device
@@ -703,7 +709,10 @@ boot.zfs.package = pkgs.zfs_2_4;
 
 In the app role's `system.services.app`, use `<pool>/<image>` or
 `<pool>/<namespace>/<image>` as the image name in `rbd.maps`.
-Set the map's `options` for kernel RBD options.
+Set the map's `options` for kernel RBD options. On one machine, an image
+or a snapshot is mapped by one service: a second one's start is refused.
+An image and its snapshot count separately. For data that services share,
+use a CephFS mount.
 Add `mount` to mount a filesystem on the image, with its own mount options.
 Use `<pool>/<image>@<snapshot>` to map a snapshot as a read-only device.
 To read its filesystem, mount a [clone](#declared-cluster-state) of it.
@@ -868,7 +877,9 @@ kernel until the host reboots.
 
 Declare a client for the gateway with an entity named `client.rgw.<id>`.
 The gateway listens on port 80 by default. For another port or other frontend
-options, set Ceph's `rgw_frontends` in `settings."client.rgw.<id>"`. The
+options, set Ceph's `rgw_frontends` in `settings."client.rgw.<id>"`, or
+once for all gateways in `settings.client` or `settings.global`. The
+gateway's own section wins, then `client`. The
 read-only `config.idr.ceph-rgw.port` gives the port to use. The gateway
 restarts when the `global`, `client` or gateway entity section changes.
 Declare S3 users under `cluster.rgw.users`. For a tenant's user, use
@@ -1225,9 +1236,15 @@ in {
 idr.roles."nfs-<id>".enable = true;
 ```
 
+Give a sensitive parameter in `idr.ceph-nfs.settings` a single-line
+[secret](../secrets/README.md). For example, in the `FSAL` block of an
+RGW export, keep `Access_Key_Id` in Nix and set
+`Secret_Access_Key = {sopsFile = ../storage/example-s3.enc.json; key = "secret";};`.
+
 The server waits until its client can list the named CephFS filesystems.
-It restarts when `idr.ceph-nfs.settings` changes or when its `global`,
-`client` or entity section in `idr.ceph.settings` changes.
+Changes to `idr.ceph-nfs.settings`, including its secrets, restart the
+server. So do changes to its `global`, `client` or entity section in
+`idr.ceph.settings`.
 In this example the peer mounts `d4d4d4d4d4d4.mesh:/shared` over NFSv4.
 To serve other hosts,
 [publish the port](../network/README.md#publish-ports).

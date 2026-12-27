@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- A client service's RBD images and CephFS mounts, which root makes for it
@@ -10,17 +11,19 @@ module IDR.Ceph.Node.Attach
 where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (finally)
+import Control.Exception (bracket, finally)
 import Control.Monad (filterM, forM_, unless, void, when)
 import Data.Aeson (FromJSON (..), eitherDecodeStrict', object, withObject, (.!=), (.:), (.:?), (.=))
 import Data.Aeson.Types (Parser, parseEither)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
 import Data.List (find, isSuffixOf)
-import Data.Maybe (isJust)
+import Data.Map.Strict qualified as M
+import Data.Maybe (isJust, isNothing, listToMaybe)
 import Data.String (fromString)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import IDR.Ceph.Command (output)
 import IDR.Ceph.Mesh (instanceName)
@@ -34,9 +37,10 @@ import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileE
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, takeFileName, (</>))
-import System.IO (IOMode (..), withBinaryFile)
+import System.IO (IOMode (..), SeekMode (AbsoluteSeek), withBinaryFile)
 import System.IO.Error (catchIOError)
 import System.Posix.Files (createSymbolicLink)
+import System.Posix.IO (LockRequest (WriteLock), OpenFileFlags (cloexec, creat), OpenMode (ReadWrite), closeFd, defaultFileFlags, openFd, waitToSetLock)
 import System.Posix.Process (getProcessID)
 import System.Posix.Signals (sigKILL, signalProcess)
 import System.Process (CreateProcess (..), StdStream (..), createProcess, getProcessExitCode, proc)
@@ -201,6 +205,54 @@ mapped' attached mapped = do
       found <- readOptionalFile (sysfs device "cluster_fsid")
       pure (fmap (T.strip . T.pack . BC.unpack) found == Just (fsid attached))
 
+-- The unit that attaches the image's device for another service of the
+-- machine: it is not stopped, and its link for the image names the device.
+holder :: Attached -> Mapped -> Device' -> IO (Maybe String)
+holder attached mapped device = do
+  shown <- output "systemctl" ["show", "--property=Id,ActiveState,RuntimeDirectory", "*-ceph-*-attach.service"]
+  let units = [M.fromList (map (T.breakOn "=") (T.lines unit)) | unit <- T.splitOn "\n\n" (TE.decodeUtf8Lenient shown)]
+      others =
+        [ (T.unpack (T.drop 1 name), directory)
+        | unit <- units,
+          Just [name, state, runtime] <- [mapM (`M.lookup` unit) ["Id", "ActiveState", "RuntimeDirectory"]],
+          state `notElem` ["=inactive", "=failed"],
+          let directory = "/run" </> T.unpack (T.drop 1 runtime),
+          directory /= hostRuntime attached
+        ]
+  listToMaybe . map fst <$> filterM (holds . snd) others
+  where
+    -- As the other service saved it: the link of a per-instance image has the
+    -- declared name, not the image's. What cannot be read does not say which
+    -- images it has: any link to the device then counts. A service that is
+    -- still writing the file has no links.
+    holds directory =
+      trySync (readAttached (directory </> "attach.json")) >>= \case
+        Right theirs -> or <$> mapM (names . link) (filter ((== spec mapped) . spec) (maps theirs))
+        Left _ -> names (directory </> "rbd")
+    -- Whether a path, or one below it, is a link to the device.
+    names path' =
+      pointed path' >>= \case
+        Just target -> pure (target == devicePath device)
+        Nothing -> do
+          below <- listDirectory path' `catchIOError` const (pure [])
+          or <$> mapM (names . (path' </>)) below
+
+pointed :: FilePath -> IO (Maybe FilePath)
+pointed path' = (Just <$> getSymbolicLinkTarget path') `catchIOError` const (pure Nothing)
+
+-- One service at a time looks for an image's device, maps or unmaps it, and
+-- sets or removes its link: those that start together then find each other's.
+alone :: Attached -> Mapped -> IO a -> IO a
+alone attached mapped action = do
+  createDirectoryIfMissing True locks
+  bracket (openFd (locks </> name) ReadWrite defaultFileFlags {creat = Just 0o600, cloexec = True}) closeFd $ \fd ->
+    waitToSetLock fd (WriteLock, AbsoluteSeek, 0, 0) >> action
+  where
+    locks = "/run/idr-rbd-locks"
+    -- As long as a file's name can be: images that then share a lock only
+    -- wait for each other.
+    name = take 255 (T.unpack (fsid attached) ++ [if c == '/' then ':' else c | c <- ':' : spec mapped])
+
 sysfs :: Device' -> FilePath -> FilePath
 sysfs device field = "/sys/bus/rbd/devices" </> T.unpack (deviceId device) </> field
 
@@ -247,9 +299,12 @@ attach settings = do
   removeFile (marker attached) `catchIOError` const (pure ())
   unless (null (maps attached)) $ void (readProcessBytes CloseStderr "modprobe" ["rbd"])
   unless (null (mounts attached)) $ void (readProcessBytes CloseStderr "modprobe" ["ceph"])
-  forM_ (maps attached) $ \mapped -> do
+  forM_ (maps attached) $ \mapped -> alone attached mapped $ do
     binding <- traverse (reserve began attached mapped) (provision mapped)
     existing <- mapped' attached mapped
+    other <- maybe (pure Nothing) (holder attached mapped) existing
+    forM_ other $ \unit ->
+      fail (spec mapped ++ " is already mapped on this machine by the unit " ++ unit ++ ". One service per machine maps an image or a snapshot: use CephFS for data that services share")
     mapping <- case existing of
       Just _ | isJust binding -> fail (spec mapped ++ " is already mapped on this machine")
       Just device -> pure device
@@ -378,27 +433,28 @@ detach settings = do
   forM_ (mounts attached) $ \mount -> do
     present <- mounted (path mount)
     when (fmap fst present == Just "ceph") $ void (unmount (path mount))
-  forM_ (maps attached) $ \mapped -> do
-    -- A refused local collision must not unmap the other user's device.
-    found <- fmap devicePath <$> mapped' attached mapped
-    existing <- case provision mapped of
-      Nothing -> pure found
-      Just _ -> do
-        owned <- (Just <$> getSymbolicLinkTarget (link mapped)) `catchIOError` const (pure Nothing)
-        pure (if found == owned then found else Nothing)
+  forM_ (maps attached) $ \mapped -> alone attached mapped $ do
+    -- A refused local collision must not unmap the other user's device, nor
+    -- unmount its filesystem.
+    device' <- mapped' attached mapped
+    let found = devicePath <$> device'
+    owned <- pointed (link mapped)
+    free <- isNothing <$> maybe (pure Nothing) (holder attached mapped) device'
+    let existing = if found == owned || (free && isNothing (provision mapped)) then found else Nothing
     clean <- case filesystem mapped of
       Nothing -> pure True
       Just formatted -> do
         present <- mounted (at formatted)
         -- Only the image's own filesystem.
         if maybe False (\(_, source) -> Just source == fmap T.pack existing) present then unmount (at formatted) else pure True
-    forM_ existing $ \device -> do
+    forM_ (if free then existing else Nothing) $ \device -> do
       -- An image whose filesystem could not write is cut off at once: its
       -- writes fail, and nothing on the machine waits for them.
       done <- if clean then within start 30 "rbd" (local ++ ["device", "unmap", device]) else pure False
       unless done $ void (within start 10 "rbd" (local ++ ["device", "unmap", "--options", "force", device]))
-    linked <- doesFileExist (link mapped)
-    when linked (removeFile (link mapped) `catchIOError` const (pure ()))
+    -- Also a link whose device is gone, which would still name this service
+    -- as the owner of the next image on that device.
+    removeFile (link mapped) `catchIOError` const (pure ())
   where
     -- Whether it went with all written.
     unmountSince start target = do

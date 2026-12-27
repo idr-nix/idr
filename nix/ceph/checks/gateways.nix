@@ -145,6 +145,7 @@ top: {lib, ...}: {
                       Name = "CEPH";
                       Filesystem = "shared";
                       User_Id = "nfs-a";
+                      Secret_Access_Key = lib.mkIf (config.specialisation == {}) (common.key "nfs-a");
                     };
                   }
                 ];
@@ -188,6 +189,9 @@ top: {lib, ...}: {
               gamma.succeed("/run/current-system/bin/switch-to-configuration test", timeout=60)
               gamma.succeed("systemctl is-active s3.service", "jq -e '.ready == false' /run/idr-mesh-readiness/s3/status.json")
               assert gamma.succeed("systemctl show s3 -P InvocationID") == before
+          # Any of them may apply the declaration, with the users' keys.
+          for machine in [alpha, beta, gamma]:
+              machine.succeed("systemd-run --unit=commands --setenv=PATH=$PATH sh -c 'while sleep 0.2; do grep -ahF radosgw-admin /proc/[0-9]*/cmdline; done > /run/commands'")
           form_cluster((gamma, "files"), (alpha, "shopper"))
           alpha.wait_until_succeeds(admin + "fs ls --format json | jq -e '.[0].name == \"shared\"'", timeout=120)
           started(gamma, "s3", 120)
@@ -209,7 +213,9 @@ top: {lib, ...}: {
               alpha.succeed("s3 /orders/first -T /etc/hostname")
               alpha.succeed("s3 /orders/first | grep alpha")
               # No key reached a command's arguments.
-              alpha.fail("journalctl --no-pager | grep -F \"$(cat /run/secrets/s3-secret)\"")
+              commands = "".join(machine.succeed("systemctl stop commands", "cat /run/commands") for machine in [alpha, beta, gamma])
+              assert "metadata\0put\0user:reports" in commands
+              assert alpha.succeed("cat /run/secrets/s3-secret").strip() not in commands
 
           with subtest("a user of a tenant has its keys and quotas"):
               alpha.wait_until_succeeds(gateway + "user info --uid 'acme$bob' | jq -e '(.tenant == \"acme\" or .user_id == \"acme$bob\") and (.keys | length == 1) and .user_quota.enabled and .user_quota.max_objects == 5 and .bucket_quota.enabled and .bucket_quota.max_size == 16777216'", timeout=180)
@@ -219,7 +225,8 @@ top: {lib, ...}: {
           with subtest("the NFS server exports the filesystem"):
               address = alpha.succeed('nsenter --target "$(systemctl show shopper.service --property=MainPID --value)" --mount --net -- getent ahostsv6 ${nfs}.mesh | head -n 1 | cut -d" " -f1').strip()
               alpha.succeed("mkdir -p /mnt/nfs")
-              alpha.wait_until_succeeds(inside + f"mount -t nfs4 -o vers=4.2,proto=tcp6 '[{address}]:/shared' /mnt/nfs", timeout=180)
+              mount = inside + f"mount -t nfs4 -o vers=4.2,proto=tcp6 '[{address}]:/shared' /mnt/nfs"
+              alpha.wait_until_succeeds(mount, timeout=180)
               pid = gamma.succeed("systemctl show -P MainPID files").strip()
               assert all(55000 <= int(i) <= 59999 for i in gamma.succeed(f"stat -c '%u %g' /proc/{pid}").split())
               assert gamma.succeed("systemctl show -P CapabilityBoundingSet files").strip() == "cap_sys_resource"
@@ -229,7 +236,7 @@ top: {lib, ...}: {
                   "mountpoint /var/lib/idr-ceph-nfs-files",
                   "grep -Fx original /var/lib/idr-ceph-nfs-files/kept",
                   "test $(stat -c %a /var/lib/idr-ceph-nfs-files) = 700",
-                  "test $(stat -c %a /run/idr-ceph-nfs-files) = 700",
+                  "test $(stat -c %a /run/idr-ganesha-files) = 700",
                   "test $(stat -c %U:%G /var/lib/idr-ceph-nfs-files/kept) = ganesha:exports",
               )
               alpha.succeed("echo exported > /mnt/nfs/file && sync && grep exported /mnt/nfs/file")
@@ -259,6 +266,16 @@ top: {lib, ...}: {
               alpha.wait_until_succeeds("(S3_PORT=8081 s3 /orders/first >&2 && exit 1) || test $? -eq 22", timeout=120)
               alpha.succeed(gateway + "bucket stats --bucket orders | jq -e '.owner == \"reports\"'")
               alpha.succeed(gateway + "object stat --bucket orders --object first")
+
+          with subtest("the NFS server now reads an export key from its private configuration"):
+              conf = "/run/idr-ganesha-files/ganesha.conf"
+              gamma.succeed(
+                  f"test $(stat -c %a {conf}) = 600",
+                  f"sed -n 's/^.*key = //p' /run/idr-secrets/svc-files--ceph-nfs-a | grep -Fqf - {conf}",
+                  f"grep -Fzxq {conf} /proc/$(systemctl show -P MainPID files)/cmdline",
+              )
+              alpha.wait_until_succeeds(mount, timeout=120)
+              alpha.succeed("grep exported /mnt/nfs/file", "umount /mnt/nfs")
 
           with subtest("a quota's bounds are taken away"):
               alpha.wait_until_succeeds(gateway + "user info --uid 'acme$bob' | jq -e '.user_quota.enabled and .user_quota.max_objects == -1 and .bucket_quota.enabled and .bucket_quota.max_size == -1'", timeout=180)

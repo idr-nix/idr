@@ -53,9 +53,10 @@ import Data.Aeson.Key qualified as K
 import Data.Aeson.KeyMap (KeyMap)
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString.Lazy qualified as BL
+import Data.Char (isDigit)
 import Data.Foldable (toList)
 import Data.Kind (Type)
-import Data.List (sort)
+import Data.List (partition, sort)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as M
 import Data.Maybe (isJust, listToMaybe)
@@ -306,9 +307,23 @@ plan part declared secrets observed = case part of
       _ -> section
     wanted = M.fromList [((masked section, option), v) | (section, set) <- M.toList (config declared), (option, v) <- M.toList set]
     normal = M.fromList [((masked section, option), v) | ((section, option), v) <- M.toList (normalOptions observed)]
+    -- A measured capacity stays with its OSD, until the cluster has a declared
+    -- one for that OSD among others, which the measured one would override. It
+    -- goes with the OSD: another disk's may get the number.
+    stays (section, option) = case measuredOn section option of
+      Just slot -> M.member slot (slots observed) && not (any (covers slot . fst) (filter ((== option) . snd) (M.keys (M.intersection wanted (options observed)))))
+      Nothing -> False
+    covers slot section =
+      let (masks, whose) = partition (T.any (== ':')) (T.splitOn "/" (nameText section))
+          -- Where an OSD is, as for `host:a`, is not observed and counts as
+          -- within: the log tells that a measurement goes, and would not tell
+          -- that one overrides the declaration.
+          within mask = maybe True (\class' -> M.lookup slot (slotClasses observed) == Just class') (T.stripPrefix "class:" mask)
+       in all (`elem` ["global", "osd", "osd." <> nameText slot]) whose && all within masks
     optionSteps =
       [ step
       | at@(section, option) <- both wanted (options observed),
+        M.member at wanted || not (stays at),
         step <- removable (Option section option) (M.member at wanted) (M.member at (options observed)) (maybe False id (sameSetting <$> M.lookup at wanted <*> M.lookup at (options observed)) || (M.member at normal && M.lookup at normal == M.lookup at (options observed)))
       ]
     switchable = filter (`notElem` alwaysOn observed) (enabled observed)
@@ -783,6 +798,17 @@ poolsMismatch fs mounted =
 -- Whether the declaration itself has the filesystem down.
 wantsDown :: Filesystem -> Bool
 wantsDown fs = or [nameText name == "down" && value `elem` ["true", "1"] | (name, value) <- M.toList (fsProperties fs)]
+
+-- The OSD of an option that is the capacity which that OSD measures of its disk
+-- when it starts without one, and stores under its own section for its later
+-- starts.
+measuredOn :: Name -> Name -> Maybe Name
+measuredOn section option
+  | nameText option `elem` ["osd_mclock_max_capacity_iops_hdd", "osd_mclock_max_capacity_iops_ssd"],
+    Just number <- T.stripPrefix "osd." (nameText section),
+    T.all isDigit number =
+      parseName number
+  | otherwise = Nothing
 
 -- The same value of an option: Ceph tells a size in bytes, however it was
 -- set.

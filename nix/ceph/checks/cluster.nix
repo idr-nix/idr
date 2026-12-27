@@ -101,6 +101,14 @@ top: {lib, ...}: {
               process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
               systemd.service.serviceConfig.DynamicUser = true;
             };
+            # Another service that maps a snapshot which `store` has.
+            system.services.rival = lib.mkIf (config.specialisation ? reduced) {
+              imports = [config.system.services.ceph.idr.ceph.clients.app.module common.manual];
+              idr.mesh.id = "a1a1a1a1a1a1";
+              idr.ceph-client.app.rbd.maps."rbd/raw@base" = {};
+              process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
+              systemd.service.serviceConfig.DynamicUser = true;
+            };
             environment.systemPackages = lib.optionals (config.system.services ? store) [
               # The service's access to the cluster, in its network.
               (pkgs.writeShellScriptBin "as-store" ''
@@ -157,6 +165,14 @@ top: {lib, ...}: {
               gamma.succeed("systemctl restart idr-mesh-netns@store.service")
               started(gamma, "store", 120)
               gamma.wait_until_succeeds("grep image /mnt/disk/file && grep filesystem /mnt/shared/file", timeout=60)
+
+          with subtest("a second service cannot take the first one's device"):
+              gamma.succeed(
+                  "systemctl start --no-block rival.service; "
+                  "until journalctl -u rival-ceph-app-attach -o cat | grep -F 'rbd/raw@base is already mapped on this machine by the unit store-ceph-app-attach.service.'; do sleep 1; done; "
+                  "systemctl stop idr-mesh-netns@rival.service; dd if=/run/idr-ceph-store-app-host/rbd/rbd/raw@base of=/dev/null bs=512 count=1 iflag=direct",
+                  timeout=60,
+              )
 
           with subtest("identical replicas create separate exclusive images"):
               identity = "/var/lib/idr-mesh-names/replica.json"

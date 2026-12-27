@@ -69,7 +69,41 @@
     .services
     .app;
   consumer = appWith {};
+  rgwExport = key:
+    appWith {
+      imports = [top.self.modules.service.ceph-nfs];
+      idr.ceph-nfs = {
+        user = "ganesha";
+        group = "exports";
+        client = "app";
+        settings.EXPORT.FSAL = {
+          Name = "RGW";
+          Access_Key_Id = "AKIAEXAMPLE";
+          secret_access_key = key;
+        };
+      };
+    };
   perInstance = {idr.ceph-client.app.rbd.maps."rbd/tenant/disk".perInstanceSize = "1G";};
+  gateway = settings: let
+    storage = common.cluster {
+      idr.ceph = {
+        inherit settings;
+        clients.rgw = {
+          entity = "client.rgw.a";
+          meshId = "b2b2b2b2b2b2";
+          psk = common.key "client-psk";
+          key = common.key "rgw-a";
+        };
+      };
+    };
+  in
+    machine {
+      rgw = {
+        imports = [top.self.modules.service.mesh top.self.modules.service.ceph-rgw (machine {ceph = common.service storage common.daemons.alpha;}).system.services.ceph.idr.ceph.clients.rgw.module];
+        idr.mesh.id = "b2b2b2b2b2b2";
+        idr.ceph-rgw.client = "rgw";
+      };
+    };
 in
   assert consumer.idr.mountProviders."/mnt/disk".unit == "ceph-app-attach";
   # ceph.conf has the declared sections, without options that are null, and
@@ -205,6 +239,31 @@ in
   assert lib.attrNames consumer.idr.mesh.peers == [common.meshId];
   assert consumer.idr.mesh.peers.${common.meshId}.dependency;
   assert !(appWith {idr.mesh.peers.${common.meshId}.dependency = false;}).idr.mesh.peers.${common.meshId}.dependency;
+  assert !(builtins.tryEval (rgwExport "literal").configData."ganesha.conf".text).success;
+  assert let
+    server = rgwExport (common.key "s3-secret");
+    key = server.idr.ceph-nfs.settings.EXPORT.FSAL.secret_access_key;
+  in
+    lib.elem key server.idr.secrets-used
+    && lib.elem key.restartTarget server.idr.secrets-restarts
+    && lib.hasInfix "AKIAEXAMPLE" server.configData."ganesha.conf".text;
+  # A gateway serves HTTP on port 80 unless a section that it reads has other
+  # frontends, and shares no runtime directory with a client of its name.
+  assert let
+    default = gateway {};
+    directory = unit: default.systemd.services.${unit}.serviceConfig.RuntimeDirectory;
+  in
+    default.system.services.rgw.idr.ceph-rgw.port == 80 && directory "rgw" != directory "rgw-ceph-rgw";
+  assert lib.all (settings: let
+    served = (gateway settings).system.services.rgw;
+  in
+    served.idr.ceph-rgw.port == 443 && !(lib.hasInfix "endpoint=[::]:80" served.configData."ceph-rgw.conf".text)) [
+    {
+      client."rgw frontends" = ["beast ssl_endpoint=[::]:443" "beast ssl_port=8443"];
+      global.rgw_frontends = "beast port=8080";
+    }
+    {global.rgw_frontends = "\"beast ssl_endpoint=[::]:443\"";}
+  ];
   assert consumer.idr.mesh.instanceName == null;
   assert (appWith perInstance).idr.mesh.instanceName.generate;
   assert let

@@ -110,7 +110,7 @@
       nativeBuildInputs = [pkgs.makeWrapper];
       meta.mainProgram = "idr-ceph-node";
     } ''
-      makeWrapper ${lib.getExe' (pkgs.callPackage ./programs {}) "idr-ceph-node"} $out/bin/idr-ceph-node --prefix PATH : ${lib.makeBinPath [tools pkgs.util-linux pkgs.coreutils pkgs.kmod pkgs.e2fsprogs pkgs.xfsprogs pkgs.acl pkgs.attr]}
+      makeWrapper ${lib.getExe' (pkgs.callPackage ./programs {}) "idr-ceph-node"} $out/bin/idr-ceph-node --prefix PATH : ${lib.makeBinPath [tools systemdPackage pkgs.util-linux pkgs.coreutils pkgs.kmod pkgs.e2fsprogs pkgs.xfsprogs pkgs.acl pkgs.attr]}
     '');
   # Each setting with a secret value: in ceph.conf, the path of its secret's
   # file, or a placeholder for the value itself.

@@ -7,6 +7,17 @@ top: {lib, ...}: {
     ceph-nfs = lib.modules.importApply ./nfs.nix top;
   };
 
+  # A client's runtime directories are named `idr-ceph-<service>-<client>`,
+  # and the owner of a mapped image is found by them.
+  flake.modules.nixos.ceph = {config, ...}: {
+    assertions = [
+      {
+        assertion = lib.allUnique (top.idr-lib.concatMapServices (unit: service: lib.concatMap (name: ["${unit}-${name}" "${unit}-${name}-host"]) (lib.attrNames (service.idr.ceph-client or {}))) config.system.services);
+        message = "Two Ceph clients of the machine's services would share a runtime directory, as those of the service `a-b` with the client `c` and of `a` with `b-c`: rename one.";
+      }
+    ];
+  };
+
   perSystem = {
     pkgs,
     system,
