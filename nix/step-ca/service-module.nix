@@ -193,7 +193,9 @@ in {
         leaf. The module sets `root`, `crt`, `key` and `address`, and keeps
         the database in Badger in the state directory unless `db` names
         another; Badger serves one instance alone. Provisioners merge by
-        name. A change applies by a reload, one of `db` by a restart.
+        name. A change applies by a reload. One of `db` or `metricsAddress`,
+        or one that opens, closes or moves the plain listener at
+        `insecureAddress`, applies by a restart.
       '';
     };
   };
@@ -241,9 +243,24 @@ in {
       ++ lib.optionals (cfg.password != null) ["--password-file" (toString cfg.password.path)];
 
     # Reload only replaces listeners that were already running.
+    # insecureAddress has one only while there is a CRL or SCEP to serve.
     systemd.service.restartTriggers = [
       (builtins.toJSON (marked cfg.settings.db))
       (builtins.toJSON (marked (cfg.settings.metricsAddress or null)))
+      (builtins.toJSON (let
+        address = marked (cfg.settings.insecureAddress or null);
+        crl = cfg.settings.crl.enabled or false;
+        scep = lib.any (provisioner: lib.toLower (provisioner.type or "") == "scep") (lib.defaultTo [] (cfg.settings.authority.provisioners or null));
+      in
+        if lib.elem address [null ""]
+        then null
+        # The database then tells whether there is a SCEP provisioner. One that
+        # is no longer declared may be gone from it since the start.
+        else if cfg.settings.authority.enableAdmin or false
+        then [address crl (scep && !crl)]
+        else if crl || scep
+        then address
+        else null))
     ];
     systemd.service.serviceConfig = {
       User = instance;

@@ -30,12 +30,24 @@ top: {
   forge = lib.getExe cfg.package;
   opt = type: default: description: mkOption {inherit type default description;};
   names = opt (types.listOf types.str) [];
-  proxyOf = name:
+  grantOf = name:
     if name == null
     then null
-    else config.idr.envoy.gateways.${name}.egress.forwardProxy.url or null;
-  proxy = proxyOf cfg.egress.gateway;
-  webhookProxy = proxyOf cfg.egress.webhookGateway;
+    else config.idr.envoy.gateways.${name}.egress.forwardProxy or null;
+  grant = grantOf cfg.egress.gateway;
+  webhookGrant = grantOf cfg.egress.webhookGateway;
+  proxy = grant.url or null;
+  webhookProxy = webhookGrant.url or null;
+  # Clients send the name without the root's trailing dot.
+  hostnames = grant: map (name: lib.toLower (lib.removeSuffix "." name)) grant.hostnames;
+  allowed = grant: lib.mkIf (grant.hostnames != []) (lib.mkDefault (lib.concatStringsSep "," (hostnames grant)));
+  # NO_PROXY takes a name for all names below it too. The mesh does not, and
+  # a granted host among them has no way but the proxy.
+  direct = name: !(lib.any (lib.hasSuffix ".${name}") (hostnames grant));
+  noProxy = lib.concatStringsSep "," (
+    ["localhost" "127.0.0.1" "::1" ".mesh"]
+    ++ map (lib.removePrefix "*") (lib.filter direct (lib.concatMap (peer: peer.names) (lib.attrValues config.idr.mesh.peers)))
+  );
   db =
     if cfg.postgresqlClient == null
     then null
@@ -47,6 +59,10 @@ top: {
         ROOT_URL = local;
         LOCAL_ROOT_URL = local;
       };
+      # Forgejo's default list of public addresses refuses every host name that
+      # goes to a proxy. The gateway refuses addresses that are not public, but
+      # sees every delivery only with these PROXY_HOSTS.
+      webhook = lib.optionalAttrs (webhookGrant.allowPublic or false && cfg.settings.webhook.PROXY_HOSTS == "**") {ALLOWED_HOST_LIST = "*";};
     }
     cfg.settings;
   absolute = parent: path:
@@ -159,7 +175,7 @@ in {
   options.idr.forgejo =
     resources.options
     // {
-      package = opt types.package top.self.packages.${system}.forgejo "Forgejo 17 with credential-file support for authentication sources.";
+      package = opt types.package top.self.packages.${system}.forgejo "Forgejo 17 with credential-file support for authentication sources, updates that withdraw a source's removed 2FA bypass and SSH keys, and the manage_email feature restriction.";
       settings = opt (types.attrsOf (types.attrsOf (types.oneOf [top.idr-lib.types.settingsSecret types.str types.int types.bool types.float]))) {} "Native app.ini sections, with DEFAULT for global keys and runtime secrets in place of values.";
       ingress.gateways = names "Envoy gateways serving the HTTPS root URL.";
       ssh.gateways = names "Envoy gateways with TCP listeners on server.SSH_PORT.";
@@ -221,6 +237,7 @@ in {
         ];
       idr.forgejo.settings = {
         DEFAULT.RUN_MODE = lib.mkDefault "prod";
+        admin.EXTERNAL_USER_DISABLE_FEATURES = lib.mkIf (resources.plan.provider != null) (lib.mkDefault "manage_email");
         security.INSTALL_LOCK = true;
         server = {
           HTTP_ADDR = "::";
@@ -246,12 +263,18 @@ in {
         log.MODE = lib.mkDefault "console";
         proxy = lib.mkIf (proxy != null) {
           PROXY_ENABLED = true;
-          # ProxyFromEnvironment honors loopback and the NO_PROXY list.
-          PROXY_URL = lib.mkDefault "";
+          # Migrations may only dial a proxy named here. Without PROXY_HOSTS
+          # the environment still decides which requests use it, so loopback
+          # and the NO_PROXY list stay direct.
+          PROXY_URL = lib.mkDefault proxy;
         };
+        # A grant of every public host keeps Forgejo's default list, which
+        # means the same and also covers the hosts that bypass the proxy.
+        migrations = lib.mkIf (proxy != null) {ALLOWED_DOMAINS = allowed grant;};
         webhook = lib.mkIf (webhookProxy != null) {
           PROXY_URL = webhookProxy;
           PROXY_HOSTS = lib.mkDefault "**";
+          ALLOWED_HOST_LIST = allowed webhookGrant;
         };
       };
       idr.secrets-used = loaded;
@@ -287,8 +310,8 @@ in {
             HTTPS_PROXY = proxy;
             http_proxy = proxy;
             https_proxy = proxy;
-            NO_PROXY = lib.mkDefault "localhost,127.0.0.1,::1,.mesh";
-            no_proxy = lib.mkDefault "localhost,127.0.0.1,::1,.mesh";
+            NO_PROXY = lib.mkDefault noProxy;
+            no_proxy = lib.mkDefault noProxy;
           };
         serviceConfig =
           {
@@ -304,9 +327,6 @@ in {
             PrivateTmp = true;
             Restart = "always";
             RestartSec = 3;
-            # The namespace's proposal can finish while dependencies such
-            # as RBD attachment still block the start of this unit.
-            ExecStartPost = ["+${systemdPackage}/bin/systemctl --no-block restart idr-mesh-declare@${unit}.service"];
             LoadCredential = map (s: "${keyOf s}:${toString s.path}") loaded;
           }
           // lib.optionalAttrs (!shared) {

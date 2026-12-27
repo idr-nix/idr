@@ -98,6 +98,20 @@ it. OpenLDAP accepts a temporary password for a restricted bind. A client
 that checks only whether the bind succeeded can mistakenly grant access.
 Use only clients that enforce the change for these users.
 
+A user can also delete the own password. The entry then stays searchable
+without a login, and redeploying the same hash does not bring one back:
+deploy a new `initialPasswordHash` to every candidate. The directory knows
+only the last hash it was given, so returning to an earlier one, as a
+rollback does, makes that temporary password valid again. Changing
+`idr.ldap.domain` returns every user to the initial password and discards
+the chosen ones. Renaming a user, or removing and adding one again, does the
+same for that user.
+
+A secret that holds no valid password costs only the login through it. The
+deployment succeeds and the directory serves. The alert
+`IdrLdapPasswordsUnusable` fires until you deploy a corrected secret, and
+the unit's journal names the account.
+
 Prefer [Argon2id](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#argon2id).
 The following command prompts for a password and generates a salted
 `{ARGON2}` hash. Check the output for `$argon2id$`. With the bundled
@@ -109,8 +123,9 @@ nix shell nixpkgs#openldap -c slappasswd -o module-load=argon2 -h '{ARGON2}'
 
 For a [yescrypt](https://manpages.debian.org/unstable/libcrypt-dev/crypt.5.en.html#yescrypt)
 hash, use the following command. Copy its entire `$y$` value. LDAP accepts
-existing `{CRYPT}` hashes, including SHA-512 crypt (`{CRYPT}$6$...`), and
-adds `{CRYPT}` to bare crypt hashes.
+existing `{CRYPT}` hashes of yescrypt, scrypt, bcrypt and SHA-512 crypt
+(`{CRYPT}$6$...`), and adds `{CRYPT}` to bare crypt hashes. It cannot
+verify MD5 or SHA-256 crypt (`$1$`, `$5$`).
 
 ```sh
 nix shell nixpkgs#mkpasswd -c mkpasswd --method=yescrypt --rounds=7

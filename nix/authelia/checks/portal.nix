@@ -272,6 +272,7 @@ top: {lib, ...}: {
               output = beta.succeed(
                   "systemd-run --pipe --wait --collect --unit=auth-rekey --description='Authelia storage key change'"
                   + " --property=DynamicUser=yes --property=User=authelia-auth --property=StateDirectory=authelia-auth"
+                  + " --property=RequiresMountsFor=/var/lib/private/authelia-auth"
                   + f" --property=LoadCredential=current:{key}"
                   + " --setenv=AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE=/run/credentials/auth-rekey.service/current"
                   + f" {authelia} storage encryption change-key --sqlite.path /var/lib/authelia-auth/db.sqlite3"

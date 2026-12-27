@@ -91,6 +91,14 @@ sources are independent. Omit the sign-in restrictions above for mixed
 login. For direct LDAP use `type = "ldap"` or `"ldap-simple"` with
 the corresponding `forgejo admin auth add-ldap` or `add-ldap-simple`
 flags under `settings`. Give `bind-password` as a secret.
+
+Removing `admin-group` or `admin-filter` stops new promotions. Demote
+existing site administrators separately in Forgejo. Removing
+`attribute-ssh-public-key` or `public-ssh-key-attribute` deletes the keys
+that the source synchronized. Removing `synchronize-users` stops the
+synchronization, and without `scopes` an OpenID Connect source requests
+only `openid`.
+
 To retire a source, disable it in Forgejo before removing its declaration.
 Forgejo keeps omitted sources and their login mappings in its database.
 
@@ -116,15 +124,52 @@ replace `password` with its numeric ID, for example `existingId = 42;`.
 Give a human account its immutable `subject` instead of a password to
 create it before login. Otherwise Forgejo creates it at first login.
 Set `oidcSource` to the source name if several providers offer OpenID
-Connect. Group names refer to team.toml and the provider's groups claim.
+Connect. With an OIDC source selected, IDR disables email changes by all
+external accounts, including LDAP users. Administrators can still edit
+addresses. The first start of the service after sign-in matches the login
+and primary email from team.toml, then records the account ID, source and
+subject.
+
+An explicit `settings.admin.EXTERNAL_USER_DISABLE_FEATURES` replaces the
+default. Include `manage_email` to keep this protection or set the list to
+`""` to opt out. A custom Forgejo package must support `manage_email` to
+enforce it. It must also apply `skip-local-2fa` and delete synchronized keys
+in `admin auth update-*`, or removing those settings leaves the access in
+place.
+
+Group names refer to team.toml and the provider's groups claim.
 If a team combines group and individual grants, Forgejo adds group members
 at login and deployment handles removals for the source. This preserves
 individual grants when a user signs in without the group.
 Keep the provider's authorization policy in step with directory access.
 
 Use the REST fields in `create` for initialization and `settings` for
-ongoing management. Deploy to apply changes and correct manual membership
-or repository grants. Removing a managed account disables login.
+ongoing management. The declaration is applied when the service starts, as
+it does after a deployment that changes it. A manual change to membership
+or repository grants lasts until then: restart the service to correct one,
+or to add a declared person who has signed in since.
+Set a team's `settings.includes_all_repositories = true;`
+to grant access to every repository in the organization. Remove that setting
+to return to the team's `repositories` list.
+A `units_map` grants at most `write`, and `admin` in it counts as `write`.
+With a `permission` and no units in `settings`, the team keeps the units it
+has, each at that level.
+For a team that administers its repositories, set
+`settings.permission = "admin";`. To take that back, replace it with the
+units that the team keeps:
+
+```nix
+system.services.forge.idr.forgejo.organizations.acme.teams.maintainers.settings.units_map = {
+  "repo.code" = "read";
+  "repo.issues" = "read";
+  "repo.pulls" = "read";
+};
+```
+
+Without it the team stays an administrator. A lower `permission` alone
+leaves the team every unit, at that level.
+
+Removing a managed account disables login.
 Returning it restores access when the module disabled it. An operator's
 suspension persists unless the declaration explicitly changes it. Omitted
 teams and organizations retain their data. Assign a successor before
@@ -217,6 +262,18 @@ system.services.forge = {config, ...}: {
   idr.forgejo.egress.webhookGateway = "outbound";
 };
 ```
+
+Forgejo's allow lists for migrations and webhooks follow the grants'
+`forwardProxy.hostnames`. Your own `migrations.ALLOWED_DOMAINS` or
+`webhook.ALLOWED_HOST_LIST` replaces them, and the proxy still refuses what
+a grant lacks. Webhooks use only `egress.webhookGateway`. A migration from
+GitHub needs `github.com` and `api.github.com`, and one over `http://`
+needs `migrations.ALLOW_UNENCRYPTED = true` and `allowHttp` on the grant.
+
+With `forwardProxy.allowPublic`, migrations by name also need
+`idr.network.dns.upstream = "physical";` in the service, because Forgejo
+refuses a name that it cannot resolve to a public address. That gives DNS
+only, no route.
 
 ### Takeover and maintenance
 

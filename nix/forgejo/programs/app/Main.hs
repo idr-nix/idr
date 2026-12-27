@@ -224,29 +224,45 @@ provision api provider existing known name user = do
   void $ repos api False name user.repositories
   pure actual
 
--- Read IDs back before removing anything. A newly added owner must already
--- be visible, even if the previous API call reached a different replica.
-sync :: Api -> String -> Key -> Bool -> Named Int -> Maybe [Int] -> IO ()
-sync api path key owners wanted previous = do
-  let readAll = pages api path >>= mapM (\row -> (,) <$> field key row <*> field "id" row)
-      target name = path ++ "/" ++ intercalate "/" (map (segment . T.unpack) (T.splitOn "/" (T.pack name)))
-  before <- readAll
-  forM_ (M.toList wanted) $ \(name, i) -> unless ((name, i) `elem` before) $ write api "PUT" (target name) K.empty
-  actual <- readAll
+held :: Api -> String -> Key -> IO [(String, Int)]
+held api path key = pages api path >>= mapM (\row -> (,) <$> field key row <*> field "id" row)
+
+grantPath :: String -> String -> String
+grantPath path name = path ++ "/" ++ intercalate "/" (map (segment . T.unpack) (T.splitOn "/" (T.pack name)))
+
+-- Returns the grants as they were read last.
+admit :: Api -> String -> Key -> Named Int -> IO [(String, Int)]
+admit api path key wanted = do
+  before <- held api path key
+  let missing = filter (`notElem` before) (M.toList wanted)
+  forM_ missing $ \(name, _) -> write api "PUT" (grantPath path name) K.empty
+  actual <- if null missing then pure before else held api path key
   unless (all (`elem` actual) (M.toList wanted)) $ fail "waiting for grants"
+  pure actual
+
+dismiss :: Api -> String -> Key -> Bool -> Named Int -> Maybe [Int] -> IO ()
+dismiss api path key owners wanted previous = do
+  actual <- held api path key
   forM_ actual $ \(name, i) -> do
-    let managed = maybe True (i `elem`) previous
+    let target = grantPath path name
+        managed = maybe True (i `elem`) previous
         keep = i `elem` M.elems wanted
         safe = not owners || not (M.null wanted)
     when (managed && not keep) $ do
-      found <- get api (target name)
-      forM_ found $ \row -> do
-        observed <- field "id" row
-        fresh <- current api.runtime
-        unless (withdraw fresh managed keep safe (toInteger i) observed) $ fail "stale or unsafe grant removal"
-        write api "DELETE" (target name) K.empty
-        remaining <- get api (target name)
-        when (isJust remaining) $ fail "waiting for withdrawal"
+      row <- get api target >>= maybe (fail "waiting for replication") pure
+      observed <- field "id" row
+      fresh <- current api.runtime
+      unless (withdraw fresh managed keep safe (toInteger i) observed) $ fail "stale or unsafe grant removal"
+      write api "DELETE" target K.empty
+      remaining <- get api target
+      when (isJust remaining) $ fail "waiting for withdrawal"
+
+-- Nothing is removed before the additions are read back. A newly added owner
+-- must already be visible, even if the API call reached a different replica.
+sync :: Api -> String -> Key -> Bool -> Named Int -> Maybe [Int] -> IO ()
+sync api path key owners wanted previous = do
+  void $ admit api path key wanted
+  dismiss api path key owners wanted previous
 
 combineGrants :: Grants -> Grants -> Grants
 combineGrants new old =
@@ -255,6 +271,9 @@ combineGrants new old =
     (new.members `union` old.members)
     (new.repositories `union` old.repositories)
     (Just (fromMaybe [] new.awaiting `union` fromMaybe [] old.awaiting))
+
+allRepositories :: Key
+allRepositories = "includes_all_repositories"
 
 apply :: Api -> Maybe Int -> Record -> IO Record
 apply api provider old = do
@@ -305,19 +324,41 @@ apply api provider old = do
                 request api "POST" (path ++ "/teams") (body <> t.profile.create) >>= maybe (fail "missing team") as
             i <- field "id" row
             let endpoint = "/teams/" ++ show i
+                membership = endpoint ++ "/members"
+                automatic = owners || K.lookup allRepositories (body <> row) == Just (Bool True)
             when (maybe False (\g -> g.teamId /= i) (M.lookup key old.grants)) $ fail "team identity changed"
-            unless owners $ write api "PATCH" endpoint body
             users <- M.fromList . catMaybes <$> mapM resolve t.members
             let members = if owners && M.null users then fallback else users
-            targets <- fmap M.fromList $ forM t.repositories $ \repo -> do
+            targets <- fmap M.fromList $ forM (if automatic then [] else t.repositories) $ \repo -> do
               rid <- maybe (get api ("/repos/" ++ org ++ "/" ++ repo) >>= maybe (fail "unknown repository") (field "id")) pure (M.lookup repo available)
               pure (org ++ "/" ++ repo, rid)
             -- Forgejo can add these members at first login between deployments.
             let awaiting = filter (\member -> M.member member pending) t.members
                 grant = Grants i (M.elems members) (M.elems targets) (Just awaiting)
             remember api $ \r -> r {grants = M.insertWith combineGrants key grant r.grants}
-            sync api (endpoint ++ "/members") "login" owners members Nothing
-            unless owners $ sync api (endpoint ++ "/repos") "full_name" False targets Nothing
+            if owners
+              then sync api membership "login" True members Nothing
+              else do
+                -- Those who leave must not get what the team gains, nor those
+                -- who join what it loses, also when a step in between fails.
+                dismiss api membership "login" False members Nothing
+                -- A permission alone would leave the units at their old levels.
+                levels <- M.filter (/= String "none") <$> (field "units_map" row :: IO (Named Value))
+                let units = if any (`K.member` body) ["units", "units_map"] then M.empty else levels
+                    leveled = case K.lookup "permission" body of
+                      Just level | any (/= level) units -> K.insert "units" (toJSON $ M.keys units) body
+                      _ -> body
+                -- Forgejo ignores a scope change without permission. Repeating
+                -- an unchanged true flag makes it scan every repository.
+                let patch
+                      | K.lookup allRepositories row == Just (Bool automatic) = K.delete allRepositories leveled
+                      | otherwise = leveled <> K.filterWithKey (\k _ -> k == "permission") row
+                updated <- request api "PATCH" endpoint patch >>= maybe (fail "missing team") as
+                unless (K.lookup allRepositories updated == Just (Bool automatic)) $ fail "team repository scope did not apply"
+                unless automatic $ sync api (endpoint ++ "/repos") "full_name" False targets Nothing
+                final <- admit api membership "login" members
+                -- A lagging replica can have hidden a member from the removal.
+                unless (all ((`elem` M.elems members) . snd) final) $ fail ("undeclared member in team " ++ key)
             pure (key, grant)
         )
   let grants = M.unions groups
@@ -330,7 +371,7 @@ apply api provider old = do
             let owners = K.lookup "permission" row == Just (String "owner")
                 joined = [i.uid | name <- fromMaybe [] g.awaiting, Just i <- [M.lookup name known]]
             sync api (endpoint ++ "/members") "login" owners (if owners then fallback else M.empty) (Just (joined ++ g.members))
-            unless owners $ sync api (endpoint ++ "/repos") "full_name" False M.empty (Just g.repositories)
+            unless (owners || K.lookup allRepositories row == Just (Bool True)) $ sync api (endpoint ++ "/repos") "full_name" False M.empty (Just g.repositories)
         )
   -- The Owners team has its replacement before the old login is disabled.
   let disabled = M.fromList [(i.uid, i) | i <- M.elems (M.withoutKeys known desired)]

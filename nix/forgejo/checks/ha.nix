@@ -63,8 +63,7 @@ top: {lib, ...}: {
         + ''
           start_all()
           alpha.wait_for_unit("orders-store.service")
-          # The namespace can trigger Ceph's proposal before its unit is active.
-          alpha.succeed("systemctl start ceph", "systemctl restart idr-mesh-declare@ceph")
+          alpha.succeed("systemctl start ceph")
           mounted = "mountpoint -q /srv/forgejo-forge"
           ready = mounted + " && grep -q '^idr_forgejo_apply_failing 0' /run/forgejo-forge/apply.prom"
           def active():

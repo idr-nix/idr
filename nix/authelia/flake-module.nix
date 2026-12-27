@@ -8,14 +8,9 @@ top: {lib, ...}: {
     ./checks/replicas.nix
   ];
 
+  # Not in idr.packages: its version follows nixpkgs' authelia.
   perSystem = {pkgs, ...}: {
-    idr.packages.authelia-ldap = {
-      package = pkgs.callPackage ./package.nix {};
-      update = pkgs.writers.writeNu "update-authelia-ldap" ''
-        ^nix flake update nixpkgs
-        ^nix build .#authelia-ldap
-      '';
-    };
+    packages.authelia-ldap = pkgs.callPackage ./package.nix {};
   };
 
   flake.modules.service.authelia = lib.modules.importApply ./service-module.nix top;

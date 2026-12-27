@@ -22,7 +22,7 @@ top: {lib, ...}: {
         firstName = uid;
         lastName = "Test";
         mail = "${uid}@example.test";
-        passwordHashes = [{exec = "printf %s ${lib.escapeShellArg hash}";}];
+        passwordHashes = map (value: {exec = "printf %s ${lib.escapeShellArg value}";}) [hash "not-a-hash"];
         inherit groups;
       };
       initial = "$6$authelia-alice$i1Etx638sSARQFp5u0e/SORtKLkLbtChj6jB8ev.yxFdyRlvgUvM.DHAVEL/0hZZLC/qtVHiMtEYXobLN7xIc1";
@@ -50,6 +50,7 @@ top: {lib, ...}: {
           };
           users = {
             alice = removeAttrs (user "alice" ["admins"] initial) ["passwordHashes"];
+            carol = removeAttrs (user "carol" [] initial) ["passwordHashes"] // {initialPasswordHash = initial;};
             bob = user "bob" ["staff"] "$6$authelia-bob$O9fUsb6/sl5VByeWzDQM3t.K.lEorx7F1Ei37QcU4Lt3xmk0aV9UBRyHfO0LIW/MOA/5H0Q3MpjkOCzgEHdoG/";
           };
         };
@@ -68,7 +69,9 @@ top: {lib, ...}: {
         };
         specialisation.reset.configuration.system.services.directory.idr.ldap = {
           clients.authelia.passwords = lib.mkForce [(reader "promoted")];
-          users.alice.initialPasswordHash = lib.mkForce "{CRYPT}$6$reset-alice$7ytEFFpLUAsOQ25mGCzSiqoEvPCQ43.Nz3EqHKWNPdlDmjdFYEvU6AnpDx.UFSuWRmDh12EDgL1h7Vmy6xrdK/";
+          users = lib.genAttrs ["alice" "carol"] (_: {
+            initialPasswordHash = lib.mkForce "{CRYPT}$6$reset-alice$7ytEFFpLUAsOQ25mGCzSiqoEvPCQ43.Nz3EqHKWNPdlDmjdFYEvU6AnpDx.UFSuWRmDh12EDgL1h7Vmy6xrdK/";
+          });
         };
       };
 
@@ -146,13 +149,14 @@ top: {lib, ...}: {
           url = "ldap://cccccccccccc.mesh:389"
           alice = "uid=alice,ou=users,dc=example,dc=test"
           bob = "uid=bob,ou=users,dc=example,dc=test"
+          carol = "uid=carol,ou=users,dc=example,dc=test"
           reader = "cn=authelia,ou=services,dc=example,dc=test"
 
-          def ldap_ready():
-              beta.wait_until_succeeds(inside(f"ldapwhoami -x -o nettimeout=3 -H {url} -D {bob} -w bob-ldap-password", "auth"), timeout=90)
+          def bind(user, password):
+              return inside(f"ldapwhoami -x -o nettimeout=3 -H {url} -D {user} -w {password} 2>&1", "auth")
 
-          def bind(password):
-              return inside(f"ldapwhoami -x -o nettimeout=3 -H {url} -D {reader} -w {password}", "auth")
+          def ldap_ready():
+              beta.wait_until_succeeds(bind(bob, "bob-ldap-password"), timeout=90)
 
           def change(old, new):
               return https("auth.example.test", "/api/firstfactor", "change",
@@ -172,7 +176,9 @@ top: {lib, ...}: {
               assert change(temporary, chosen) == 200
               assert login("retired", "alice", temporary)[0] == 401
 
-          with subtest("the other machine takes over with the user's chosen password"):
+          with subtest("the other machine takes over with the user's chosen password, also after a user deleted theirs"):
+              beta.succeed(f"printf 'dn: {carol}\\nchangetype: modify\\ndelete: userPassword\\n' | "
+                           + inside(f"ldapmodify -x -H {url} -D {carol} -w {temporary}", "auth"))
               owner, standby = (alpha, beta) if alpha.execute("systemctl is-active directory.service")[0] == 0 else (beta, alpha)
               check_volume(owner, standby)
               owner.succeed("systemctl stop idr-mesh-netns@directory.service")
@@ -180,8 +186,11 @@ top: {lib, ...}: {
               standby.wait_until_succeeds("systemctl is-active --quiet directory.service", timeout=100)
               check_volume(standby, owner)
               ldap_ready()
-              beta.succeed(bind("staged-reader"))
-              beta.fail(bind("future-reader"))
+              beta.succeed(bind(reader, "staged-reader"))
+              beta.fail(bind(reader, "future-reader"))
+              standby.succeed("grep -x 'idr_ldap_unusable_passwords 1' /run/ldap-directory/passwords.prom")
+              owner.fail("test -e /run/ldap-directory/passwords.prom")
+              assert "(49)" in beta.fail(bind(carol, temporary))
               assert login("alice", "alice", chosen)[0] == 200
               status, _, body = https("app.example.test", "/", "alice")
               assert status == 200 and "Remote-User: alice" in body and "Remote-Groups: admins" in body, body
@@ -216,9 +225,10 @@ top: {lib, ...}: {
               ready()
               ldap_ready()
               for password in ("authelia-ldap-password", "staged-reader", "future-reader"):
-                  beta.succeed(bind(password))
+                  beta.succeed(bind(reader, password))
               assert login("old", "alice", chosen)[0] == 401
               assert login("reset", "alice", "reset-ldap-password")[0] == 428
+              beta.succeed(bind(carol, "reset-ldap-password"))
         '';
     });
   };

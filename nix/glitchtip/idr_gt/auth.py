@@ -1,11 +1,23 @@
+from re import fullmatch
+
+from allauth.account.models import EmailAddress
 from asgiref.sync import sync_to_async
 from django.contrib.auth import SESSION_KEY
 from django.contrib.auth.backends import ModelBackend
 from django.core.exceptions import PermissionDenied
+from django.db.models.signals import pre_save
+from django.dispatch import receiver
 from django.utils.decorators import async_only_middleware
 from glitchtip.adapters import CustomDefaultAccountAdapter, CustomSocialAccountAdapter
 
 from .models import Identity
+
+
+# GlitchTip and allauth have separate APIs for changing the address that
+# identifies a declared member. Both write the same EmailAddress model.
+@receiver(pre_save, sender=EmailAddress)
+def refuse_email_change(**kwargs):
+    raise PermissionDenied
 
 
 class SessionBackend(ModelBackend):
@@ -17,6 +29,9 @@ class SessionBackend(ModelBackend):
 
 
 class Account(CustomDefaultAccountAdapter):
+    def can_delete_email(self, email_address):
+        return False
+
     def is_open_for_signup(self, request):
         return False
 
@@ -69,6 +84,12 @@ class Social(CustomSocialAccountAdapter):
 @async_only_middleware
 def sessions(get_response):
     async def middleware(request):
+        # GlitchTip's own API also updates and deletes addresses in bulk, which
+        # sends no signal: refused at the save, it has unset the primary one.
+        if request.method not in ("GET", "HEAD", "OPTIONS") and fullmatch(
+            "/api/0/users/[^/]+/emails/", request.path_info
+        ):
+            raise PermissionDenied
         # GlitchTip reads SESSION_KEY directly, bypassing Django's active-user check.
         user = await request.session.aget(SESSION_KEY)
         if (

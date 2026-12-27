@@ -57,6 +57,7 @@ top: {lib, ...}: {
               clientSecret = config.idr.secrets.client;
             };
             provision.organizations.whab = {
+              name = "Example Inc.";
               members."alice@example.com" = "owner";
               members."carol@example.com" = lib.mkIf oidc "member";
               teams.ops.members = ["alice@example.com"];
@@ -68,6 +69,7 @@ top: {lib, ...}: {
               };
               monitors.retired = lib.mkIf oidc {monitorType = "Heartbeat";};
               projects.ang = {
+                name = "Orders service";
                 alerts.first = lib.mkIf oidc {
                   quantity = 1;
                   timespanMinutes = 5;
@@ -232,6 +234,9 @@ top: {lib, ...}: {
                 vm.wait_until_succeeds(ready,timeout=210)
             host = "app.example.test"
             endpoint = "https://" + host
+            def csrf(user="alice"):
+                token = beta.succeed(f"grep csrftoken /tmp/{user} | cut -f7").strip()
+                return f"-H 'Origin: {endpoint}' -H 'X-CSRFToken: {token}'"
             curl = "curl -fsS --max-time 5 --cacert ${fixtures}/ca.pem --resolve app.example.test:443:[${autheliaFixture.hosts.alpha}] "
             beta.wait_until_succeeds(curl + endpoint + "/api/settings/")
             alpha.succeed(inside("curl -fsS 'http://[::1]:8000/metrics' | grep '^# HELP'", "errors"))
@@ -252,10 +257,23 @@ top: {lib, ...}: {
               + ''
                 portal_ready(protected=False)
                 assert oidc_login("alice")[0] == 200
+                org = json.loads(https(host,"/api/0/organizations/whab/","alice")[2])
+                assert org["name"] == "Example Inc."
+                assert [(p["slug"], p["name"]) for p in org["projects"]] == [("ang", "Orders service")]
                 alpha.wait_until_succeeds("journalctl -u receiver -o cat | grep 'GET /probe '")
                 alpha.wait_until_succeeds("journalctl -u receiver -o cat | grep 'POST /hook '")
                 assert oidc_login("bob")[0] in (401,403)
                 assert oidc_login("carol")[0] == 200
+                email = {"email":"carol.alt@example.com"}
+                headers = csrf("carol")
+                account = "/_allauth/browser/v1/account/email"
+                assert https(host,account,"carol",headers,email)[0] == 403
+                for method in ("POST", "PUT", "DELETE"):
+                    assert https(host,"/api/0/users/me/emails/","carol",headers+" -X "+method,email)[0] == 403
+                # A secondary address from before OIDC exists and must not take over.
+                alpha.succeed(client("errors", "insert into account_emailaddress (email, user_id, verified, \"primary\") select 'carol.alt@example.com', id, true, false from users_user where email = 'carol@example.com'"))
+                assert https(host,account,"carol",headers+" -X PATCH",dict(email,primary=True))[0] == 403
+                assert json.loads(https(host,"/api/0/users/me/","carol")[2])["email"] == "carol@example.com"
                 teams_url = "/api/0/organizations/whab/teams/"
                 assert json.loads(https(host,teams_url,"alice")[2])[0]["isMember"]
                 # A manual rename must not block revocation or replace the project.
@@ -299,9 +317,6 @@ top: {lib, ...}: {
             else ''
               alpha.wait_until_succeeds(inside("curl -fsS --aws-sigv4 aws:amz:us-east-1:s3 --user testaccess:synthetic-storage-password -X PUT 'http://[::1]:9000/uploads'", "objects"))
               https(host,"/_allauth/browser/v1/auth/session","alice")
-              def csrf():
-                  token = beta.succeed("grep csrftoken /tmp/alice | cut -f7").strip()
-                  return f"-H 'Origin: {endpoint}' -H 'X-CSRFToken: {token}'"
               assert https(host,"/_allauth/browser/v1/auth/login","alice",csrf(),{"email":"alice@example.com","password":"admin-synthetic-password"})[0]==200
               issues = curl + "-b /tmp/alice " + endpoint + "/api/0/organizations/whab/issues/"
               beta.wait_until_succeeds(issues + " | grep first")

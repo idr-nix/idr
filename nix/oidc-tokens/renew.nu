@@ -58,7 +58,7 @@ def main [settings: path] {
       }
       $life * 2 // 3
     } catch {|error|
-      print --stderr $"no token from ($issuer): ($error.msg)"
+      print --stderr $"no token from ($issuer): (cause $error)"
       10
     }
     pause ([$seconds 5] | math max)
@@ -117,6 +117,12 @@ def granted [response: record] {
   $response.body
 }
 
+# What an error says. Of a failed request, its message says only "I/O error",
+# and its labels why.
+def cause [error: record] {
+  [$error.msg ...($error.details.labels.text | where $it != "")] | str join ": "
+}
+
 # The reason that the issuer names for a refusal, if it names one.
 def refusal [response: record] {
   if ($response.body | describe | str starts-with record) { $response.body.error? | default "" } else { "" }
@@ -151,10 +157,25 @@ def by-device [token: record, secret: any, provider: record] {
   let device = granted (ask $token $secret $provider.device_authorization_endpoint $token.parameters)
   # A start does not wait for the user.
   tell --ready $"Confirm the code ($device.user_code) at ($device.verification_uri_complete? | default $device.verification_uri)"
+  let expires = (date now) + ($device.expires_in? | default 600 | into int) * 1sec
   mut wait = $device.interval? | default 5
   loop {
     sleep ($wait * 1sec)
-    let response = ask $token $secret $exchange {grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: $device.device_code}
+    # The code outlives a restart of the issuer. RFC 8628 §3.5 has the client
+    # ask less often after a request that failed.
+    let response = try {
+      let response = ask $token $secret $exchange {grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: $device.device_code}
+      if $response.status >= 500 { granted $response }
+      $response
+    } catch {|error|
+      print --stderr $"no answer from ($token.issuer) about the code: (cause $error)"
+    }
+    if $response == null {
+      # The endpoint can have moved: a new code comes with a new discovery.
+      if (date now) > $expires { error make {msg: "the code expired without an answer"} }
+      $wait += 5
+      continue
+    }
     match (refusal $response) {
       "authorization_pending" => {}
       "slow_down" => { $wait += 5 }

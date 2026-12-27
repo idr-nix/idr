@@ -69,7 +69,7 @@ in {
           clientSecret = secret "oidc";
         };
         provision.organizations.example = {
-          name = "Example";
+          name = "Example Inc.";
           members = {
             "alice@example.com" = "owner";
             "bob@example.com" = "member";
@@ -77,6 +77,7 @@ in {
           teams.backend.members = ["alice@example.com" "bob@example.com"];
           projects.orders = {
             id = 1001;
+            name = "Orders service";
             platform = "python";
             teams = ["backend"];
             keys.production.publicKey = "12345678123456781234567812345678";
@@ -159,8 +160,9 @@ in {
 For another issuer register `oidc.callback` as the redirect URI, use
 authorization code with S256 PKCE, client secret basic, and scopes
 `openid profile email`. The default OIDC frontend redirects to the issuer.
-Only declared members can sign in. Password login, signup and password reset
-are disabled. Enabling OIDC clears local passwords for declared members.
+Only declared members can sign in. Members cannot change their email address
+in GlitchTip. Password login, signup and password reset are disabled. Enabling
+OIDC clears local passwords for declared members.
 Keep the issuer accessible through a trusted gateway.
 
 For local login omit `oidc`. On a fresh database supply the first account
@@ -226,7 +228,9 @@ system.services.errors = {config, ...}: {
 GlitchTip stores recipient settings in PostgreSQL and exposes them to users
 who can read alerts. Only supply credentials those users may read. Route
 external checks and notifications through an [egress](../envoy/README.md#gateways).
-For private targets scope access with the mesh firewall before enabling
+GlitchTip counts a target behind an egress as private, like any mesh
+address, and one refused target fails the whole declaration. For such and
+other private targets, scope access with the mesh firewall, then enable
 `GLITCHTIP_UPTIME_ALLOW_PRIVATE_IPS` or `GLITCHTIP_ALLOW_PRIVATE_IPS`.
 
 ### Operations

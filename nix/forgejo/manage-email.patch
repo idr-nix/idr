@@ -1,0 +1,79 @@
+--- a/modules/setting/admin.go
++++ b/modules/setting/admin.go
+@@ -32 +32,2 @@
+-	UserFeatureManagePassword = "manage_password"
++	UserFeatureManagePassword = "manage_password"
++	UserFeatureManageEmail    = "manage_email"
+--- a/models/user/user.go
++++ b/models/user/user.go
+@@ -1463 +1463,5 @@
+-// DisabledFeaturesWithLoginType returns the set of user features disabled, taking into account the login type
++func (u *User) CanManageEmail() bool {
++	return !IsFeatureDisabledWithLoginType(u, setting.UserFeatureManageEmail)
++}
++
++// DisabledFeaturesWithLoginType returns the set of user features disabled, taking into account the login type
+--- a/routers/web/user/setting/account.go
++++ b/routers/web/user/setting/account.go
+@@ -106 +106,5 @@
+-func EmailPost(ctx *context.Context) {
++func EmailPost(ctx *context.Context) {
++	if method := ctx.FormString("_method"); method != "NOTIFICATION" && method != "SENDACTIVATION" && !ctx.Doer.CanManageEmail() {
++		ctx.Error(http.StatusForbidden)
++		return
++	}
+@@ -260 +264,5 @@
+-func DeleteEmail(ctx *context.Context) {
++func DeleteEmail(ctx *context.Context) {
++	if !ctx.Doer.CanManageEmail() {
++		ctx.Error(http.StatusForbidden)
++		return
++	}
+--- a/routers/web/auth/auth.go
++++ b/routers/web/auth/auth.go
+@@ -771 +771,5 @@
+-			// Change the primary email
++			// Change the primary email
++			if !ctx.Doer.CanManageEmail() {
++				ctx.Error(http.StatusForbidden)
++				return
++			}
+--- a/routers/api/v1/user/email.go
++++ b/routers/api/v1/user/email.go
+@@ -69 +69,5 @@
+-	form := web.GetForm(ctx).(*api.CreateEmailOption)
++	if !ctx.Doer().CanManageEmail() {
++		ctx.Error(http.StatusForbidden, "", "Email management is disabled")
++		return
++	}
++	form := web.GetForm(ctx).(*api.CreateEmailOption)
+@@ -127 +131,5 @@
+-	form := web.GetForm(ctx).(*api.DeleteEmailOption)
++	if !ctx.Doer().CanManageEmail() {
++		ctx.Error(http.StatusForbidden, "", "Email management is disabled")
++		return
++	}
++	form := web.GetForm(ctx).(*api.DeleteEmailOption)
+--- a/templates/user/settings/account.tmpl
++++ b/templates/user/settings/account.tmpl
+@@ -66 +66 @@
+-						{{if not .IsPrimary}}
++						{{if and (not .IsPrimary) $.SignedUser.CanManageEmail}}
+@@ -110 +110,2 @@
+-		<div class="ui attached bottom segment">
++		{{if .SignedUser.CanManageEmail}}
++		<div class="ui attached bottom segment">
+@@ -126 +127,2 @@
+-		{{if not ($.UserDisabledFeatures.Contains "deletion")}}
++		{{end}}
++		{{if not ($.UserDisabledFeatures.Contains "deletion")}}
+--- a/templates/user/auth/activate.tmpl
++++ b/templates/user/auth/activate.tmpl
+@@ -40 +40,2 @@
+-							<details class="inline field">
++							{{if .SignedUser.CanManageEmail}}
++							<details class="inline field">
+@@ -48 +49,2 @@
+-							</details>
++							</details>
++							{{end}}

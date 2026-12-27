@@ -20,7 +20,7 @@ dataset. With the pool's root dataset at `/p1`, ZFS mounts the child at
 
 ```nix
 # nix/role/auth/nixos-module.nix
-top: {config, lib, ...}: let
+top: {config, lib, pkgs, ...}: let
   roleName = "auth-${(lib.importJSON ./meta.json).id}";
   cfg = config.idr.roles.${roleName};
 in {
@@ -64,6 +64,7 @@ in {
     };
 
     disko.devices.zpool.p1.datasets.authelia.type = "zfs_fs";
+    environment.systemPackages = [pkgs.sqlite];
   };
 }
 ```
@@ -544,11 +545,12 @@ it; keep the host's clock synchronized, as TOTP codes depend on it.
 
 Keep the matching `storage.encryption_key` recoverable for each database
 backup. Authelia uses that key to read stored second factors.
-For the single-instance example, SQLite can take a consistent backup while
-Authelia is running.
+The single-instance role installs `sqlite3`. Before an upgrade, take a
+consistent backup as root while Authelia is running. The copy stays in
+the root-only directory on the `p1/authelia` dataset and survives a reboot.
 
 ```console
-# sqlite3 /p1/authelia/data/db.sqlite3 ".backup /root/authelia-auth.sqlite3"
+# sqlite3 -readonly /p1/authelia/data/db.sqlite3 ".backup /p1/authelia/authelia-auth.sqlite3"
 ```
 
 To restore, stop the service, restore `db.sqlite3` and its matching
@@ -582,6 +584,7 @@ current key from its file, which `systemctl cat auth.service` names in
 # key=$(systemctl cat auth.service | sed --quiet 's/^LoadCredential=authelia-storage-encryption-key://p' | head -1)
 # systemd-run --pty --wait --collect --unit=auth-rekey \
     --property=DynamicUser=yes --property=User=authelia-auth --property=StateDirectory=authelia-auth \
+    --property=RequiresMountsFor=/var/lib/private/authelia-auth \
     --property=LoadCredential=current:$key \
     --setenv=AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE=/run/credentials/auth-rekey.service/current \
     $authelia storage encryption change-key --sqlite.path /var/lib/authelia-auth/db.sqlite3

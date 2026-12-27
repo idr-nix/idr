@@ -46,19 +46,50 @@
   mappings = lib.concatLists (lib.mapAttrsToList (org: o: lib.concatLists (lib.mapAttrsToList (name: t: map (group: {inherit org name group;}) t.members.groups) (teams o))) cfg.organizations);
   mixed = lib.any (o: lib.any (t: t.members.groups != [] && t.members.users != []) (lib.attrValues (teams o))) (lib.attrValues cfg.organizations);
   grouped = lib.mapAttrs (_: rows: lib.mapAttrs (_: entries: map (r: r.name) entries) (lib.groupBy (r: r.org) rows)) (lib.groupBy (r: r.group) mappings);
+  # Forgejo updates only flags it receives. Send the defaults explicitly
+  # so a removed login rule cannot keep granting access.
+  accessDefaults = type:
+    if type == "oauth"
+    then {
+      admin-group = "";
+      restricted-group = "";
+      required-claim-name = "";
+      required-claim-value = "";
+      attribute-ssh-public-key = "";
+      skip-local-2fa = false;
+      allow-username-change = false;
+      group-claim-name = "";
+      group-team-map = "";
+      group-team-map-removal = false;
+      dyn-group-maps = "";
+      dyn-group-maps-removal = false;
+      quota-group-claim-name = "";
+      quota-group-map = "";
+      quota-group-map-removal = false;
+    }
+    else {
+      admin-filter = "";
+      restricted-filter = "";
+      public-ssh-key-attribute = "";
+      skip-local-2fa = false;
+      skip-tls-verify = false;
+      allow-deactivate-all = false;
+    };
   sources =
     lib.mapAttrs (name: s: let
+      # An empty list repeats its flag zero times, so the default applies.
+      given = lib.filterAttrs (_: value: value != []) s.settings;
       settings =
-        # update-oauth keeps omitted flags, including a former provider's
-        # group mappings. Explicit mappings on other sources take precedence.
-        lib.optionalAttrs (lib.elem name providers) {group-team-map = "{}";}
-        // s.settings
+        accessDefaults s.type
+        // lib.optionalAttrs (s.type == "ldap") {synchronize-users = false;}
+        // lib.optionalAttrs (lib.elem name providers) {scopes = "openid";}
+        // given
         // lib.optionalAttrs (name == provider) {
           group-team-map = builtins.toJSON grouped;
           # Login-time removal cannot distinguish an individual grant from
           # a group grant. Deployment reconciles both against the roster.
-          group-team-map-removal = s.settings.group-team-map-removal or (!mixed);
-          group-claim-name = s.settings.group-claim-name or "groups";
+          group-team-map-removal = given.group-team-map-removal or (!mixed);
+          group-claim-name = given.group-claim-name or "groups";
         };
       flag = key: value:
         "--${key}="
@@ -74,6 +105,22 @@
     })
     cfg.authSources;
   profile = r: {inherit (r) settings create;};
+  # Write is the highest level that Forgejo knows for a single unit, but it
+  # takes a map with no level except admin for the administration of whole
+  # repositories. An empty map would keep the levels that the team has.
+  unitLevels = fields:
+    fields
+    // lib.optionalAttrs (fields ? units_map) {
+      units_map =
+        if fields.units_map == {}
+        then {"repo.ext_wiki" = "none";}
+        else
+          lib.mapAttrs (_: level:
+            if level == "admin"
+            then "write"
+            else level)
+          fields.units_map;
+    };
   validUser = n: u:
     lib.toLower n
     != "idr-admin"
@@ -167,7 +214,16 @@ in {
         profile = profile o;
         inherit (o) repositories;
         teams = lib.mapAttrs (_: t: {
-          profile = profile t;
+          profile = {
+            create = unitLevels t.create;
+            settings = unitLevels (
+              # Forgejo ignores units_map on an admin team without a non-admin
+              # permission. It derives the actual level from the map.
+              lib.optionalAttrs (t.settings ? units_map) {permission = "read";}
+              // lib.optionalAttrs (!(t.create.includes_all_repositories or false)) {includes_all_repositories = false;}
+              // t.settings
+            );
+          };
           members = resolve t.members;
           inherit (t) repositories;
         }) (teams o);

@@ -41,7 +41,7 @@ import System.FilePath (takeDirectory, (<.>))
 import System.IO (hClose, hPutStrLn, stderr)
 import System.Posix.Files (setFdMode)
 import System.Posix.IO (OpenFileFlags (..), OpenMode (WriteOnly), defaultFileFlags, fdToHandle, openFd)
-import System.Process (CreateProcess (close_fds), createProcess, proc)
+import System.Process (CreateProcess (close_fds, std_out), StdStream (UseHandle), createProcess, proc)
 import System.Timeout (timeout)
 
 data Options = Options
@@ -239,14 +239,15 @@ json what = either (\reason -> die (what ++ " is not as expected: " ++ reason)) 
 random :: Int -> IO ByteString
 random size = Base64.encodeUnpadded <$> getRandomBytes size
 
--- Without one, the address printed before is opened by hand. The opener
--- gets none of this program's descriptors: a browser that it starts can
--- outlive the login and would keep the callback port bound.
+-- Without one, the address printed before is opened by hand. A browser that
+-- the opener starts can outlive the login. It gets no descriptor that would
+-- keep the callback port bound, and not the output, whose reader takes the
+-- tokens from it and waits for its end.
 open :: String -> IO ()
 open address = do
   found <- mapM findExecutable ["xdg-open", "open"]
   case [program | Just program <- found] of
-    program : _ -> void (try @IOError (createProcess (proc program [address]) {close_fds = True}))
+    program : _ -> void (try @IOError (createProcess (proc program [address]) {std_out = UseHandle stderr, close_fds = True}))
     [] -> pure ()
 
 listener :: PortNumber -> IO Socket

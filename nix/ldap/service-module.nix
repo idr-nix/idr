@@ -71,6 +71,7 @@ in {
   imports = [
     top.self.modules.service.preset
     top.self.modules.service.mesh
+    top.self.modules.service.telemetry
     (top.idr-lib.blockSecretRotation "LDAP readers of ${unit} need overlapping passwords. Prepare a second password before switching clients."
       (lib.filter (s: !top.idr-lib.rotatingPassword s) (lib.mapAttrsToList (_: c: lib.head c.passwords) cfg.clients)))
   ];
@@ -194,6 +195,14 @@ in {
       healthChecks.ready.tcp.port = cfg.port;
       rolling.enable = lib.mkDefault (!persistent);
     };
+    idr.telemetry.metrics.passwords = {
+      format = "prometheus";
+      file = "/run/${runtime}/passwords.prom";
+    };
+    idr.telemetry.alerts.idr-ldap.rules.IdrLdapPasswordsUnusable = lib.mapAttrsRecursive (_: lib.mkDefault) {
+      expr = ''idr_ldap_unusable_passwords{source="${unit}"} > 0'';
+      annotations.summary = "Declared passwords that LDAP ${unit} on {{ $labels.machine }} left out, because their secrets hold none: {{ $value }}. Its journal names the accounts at its last start.";
+    };
     idr.secrets-used = lib.attrValues secrets;
     idr.secrets-restarts = lib.unique (map (s: s.restartTarget) (lib.attrValues secrets));
 
@@ -223,9 +232,6 @@ in {
           "+${pkgs.util-linux}/bin/mountpoint -q ${mount}"
           "+${pkgs.coreutils}/bin/install -d -m 0700 -o ${volume.user} ${mount}/ldap"
         ]);
-        # A proposal started by the namespace can have checked for this
-        # unit before it was active. Queue a fresh one after activation.
-        ExecStartPost = lib.optional persistent "+${systemdPackage}/bin/systemctl --no-block restart idr-mesh-declare@${unit}.service";
         Type =
           if persistent
           then "exec"

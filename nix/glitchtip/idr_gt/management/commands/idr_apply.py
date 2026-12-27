@@ -24,7 +24,7 @@ from apps.organizations_ext.models import (
     OrganizationOwner,
     OrganizationUser,
 )
-from apps.projects.models import Project, ProjectKey
+from apps.projects.models import RESERVED_PROJECT_SLUGS, Project, ProjectKey
 from apps.teams.models import Team
 from apps.uptime.constants import MonitorType
 from apps.uptime.models import Monitor
@@ -38,8 +38,9 @@ logger = logging.getLogger(__name__)
 
 def ensure(model, lookup, **fields):
     obj, new = model.objects.get_or_create(**lookup, defaults=fields)
-    if not new:
-        update(obj, fields)
+    # AutoSlugField replaces the declared slug with one derived from the
+    # display name on insert. It keeps an explicit slug on update.
+    update(obj, lookup | fields if new else fields)
     return obj
 
 
@@ -295,10 +296,7 @@ def validate(data):
 
     for slug, org in data["organizations"].items():
         validate_slug(slug)
-        if (
-            slug.isdigit()
-            or len(slug) > Organization._meta.get_field("slug").max_length
-        ):
+        if Organization().slugify_function(slug) != slug:
             raise CommandError(f"Invalid organization slug: {slug}")
         for email in org["members"]:
             # GlitchTip serializes profiles through the stricter API email type.
@@ -307,8 +305,11 @@ def validate(data):
             validate_slug(team)
         for key, project in org["projects"].items():
             validate_slug(key)
-            if len(key) > Project._meta.get_field("slug").max_length:
-                raise CommandError(f"Project slug too long: {key}")
+            if (
+                len(key) > Project._meta.get_field("slug").max_length
+                or key in RESERVED_PROJECT_SLUGS
+            ):
+                raise CommandError(f"Invalid project slug: {key}")
             for name, alert in project["alerts"].items():
                 if "__credential" not in json.dumps(alert):
                     ProjectAlertIn.model_validate(dict(alert, name=name))
@@ -341,13 +342,13 @@ class Command(BaseCommand):
             raise CommandError("Unknown declaration version")
         guard = options["guard"]
         metrics = Path(os.environ["RUNTIME_DIRECTORY"]) / "provision.prom"
-        success = True
         # The main unit is active while another replica still initializes the
         # database. Accounts created before that ends would conflict with the
         # initial user.
         while not serving():
             time.sleep(3)
         while True:
+            success = True
             active = current(guard)
             leader = active and holds_lease()
             if leader:
@@ -363,7 +364,6 @@ class Command(BaseCommand):
                             if not current(guard) or not holds_lease():
                                 raise CommandError("Lost provisioning lease")
                     clear_metrics_cache()
-                    success = True
                 except Exception as error:
                     # Validation errors and database diagnostics can include webhook URLs.
                     success = False

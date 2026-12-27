@@ -1,0 +1,52 @@
+--- a/cmd/admin_auth.go
++++ b/cmd/admin_auth.go
+@@ -14 +14,2 @@
+-	auth_model "forgejo.org/models/auth"
++	asymkey_model "forgejo.org/models/asymkey"
++	auth_model "forgejo.org/models/auth"
+@@ -95 +96 @@
+-		updateAuthSource:  auth_model.UpdateSource,
++		updateAuthSource:  updateSource,
+@@ -100 +101,17 @@
+-func runListAuth(ctx context.Context, c *cli.Command) error {
++// A source without an attribute for SSH keys no longer updates or revokes
++// the keys that it brought in while it had one. Remove them with it.
++func updateSource(ctx context.Context, source *auth_model.Source) error {
++	if err := auth_model.UpdateSource(ctx, source); err != nil {
++		return err
++	}
++	if provider, ok := source.Cfg.(auth_model.SSHKeyProvider); !ok || provider.ProvidesSSHKeys() {
++		return nil
++	}
++	removed, err := db.GetEngine(ctx).Where("login_source_id = ?", source.ID).Delete(new(asymkey_model.PublicKey))
++	if err != nil || removed == 0 {
++		return err
++	}
++	return asymkey_model.RewriteAllPublicKeys(ctx)
++}
++
++func runListAuth(ctx context.Context, c *cli.Command) error {
+--- a/cmd/admin_auth_oauth.go
++++ b/cmd/admin_auth_oauth.go
+@@ -330 +330,4 @@
+-	if c.IsSet("allow-username-change") {
++	if c.IsSet("skip-local-2fa") {
++		oAuth2Config.SkipLocalTwoFA = c.Bool("skip-local-2fa")
++	}
++	if c.IsSet("allow-username-change") {
+--- a/cmd/admin_auth_oauth_test.go
++++ b/cmd/admin_auth_oauth_test.go
+@@ -406,2 +406 @@
+-					// `--skip-local-2fa` is currently ignored.
+-					// SkipLocalTwoFA:        true,
++					SkipLocalTwoFA:        true,
+@@ -564 +563 @@
+-				"--name", "oauth2 (via openidConnect) source `--skip-local-2fa` is currently ignored",
++				"--name", "oauth2 (via openidConnect) source `--skip-local-2fa` is applied",
+@@ -569 +568 @@
+-				Name: "oauth2 (via openidConnect) source `--skip-local-2fa` is currently ignored",
++				Name: "oauth2 (via openidConnect) source `--skip-local-2fa` is applied",
+@@ -572,2 +571 @@
+-					// `--skip-local-2fa` is currently ignored.
+-					// SkipLocalTwoFA: true,
++					SkipLocalTwoFA:   true,

@@ -365,7 +365,7 @@ in {
         format = "prometheus";
         file = "/run/${instance}-apply/provision.prom";
       };
-      idr.telemetry.alerts.glitchtip-provision.rules = {
+      idr.telemetry.alerts.glitchtip-provision.rules = lib.mapAttrsRecursive (_: mkDefault) {
         GlitchTipProvisionFailing = {
           expr = ''idr_glitchtip_provision_success{source="${unit}"} == 0'';
           for = "10m";

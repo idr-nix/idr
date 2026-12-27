@@ -30,7 +30,8 @@ top: {lib, ...}: {
         mkdir $out && cd $out
         export STEPPATH=$TMPDIR/step
         step certificate create "Test Root" root.crt root.key --profile root-ca --no-password --insecure --not-after 87600h
-        step certificate create "Test Intermediate" intermediate.crt intermediate.key --profile intermediate-ca --ca root.crt --ca-key root.key --no-password --insecure --not-after 87600h
+        # SCEP needs an RSA key.
+        step certificate create "Test Intermediate" intermediate.crt intermediate.key --kty RSA --profile intermediate-ca --ca root.crt --ca-key root.key --no-password --insecure --not-after 87600h
         step certificate create idp.example.test idp.crt idp.key --profile leaf --ca root.crt --ca-key root.key --no-password --insecure --not-after 87600h
         step crypto jwk create signing.pub.json signing.json --kty RSA --size 2048 --use sig --alg RS256 --no-password --insecure
         chmod 0644 *.key signing.json
@@ -53,6 +54,8 @@ top: {lib, ...}: {
           })
           ports);
       };
+      # The CA with another path in its database secret.
+      replaced.system.services.ca.idr.secrets.database.exec = lib.mkForce "printf %s /var/lib/step-ca-ca/replaced";
       waiting = {
         process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
         systemd.service.serviceConfig.DynamicUser = true;
@@ -129,6 +132,8 @@ top: {lib, ...}: {
                     dataSource = config.idr.secrets.database;
                   };
                   dnsNames = ["ca.example.test"];
+                  # step-ca listens there once it has something to serve.
+                  insecureAddress = "127.0.0.1:9080";
                   authority.provisioners = [
                     {
                       type = "ACME";
@@ -155,7 +160,21 @@ top: {lib, ...}: {
               systemd.service.serviceConfig.AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
             };
           };
-          specialisation.database.configuration.system.services.ca.idr.secrets.database.exec = lib.mkForce "printf %s /var/lib/step-ca-ca/replaced";
+          specialisation.database.configuration = replaced;
+          specialisation.crl.configuration = {
+            imports = [replaced];
+            system.services.ca.idr.step-ca.settings.crl.enabled = true;
+          };
+          specialisation.scep.configuration = {
+            imports = [replaced];
+            system.services.ca.idr.step-ca.settings.authority.provisioners = [
+              {
+                type = "SCEP";
+                name = "devices";
+                challenge = "test";
+              }
+            ];
+          };
           # A deployment adds a provisioner.
           specialisation.added.configuration.system.services.ca.idr.step-ca.settings.authority.provisioners = [
             {
@@ -274,6 +293,24 @@ top: {lib, ...}: {
             alpha.succeed("/run/booted-system/specialisation/database/bin/switch-to-configuration test")
             alpha.wait_until_succeeds("test -d /var/lib/step-ca-ca/replaced", timeout=60)
             assert alpha.succeed("systemctl show ca.service --property=MainPID --value") != running
+
+        with subtest("the plain HTTP listener starts and ends with what it serves"):
+            def get(url):
+                return inside(f"${lib.getExe pkgs.curl} -fsS --insecure -o /dev/null '{url}'", "ca")
+
+            def switch(name):
+                alpha.succeed(f"/run/booted-system/specialisation/{name}/bin/switch-to-configuration test")
+                # In its own namespace, before the mesh finds it ready.
+                alpha.wait_until_succeeds(get("https://[::1]:9000/health"), timeout=30)
+                assert alpha.succeed("systemctl show ca.service --property=NRestarts --value").strip() == "0"
+
+            switch("crl")
+            alpha.wait_until_succeeds(get("http://127.0.0.1:9080/crl"), timeout=10)
+            switch("database")
+            # Any answer, also a refusal, would be an open listener.
+            alpha.fail(get("http://127.0.0.1:9080/crl").replace("-fsS", "-sS"))
+            switch("scep")
+            alpha.wait_until_succeeds(get("http://127.0.0.1:9080/scep/devices?operation=GetCACaps"), timeout=10)
 
         with subtest("a person outside the mesh reaches step-ca through the ingress"):
             wait_registered(beta, "gateway")

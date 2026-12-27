@@ -5,13 +5,8 @@ top: {lib, ...}: {
     lastReviewedAt = 1797285043;
     reviewIntervalSec = 90 * 24 * 60 * 60;
   };
+  # Not in idr.packages: its version follows nixpkgs' glitchtip.
   perSystem = {pkgs, ...}: {
-    idr.packages.glitchtip-oidc = {
-      package = import ./oidc.nix pkgs.glitchtip;
-      update = pkgs.writers.writeNu "update-glitchtip-oidc" ''
-        ^nix flake update nixpkgs
-        ^nix build .#glitchtip-oidc
-      '';
-    };
+    packages.glitchtip-oidc = import ./oidc.nix pkgs.glitchtip;
   };
 }

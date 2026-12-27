@@ -21,7 +21,10 @@ top: {lib, ...}: {
       When nixpkgs has Forgejo 17.0.3 or later replace the generic package invocation with pkgs.forgejo.
       Drop the checkPhase override when buildGoModule runs go test on all packages together.
       When nix-update checks patches on multi-output packages, remove forUpdate and target forgejo directly.
-      When admin auth accepts credential files for OAuth and LDAP, use those flags and remove credentials.patch, the override and its updater.
+      When admin auth accepts credential files for OAuth and LDAP, use those flags and remove credentials.patch.
+      When update-oauth applies skip-local-2fa and an update that clears a source's SSH key attribute revokes the keys it brought in, remove login-sources.patch.
+      When Forgejo can prevent external accounts from changing email addresses in the web UI, activation and REST API, switch to that setting and remove manage-email.patch.
+      Remove the package override and its updater once no patches or overrides remain.
     '';
     lastReviewedAt = 1797206400;
     reviewIntervalSec = 30 * 24 * 60 * 60;

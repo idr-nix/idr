@@ -13,6 +13,7 @@ top: {lib, ...}: {
         "$y$jBT$i/Q8yyXxETpLKwKYZTicE0$wxfoPjVivejS0/wDISEFYM1bGL2VVq5SePGXSx68GS."
         "{ARGON2}$argon2id$v=19$m=65536,t=2,p=1$wvYVBW6Svr7GwpwF1mz7Ig$figcLNMi1umqcHhUw9nbmKEYhH7JyXfID2vWGWLINhg"
       ];
+      truncated = lib.removeSuffix "." (lib.head values);
       # A public fixture for a hash that reaches LDAP as a runtime credential.
       hash = value: {exec = "printf %s ${lib.escapeShellArg value}";};
     in {
@@ -34,9 +35,14 @@ top: {lib, ...}: {
                 inherit psk;
                 passwords = [current];
               };
+              clients.other = {
+                meshId = instances.beta.id;
+                inherit psk;
+                passwords = [{exec = "true";}];
+              };
               users.alice = {
                 mail = "alice@example.com";
-                passwordHashes = lib.mkDefault (map hash values);
+                passwordHashes = lib.mkDefault (map hash (values ++ [truncated]));
               };
               users.additional = {
                 uid = "guest";
@@ -50,7 +56,11 @@ top: {lib, ...}: {
           // {app.idr.mesh.peers.${id}.psk = psk;};
         specialisation = {
           secret.configuration.system.services = replicas (_: {
-            idr.ldap.users.additional.passwordHashes = lib.mkForce [(hash (lib.head values))];
+            idr.ldap = {
+              clients.other.passwords = lib.mkForce [next];
+              users.additional.passwordHashes = lib.mkForce [(hash (lib.head values))];
+              users.alice.passwordHashes = map hash (values ++ [(lib.last values)]);
+            };
           });
           overlap.configuration.system.services = replicas (_: {
             idr.ldap = {
@@ -114,6 +124,9 @@ top: {lib, ...}: {
               assert len(urls) == 2
               return urls
 
+          def unusable():
+              return [alpha.succeed(f"grep -v '^#' /run/ldap-{unit}/passwords.prom").strip() for unit in ("directory", "directory2")]
+
           def deploy(name):
               alpha.succeed(f"{system}/specialisation/{name}/bin/switch-to-configuration test", timeout=150)
               return servers()
@@ -153,10 +166,19 @@ top: {lib, ...}: {
                   assert "(53)" in beta.fail(inside(f"ldapmodify -x -H {url} {credentials} -f /etc/change.ldif 2>&1"))
                   assert "(53)" in beta.fail(inside(f"ldappasswd -x -H {url} {credentials} -s invalid uid=alice,ou=users,{base} 2>&1"))
 
-          with subtest("a secret-only deployment replaces the runtime hash on both replicas"):
+          with subtest("a secret without a password costs only the login through it"):
+              assert unusable() == ["idr_ldap_unusable_passwords 2"] * 2
+              journal = alpha.succeed("journalctl --unit=directory --output=cat")
+              for account in ("password 3 of uid=alice,", "password 1 of cn=other,"):
+                  assert account in journal
+              assert "${truncated}" not in journal
+
+          with subtest("a secret-only deployment replaces the runtime hash and the unusable passwords on both replicas"):
               for server in deploy("secret"):
                   beta.succeed(bind(guest.replace("additional-password", "directory-password"), server))
+                  beta.succeed(bind(new_reader.replace("cn=reader", "cn=other"), server))
                   beta.fail(bind(guest, server))
+              assert unusable() == ["idr_ldap_unusable_passwords 0"] * 2
 
           with subtest("rotate a reader with overlap, remove a team hash and change membership"):
               for server in deploy("overlap"):
