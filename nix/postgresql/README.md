@@ -184,7 +184,16 @@ puts [PgBouncer](https://www.pgbouncer.org) in front of Envoy, at port
 transaction; `pgbouncer.settings` takes its
 [configuration](https://www.pgbouncer.org/config.html) by section, as
 `pgbouncer.pool_mode = "session"`. `port` stays Envoy's, for what needs a
-session of its own, such as migrations that take advisory locks.
+session of its own, such as migrations that take advisory locks. PgBouncer
+closes sessions that are still open ten seconds after it is told to stop.
+
+With [rolling restarts](../mesh/README.md#health-checks-and-rolling-restarts),
+a deployment that changes Envoy or PgBouncer restarts the application by
+turns, and each replica keeps its connections until its turn. A change of
+only the helper units' own settings, such as `LimitNOFILE`, waits for the
+application's next restart. Without rolling restarts, a changed Envoy
+restarts at once and the application has to reconnect, while a new PgBouncer
+version restarts the application too.
 
 To run the application in another project, take the database's project as an
 input and list the application's machines in the PSK's `recipientMachines`.
@@ -217,11 +226,23 @@ for etcd or another member.
 [Rolling deployments](../mesh/README.md#health-checks-and-rolling-restarts)
 of a healthy cluster wait for the restarted member to become ready.
 
-To replace a machine, enable the role on the new one, wait until
-`idr-postgresql shop-db patronictl list` shows it streaming, then disable
-the old one, whose dataset stays until you destroy it. Roles that take
-the cluster's modules from the old machine, as from `db-1` above, take
-them from another one first.
+To replace one of the three machines, enable the role on the new one and
+wait until `idr-postgresql shop-db patronictl list` shows it streaming.
+Roles that take the cluster's modules from the old machine, as from
+`db-1` above, must take them from another one before you disable it.
+
+The role also runs a [mesh etcd member](../etcd/README.md#identical-vms).
+On an authorized client of `shop-store`, set `ETCDCTL_ENDPOINTS` to
+`http://aaaaaaaaaaaa.mesh:2379` in this example. Run `etcdctl member list -w table`
+and match `NAME` to the `state` field of `/p1/shop-store/instance-name.json`
+on the old and new machines. Record the old member's `ID` and wait for the
+new member's `IS LEARNER` to be `false`.
+
+Disable the role on the old machine. Its datasets stay until you destroy
+them. While all three remaining voters are online, retire the stopped
+member with `etcdctl member remove <old-id>` against `shop-store`. Until
+then, quorum requires three votes out of four. Confirm the list shows only
+the three remaining voters before restarting or replacing another machine.
 
 ### Roles, databases and settings
 
@@ -366,6 +387,11 @@ in {
   }];
 };
 ```
+
+The ingress also lets the database reach its HTTPS port, for the provider's
+keys, with
+`idr.mesh.peers."<database mesh id>".inbound.https = {proto = "tcp"; port = 443;};`
+in `system.services.ingress`.
 
 Authelia's client for PostgreSQL is public, logs in with the device flow and
 issues JWT access tokens for the audience `postgres`, with the groups:
@@ -545,7 +571,8 @@ backup loops write their own metrics to `metrics.prom` and `backup.prom`
 in the member's state directory. All three use the member's source, for
 example `source="shop-db"`. Alert when, for several minutes:
 
-- `sum(patroni_primary) != 1` over a cluster's members: it has no primary.
+- `(sum(patroni_primary) or vector(0)) != 1` over a cluster's members: it has
+  no primary.
 - `idr_postgresql_apply_failing == 1`: the dynamic configuration, roles or
   databases are not applied; see the journal of `shop-db-apply`.
 - `idr_postgresql_archive_failing == 1` or `idr_postgresql_backup_failing == 1`:

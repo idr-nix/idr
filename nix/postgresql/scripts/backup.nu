@@ -25,14 +25,18 @@ def main [file: path] {
         let result = ^pgbackrest stanza-create | complete
         if $result.exit_code == 0 { $stanza = $status.timeline? } else { $stanza = null; print --stderr $result.stderr }
       }
+      # With any other status, as 99 for a repository that cannot be read, the
+      # report lacks backups that exist. A full one would expire them.
+      let unreadable = $before.repos? | default [] | where status.code not-in [0 1 2 3]
+      for repo in $unreadable { print --stderr $"No backup to repository ($repo.key): ($repo.status.message)" }
       let taken = if $before == null { [] } else {
-        $before.repos | each {|repo|
+        $before.repos | where status.code in [0 1 2 3] | each {|repo|
           let due = due ($before.backups | where repo == $repo.key) $member.backup.every
           if $due != null { ^pgbackrest backup $"--repo=($repo.key)" $"--type=($due)" | complete }
         }
       }
       for result in ($taken | where exit_code != 0) { print --stderr $result.stderr }
-      let failing = $stanza == null or $before == null or ($taken | any { $in.exit_code != 0 })
+      let failing = $stanza == null or $before == null or ($unreadable | is-not-empty) or ($taken | any { $in.exit_code != 0 })
       let after = if ($taken | is-empty) { $before } else { try { info $member.major } catch { $before } }
       write-metrics $member.backup.metrics ($after.backups? | default []) $failing
       sleep 5min

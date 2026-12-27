@@ -34,15 +34,60 @@ top: {lib, ...}: {
         -- +goose Down
         ALTER TABLE entries DROP COLUMN amount;
       '';
+      conflict = pkgs.writeTextDir "003_conflict.sql" ''
+        -- +goose Up
+        SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+        UPDATE entries SET amount = amount + 1;
+        -- +goose Down
+        UPDATE entries SET amount = amount - 1;
+      '';
+      # Holds the entries until the migration waits for them. Its commit then
+      # takes the migration's snapshot away.
+      competitor = pkgs.writeText "competitor.sql" ''
+        DO $$ BEGIN
+          UPDATE entries SET amount = amount;
+          WHILE NOT EXISTS (SELECT FROM pg_locks WHERE NOT granted) LOOP
+            PERFORM pg_sleep(0.1);
+          END LOOP;
+        END $$;
+      '';
       release = {
         systemd.service.environment.SHOP_RELEASE = "2";
-        services.migrate.idr.goose.migrationsDirs = [amount];
+        services.migrate.idr.goose = {
+          migrationsDirs = [amount];
+          connectTimeoutSeconds = 300;
+        };
       };
     in {
       imports = [(lib.modules.importApply ../../postgresql/checks/fixture.nix {inherit top;})];
       name = "goose";
 
-      nodes.alpha = {
+      nodes.alpha = {extendModules, ...}: let
+        migration = driver: dbString: {
+          imports = [migrator];
+          idr.goose = {inherit driver dbString;};
+        };
+        invalid = {
+          slash = migration "mysql" "shop:a/b@tcp(db:3306)/shop";
+          question = migration "tidb" "shop:a?b@tcp(db:3306)/shop";
+          hash = migration "starrocks" "shop:a#b@c@tcp(db:3306)/shop";
+        };
+        public = "shop@tcp(db:3306)/shop@west";
+        examples.system.services = invalid // {valid = migration "mysql" public;};
+        cases = (extendModules {modules = [examples];}).config;
+        refused = name:
+          lib.any (a: !a.assertion && lib.hasInfix "Keep passwords" a.message) cases.system.services.${name}.assertions
+          && !(cases.systemd.services.${name}.environment ? GOOSE_DBSTRING);
+      in {
+        assertions = [
+          {
+            assertion =
+              lib.all refused (lib.attrNames invalid)
+              && lib.all (a: a.assertion) cases.system.services.valid.assertions
+              && cases.systemd.services.valid.environment.GOOSE_DBSTRING == public;
+            message = "Goose must reject inline MySQL passwords and allow @ in a database name.";
+          }
+        ];
         system.services.orders = {
           imports = [postgresqlFixture.orders];
           idr.postgresql = {
@@ -75,7 +120,7 @@ top: {lib, ...}: {
             inherit password;
           };
         };
-        specialisation.updated.configuration.system.services.schema.idr.goose.migrationsDirs = [amount];
+        specialisation.updated.configuration.system.services.schema.idr.goose.migrationsDirs = [amount conflict];
         system.services.local = {
           imports = [top.self.modules.service.goose];
           idr.goose = {
@@ -95,7 +140,7 @@ top: {lib, ...}: {
       };
       nodes.beta = {
         system.services.shop = {config, ...}: let
-          migrate = "${config.services.migrate.systemd.unitName}.service";
+          inherit (config.services) migrate;
         in {
           imports = [clients.shop.module postgresqlFixture.client];
           idr.mesh.rolling.enable = true;
@@ -108,6 +153,8 @@ top: {lib, ...}: {
           ];
           services.migrate = {
             imports = [migrator clients.migrator.module];
+            # The first boot of the database takes longer.
+            idr.goose.connectTimeoutSeconds = lib.mkDefault 10;
             idr.postgresql-client.migrator.pgbouncer = {
               enable = true;
               # A session lock must never go through this transaction pool.
@@ -115,15 +162,15 @@ top: {lib, ...}: {
             };
           };
           systemd.service = {
-            after = [migrate];
-            serviceConfig.ExecCondition = "${pkgs.pkgsLinux.systemd}/bin/systemctl is-active --quiet ${migrate}";
+            after = ["${migrate.systemd.unitName}.service"];
+            serviceConfig.ExecCondition = lib.escapeShellArgs migrate.idr.goose.check;
           };
         };
         specialisation.updated.configuration.system.services.shop = release;
         specialisation.broken.configuration.system.services.shop = {
           imports = [release];
           services.migrate.idr.goose.migrationsDirs = [
-            (pkgs.writeTextDir "003_broken.sql" ''
+            (pkgs.writeTextDir "004_broken.sql" ''
               -- +goose Up
               DROP TABLE entries;
               SELECT 1/0;
@@ -139,6 +186,9 @@ top: {lib, ...}: {
         def history():
             return query(alpha, "SELECT string_agg(version_id::text, ',' ORDER BY version_id) FROM history WHERE version_id > 0 AND is_applied", "shop")
 
+        def entries():
+            return beta.wait_until_succeeds(client("shop", "SELECT id, amount FROM entries"), timeout=90).strip()
+
         def invocation(machine, service):
             return machine.succeed(f"systemctl show {service} -p InvocationID --value").strip()
 
@@ -148,7 +198,7 @@ top: {lib, ...}: {
             beta.wait_for_unit("shop-migrate.service")
             beta.wait_for_unit("shop.service")
             assert history() == "1"
-            beta.wait_until_succeeds(client("shop", "INSERT INTO entries VALUES (1)"), timeout=30)
+            beta.wait_until_succeeds(client("shop", "INSERT INTO entries VALUES (1)"), timeout=90)
             beta.fail(client("shop", "DELETE FROM history"), client("shop", "DROP TABLE entries"))
             alpha.wait_for_unit("local.service")
             assert alpha.succeed("${lib.getExe pkgs.sqlite} /var/lib/local/data.sqlite 'SELECT count(*) FROM local'").strip() == "0"
@@ -157,42 +207,54 @@ top: {lib, ...}: {
         with subtest("a rolling deployment starts the new application after migrating"):
             first = invocation(beta, "shop")
             beta.succeed(updated)
-            beta.wait_until_succeeds("idr-mesh status | jq -e '.workloads.shop.rollout.current'", timeout=60)
+            beta.wait_until_succeeds("idr-mesh status | jq -e '.workloads.shop.rollout.current'", timeout=90)
             running = invocation(beta, "shop")
             assert running and running != first and history() == "1,2"
             beta.succeed("grep -zFxq SHOP_RELEASE=2 /proc/$(systemctl show -p MainPID --value shop)/environ")
             beta.succeed("test $(systemctl show shop -p ExecMainStartTimestampMonotonic --value) -ge $(systemctl show shop-migrate -p ActiveEnterTimestampMonotonic --value)")
-            assert beta.succeed(client("shop", "SELECT id, amount FROM entries")).strip() == "1|10"
+            assert entries() == "1|10"
 
-        with subtest("a new directory changes only the affected database"):
+        with subtest("a new directory changes only the affected database, despite a conflicting session"):
             local = invocation(alpha, "local")
             initial = invocation(alpha, "schema")
+            alpha.execute("idr-postgresql orders -XAtq -d shop < ${competitor} >&2 &")
+            alpha.wait_until_succeeds("idr-postgresql orders -XAtq -c 'SELECT wait_event FROM pg_stat_activity' | grep -x PgSleep", timeout=30)
             alpha.succeed(updated)
             migrated = invocation(alpha, "schema")
-            assert migrated and initial != migrated and history() == "1,2"
+            assert migrated and initial != migrated and history() == "1,2,3"
+            alpha.succeed("journalctl -b -u schema -o cat | grep 'SQLSTATE 40001'")
+            assert query(alpha, "SELECT id, amount FROM entries", "shop") == "1|11"
             alpha.succeed(updated)
             assert invocation(alpha, "schema") == migrated and invocation(alpha, "local") == local
 
         with subtest("failed SQL blocks new starts and leaves the running replica serving"):
             beta.fail("/run/booted-system/specialisation/broken/bin/switch-to-configuration test")
-            beta.succeed("systemctl is-failed shop-migrate")
             assert invocation(beta, "shop") == running
-            assert beta.succeed(client("shop", "SELECT id, amount FROM entries")).strip() == "1|10"
+            assert entries() == "1|11"
             beta.succeed("systemctl stop shop", "systemctl start shop")
             beta.fail("systemctl is-active shop")
+            # Not in auto-restart.
+            beta.succeed("systemctl is-failed shop-migrate")
             assert beta.succeed("journalctl -b -u shop-migrate -o cat").count("division by zero") == 1
-            assert history() == "1,2"
+            assert history() == "1,2,3"
 
         with subtest("correcting just the migrations starts the blocked release"):
             beta.succeed(updated)
             beta.wait_for_unit("shop.service")
-            assert beta.succeed(client("shop", "SELECT id, amount FROM entries")).strip() == "1|10"
+            assert entries() == "1|11"
 
-        with subtest("rollback preserves the newer schema"):
-            beta.succeed("/run/booted-system/bin/switch-to-configuration test")
-            beta.wait_for_unit("shop.service")
-            assert beta.succeed(client("shop", "SELECT id, amount FROM entries")).strip() == "1|10"
-            assert history() == "1,2"
+        with subtest("a rollback without the database ends, and recovers once it returns"):
+            alpha.succeed("systemctl stop orders")
+            beta.wait_until_succeeds("idr-mesh status | jq -e '.workloads.shop.ready | not'", timeout=60)
+            # The second one finds systemd between its attempts.
+            for _ in range(2):
+                assert beta.execute("timeout 90 /run/booted-system/bin/switch-to-configuration test >&2")[0] == 4
+            beta.fail("systemctl is-active shop")
+            alpha.succeed("systemctl start orders")
+            beta.wait_until_succeeds("systemctl is-active shop", timeout=180)
+            # The newer schema stays.
+            assert entries() == "1|11"
+            assert history() == "1,2,3"
       '';
     });
   };

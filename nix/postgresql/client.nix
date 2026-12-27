@@ -28,7 +28,15 @@
     else builtins.substring 0 16 (builtins.hashString "sha256" name);
   proxyUnit = "postgresql-${suffix}";
   bouncerUnit = "pgbouncer-${suffix}";
-  bouncerFile = "pgbouncer-${suffix}.ini";
+  # Rolling restarts give turns to the application's main unit alone.
+  inTurn = config.idr.mesh.rolling.enable;
+  # PgBouncer rereads its file before the application's turn, in which Envoy
+  # moves to another port: such a change names another file. Without turns,
+  # Envoy moves in the switch, as PgBouncer rereads its file.
+  bouncerFile = "pgbouncer-${suffix}${lib.optionalString inTurn "-${toString own.port}"}.ini";
+  helpers = [proxyUnit] ++ lib.optional bouncer.enable bouncerUnit;
+  replaced = lib.optional inTurn proxyUnit ++ lib.optional bouncer.enable bouncerUnit;
+  unitOf = helper: "${config.systemd.unitName}-${helper}.service";
   # The port that the service connects to.
   port =
     if bouncer.enable
@@ -39,6 +47,7 @@
   users = pkgs.writeText "pgbouncer-${service.id}-${suffix}-users" "\"${lib.replaceStrings ["\""] ["\"\""] name}\" \"\"\n";
   primary = import ./primary.nix service;
   envoy = top.self.packages.${pkgs.stdenv.hostPlatform.system}.envoy;
+  systemctl = lib.getExe' systemdPackage "systemctl";
   inherit (own) replicas;
   # The primary always fails /replica. Envoy normally spills a fraction of
   # traffic to the next priority below 72% health, even with a good reader.
@@ -93,6 +102,60 @@
       clusters = [primary] ++ lib.optionals replicas.enable ([readers] ++ lib.optional replicas.fallbackToPrimary fallback);
     };
   });
+  proxyCommand = "${lib.getExe envoy} --disable-hot-restart --concurrency 1 -c ${proxy}";
+  # The settings that PgBouncer's source marks CF_NO_RELOAD.
+  startOnly = builtins.toJSON (lib.intersectAttrs (lib.genAttrs [
+      "disable_pqexec"
+      "job_name"
+      "listen_addr"
+      "listen_backlog"
+      "listen_port"
+      "pidfile"
+      "pkt_buf"
+      "resolv_conf"
+      "service_name"
+      "so_reuseport"
+      "track_extra_parameters"
+      "unix_socket_dir"
+      "unix_socket_group"
+      "unix_socket_mode"
+      "user"
+    ] (_: null))
+    bouncer.settings.pgbouncer);
+  # The application's start replaces a helper of another definition. Until
+  # then, as while it waits for its turn, it needs the running one. With
+  # PartOf, a helper would restart also when the turn is refused.
+  replace = pkgs.writers.writeNu "idr-postgresql-client-replace" ''
+    def main [...units: string] {
+      let old = $units | where {|unit| outdated $unit}
+      if ($old | is-empty) { return }
+      # One can take over the port of the other.
+      ^${systemctl} stop ...$old
+      ^${systemctl} start ...$old
+    }
+
+    def outdated [unit: string] {
+      let process = ^${systemctl} show --value --property=MainPID $unit | str trim
+      if $process == "0" { return false }
+      let started = try { open --raw $"/proc/($process)/root/run/credentials/($unit)/definition" } catch { "unknown" }
+      not (open --raw $"/etc/systemd/system/($unit)" | str contains $"definition:($started)")
+    }
+  '';
+  replaceable = helper: {
+    # NixOS does not reload a unit that it leaves running with another
+    # definition: without turns, PgBouncer would miss Envoy's new port.
+    restartIfChanged = !inTurn;
+    # The definition that this process started with, for `replace`. A copy of
+    # the unit's file could be newer: a deployment changes the file seconds
+    # before systemd rereads it.
+    serviceConfig.SetCredential = [
+      "definition:${builtins.hashString "sha256" (builtins.toJSON [
+        (removeAttrs helper.config.serviceConfig ["SetCredential"])
+        helper.config.environment
+        helper.config.restartTriggers
+      ])}"
+    ];
+  };
   # Wait for the listener even when the cluster is still electing its primary.
   wait = pkgs.writers.writeNu "wait-for-envoy" ''
     def main [port: int] {
@@ -145,19 +208,25 @@ in {
     };
 
     # A service with several clusters' modules sets these itself.
-    systemd.service = {
+    systemd.service = main: {
       environment = lib.mapAttrs (_: lib.mkDefault) own.environment;
-      after = map (unit: "${config.systemd.unitName}-${unit}.service") ([proxyUnit] ++ lib.optional bouncer.enable bouncerUnit);
+      after = map unitOf helpers;
+      restartTriggers =
+        lib.throwIf (replaced != [] && main.config.reloadIfChanged)
+        "The PostgreSQL client ${name} of ${config.systemd.unitName} needs a service that a deployment restarts: use reloadTriggers in place of reloadIfChanged."
+        (lib.optional inTurn proxyCommand ++ lib.optionals bouncer.enable [(lib.getExe pkgs.pgbouncer) startOnly]);
+      serviceConfig.ExecStartPre = lib.mkIf (replaced != []) (lib.mkBefore ["+${replace} ${lib.concatMapStringsSep " " unitOf replaced}"]);
     };
 
-    idr.mesh.units = [proxyUnit] ++ lib.optional bouncer.enable bouncerUnit;
+    idr.mesh.units = helpers;
     systemd.services = lib.mkMerge [
       {
         ${proxyUnit} = {
+          imports = lib.optional inTurn replaceable;
           description = "Envoy to the primary of PostgreSQL ${service.id} for ${name}";
           serviceConfig = {
             Type = "exec";
-            ExecStart = "${lib.getExe envoy} --disable-hot-restart --concurrency 1 -c ${proxy}";
+            ExecStart = proxyCommand;
             ExecStartPost = "${wait} ${toString own.port}";
             DynamicUser = true;
             Restart = "always";
@@ -167,11 +236,17 @@ in {
       }
       (lib.mkIf bouncer.enable {
         ${bouncerUnit} = {
+          imports = [replaceable];
           description = "PgBouncer to PostgreSQL ${service.id} for ${name}";
+          restartTriggers = [startOnly];
           reloadTriggers = [config.configData.${bouncerFile}.text];
           serviceConfig = {
             Type = "notify-reload";
             ExecStart = "${lib.getExe pkgs.pgbouncer} ${config.configData.${bouncerFile}.path}";
+            # SIGTERM would wait for every client to disconnect, also those of
+            # the application's other units, which keep their connections.
+            KillSignal = "SIGINT";
+            TimeoutStopSec = 10;
             DynamicUser = true;
             LimitNOFILE = 65536;
             Restart = "always";

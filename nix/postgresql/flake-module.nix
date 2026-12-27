@@ -22,6 +22,17 @@ top: {lib, ...}: {
     };
   };
 
+  idr.reminders.pgbouncer-start-only = {
+    description = ''
+      Compare `startOnly` in nix/postgresql/client.nix with the settings
+      that PgBouncer's source marks CF_NO_RELOAD (src/main.c), for the
+      version in nixpkgs. A setting that is missing from the list applies
+      by a reload, which PgBouncer ignores for it.
+    '';
+    lastReviewedAt = 1798329600; # 2026-12-27 UTC
+    reviewIntervalSec = 182 * 24 * 60 * 60;
+  };
+
   idr.reminders.pgbackrest = {
     description = ''
       Once nixpkgs packages pgBackRest 2.60.1 or newer, use pkgs.pgbackrest

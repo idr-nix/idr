@@ -22,21 +22,19 @@ in {
   close_connections_on_host_health_failure = true;
   common_lb_config.healthy_panic_threshold.value = 0;
   health_checks = [
-    ({
-        timeout = "2s";
-        interval = "2s";
-        unhealthy_threshold = 2;
-        healthy_threshold = 1;
-        http_health_check.path =
-          if replicaLag == null
-          then "/primary"
-          else "/replica?lag=${replicaLag}";
-      }
-      // (
+    {
+      timeout = "2s";
+      interval = "2s";
+      # Without it, Envoy checks a member again only after a minute until its
+      # first connection, which a failed first check of the primary prevents.
+      no_traffic_interval = "2s";
+      unhealthy_threshold = 2;
+      healthy_threshold = 1;
+      http_health_check.path =
         if replicaLag == null
-        then {}
-        else {no_traffic_interval = "2s";}
-      ))
+        then "/primary"
+        else "/replica?lag=${replicaLag}";
+    }
   ];
   load_assignment = {
     cluster_name = cluster;

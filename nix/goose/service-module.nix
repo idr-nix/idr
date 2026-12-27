@@ -13,12 +13,37 @@ top: {
     ++ lib.attrValues (config.idr.yugabytedb-client or {});
   fromClient = cfg.dbString == null;
   secret = top.idr-lib.isSecret cfg.dbString;
+  inlinePassword =
+    lib.isString cfg.dbString
+    && (
+      builtins.match "([^:/?#]+://)?[^/?#@]*:[^/?#@]*@.*" cfg.dbString
+      != null
+      # MySQL takes the first colon before the last @ preceding the last /.
+      # An @ in the database name or query is outside the credentials.
+      || (lib.elem cfg.driver ["mysql" "tidb" "starrocks"] && builtins.match "[^:]*:.*@.*/.*" cfg.dbString != null)
+      || builtins.match "(.*[?&;[:space:]])?(password|pwd)[[:space:]]*=.*" (lib.toLower cfg.dbString) != null
+    );
   postgres = lib.elem cfg.driver ["postgres" "pgx"];
   hasLock = postgres || cfg.driver == "mysql";
   lockTimeout =
     if cfg.migrationLock
     then cfg.migrationLockTimeoutSeconds
     else 0;
+  unit = "${config.systemd.unitName}.service";
+  # As an ExecCondition, 255 fails the application's start, which its own
+  # Restart= then repeats. Other codes skip the start: a stopped migrator is
+  # started by the deployment that stopped it, and a failed migration needs a
+  # new one.
+  check =
+    pkgs.writers.writeNu "goose-check" {
+      # Nushell complains on every run in a unit without a home directory.
+      makeWrapperArgs = ["--set" "XDG_CONFIG_HOME" "/var/empty"];
+    } ''
+      def main [unit: string] {
+        let state = ^${systemdPackage}/bin/systemctl is-active $unit | complete | get stdout | str trim
+        exit (match $state { active => 0, inactive | failed => 1, _ => 255 })
+      }
+    '';
   # Environment= expands systemd specifiers, including in percent-encoded URLs.
   escape = lib.replaceStrings ["%"] ["%%"];
 
@@ -93,7 +118,7 @@ in {
     connectTimeoutSeconds = mkOption {
       type = types.ints.positive;
       default = 300;
-      description = "How many seconds Goose waits for the initial database connection.";
+      description = "How many seconds Goose waits for the initial database connection, and for how long it repeats a PostgreSQL or YSQL migration in a transaction that a conflict or a lost connection interrupted. A start that follows a failure waits 10 seconds at most.";
     };
     migrationLock = mkOption {
       type = types.bool;
@@ -105,6 +130,19 @@ in {
       type = types.ints.positive;
       default = 300;
       description = "How many seconds Goose waits for the migration lock.";
+    };
+    check = mkOption {
+      type = types.listOf types.str;
+      default = ["${check}" unit];
+      defaultText = lib.literalMD "a program and the name of this service's unit";
+      readOnly = true;
+      description = ''
+        Command that tells whether this service applied its migrations, for
+        the `ExecCondition` or `idr.mesh.rolling.restartCheck` of an
+        application. It exits with 0 if so, with 255 while Goose is still
+        trying, and with 1 if Goose is stopped, or waits for a deployment
+        because a migration failed or Goose was killed.
+      '';
     };
   };
 
@@ -119,13 +157,7 @@ in {
         message = "idr.goose.password needs a public connection URL or MySQL DSN with a user name.";
       }
       {
-        assertion =
-          !lib.isString cfg.dbString
-          || (
-            builtins.match "([^:/?#]+://)?[^/?#@]*:[^/?#@]*@.*" cfg.dbString
-            == null
-            && builtins.match "(.*[?&;[:space:]])?(password|pwd)[[:space:]]*=.*" (lib.toLower cfg.dbString) == null
-          );
+        assertion = !inlinePassword;
         message = "Keep passwords out of the Nix store. Set idr.goose.password or give dbString as a secret.";
       }
       {
@@ -154,6 +186,7 @@ in {
     process.argv =
       [
         (lib.getExe cfg.package)
+        "-unit=${unit}"
         "-connect-timeout=${toString cfg.connectTimeoutSeconds}s"
         "-lock-timeout=${toString lockTimeout}"
       ]
@@ -167,7 +200,7 @@ in {
         GOOSE_DRIVER = cfg.driver;
         GOOSE_MIGRATION_DIR = "${migrations}";
         GOOSE_TABLE = escape cfg.migrationsTable;
-        GOOSE_DBSTRING = lib.mkIf (!secret) (
+        GOOSE_DBSTRING = lib.mkIf (!secret && !inlinePassword) (
           if fromClient
           then "sslmode=disable"
           else escape cfg.dbString
@@ -178,6 +211,17 @@ in {
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
+        # As any mesh workload. A migration that failed by itself waits for a
+        # deployment, as it can have been applied in part. So can the one in
+        # which Goose was killed or, with status 2, crashed.
+        Restart = "on-failure";
+        RestartPreventExitStatus = "65 2 SIGKILL";
+        # Long against the up to ten seconds that a retry waits: the start of
+        # multi-user.target, and so a deployment, needs a moment in which no
+        # migrator on the machine is starting. A fixed delay can keep several
+        # of them taking turns.
+        RestartSec = 30;
+        RestartRandomizedDelaySec = 30;
         DynamicUser = true;
         LoadCredential =
           lib.optional secret "dbstring:${cfg.dbString.path}"

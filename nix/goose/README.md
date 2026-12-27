@@ -128,14 +128,14 @@ To run Goose as a sub-service in the PostgreSQL example, replace
 ```nix
 system.services.shop = {config, ...}: let
   migration = "${config.services.migrate.systemd.unitName}.service";
-  checkMigration = ["${pkgs.systemd}/bin/systemctl" "is-active" "--quiet" migration];
+  checkMigration = config.services.migrate.idr.goose.check;
 in {
   imports = [db.clients.shop.module];
   services.migrate = migrate;
   idr.mesh.rolling.enable = true;
   systemd.service = {
     after = [migration];
-    serviceConfig.ExecCondition = lib.concatStringsSep " " checkMigration;
+    serviceConfig.ExecCondition = lib.escapeShellArgs checkMigration;
   };
   process.argv = [(lib.getExe shop)];
 };
@@ -144,6 +144,16 @@ in {
 At boot, `after` puts Goose first. `ExecCondition` lets the shop start
 only after the local migration succeeds. A `requires` dependency would
 stop the shop whenever a deployment stops Goose.
+
+While the database is away, Goose keeps trying and the shop waits for it:
+both start by themselves once the database is back, without a new
+deployment. A migration that itself fails stays failed. Correct it and
+deploy again. On PostgreSQL and YSQL, Goose repeats a migration that a
+conflict or a lost session interrupted, so on YSQL, which commits schema
+changes at once, write migrations that are safe to repeat. An interrupted
+`NO TRANSACTION` migration, or one of another driver, stays failed too:
+check what it applied, make the file safe to repeat, and deploy again. The
+same holds after Goose was killed, as by the OOM killer.
 
 The example packages the SQL files with the shop. A change to any SQL
 file gives the shop executable a new Nix store path. This triggers a
@@ -171,10 +181,9 @@ idr.mesh.rolling = {
 ```
 
 For several databases, declare one migration service per database.
-List the units in `after`. Give `ExecCondition` one command per unit.
-For background restarts, use a `restartCheck` script that checks each unit
-separately. A single `systemctl is-active` command succeeds if any listed
-unit is active.
+List the units in `after`. Give `ExecCondition` the `idr.goose.check` of
+each migration, one command per unit. For background restarts, use a
+`restartCheck` script that runs each of them.
 
 ### Deployment
 

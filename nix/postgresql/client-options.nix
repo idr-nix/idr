@@ -31,7 +31,7 @@ in {
         };
         port = mkOption {
           type = types.port;
-          description = "Envoy's port on the workload's loopback addresses; two clusters need two. By default the cluster's port.";
+          description = "Envoy's port on the workload's loopback addresses; two clusters need two. By default the cluster's port. A change restarts the application. Only with PgBouncer and without `idr.mesh.rolling` does the application keep running, and PgBouncer reloads.";
         };
         replicas = {
           enable = lib.mkEnableOption "a separate loopback listener for read replicas";
@@ -72,7 +72,9 @@ in {
               `1`. By default PgBouncer listens on the workload's loopback
               addresses at port 6432, admits the client's role without a
               password, pools by transaction, and leads every database to
-              Envoy. A change applies by a reload.
+              Envoy. A change applies by a reload. A setting that PgBouncer
+              reads only at its start, such as `listen_port`, restarts the
+              application instead, and PgBouncer with it.
             '';
           };
         };

@@ -1,12 +1,12 @@
 # The cluster `orders` with a member on alpha and on beta. alpha's shop
-# and billing connect with libpq's environment alone, through Envoy in
-# their workloads, billing's through PgBouncer in front of it, which follows
-# a failover too; beta's other reaches the port without being a client
-# and is refused. Settings apply without a restart, and those that need
-# one when restarted; a new
-# package restarts the members by turns; a crashed primary fails over
-# without losing an acknowledged commit and rejoins; a removed client
-# loses its login.
+# and the two replicas of billing connect with libpq's environment alone,
+# through Envoy in their workloads, billing's through PgBouncer in front of
+# it, which follows a failover too; beta's other reaches the port without
+# being a client and is refused. Settings apply without a restart, and those
+# that need one when restarted; a new package restarts the members by turns,
+# and new ports of Envoy and PgBouncer the replicas with them; a crashed
+# primary fails over without losing an acknowledged commit and rejoins; a
+# removed client loses its login.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: {
     checks.postgresql-cluster = pkgs.testers.runNixOSTest ({
@@ -56,6 +56,18 @@ top: {lib, ...}: {
               };
             };
           };
+          system.services.billing = {
+            imports = [top.self.modules.service.mesh nodes.alpha.system.services.orders.idr.postgresql.clients.billing.module client];
+            idr.mesh = {
+              id = billingId;
+              rolling.enable = true;
+              healthChecks.database.exec = [(lib.getExe' pkgs.postgresql_18 "psql") "-c" "SELECT 1"];
+            };
+            idr.postgresql-client.billing.pgbouncer = {
+              enable = true;
+              settings.pgbouncer.stats_users = "billing";
+            };
+          };
           specialisation = let
             settings = {
               work_mem = "16MB";
@@ -67,10 +79,20 @@ top: {lib, ...}: {
                 databases = lib.mkIf (!config.test.shopRemoved) {shop.extensions = ["vector"];};
                 inherit settings;
               };
+              system.services.billing.idr.postgresql-client.billing = {
+                port = 5440;
+                pgbouncer.settings.pgbouncer.listen_port = 6433;
+              };
             };
           in {
             settings.configuration = {
-              system.services.orders.idr.postgresql.settings = settings;
+              system.services.orders.idr.postgresql.settings =
+                settings
+                // {
+                  archive_command = "cp %p /var/lib/postgresql-orders/archived-%f";
+                  archive_mode = "always";
+                };
+              system.services.billing.idr.postgresql-client.billing.pgbouncer.settings.pgbouncer.default_pool_size = 10;
               networking.hosts."127.0.0.99" = ["new-host.example.test"];
             };
             upgrade.configuration = upgrade;
@@ -88,17 +110,10 @@ top: {lib, ...}: {
       nodes = {
         alpha = {
           imports = [member];
-          system.services = {
-            shop = {
-              imports = [top.self.modules.service.mesh nodes.alpha.system.services.orders.idr.postgresql.clients.shop.module client];
-              idr.mesh.id = shopId;
-              idr.postgresql-client.shop.replicas.enable = true;
-            };
-            billing = {
-              imports = [top.self.modules.service.mesh nodes.alpha.system.services.orders.idr.postgresql.clients.billing.module client];
-              idr.mesh.id = billingId;
-              idr.postgresql-client.billing.pgbouncer.enable = true;
-            };
+          system.services.shop = {
+            imports = [top.self.modules.service.mesh nodes.alpha.system.services.orders.idr.postgresql.clients.shop.module client];
+            idr.mesh.id = shopId;
+            idr.postgresql-client.shop.replicas.enable = true;
           };
         };
         beta = {
@@ -136,7 +151,17 @@ top: {lib, ...}: {
 
         def switch(name):
             for machine in members.values():
-                machine.succeed(f"/run/booted-system/specialisation/{name}/bin/switch-to-configuration test")
+                machine.succeed(f"systemd-run --no-block --unit=switch-{name} --property=Type=oneshot --remain-after-exit "
+                                f"/run/booted-system/specialisation/{name}/bin/switch-to-configuration test")
+            for machine in members.values():
+                machine.wait_for_unit(f"switch-{name}.service", timeout=300)
+
+        # When the unit left the state active and entered it again, in microseconds.
+        def restarted(machine, unit):
+            return [
+                int(machine.succeed(f"date -d \"$(systemctl show {unit} -P {edge}Timestamp --timestamp=us+utc)\" +%s%6N"))
+                for edge in ("ActiveExit", "ActiveEnter")
+            ]
 
         def started():
             return {name: query(machine, "SELECT pg_postmaster_start_time()") for name, machine in members.items()}
@@ -212,6 +237,15 @@ top: {lib, ...}: {
             assert query(primary, "SELECT pg_has_role('billing', 'pg_read_all_data', 'MEMBER')") == "t"
             assert query(primary, "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'shop'") == "shop"
 
+        with subtest("a client's Envoy soon repeats a failed first check of the primary"):
+            nft = "ip netns exec idr-mesh-shop nft"
+            alpha.succeed(
+                f"{nft} 'add table inet block; add chain inet block out {{ type filter hook output priority -300; }}; add rule inet block out tcp dport ${toString (import ../api-port.nix)} drop'",
+                "systemctl restart shop-postgresql-shop.service",
+                f"sleep 3; {nft} delete table inet block",
+            )
+            alpha.wait_until_succeeds(client("shop", "SELECT 1"), timeout=15)
+
         with subtest("a lagging standby leaves the read pool and catches up"):
             reader("t")
             standby = next(m for m in members.values() if m != leader())
@@ -231,19 +265,28 @@ top: {lib, ...}: {
             before = started()
             primary = leader()
             query(primary, "COMMENT ON ROLE billing IS 'accounts'; GRANT pg_monitor TO billing")
+            pool = alpha.succeed("systemctl show billing-pgbouncer-billing -P InvocationID")
             switch("settings")
+            # PgBouncer has reloaded, so that the application's next start keeps it.
+            alpha.succeed(client("billing") + " -d pgbouncer -c 'SHOW CONFIG' | grep '^default_pool_size|10|'", "systemctl restart billing")
+            assert alpha.succeed("systemctl show billing-pgbouncer-billing -P InvocationID") == pool
             for machine in members.values():
                 machine.succeed("grep new-host.example.test /etc/hosts")
                 machine.succeed(inside("getent --no-addrconfig ahostsv6 ${storeId}.mesh | grep -F 'fdb4:cb46:ef1:'", "orders"))
                 machine.wait_until_succeeds("test \"$(idr-postgresql orders -XAtq -c 'SHOW work_mem')\" = 16MB", timeout=60)
                 machine.wait_until_succeeds(scrape("^patroni_pending_restart.* 1$"), timeout=60)
             assert started() == before
+            assert query(primary, "SHOW archive_mode") == "on"
+            query(primary, "SELECT pg_create_restore_point('after-settings')")
+            segment = query(primary, "SELECT pg_walfile_name(pg_switch_wal())")
+            primary.wait_until_succeeds(f"cd /var/lib/postgresql-orders && cmp pgdata/pg_wal/{segment} archived-{segment}", timeout=60)
             # The local scrape can see the flag before the next heartbeat
             # publishes it to etcd, where patronictl selects the members.
             retry(lambda _: {m["name"] for m in view() if m.get("pending_restart")} == set(by_name), timeout_seconds=60)
             alpha.succeed("idr-postgresql orders patronictl restart ${dbId} --pending --force")
             for machine in members.values():
                 machine.wait_until_succeeds("test \"$(idr-postgresql orders -XAtq -c 'SHOW max_connections')\" = 120", timeout=90)
+                assert query(machine, "SHOW archive_mode") == "always"
 
         with subtest("a new package restarts the members by turns while the shop writes"):
             writer = "\n".join([
@@ -261,15 +304,30 @@ top: {lib, ...}: {
             wait_settled()
             after = started()
             assert all(after[name] != before[name] for name in members), (before, after)
+            first, second = sorted(restarted(machine, "orders") for machine in members.values())
+            assert first[1] < second[0], (first, second)
             primary = leader()
+            assert query(primary, "SHOW archive_command") == "true"
+            assert query(primary, "SHOW archive_mode") == "on"
             primary.wait_until_succeeds("idr-postgresql orders -XAtq -d shop -c \"SELECT 1 FROM pg_extension WHERE extname = 'vector'\" | grep -q 1", timeout=60)
             assert query(primary, "SELECT shobj_description('billing'::regrole, 'pg_authid')") == "accounts"
             assert query(primary, "SELECT pg_has_role('billing', 'pg_monitor', 'MEMBER')") == "t"
             count = int(alpha.succeed("wc -l < /tmp/acknowledged"))
             alpha.wait_until_succeeds(f"test $(wc -l < /tmp/acknowledged) -gt {count + 5}", timeout=60)
 
+        with subtest("Envoy and PgBouncer move to new ports in their application's turn"):
+            first, second = sorted(restarted(machine, "billing") for machine in members.values())
+            assert first[1] < second[0], (first, second)
+            for machine in members.values():
+                machine.succeed("systemctl show billing -P Environment | grep -w PGPORT=6433")
+                machine.succeed(client("billing", "SELECT 1"))
+                for unit in ("billing-postgresql-billing", "billing-pgbouncer-billing"):
+                    replica, helper = restarted(machine, "billing"), restarted(machine, unit)
+                    assert replica[0] < helper[0] < helper[1] < replica[1], (replica, helper)
+
         with subtest("a crashed primary fails over without losing an acknowledged commit"):
-            alpha.succeed(f"idr-postgresql orders patronictl switchover ${dbId} --candidate {names[beta]} --force")
+            if leader() != beta:
+                alpha.succeed(f"idr-postgresql orders patronictl switchover ${dbId} --candidate {names[beta]} --force")
             # Patroni promotes only the synchronous replica, which alpha
             # becomes a moment after the switchover.
             wait_settled()

@@ -1,10 +1,11 @@
 # pgBackRest to an S3 service on the internet: Garage on alpha behind TLS,
 # with a name that alpha's DNS server gives, through an egress on beta that
 # passes the TLS connections on, as the module's guide shows. beta's member
-# of `orders` archives WAL and takes its first full backup by age; a restore
-# through Patroni's custom bootstrap, as the guide describes, returns the
-# cluster to a restore point; the restored cluster archives on its new
-# timeline.
+# of `orders` archives WAL and takes its first full backup by age, and no
+# other while the bucket is away; a restore through Patroni's custom
+# bootstrap, as the guide describes, returns the cluster to a restore point;
+# the restored cluster archives on its new timeline and moves to the next
+# major.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: {
     checks.postgresql-backup = pkgs.testers.runNixOSTest ({
@@ -22,6 +23,7 @@ top: {lib, ...}: {
         pgbackrest = {
           type = "name";
           target = "before-drop";
+          target-timeline = "1";
           target-action = "promote";
         };
       };
@@ -112,6 +114,8 @@ top: {lib, ...}: {
                   repo1-s3-key-secret = config.idr.secrets.s3-key-secret;
                   repo1-retention-full = 2;
                 };
+              # How long the loop waits for a repository that is away.
+              settings."global:info".io-timeout = 10;
             };
           };
           system.services.egress = {
@@ -139,7 +143,10 @@ top: {lib, ...}: {
               }
             ];
           };
-          specialisation.restore.configuration.system.services.orders.idr.postgresql.patroni.settings.bootstrap = restore;
+          specialisation = {
+            restore.configuration.system.services.orders.idr.postgresql.patroni.settings.bootstrap = restore;
+            upgrade.configuration.system.services.orders.idr.postgresql.package = pkgs.postgresql_19;
+          };
         };
       };
 
@@ -180,7 +187,19 @@ top: {lib, ...}: {
             archived(query(beta, "SELECT pg_walfile_name(pg_switch_wal())"))
             beta.wait_until_succeeds("grep -q '^idr_postgresql_archive_failing 0$' /var/lib/postgresql-orders/metrics.prom", timeout=30)
 
+        with subtest("a repository that is away while the loop reads it gets no second full backup"):
+            alpha.succeed("systemctl stop garage.service")
+            beta.succeed("systemctl restart orders-backup.service")
+            beta.wait_until_succeeds("pgrep --full '[p]gbackrest stanza-create'", timeout=60)
+            alpha.succeed("systemctl start garage.service")
+            beta.wait_until_succeeds("grep -q '^idr_postgresql_backup_failing 1$' /var/lib/postgresql-orders/backup.prom", timeout=120)
+            assert len(json.loads(beta.succeed("idr-postgresql orders pgbackrest info --output=json"))[0]["backup"]) == 1
+
         with subtest("a restore through Patroni's bootstrap returns to the restore point"):
+            # Each start of the only member begins a timeline. The restore takes
+            # the one after it, although it follows the first.
+            beta.succeed("systemctl restart orders.service")
+            retry(lambda _: leads(beta), 60)
             beta.succeed("/run/booted-system/specialisation/restore/bin/switch-to-configuration test")
             beta.succeed("systemctl stop orders.service")
             beta.succeed("printf '666666666666\\nYes I am aware\\n' | idr-postgresql orders patronictl remove 666666666666")
@@ -192,8 +211,12 @@ top: {lib, ...}: {
 
         with subtest("the restored cluster archives on its new timeline"):
             timeline = query(beta, "SELECT timeline_id FROM pg_control_checkpoint()")
-            assert int(timeline) > 1, timeline
+            assert int(timeline) > 2, timeline
             archived(query(beta, "SELECT pg_walfile_name(pg_switch_wal())"))
+
+        with subtest("the restored member moves to the next major"):
+            beta.succeed("systemctl stop orders.service")
+            beta.succeed("idr-postgresql orders upgrade /run/booted-system/specialisation/upgrade")
       '';
     });
   };

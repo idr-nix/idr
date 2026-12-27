@@ -212,6 +212,25 @@ in {
           && lib.intersectLists ["host" "proxy" "srv" "url"] (lib.attrNames cfg.patroni.settings.etcd3) == [];
         message = "PostgreSQL service ${unit} takes Patroni's etcd endpoint from idr.postgresql.etcd.";
       }
+      {
+        # pgBackRest refuses the backups, unless told not to check:
+        # archive-check covers every mode, archive-mode-check only `always`.
+        assertion = let
+          mode = lib.toLower (toString ((dynamic.postgresql.parameters // cfg.patroni.settings.postgresql.parameters).archive_mode or "on"));
+          # As the backup command reads them: the later section wins.
+          options = lib.mergeAttrsList (map (section: cfg.pgbackrest.settings.${section} or {}) ["global" "global:backup" id "${id}:backup"]);
+          skipped = check: lib.elem (options.${check} or true) [false "n"];
+        in
+          !cfg.pgbackrest.enable
+          || skipped "archive-check"
+          || (
+            if mode == "always"
+            then skipped "archive-mode-check"
+            # Patroni drops any other spelling of on, such as "y".
+            else lib.elem mode ["on" "true" "yes" "1"]
+          );
+        message = "pgBackRest takes no backups of PostgreSQL service ${unit} with this archive_mode. Set it to on. For always, also set archive-mode-check = false in idr.postgresql.pgbackrest.settings.global.";
+      }
     ];
 
     idr.postgresql.patroni.dynamic = {
@@ -259,10 +278,10 @@ in {
         };
         parameters = {
           unix_socket_directories = runtime;
-          # An archive_command then applies by a reload, without a restart
-          # of every member.
-          archive_mode = lib.mkDefault "on";
-          archive_command = lib.mkDefault "true";
+          # Keep archiving ready for a new command on reload. Patroni gives
+          # local parameters precedence over the cluster's, even defaults.
+          archive_mode = lib.mkIf (!(dynamic.postgresql.parameters ? archive_mode)) (lib.mkDefault "on");
+          archive_command = lib.mkIf (!(dynamic.postgresql.parameters ? archive_command)) (lib.mkDefault "true");
         };
         # The service's user is postgres over the socket. A WireGuard peer
         # sends only from its own addresses, so a mesh range is the service

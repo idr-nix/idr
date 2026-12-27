@@ -58,6 +58,17 @@ def --wrapped as-member [service: string, member: record, ...command: string] {
   ^systemd-run --quiet --wait --collect --pipe ...(unit-flags $service $member) -- ...$command
 }
 
+# The timeline that the given one continues and where it left it, as in
+# Patroni's history.
+def fork [pgdata: path, timeline: int] {
+  if $timeline == 1 { return null }
+  let file = $timeline | format number --no-prefix | get upperhex | fill --alignment right --character "0" --width 8
+  open --raw ($pgdata | path join pg_wal $"($file).history")
+  | parse --regex '(?m)^(?<parent>\d+)\t(?<high>\w+)/(?<low>\w+)\t'
+  | last
+  | {TL: ($in.parent | into int), LSN: (($in.high | into int --radix 16) * 0x100000000 + ($in.low | into int --radix 16))}
+}
+
 # pg_upgrade --link from the running configuration's package to the next
 # one's, on the stopped member that led last; the replicas copy it again
 # once it leads. The old data stays beside the new until the operator
@@ -78,15 +89,16 @@ def upgrade [service: string, member: record, system: path] {
     error make {msg: $"Members of ($service) still run, or have not been gone for Patroni's ttl: ($running | get Member | str join ', '). Stop them first, or wait."}
   }
   let history = as-member $service $member patronictl history --format json | from json
-  let latest = ($history | get --optional TL | default [] | append 0 | math max) + 1
   let control_data = as-member $service $member $"($member.bin)/pg_controldata" -D $member.pgdata
     | lines
   if not ($control_data | any { $in =~ '^Database cluster state:\s+shut down$' }) {
     error make {msg: "Upgrade only a cleanly stopped primary."}
   }
   let timeline = $control_data | parse "Latest checkpoint's TimeLineID:{timeline}" | get timeline.0 | str trim | into int
-  if $timeline != $latest {
-    error make {msg: $"($member.pgdata) is on timeline ($timeline), and the cluster's latest is ($latest): upgrade on the member that led last."}
+  # A restore along an older timeline skips the IDs in use since, so an ID
+  # alone does not tell the leader's timeline from one that was left behind.
+  if (fork $member.pgdata $timeline) != ($history | select TL LSN | last) {
+    error make {msg: $"($member.pgdata) is on timeline ($timeline), which is not the cluster's latest: upgrade on the member that led last."}
   }
   let previous = $"($member.pgdata)-($found)"
   if ($previous | path exists) {
