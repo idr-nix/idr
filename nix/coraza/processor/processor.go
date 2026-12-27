@@ -109,6 +109,12 @@ func (e *exchange) bodyPrefix(body *ext.HttpBody, info bodyInfo, side string) ([
 	if len(data) > size || info.declared > int64(size) ||
 		(info.partial && !body.GetEndOfStream() && info.declared < 0) {
 		e.logger.Info("Coraza inspected a body prefix", "body", side, "inspected_bytes", size)
+		if side == "request" {
+			// Coraza then accepts multipart that ends early, as after its own
+			// limit. JSON would still fail the base rule for parse errors.
+			e.tx.(plugintypes.TransactionState).Variables().InboundDataError().(interface{ Set(string) }).Set("1")
+			e.tx.(interface{ RemoveRuleByID(int) }).RemoveRuleByID(200002)
+		}
 	}
 	return data[:size], true
 }

@@ -277,9 +277,9 @@ IDR provides five options under `idr.agentgateway-server`.
 
 | Option | Default | Use |
 |---|---|---|
-| `package` | IDR's package of the release binaries | Choose the agentgateway package to run. |
+| `package` | IDR's build of the release's source | Choose the agentgateway package to run. Where no binary cache has the default, its build takes about 40 minutes. |
 | `args` | `[]` | Pass additional command line arguments to agentgateway. |
-| `drainOnStop` | `30` | Give a stopping or replaced process this many seconds to end its connections. This sets the default for `config.connectionTerminationDeadline`. Of these five options, only a change to this one restarts the service. |
+| `drainOnStop` | `30` | Give a stopping or replaced process this many seconds to end its connections. This sets the default for `config.connectionTerminationDeadline`. Of these five options, only a change to this one [restarts the service](#deployments). |
 | `oidcCookieSecret` | `null` | Secret reference to the key that protects the session cookies of `oidc` policies: 64 hexadecimal characters, as `openssl rand -hex 32` prints. agentgateway needs it for any `oidc` policy, on the [UI](#ui) or on a route, and refuses the configuration without it. A changed key starts a new process. |
 | `threadPerCore` | `true` | Run a thread with its own listeners on each core. Only this mode lets a new process start beside the serving one. |
 
@@ -516,7 +516,13 @@ the deployment fails. With `threadPerCore = true` throughout the deployment,
 the previous process keeps serving with the previous configuration. Otherwise,
 the previous process has already exited, so the service fails and is restarted.
 
-IDR applies changes without stopping the service.
+IDR applies changes to the configuration without stopping the service. A
+change to the unit itself restarts it: an update of nixpkgs or of the
+supervisor, a changed `systemd.service` setting or `drainOnStop`, the first
+Coraza route, the first mesh certificate or another data directory. A
+restarting gateway lets its open requests finish within `drainOnStop`. It
+refuses new connections until then and for the few seconds of its start;
+with replicas and rolling restarts the others answer meanwhile.
 
 - The running process applies changes to agentgateway fields outside `config`,
   to `config.modelCatalog` and `config.standardAttributes`, and to secrets
@@ -524,17 +530,20 @@ IDR applies changes without stopping the service.
 - A change to any other `config` field, to `package`, `args` or
   `threadPerCore`, or to any secret used in `config` (even as a file) starts a
   new process. With `threadPerCore = true`, the old process serves until the
-  new one is ready, then ends its connections within `drainOnStop`. The
-  gateway accepts connections throughout. A request on a connection that
-  the old process accepted just as it stops can be reset once. Clients that
-  retry a request after a connection error, as the providers' SDKs do by
-  default, do not notice. With `threadPerCore = false`,
-  the old process ends its connections and exits first. The service cannot
-  answer requests until the new process is ready.
+  new one is ready, and the gateway accepts connections throughout. The old
+  process then finishes its open requests and streams within `drainOnStop`.
+  What is still open at that deadline is cut, as is the event stream of an
+  MCP client that stays connected. With `threadPerCore = false`,
+  the old process ends its connections within `drainOnStop` and exits
+  first. The service cannot answer requests until the new process is ready.
+  Rolling restarts do not coordinate this, as it is a reload and no restart
+  of the service: replicas that get the change in one deployment can stop
+  answering together. Keep `threadPerCore = true` where the others must
+  answer meanwhile.
   When a deployment changes `threadPerCore` in either direction, the old
   process also ends its connections and exits before the new one starts,
   which waits up to 70 seconds until the connections that the old one closed
-  release its ports.
+  release its ports. Rolling restarts do not coordinate this change either.
 
 ### Monitoring
 

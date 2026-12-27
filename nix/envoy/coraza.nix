@@ -171,8 +171,10 @@
       response_trailer_mode = "SEND";
     };
   };
-  metadata = direction: attachment: upgrade:
+  metadata = port: direction: attachment: upgrade:
     mapAttrsToList (key: value: {inherit key value;}) ({
+        # Where the cluster connects to.
+        x-envoy-original-dst-host = "127.0.0.1:${toString port}";
         idr-coraza-policy = hashJSON attachment.policy;
         idr-coraza-direction = direction;
         idr-coraza-service = attachment.service;
@@ -205,7 +207,7 @@
   # Send no RPC for an unselected caller, even when its neighbor shares the
   # same route, HTTP connection manager, and upstream. Match the authenticated
   # mesh source at the socket, which clients cannot set with an HTTP header.
-  egressMatcher = callers: upgrade:
+  egressMatcher = port: callers: upgrade:
     optionalAttrs (callers != []) {
       matcher_tree = {
         input = extension "source" "envoy.extensions.matching.common_inputs.network.v3.DirectSourceIPInput" {};
@@ -216,7 +218,7 @@
               on_match.action = extension caller.service "envoy.extensions.filters.http.composite.v3.ExecuteFilterAction" {
                 typed_config = processor egressProcessor (processing caller.policy upgrade
                   // {
-                    grpc_service = grpc // {initial_metadata = metadata "egress" caller upgrade;};
+                    grpc_service = grpc // {initial_metadata = metadata port "egress" caller upgrade;};
                   });
               };
             })
@@ -233,9 +235,9 @@
     else "http"
   }";
   compositeType = "envoy.extensions.filters.http.composite.v3.";
-  egress = name: callers: upgrade:
+  egress = port: name: callers: upgrade:
     extension name "${compositeType}Composite" {
-      matcher = egressMatcher (lib.filter (caller: caller.policy != null) callers) upgrade;
+      matcher = egressMatcher port (lib.filter (caller: caller.policy != null) callers) upgrade;
     };
 in {
   inherit entries;
@@ -427,7 +429,7 @@ in {
           overrides =
             processing attachment.policy upgrade
             // {
-              grpc_initial_metadata = metadata "ingress" attachment upgrade;
+              grpc_initial_metadata = metadata port "ingress" attachment upgrade;
             };
         };
     };
@@ -443,7 +445,7 @@ in {
       lib.optionals (lib.any (caller: caller.overrides ? ${key}) scope.routed)
       (map (upgrade:
         lib.nameValuePair (egressName scope upgrade)
-        (typed "${compositeType}CompositePerRoute" // {matcher = egressMatcher callers upgrade;})) [false true]);
+        (typed "${compositeType}CompositePerRoute" // {matcher = egressMatcher port callers upgrade;})) [false true]);
     filterSettings = value: value.typed_per_filter_config or value.typedPerFilterConfig or {};
     weightedClusters = route: route.route.weighted_clusters.clusters or route.route.weightedClusters.clusters or [];
     reservedConfig = names: value: lib.any (name: (filterSettings value) ? ${name}) names;
@@ -569,18 +571,18 @@ in {
             [
               (processor egressFilter (processing bound.policy upgrade
                 // {
-                  grpc_service = grpc // {initial_metadata = metadata "egress" bound upgrade;};
+                  grpc_service = grpc // {initial_metadata = metadata port "egress" bound upgrade;};
                 }))
             ]
             ++ filters
           else if scope == null
           then filters
           else
-            optional (scope.early != []) (egress egressFilter scope.early upgrade)
+            optional (scope.early != []) (egress port egressFilter scope.early upgrade)
             ++ (
               if scope.routed == []
               then filters
-              else lib.take before filters ++ [(egress (egressName scope upgrade) scope.routed upgrade)] ++ lib.drop before filters
+              else lib.take before filters ++ [(egress port (egressName scope upgrade) scope.routed upgrade)] ++ lib.drop before filters
             );
       in
         if filters == []
@@ -678,27 +680,20 @@ in {
             ++ [
               {
                 name = clusterName;
-                type = "STATIC";
+                # Each call names its address. Envoy cuts the calls in progress
+                # when it replaces a cluster, as it would for a new port here.
+                type = "ORIGINAL_DST";
+                lb_policy = "CLUSTER_PROVIDED";
+                original_dst_lb_config.use_http_header = true;
+                # The calls for all inspected routes share this cluster, in the
+                # default priority. Envoy's own limit of 1024 would let one slow
+                # application take the processor from all others.
+                circuit_breakers.thresholds = [(lib.genAttrs ["max_connections" "max_pending_requests" "max_requests"] (_: 4294967295))];
                 typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions" =
                   typed "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"
                   // {
                     explicit_http_config.http2_protocol_options = {};
                   };
-                load_assignment = {
-                  cluster_name = clusterName;
-                  endpoints = [
-                    {
-                      lb_endpoints = [
-                        {
-                          endpoint.address.socket_address = {
-                            address = "127.0.0.1";
-                            port_value = port;
-                          };
-                        }
-                      ];
-                    }
-                  ];
-                };
               }
             ];
         };

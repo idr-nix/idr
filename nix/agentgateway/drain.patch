@@ -1,0 +1,41 @@
+--- a/crates/agentgateway/src/proxy/gateway.rs
++++ b/crates/agentgateway/src/proxy/gateway.rs
+@@ -203,7 +203,15 @@
+ 				},
+ 				BindListeners::PerCore(listeners) => {
+ 					let (stop, stop_rx) = watch::channel(());
++					// Held by each thread until its listener drained. `run` waits for all of them before it
++					// drops `stop`: MCP sessions of one thread may use tasks of another's runtime.
++					let (draining, mut drained) = tokio::sync::mpsc::channel::<()>(1);
++					js.spawn(async move {
++						drained.recv().await;
++						Ok(())
++					});
+ 					for (core_id, listener) in listeners {
++						let draining = draining.clone();
+ 						let subdrain = subdrain.clone();
+ 						let pi = self.pi.clone();
+ 						let config_rx = config_rx.clone();
+@@ -220,8 +228,11 @@
+ 								.block_on(async {
+ 									tokio::select! {
+ 										_ = stop_rx.changed() => {},
+-										_ = Self::run_bind(pi, subdrain, config_rx, listener)
+-											.in_current_span() => {},
++										_ = async move {
++											let _ = Self::run_bind(pi, subdrain, config_rx, listener).await;
++											drop(draining);
++											std::future::pending::<()>().await
++										}.in_current_span() => {},
+ 									}
+ 								})
+ 						});
+@@ -242,6 +253,8 @@
+ 				}
+ 				_ = &mut wait => {
+ 					info!("stop listening for binds; drain started");
++					// Otherwise the listeners of a later configuration stay open here, and nothing accepts on them.
++					drop(binds);
+ 					while let Some(res) = js.join_next().await  {
+ 						info!("bind complete {res:?}");
+ 					}

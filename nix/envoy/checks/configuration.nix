@@ -425,21 +425,19 @@
       }
     ];
   };
-  # A SOPS secret that Envoy uses, whose changes a deployment reloads Envoy
-  # for and waits for.
+  # A SOPS secret written among Envoy's resources, whose changes a deployment
+  # reloads Envoy for and waits for.
   sopsReload =
     (machine {
-      proxy = {config, ...}: {
-        imports = [(envoy {})];
-        idr.secrets.token = {
-          sopsFile = ../../testing/fixtures/runtime-secrets/initial.enc.json;
-          format = "json";
-          key = "api_token";
-        };
+      proxy = envoy {
         idr.envoy.resources.secrets = [
           {
             name = "token";
-            generic_secret.secret = config.idr.secrets.token;
+            generic_secret.secret = {
+              sopsFile = ../../testing/fixtures/runtime-secrets/initial.enc.json;
+              format = "json";
+              key = "api_token";
+            };
           }
         ];
       };
@@ -529,7 +527,7 @@
   exactStats =
     (machine {
       proxy = envoy {
-        idr.envoy.admin.allow_paths = [{exact = "/server_info";} {exact = "/stats";} {exact = "/config_dump";}];
+        idr.envoy.admin.allow_paths = [{exact = "/server_info";} {exact = "/stats";} {exact = "/config_dump";} {exact = "/healthcheck/fail";}];
       };
     })
     .system

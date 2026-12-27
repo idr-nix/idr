@@ -873,7 +873,7 @@ top: {lib, ...}: {
               namespace = alpha.succeed("systemctl show --property=InvocationID --value idr-mesh-netns@ingress.service")
               alpha.succeed(f"nsenter --mount --target {next(iter(old_envoys))} -- test -s /etc/hostname")
               alpha.succeed(f"systemd-run --no-block --unit=deploy-ingress-sandbox --property=Type=oneshot --property=RemainAfterExit=yes {deploy('sandboxed')}")
-              alpha.wait_until_succeeds("curl --silent --unix-socket /run/idr-envoy-ingress/admin http://localhost/server_info | grep -q '\"state\": \"DRAINING\"'", timeout=60)
+              alpha.wait_until_succeeds("curl --silent --unix-socket /run/idr-envoy-ingress/admin http://localhost/server_info | grep '\"state\": \"DRAINING\"'", timeout=60)
               alpha.wait_for_unit("deploy-ingress-sandbox.service", timeout=180)
               assert invocation() != previous
               new_envoys = envoys()
@@ -885,7 +885,7 @@ top: {lib, ...}: {
 
           with subtest("a stop lets clients finish first, and closes their connections"):
               alpha.succeed("systemctl stop --no-block ingress.service")
-              alpha.wait_until_succeeds("curl --silent --unix-socket /run/idr-envoy-ingress/admin http://localhost/server_info | grep -q '\"state\": \"DRAINING\"'", timeout=10)
+              alpha.wait_until_succeeds("curl --silent --unix-socket /run/idr-envoy-ingress/admin http://localhost/server_info | grep '\"state\": \"DRAINING\"'", timeout=10)
               headers = beta.succeed(get("2001:db8:1::1", options="--http1.1 --dump-header - --output /dev/null"))
               assert "connection: close" in headers.lower(), headers
               alpha.wait_until_succeeds("systemctl show --property=ActiveState --value ingress.service | grep -qx inactive", timeout=30)

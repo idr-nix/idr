@@ -59,6 +59,7 @@ top: {
   inherit
     (top.idr-lib.types.jsonMergedBy {
       description = "list of JSON values, merged by name where Envoy's configuration names its elements";
+      atomTypes = [top.idr-lib.types.settingsSecret];
       key = loc:
         if structural loc
         then "name"
@@ -1686,7 +1687,7 @@ in {
         domains
       );
       idr.mesh.shared = lib.mkIf (cfg.caSecret != null) ["ca"];
-      idr.secrets-used = lib.optional (cfg.caSecret != null) cfg.caSecret;
+      idr.secrets-used = references ++ lib.optional (cfg.caSecret != null) cfg.caSecret;
 
       # Envoy subscribes to the signer only through a static cluster. The
       # supervisor serves it while Envoy runs, also before it issues anything.
@@ -1869,6 +1870,10 @@ in {
         ];
         # Once Envoy has the certificates, root tells the mesh their CA.
         report = generation: "+${generation}/ca-helper report ${generation}";
+        # Filter chains and processes that Envoy replaced serve their
+        # connections with the configuration before, by default for up to 10
+        # and 15 minutes.
+        applied = "+${directory}/coraza-load applied --draining 15m";
       in {
         environment = {
           # Other runtime directories may join it in RUNTIME_DIRECTORY.
@@ -1893,7 +1898,7 @@ in {
             ++ rootSteps startDirectory
             ++ ["${supervisor} prepare ${startDirectory}"];
           ExecStartPost = ["${supervisor} started" (report startDirectory)];
-          ExecReload = ["+${directory}/coraza-load reload"] ++ rootSteps directory ++ ["${supervisor} reload ${directory}" (report directory)];
+          ExecReload = ["+${directory}/coraza-load reload"] ++ rootSteps directory ++ ["${supervisor} reload ${directory}" (report directory) applied];
           ExecStop = lib.mkIf (cfg.drainOnStop > 0) "${supervisor} stop ${toString cfg.drainOnStop}";
           ExecStopPost = "-+${lib.getExe' pkgs.coreutils "rm"} --force ${startDirectory}";
           TimeoutStopSec = lib.max 90 (cfg.drainOnStop + 30);

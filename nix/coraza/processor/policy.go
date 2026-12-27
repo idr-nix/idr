@@ -15,6 +15,7 @@ import (
 	"path"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -77,7 +78,7 @@ type compiledPolicy struct {
 	waf      coraza.WAF
 	// Coraza installs an error callback per WAF. Its transaction ID identifies
 	// the gateway and direction of the stream on which a rule matched.
-	loggers sync.Map
+	loggers *sync.Map
 }
 
 type caller struct {
@@ -291,9 +292,9 @@ func compile(p policy) (*compiledPolicy, error) {
 	if err != nil {
 		return nil, err
 	}
-	policy := &compiledPolicy{settings: p}
+	loggers := new(sync.Map)
 	matches := func(match types.MatchedRule) {
-		if logger, ok := policy.loggers.Load(match.TransactionID()); ok {
+		if logger, ok := loggers.Load(match.TransactionID()); ok {
 			logger.(*slog.Logger).Info("Coraza rule matched", "rule_id", match.Rule().ID(), "phase", int(match.Rule().Phase()))
 		}
 	}
@@ -359,7 +360,10 @@ func compile(p policy) (*compiledPolicy, error) {
 	if err != nil {
 		return nil, err
 	}
-	policy.waf = waf
+	policy := &compiledPolicy{settings: p, waf: waf, loggers: loggers}
+	// Coraza's process-wide cache keeps patterns and word lists until each WAF
+	// that uses them is closed. A stream can outlive its policy's revision.
+	runtime.AddCleanup(policy, func(waf coraza.WAF) { _ = waf.(io.Closer).Close() }, waf)
 	return policy, nil
 }
 

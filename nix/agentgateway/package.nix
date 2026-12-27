@@ -1,64 +1,90 @@
+# agentgateway's release, built from source for the patch, and otherwise as
+# upstream builds its container image.
 {
   lib,
+  stdenv,
   stdenvNoCC,
-  fetchurl,
-  autoPatchelfHook,
+  rustPlatform,
+  fetchFromGitHub,
+  fetchPnpmDeps,
+  nodejs_24,
+  pnpm_11,
+  pnpmConfigHook,
   versionCheckHook,
-}: let
+}:
+rustPlatform.buildRustPackage (final: {
+  pname = "agentgateway";
   version = "1.7.0";
-  # Every system's release binary is fetched on the current one, so that
-  # nix-update can update all hashes from one machine.
-  sources = lib.mapAttrs (_: {
-    arch,
-    hash,
-  }:
-    fetchurl {
-      url = "https://github.com/agentgateway/agentgateway/releases/download/v${version}/agentgateway-linux-${arch}";
-      inherit hash;
-    }) {
-    x86_64-linux = {
-      arch = "amd64";
-      hash = "sha256-Gy/AGi3inKETu7Yli1yuex6zxyQHHAnWh6RJEy8vQvg=";
-    };
-    aarch64-linux = {
-      arch = "arm64";
-      hash = "sha256-hXJKFdyfUXn7bi/YWwui1P6lbdKJq7i/j++tw76ouJ4=";
-    };
+
+  src = fetchFromGitHub {
+    owner = "agentgateway";
+    repo = "agentgateway";
+    tag = "v${final.version}";
+    hash = "sha256-otrX0zLcDb/QPrErHmvW4eihsV1WEcnsE1jFlnp1pwI=";
   };
-  inherit (stdenvNoCC.hostPlatform) system;
-in
-  stdenvNoCC.mkDerivation {
-    pname = "agentgateway";
-    inherit version;
-    src = sources.${system} or (throw "agentgateway is not available for ${system}.");
+  cargoHash = "sha256-tcF+rj+WPUwil+kQA1dbkLK/ybLt0CJTGi7qmeMyo94=";
+  patches = [./drain.patch];
 
-    nativeBuildInputs = [autoPatchelfHook];
-    strictDeps = true;
-
-    dontUnpack = true;
-    dontConfigure = true;
-    dontBuild = true;
-
+  # The web UI, which the binary embeds.
+  ui = stdenvNoCC.mkDerivation (ui: {
+    pname = "agentgateway-ui";
+    inherit (final) version src;
+    sourceRoot = "${ui.src.name}/ui";
+    pnpmDeps = fetchPnpmDeps {
+      inherit (ui) pname version src sourceRoot;
+      pnpm = pnpm_11;
+      fetcherVersion = 4;
+      hash = "sha256-dvs1zkJarSRGIP8KuKgB8EuRVN05J79EURFTE9MJ5lQ=";
+    };
+    nativeBuildInputs = [nodejs_24 pnpm_11 pnpmConfigHook];
+    # The build writes types from ../schema into its own directory.
+    buildPhase = ''
+      runHook preBuild
+      pnpm build
+      runHook postBuild
+    '';
     installPhase = ''
       runHook preInstall
-      install -D -m755 "$src" "$out/bin/agentgateway"
+      cp -r dist "$out"
       runHook postInstall
     '';
+  });
 
-    nativeInstallCheckInputs = [versionCheckHook];
-    versionCheckProgramArg = "-V";
-    doInstallCheck = true;
+  postPatch = ''
+    patchShebangs tools/report_build_info.sh
+    cp -r ${final.ui} ui/dist
+  '';
 
-    # src-<system> for every system, updated with nix-update --custom-dep.
-    passthru = lib.mapAttrs' (system: lib.nameValuePair "src-${system}") sources;
-
-    meta = {
-      description = "Gateway for LLM providers, MCP servers and agents";
-      homepage = "https://agentgateway.dev";
-      changelog = "https://github.com/agentgateway/agentgateway/releases/tag/v${version}";
-      license = lib.licenses.asl20;
-      sourceProvenance = [lib.sourceTypes.binaryNativeCode];
-      platforms = lib.attrNames sources;
-      mainProgram = "agentgateway";
+  # The C libraries that the crates bring, as in the release.
+  dontCargoUseSystemLibs = true;
+  buildAndTestSubdir = "crates/agentgateway-app";
+  buildFeatures = ["ui"];
+  env =
+    {
+      VERSION = final.version;
+      GIT_REVISION = final.src.tag;
+    }
+    // lib.optionalAttrs stdenv.hostPlatform.isAarch64 {
+      # Page sizes up to 64 KiB, whatever the builder has.
+      JEMALLOC_SYS_WITH_LG_PAGE = "16";
     };
-  }
+  # The tests would build the whole workspace a second time.
+  doCheck = false;
+
+  # nix-update looks for merged patches before it updates the hashes of the
+  # dependencies, which that build fetches.
+  passthru.forUpdate = final.finalPackage // {patches = [];};
+
+  nativeInstallCheckInputs = [versionCheckHook];
+  versionCheckProgramArg = "-V";
+  doInstallCheck = true;
+
+  meta = {
+    description = "Gateway for LLM providers, MCP servers and agents";
+    homepage = "https://agentgateway.dev";
+    changelog = "https://github.com/agentgateway/agentgateway/releases/tag/v${final.version}";
+    license = lib.licenses.asl20;
+    platforms = ["x86_64-linux" "aarch64-linux"];
+    mainProgram = "agentgateway";
+  };
+})

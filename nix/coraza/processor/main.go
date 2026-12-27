@@ -4,7 +4,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log/slog"
 	"math"
 	"net"
@@ -13,7 +12,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
-	"time"
 
 	ext "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"google.golang.org/grpc"
@@ -35,34 +33,19 @@ func check(path string) error {
 	return c.warm(m, emptyCatalog())
 }
 
-func notifyReady() error {
-	socket := os.Getenv("NOTIFY_SOCKET")
-	if socket == "" {
-		return nil
-	}
-	conn, err := net.Dial("unixgram", socket)
+func serve(directory, socket, engine string) error {
+	calls, err := takeOver()
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
-	_, err = io.WriteString(conn, "READY=1")
-	return err
-}
-
-func serve(address, directory, socket, engine string) error {
-	endpoint, err := netip.ParseAddrPort(address)
-	if err != nil || !endpoint.Addr().IsLoopback() {
-		return errors.New("Coraza must listen on an IP address on loopback")
+	if err := useTemporaryDirectory(filepath.Join(directory, "tmp")); err != nil {
+		return err
 	}
 	r, err := openEngineRegistry(directory, engine)
 	if err != nil {
 		return err
 	}
-	data, err := net.Listen("tcp", address)
-	if err != nil {
-		return err
-	}
-	defer data.Close()
+	r.applied = calls.applied
 	if entry, err := os.Lstat(socket); err == nil && entry.Mode()&os.ModeSocket != 0 {
 		// A forced termination can leave a stale Unix socket on disk.
 		if conn, err := net.Dial("unix", socket); err == nil {
@@ -77,6 +60,8 @@ func serve(address, directory, socket, engine string) error {
 	if err != nil {
 		return err
 	}
+	// The next process can already have its own socket at this path.
+	control.(*net.UnixListener).SetUnlinkOnClose(false)
 	defer control.Close()
 	if err := os.Chmod(socket, 0600); err != nil {
 		return err
@@ -87,7 +72,7 @@ func serve(address, directory, socket, engine string) error {
 	ext.RegisterExternalProcessorServer(server, &processor{registry: r})
 	defer server.Stop()
 	failed := make(chan error, 2)
-	go func() { failed <- server.Serve(data) }()
+	go func() { failed <- calls.serve(server) }()
 	go func() {
 		for {
 			conn, err := control.Accept()
@@ -101,30 +86,25 @@ func serve(address, directory, socket, engine string) error {
 	stopping := make(chan os.Signal, 1)
 	signal.Notify(stopping, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(stopping)
-	if err := notifyReady(); err != nil {
+	if err := calls.ready(); err != nil {
 		return err
 	}
 	select {
 	case err := <-failed:
 		return err
 	case <-stopping:
-		done := make(chan struct{})
-		go func() {
-			server.GracefulStop()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(10 * time.Second):
-			server.Stop()
-			<-done
-		}
+		// The signal can come again, once for each thread of the parent.
+		control.Close()
+		calls.leave()
+		<-calls.relieved
+		// The streams end with the gateway's requests, or with the gateway.
+		server.GracefulStop()
 		return nil
 	}
 }
 
 func run(args []string) error {
-	usage := errors.New("usage: idr-coraza check MANIFEST | serve --registry DIR [--engine DIGEST] [--control SOCKET] --listen ADDR | load [--replace] (--control SOCKET | --registry DIR) MANIFEST")
+	usage := errors.New("usage: idr-coraza check MANIFEST | serve --registry DIR [--engine DIGEST] [--control SOCKET] --listen ADDR | load [--replace] (--control SOCKET | --registry DIR) MANIFEST | applied [--draining DURATION] --control SOCKET")
 	if len(args) == 0 {
 		return usage
 	}
@@ -134,7 +114,8 @@ func run(args []string) error {
 			return usage
 		}
 		return check(args[1])
-	case "serve":
+	// The first runs the second, with the same arguments, as a child.
+	case "serve", "work":
 		flags := flag.NewFlagSet("serve", flag.ContinueOnError)
 		dir := flags.String("registry", "", "private runtime directory")
 		engine := flags.String("engine", "", "digest of the processor handling this gateway's saved policies")
@@ -149,7 +130,14 @@ func run(args []string) error {
 		if *socket == "" {
 			*socket = filepath.Join(*dir, "control")
 		}
-		return serve(*listen, *dir, *socket, *engine)
+		if args[0] == "serve" {
+			endpoint, err := netip.ParseAddrPort(*listen)
+			if err != nil || !endpoint.Addr().IsLoopback() {
+				return errors.New("Coraza must listen on an IP address on loopback")
+			}
+			return supervise(endpoint.String(), args[1:])
+		}
+		return serve(*dir, *socket, *engine)
 	case "load":
 		flags := flag.NewFlagSet("load", flag.ContinueOnError)
 		dir := flags.String("registry", "", "private runtime directory")
@@ -165,6 +153,17 @@ func run(args []string) error {
 			*socket = filepath.Join(*dir, "control")
 		}
 		return loadFile(*socket, flags.Arg(0), *replace)
+	case "applied":
+		flags := flag.NewFlagSet("applied", flag.ContinueOnError)
+		socket := flags.String("control", "", "private supervisor socket")
+		draining := flags.Duration("draining", 0, "how long connections of the gateway can use its earlier configuration")
+		if err := flags.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *socket == "" || flags.NArg() != 0 {
+			return usage
+		}
+		return ask(*socket, controlRequest{Applied: true, Draining: *draining})
 	default:
 		return usage
 	}

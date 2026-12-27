@@ -32,10 +32,13 @@ import IDR.Common.Handover qualified as Handover
 import IDR.Common.Log (trySync)
 import Numeric (showHex)
 import System.Directory (createDirectoryIfMissing, removePathForcibly)
-import System.Environment (getEnvironment)
+import System.Environment (getEnvironment, lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
+import System.IO.Error (isDoesNotExistError, tryIOError)
+import System.Posix.Signals (nullSignal, signalProcess)
 import System.Process (CreateProcess (env), proc, readCreateProcessWithExitCode)
+import Text.Read (readMaybe)
 
 -- Has agentgateway itself judge the generation's configuration, with the
 -- staged secrets.
@@ -156,15 +159,28 @@ reload run@(Runtime root) directory = do
     hex byte = [digits !! fromIntegral (byte `div` 16), digits !! fromIntegral (byte `mod` 16)]
     digits = "0123456789abcdef" :: String
 
+-- Whether run may still act: systemd gives $MAINPID to no command that it
+-- starts once run has exited. It restarts the service only once a reload has
+-- ended, so none waits for a run that exited. A caller asks before it looks
+-- for what run did, as run answers just before it exits.
+supervised :: IO Bool
+supervised = do
+  named <- lookupEnv "MAINPID"
+  case named >>= readMaybe of
+    Nothing -> pure False
+    Just process -> either (not . isDoesNotExistError) (const True) <$> tryIOError (signalProcess nullSignal process)
+
 -- Waits for run's answer to a request.
 outcome :: Runtime -> Text -> Int -> IO ()
 outcome (Runtime root) asked seconds = do
   deadline <- (+ fromIntegral seconds) <$> now
   let attempt = do
+        alive <- supervised
         written <- readOptionalFile (root </> "outcome")
         case written >>= either (const Nothing) Just . eitherDecodeStrict' of
           Just found | answered found == asked -> unless (ok found) (fail (T.unpack (message found)))
           _ -> do
+            unless alive $ fail "agentgateway's supervisor exited before it started the configuration; its log tells why"
             time <- now
             when (time > deadline) $ fail ("agentgateway did not start the configuration within " ++ show seconds ++ " seconds")
             threadDelay 200000
@@ -182,12 +198,14 @@ applied run@(Runtime root) = do
         told <- dump run number
         if maybe False (TE.encodeUtf8 ("idr-generation-" <> mark) `BS.isInfixOf`) told then synchronized run number else pure False
       attempt = do
+        alive <- supervised
         number <- serving run
         first <- maybe (pure False) tells number
         -- It tells the backend a moment before whether it applied the rest.
         when first (threadDelay 500000)
         second <- if first then maybe (pure False) tells number else pure False
         unless second $ do
+          unless alive $ fail "agentgateway's supervisor exited before the configuration was applied; its log tells why"
           time <- now
           when (time > deadline) $ fail "agentgateway did not apply the configuration within 30 seconds; its log tells why"
           threadDelay 200000

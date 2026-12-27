@@ -32,8 +32,12 @@ top: {lib, ...}: {
         -extfile extensions -out $out/api.pem
     '';
     python = pkgsLinux.python3.withPackages (packages: [packages.mcp]);
-    # An MCP server with one tool.
+    # An MCP server with a tool that adds, and one that answers once the test
+    # lets it.
     tools = pkgsLinux.writeText "tools.py" ''
+      import asyncio
+      import os
+
       from mcp.server.mcpserver import MCPServer
 
       mcp = MCPServer("tools")
@@ -45,9 +49,19 @@ top: {lib, ...}: {
           return a + b
 
 
+      @mcp.tool()
+      async def hold() -> str:
+          """Wait for the test."""
+          print("holding", flush=True)
+          while not os.path.exists("/run/release-hold"):
+              await asyncio.sleep(0.1)
+          return "released"
+
+
       mcp.run(transport="streamable-http", host="::", port=8000)
     '';
-    # Lists the tools of an MCP server, and calls the one that adds.
+    # Lists the tools of an MCP server, and calls the one that adds, or the
+    # one that holds.
     client = pkgsLinux.writeText "client.py" ''
       import asyncio
       import sys
@@ -63,8 +77,8 @@ top: {lib, ...}: {
                   listed = await session.list_tools()
                   names = [tool.name for tool in listed.tools]
                   print(",".join(names))
-                  adds = [name for name in names if name.endswith("add")][0]
-                  result = await session.call_tool(adds, {"a": 2, "b": 3})
+                  tool, arguments = ("hold", {}) if "hold" in sys.argv else ("add", {"a": 2, "b": 3})
+                  result = await session.call_tool(next(name for name in names if name.endswith(tool)), arguments)
                   print(result.content[0].text)
 
 
@@ -460,7 +474,7 @@ top: {lib, ...}: {
 
         with subtest("an application calls a tool of the MCP server through the gateway"):
             reply = alpha.wait_until_succeeds(inside("${lib.getExe python} ${client} http://${name}:8080/mcp", "chat"), timeout=90)
-            assert reply.strip().endswith("add\n5"), reply
+            assert reply.strip().endswith("\n5"), reply
 
         with subtest("the statistics are served on the mesh"):
             reply = alpha.succeed(inside("curl --noproxy '*' --silent --show-error --max-time 5 http://${gatewayId}.mesh:15020/metrics", "chat"))
@@ -532,9 +546,15 @@ top: {lib, ...}: {
             assert processes().isdisjoint(serving), (serving, processes())
             serving = processes()
 
-        with subtest("a changed startup setting starts a new agentgateway beside the serving one, without a gap"):
+        with subtest("a changed startup setting starts a new agentgateway beside the serving one, without a gap, and an open call ends on the old one"):
+            call = inside("${lib.getExe python} ${client} http://${name}:8080/mcp hold", "chat")
+            alpha.succeed(f"({call}) > /tmp/held 2>&1 &")
+            alpha.wait_until_succeeds("journalctl -u tools.service -o cat | grep -x holding", timeout=30)
             start_probe("probe")
             beta.succeed(deploy("startup"), timeout=180)
+            assert len(processes()) == 2, processes()
+            alpha.succeed("touch /run/release-hold")
+            alpha.wait_until_succeeds("grep -x released /tmp/held", timeout=15)
             finish_probe("probe")
             beta.wait_until_succeeds("test $(pgrep -x agentgateway | wc -l) = 1", timeout=60)
             replaced = processes()

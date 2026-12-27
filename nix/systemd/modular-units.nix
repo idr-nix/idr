@@ -46,6 +46,12 @@ top: {
           internal = true;
           description = "The name of the service's own systemd unit, without `.service`.";
         };
+        reloadsFor = mkOption {
+          type = types.listOf types.str;
+          default = [];
+          internal = true;
+          description = "Names in `systemd.services` whose changed definition reloads the service's own unit, because its reload command replaces them.";
+        };
       };
     options.services = mkOption {
       type = types.attrsOf (types.submoduleWith {
@@ -57,6 +63,13 @@ top: {
   units = kind: prefix: service:
     lib.concatMapAttrs (name: module: {${dash prefix name} = {...}: {imports = [module];};}) service.systemd.${kind}
     // lib.concatMapAttrs (child: units kind (dash prefix child)) service.services;
+  triggers = prefix: service:
+    {
+      ${prefix} = lib.mkIf (service.systemd.reloadsFor != []) {
+        reloadTriggers = map (name: config.systemd.units."${dash prefix name}.service".text) service.systemd.reloadsFor;
+      };
+    }
+    // lib.concatMapAttrs (child: triggers (dash prefix child)) service.services;
 in {
   options.system.services = mkOption {
     type = types.attrsOf (types.submoduleWith {
@@ -65,5 +78,7 @@ in {
     });
   };
 
-  config.systemd = lib.mapAttrs (kind: _: lib.concatMapAttrs (units kind) config.system.services) kinds;
+  config.systemd =
+    lib.mapAttrs (kind: _: lib.concatMapAttrs (units kind) config.system.services) kinds
+    // {services = lib.concatMapAttrs triggers config.system.services;};
 }

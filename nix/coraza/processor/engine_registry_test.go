@@ -74,9 +74,14 @@ func TestEngineRegistryColdSwitch(t *testing.T) {
 		t.Fatal("active policy missing after restarting the current engine")
 	}
 	verdict(t, exchangeFor(t, p), request("GET", "/", true, "x-test", "marker"), 403)
-	// A rollback to a cleaned-up engine starts ready for its pinned rules.
+	// The gateway still calls the policies of the engine before a rollback.
 	r, err = openEngineRegistry(root, first)
-	if err != nil || len(r.snapshot.Load().policies) != 0 {
-		t.Fatalf("rolled-back engine inherited incompatible policies: %v", err)
+	if err != nil {
+		t.Fatal(err)
 	}
+	p, err = r.lookup(r.snapshot.Load(), "new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	verdict(t, exchangeFor(t, p), request("GET", "/", true, "x-test", "marker"), 403)
 }

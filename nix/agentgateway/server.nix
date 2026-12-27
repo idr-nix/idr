@@ -204,8 +204,9 @@ top: {
   in
     other ? ${field} && !(lib.elem (lib.init path ++ [other.${field}]) machine);
   half = entry: halfAt entry.path;
-  # So does an OIDC policy that leaves its endpoints or keys to discovery.
-  discovers = value: value ? issuer && value ? clientId && !(value ? authorizationEndpoint && value ? tokenEndpoint && value ? jwks);
+  # So does an OIDC policy that leaves its endpoints or keys to discovery, and
+  # MCP authentication without keys, whose URL follows from the issuer.
+  discovers = value: value ? issuer && (value ? resourceMetadata && !(value ? jwks) || value ? clientId && !(value ? authorizationEndpoint && value ? tokenEndpoint && value ? jwks));
   fetches = value:
     if isObject value
     then value ? url || discovers value || lib.any fetches (lib.attrValues value)
@@ -421,8 +422,10 @@ in {
             Whether agentgateway runs a thread with its own listeners per
             core. Only then can a new process start beside the one that
             serves, so that a change to `config` or the package applies
-            without a gap. Otherwise the serving process ends its connections
-            and exits before the new one starts.
+            without a gap for new connections, while the old process ends
+            its open requests within `drainOnStop`. Otherwise the serving
+            process ends its connections and exits before the new one
+            starts.
           '';
         };
       };
@@ -542,7 +545,9 @@ in {
           "${supervisor} prepare ${startDirectory}"
         ];
         ExecStartPost = ["${supervisor} started"];
-        ExecReload = ["+${directory}/coraza-load reload" "+${supervisor} secrets ${directory}" "${supervisor} reload ${directory}"];
+        # A request keeps the processor's port from its start, although
+        # agentgateway may call it only after it has received the whole body.
+        ExecReload = ["+${directory}/coraza-load reload" "+${supervisor} secrets ${directory}" "${supervisor} reload ${directory}" "+${directory}/coraza-load applied --draining 15m"];
         ExecStopPost = "-+${lib.getExe' pkgs.coreutils "rm"} --force ${startDirectory}";
         # The supervisor tells its processes to end their connections.
         KillMode = "mixed";
@@ -554,6 +559,9 @@ in {
         # fails waits as long again for the previous one.
         TimeoutStartSec = 2 * (cfg.drainOnStop + 70) + 240;
         AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
+        # systemd's usual hard limit, to which Envoy raises its own soft limit
+        # of 1024 files. agentgateway does not, and a request can take two.
+        LimitNOFILE = lib.mkDefault 524288;
       };
     };
   };

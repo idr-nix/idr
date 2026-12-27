@@ -147,7 +147,7 @@ run runtime'@(Runtime root) directory base = do
             -- does. SIGTERM would make it end the serving Envoy too.
             -- It may have exited meanwhile, and its process be gone.
             forM_ (process start) $ \handle -> void (trySync (getPid handle >>= mapM_ (signalProcess sigKILL)))
-            failed <- stick (asked start) ("Envoy of restart epoch " <> shown (number start) <> " did not start within " <> shown seconds <> " seconds and was stopped.")
+            failed <- stick (asked start) (running state /= [number start]) ("Envoy of restart epoch " <> shown (number start) <> " did not start within " <> shown seconds <> " seconds and was stopped.")
             pure (state {stuck = Just failed, starting = Just start {abandoned = True}}, found)
           Wait -> pure (state, found)
 
@@ -171,7 +171,7 @@ run runtime'@(Runtime root) directory base = do
         (Stick, Just start) -> do
           -- The failed Envoy's initialization never ends, which every other
           -- one waits for. It may also have taken over the admin interface.
-          failed <- stick (asked start) ("Envoy of restart epoch " <> shown restart <> " failed with status " <> shown status <> " while starting.")
+          failed <- stick (asked start) True ("Envoy of restart epoch " <> shown restart <> " failed with status " <> shown status <> " while starting.")
           pure left {stuck = Just failed, epoch = restart, starting = Nothing}
         (StopService success, _) -> do
           -- The older ones no longer accept connections.
@@ -182,8 +182,10 @@ run runtime'@(Runtime root) directory base = do
       requested next
 
     -- The request fails, and so does every later one.
-    stick asked' what = do
-      let failed = what <> " The previous one still serves, with the resources of the new configuration that it accepts. No other Envoy can start until the service restarts, which closes its connections."
+    stick asked' serves what = do
+      let failed
+            | serves = what <> " The previous one still serves, with the resources of the new configuration that it accepts. No other Envoy can start until the service restarts, which closes its connections."
+            | otherwise = what
       logLine (T.unpack failed)
       answer runtime' asked' False failed
       put (TE.encodeUtf8 failed) (root </> "stuck")

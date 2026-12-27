@@ -19,6 +19,34 @@ top: {lib, ...}: {
       });
     currentManifest = manifest (policy "first");
     invalidManifest = manifest (policy "first" // {afterCRS = ["ThisIsNotASecLangDirective"];});
+    collectedManifest = manifest (policy "first" // {files."rules.conf" = "/run/collected.conf";});
+    replicaId = "555555555555";
+    # Requests to both routes in turn. The policy refuses the origin's answer to
+    # the inspected one. Whatever stops the gateway itself also fails the plain
+    # request before or after it.
+    client = pkgs.writeText "coraza-lifecycle-client.py" ''
+      import http.client
+      import time
+      import urllib.error
+      import urllib.request
+
+      def status(path):
+          try:
+              with urllib.request.urlopen(f"http://127.0.0.1:8080{path}", timeout=10) as response:
+                  return response.status
+          except urllib.error.HTTPError as error:
+              return error.code
+          except (OSError, http.client.HTTPException) as error:
+              return type(error).__name__
+
+      before = status("/plain")
+      while True:
+          inspected, after = status("/refused"), status("/plain")
+          alone = inspected != 403 and before == after == 200
+          print("inspected alone" if alone else "both", inspected, after, flush=True)
+          before = after
+          time.sleep(0.05)
+    '';
     origin = pkgs.writeText "coraza-lifecycle-origin.py" ''
       import time
       from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -38,7 +66,7 @@ top: {lib, ...}: {
                       time.sleep(0.1)
               self.send_response(200)
               self.send_header("Content-Length", "2")
-              if self.path == "/hold":
+              if self.path in ("/hold", "/refused"):
                   self.send_header("X-Revision", "first")
               self.end_headers()
               self.wfile.write(b"ok")
@@ -50,17 +78,10 @@ top: {lib, ...}: {
       imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
       name = "coraza-lifecycle";
 
-      nodes.alpha = {pkgs, ...}: {
-        environment.systemPackages = [top.self.packages.${pkgs.stdenv.hostPlatform.system}.idr-coraza];
-        systemd.tmpfiles.rules = [
-          "C /run/mesh-test-secrets/invalid-cert 0400 root root - ${pkgs.writeText "invalid-cert" "invalid"}"
-        ];
-        system.services.gateway = {
+      nodes.alpha = {pkgs, ...}: let
+        gateway = {
           imports = [top.self.modules.service.agentgateway-server];
-          idr.mesh = {
-            id = "444444444444";
-            units = ["origin"];
-          };
+          idr.mesh.units = ["origin"];
           idr.agentgateway-server = {
             gateways.default.port = 8080;
             routes = [
@@ -73,15 +94,55 @@ top: {lib, ...}: {
           };
           systemd.services.origin.serviceConfig = {
             DynamicUser = true;
-            RuntimeDirectory = "coraza-test-origin";
             ExecStart = "${lib.getExe pkgs.python3} ${origin}";
           };
         };
+        replica = {
+          imports = [gateway];
+          idr.mesh = {
+            id = replicaId;
+            peers.${replicaId}.psk = meshFixture.secret "psk";
+            rolling = {
+              enable = true;
+              drainSeconds = 2;
+            };
+          };
+          idr.agentgateway-server = {
+            routes = [
+              {
+                name = "plain";
+                matches = [{path.exact = "/plain";}];
+                backends = [{host = "127.0.0.1:8081";}];
+              }
+            ];
+            coraza.routes.app = policy "first";
+          };
+        };
+        replicas = ["replica-1" "replica-2"];
+      in {
+        environment.systemPackages = [top.self.packages.${pkgs.stdenv.hostPlatform.system}.idr-coraza];
+        systemd.tmpfiles.rules = [
+          "C /run/mesh-test-secrets/invalid-cert 0400 root root - ${pkgs.writeText "invalid-cert" "invalid"}"
+        ];
+        system.services =
+          {
+            gateway = {
+              imports = [gateway];
+              idr.mesh.id = "444444444444";
+              systemd.services.origin.serviceConfig.RuntimeDirectory = "coraza-test-origin";
+            };
+          }
+          // lib.genAttrs replicas (_: replica);
         specialisation = let
           protect = tag: {system.services.gateway.idr.agentgateway-server.coraza.routes.app = policy tag;};
         in {
           first.configuration = protect "first";
           second.configuration = protect "second";
+          port.configuration.system.services = lib.genAttrs replicas (_: {idr.coraza.port = 1022;});
+          restart.configuration.system.services = lib.genAttrs replicas (_: {
+            idr.coraza.port = 1021;
+            systemd.service.environment.CORAZA_TEST_GENERATION = "restart";
+          });
           # The processor accepts the new revision, but the gateway cannot
           # use a certificate whose contents are only available on the VM.
           refused.configuration = {
@@ -154,6 +215,9 @@ top: {lib, ...}: {
             alpha.wait_until_succeeds("grep -F 'HTTP/1.1 403' /run/coraza-held-response", timeout=30)
 
         with subtest("restore the active revision after a companion restart and roll back the gateway"):
+            # A file of a saved policy that is garbage collected meanwhile.
+            alpha.succeed("touch /run/collected.conf && idr-coraza load --control /run/idr-coraza-gateway/control ${collectedManifest} && "
+                          "rm /run/collected.conf")
             alpha.succeed("systemctl restart gateway-coraza.service")
             alpha.wait_until_succeeds("test \"$(" + request_status("second") + ")\" = 403")
             expect(200, 403)
@@ -164,6 +228,58 @@ top: {lib, ...}: {
             alpha.succeed(deployment(None), timeout=180)
             expect(200, 200)
             alpha.wait_until_fails("systemctl is-active --quiet gateway-coraza.service")
+
+        replicas = ["replica-1", "replica-2"]
+        unit = lambda name, value: alpha.succeed(f"systemctl show --value --property={value} {name}.service").strip()
+
+        def ask():
+            for name in replicas:
+                alpha.succeed(f"systemd-run --collect --unit=client-{name} --property=StandardOutput=truncate:/run/client-{name} "
+                              f"$(command -v ip) netns exec idr-mesh-{name} ${lib.getExe pkgs.python3} ${client}")
+                alpha.wait_until_succeeds(f"tail -1 /run/client-{name} | grep -Fx 'both 403 200'", timeout=30)
+
+        def answers(name):
+            # The line after these can hold an answer from before this call.
+            printed = int(alpha.succeed(f"wc -l < /run/client-{name}"))
+            alpha.wait_until_succeeds(f"tail -n +{printed + 2} /run/client-{name} | grep -Fx 'both 403 200'", timeout=30)
+            alpha.succeed(f"systemctl stop client-{name}.service")
+            return alpha.succeed(f"cat /run/client-{name}").splitlines()
+
+        with subtest("change the processor's port without a failed request or a restart of the gateway"):
+            for name in replicas:
+                wait_registered(alpha, name)
+                alpha.wait_until_succeeds(f"jq -e .ready /run/idr-mesh-readiness/{name}/status.json", timeout=60)
+            before = {name: unit(name, "InvocationID") for name in replicas}
+            ask()
+            alpha.succeed(deployment("port"), timeout=180)
+            for name in replicas:
+                seen = answers(name)
+                assert set(seen) == {"both 403 200"}, (name, set(seen))
+                assert unit(name, "InvocationID") == before[name]
+                ports = f"ip netns exec idr-mesh-{name} ss -ltnH | grep -F 127.0.0.1:"
+                alpha.succeed(ports + "1022", ports + "1023")
+                # What the reload does itself after 15 minutes.
+                alpha.succeed(f"idr-coraza applied --control /run/idr-coraza-{name}/control")
+                alpha.succeed(ports + "1022")
+                alpha.fail(ports + "1023")
+
+        with subtest("requests wait for the next processor when one dies"):
+            ask()
+            for name in replicas:
+                alpha.succeed(f"kill -KILL $(pgrep -P {unit(name + '-coraza', 'MainPID')})")
+            for name in replicas:
+                # The client has one request in flight.
+                failed = [line for line in answers(name) if line != "both 403 200"]
+                assert len(failed) <= 1, (name, failed)
+
+        with subtest("the earlier processor serves each replica until its own turn to restart"):
+            ask()
+            alpha.succeed(deployment("restart"), timeout=180)
+            for name in replicas:
+                seen = answers(name)
+                # Its own restart shows that the client was asking throughout.
+                assert unit(name, "InvocationID") != before[name] and any("URLError" in line for line in seen), (name, set(seen))
+                assert not any("inspected alone" in line for line in seen), (name, set(seen))
       '';
     });
   };

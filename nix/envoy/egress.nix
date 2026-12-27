@@ -202,6 +202,7 @@
         map (entry: {
           name = hostChain entry;
           type = "LOGICAL_DNS";
+          dns_lookup_family = lib.mkDefault "ALL";
           load_assignment = {
             cluster_name = hostChain entry;
             endpoints = [

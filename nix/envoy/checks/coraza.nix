@@ -93,6 +93,26 @@ top: {lib, ...}: {
         app.router.add_route("*", "/{path:.*}", reply)
         web.run_app(app, host="::", port=8080)
       '';
+      # Two requests on one connection, the second once told to.
+      kept = pkgs.pkgsLinux.writeText "coraza-kept-connection.py" ''
+        import http.client
+        import time
+        from pathlib import Path
+
+        connection = http.client.HTTPConnection("api.example.test", 8080, timeout=20)
+
+        def ask(headers):
+            connection.request("GET", "/api", headers=headers)
+            response = connection.getresponse()
+            response.read()
+            print(response.status, flush=True)
+
+        ask({})
+        connection.auto_open = 0
+        while not Path("/run/coraza-ask-again").exists():
+            time.sleep(0.1)
+        ask({"X-Policy-Test": "marked"})
+      '';
       client = name: ingress: egress: {
         imports = [top.self.modules.service.envoy-gateways];
         idr.envoy.gateways.public = {
@@ -366,6 +386,7 @@ top: {lib, ...}: {
         nodes,
         ...
       }: {
+        specialisation.port.configuration.system.services.egress.idr.coraza.port = 1022;
         system.services = {
           app = {
             imports = [(client "second" null egressPolicy)];
@@ -470,6 +491,9 @@ top: {lib, ...}: {
               check(incoming, "/limited", 413, "--data", padding)
               check(incoming, "/prefix", 403, "--data", "form=check&" + padding)
               assert check(incoming, "/prefix?count", 200, "--data", padding + "&form=check") == str(len(padding + "&form=check"))
+              # Formats that a parser finds incomplete at the limit.
+              check(incoming, "/prefix", 200, "--json", json.dumps({"pad": padding}))
+              check(incoming, "/prefix", 200, "--form", padding)
 
           with subtest("a policy reads its rules and their data from its files"):
               check(incoming, "/bundle", 200, "-H", "X-Word: plain")
@@ -573,6 +597,15 @@ top: {lib, ...}: {
               # credential. The formatter then replaces it for the upstream.
               assert check(first, "/shared?upstream-key", 200, *original,
                            "-H", "Authorization: client-placeholder") == "Bearer test-upstream-key"
+
+          with subtest("a connection from before a change of the processor's port stays inspected"):
+              beta.succeed("systemd-run --quiet --unit=coraza-kept --property=StandardOutput=file:/run/coraza-kept "
+                           + inside("${lib.getExe pkgs.pkgsLinux.python3} ${kept}", "app"))
+              beta.wait_until_succeeds("grep -Fx 200 /run/coraza-kept", timeout=20)
+              beta.succeed("/run/booted-system/specialisation/port/bin/switch-to-configuration test", timeout=120)
+              beta.succeed("touch /run/coraza-ask-again")
+              beta.wait_until_succeeds("grep -Fx 403 /run/coraza-kept", timeout=20)
+              check(second, "/api", 403, *marked)
 
           with subtest("a processor outage fails closed for blocking and open for detection"):
               beta.succeed("systemctl stop egress-coraza.service")

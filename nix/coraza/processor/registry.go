@@ -11,13 +11,16 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Only configuration loads write the catalog. A request acquires one pointer
 // and holds its chosen WAFs even across a reload or a failed candidate.
 type registry struct {
-	dir      string
-	engines  string // Parent of engine-specific registries, empty for a standalone registry.
+	dir     string
+	engines string // Parent of engine-specific registries, empty for a standalone registry.
+	// Called once the gateway has applied its configuration.
+	applied  func(draining time.Duration) error
 	loadMu   sync.Mutex
 	snapshot atomic.Pointer[catalog]
 	// Revisions that drain across multiple reloads can still receive requests.
@@ -94,7 +97,9 @@ func openRegistry(dir string) (*registry, error) {
 	if active != "" && activeManifest.Policies == nil {
 		return nil, errors.New("missing active Coraza manifest")
 	}
-	if err := catalog.warm(activeManifest, emptyCatalog()); err != nil {
+	// Garbage collection can remove the files of a gateway that stopped. Its
+	// next start loads a manifest of its own.
+	if err := catalog.warm(activeManifest, emptyCatalog()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	r.snapshot.Store(catalog)
@@ -188,23 +193,38 @@ func (r *registry) load(data []byte, replace bool) error {
 
 // The privileged gateway supervisor uses the private Unix socket to await
 // successful compilation and persistence before publishing new routing.
-type loadRequest struct {
-	Manifest json.RawMessage `json:"manifest"`
-	Replace  bool            `json:"replace"`
+type controlRequest struct {
+	Manifest json.RawMessage `json:"manifest,omitempty"`
+	// All previous listeners of the gateway have stopped.
+	Replace bool `json:"replace,omitempty"`
+	// The gateway has applied the configuration for the loaded manifest.
+	Applied bool `json:"applied,omitempty"`
+	// How long its connections can still use the one before.
+	Draining time.Duration `json:"draining,omitempty"`
 }
 
-type loadResponse struct {
+type controlResponse struct {
 	Error string `json:"error"`
 }
 
+var parent = os.Getppid()
+
 func (r *registry) handleControl(conn net.Conn) {
 	defer conn.Close()
-	var req loadRequest
+	var req controlRequest
 	err := json.NewDecoder(conn).Decode(&req)
-	if err == nil {
+	if err == nil && !req.Applied {
 		err = r.load(req.Manifest, req.Replace)
+		// systemd starts the next processor once this one's parent has ended. It
+		// can have read the saved policies before these were among them.
+		if err == nil && os.Getppid() != parent {
+			err = errors.New("another Coraza processor took over while this one loaded the policies")
+		}
 	}
-	var result loadResponse
+	if err == nil && (req.Applied || req.Replace) {
+		err = r.applied(req.Draining)
+	}
+	var result controlResponse
 	if err != nil {
 		result.Error = err.Error()
 	}
@@ -216,15 +236,19 @@ func loadFile(socket, path string, replace bool) error {
 	if err != nil {
 		return err
 	}
+	return ask(socket, controlRequest{Manifest: data, Replace: replace})
+}
+
+func ask(socket string, request controlRequest) error {
 	conn, err := net.Dial("unix", socket)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	if err := json.NewEncoder(conn).Encode(loadRequest{Manifest: data, Replace: replace}); err != nil {
+	if err := json.NewEncoder(conn).Encode(request); err != nil {
 		return err
 	}
-	var result loadResponse
+	var result controlResponse
 	if err := json.NewDecoder(conn).Decode(&result); err != nil {
 		return err
 	}

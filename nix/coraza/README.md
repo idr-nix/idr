@@ -267,9 +267,23 @@ inspection limit. A 32 KiB buffer limits what detection mode sees. With full
 buffering, Envoy can return HTTP 413 for a larger request or HTTP 500 for a
 larger response. Set the listener buffer to at least the policy's limit:
 `1048576` bytes allow the default 1 MiB. [Envoy ingress example](../envoy/README.md#example-an-ingress-for-a-public-status-page).
+For HTTP/2 and HTTP/3, Envoy also holds a buffered body to the stream's
+`initial_stream_window_size` (in `http2_protocol_options`, or
+`quic_protocol_options` for HTTP/3). A listener that lowers it, as the ingress
+example does, needs it raised to the policy's limit too.
 On agentgateway, raise `frontendPolicies.http.maxBufferSize` in the gateway's
 `idr.agentgateway-server` likewise for a limit above its default of 2 MiB
 (32 MiB for LLM requests).
+
+A deployment that changes the processor or `idr.coraza.port` starts the new
+processor beside the earlier one, which serves until the new one is ready
+and then finishes its requests. After a port change, the gateway's requests
+and connections from before it can still use the earlier port, which stays
+open for 15 minutes. A listener of the gateway cannot take the earlier port
+in the same deployment, which would fail: deploy the port change first, and
+the listener once no connection uses the earlier port any more. If the
+processor dies, requests wait about half a second for the next one, and only
+those it was handling are lost to it.
 
 Leave `responseBody = false` for LLM token streams and long-lived MCP responses
 so buffering does not delay delivery. On agentgateway 1.7.0, buffering a
@@ -285,10 +299,10 @@ configure the gateway to decompress it before inspection.
 
 ### Deploy changes and read logs
 
-Adding the first policy, removing the last, or changing the processor package
-or port restarts the gateway. Rule edits use the gateway's normal reload. IDR
-validates rules before activation. In-flight requests keep their original
-policy.
+Adding the first policy or removing the last restarts the gateway. A change
+of the processor's package, port or unit, and rule edits, use the gateway's
+normal reload. IDR validates rules before activation. In-flight requests keep their
+original policy.
 
 The processor listens on loopback in the gateway's network namespace,
 on port `1023` by default. Give gateways sharing a namespace distinct
@@ -296,6 +310,9 @@ on port `1023` by default. Give gateways sharing a namespace distinct
 [Service port conventions](../../docs/ports.md).
 
 On the gateway host, read the processor's journal for rule matches and failures.
+A processor that died shows there as `Coraza processor died`, not as a
+restart of the unit, and raises the alert `IdrCorazaProcessorDied`. At a
+processor change, systemd's `Found left-over process` warnings are expected.
 For the `llm-gateway` service, run
 
 ```sh

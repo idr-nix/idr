@@ -619,6 +619,9 @@ before deployment.
 
 If the gateway project names the application's deployment flake input
 `application`, use the corresponding path in the gateway service's `imports` list.
+Let that input follow the gateway project's IDR, as in
+`inputs.application.inputs.idr.follows = "idr"`: a service cannot combine
+modules of two IDR revisions.
 
 - For the ingress, use `top.inputs.application.nixosConfigurations.monitor-1.config.system.services.public-status.idr.envoy.gateways.public.module`.
 - For the egress, use `top.inputs.application.nixosConfigurations.monitor-1.config.system.services.public-status.idr.envoy.gateways.outbound.module`.
