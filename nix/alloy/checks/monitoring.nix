@@ -172,6 +172,14 @@ top: {lib, ...}: {
           };
           workload-1 = workload "workload-1" {
             idr.telemetry = {
+              journal.stages = [
+                {
+                  "stage.replace" = {
+                    expression = "both=(\\S+)";
+                    replace = "redacted";
+                  };
+                }
+              ];
               metrics.app = {
                 format = "prometheus";
                 tcp = {
@@ -213,9 +221,25 @@ top: {lib, ...}: {
           };
           workload-2 = workload "workload-2" {
             systemd.service.serviceConfig.StateDirectory = "workload-2";
-            idr.telemetry.logs.access = {
-              format = "text";
-              file = "/var/lib/workload-2/access.log";
+            idr.telemetry = {
+              logs.access = {
+                format = "text";
+                file = "/var/lib/workload-2/access.log";
+              };
+              journal.stages = [
+                {
+                  "stage.replace" = {
+                    expression = "token=(\\S+)";
+                    replace = "redacted";
+                  };
+                }
+                {
+                  "stage.match" = {
+                    selector = "{source=\"workload-2\"} |= \"stage-noise\"";
+                    action = "drop";
+                  };
+                }
+              ];
             };
           };
           workload-3 = workload "workload-3" {};
@@ -533,11 +557,28 @@ top: {lib, ...}: {
                       raise Exception(f"{what}: {value}")
                   time.sleep(2)
 
+          # Any answer would give curl another status than these, which it has
+          # for a name without an address, a refused connection and a timeout,
+          # and a timeout of an answer comes after a connection.
+          def unreachable(machine, unit, url):
+              status, connections = machine.execute(inside(curl + f"--connect-timeout 2 --output /dev/null --write-out %{{num_connects}} {url}", unit))
+              assert status in (6, 7, 28) and connections.strip() == "0", f"{unit} gets status {status} from {url} after {connections} connections"
+
+          # Runs the script as the workload that owns the log file, whom the
+          # follower requires.
+          def write_log(script):
+              beta.succeed(
+                  'nsenter --target "$(systemctl show workload-2.service --property=MainPID --value)" --mount '
+                  '--setuid "$(systemctl show workload-2.service --property=UID --value)" '
+                  '--setgid "$(systemctl show workload-2.service --property=GID --value)" '
+                  f"sh -c 'cd /var/lib/workload-2 && {script}'"
+              )
+
           # A line that journald attributes to the unit: it reads the unit of
           # a stream's process when the first line arrives, so the writer
           # stays a moment.
           def journal_line(unit, text):
-              beta.succeed(f"sh -c 'echo $$ > /sys/fs/cgroup/system.slice/{unit}.service/cgroup.procs && (echo {text}; sleep 2) | systemd-cat -t check'")
+              beta.succeed(f"sh -c 'echo $$ > /sys/fs/cgroup$(systemctl show -P ControlGroup {unit}.service)/cgroup.procs && (echo {text}; sleep 2) | systemd-cat -t check'")
 
           setup_mesh()
           for unit in ["loki", "mimir", "tempo", "pyroscope", "alertmanager", "grafana", "loki-gateway", "mimir-gateway", "tempo-gateway", "pyroscope-gateway"]:
@@ -577,18 +618,53 @@ top: {lib, ...}: {
               assert not lines("logs-alpha", '{source=~".+"} |= "hello-from-probe"'), "the container must not reach the tenant alpha"
 
           with subtest("a log file reaches the routes of its source's journal"):
-              # Written by the workload's own user, whom the follower requires.
-              beta.succeed(
-                  'nsenter --target "$(systemctl show workload-2.service --property=MainPID --value)" --mount '
-                  '--setuid "$(systemctl show workload-2.service --property=UID --value)" '
-                  '--setgid "$(systemctl show workload-2.service --property=GID --value)" '
-                  "sh -c 'echo from-the-file >> /var/lib/workload-2/access.log'"
-              )
+              write_log("echo from-the-file >> access.log")
               eventually("the file's line", lambda: lines("logs-alpha", '{source="workload-2"} |= "from-the-file"'))
               assert not lines("logs-beta", '{source="workload-2"}'), "workload-2 must not reach the tenant beta"
 
+              # Each line goes out once, whatever becomes of the file.
+              follower = beta.succeed("systemctl list-units --plain --no-legend 'idr-telemetry-log-workload-2-access-*' | cut -d' ' -f1").strip()
+              followed = "journalctl --boot --identifier=access --output=cat --priority="
+              expected = ["from-the-file"]
+
+              def goes_out(line):
+                  expected.append(line)
+                  beta.wait_until_succeeds(f"{followed}info..info | grep --line-regexp {line}", timeout=10)
+                  assert beta.succeed(f"{followed}info..info").splitlines() == expected
+
+              write_log("mv access.log access.log.1 && echo renamed-away > access.log")
+              goes_out("renamed-away")
+              write_log("echo truncated > access.log")
+              goes_out("truncated")
+              beta.succeed(f"systemctl stop {follower}")
+              write_log("echo while-down >> access.log")
+              beta.succeed(f"systemctl start {follower}")
+              goes_out("while-down")
+              # A power loss takes the last lines, but not their position.
+              beta.succeed(f"systemctl stop {follower}")
+              write_log("truncate --size=-11 access.log")
+              starts = f"{followed}notice..notice | grep --count 'following from byte'"
+              started = int(beta.succeed(starts))
+              beta.succeed(f"systemctl start {follower}")
+              beta.wait_until_succeeds(f"test $({starts}) -gt {started}", timeout=10)
+              write_log("echo after-a-loss >> access.log")
+              goes_out("after-a-loss")
+
+          with subtest("a source's stages change its own entries before the sink gets them"):
+              journal_line("workload-2", "stage-noise")
+              journal_line("workload-2", "login token=stage-secret-journal ok")
+              journal_line("workload-1", "login token=stage-secret-other ok")
+              journal_line("workload-1", "login both=stage-secret-both ok")
+              write_log("echo file token=stage-secret-file >> access.log")
+              for line in ["login token=redacted ok", "file token=redacted"]:
+                  eventually(line, lambda: lines("logs-alpha", f'{{source="workload-2"}} |= "{line}"'))
+              eventually("the other source's line", lambda: lines("logs-alpha", '{source="workload-1"} |= "token=stage-secret-other"'))
+              for datasource in ["logs-alpha", "logs-beta"]:
+                  eventually(f"the redacted line in {datasource}", lambda: lines(datasource, '{source="workload-1"} |= "login both=redacted ok"'))
+                  assert not lines(datasource, '{source=~".+"} |~ "stage-secret-(journal|file|both)|stage-noise"'), "the stages apply before every sink"
+
           with subtest("a burst of short-lived senders never reaches the source host"):
-              beta.succeed("sh -c 'echo $$ > /sys/fs/cgroup/system.slice/workload-1.service/cgroup.procs && for i in $(seq 40); do logger -t burst burst-check & done; wait'")
+              beta.succeed("sh -c 'echo $$ > /sys/fs/cgroup$(systemctl show -P ControlGroup workload-1.service)/cgroup.procs && for i in $(seq 40); do logger -t burst burst-check & done; wait'")
               eventually("the burst", lambda: lines("logs-alpha", '{source=~"workload-1|unattributed"} |= "burst-check"'))
               assert not lines("logs-alpha", '{source="host"} |= "burst-check"')
 
@@ -671,8 +747,7 @@ top: {lib, ...}: {
           with subtest("eBPF profiles reach Pyroscope, attributed to their sources"):
               def sources():
                   return grafana(proxy("profiles", "/querier.v1.QuerierService/LabelValues"), json.dumps({"name": "source", "start": int((time.time() - 3600) * 1000), "end": int((time.time() + 60) * 1000)})).get("names", [])
-              found = eventually("profiled sources", lambda: [name for name in sources() if name in ["alloy", "host"]], timeout=180)
-              assert found, found
+              eventually("the collector's profiles", lambda: "alloy" in sources(), timeout=180)
 
           with subtest("a source's dashboard reaches Grafana with the data sources of the tenants that get its signals"):
               dashboard = eventually("the dashboard", lambda: grafana("/api/dashboards/uid/workload-1-overview"))["dashboard"]
@@ -714,7 +789,7 @@ top: {lib, ...}: {
                   assert status(method, url, options) == "404", (method, url)
               # The backends themselves are not the collector's peers.
               for name, port in [("loki", 3100), ("mimir", 8080), ("tempo", 4317), ("pyroscope", 4040)]:
-                  beta.fail(inside(curl + f"--connect-timeout 2 http://{ids[name]}.mesh:{port}/", "alloy"))
+                  unreachable(beta, "alloy", f"http://{ids[name]}.mesh:{port}/")
 
           with subtest("Grafana can only query its tenants through the read-only gateways"):
               def query_status(method, kind, port, path, tenant="anonymous"):
@@ -730,7 +805,7 @@ top: {lib, ...}: {
                   ("pyroscope", 4040, "POST", "/push.v1.PusherService/Push", "anonymous"),
               ]:
                   assert query_status(method, backend, port, path, tenant) == "404", (backend, path)
-                  alpha.fail(inside(curl + f"--connect-timeout 2 http://{ids[backend]}.mesh:{port}/", "grafana"))
+                  unreachable(alpha, "grafana", f"http://{ids[backend]}.mesh:{port}/")
 
               # A gRPC frame carrying the TraceQL query "{}" in SearchRequest.
               frame = base64.b64encode(b"\x00\x00\x00\x00\x04\x42\x02{}").decode()

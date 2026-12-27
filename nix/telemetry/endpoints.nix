@@ -7,10 +7,18 @@
   inherit (lib) mkOption types;
   inherit (top.idr-lib.types.jsonMergedBy {key = _: null;}) json;
   port = types.ints.between 1 65535;
-  ipLiteral =
-    types.addCheck types.str (address: top.idr-lib.isIPv4 address || top.idr-lib.isIPv6 address)
-    // {description = "IPv4 or IPv6 address literal";};
   reserved = ["machine" "source" "job" "instance" "endpoint" "service_name" "unit" "level" "pid" "syslog_identifier"];
+  # The stages of `loki.process` that change an entry's line or time, or drop
+  # the entry. The others write labels, structured metadata, the tenant or
+  # metrics of the collector: with them a source could take another one's
+  # identity or open a stream for each value of a label.
+  journalStages = map (kind: "stage.${kind}") ["decolorize" "drop" "json" "logfmt" "luhn" "match" "multiline" "output" "regex" "replace" "template" "timestamp"];
+  # The parts of a stage's body, which is a list where the order of its
+  # stages matters.
+  parts = body: lib.filter lib.isAttrs (lib.toList body);
+  isStage = lib.hasPrefix "stage.";
+  # Every stage of a declaration with its body, those inside its matches too.
+  stagesOf = body: lib.concatMap (part: lib.concatLists (lib.mapAttrsToList (name: inner: lib.optionals (isStage name) ([{inherit name inner;}] ++ stagesOf inner)) part)) (parts body);
   # A declaration's name names its copy of a metrics file, the follower of a
   # log file and its entries, and the collector's components.
   validName = name: builtins.match "[A-Za-z0-9][A-Za-z0-9_-]*" name != null;
@@ -43,7 +51,7 @@
             description = "Use HTTPS for this scrape, with the given server name and trust roots. Null selects HTTP.";
           };
           address = mkOption {
-            type = ipLiteral;
+            type = top.idr-lib.types.ipAddress;
             default = "127.0.0.1";
             example = "::1";
             description = "Address that the program listens on, in the network namespace of `unit`. A proxy in that namespace connects to it.";
@@ -257,6 +265,31 @@ in {
         '';
       };
     };
+    journal.stages = mkOption {
+      type = types.listOf (types.attrsOf json);
+      default = [];
+      example = [
+        {
+          "stage.replace" = {
+            expression = "password=(\\S+)";
+            replace = "redacted";
+          };
+        }
+      ];
+      description = ''
+        Stages of Alloy's `loki.process` that the collector applies, in
+        this order, to the entries of the source's journal before any sink
+        receives them: the lines of its declared log files too, but not the
+        logs that a program pushes with OTLP. Each entry of the list is a
+        stage by its name with its arguments. The stages inside a
+        `stage.match` are in its body, which is a list of attribute sets
+        where their order matters. A source takes the stages that change
+        a line or its time, or drop the entry:
+        ${lib.concatMapStringsSep ", " (stage: "`${stage}`") journalStages}.
+        The collector's build loads the stages, which checks their
+        arguments.
+      '';
+    };
     metrics = declarations "Metrics of the source, by names of your choice." {
       format = format ["otlp" "prometheus"] "otlp";
       tcp = mkOption {
@@ -410,6 +443,29 @@ in {
     {
       assertion = lib.all validName names;
       message = "${prefix}: declarations are named with letters, digits, _ and -, beginning with a letter or digit.";
+    }
+    (let
+      stages = telemetry.journal.stages;
+      declared = stagesOf stages;
+      # An argument beside the stages would be one of the collector's match.
+      stray = lib.filter (name: !(isStage name)) (lib.concatMap lib.attrNames stages);
+      refused = lib.subtractLists journalStages (map (stage: stage.name) declared);
+    in {
+      assertion = stray == [] && refused == [];
+      message = "${prefix}.journal.stages takes only ${lib.concatStringsSep ", " journalStages}, each under its name: ${lib.concatStringsSep ", " (lib.unique (stray ++ refused))}.";
+    })
+    (let
+      declared = stagesOf telemetry.journal.stages;
+      # `parts` would leave out any other element, such as a list in a list,
+      # and its stages with it.
+      malformed = lib.filter (stage: !(lib.isAttrs stage.inner || lib.isList stage.inner && lib.all lib.isAttrs stage.inner)) declared;
+    in {
+      assertion = malformed == [];
+      message = "${prefix}.journal.stages: a stage's body is its arguments, or a list of attribute sets: ${lib.concatStringsSep ", " (lib.unique (map (stage: stage.name) malformed))}.";
+    })
+    {
+      assertion = !lib.any (stage: stage.name == "stage.regex" && lib.any (part: part.labels_from_groups or false != false) (parts stage.inner)) (stagesOf telemetry.journal.stages);
+      message = "${prefix}.journal.stages: stage.regex takes no labels_from_groups, which would change the labels of the entries.";
     }
     (let
       wrong = lib.filter (declaration: (declaration.format == "text") != (declaration.file != null)) logs;

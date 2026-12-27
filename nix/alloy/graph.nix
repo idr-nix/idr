@@ -29,6 +29,7 @@
   sourceLabel = name: "s_${identifier name}";
   declarationLabel = source: name: "${sourceLabel source}__${identifier name}";
   containerLabel = container: sink: "c_${identifier container}__${sinkLabel sink}";
+  stagesLabel = name: "j_${identifier name}";
   component = type: label: origin: body: {inherit type label origin body;};
 
   # Relabelling: a replacement expands $, and a regex is anchored.
@@ -317,12 +318,28 @@
     journal = routes.journalOf name;
     origin = "sink ${name}";
     max_age = duration (seconds sink.buffer);
+    # The sources that declare stages for their entries, which then pass
+    # these on the way to the sink. Every such source of the machine, also
+    # one whose logs do not go to this sink: Alloy gives a reader its new
+    # target before it stops reading by its old rules, so entries of a source
+    # that has just left the sink can still arrive.
+    staging = lib.filter (source: sources.${source}.journal.stages != []) (lib.attrNames sources);
+    entry =
+      if staging == []
+      then forward
+      else expr "loki.process.${stagesLabel name}.receiver";
+    # A declaration as blocks, the stages inside a match too, in its order.
+    stages = body:
+      map (lib.mapAttrs (stage: inner:
+        if lib.hasPrefix "stage." stage
+        then block (stages inner)
+        else inner)) (lib.filter lib.isAttrs (lib.toList body));
   in
     lib.optionals (journal != []) [
       # The local reader also takes initrd entries, which can have a
       # different machine ID from the running host.
       (component "loki.source.journal" label origin {
-        forward_to = [forward];
+        forward_to = [entry];
         inherit max_age;
         labels = {
           inherit machine;
@@ -341,10 +358,16 @@
         rule = journalRules journal;
       })
     ]
+    # A component of its own: what a source's stages extract stays out of
+    # the sink's stages, and a match holds each source to its own entries.
+    ++ lib.optional (journal != [] && staging != []) (component "loki.process" (stagesLabel name) origin {
+      forward_to = [forward];
+      "stage.match" = map (source: block ([{selector = "{source=${builtins.toJSON source}}";}] ++ stages sources.${source}.journal.stages)) staging;
+    })
     ++ lib.concatMap (source:
       map (container:
         component "loki.source.journal" (containerLabel container name) "container ${container} of sink ${name}" {
-          forward_to = [forward];
+          forward_to = [entry];
           path = toString containerJournals.${container};
           inherit max_age;
           labels =

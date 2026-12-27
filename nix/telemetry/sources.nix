@@ -322,6 +322,7 @@
     claims = claimsOf name source;
   in {
     labels = cfg.labels // source.telemetry.labels;
+    inherit (source.telemetry) journal;
     units = lib.sort lib.lessThan (lib.unique (lib.filter (unit: !(isTemplate unit)) claims));
     templates = lib.sort lib.lessThan (lib.unique (lib.filter isTemplate claims));
     otlp =
@@ -365,6 +366,7 @@
       lib.mapAttrs sourceInventory sources
       // lib.genAttrs implicit (name: {
         labels = cfg.labels // cfg.sources.${name}.labels or {};
+        journal.stages = cfg.sources.${name}.journal.stages or [];
         units = [];
         templates = [];
         otlp = null;

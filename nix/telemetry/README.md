@@ -52,6 +52,10 @@ in {
           format = "text";
           file = "/var/log/orders/access.log";
         };
+        # Changes the service's journal entries before any sink gets them.
+        journal.stages = [
+          {"stage.replace" = {expression = "token=(\\S+)"; replace = "redacted";};}
+        ];
         # Pushed by the program with OTLP.
         traces.requests = {};
         # Pushed by the program with a Pyroscope SDK.
@@ -101,6 +105,19 @@ the `endpoint` label of its metrics.
 - **Log files** (`text` logs with `file`): a unit of the machine,
   `idr-telemetry-log-<source>-<name>-<hash>`, writes each line that the file
   gains to the journal as the service's.
+- **Journal stages** (`journal.stages`): the collector applies these stages
+  of Alloy's [`loki.process`](https://grafana.com/docs/alloy/latest/reference/components/loki/loki.process/)
+  to the service's journal entries, in their order. Use them to redact a
+  secret that the program logs, to drop noise or to set an entry's time.
+  They cover the lines of log files, but not logs pushed with OTLP, and
+  they cannot change an entry's labels. Put the stages of a `stage.match`
+  in its body, as a list where their order matters. Keep the collector's
+  own log level above `debug` where stages redact: at that level Alloy logs
+  an entry that a stage did not match as it came. The machine's journal
+  keeps the lines as the program wrote them, and the stages apply only to
+  the units that the source claims when the collector reads them: an entry
+  of a unit that has left the source, as of a log file's former follower,
+  is the host's.
 - **eBPF** (`beyla`): the collector traces and measures the requests of the
   processes that `instrument` selects, as the source's traces and metrics.
   See [eBPF instrumentation](../alloy/README.md#ebpf-instrumentation).
@@ -159,7 +176,9 @@ IDR's modules group their units under the following sources.
   for disk key rotation, `idr-disk-unlock-<port>@` for unlock requests,
   `idr-oidc-tokens` for machine tokens and `idr-niks3-upload` for binary cache
   uploads. A workload's OIDC renewal units belong to the workload.
-- The server preset's SSH and network units, as `ssh` and `network`.
+- The server preset's SSH and network units, as `ssh` and `network`, with
+  `idr-networkd` for the traces of its reconciliation.
+- `pci` for [PCI device assignment](../pci/README.md).
 - Each [NixOS container](../preset/README.md#nixos-containers), as
   `container-<name>`.
 
@@ -167,7 +186,8 @@ IDR's modules group their units under the following sources.
 for a source, such as the mesh's units for a workload. Their journal is the
 source's.
 
-Entries of the journal that no source claims belong to implicit sources:
+Entries of the journal that no source claims belong to implicit sources,
+which take `journal.stages` too, as `idr.telemetry.sources.host.journal.stages`:
 
 - `host`: units of no source.
 - `kernel` and `audit`.

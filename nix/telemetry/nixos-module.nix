@@ -197,8 +197,8 @@ in {
         source groups, with what they emit. A modular service is a source of
         its own, under its unit's name, which a host source must not take.
 
-        The implicit sources take only `labels`, `alerts` and `dashboards`
-        here:
+        The implicit sources take only `labels`, `journal.stages`, `alerts`
+        and `dashboards` here:
         - `host`: the journal of units that no source claims.
         - `kernel` and `audit`: the kernel's and the audit system's journal.
         - `unattributed`: journal entries without a unit. journald reads the
@@ -278,7 +278,7 @@ in {
       }
       {
         assertion = implicitDeclarations == [];
-        message = "idr.telemetry.sources: the implicit sources take only labels, alerts and dashboards: ${lib.concatStringsSep ", " implicitDeclarations}.";
+        message = "idr.telemetry.sources: the implicit sources take only labels, journal.stages, alerts and dashboards: ${lib.concatStringsSep ", " implicitDeclarations}.";
       }
       {
         assertion = lib.all (name: plan.sources ? ${name}) (lib.attrNames cfg.helperUnits);

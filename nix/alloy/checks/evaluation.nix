@@ -672,7 +672,25 @@ top: {lib, ...}: {
         };
         boot.kernel.sysctl."kernel.kptr_restrict" = 2;
         system.services = {
-          workload-2.idr.telemetry.profiles.cpu.tcp.port = 6061;
+          workload-2.idr.telemetry = {
+            profiles.cpu.tcp.port = 6061;
+            journal.stages = [
+              {
+                "stage.match" = [
+                  {selector = "{unit=\"workload-2.service\"}";}
+                  {"stage.labels".values.source = "";}
+                  {
+                    "stage.regex" = {
+                      expression = "(?P<source>.+)";
+                      labels_from_groups = true;
+                    };
+                  }
+                  [{"stage.drop".expression = "noise";}]
+                ];
+              }
+              {selector = "{source=\"host\"}";}
+            ];
+          };
           workload-1.idr.telemetry.beyla = {
             enable = true;
             instrument = [{exe_path = "*/bin/workload";}];
@@ -691,6 +709,10 @@ top: {lib, ...}: {
           };
           alloy.idr.alloy = {
             ebpf.receiverPort = 9099;
+            # Would send a copy of the journal past the stages of workload-2,
+            # and replace those stages.
+            components."loki.source.journal".k_loki_alpha.forward_to = map top.idr-lib.alloy.expr ["loki.process.j_loki_alpha.receiver" "loki.process.k_loki_alpha.receiver"];
+            components."loki.process".j_loki_alpha."stage.match" = [];
             sinks = {
               loki-gamma = {
                 kind = "loki";
@@ -784,7 +806,38 @@ top: {lib, ...}: {
         };
       }
     ];
-    external = machine "alloy-external" [outbound sources {system.services.shop.idr.telemetry.labels.cost_center = "platform";}];
+    external = machine "alloy-external" [
+      outbound
+      sources
+      {
+        system.services.shop.idr.telemetry = {
+          labels.cost_center = "platform";
+          # Its logs go to both sinks.
+          journal.stages = [
+            {
+              "stage.replace" = {
+                expression = "token=(\\S+)";
+                replace = "redacted";
+              };
+            }
+            {
+              "stage.match" = [
+                {selector = "{unit=\"shop.service\"} |= \"probe\"";}
+                {"stage.regex".expression = "status=(?P<status>[0-9]+)";}
+                {
+                  "stage.drop" = {
+                    source = "status";
+                    value = "200";
+                  };
+                }
+              ];
+            }
+          ];
+        };
+        # An implicit source, whose logs go to the otlp sink alone.
+        idr.telemetry.sources.host.journal.stages = [{"stage.decolorize" = {};}];
+      }
+    ];
     outside = external.system.services.alloy;
     outsideComponents = outside.idr.alloy.components;
     outsideRendered = renderedOf outside;
@@ -1879,6 +1932,10 @@ top: {lib, ...}: {
     assert refuses refused "cluster must be null for a sink in the collector's own cluster, main: home.";
     assert refuses refused "own must name another mesh service than the collector's own";
     assert refuses refused "buffer must be at least 1m: short";
+    assert refuses refused "idr.telemetry.journal.stages: a stage's body is its arguments, or a list of attribute sets: stage.match.";
+    assert refuses refused "idr.telemetry.journal.stages: stage.regex takes no labels_from_groups, which would change the labels of the entries.";
+    assert refuses refused "loki.source.journal.k_loki_alpha, loki.process.j_loki_alpha must keep the generated forward_to and stage.match";
+    assert refuses refused "idr.telemetry.journal.stages takes only stage.decolorize, stage.drop, stage.json, stage.logfmt, stage.luhn, stage.match, stage.multiline, stage.output, stage.regex, stage.replace, stage.template, stage.timestamp, each under its name: selector, stage.labels.";
     assert refuses refused "queueSize must not be 0: short";
     assert refuses refused "prometheus.scrape.s_shop_api__app of metrics app of source shop-api and metrics app of source shop_api";
     assert refuses refused "services.journald.settings.Journal.Storage must not be volatile";
@@ -1981,7 +2038,8 @@ top: {lib, ...}: {
       scrapes = outsideComponents."prometheus.scrape";
     in
       outsideComponents."loki.source.journal".k_cloud.forward_to
-      == [(expr "otelcol.receiver.loki.k_cloud.receiver")]
+      == [(expr "loki.process.j_cloud.receiver")]
+      && outsideComponents."loki.process".j_cloud.forward_to == [(expr "otelcol.receiver.loki.k_cloud.receiver")]
       && lib.sort lib.lessThan outsideComponents."otelcol.processor.groupbyattrs".k_cloud.keys == ["cost_center" "environment" "machine" "source" "team" "tier"]
       && outsideComponents."otelcol.processor.transform".k_cloud.output.body.logs == [batch]
       && outsideComponents."otelcol.receiver.prometheus".k_cloud.output.body.metrics == [batch]
@@ -2045,6 +2103,40 @@ top: {lib, ...}: {
     # Scraped metrics keep their types at the otlp sink: every scrape passes
     # them on, which Alloy permits at the experimental level only.
     assert lib.all (chunk: count "\n  honor_metadata = true\n" chunk == 1) (lib.attrValues (lib.filterAttrs (id: _: lib.hasPrefix "prometheus.scrape." id) outsideChunks));
+    # The sources' stages, between each sink's readers and the sink's own
+    # components, each held to its source's entries: also those of a source
+    # whose journal the sink does not take.
+    assert outsideChunks."loki.process.j_cloud_logs"
+    == lib.concatStringsSep "\n" [
+      "loki.process \"j_cloud_logs\" {"
+      "  forward_to = [loki.process.k_cloud_logs.receiver]"
+      "  stage.match {"
+      "    selector = \"{source=\\\"host\\\"}\""
+      "    stage.decolorize {"
+      "    }"
+      "  }"
+      "  stage.match {"
+      "    selector = \"{source=\\\"shop\\\"}\""
+      "    stage.replace {"
+      "      expression = \"token=(\\\\S+)\""
+      "      replace = \"redacted\""
+      "    }"
+      "    stage.match {"
+      "      selector = \"{unit=\\\"shop.service\\\"} |= \\\"probe\\\"\""
+      "      stage.regex {"
+      "        expression = \"status=(?P<status>[0-9]+)\""
+      "      }"
+      "      stage.drop {"
+      "        source = \"status\""
+      "        value = \"200\""
+      "      }"
+      "    }"
+      "  }"
+    ];
+    assert lib.hasPrefix "loki.process \"j_cloud\" {\n  forward_to = [otelcol.receiver.loki.k_cloud.receiver]\n  stage.match {\n    selector = \"{source=\\\"host\\\"}\"\n    stage.decolorize {\n    }\n  }\n  stage.match {\n    selector = \"{source=\\\"shop\\\"}\"\n" outsideChunks."loki.process.j_cloud";
+    assert lib.all (sink: lib.hasInfix "\n  forward_to = [loki.process.j_${sink}.receiver]\n" outsideChunks."loki.source.journal.k_${sink}") ["cloud" "cloud_logs"];
+    # A machine whose sources declare none keeps its readers as they are.
+    assert !(lib.any (lib.hasPrefix "loki.process.j_") (lib.attrNames chunks));
     assert lib.elem "--stability.level=experimental" outside.process.argv;
     assert refuses refused "keepMetricTypes is for sinks of kind otlp, as the others take scraped metrics as Prometheus does: short.";
     assert refuses refused "keepMetricTypes of neither, short needs idr.alloy.stabilityLevel = \"experimental\"";

@@ -22,9 +22,13 @@
 -- copytruncate, from its start again. The position after the last line that
 -- went out is saved after every round and kept over reboots, so a restart
 -- repeats lines only when the follower dies between writing them and saving,
--- and loses the rest of a file that was replaced while it was down. The
--- position names the file by its inode alone, as the device number of a file
--- system may change at a reboot: ZFS assigns one in the order of mounting.
+-- and loses the rest of a file that was replaced while it was down. A file
+-- that shrank while it was down is read from its end: a power loss takes the
+-- last lines of a file whose position was saved, and from its start every
+-- line before them would go out again. This skips what was written after a
+-- copytruncate while the follower was down. The position names the file by
+-- its inode alone, as the device number of a file system may change at a
+-- reboot: ZFS assigns one in the order of mounting.
 module Main (main) where
 
 import Control.Concurrent.MVar (MVar, newEmptyMVar, readMVar, tryPutMVar, tryReadMVar)
@@ -204,7 +208,7 @@ step file = \case
         let size = toInteger (fileSize status)
             here = identityOf status
             from = case start of
-              After (Just (Mark saved offset)) | saved == here && offset <= size -> offset
+              After (Just (Mark saved offset)) | saved == here -> min offset size
               After _ -> 0
               _ -> size
         _ <- fdSeek fd AbsoluteSeek (fromInteger from)

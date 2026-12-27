@@ -71,11 +71,42 @@ top: {
   secrets = lib.unique (top.idr-lib.alloy.secrets settings ++ credentials);
   rendered = pkgs.writeText "${instance}.alloy" (top.idr-lib.alloy.render settings);
   alloy = lib.getExe' cfg.package "alloy";
+  # `validate` builds no pipeline, and Alloy reads the arguments of a stage,
+  # such as an expression, only when it builds one. One source's mistake would
+  # keep the collector from starting, so load the sources' stages alone.
+  staging = lib.filter (component: component.type == "loki.process" && lib.hasPrefix "j_" component.label) generated;
+  staged = lib.genAttrs (map (component: component.label) staging) (label: cfg.components."loki.process".${label});
+  stages = pkgs.writeText "${instance}-stages.alloy" (top.idr-lib.alloy.render {
+    blocks = {};
+    components."loki.process" = lib.mapAttrs (_: process: process // {forward_to = [];}) staged;
+  });
+  # The generated components that hand entries to the sources' stages, and
+  # those stages, where an argument of the operator's has replaced the
+  # generated one. A second receiver would get the entries as they came.
+  bypassing = let
+    receivers = map (component: top.idr-lib.alloy.expr "loki.process.${component.label}.receiver") staging;
+    hands = component: lib.any (target: lib.elem target receivers) (lib.toList (component.body.forward_to or []));
+    changed = argument: component: cfg.components.${component.type}.${component.label}.${argument} != component.body.${argument};
+  in
+    lib.filter (component: hands component && changed "forward_to" component) generated ++ lib.filter (changed "stage.match") staging;
   configuration =
     if pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform
     then
       pkgs.runCommand "${instance}.alloy" {} ''
         ${alloy} validate ${lib.escapeShellArgs features} ${rendered}
+        ${lib.optionalString (staged != {}) ''
+          ${alloy} run ${lib.escapeShellArgs features} --disable-reporting --storage.path="$TMPDIR/alloy" \
+            --server.http.listen-addr=127.0.0.1:12345 ${stages} > load.log 2>&1 &
+          for attempt in $(seq 300); do
+            grep -q "now listening for http traffic" load.log && break
+            if ! kill -0 $! 2> /dev/null || [ "$attempt" = 300 ]; then
+              cat load.log >&2
+              exit 1
+            fi
+            sleep 0.1
+          done
+          kill $!
+        ''}
         cp ${rendered} $out
       ''
     else rendered;
@@ -499,7 +530,8 @@ in {
         them, but also the `rule` blocks of a relabel component, which set
         a source's identity labels and attribute the journal to sources.
         Labels are `k_<sink>` for the components of a
-        sink, `s_<source>` for those of a source and `s_<source>__<name>`
+        sink, `j_<sink>` for the stages that the machine's sources declare
+        for their journal, `s_<source>` for those of a source and `s_<source>__<name>`
         for those of a declaration, with every character other than a
         letter, digit or `_` replaced by `_`. A secret in place of a value
         is read on the machine.
@@ -666,6 +698,10 @@ in {
       {
         assertion = routes.instrumented "metrics" == [] || !cfg.beyla.active || cfg.stabilityLevel != "generally-available";
         message = "idr.alloy of service ${unit}: Beyla's metrics of ${lib.concatStringsSep ", " (routes.instrumented "metrics")} need idr.alloy.stabilityLevel = \"public-preview\" or \"experimental\", as Alloy's prometheus.enrich, which gives them the units of their processes, is of public preview.";
+      }
+      {
+        assertion = bypassing == [];
+        message = "idr.alloy.components of service ${unit}: ${lib.concatMapStringsSep ", " (component: "${component.type}.${component.label}") bypassing} must keep the generated forward_to and stage.match: the sources' journal stages, such as redactions, apply in loki.process.j_<sink>. Put a component of your own after it, in that component's forward_to.";
       }
       {
         assertion = collisions == {};

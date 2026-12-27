@@ -372,6 +372,9 @@ top: {...}: {
 
 In beta's project:
 
+- The flake input `alpha` follows beta's IDR, as in
+  `inputs.alpha.inputs.idr.follows = "idr"`, and alpha's input `beta` follows
+  alpha's: a service cannot combine modules of two IDR revisions.
 - A role labels its sources.
 - The Loki imports the sink modules of alpha's machines.
 - The RBAC machine of the cluster `beta` derives the etcd users of those
@@ -606,8 +609,16 @@ The labels of the generated components:
   logs of a source to the sink.
 - `destinationLabel` of the sink for `prometheus.remote_write` and
   `otelcol.storage.file`, whose data stays with that destination.
+- `k_<sink>__k_<sink>[__k_<sink>…]` for the `pyroscope.write` of a source
+  that goes to several Pyroscope sinks. It has endpoints of its own, apart
+  from each sink's `k_<sink>`.
 - `c_<container>__k_<sink>` for the reader of a container's journal. Its rules
   are in `loki.relabel.containers`.
+- `j_<sink>` for the `loki.process` that holds the
+  [journal stages](../telemetry/README.md#a-modular-service) of the machine's
+  sources. It exists only while a source declares stages. A sink's journal
+  readers forward to it alone, and its `stage.match` is generated: put a
+  component of your own after it, in its `forward_to`.
 - `s_<source>` for the components of a source, and
   `s_<source>__<declaration>` for those of a declaration. These exist only
   while a route takes what the source declares.

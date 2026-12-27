@@ -557,6 +557,7 @@ top: {lib, ...}: {
         environment = "test";
         team = "shop";
       };
+      journal.stages = [];
       units = lib.sort lib.lessThan (lib.unique (["shop-admin.service" "shop.service" "${follower "shop" "access" "/var/log/shop/access.log"}.service"] ++ collecting.idr.telemetry.helperUnits.shop));
       templates = [];
       otlp = {
@@ -626,6 +627,7 @@ top: {lib, ...}: {
     assert inventory.sources.plain
     == {
       labels.environment = "test";
+      journal.stages = [];
       units = ["plain.service"];
       templates = [];
       otlp = {
@@ -661,6 +663,7 @@ top: {lib, ...}: {
     assert inventory.sources.exporter
     == {
       labels.environment = "staging";
+      journal.stages = [];
       units = ["exporter.service" "${follower "exporter" "debug" "/var/lib/exporter/debug.log"}.service"];
       templates = ["exporter-worker@.service"];
       otlp = {
@@ -697,6 +700,7 @@ top: {lib, ...}: {
         environment = "test";
         tier = "base";
       };
+      journal.stages = [];
       units = [];
       templates = [];
       otlp = null;
@@ -863,7 +867,7 @@ top: {lib, ...}: {
     assert refuses refused "idr.telemetry.labels: names match [a-z][a-z0-9_]* and are none of machine, source, job, instance, endpoint, service_name, unit, level, pid, syslog_identifier: Environment";
     assert refuses refused "must not take the name of a modular service: plain";
     assert refuses refused "use the same tcp.tls settings";
-    assert refuses refused "the implicit sources take only labels, alerts and dashboards: audit, kernel.";
+    assert refuses refused "the implicit sources take only labels, journal.stages, alerts and dashboards: audit, kernel.";
     assert refuses refused "idr.telemetry.alerts: groups are named with letters, digits, _ and -, beginning with a letter: 9lives.";
     assert refuses refused "idr.telemetry.alerts: rules are named with letters, digits and _, beginning with a letter or _: naming.bad-name.";
     assert refuses refused "idr.telemetry.alerts: labels and annotations are named with letters, digits and _, beginning with a letter or _: naming.Labeled.labels.alert-team.";
