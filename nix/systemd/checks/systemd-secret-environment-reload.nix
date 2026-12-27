@@ -10,6 +10,7 @@ top: {lib, ...}: {
 
       name = "systemd-secret-environment-reload";
 
+      defaults.idr.systemd.services.my-app.reloadOnEnvironmentChange = true;
       defaults.specialisation.updated.configuration.idr.secrets.api-token.sopsFile =
         lib.mkForce ../../testing/fixtures/runtime-secrets/updated.enc.json;
 
@@ -36,7 +37,7 @@ top: {lib, ...}: {
         assert original_pid != "0"
         machine.fail("test -e /run/my-app/reloaded-token.sha256")
 
-        with subtest("default to reload when the service defines a reload command"):
+        with subtest("explicit reload passes the new secret to the reload command without restarting"):
             machine.succeed(
                 "/run/current-system/specialisation/updated/bin/switch-to-configuration test",
                 timeout=180,

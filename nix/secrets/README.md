@@ -288,7 +288,10 @@ secret. Outside the store, the machine gives the file the secret's group at
 boot and at each deployment, and creates its missing directory, which the
 group may write to. A secret that the machine generates from the file waits
 until the file exists and its writer reloads the file's reload target, as
-[Connect a service](#connect-a-service) describes.
+[Connect a service](#connect-a-service) describes. At boot it is generated
+after the local filesystems are mounted, so a local filesystem that itself
+needs a generated secret, such as its key, takes the mount option `nofail`.
+A file on a filesystem that mounts later is not waited for.
 
 `group` gives any secret an existing group instead of one of its own, such as
 a group that another application reads the file with:

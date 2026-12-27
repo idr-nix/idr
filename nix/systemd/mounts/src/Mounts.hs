@@ -17,7 +17,7 @@ module Mounts
 where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (bracket)
+import Control.Exception (ErrorCall (..), bracket, throwIO)
 import Control.Monad (foldM, forM, forM_, unless, when)
 import Data.Aeson (FromJSON, ToJSON, parseJSON)
 import Data.ByteString.Char8 qualified as B
@@ -34,12 +34,15 @@ import Kernel
 import MAlonzo.Code.ForeignPolicy qualified as Policy
 import Numeric (readOct)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, listDirectory)
+import System.Environment (getExecutablePath)
 import System.FileLock (SharedExclusive (Exclusive), withFileLock)
 import System.FilePath (splitDirectories, takeDirectory, (</>))
 import System.IO (readFile')
-import System.Posix.Files (deviceID, fileID, getFdStatus, setFileMode, setOwnerAndGroup)
+import System.IO.Error (catchIOError, isDoesNotExistError)
+import System.Posix.Files (deviceID, fileID, getFdStatus, readSymbolicLink, setFileMode, setOwnerAndGroup)
 import System.Posix.IO (OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
 import System.Posix.Process (getProcessID)
+import System.Posix.Signals (signalProcess, softwareTermination)
 import System.Posix.Types (Fd)
 import System.Posix.User (getGroupEntryForName, getUserEntryForName, groupID, userID)
 import System.Process (callProcess, readProcess)
@@ -369,7 +372,13 @@ participant unit action = do
     then do
       state <- words <$> readProcess "systemctl" ["show", "-p", "SubState", "--value", unit] ""
       when (state == ["exited"]) (saved (receipt unit) >>= action Nothing)
-    else withNamespace ("/proc/" ++ pid ++ "/ns/mnt") $ \ns -> do
+    else
+      inspect pid `catchIOError` \e -> do
+        -- A short run can end at any point of this.
+        latest <- pidOf unit
+        if latest == pid then ioError e else participant unit action
+  where
+    inspect pid = withNamespace ("/proc/" ++ pid ++ "/ns/mnt") $ \ns -> do
       who <- caller pid
       unless (who == unit) (fail ("Main process changed for " ++ unit))
       ident <- namespaceId ns
@@ -493,10 +502,28 @@ refresh unit desired = participant unit $ \ns current -> case current of
             result <- saved (receipt unit)
             forM_ result $ \r -> save (receipt unit) (r :: Receipt) {reload = False}
   where
-    restart = callProcess "systemctl" ["try-restart", unit]
+    -- A failed restart ends the process too. As an IOError, participant
+    -- would take that for the end of a short run and look again.
+    restart = callProcess "systemctl" ["try-restart", unit] `catchIOError` (throwIO . ErrorCall . show)
+
+-- A stop hook can activate the outgoing helper after NixOS has selected
+-- units to stop. Only retire that version: a second apply can overlap
+-- new service starts. The socket stays open for the next request.
+retireOldHelper :: IO ()
+retireOldHelper = do
+  pid <- pidOf "idr-shared-mounts.service"
+  unless (null pid || pid == "0") $ do
+    current <- getExecutablePath
+    running <- File.optionalFile (readSymbolicLink ("/proc/" ++ pid ++ "/exe"))
+    when (maybe False (/= current) running) $
+      -- Signal this process, not the unit: after an idle timeout, the unit
+      -- may already run the incoming helper.
+      signalProcess softwareTermination (read pid) `catchIOError` \e ->
+        unless (isDoesNotExistError e) (ioError e)
 
 reconcile :: Plan -> IO ()
 reconcile plan = do
+  retireOldHelper
   old <- fromMaybe M.empty <$> saved @Plan previous
   let inventory = plan `M.union` old
   locked $ save previous inventory

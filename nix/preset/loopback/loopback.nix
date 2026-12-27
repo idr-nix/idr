@@ -9,7 +9,8 @@ in {
   options.idr.preset.loopback = {
     addresses = lib.mkOption {
       description = ''
-        Additional loopback addresses.
+        Additional loopback addresses. Only the machine itself reaches them:
+        traffic to them that arrives on another interface is dropped.
       '';
       type = lib.types.listOf lib.types.str;
       example = ["10.0.0.4/32" "fd00::123/128"];

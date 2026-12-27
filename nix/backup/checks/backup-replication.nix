@@ -50,6 +50,7 @@ top: {lib, ...}: {
               defaultSopsFile = sourceSecrets;
             };
             services.openssh.ports = [2222];
+            idr.backup.client.datasets = ["p1/cache" "p1/application"];
             disko.devices.zpool.p1.datasets = {
               application = {
                 type = "zfs_fs";
@@ -103,6 +104,13 @@ top: {lib, ...}: {
             ];
             idr.preset.base.id = serverId;
             idr.backup.client.enable = false;
+            boot.zfs.pools.p1.devNodes = "/dev";
+            # Defer the real import unit until the fixture has formatted the disk.
+            virtualisation.fileSystems."/mnt/local" = {
+              fsType = "zfs";
+              device = "p1/local/child";
+              options = ["noauto"];
+            };
             idr.backup.server = {
               enable = true;
               dataset = "p1/backups";
@@ -208,7 +216,7 @@ top: {lib, ...}: {
                   "zfs snapshot p1/application@not-authorized",
                   "zfs destroy " + latest,
                   "zfs rollback " + latest,
-                  "zfs create p1/not-authorized",
+                  "zfs create p1/application/not-authorized",
               ]:
                   status, output = server.execute(ssh + "source " + command + " 2>&1")
                   assert status != 0 and "permission denied" in output.lower(), output
@@ -230,6 +238,64 @@ top: {lib, ...}: {
               assert len(retained) == 1 and retained[0].endswith("_hourly"), retained
               assert retained[0] in received, retained
               assert source.succeed("zfs list -H -t snapshot -o name p1/application").splitlines() == source_snapshots
+
+          with subtest("a failed root leaves later roots up to date"):
+              source.succeed(
+                  "zfs set syncoid:sync=true p1/cache",
+                  "zfs create -o mountpoint=none p1/cache/new",
+                  "echo changed > /srv/application/message",
+                  "zfs snapshot p1/application@later",
+              )
+              server.fail("systemctl start " + unit, timeout=300)
+              journal = server.succeed("journalctl -u " + unit + " -I --no-pager")
+              assert "Replication failed for p1/cache:" in journal and "p1/cache/new" in journal, journal
+              server.succeed("mount -t zfs -o ro " + destination + "/application /mnt/backup")
+              assert server.succeed("cat /mnt/backup/message").strip() == "changed"
+              server.succeed("umount /mnt/backup")
+
+          with subtest("replication recovers once the new dataset has a snapshot"):
+              source.succeed("zfs snapshot p1/cache/new@recovered")
+              server.succeed("systemctl start " + unit, timeout=300)
+              server.succeed("zfs list " + destination + "/cache/new@recovered")
+
+          with subtest("pool import unlocks the local encryption root and leaves the backup locked"):
+              vault = destination + "/application/vault"
+              source.succeed(
+                  "head -c 32 /dev/urandom | base64 > /run/vault-key",
+                  "zfs create -o encryption=on -o keyformat=passphrase -o mountpoint=/srv/vault "
+                  "p1/application/vault < /run/vault-key",
+                  "echo original > /srv/vault/message",
+                  "zfs snapshot p1/application/vault@first",
+              )
+              server.succeed(
+                  "head -c 32 /dev/urandom > /run/local-key",
+                  "zfs create -o encryption=on -o keyformat=raw -o keylocation=file:///run/local-key "
+                  "-o mountpoint=none p1/local",
+                  "zfs create -o mountpoint=legacy p1/local/child",
+                  "systemctl start " + unit,
+                  f"zfs list {vault}@first",
+              )
+              vault_guid = server.succeed(f"zfs get -H -o value guid {vault}")
+              server.succeed("zpool export p1", "systemctl start zfs-import-p1.service", timeout=30)
+              assert server.succeed("zfs get -H -o value keystatus p1/local").strip() == "available"
+              assert server.succeed(f"zfs get -H -o value keystatus {vault}").strip() == "unavailable"
+
+          with subtest("replicate a locked source incrementally and restore with its key on the source"):
+              source.succeed(
+                  "echo updated > /srv/vault/message",
+                  "zfs snapshot p1/application/vault@second",
+                  "zfs unmount p1/application/vault",
+                  "zfs unload-key p1/application/vault",
+              )
+              server.succeed("systemctl start " + unit, f"zfs send -w {vault}@second > /tmp/shared/vault.zfs")
+              assert server.succeed(f"zfs get -H -o value guid {vault}") == vault_guid
+              assert server.succeed(f"zfs get -H -o value keystatus {vault}").strip() == "unavailable"
+              source.succeed(
+                  "zfs receive -u -o mountpoint=/srv/restored p1/restored < /tmp/shared/vault.zfs",
+                  "zfs load-key p1/restored < /run/vault-key",
+                  "zfs mount p1/restored",
+              )
+              assert source.succeed("cat /srv/restored/message").strip() == "updated"
         '';
       };
     };

@@ -1,5 +1,7 @@
 top: {lib, ...}: {
-  perSystem = {pkgs, ...}: {
+  perSystem = {pkgs, ...}: let
+    quoted = "  it's \"double\" \\ \\\" \$HOME \${HOME} `id`\ttab \\\nnext\nINJECTED=1\nlast's line  ";
+  in {
     checks.systemd-secret-environment = pkgs.testers.runNixOSTest {
       imports = [
         (lib.modules.importApply ../../secrets/checks/fixtures/runtime-secrets-fixture.nix {
@@ -16,14 +18,13 @@ top: {lib, ...}: {
         pkgs,
         ...
       }: {
-        idr.systemd.services.my-app = {
-          environment = {
-            API_URL = "https://example.com";
-            API_TOKEN = config.idr.secrets.api-token;
-            WORKERS = 4;
-            DEBUG = false;
-          };
-          reloadOnEnvironmentChange = false;
+        idr.secrets.quoted.exec = "printf '%s\\n\\n' ${lib.escapeShellArg quoted}";
+        idr.systemd.services.my-app.environment = {
+          API_URL = "https://example.com";
+          API_TOKEN = config.idr.secrets.api-token;
+          QUOTED = config.idr.secrets.quoted;
+          WORKERS = 4;
+          DEBUG = false;
         };
         systemd.services.my-app = {
           wantedBy = ["multi-user.target"];
@@ -31,12 +32,14 @@ top: {lib, ...}: {
             User = "my-app";
             Group = "my-app";
             RuntimeDirectory = "my-app";
+            ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
           };
           path = [pkgs.coreutils];
           script = ''
             printf '%s' "$API_TOKEN" | sha256sum > /run/my-app/token.sha256
+            printf '%s' "$QUOTED" | sha256sum > /run/my-app/quoted.sha256
             printf '%s\n' "$API_URL" "$WORKERS" "$DEBUG" > /run/my-app/settings
-            exec sleep infinity
+            exec env --ignore-signal=HUP sleep infinity
           '';
         };
         specialisation.updated.configuration.idr.secrets.api-token.sopsFile =
@@ -65,7 +68,18 @@ top: {lib, ...}: {
             original_pid = machine.succeed("systemctl show my-app -p MainPID --value").strip()
             assert original_pid != "0"
 
-        with subtest("apply changed encrypted data and restart to receive the new environment"):
+        with subtest("preserve quotes, escapes, expansions and inner newlines of a secret"):
+            quoted_hash = machine.succeed("cat /run/my-app/quoted.sha256").split()[0]
+            assert quoted_hash == "${builtins.hashString "sha256" quoted}"
+
+        with subtest("an unchanged deployment reruns the generator without restarting the service"):
+            invocation = "systemctl show idr-secrets -p InvocationID --value"
+            before = machine.succeed(invocation).strip()
+            machine.succeed("/run/current-system/bin/switch-to-configuration test")
+            assert machine.succeed(invocation).strip() != before
+            assert machine.succeed("systemctl show my-app -p MainPID --value").strip() == original_pid
+
+        with subtest("a service with a signal-only reload command restarts to receive a changed secret"):
             machine.succeed(
                 "/run/current-system/specialisation/updated/bin/switch-to-configuration test",
                 timeout=180,
@@ -78,6 +92,12 @@ top: {lib, ...}: {
             )
             updated_pid = machine.succeed("systemctl show my-app -p MainPID --value").strip()
             assert updated_pid != "0" and updated_pid != original_pid
+
+        with subtest("a failed generation cannot start the service with its previous environment"):
+            machine.succeed("systemctl stop my-app idr-secrets", "rm /run/secrets/api-token")
+            machine.fail("systemctl start my-app")
+            machine.succeed("systemctl is-failed idr-secrets", "test -s /run/idr-secrets/my-app-env")
+            machine.fail("test -e /run/my-app/token.sha256")
       '';
     };
   };

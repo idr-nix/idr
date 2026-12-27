@@ -190,19 +190,12 @@ top: moduleArgs @ {
       ''
       else if template.exec != null
       then template.exec
-      else environmentFile (builtins.attrNames template.secrets)
+      else
+        import ./environment-file.nix {
+          inherit pkgs lib;
+          names = builtins.attrNames template.secrets;
+        }
     );
-  # Without exec or template, the inputs become a systemd EnvironmentFile.
-  environmentFile = names: ''
-    ${pkgs.jq}/bin/jq -rn \
-      '$ARGS.positional[] as $name
-        | $name + "=\"" + (
-            $ENV[$name]
-            | split("\\") | join("\\\\")
-            | split("\"") | join("\\\"")
-          ) + "\""' \
-      --args ${lib.escapeShellArgs names}
-  '';
 in {
   key = toString ./nixos-module.nix;
 
@@ -600,8 +593,13 @@ in {
         before = wantedBy;
         partOf = wantedBy;
         requires = lib.optional (config.systemd.services ? sops-install-secrets) "sops-install-secrets.service";
-        # The secrets' groups exist only once the system has created them.
-        after = requires ++ ["systemd-sysusers.service" "userborn.service"];
+        # The secrets' groups exist only once the system has created them. An
+        # input that an application keeps can lie on any local mount. Without
+        # one, a local mount can itself wait for these secrets, as for a key.
+        after =
+          requires
+          ++ lib.optional (lib.any (path: !(lib.hasPrefix "/run/" path || lib.hasPrefix "${builtins.storeDir}/" path)) (lib.concatLists (lib.attrValues inputPaths))) "local-fs.target"
+          ++ ["systemd-sysusers.service" "userborn.service"];
         serviceConfig = {
           Type = "oneshot";
           RemainAfterExit = true;
@@ -728,6 +726,7 @@ in {
       systemd.services.idr-secrets-notify = let
         # A kept file's changes are its application's.
         notified = lib.filterAttrs (_: source: isGenerated source || isSopsSecret source && config.sops.useSystemdActivation) sources;
+        listed = lib.groupBy (entry: entry.target) config.idr.secrets-restarts;
       in {
         after = ["idr-secrets.service"];
         path = [pkgs.coreutils] ++ lib.optional (retained != {}) config.systemd.package;
@@ -751,9 +750,12 @@ in {
           restart_targets=()
           reload_targets=()
           restarted=()
+          late_units=()
+          declare -A late_environments=()
           records=()
           ${lib.concatStringsSep "\n" (lib.mapAttrsToList (name: source: let
               file = (reference name source).path;
+              target = (reference name source).restartTarget;
               # Changed inputs reach a generated secret's consumers through
               # their own targets, which these follow; only a changed
               # generator, or inputs bound anew, need notifying here.
@@ -766,10 +768,15 @@ in {
               # does not has an input that the machine does not make: no
               # deployment restarts the secret's services then, so its writer
               # does.
-              services = lib.optionals (isGenerated source) (config.idr.secrets-restarted.${(reference name source).restartTarget} or []);
+              services = lib.optionals (isGenerated source) (config.idr.secrets-restarted.${target} or []);
               made = lib.optionalString (services != []) (builtins.hashString "sha256" (madeFrom name));
+              # Also those that do not restart for the secret: they too may
+              # have failed to start without it.
+              consumers = lib.optionals (isGenerated source) (map (entry: "${entry.service}.service") (listed.${target} or []));
             in ''
               record="$RUNTIME_DIRECTORY/"${lib.escapeShellArg "${name}.record"}
+              identity=${lib.escapeShellArg (lib.optionalString generated identity)}
+              made=${lib.escapeShellArg made}
               if [[ -f ${lib.escapeShellArg file} ]]; then
                 inputs_hash=$(sha256sum < ${lib.escapeShellArg file})
                 previous_inputs_hash=""
@@ -778,8 +785,6 @@ in {
                 if [[ -f "$record" ]]; then
                   { IFS= read -r previous_inputs_hash || true; IFS= read -r previous_identity || true; IFS= read -r previous_made || true; } < "$record"
                 fi
-                identity=${lib.escapeShellArg (lib.optionalString generated identity)}
-                made=${lib.escapeShellArg made}
                 records+=("$record" "$inputs_hash" "$identity" "$made")
                 changed=${
                 if generated
@@ -797,16 +802,51 @@ in {
                   if [[ -n "$made" && "$previous_made" == "$made" ]]; then
                     restarted+=(${lib.escapeShellArgs services})
                   fi
+                  ${lib.optionalString (consumers != []) ''
+                if [[ "$previous_inputs_hash" == absent ]]; then
+                  line=${lib.escapeShellArg "EnvironmentFiles=${file} (ignore_errors=no)"}
+                  late_environments["$line"]=1
+                  late_units+=(${lib.escapeShellArgs consumers})
                 fi
-              ${lib.optionalString (isPrevious source) ''
+              ''}
+                fi
+              ${lib.optionalString (isGenerated source) ''
                 else
-                  # A late first value needs its own notification. Its target
-                  # deliberately does not follow every write to the input.
-                  records+=("$record" absent "" ${lib.escapeShellArg made})
+                  # Without a record, a late first value would pass for one
+                  # that was there before its consumers started.
+                  records+=("$record" absent "$identity" "$made")
               ''}
               fi
             '')
             notified)}
+
+          # Services that failed because systemd could not load an environment
+          # that has now come. One that was stopped, or whose own commands
+          # failed, is in another state or has another result.
+          missed=()
+          if [[ ''${#late_units[@]} -gt 0 ]]; then
+            shown="$(${config.systemd.package}/bin/systemctl show --property=Id,SubState,Result,EnvironmentFiles "''${late_units[@]}")"
+            unit="" down="" unloaded="" required=""
+            while IFS= read -r line; do
+              case "$line" in
+                Id=*) unit="''${line#Id=}" ;;
+                SubState=failed | SubState=auto-restart*) down=1 ;;
+                Result=resources | Result=start-limit-hit) unloaded=1 ;;
+                EnvironmentFiles=*)
+                  if [[ -n "''${late_environments["$line"]:-}" ]]; then
+                    required=1
+                  fi
+                  ;;
+                # An empty line ends each unit.
+                "")
+                  if [[ -n "$down" && -n "$unloaded" && -n "$required" ]]; then
+                    missed+=("$unit")
+                  fi
+                  unit="" down="" unloaded="" required=""
+                  ;;
+              esac
+            done <<< "$shown"$'\n'
+          fi
 
           if [[ ''${#restart_targets[@]} -gt 0 ]]; then
             ${config.systemd.package}/bin/systemctl --no-block try-restart "''${restart_targets[@]}"
@@ -814,6 +854,12 @@ in {
           fi
           if [[ ''${#restarted[@]} -gt 0 ]]; then
             ${config.systemd.package}/bin/systemctl --no-block try-restart "''${restarted[@]}"
+          fi
+          if [[ ''${#missed[@]} -gt 0 ]]; then
+            echo "starting services that failed without their environment: ''${missed[*]}"
+            # Their attempts may have used up the start limit.
+            ${config.systemd.package}/bin/systemctl reset-failed "''${missed[@]}"
+            ${config.systemd.package}/bin/systemctl --no-block start "''${missed[@]}"
           fi
           for ((i = 0; i < ''${#records[@]}; i += 4)); do
             printf '%s\n%s\n%s\n' "''${records[i + 1]}" "''${records[i + 2]}" "''${records[i + 3]}" > "''${records[i]}.new"

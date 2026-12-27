@@ -8,28 +8,42 @@ _: {
   cfg = config.idr.backup.server;
   identity = (builtins.head (builtins.filter (key: key.type == "ed25519") config.services.openssh.hostKeys)).path;
   machineId = config.idr.preset.base.id or null;
-  localMachine =
-    if machineId == null
-    then null
-    else "${config.networking.hostName}-${machineId}";
+  diskoDatasets =
+    lib.concatMap (pool: map (dataset: dataset._name) (lib.attrValues pool.datasets))
+    (lib.attrValues (config.disko.devices.zpool or {}));
+  mountedDatasets = map (fs: fs.device) (lib.filter (fs: fs.fsType == "zfs") config.system.build.fileSystems);
+  # A mounted child may inherit its encryption key from an unmounted parent.
+  ancestors = name: let
+    parent = dirOf name;
+  in
+    [name] ++ lib.optionals (parent != "." && parent != name) (ancestors parent);
   targets = lib.listToAttrs (lib.concatMap (node: let
     profile = node.profiles.system or {};
     idr = profile.path.idr or {};
     meta = idr.meta or {};
+    localMachine = machineId != null && (meta.machineId or null) == machineId && (meta.machine or null) == config.networking.hostName;
+    source = meta.machine or node.hostname;
     name = "${meta.machine}-${meta.machineId}";
   in
-    lib.optional ((meta.backup or null) != null && (meta.sshHostPublicKey or null) != null && (idr.qemuProcess or null) == null && name != localMachine)
-    (lib.nameValuePair name {
-      inherit (meta) machineId;
-      inherit (meta.backup) user datasets port networkPrefix;
-      alias = "idr-backup-${name}";
-      host = node.hostname;
-      destination = "${cfg.dataset}/${name}";
-      sshOptions = (profile.sshOpts or []) ++ (node.sshOpts or []) ++ idr.globalSshOpts;
-      knownHosts = pkgs.writeText "idr-backup-${name}.known-hosts" ''
-        * ${meta.sshHostPublicKey}
-      '';
-    }))
+    if (idr.qemuProcess or null) != null || localMachine
+    then []
+    else if (meta.backup or null) == null
+    then throw "idr.backup.server.nodes lists ${source} without backup metadata. Check idr.backup.client and the backup-server team group on the source."
+    else if (meta.sshHostPublicKey or null) == null
+    then throw "idr.backup.server.nodes lists ${source} without an SSH host key. Set ssh_host_ed25519_key_pub_unencrypted in the source machine's secrets."
+    else [
+      (lib.nameValuePair name {
+        inherit (meta) machineId;
+        inherit (meta.backup) user datasets port networkPrefix;
+        alias = "idr-backup-${name}";
+        host = node.hostname;
+        destination = "${cfg.dataset}/${name}";
+        sshOptions = (profile.sshOpts or []) ++ (node.sshOpts or []) ++ idr.globalSshOpts;
+        knownHosts = pkgs.writeText "idr-backup-${name}.known-hosts" ''
+          * ${meta.sshHostPublicKey}
+        '';
+      })
+    ])
   cfg.nodes);
   workspaceRoute = target: let
     machine = lib.concatStringsSep ":" (lib.genList (i: builtins.substring (4 * i) 4 target.machineId) 3);
@@ -71,6 +85,12 @@ in {
 
   config = lib.mkIf cfg.enable (lib.mkMerge [
     {
+      # A recursive key request also prompts for locked replicas during pool import.
+      # NixOS puts the names into a shell command unquoted.
+      boot.zfs.requestEncryptionCredentials = lib.mkDefault (map (lib.replaceStrings [" "] ["\\ "]) (lib.uniqueStrings (
+        config.boot.zfs.extraPools ++ lib.concatMap ancestors (diskoDatasets ++ mountedDatasets)
+      )));
+
       idr.network.namespaces.backup.links.physical = {
         ssh =
           lib.mapAttrsToList (_: target: {

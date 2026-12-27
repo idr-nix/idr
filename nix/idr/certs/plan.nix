@@ -101,7 +101,8 @@
       "Set rotate = null for ${source.rotationKey.key} in its owning project. ${reason}";
         lib.optional (local source.rotationKey.file) "${relative source.rotationKey.file}#${source.rotationKey.key}"
     else if (source.sopsFile or null) != null
-    then lib.optional (local source.sopsFile) "${relative source.sopsFile}#${source.key}"
+    # A secret that is a whole file has no field.
+    then lib.optional (local source.sopsFile && (source.key or null) != null) "${relative source.sopsFile}#${source.key}"
     else lib.concatMap (affected reason) (idr-lib.secretInputs source);
   blocks = lib.groupBy (x: x.field) (lib.concatMap (machine:
     lib.concatMap (b:

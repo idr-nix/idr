@@ -36,17 +36,20 @@ def main [manifest_file: path] {
     --recvoptions "u o readonly=on x mountpoint x syncoid:sync"
   ]
 
-  for dataset in $target.datasets {
-    let destination = $"($target.destination)/($dataset)"
-    let parent = $destination | path dirname
-    let exists = ^/run/booted-system/sw/bin/zfs list -H -o name $parent | complete
-    if $exists.exit_code != 0 {
-      do --capture-errors {
+  let failures = $target.datasets | each {|dataset|
+    try {
+      let destination = $"($target.destination)/($dataset)"
+      let parent = $destination | path dirname
+      let exists = ^/run/booted-system/sw/bin/zfs list -H -o name $parent | complete
+      if $exists.exit_code != 0 {
         ^/run/booted-system/sw/bin/zfs create -p -o canmount=off -o mountpoint=none $parent
       }
-    }
-    do --capture-errors {
       syncoid ...$arguments $"($target.user)@($target.alias):($dataset)" $destination
+      null
+    } catch {|error|
+      print --stderr $"Replication failed for ($dataset): ($error.msg)"
+      $error.exit_code? | default 1
     }
   }
+  if ($failures | is-not-empty) { exit ($failures | first) }
 }

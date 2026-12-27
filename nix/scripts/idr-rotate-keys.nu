@@ -73,12 +73,12 @@ def main [
   if $target.sourceSopsFile? == null {
     error make {msg: "The machine's secrets file must belong to the current project."}
   }
-  if $target.diskKey != null and $target.sourceDiskKeyFile == null {
+  let disk_field = if $target.diskKey == null { null } else { $target.diskKey.key }
+  if $disk_field != null and $target.sourceDiskKeyFile == null {
     error make {msg: "The machine's disk-key file must belong to the current project."}
   }
   let root = $env.PRJ_ROOT | path expand
   cd $root
-  let disk_field = if $target.diskKey == null { null } else { $target.diskKey.key }
   let managed_files = [{path: $target.sourceSopsFile, fields: [ssh_host_ed25519_key initrd_ssh_host_ed25519_key root_password lan_discovery_ed25519_key]}]
     | append (if $disk_field == null { [] } else { [{path: $target.sourceDiskKeyFile, fields: [$disk_field]}] })
     | group-by path | transpose path files

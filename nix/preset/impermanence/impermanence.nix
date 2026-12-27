@@ -7,29 +7,41 @@ top: moduleArgs @ {
   ...
 }: let
   cfg = config.idr.preset;
-  root = config.fileSystems."/" or {};
+  mounts = lib.mapAttrs' (_: fs: lib.nameValuePair fs.mountPoint fs) config.fileSystems;
+  root = mounts."/" or {};
   rootDevice = root.device or null;
   rootSubvolume = cfg.impermanence.rootSubvolume;
-  outsideRoot = mountpoint: let
-    filesystem = config.fileSystems.${mountpoint} or {};
-    subvolumes = map (lib.removePrefix "subvol=") (builtins.filter (lib.hasPrefix "subvol=") (filesystem.options or []));
+  outsideRoot = outside false;
+  outside = bound: mountpoint: let
+    filesystem = mounts.${mountpoint} or {};
+    flags = lib.concatMap (lib.splitString ",") (filesystem.options or []);
+    subvolumes = map (lib.removePrefix "subvol=") (builtins.filter (lib.hasPrefix "subvol=") flags);
+    # A bind mount lies on what holds its source: the deepest mount above it,
+    # the last of the sorted names, which the initrd must have mounted.
+    backing = lib.last (["/"] ++ lib.filter (mount: mount != mountpoint && lib.hasPrefix "${mount}/" "${filesystem.device}/") (lib.attrNames mounts));
   in
     mountpoint
     != "/"
     && (filesystem.device or null) != null
     && (
-      filesystem.device
-      != rootDevice
-      || (
-        rootSubvolume
-        != null
-        && filesystem.fsType == "btrfs"
-        && lib.any (subvolume: let
-          name = lib.removePrefix "/" subvolume;
-        in
-          name != rootSubvolume && !(lib.hasPrefix "${rootSubvolume}/" name))
-        subvolumes
-      )
+      if lib.any (flag: builtins.elem flag ["bind" "rbind"]) flags
+      then utils.fsNeededForBoot mounts.${backing} && outside true backing
+      else
+        filesystem.device
+        != rootDevice
+        || (
+          rootSubvolume
+          != null
+          && filesystem.fsType == "btrfs"
+          # Btrfs takes the last of several, so each must be outside.
+          && subvolumes != []
+          && lib.all (subvolume: let
+            name = lib.removePrefix "/" subvolume;
+          in
+            # The top level holds the root subvolume, where a bind can lead.
+            name != rootSubvolume && !(lib.hasPrefix "${rootSubvolume}/" name) && !(bound && name == ""))
+          subvolumes
+        )
     );
 in {
   key = toString ./impermanence.nix;
@@ -56,6 +68,7 @@ in {
     rootDataset = lib.mkOption {
       description = ''
         ZFS dataset used as the root filesystem, rolled back on each boot for impermanence.
+        Without a `@blank` snapshot, it must have no child filesystems or volumes.
       '';
       type = with lib.types; nullOr str;
       default = null;
@@ -132,7 +145,7 @@ in {
         }
         {
           assertion = outsideRoot "/nix" && outsideRoot cfg.impermanence.persistDir;
-          message = "Btrfs impermanence requires /nix and persistDir on filesystems or subvolumes outside rootSubvolume.";
+          message = "Btrfs impermanence requires /nix and persistDir on filesystems or subvolumes outside rootSubvolume. A bind mount counts by the filesystem that holds its source, which needs neededForBoot.";
         }
       ];
 
@@ -141,7 +154,8 @@ in {
       in {
         description = "Reset the Btrfs root subvolume";
         requires = [deviceUnit];
-        after = [deviceUnit];
+        # A resume from hibernation runs before this target and needs the old root.
+        after = [deviceUnit "local-fs-pre.target"];
         requiredBy = ["sysroot.mount"];
         before = ["sysroot.mount"];
         unitConfig.DefaultDependencies = false;
@@ -165,6 +179,18 @@ in {
     })
 
     (lib.mkIf (cfg.impermanence.rootDataset != null) {
+      # A plain build-vm replaces the machine's filesystems with a non-ZFS root.
+      assertions = lib.optionals (!(config.virtualisation.useDefaultFilesystems or false) || (root.fsType or null) == "zfs") [
+        {
+          assertion = (root.fsType or null) == "zfs" && rootDevice == cfg.impermanence.rootDataset;
+          message = "idr.preset.impermanence.rootDataset must be the ZFS dataset mounted at /.";
+        }
+        {
+          assertion = outsideRoot "/nix" && outsideRoot cfg.impermanence.persistDir;
+          message = "ZFS impermanence requires /nix and persistDir on filesystems separate from rootDataset. A bind mount counts by the filesystem that holds its source, which needs neededForBoot.";
+        }
+      ];
+
       # Package-wide service paths copy every executable into the initrd.
       boot.initrd.systemd.extraBin = {
         "chattr" = "${pkgs.e2fsprogs}/bin/chattr";
@@ -185,6 +211,12 @@ in {
             if zfs list -t snapshot "$root_dataset@blank"; then
               zfs rollback -r "$root_dataset@blank"
             else
+              datasets=$(zfs list -H -o name -t filesystem,volume -d 1 "$root_dataset") || exit 1
+              if [[ "$datasets" != "$root_dataset" ]]; then
+                echo "Refusing the first reset of $root_dataset because it would destroy its child datasets." >&2
+                exit 1
+              fi
+
               # Create empty snapshot & reboot
               properties=$(zfs get -jp -s local,received all "$root_dataset")
               altroot=$(zpool get -H -o value altroot "''${root_dataset%%/*}")

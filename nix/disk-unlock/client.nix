@@ -47,7 +47,7 @@ in {
       default =
         (config.idr.preset.base.enable or false)
         && !config.boot.isContainer
-        && config.idr.preset.base.preFormatFiles ? "/disk-key.txt"
+        && (config.idr.preset.base.preFormatFiles."/disk-key.txt".key or null) != null
         && servers != {};
       defaultText = "Enabled for encrypted IDR machines when the team has other unlock servers.";
       description = "Whether to request disk unlocking from the team's unlock servers during initrd.";

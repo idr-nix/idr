@@ -94,7 +94,10 @@ top: {lib, ...}: {
             options.virtualisation.qemu.options = lib.mkOption {
               apply = lib.filter (argument: argument != "-device virtio-gpu-pci");
             };
-            config.virtualisation.qemu.options = lib.optional pkgs.stdenv.hostPlatform.isx86 "-vga none";
+            config = {
+              boot.initrd.unl0kr.enable = true;
+              virtualisation.qemu.options = lib.optional pkgs.stdenv.hostPlatform.isx86 "-vga none";
+            };
           };
         };
 

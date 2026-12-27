@@ -20,7 +20,7 @@ top: {
     meta = idr.meta or {};
     diskKey = meta.disko.preFormatFiles."/disk-key.txt" or null;
   in
-    lib.optional (diskKey != null && (meta.initrdHostPublicKey or null) != null && (idr.qemuProcess or null) == null)
+    lib.optional ((diskKey.key or null) != null && (meta.initrdHostPublicKey or null) != null && (idr.qemuProcess or null) == null)
     (lib.nameValuePair "${meta.machine}-${meta.machineId}" {
       inherit diskKey;
       host = node.hostname;

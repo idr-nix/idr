@@ -56,6 +56,15 @@ Backups are stored under `<destination>/<machine-name>-<machine-id>/<source-root
 Received datasets are read-only and are not mounted automatically. The destination
 is marked `syncoid:sync=false` to exclude it from further backups.
 
+Native ZFS encryption survives full and incremental backups. Replication works
+with both copies locked. Keep the source key for recovery.
+
+At boot the server requests keys only for local datasets declared in Disko or
+`fileSystems`, their ancestors and the roots of `boot.zfs.extraPools`. If other
+local datasets need unlocking at boot, set `boot.zfs.requestEncryptionCredentials`
+to the complete list of local encryption roots. Setting it to `true` also
+prompts for the keys of encrypted backups.
+
 Replication runs every five minutes. Change `idr.backup.server.interval` to use
 another systemd calendar expression. Source and destination retention policies
 can be adjusted through `services.sanoid.templates.idr_short_term` and
@@ -68,22 +77,30 @@ Pool roots from Disko are included by default. Use
 `idr.backup.client.enable = false` to disable remote backup access.
 
 Syncoid skips datasets with `syncoid:sync=false`, including children that inherit
-the property. The generated layout already excludes its `local` subtree.
-For another existing dataset:
+the property. The generated layout intentionally excludes the `p1/local` subtree
+from remote backups. This includes `/persist` (`p1/local/persist`), where services
+keep machine-local state to avoid rebuilding it after each reboot.
+
+To exclude another existing dataset, set the property in Disko.
 
 ```nix
 disko.devices.zpool.p1.datasets.cache.options."syncoid:sync" = "false";
 ```
 
 The generated layout excludes `p1/local/root` and `p1/local/nix` from local
-snapshots using `idr:snapshots=false`. To exclude another dataset and its children:
+snapshots using `idr:snapshots=false`. Syncoid fails when a dataset has no
+snapshots, so exclude the dataset and its children from replication too
+unless you take snapshots another way.
 
 ```nix
-disko.devices.zpool.p1.datasets.cache.options."idr:snapshots" = "false";
+disko.devices.zpool.p1.datasets.cache.options = {
+  "idr:snapshots" = "false";
+  "syncoid:sync" = "false";
+};
 ```
 
-IDR generates Sanoid exclusions from this Disko setting during evaluation;
-changing the live ZFS property alone does not update Sanoid. Excluded datasets
+IDR generates Sanoid exclusions from `idr:snapshots` in the Disko configuration.
+Changing the live ZFS property alone does not update Sanoid. Excluded datasets
 receive no automatic snapshots, and their existing snapshots are not pruned.
 Set `services.sanoid.enable = false` to disable local snapshot management.
 

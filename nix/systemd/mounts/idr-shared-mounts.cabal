@@ -19,7 +19,11 @@ executable idr-shared-mounts
     OverloadedRecordDot
     OverloadedStrings
 
-  ghc-options:        -Wall -Werror=incomplete-patterns -rtsopts=none
+  -- exec resets the RTS's SIGPIPE handler, losing systemd's IgnoreSIGPIPE.
+  ghc-options:
+    -Wall -Werror=incomplete-patterns -rtsopts=none
+    -with-rtsopts=--install-signal-handlers=no
+
   hs-source-dirs:     app src
   main-is:            Main.hs
   c-sources:          cbits/linux.c

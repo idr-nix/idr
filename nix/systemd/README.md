@@ -17,12 +17,15 @@ Plain values go into the unit's `Environment`. Secret values are written at runt
 to a generated `EnvironmentFile`, with trailing newlines removed, so they don't
 appear in the Nix store. Booleans become `true` or `false`.
 
-The service starts after IDR's secrets are generated. When a secret value changes,
-the service is reloaded if it defines a reload command, otherwise restarted. Set
-`reloadOnEnvironmentChange` to choose explicitly:
+The service starts after IDR generates its secrets and restarts by default
+when an environment secret changes. A unit with `restartIfChanged = false`,
+as NixOS sets for Vault and OpenBao, keeps the old values until you restart
+it. On reload, only the reload command gets the new values. Sending `SIGHUP`
+leaves the running process's environment unchanged. Enable reload only if
+the command applies the new values itself.
 
 ```nix
-idr.systemd.services.my-app.reloadOnEnvironmentChange = false;
+idr.systemd.services.my-app.reloadOnEnvironmentChange = true;
 ```
 
 The module is imported into [NixOS containers](../preset/README.md#nixos-containers)

@@ -19,7 +19,10 @@ top: moduleArgs @ {
   journalDirs = lib.mapAttrs (name: _: "${journalRoot}/${name}") config.containers;
   # A container observes changes at its own deployments. Keep its history
   # outside both the container root and the host's own secret history.
-  history = container: container.config.idr.secrets-history-directory or null;
+  history = container:
+    if container.flake == null
+    then container.config.idr.secrets-history-directory or null
+    else null;
   historyDir = name: "/var/lib/nixos/idr-container-secrets/${name}";
   # Machines may share a host name, not an identifier.
   machineId = name: builtins.substring 0 32 (builtins.hashString "sha256" "idr.nixos-container:${lib.defaultTo config.networking.hostName (cfg.base.id or null)}:${name}");
@@ -46,13 +49,15 @@ in {
         timeoutStartSec = lib.mkIf (cfg.base.reloadContainersWhenPossible && reloadable config) (lib.mkDefault "5min");
         bindMounts = let
           idmap = lib.optionalString (config.privateUsers != "no") ":idmap";
+          # They decrypt the host's secrets, which a flake's system does not inherit.
+          sshKeyPaths = lib.optionals (config.flake == null) hostSSHKeyPaths;
         in
           lib.listToAttrs (map (path:
             lib.nameValuePair "${path}${idmap}" {
               isReadOnly = true;
               hostPath = path;
             })
-          hostSSHKeyPaths)
+          sshKeyPaths)
           // lib.optionalAttrs (history config != null) {
             "${history config}${idmap}" = {
               hostPath = historyDir name;
@@ -70,12 +75,14 @@ in {
         # nspawn uses the UUID only if the root has no machine ID. The
         # journal then reuses its directory when the host resets that root.
         extraFlags = lib.mkBefore ["--link-journal=no" "--uuid=${machineId name}"];
-        config = {
+        config = lib.mkIf (config.flake == null) ({
           config,
           lib,
           pkgs,
           ...
-        }: {
+        }: let
+          accounts = lib.catAttrs "name" (lib.filter (user: user.enable) (lib.attrValues config.users.users));
+        in {
           imports = builtins.attrValues top.inputs.idr.modules.nixos;
 
           idr.secrets-sops-groups = moduleArgs.config.idr.secrets-sops-groups;
@@ -106,11 +113,13 @@ in {
                 group
                 mode
                 format
-                owner
                 uid
                 gid
                 neededForUsers
                 ;
+              # One unknown owner fails the installation of every secret. For
+              # an account that only the host has, root owns the file.
+              owner = lib.mkIf (secret.owner == null || lib.elem secret.owner accounts) secret.owner;
               restartUnits = builtins.filter unitExists secret.restartUnits;
               reloadUnits = builtins.filter unitExists secret.reloadUnits;
             })
@@ -123,7 +132,7 @@ in {
           system.stateVersion = lib.mkDefault moduleArgs.config.system.stateVersion;
 
           systemd.services.logrotate.serviceConfig.PrivateNetwork = lib.mkOverride 51 false;
-        };
+        });
       };
     }));
   };

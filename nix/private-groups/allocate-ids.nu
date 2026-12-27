@@ -77,7 +77,11 @@ def create-accounts [sysusers: path, users: list<record>] {
     let rules = $users | each {|user|
         [$"g ($user.group) ($user.gid)" $"u ($user.name) ($user.uid):($user.group)"]
     } | flatten
+    let shadow = if ("/etc/shadow" | path exists) { open --raw /etc/shadow } else { "" }
     ^$sysusers --inline ...$rules
+    # With mutable users, NixOS sets a declared password only for a user without
+    # an entry, and sysusers has added a locked one.
+    $shadow | replace /etc/shadow
     # sysusers may substitute another ID if a requested ID is taken.
     let uids = local-ids (entries /etc/passwd)
     let gids = local-ids (entries /etc/group)

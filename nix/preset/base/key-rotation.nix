@@ -20,7 +20,9 @@ top: {
     }) (builtins.filter
       (device: device.initrdUnlock && device.passwordFile == diskKey.path)
       luksDevices);
-  enabled = cfg.base.enable && !config.boot.isContainer && diskKey != null && secrets ? ${diskKey.key};
+  # Only a field: Disko drops the line break that ends a whole file, so the
+  # file as SOPS decrypts it would not open the disk.
+  enabled = cfg.base.enable && !config.boot.isContainer && (diskKey.key or null) != null && secrets ? ${diskKey.key};
   directory = "/run/idr-disk-keys";
   keyHash = secrets."${diskKey.key}_hash_unencrypted" or null;
   recoveryManifest =

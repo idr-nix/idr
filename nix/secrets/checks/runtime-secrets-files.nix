@@ -14,9 +14,59 @@ top: {lib, ...}: {
         config,
         pkgs,
         ...
-      }: {
+      }: let
+        # Shows the token that it started with.
+        late = name: {
+          wantedBy = ["multi-user.target"];
+          serviceConfig.RuntimeDirectory = name;
+          script = ''
+            printf '%s' "''${TOKEN-none}" > "$RUNTIME_DIRECTORY/token"
+            exec sleep infinity
+          '';
+        };
+        optional.serviceConfig.EnvironmentFile = "-${config.idr.secrets.issued-env.path}";
+      in {
         environment.systemPackages = [pkgs.jq];
+
+        # Consumers of a token that comes only after they started.
+        idr.systemd.services = {
+          late-required.environment.TOKEN = config.idr.secrets.issued-token;
+          late-reloading = {
+            environment.TOKEN = config.idr.secrets.issued-token;
+            reloadOnEnvironmentChange = true;
+          };
+        };
+        idr.secrets-restarts =
+          map (service: {
+            inherit service;
+            target = config.idr.secrets.issued-env.restartTarget;
+          })
+          ["late-optional" "late-stopped" "late-crashed"];
+        systemd.services.late-required = lib.mkMerge [
+          (late "late-required")
+          {
+            serviceConfig.Restart = "always";
+            # Its attempts still count when the token comes.
+            startLimitIntervalSec = 600;
+          }
+        ];
+        systemd.services.late-reloading = lib.mkMerge [
+          (late "late-reloading")
+          {reload = ''printf '%s' "$TOKEN" > "$RUNTIME_DIRECTORY/reloaded"'';}
+        ];
+        systemd.services.late-optional = lib.mkMerge [(late "late-optional") optional];
+        systemd.services.late-stopped = lib.mkMerge [(late "late-stopped") optional];
+        systemd.services.late-crashed = lib.mkMerge [
+          optional
+          {
+            wantedBy = ["multi-user.target"];
+            script = "exit 1";
+          }
+        ];
+
         idr.secrets = {
+          issued-token.path = "/run/issued/token";
+          issued-env.secrets.TOKEN = config.idr.secrets.issued-token;
           api-document = {
             sopsFile = ../../testing/fixtures/runtime-secrets/initial.enc.json;
             format = "json";
@@ -259,6 +309,36 @@ top: {lib, ...}: {
             machine.succeed(f"grep -Fx key {old}", f"cmp {value} {old}")
             machine.wait_until_succeeds(f"cmp {value} {current}", timeout=20)
             machine.wait_until_fails("systemctl is-active idr-secrets-expire.service", timeout=10)
+
+        with subtest("bring a late first environment to services that run or failed without it, and to no others"):
+            reload_token = "systemctl reload ${secrets.issued-token.reloadTarget}"
+
+            def show(unit, name):
+                return machine.succeed(f"systemctl show {unit}.service -p {name} --value").strip()
+
+            def wait_for_token(token, files):
+                for file in files:
+                    machine.wait_until_succeeds(f"grep -Fx {token} /run/{file}", timeout=30)
+
+            wait_for_token("none", ["late-optional/token", "late-stopped/token"])
+            machine.succeed("systemctl stop late-stopped.service")
+            machine.wait_until_succeeds(
+                "journalctl -u late-required.service | grep -F 'Start request repeated too quickly'", timeout=30
+            )
+            for unit, result in [("late-required", "start-limit-hit"), ("late-reloading", "resources"), ("late-crashed", "exit-code")]:
+                assert (show(unit, "SubState"), show(unit, "Result")) == ("failed", result), unit
+            crashed = show("late-crashed", "InvocationID")
+
+            machine.succeed("printf first > /run/issued/token", reload_token)
+            wait_for_token("first", ["late-optional/token", "late-required/token", "late-reloading/token"])
+
+            reloading = show("late-reloading", "MainPID")
+            machine.succeed("printf second > /run/issued/token", reload_token)
+            wait_for_token("second", ["late-optional/token", "late-required/token", "late-reloading/reloaded"])
+            assert show("late-reloading", "MainPID") == reloading
+            assert show("late-stopped", "SubState") == "dead"
+            assert show("late-crashed", "SubState") == "failed"
+            assert show("late-crashed", "InvocationID") == crashed
 
         with subtest("give kept files their group at a deployment, but leave existing directories"):
             machine.succeed(

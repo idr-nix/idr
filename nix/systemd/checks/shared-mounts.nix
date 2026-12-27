@@ -1,10 +1,15 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
+    guest = pkgs.pkgsLinux;
+    sleep = "${guest.coreutils}/bin/sleep";
+    previousHelper = guest.runCommand "previous-idr-shared-mounts" {} ''
+      cp ${lib.getExe (guest.callPackage ../mounts {})} "$out"
+    '';
     # Evaluate with ordinary NixOS service discovery. The test VM
     # disables some of the units that depend on users.groups.
     fixture =
       (top.inputs.nixpkgs.lib.nixosSystem {
-        inherit (pkgs.pkgsLinux.stdenv.hostPlatform) system;
+        inherit (guest.stdenv.hostPlatform) system;
         modules =
           (with top.self.modules.nixos; [sops secrets systemd])
           ++ [
@@ -43,8 +48,8 @@ top: {lib, ...}: {
     checks.shared-mounts = checked {
       name = "shared-mounts";
       nodes.machine = let
-        bin = "${pkgs.coreutils}/bin";
-        launched = {process.argv = ["${bin}/sleep" "infinity"];};
+        bin = "${guest.coreutils}/bin";
+        launched = {process.argv = [sleep "infinity"];};
         worker = lib.recursiveUpdate launched {
           systemd.service.serviceConfig = {
             DynamicUser = true;
@@ -56,7 +61,7 @@ top: {lib, ...}: {
         };
       in {
         imports = with top.self.modules.nixos; [sops secrets systemd];
-        environment.systemPackages = [pkgs.acl];
+        environment.systemPackages = [guest.acl];
         systemd.tmpfiles.rules = [
           "d /srv/red 0755 root root -"
           "f /srv/red/value 0644 root root - red"
@@ -91,8 +96,8 @@ top: {lib, ...}: {
           serviceConfig = {
             Type = "oneshot";
             RemainAfterExit = true;
-            ExecStart = "${pkgs.util-linux}/bin/mount --mkdir --bind /var/lib/backend /srv/disk";
-            ExecStop = "${pkgs.util-linux}/bin/umount /srv/disk";
+            ExecStart = "${guest.util-linux}/bin/mount --mkdir --bind /var/lib/backend /srv/disk";
+            ExecStop = "${guest.util-linux}/bin/umount /srv/disk";
           };
         };
         system.services = {
@@ -150,6 +155,7 @@ top: {lib, ...}: {
             };
             systemd.service.serviceConfig = {
               StateDirectory = "reader";
+              IgnoreSIGPIPE = false;
               ExecCondition = "${bin}/test -f /run/read/value";
               ExecStartPre = [
                 "+${bin}/test -f /run/read/value"
@@ -194,6 +200,21 @@ top: {lib, ...}: {
             systemd.service.serviceConfig.ExecStartPre = "${bin}/test -w /run/shared/files/data";
           };
         };
+        specialisation.previous.configuration = {
+          systemd.services.idr-shared-mounts.serviceConfig.ExecStart = lib.mkForce "${previousHelper} serve /etc/idr-shared-mounts.json";
+          systemd.services.idr-shared-mounts-apply.serviceConfig.ExecStart = lib.mkForce "${previousHelper} apply /etc/idr-shared-mounts.json";
+          # Keep the reader running on the way in. Its outgoing stop hook
+          # activates the previous server after the switch decides what to stop.
+          systemd.services.reader.restartIfChanged = false;
+          systemd.packages = [
+            (guest.writeTextDir "lib/systemd/system/reader.service.d/99-previous.conf" ''
+              [Service]
+              ExecStop=
+              ExecStopPost=
+              ExecStopPost=${previousHelper} exec s - ${bin}/cp /run/read/value /var/lib/reader/previous
+            '')
+          ];
+        };
         specialisation.empty.configuration.system.services = lib.mkForce {writer = launched;};
         specialisation.blocked.configuration.system.services.separate.idr.sharedMounts.another.target = "/run/blocked/view";
         specialisation.blue.configuration.systemd.tmpfiles.rules = [
@@ -215,6 +236,8 @@ top: {lib, ...}: {
       };
       testScript = ''
         import json
+        import signal
+        from datetime import timedelta
 
         machine.wait_for_unit("multi-user.target")
         for unit in ["writer", "reader", "cwd", "separate", "host", "first", "second", "storage", "late", "temporary"]:
@@ -251,13 +274,42 @@ top: {lib, ...}: {
             machine.fail("getfacl -cp /srv/managed | grep nobody")
             assert value("storage", "volume") == "mounted"
 
+        with subtest("the launched program inherits the unit's IgnoreSIGPIPE setting"):
+            for unit, expected in [("writer", True), ("reader", False)]:
+                main = pid(unit)
+                machine.wait_until_succeeds(f"test /proc/{main}/exe -ef ${sleep}", timeout=timedelta(seconds=10))
+                status = machine.succeed(f"grep '^SigIgn:' /proc/{main}/status")
+                ignored = int(status.split()[1], 16)
+                assert bool(ignored & (1 << (signal.SIGPIPE - 1))) == expected, unit
+
+        with subtest("updating an active helper keeps its socket and consumers running"):
+            machine.succeed("systemctl start writer-remember")
+            states = "systemctl show -p ActiveState -p InvocationID --value idr-shared-mounts.socket writer reader writer-remember"
+            before = machine.succeed(states)
+            assert before.split().count("active") == 4
+            machine.succeed("systemctl is-active idr-shared-mounts.service")
+            machine.succeed("/run/booted-system/specialisation/previous/bin/switch-to-configuration test")
+            assert machine.succeed(states) == before
+            assert value("writer", "cache") == "red"
+            machine.fail("systemctl is-active idr-shared-mounts.service")
+
+        with subtest("a stop hook can activate the outgoing helper during an upgrade"):
+            reader = pid("reader")
+            machine.succeed("rm /var/lib/reader/post")
+            machine.succeed(red)
+            assert pid("reader") not in ["0", reader]
+            assert machine.succeed("cat /var/lib/reader/previous /var/lib/reader/post") == "redred"
+            machine.succeed("systemctl stop writer-remember", "rm /run/remember")
+
         with subtest("a blocked group does not stall unrelated services"):
             lock = "/run/idr-shared-mounts/lock-" + group_key("writer")
-            machine.succeed(f"systemd-run --unit=hold-lock flock {lock} ${pkgs.coreutils}/bin/sleep infinity")
+            machine.succeed(f"systemd-run --unit=hold-lock flock {lock} ${sleep} infinity")
             machine.wait_until_fails(f"flock -n {lock} true", timeout=15)
             machine.succeed("systemctl start --no-block writer-read.service")
             machine.wait_until_succeeds("systemctl show writer-read -p ActiveState --value | grep -x activating")
             machine.succeed("timeout 10 systemctl restart second")
+            # An update retires the listener while the blocked mount goes on.
+            machine.succeed("systemctl kill --kill-whom=main idr-shared-mounts.service", "timeout 10 systemctl restart second")
             machine.succeed("systemctl stop hold-lock.service")
             machine.wait_until_succeeds("systemctl show writer-read -p ActiveState --value | grep -x inactive")
 
@@ -355,7 +407,15 @@ top: {lib, ...}: {
             assert pid("writer") != writer
             machine.wait_until_succeeds(inside("writer", "grep -x new /run/cache/value"))
             assert machine.succeed(inside("writer", "grep -c ' /run/cache .*shared:' /proc/self/mountinfo")).strip() == "2"
-            machine.succeed(red)
+
+        with subtest("a consumer that fails to restart with the new tree fails the switch"):
+            machine.succeed(
+                "mkdir -p /run/systemd/system/cwd.service.d",
+                "printf '[Service]\\nExecStartPre=${guest.coreutils}/bin/false\\n' > /run/systemd/system/cwd.service.d/broken.conf",
+            )
+            machine.fail(red)
+            machine.succeed("rm -r /run/systemd/system/cwd.service.d", red)
+            machine.wait_for_unit("cwd.service", timeout=20)
 
         with subtest("shutdown activates the idle helper for the final stop hooks"):
             machine.succeed("systemctl start reader", "rm /var/lib/reader/stopped")

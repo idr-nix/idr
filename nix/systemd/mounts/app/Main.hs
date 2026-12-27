@@ -1,5 +1,6 @@
 module Main (main) where
 
+import Control.Concurrent (threadDelay)
 import Control.Exception (bracket)
 import Control.Monad (filterM, unless, when)
 import Data.Map.Strict qualified as M
@@ -29,14 +30,24 @@ import System.Timeout (timeout)
 foreign import ccall unsafe "execvp" exec :: CString -> Ptr CString -> IO CInt
 
 request :: String -> IO ()
-request flags = bracket (N.socket N.AF_UNIX N.Stream N.defaultProtocol) N.close $ \s -> do
-  N.connect s (N.SockAddrUnix socketPath)
-  sendAll s $ case flags of
-    'm' : _ -> "m"
-    's' : _ -> "s"
-    _ -> "h"
-  answer <- recv s 1
-  unless (answer == "1") (fail "Mount attachment failed")
+request flags = go (300 :: Int)
+  where
+    go attempts =
+      bracket (N.socket N.AF_UNIX N.Stream N.defaultProtocol) N.close ask >>= \case
+        "1" -> pure ()
+        -- A switch loads the incoming commands before its apply step retires
+        -- the outgoing listener.
+        "v" | attempts > 0 -> threadDelay 100000 >> go (attempts - 1)
+        _ -> fail "Mount attachment failed"
+    ask s = do
+      N.connect s (N.SockAddrUnix socketPath)
+      -- That listener may have answered and hung up already.
+      sendAll s kind `catchIOError` const (pure ())
+      recv s 1 `catchIOError` const (pure "")
+    kind = case flags of
+      'm' : _ -> "m"
+      's' : _ -> "s"
+      _ -> "h"
 
 launch :: String -> String -> String -> [String] -> IO ()
 launch flags cwd program args = do
@@ -56,7 +67,7 @@ serve path server client = bracket (N.withFdSocket client peerPidfd) closeFd $ \
   pid <- processId peer
   program <- getExecutablePath
   executable <- readSymbolicLink ("/proc/" ++ pid ++ "/exe")
-  unless (program == executable) (fail "Unknown mount client")
+  unless (program == executable) (sendAll client "v" >> fail "Mount client of another version")
   unit <- caller pid
   withNamespace ("/proc/" ++ pid ++ "/ns/mnt") $ \ns -> do
     current <- processId peer

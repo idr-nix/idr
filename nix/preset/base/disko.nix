@@ -40,6 +40,8 @@ in {
             default = null;
             description = ''
               Key to extract from the SOPS file, or null to decrypt the entire file.
+              IDR rotates the disk key, and unlocks disks with it, only when it
+              names a key.
             '';
           };
         };

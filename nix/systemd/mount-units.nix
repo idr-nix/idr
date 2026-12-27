@@ -115,11 +115,18 @@ in {
       // {
         idr-shared-mounts = lib.recursiveUpdate helper {
           description = "Attach service mount trees";
+          # A switch would stop the socket and every service requiring it.
+          # The apply step retires the outgoing listener instead.
+          restartIfChanged = false;
           unitConfig.DefaultDependencies = false;
           after = [socket];
           requires = [socket];
           serviceConfig = {
             ExecStart = "${exe} serve /etc/idr-shared-mounts.json";
+            # In-flight mounts outlive the listener that the apply step retires.
+            # The unit has to end with the listener: a blocked mount would
+            # otherwise keep systemd from activating the next one.
+            KillMode = "process";
             UMask = "0022";
           };
         };

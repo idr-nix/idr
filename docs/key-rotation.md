@@ -105,7 +105,10 @@ the configured overlap.
 Run it from a development shell that can decrypt the machine's secrets and any
 affected role secrets after rotation.
 
-Use the deploy-rs node name to rotate, copy, and [deploy](deployment.md):
+Use the deploy-rs node name to rotate, copy, and [deploy](deployment.md).
+If `idr-rotate-keys` rotates the normal SSH host key, follow the steps for
+[roles from another repository](mk-role.md#roles-from-another-repository)
+before deploying.
 
 ```sh
 idr-rotate-keys some-machine
@@ -114,7 +117,7 @@ deploy -s .#some-machine -- -L
 ```
 
 Rotating the normal SSH host key also updates its SOPS recipient and rotates the
-data keys in affected repository secret files. Application credentials such as API
+data keys in this repository's affected files. Application credentials such as API
 tokens keep their values during this operation. The deployment still
 reloads or restarts the services that follow a secret of those files through
 [`idr.secrets-reloads` or `idr.secrets-restarts`](../nix/secrets/README.md#connect-a-service).
@@ -153,6 +156,8 @@ A manually supplied credential needs its own replacement procedure.
 Activation reads the disk key through SOPS and adds it to the managed LUKS2
 devices: Disko devices with `initrdUnlock = true` whose `passwordFile` uses IDR's
 configured disk-key path. Previous keys remain usable until you revoke them.
+A disk key that is a whole SOPS file, declared without `key`, installs the
+machine, but IDR neither rotates it nor unlocks with it.
 After deploying and verifying the new system, run:
 
 ```sh

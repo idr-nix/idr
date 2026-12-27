@@ -22,6 +22,14 @@ gateways. OpenSSH allows 30 seconds to authenticate and 10 unauthenticated
 connections per source IP (`services.openssh.settings.LoginGraceTime` and
 `PerSourceMaxStartups`). Authenticated sessions run in root.
 
+On the host, an account sees only its own processes in `/proc`
+(`hidepid=2`), and `systemctl status` shows it no processes of a unit. Root
+and the `proc` group see all of them: use `sudo systemctl status <unit>`,
+and add a trusted service to the group with
+`SupplementaryGroups = ["proc"]`. Keep secrets out of command lines all the
+same: the restriction does not apply inside NixOS containers or in units
+that get a `/proc` of their own.
+
 The preset runs the [time service](../time/README.md) as
 `system.services.clock`. It disables `systemd-timesyncd` and uses NTP
 servers from networkd, including DHCP. If the network provides none,
@@ -75,9 +83,9 @@ the uplink can interrupt SSH. The oneshot preserves the workload namespaces
 and can be disabled after the switch. With its default of `false`, use a boot
 deployment for the initial cutover.
 
-An on-screen unlock keyboard is enabled for systemd initrds without Plymouth.
-Set `boot.initrd.unl0kr.enable = false;` to disable it. Touchscreen drivers must
-be available in the initrd.
+For an on-screen unlock keyboard in a systemd initrd without Plymouth, set
+`boot.initrd.unl0kr.enable = true;`. Touchscreen drivers must be available in
+the initrd.
 
 Use the regular NixOS options to change these defaults. For example, to disable
 Podman:
@@ -153,6 +161,10 @@ The service must define the `my-app` user and group. To use a persistence
 directory other than `/persist`, set `idr.preset.impermanence.persistDir` and
 configure its filesystem too.
 
+For a custom ZFS layout, set `idr.preset.impermanence.rootDataset` to the
+dataset mounted at `/`. Mount `/nix` and the persistence directory on other
+filesystems.
+
 For Btrfs, set `idr.preset.impermanence.rootSubvolume` to the top-level subvolume
 mounted at `/`, such as `@root`. It is recreated at boot. Keep `/nix` and the
 persistence directory on separate subvolumes or filesystems.
@@ -173,8 +185,8 @@ idr.preset.loopback.addresses = [
 ];
 ```
 
-These addresses are assigned to `idr-lo`; configure routing and firewall access
-separately.
+These addresses are assigned to `idr-lo`. Only the machine itself reaches
+them: IDR drops traffic to them that arrives on another interface.
 
 ### NixOS containers
 
@@ -184,7 +196,10 @@ options](https://nixos.org/manual/nixos/stable/#ch-containers).
 With the host's base preset enabled, IDR imports its modules into each container
 and enables the base settings, excluding host-specific hardware and SSH setup.
 Containers start automatically, share the host network by default, and use
-`privateUsers = "no"`.
+`privateUsers = "no"`. A container given by `flake` or `path` runs its own
+system without IDR's modules; set `path` with `lib.mkForce`. After changing
+`flake`, run `nixos-container update <name>` on the host: a deployment does
+not build the new reference.
 
 Treat these defaults as configuration separation, not as a security boundary.
 
@@ -234,7 +249,7 @@ For secrets without published history, each container keeps its own
 under `/var/lib/nixos/idr-container-secrets/<name>` on the host. When
 removing or renaming a container, remove its history directory too.
 The host's private SSH keys from `sops.age.sshKeyPaths` are mounted read-only into
-each container to decrypt those secrets. See [runtime secrets](../secrets/README.md)
+each container, except one given by `flake`, to decrypt those secrets. See [runtime secrets](../secrets/README.md)
 for configuration.
 
 With `privateUsers = "no"` and `privateNetwork = false`, IDR reloads container

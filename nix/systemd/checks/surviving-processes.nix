@@ -292,7 +292,7 @@ top: {lib, ...}: {
               new = "/run/booted-system/specialisation/provider/etc"
               inventory = f"{new}/idr-service-drain.json"
               status, diagnostic = beta.execute(
-                  f"${lib.getExe (pkgs.callPackage ../mounts {})} drain {inventory} {inventory} {new}/idr-shared-mounts.json 2>&1"
+                  f"${lib.getExe (pkgs.pkgsLinux.callPackage ../mounts {})} drain {inventory} {inventory} {new}/idr-shared-mounts.json 2>&1"
               )
               assert status and "rootrt.service: user error (Drain surviving processes" in diagnostic, diagnostic
               assert verify(tasks[1], "red")

@@ -56,6 +56,11 @@ top: {lib, ...}: {
               device = "testpool/root";
               fsType = "zfs";
             };
+            "/nix" = {
+              device = "testpool/nix";
+              fsType = "zfs";
+              neededForBoot = true;
+            };
             "/persist" = {
               device = "testpool/persist";
               fsType = "zfs";
@@ -102,17 +107,34 @@ top: {lib, ...}: {
                 "zpool create -f -o cachefile=none -O mountpoint=none testpool ${dataDisk}",
                 "zfs create -o mountpoint=legacy -o compression=lz4 -o xattr=sa "
                 "-o idr:test=preserved testpool/root",
+                "zfs create -o mountpoint=legacy testpool/nix",
                 "zfs create -o mountpoint=legacy testpool/persist",
-                "mkdir -p /mnt/root /mnt/persist",
+                "mkdir -p /mnt/root /mnt/nix /mnt/persist",
                 "mount -t zfs testpool/root /mnt/root",
                 "touch /mnt/root/discard-before-first-boot /mnt/root/.hidden",
                 "mkdir /mnt/root/nested && touch /mnt/root/nested/immutable",
                 "chattr +i /mnt/root/nested/immutable",
+                "mount -t zfs testpool/nix /mnt/nix",
+                "echo keep-nix > /mnt/nix/marker",
                 "mount -t zfs testpool/persist /mnt/persist",
                 "echo keep-zfs > /mnt/persist/marker",
-                "umount /mnt/root /mnt/persist",
+                "umount /mnt/root /mnt/nix /mnt/persist",
             )
             zfs.fail("zfs list testpool/root@blank")
+
+        with subtest("the first reset refuses child filesystems and volumes before changing the pool"):
+            def check_refused():
+                inventory = "zfs list -H -r -t all -o name,guid testpool"
+                before = zfs.succeed(inventory)
+                output = zfs.fail("${nodes.zfs.specialisation.impermanent.configuration.boot.initrd.systemd.services.initrd-rollback-root.serviceConfig.ExecStart} 2>&1")
+                assert "child datasets" in output, output
+                assert zfs.succeed(inventory) == before
+
+            zfs.succeed("zfs rename testpool/persist testpool/root/persist", "zfs snapshot testpool/root/persist@keep")
+            check_refused()
+            zfs.succeed("zfs rename testpool/root/persist testpool/persist", "zfs create -V 8M testpool/root/data")
+            check_refused()
+            zfs.succeed("zfs destroy testpool/root/data")
 
         with subtest("prepare Btrfs root and persistent sibling subvolumes"):
             btrfs.succeed(
@@ -147,6 +169,7 @@ top: {lib, ...}: {
                     "test ! -e /discard-before-first-boot",
                     "test ! -e /.hidden",
                     "test ! -e /nested",
+                    'test "$(cat /nix/marker)" = keep-nix',
                     f'test "$(cat /persist/marker)" = keep-{machine.name}',
                 )
                 if machine is zfs:
@@ -158,10 +181,8 @@ top: {lib, ...}: {
                         'test "$(zfs get -H -o value idr:test testpool/root)" = preserved',
                     )
                     assert machine.succeed("zfs list -H -o name -r testpool").splitlines() == [
-                        "testpool", "testpool/persist", "testpool/root",
+                        "testpool", "testpool/nix", "testpool/persist", "testpool/root",
                     ]
-                else:
-                    machine.succeed('test "$(cat /nix/marker)" = keep-nix')
 
             with subtest(f"{machine.name}: DynamicUser state survives activation and permission repair"):
                 private = "/persist/var/lib/private /var/lib/private"
@@ -181,7 +202,7 @@ top: {lib, ...}: {
                     machine.succeed("btrfs subvolume create /nested")
                     machine.succeed("btrfs subvolume create /nested/child")
                 else:
-                    machine.succeed("mkdir -p /nested/child")
+                    machine.succeed("mkdir -p /nested/child", "zfs create testpool/root/child")
                 machine.succeed("touch /nested/child/marker", "sync")
                 machine.reboot()
                 machine.wait_for_unit("multi-user.target")
@@ -191,10 +212,11 @@ top: {lib, ...}: {
                     "test ! -e /discard-on-reboot",
                     "test ! -e /.hidden-on-reboot",
                     "test ! -e /nested",
+                    'test "$(cat /nix/marker)" = keep-nix',
                     f'test "$(cat /persist/marker)" = keep-{machine.name}',
                 )
-                if machine is btrfs:
-                    machine.succeed('test "$(cat /nix/marker)" = keep-nix')
+                if machine is zfs:
+                    machine.succeed("zfs list testpool/root/child testpool/persist@keep")
       '';
     });
   };
