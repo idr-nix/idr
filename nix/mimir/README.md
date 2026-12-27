@@ -177,6 +177,27 @@ default within a minute. Allow for queued mesh turns and write-ahead log
 replay in the machine's
 [`activationTimeout`](../../docs/deployment.md#connection-settings-and-timeouts).
 
+When moving a replica, keep its [mesh instance name](../mesh/README.md#named-instances)
+with its data. In this example, move all of `/p1/mimir`, including
+`instance-name.json`. If the disk is lost, deploy the same role on fresh
+storage. As root on a surviving replica's machine, inspect the ingester ring.
+
+```sh
+nsenter --net=/run/idr-mesh-netns/mimir/namespace \
+  curl -gfsS -H 'Accept: application/json' 'http://[::1]:8080/ingester/ring'
+```
+
+Compare the ring's `id` values with the names in each live replica's
+`instance-name.json`. Wait for the replacement to be `ACTIVE`. Stale entries
+can block writes and queries even when every live replica reports ready.
+If the old instance is `UNHEALTHY` and permanently retired, forget it on one
+replica. Replace `i-old` with its ID and check that it disappears from the ring.
+
+```sh
+nsenter --net=/run/idr-mesh-netns/mimir/namespace \
+  curl -gfsSL -H 'Accept: application/json' -d 'forget=i-old' 'http://[::1]:8080/ingester/ring'
+```
+
 To rotate a Ceph S3 key:
 
 1. Deploy a second access key for the same user.

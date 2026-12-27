@@ -116,7 +116,10 @@ in {
 
 Set the first schema period's `from` date before the first logs. To change
 the schema or the store from a later date, add a period. Manage the rules in
-the bucket through Loki's rule API.
+the bucket through Loki's rule API. The ruler reads rules from one backend:
+set `idr.loki.rules = lib.mkForce {}` if sources contribute
+deployment-managed LogQL alerts, as IDR's own modules do, or leave out
+`ruler` and its bucket.
 
 For a local evaluation, enable the role on one machine. Omit `replicas`, and
 the S3 peer and settings, and use `object_store = "filesystem"` in the schema
@@ -151,6 +154,11 @@ default machine loses that state at boot, as
 [Service data directories](../systemd/README.md#data-directories-of-modular-services)
 explains. Loki refuses logs while the file system of its write-ahead log is
 90% full.
+
+If one replica stops sending heartbeats, the other two remove it from
+Loki's ingester ring after the heartbeat timeout. It can rejoin with its
+original state. To manage removal manually on Loki's `/ring` page, set
+`idr.loki.settings.ingester.autoforget_unhealthy = false`.
 
 ### Settings
 
@@ -253,6 +261,32 @@ Loki's deletion API stays off, because every peer of the port could use it.
 With `limits_config.deletion_mode = "filter-and-delete"`, globally or for a
 tenant in the runtime file, Loki deletes the logs that a request selects, a
 day after the request.
+
+With replicas, each replica keeps a request for itself and only the one
+that compacts carries it out. Send requests with `idr-loki`, which gives
+them to every replica that the machine knows. It does not know one that has
+been down since the machine started: run the command again once that
+replica is back. Install it on a machine of the service:
+
+```nix
+# nix/role/logs/nixos-module.nix
+environment.systemPackages = [top.inputs.idr.packages.${pkgs.stdenv.hostPlatform.system}.idr-loki];
+```
+
+```console
+# idr-loki loki delete '{source="ssh"} |= "token"' --tenant anonymous --start 2026-12-27T10:00:00Z --end 2026-12-27T11:00:00Z
+# idr-loki loki deletions --tenant anonymous
+```
+
+Here `loki` is the service's name. Without tenants (`auth_enabled = false`),
+give `--tenant fake`. `delete` fails and names a replica that did not
+confirm the request, and prints the command to send it again: a replica that
+already has the request gets no second one. It prints the command that
+cancels the request, which each replica allows for 24 hours. `deletions`
+shows the request's state on each replica. `processed` on one of them means
+done, and the others stay `received`. Queries hide the lines within about 5
+minutes. Loki writes the selector to each replica's journal, so select by
+labels and time where you can, not by the secret.
 
 ### Secrets
 

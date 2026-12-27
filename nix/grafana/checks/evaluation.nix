@@ -302,6 +302,30 @@ top: {lib, ...}: {
                   ];
                   for = "5m";
                 }
+                {
+                  uid = "node-load-record";
+                  title = "NodeLoadRecord";
+                  condition = "A";
+                  data = [
+                    {
+                      refId = "A";
+                      relativeTimeRange = {
+                        from = 600;
+                        to = 0;
+                      };
+                      datasourceUid = "mimir";
+                      model = {
+                        refId = "A";
+                        expr = "vector(1)";
+                      };
+                    }
+                  ];
+                  record = {
+                    metric = "node_load:record";
+                    from = "A";
+                    targetDatasourceUid = "mimir";
+                  };
+                }
               ];
             }
           ];
@@ -461,8 +485,13 @@ top: {lib, ...}: {
     replicaWith = extra: (machineWithReplica extra).system.services.grafana;
     replicaMachine = machineWithReplica ({config, ...}: {
       idr.secrets.database-password = source "database-password";
+      idr.secrets.cache = source "cache";
       idr.grafana = {
         settings = {
+          remote_cache = {
+            type = "redis";
+            connstr = config.idr.secrets.cache;
+          };
           server.root_url = lib.mkForce "https://grafana.example.test/grafana/";
           database = {
             type = "postgres";
@@ -569,7 +598,7 @@ top: {lib, ...}: {
     assert lib.assertMsg (lib.all (name: !(lib.hasInfix (marker name) (iniText + datasourcesText))) ["secret-key" "oidc-client" "basic-auth" "hook-password" "psk"]) "No secret may enter the store.";
     assert lib.assertMsg (builtins.match ".*\n\\[auth.ldap]\nconfig_file = ${credentials}/grafana-[0-9a-f]{16}\n.*" ldapIni != null) "Under a key that names a file, a secret must be the path of its credential.";
     assert lib.assertMsg (lib.length service.idr.secrets-used == 4 && lib.length service.idr.secrets-restarts == 3 && lib.length service.idr.secrets-restarts-units.provision == 1) "Grafana's secrets must be used and restart it, and those of the API its provisioner.";
-    assert lib.assertMsg (lib.length provisioner.serviceConfig.LoadCredential == 2 && lib.all (name: lib.any (lib.hasInfix name) provisioner.serviceConfig.LoadCredential) ["hook-password" "basic-auth"]) "The provisioner must read the secrets that it gives the API as credentials.";
+    assert lib.assertMsg (lib.length provisioner.serviceConfig.LoadCredential == 3 && lib.all (name: lib.any (lib.hasInfix name) provisioner.serviceConfig.LoadCredential) ["hook-password" "basic-auth" "secret-key"]) "The provisioner must read the secrets of its declaration as credentials.";
     # Only a provisioning secret is checked for `$` when Grafana starts.
     assert lib.assertMsg (
       let
@@ -623,7 +652,7 @@ top: {lib, ...}: {
     assert lib.assertMsg (machine.systemd.units."grafana.service".text == (machineWith {grafana = grafana {idr.grafana.dashboards.node.allowEdits = true;};}).systemd.units."grafana.service".text && machine.systemd.units."grafana-provision.service".text != (machineWith {grafana = grafana {idr.grafana.dashboards.node.allowEdits = true;};}).systemd.units."grafana-provision.service".text) "A changed dashboard must leave Grafana's configuration as it is.";
     assert lib.assertMsg (!(lib.hasInfix "node.json" (toString unit.serviceConfig.ExecStart)) && lib.all (datasource: !(datasource ? version) && !(datasource ? correlations)) datasources) "Dashboards must not be part of Grafana's unit, and data sources take their version from the generation and their correlations from the API.";
     # The unit.
-    assert lib.assertMsg (unit.serviceConfig.Type == "exec" && unit.serviceConfig.TimeoutStartSec == "infinity" && unit.serviceConfig.DynamicUser && unit.serviceConfig.StateDirectory == "grafana-grafana" && lib.hasInfix "/api/health" unit.serviceConfig.ExecStartPost) "Grafana's unit must wait for it to answer.";
+    assert lib.assertMsg (unit.serviceConfig.Type == "exec" && unit.serviceConfig.TimeoutStartSec == "infinity" && unit.serviceConfig.DynamicUser && unit.serviceConfig.StateDirectory == "grafana-grafana" && lib.hasInfix "/api/health" (lib.head unit.serviceConfig.ExecStartPost)) "Grafana's unit must wait for it to answer.";
     assert lib.assertMsg (service.idr.mesh.healthChecks.ready.http.path == "/api/health") "The mesh must check Grafana's health.";
     assert lib.assertMsg (service.idr.telemetry.metrics.grafana.tcp.port == 3000 && service.idr.telemetry.metrics.grafana.format == "prometheus") "Grafana must declare its metrics.";
     # The mesh: Grafana's peers, the ingress's port, and the ingress's route table.
@@ -658,7 +687,7 @@ top: {lib, ...}: {
     assert lib.assertMsg (lib.hasInfix "root_url = https://example.test/grafana\nserve_from_sub_path = true\n" subPathIni) "Below a path, Grafana must serve from it:\n${subPathIni}";
     assert lib.assertMsg (subPath.idr.mesh.healthChecks.ready.http.path
       == "/grafana/api/health"
-      && lib.hasSuffix " http://127.0.0.1:3000/grafana/api/health" subPathMachine.systemd.services.grafana.serviceConfig.ExecStartPost
+      && lib.hasSuffix " http://127.0.0.1:3000/grafana/api/health" (lib.head subPathMachine.systemd.services.grafana.serviceConfig.ExecStartPost)
       && subPath.idr.telemetry.metrics.grafana.tcp.path == "/grafana/metrics") "Below a path, Grafana's checks and metrics must be below it.";
     assert lib.assertMsg (
       let
@@ -836,10 +865,11 @@ top: {lib, ...}: {
         # when the bundle was built.
         cmp ${service.idr.mesh.declarations.provisioning.file} ${otherReplica.idr.mesh.declarations.provisioning.file}
         bundle=${service.idr.grafana.provisioning.bundle}
-        jq --exit-status '.manager == "provisioned" and ([.folders[].uid] == ["provisioned", "fleet", "mesh"]) and .folders[2].permissions == [{role: "Viewer", permission: 1}]' $bundle
+        jq --exit-status '.manager == "provisioned" and ([.folders[].uid] == ["provisioned", "fleet", "mesh"]) and ([.folders[].permissions] == [[], [], [{role: "Viewer", permission: 1}]])' $bundle
         jq --exit-status '.dashboards[] | select(.uid == "node") | .apiVersion == "dashboard.grafana.app/v1" and .folder == "fleet" and .spec.uid == null and .spec.id == null and .spec.__inputs == [] and ([.spec.templating.list[] | [.name, .hide, .regex]] == [["DS_METRICS", 2, "/^(mimir)$/"], ["logs", 0, "/^(loki|Archive)$/"]]) and .spec.templating.list[1].label == "Logs" and .spec.templating.list[1].current.value == "loki"' $bundle
         jq --exit-status '.dashboards[] | select(.uid == "overview") | .apiVersion == "dashboard.grafana.app/v2beta1" and .folder == null and ([.spec.variables[] | [.kind, .spec.name, .spec.hide]] == [["DatasourceVariable", "metrics", "hideVariable"], ["ConstantVariable", "source", "hideVariable"]]) and .spec.variables[0].spec.pluginId == "prometheus" and .spec.variables[1].spec.query == "host"' $bundle
         jq --exit-status '(.contactPoints[0].settings.password | keys) == ["__idr_secret"] and .templates[0].name == "summary" and .ruleGroups[0].folderUid == "fleet" and .ruleGroups[0].body.interval == 60 and .ruleGroups[0].body.rules[0].ruleGroup == "nodes" and .correlations[0].sourceUID == "loki" and .correlations[0].body.config.target.query == "''${__value.raw}"' $bundle
+        jq --exit-status '.ruleGroups[0].body.rules[1] | .record == {metric: "node_load:record", from: "A", target_datasource_uid: "mimir"} and ([has("condition", "noDataState", "execErrState")] | any | not)' $bundle
         ! grep --quiet never-in-the-store $bundle
         grep --quiet "Grafana does not redact username" ${publicReceiverSecret}/testBuildFailure.log
         grep --quiet "Grafana refuses the declared resources" ${refusedResources}/testBuildFailure.log

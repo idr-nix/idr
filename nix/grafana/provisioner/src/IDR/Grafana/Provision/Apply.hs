@@ -19,8 +19,10 @@ import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KeyMap
 import Data.ByteString.Lazy qualified as LBS
 import Data.Int (Int64)
+import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
+import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
@@ -43,6 +45,8 @@ data Standing = Current Int64 | Behind Text | Undecided Text
 data Settings = Settings
   { bundlePath :: FilePath,
     url :: String,
+    -- The host to ask for, where Grafana answers no other.
+    host :: Maybe String,
     keyPath :: FilePath,
     -- The unit's credentials, which hold the bundle's secrets.
     credentials :: FilePath,
@@ -59,13 +63,12 @@ data Folder = Folder
   { folderUid :: Text,
     title :: Text,
     parent :: Maybe Text,
-    folderEdits :: Bool,
-    permissions :: Maybe [Value]
+    permissions :: [Value]
   }
 
 instance FromJSON Folder where
   parseJSON = withObject "folder" $ \o ->
-    Folder <$> o .: "uid" <*> o .: "title" <*> o .:? "parent" <*> o .:? "allowEdits" .!= False <*> o .:? "permissions"
+    Folder <$> o .: "uid" <*> o .: "title" <*> o .:? "parent" <*> o .:? "permissions" .!= []
 
 data Dashboard = Dashboard
   { dashboardUid :: Text,
@@ -113,15 +116,17 @@ instance FromJSON Bundle where
 -- carry it in their own annotations. The root folder keeps it, and a pass
 -- replaces it once it removed what it no longer declares.
 data Managed = Managed
-  { templateNames :: [Text],
-    contactPointUids :: [Text],
-    muteTimingNames :: [Text],
+  { templateNames :: Set Text,
+    contactPointUids :: Set Text,
+    muteTimingNames :: Set Text,
     policyTree :: Bool,
-    ruleGroupKeys :: [(Text, Text)],
-    pluginIds :: [Text],
-    -- By the uid of the correlation's source and its label.
-    correlationUids :: [((Text, Text), Text)],
-    prunableDatasources :: [Value]
+    ruleGroupKeys :: Set (Text, Text),
+    pluginIds :: Set Text,
+    -- By the uid of the correlation's source and its declaration's digest.
+    correlationUids :: Map (Text, Text) Text,
+    prunableDatasources :: Set Value,
+    -- The digests of the declarations that Grafana holds as they were applied.
+    digests :: Set Text
   }
   deriving (Eq)
 
@@ -130,14 +135,15 @@ instance FromJSON Managed where
     version <- o .: "version"
     unless (version == (1 :: Int)) (fail "a record of another version")
     Managed
-      <$> o .:? "templates" .!= []
-      <*> o .:? "contactPoints" .!= []
-      <*> o .:? "muteTimings" .!= []
+      <$> o .:? "templates" .!= Set.empty
+      <*> o .:? "contactPoints" .!= Set.empty
+      <*> o .:? "muteTimings" .!= Set.empty
       <*> o .:? "policies" .!= False
-      <*> o .:? "ruleGroups" .!= []
-      <*> o .:? "plugins" .!= []
-      <*> o .:? "correlations" .!= []
-      <*> o .:? "datasources" .!= []
+      <*> o .:? "ruleGroups" .!= Set.empty
+      <*> o .:? "plugins" .!= Set.empty
+      <*> o .:? "correlations" .!= Map.empty
+      <*> o .:? "datasources" .!= Set.empty
+      <*> o .:? "digests" .!= Set.empty
 
 instance ToJSON Managed where
   toJSON m =
@@ -150,23 +156,25 @@ instance ToJSON Managed where
         "ruleGroups" .= ruleGroupKeys m,
         "plugins" .= pluginIds m,
         "correlations" .= correlationUids m,
-        "datasources" .= prunableDatasources m
+        "datasources" .= prunableDatasources m,
+        "digests" .= digests m
       ]
 
+-- | What either record manages, with the second's uid of a correlation. A
+-- declaration that differs between them has no digest: until a pass has
+-- written it, Grafana may hold either.
 unite :: Managed -> Managed -> Managed
 unite a b =
   Managed
-    (unique (templateNames a ++ templateNames b))
-    (unique (contactPointUids a ++ contactPointUids b))
-    (unique (muteTimingNames a ++ muteTimingNames b))
+    (Set.union (templateNames a) (templateNames b))
+    (Set.union (contactPointUids a) (contactPointUids b))
+    (Set.union (muteTimingNames a) (muteTimingNames b))
     (policyTree a || policyTree b)
-    (unique (ruleGroupKeys a ++ ruleGroupKeys b))
-    (unique (pluginIds a ++ pluginIds b))
-    (Map.toList (Map.fromList (correlationUids a ++ correlationUids b)))
-    (unique (prunableDatasources a ++ prunableDatasources b))
-  where
-    unique :: (Ord a) => [a] -> [a]
-    unique = Set.toList . Set.fromList
+    (Set.union (ruleGroupKeys a) (ruleGroupKeys b))
+    (Set.union (pluginIds a) (pluginIds b))
+    (Map.union (correlationUids b) (correlationUids a))
+    (Set.union (prunableDatasources a) (prunableDatasources b))
+    (Set.intersection (digests a) (digests b))
 
 -- | The service follows another declaration now: the pass stops.
 newtype Superseded = Superseded Text deriving (Show)
@@ -285,16 +293,17 @@ unchanged context r existing =
 
 -- | Creates or replaces a resource. A resource of another manager is
 -- released first, as Grafana refuses to change the manager of a resource.
--- One that a newer declaration wrote stays.
-sync :: Context -> Resource -> IO ()
+-- Returns False when a newer declaration wrote it, so that its permissions
+-- stay as well.
+sync :: Context -> Resource -> IO Bool
 sync context r = retrying [409, 412] 3 $ do
   existing <- found (api context) path
   case existing of
-    Nothing -> () <$ expect (api context) "POST" (base <> strict) (Just (objectWith (object ["name" .= name r, "annotations" .= wanted KeyMap.empty, "labels" .= labelled KeyMap.empty])))
+    Nothing -> True <$ expect (api context) "POST" (base <> strict) (Just (objectWith (object ["name" .= name r, "annotations" .= wanted KeyMap.empty, "labels" .= labelled KeyMap.empty])))
     Just current
       | maybe False (> generation context) (annotation generationKey current >>= readInt) ->
-          logLine ("Leaving " <> Text.unpack path <> ", which a newer declaration wrote.")
-      | unchanged context r current -> pure ()
+          False <$ logLine ("Leaving " <> Text.unpack path <> ", which a newer declaration wrote.")
+      | unchanged context r current -> pure True
       | otherwise -> do
           now <-
             if isJust (annotation managedBy current) && annotation managerId current /= Just (manager (bundle context))
@@ -303,7 +312,7 @@ sync context r = retrying [409, 412] 3 $ do
                 maybe (throwIO (ApiError "GET" path 404 "")) pure =<< found (api context) path
               else pure current
           let metadata = setField "labels" (Object (labelled (labelsOf now))) (setField "annotations" (Object (wanted (annotationsOf now))) (metadataOf now))
-          () <$ expect (api context) "PUT" (path <> strict) (Just (objectWith metadata))
+          True <$ expect (api context) "PUT" (path <> strict) (Just (objectWith metadata))
   where
     base = collection (groupVersion r) (resource r)
     path = base <> "/" <> name r
@@ -332,25 +341,26 @@ showText :: (Show a) => a -> Text
 showText = Text.pack . show
 
 folderResource :: Folder -> Resource
-folderResource f = Resource "folder.grafana.app/v1" "folders" "Folder" (folderUid f) (object ["title" .= title f]) (parent f) (folderEdits f) "idr.grafana.folders"
+folderResource f = Resource "folder.grafana.app/v1" "folders" "Folder" (folderUid f) (object ["title" .= title f]) (parent f) False "idr.grafana.folders"
 
 dashboardResource :: Dashboard -> Resource
 dashboardResource d = Resource (apiVersion d) "dashboards" "Dashboard" (dashboardUid d) (spec d) (folder d) (dashboardEdits d) (sourcePath d)
 
 -- | A folder's permissions by role, which replace all of the folder's own.
 syncPermissions :: Context -> Folder -> IO ()
-syncPermissions context f = forM_ (permissions f) $ \wantedList -> do
+syncPermissions context f = do
   let path = "/api/folders/" <> folderUid f <> "/permissions"
+      wantedList = permissions f
       own item = field "inherited" item /= Just (Bool True)
       key item = (field "role" item, field "userId" item, field "teamId" item, field "permission" item)
       wantedKeys = Set.fromList [(field "role" item, Nothing, Nothing, field "permission" item) | item <- wantedList]
-  held <- expect (api context) "GET" path Nothing
-  let heldKeys = case held of
-        Array items -> Set.fromList [normalise (key item) | item <- Vector.toList items, own item]
-        _ -> Set.empty
       normalise (role, user, team, level) = (role, nonZero user, nonZero team, level)
       nonZero (Just (Number 0)) = Nothing
       nonZero other = other
+  held <- expect (api context) "GET" path Nothing
+  heldKeys <- case held of
+    Array items -> pure (Set.fromList [normalise (key item) | item <- Vector.toList items, own item])
+    _ -> fail ("Expected a list of permissions at " <> Text.unpack path)
   unless (heldKeys == wantedKeys) $
     () <$ expect (api context) "POST" path (Just (object ["items" .= wantedList]))
 
@@ -388,7 +398,8 @@ removeDashboards context = do
       remove (api context) (collection "dashboard.grafana.app/v1" "dashboards" <> "/" <> uid)
 
 -- | Removes the folders that are no longer declared, from the innermost; a
--- folder that holds what was made by hand stays, released.
+-- folder that holds what was made by hand stays, released, in its place: at
+-- the top level it would lose the permissions that it inherits.
 removeFolders :: Context -> IO ()
 removeFolders context = do
   items <- listed context "folder.grafana.app/v1" "folders"
@@ -419,7 +430,7 @@ removeFolders context = do
     found (api context) (base <> "/" <> uid)
       >>= mapM_
         ( \current ->
-            expect (api context) "PUT" (base <> "/" <> uid) (Just (setField "metadata" (setField "labels" (Object (without [rootLabel] (labelsOf current))) (setField "annotations" (Object (without ours (annotationsOf current))) (metadataOf current))) current))
+            expect (api context) "PUT" (base <> "/" <> uid) (Just (setField "metadata" (setField "labels" (Object (without [rootLabel] (labelsOf current))) (setField "annotations" (Object (without (filter (/= folderKey) ours) (annotationsOf current))) (metadataOf current))) current))
         )
 
 -- The record on the root folder --------------------------------------------
@@ -432,7 +443,7 @@ readManaged context = do
   root <- found (api context) (rootPath context)
   pure $ case root >>= annotation managedKey >>= Aeson.decodeStrict . Text.encodeUtf8 of
     Just managed -> managed
-    Nothing -> Managed [] [] [] False [] [] [] []
+    Nothing -> Managed Set.empty Set.empty Set.empty False Set.empty Set.empty Map.empty Set.empty Set.empty
 
 writeManaged :: Context -> Managed -> IO ()
 writeManaged context managed = retrying [409, 412] 3 $ do
@@ -458,23 +469,34 @@ withSecretsOf context = withSecrets (readSecret context)
 readSecret :: Context -> Text -> IO Text
 readSecret context name' = Text.decodeUtf8 . LBS.toStrict <$> LBS.readFile (credentials (settings context) <> "/" <> Text.unpack name')
 
--- | Writes a resource when Grafana lacks it, holds other values, or holds
--- secrets that a start writes again.
-needs :: Context -> Value -> Maybe Value -> Bool
-needs context desired held = case held of
-  Nothing -> True
-  Just actual -> not (covers desired actual) || (refreshSecrets context && not (null (secretNames desired)))
+-- | Whoever sees the root folder can read it, so a secret counts by its
+-- credential's name alone. A changed one restarts the provisioner, which
+-- writes it again.
+declarationDigest :: Value -> Text
+declarationDigest = digestOf . canonical
 
-syncTemplates :: Context -> IO ()
-syncTemplates context = forM_ (templates (bundle context)) $ \template -> do
+-- | Writes a resource when its declaration changed, or when Grafana lacks it,
+-- holds other values, or holds secrets that a start writes again. Grafana
+-- adds values of its own, among which a setting that the declaration dropped
+-- would go unnoticed.
+needs :: Context -> Managed -> Value -> Value -> Maybe Value -> Bool
+needs context before declaration desired held = case held of
+  Nothing -> True
+  Just actual ->
+    declarationDigest declaration `Set.notMember` digests before
+      || not (covers desired actual)
+      || (refreshSecrets context && not (null (secretNames desired)))
+
+syncTemplates :: Context -> Managed -> IO ()
+syncTemplates context before = forM_ (templates (bundle context)) $ \template -> do
   let name' = fromMaybe "" (textField "name" template)
       path = provisioning ("templates/" <> escapePath name')
       desired = object ["template" .= field "template" template]
   held <- found (api context) path
-  when (needs context desired held) $ () <$ expect (api context) "PUT" path (Just desired)
+  when (needs context before template desired held) $ () <$ expect (api context) "PUT" path (Just desired)
 
-syncContactPoints :: Context -> IO ()
-syncContactPoints context = do
+syncContactPoints :: Context -> Managed -> IO ()
+syncContactPoints context before = do
   held <- expect (api context) "GET" (provisioning "contact-points") Nothing
   let existing = case held of
         Array values -> Map.fromList [(uid, value) | value <- Vector.toList values, Just uid <- [textField "uid" value]]
@@ -482,18 +504,18 @@ syncContactPoints context = do
   forM_ (contactPoints (bundle context)) $ \point -> do
     let uid = fromMaybe "" (textField "uid" point)
         current = Map.lookup uid existing
-    when (needs context point current) $ do
+    when (needs context before point point current) $ do
       body' <- withSecretsOf context point
       case current of
         Nothing -> () <$ expect (api context) "POST" (provisioning "contact-points") (Just body')
         Just _ -> () <$ expect (api context) "PUT" (provisioning ("contact-points/" <> escapePath uid)) (Just body')
 
-syncMuteTimings :: Context -> IO ()
-syncMuteTimings context = forM_ (muteTimings (bundle context)) $ \timing -> do
+syncMuteTimings :: Context -> Managed -> IO ()
+syncMuteTimings context before = forM_ (muteTimings (bundle context)) $ \timing -> do
   let name' = fromMaybe "" (textField "name" timing)
       path = provisioning ("mute-timings/" <> escapePath name')
   held <- found (api context) path
-  when (needs context timing held) $ case held of
+  when (needs context before timing timing held) $ case held of
     Nothing -> () <$ expect (api context) "POST" (provisioning "mute-timings") (Just timing)
     Just _ -> () <$ expect (api context) "PUT" path (Just timing)
 
@@ -518,45 +540,72 @@ ruleGroupPath (folderUid', group) = provisioning ("folder/" <> escapePath folder
 ruleGroupKey :: Value -> (Text, Text)
 ruleGroupKey group = (fromMaybe "" (textField "folderUid" group), fromMaybe "" (textField "group" group))
 
-syncRuleGroups :: Context -> IO ()
-syncRuleGroups context = forM_ (ruleGroups (bundle context)) $ \group -> do
+syncRuleGroups :: Context -> Managed -> IO ()
+syncRuleGroups context before = forM_ (ruleGroups (bundle context)) $ \group -> do
   let path = ruleGroupPath (ruleGroupKey group)
       desired = fromMaybe Null (field "body" group)
   held <- found (api context) path
-  when (needs context desired held) $ () <$ expect (api context) "PUT" path (Just desired)
+  when (needs context before group desired held) $ () <$ expect (api context) "PUT" path (Just desired)
 
-syncPlugins :: Context -> IO ()
-syncPlugins context = forM_ (plugins (bundle context)) $ \plugin -> do
-  let id' = fromMaybe "" (textField "id" plugin)
-      path = "/api/plugins/" <> escapePath id' <> "/settings"
+pluginPath :: Text -> Text
+pluginPath id' = "/api/plugins/" <> escapePath id' <> "/settings"
+
+-- | Grafana keeps each secret of a plugin that an update leaves out, and takes
+-- an empty one as none.
+clearingSecretsOf :: Value -> Value -> Value
+clearingSecretsOf held update = setField "secureJsonData" (Object (KeyMap.union (fieldsOf "secureJsonData" update) (String "" <$ fieldsOf "secureJsonFields" held))) update
+
+-- | Grafana ignores an update to settings without fields, and keeps those it
+-- holds.
+clearingSettingsOf :: Value -> Value -> Value
+clearingSettingsOf held update
+  | field "jsonData" update `elem` [Nothing, Just Null, Just (Object mempty)] = setField "jsonData" (Object (Null <$ fieldsOf "jsonData" held)) update
+  | otherwise = update
+
+fieldsOf :: Text -> Value -> KeyMap.KeyMap Value
+fieldsOf name' value = case field name' value of
+  Just (Object values) -> values
+  _ -> KeyMap.empty
+
+syncPlugins :: Context -> Managed -> IO ()
+syncPlugins context before = forM_ (plugins (bundle context)) $ \plugin -> do
+  let path = pluginPath (fromMaybe "" (textField "id" plugin))
       desired = fromMaybe Null (field "body" plugin)
   held <- found (api context) path
-  when (needs context (dropFields ["secureJsonData"] desired) held || (refreshSecrets context && not (null (secretNames desired)))) $ do
+  when (needs context before plugin (dropFields ["secureJsonData"] desired) held || (refreshSecrets context && not (null (secretNames desired)))) $ do
+    let current = fromMaybe Null held
     body' <- withSecretsOf context desired
-    () <$ expect (api context) "POST" path (Just body')
+    () <$ expect (api context) "POST" path (Just (clearingSecretsOf current (clearingSettingsOf current body')))
 
 correlationKey :: Value -> (Text, Text)
-correlationKey correlation = (fromMaybe "" (textField "sourceUID" correlation), fromMaybe "" (textField "label" correlation))
+correlationKey correlation = (fromMaybe "" (textField "sourceUID" correlation), declarationDigest correlation)
+
+-- | Those of other declarations go first: they would keep the new ones out of
+-- Grafana's quota.
+removeCorrelations :: Context -> Managed -> IO ()
+removeCorrelations context before =
+  forM_ (Map.toList (correlationUids before `Map.withoutKeys` Set.fromList (map correlationKey (correlations (bundle context))))) $ \((sourceUid, _), uid) ->
+    remove (api context) ("/api/datasources/uid/" <> escapePath sourceUid <> "/correlations/" <> uid)
 
 -- | Correlations have uids that Grafana gives them: one that differs is
 -- made anew. Gives the uid of each.
-syncCorrelations :: Context -> Managed -> IO [((Text, Text), Text)]
-syncCorrelations context before = forM (correlations (bundle context)) $ \correlation -> do
+syncCorrelations :: Context -> Managed -> IO (Map (Text, Text) Text)
+syncCorrelations context before = fmap Map.fromList . forM (correlations (bundle context)) $ \correlation -> do
   let key@(sourceUid, _) = correlationKey correlation
       desired = fromMaybe Null (field "body" correlation)
       base = "/api/datasources/uid/" <> escapePath sourceUid <> "/correlations"
       create = do
         created <- expect (api context) "POST" base (Just desired)
         maybe (fail "Grafana gave the correlation no uid") pure (field "result" created >>= textField "uid")
-  case lookup key (correlationUids before) of
+  case Map.lookup key (correlationUids before) of
     Nothing -> (key,) <$> create
     Just uid -> do
       held <- found (api context) (base <> "/" <> uid)
-      if needs context desired held
-        then do
+      if maybe False (covers desired) held
+        then pure (key, uid)
+        else do
           remove (api context) (base <> "/" <> uid)
           (key,) <$> create
-        else pure (key, uid)
 
 -- Grafana prunes even with an empty provisioning directory on startup.
 -- Keep the names here instead, so only a current pass can prune them.
@@ -570,9 +619,9 @@ reloadDatasources context before declared = case datasources (settings context) 
           _ -> []
         sources = entries "datasources"
         identity entry = object ["name" .= field "name" entry, "orgId" .= fromMaybe (Number 1) (field "orgId" entry)]
-        wanted = map identity sources
-        deletions = entries "deleteDatasources" ++ filter (`notElem` wanted) (prunableDatasources before)
-        now = declared {prunableDatasources = if boolField "prune" content then wanted else []}
+        wanted = Set.fromList (map identity sources)
+        deletions = entries "deleteDatasources" ++ Set.toList (prunableDatasources before `Set.difference` wanted)
+        now = declared {prunableDatasources = if boolField "prune" content then wanted else Set.empty}
         versioned = map (setField "version" (Number (fromIntegral (generation context)))) sources
         payload =
           setField "datasources" (toJSON versioned)
@@ -587,13 +636,21 @@ reloadDatasources context before declared = case datasources (settings context) 
     _ <- (if null deletions then retrying [500] 3 reload else reload) `finally` removeFile target
     pure now
 
+-- | Withdraws the plugins that are no longer declared. Gives those that are
+-- not installed: Grafana keeps their settings in its database, and refuses
+-- requests for them until they are installed again.
+removePlugins :: Context -> Managed -> Managed -> IO (Set Text)
+removePlugins context before now = fmap (Set.fromList . catMaybes) . forM (Set.toList (pluginIds before `Set.difference` pluginIds now)) $ \id' ->
+  found (api context) (pluginPath id') >>= \case
+    Nothing -> pure (Just id')
+    Just held -> do
+      -- Grafana refuses to disable a plugin that enables itself.
+      let enabled = boolField "autoEnabled" held
+      Nothing <$ expect (api context) "POST" (pluginPath id') (Just (clearingSecretsOf held (object ["enabled" .= enabled, "pinned" .= enabled])))
+
 removeAlerting :: Context -> Managed -> Managed -> IO ()
 removeAlerting context before now = do
-  let gone current previous = filter (`notElem` current) previous
-  forM_ (gone (map fst (correlationUids now)) (map fst (correlationUids before))) $ \key@(sourceUid, _) ->
-    forM_ (lookup key (correlationUids before)) $ \uid -> remove (api context) ("/api/datasources/uid/" <> escapePath sourceUid <> "/correlations/" <> uid)
-  forM_ (gone (pluginIds now) (pluginIds before)) $ \id' ->
-    expect (api context) "POST" ("/api/plugins/" <> escapePath id' <> "/settings") (Just (object ["enabled" .= False, "pinned" .= False]))
+  let gone current previous = previous `Set.difference` current
   forM_ (gone (ruleGroupKeys now) (ruleGroupKeys before)) $ \key -> remove (api context) (ruleGroupPath key)
   when (policyTree before && not (policyTree now)) $ remove (api context) (provisioning "policies")
   forM_ (gone (muteTimingNames now) (muteTimingNames before)) $ \name' -> remove (api context) (provisioning ("mute-timings/" <> escapePath name'))
@@ -605,14 +662,17 @@ removeAlerting context before now = do
 declaredManaged :: Bundle -> Managed
 declaredManaged b =
   Managed
-    [name' | template <- templates b, Just name' <- [textField "name" template]]
-    [uid | point <- contactPoints b, Just uid <- [textField "uid" point]]
-    [name' | timing <- muteTimings b, Just name' <- [textField "name" timing]]
+    (named "name" templates)
+    (named "uid" contactPoints)
+    (named "name" muteTimings)
     (isJust (policies b))
-    (map ruleGroupKey (ruleGroups b))
-    [id' | plugin <- plugins b, Just id' <- [textField "id" plugin]]
-    []
-    []
+    (Set.fromList (map ruleGroupKey (ruleGroups b)))
+    (named "id" plugins)
+    Map.empty
+    Set.empty
+    (Set.fromList (map declarationDigest (concat [templates b, contactPoints b, muteTimings b, ruleGroups b, plugins b])))
+  where
+    named key kinds = Set.fromList (mapMaybe (textField key) (kinds b))
 
 data LostLease = LostLease deriving (Show)
 
@@ -661,22 +721,27 @@ pass settings' api' bundle' refresh = do
                 refreshSecrets = refresh,
                 settings = settings'
               }
-      forM_ (folders bundle') $ \f -> sync context (folderResource f) >> syncPermissions context f
+      forM_ (folders bundle') $ \f -> do
+        current <- sync context (folderResource f)
+        when current (syncPermissions context f)
       forM_ (dashboards bundle') (sync context . dashboardResource)
       before <- readManaged context
       let declared = declaredManaged bundle'
       managed <- reloadDatasources context before declared
-      syncTemplates context
-      syncContactPoints context
-      syncMuteTimings context
+      syncTemplates context before
+      syncContactPoints context before
+      syncMuteTimings context before
       syncPolicies context
-      syncRuleGroups context
-      syncPlugins context
+      syncRuleGroups context before
+      syncPlugins context before
+      removeCorrelations context before
       correlated <- syncCorrelations context before
       let now = managed {correlationUids = correlated}
-      writeManaged context (unite before now)
-      removeAlerting context (unite before now) now
-      writeManaged context now
+          both = (unite before now) {digests = digests now}
+      writeManaged context both
+      absent <- removePlugins context both now
+      removeAlerting context both now
+      writeManaged context now {pluginIds = Set.union absent (pluginIds now)}
       removeDashboards context
       removeFolders context
       stillCurrent
@@ -697,7 +762,7 @@ writeMetrics settings' values = forM_ (metrics settings') $ \path -> do
 run :: Settings -> IO ()
 run settings' = do
   bundle' <- either fail pure . Aeson.eitherDecode =<< LBS.readFile (bundlePath settings')
-  api' <- connect (url settings') (keyPath settings')
+  api' <- connect (url settings') (host settings') (keyPath settings')
   let loop first' refresh lastSuccess backoff = do
         result <- try (pass settings' api' bundle' refresh)
         now <- floor <$> getPOSIXTime

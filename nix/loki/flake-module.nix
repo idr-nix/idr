@@ -4,6 +4,10 @@ top: {lib, ...}: {
   flake.modules.service.loki = lib.modules.importApply ./service-module.nix top;
 
   perSystem = {pkgs, ...}: {
+    packages = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+      idr-loki = pkgs.callPackage ./admin.nix {};
+    };
+
     idr.packages.grafana-loki-mesh = {
       package = pkgs.callPackage ./package.nix {};
       update = pkgs.writers.writeNu "update-grafana-loki-mesh" ''

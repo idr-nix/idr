@@ -52,7 +52,7 @@ top: {lib, ...}: {
       ];
       name = "pyroscope-replicas";
       nodes = lib.genAttrs ["alpha" "beta" "gamma"] (name: {
-        # A registered namespace alone makes a replica a candidate voter.
+        # A registered replica that does not run holds up the others' restarts.
         systemd.services."idr-mesh-netns@extra" = lib.mkIf (name == "beta") {wantedBy = lib.mkForce [];};
         system.services =
           {
@@ -61,6 +61,8 @@ top: {lib, ...}: {
           // lib.optionalAttrs (name == "beta") {
             extra = {
               imports = [replica];
+              # Sorts before the generated names of the voters.
+              idr.mesh.instanceName = "0";
               systemd.service.wantedBy = lib.mkOverride 900 [];
             };
           }
@@ -101,6 +103,15 @@ top: {lib, ...}: {
           def metrics(machine, expression):
               metrics_url = inside(f"{curl} {admin_url}/metrics", "pyroscope")
               return metrics_url + " | grep -Fx " + quote(expression)
+
+          def find_leader():
+              leader = 'pyroscope_metastore_raft_state{state="Leader"} 1'
+              leaders = [
+                  name for name, machine in members.items()
+                  if machine.execute(metrics(machine, leader))[0] == 0
+              ]
+              assert len(leaders) == 1, leaders
+              return leaders[0]
 
           def mesh_address(machine, unit="pyroscope"):
               return machine.succeed(
@@ -184,13 +195,7 @@ top: {lib, ...}: {
               alpha.fail(inside(f"${nc} -6 -z -w 2 {addresses['beta']} 4040", "pyroscope"))
 
           with subtest("A leader stops with an open health watch and the survivors keep serving"):
-              leader = 'pyroscope_metastore_raft_state{state="Leader"} 1'
-              leaders = [
-                  name for name, machine in members.items()
-                  if machine.execute(metrics(machine, leader))[0] == 0
-              ]
-              assert len(leaders) == 1, leaders
-              leader_name = leaders[0]
+              leader_name = find_leader()
               elected = members[leader_name]
               writer, reader = (name for name in members if name != leader_name)
               watch_health(members[reader], addresses[leader_name])
@@ -211,6 +216,8 @@ top: {lib, ...}: {
               members[reader].succeed(inside(f"${nc} -6 -z -w 2 {fourth} 9095", "pyroscope"))
               members[reader].fail(inside(f"${nc} -6 -z -w 2 {fourth} 9099", "pyroscope"))
               extra_url = f"http://[{fourth}]:4040"
+              # After a rollback, an earlier release would refuse to start.
+              beta.fail("test -e /var/lib/private/pyroscope-extra/idr-raft-members.json")
               query(extra_url, "before-stop")
               push(extra_url, "expanded")
               query(endpoints[reader], "expanded")
@@ -234,6 +241,36 @@ top: {lib, ...}: {
               assert addresses_serving() == set(addresses.values())
               query(endpoints[leader_name], "expanded")
               assert [invocation(machine) for machine in survivors] == original
+
+          with subtest("The same voters lead after the mesh lost their record"):
+              key = f"{scope}${pyroscopeId}/shared/pyroscope-voters"
+              record = admin + f"get --print-value-only {key}"
+              voters = alpha.succeed(record).strip()
+              alpha.succeed(admin + f"del {key}")
+              alpha.wait_until_succeeds(f'test "$({record})" = {quote(voters)}', timeout=30)
+              assert [invocation(machine) for machine in survivors] == original
+
+              for machine in members.values():
+                  machine.succeed("systemctl stop pyroscope.service", timeout=60)
+              # A new replica comes first, before any that knows the voters. Its
+              # offer is the third, but a registered replica has not started.
+              offered = json.loads(voters)["names"][:2]
+              alpha.succeed(admin + f"put {key} " + quote(json.dumps({"version": 1, "candidates": offered})))
+              beta.succeed("rm -r /var/lib/private/pyroscope-extra", "systemctl start --no-block extra.service")
+              alpha.wait_until_succeeds(f"{record} | jq -e '.candidates[2] == \"0\"'", timeout=60)
+              for machine in members.values():
+                  machine.succeed("systemctl start --no-block pyroscope.service")
+              wait_serving(4)
+              assert alpha.succeed(record).strip() == voters
+              find_leader()
+              extra_url = f"http://[{mesh_address(beta, 'extra')}]:4040"
+              push(extra_url, "restored")
+              for url in [*endpoints.values(), extra_url]:
+                  query(url, "expanded")
+                  query(url, "restored")
+              beta.succeed("systemctl stop extra.service idr-mesh-netns@extra.service")
+              beta.wait_until_fails("test -e /run/idr-mesh-agent/registered/extra", timeout=30)
+              wait_serving(3)
 
           with subtest("A configuration deployment lets reads and writes continue"):
               original = {name: invocation(machine) for name, machine in members.items()}

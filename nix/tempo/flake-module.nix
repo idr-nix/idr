@@ -3,6 +3,12 @@ top: {lib, ...}: {
 
   flake.modules.service.tempo = lib.modules.importApply ./service-module.nix top;
 
+  perSystem = {pkgs, ...}: {
+    packages = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+      idr-tempo = pkgs.callPackage ./admin.nix {};
+    };
+  };
+
   idr.reminders.tempo-kafka = {
     description = ''
       Check whether Tempo live stores recover when Kafka grants group

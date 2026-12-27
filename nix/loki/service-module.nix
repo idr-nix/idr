@@ -81,12 +81,14 @@ top: {
   joinMembers = settingOr ["memberlist" "join_members"] [];
   # Manual clusters also bypass the single-instance defaults.
   single = !replicas && target == "all" && joinMembers == [];
+  replicationFactor = settingOr ["ingester" "lifecycler" "ring" "replication_factor"] (settingOr ["common" "replication_factor"] 1);
   grpcPort = settingOr ["server" "grpc_listen_port"] 9095;
   grpcAddress = settingOr ["server" "grpc_listen_address"] "::";
   localGrpcAddress =
     if grpcAddress == ""
     then "::1"
     else lib.defaultTo grpcAddress (top.idr-lib.listenerAddress grpcAddress);
+  localGrpcEndpoint = "${top.idr-lib.normalizeHost localGrpcAddress}:${toString grpcPort}";
   localFrontend =
     settingOr ["frontend" "scheduler_address"] ""
     == ""
@@ -341,7 +343,7 @@ in {
             && builtins.match ".*[1-9].*" rejoinInterval != null
             && (joinMembers != [meshSeed] || (setting ["memberlist" "abort_if_join_fails"] != true && setting ["memberlist" "abort_if_fast_join_fails"] != true))
             && lib.all (ring: setting (ring ++ ["kvstore" "store"]) != "inmemory") rings
-            && settingOr ["ingester" "lifecycler" "ring" "replication_factor"] (settingOr ["common" "replication_factor"] 1) >= 3
+            && replicationFactor >= 3
           );
         message = "idr.loki.replicas of service ${unit} needs membership with periodic rejoin, shared rings, and a replication factor of at least three. When mesh DNS is the only seed it must allow startup without a seed.";
       }
@@ -459,12 +461,15 @@ in {
           };
           # A frontend must keep its worker while mesh DNS withdraws it for
           # a drain. Its querier still reads from the cluster's ingesters.
-          frontend_worker.frontend_address = lib.mkIf localFrontend (lib.mkDefault "${top.idr-lib.normalizeHost localGrpcAddress}:${toString grpcPort}");
+          frontend_worker.frontend_address = lib.mkIf localFrontend (lib.mkDefault localGrpcEndpoint);
           frontend.instance_enable_ipv6 = lib.mkDefault true;
           ruler.enable_sharding = lib.mkDefault true;
           ingester = {
             # An expired peer must not keep its replacement out of mesh DNS.
             lifecycler.readiness_check_ring_health = lib.mkDefault false;
+            # A replacement with a fresh mesh instance name leaves the old
+            # ingester counting against the quorum until the ring forgets it.
+            autoforget_unhealthy = lib.mkDefault true;
             wal.flush_on_shutdown = lib.mkDefault true;
           };
           # The next compactor needs pending deletions even if the former
@@ -472,6 +477,19 @@ in {
           compactor.deletion_marker_object_store_prefix = lib.mkDefault "retention-markers/";
         })
       ];
+
+    # What the command idr-loki reads.
+    configData."admin.json".text = builtins.toJSON ({
+        version = 1;
+        path = "${settingOr ["server" "http_path_prefix"] ""}/loki/api/v1/delete";
+      }
+      # Loki then takes each request for this tenant, whichever it names.
+      // lib.optionalAttrs (settingOr ["auth_enabled"] true != true) {tenant = "fake";}
+      // lib.optionalAttrs replicas {
+        meshId = mesh.id;
+        inherit grpcPort replicationFactor;
+      }
+      // lib.optionalAttrs single {address = localGrpcEndpoint;});
 
     idr.secrets-used = rendered.secrets ++ lib.optional replicas cfg.replicas.psk;
     # Loki reads its settings when it starts, so a changed secret restarts it.

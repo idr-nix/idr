@@ -40,15 +40,13 @@
 
   # Folders, the root first and each parent before its children.
   rootFolder = {
-    inherit (root) uid title;
+    inherit (root) uid title permissions;
     parent = null;
-    allowEdits = false;
-    permissions = null;
   };
   declaredFolders =
     lib.mapAttrsToList (uid: folder: {
       inherit uid;
-      inherit (folder) title parent allowEdits permissions;
+      inherit (folder) title parent permissions;
     })
     cfg.folders;
   titled = lib.groupBy (folder: folder.title) ([rootFolder] ++ declaredFolders);
@@ -63,8 +61,7 @@
     uid = folderOfTitle title;
     inherit title;
     parent = root.uid;
-    allowEdits = false;
-    permissions = null;
+    permissions = [];
   }) (lib.unique (lib.filter (title: !(titled ? ${title})) (map (group: group.folder or "") groups)));
   allFolders = [rootFolder] ++ declaredFolders ++ implicitFolders;
   byUid = lib.listToAttrs (map (folder: lib.nameValuePair folder.uid folder) allFolders);
@@ -81,11 +78,34 @@
       then null
       else above + 1;
   unplaced = lib.filter (folder: depth [] folder.uid == null) allFolders;
+  ambiguous = lib.filter (folder: !lib.allUnique (map (entry: entry.role) (lib.unique folder.permissions))) allFolders;
   orderedFolders = lib.sort (a: b: depth [] a.uid < depth [] b.uid) allFolders;
   levels = {
     View = 1;
     Edit = 2;
     Admin = 4;
+  };
+  folderPermissions = mkOption {
+    type = types.listOf (types.submodule {
+      options = {
+        role = mkOption {
+          type = types.enum ["Viewer" "Editor"];
+          description = "The organization's role that the permission is for.";
+        };
+        permission = mkOption {
+          type = types.enum (lib.attrNames levels);
+          description = "What the role may do in the folder.";
+        };
+      };
+    });
+    default = [];
+    example = [
+      {
+        role = "Viewer";
+        permission = "View";
+      }
+    ];
+    description = "The folder's direct permissions, one for each role. These replace all direct grants, including those to users and teams. Inherited permissions and administrators' access remain.";
   };
 
   datasourceInfo = lib.listToAttrs (map (datasource:
@@ -130,7 +150,7 @@
   ruleGroups =
     map (group: let
       folderUid = folderOfTitle (group.folder or "");
-      rule = declared:
+      alert = declared:
         removeAttrs declared ["keepFiringFor" "missing_series_evals_to_resolve" "dashboardUid" "panelId"]
         // lib.optionalAttrs (declared ? keepFiringFor) {keep_firing_for = declared.keepFiringFor;}
         // lib.optionalAttrs (declared ? missing_series_evals_to_resolve) {missingSeriesEvalsToResolve = declared.missing_series_evals_to_resolve;}
@@ -142,6 +162,18 @@
           ruleGroup = group.name;
           orgID = 1;
         };
+      # Grafana keeps none of these for a recording rule. The provisioner
+      # would miss them and write the group again at every pass.
+      rule = declared:
+        if declared.record or null == null
+        then alert declared
+        else
+          removeAttrs (alert declared) ["condition" "noDataState" "execErrState" "for" "keep_firing_for" "notification_settings" "missingSeriesEvalsToResolve"]
+          // {
+            record =
+              removeAttrs declared.record ["targetDatasourceUid"]
+              // lib.optionalAttrs (declared.record ? targetDatasourceUid) {target_datasource_uid = declared.record.targetDatasourceUid;};
+          };
     in {
       inherit folderUid;
       group = group.name;
@@ -165,7 +197,6 @@
   correlations = lib.concatMap (datasource:
     map (correlation: {
       sourceUID = datasource.uid;
-      label = correlation.label or "";
       body = correlation // {type = correlation.type or correlation.config.type or "query";};
     }) (datasource.correlations or []))
   provisionedDatasources;
@@ -179,14 +210,11 @@
       folder
       // {
         permissions =
-          if folder.permissions == null
-          then null
-          else
-            map (entry: {
-              inherit (entry) role;
-              permission = levels.${entry.permission};
-            })
-            folder.permissions;
+          map (entry: {
+            inherit (entry) role;
+            permission = levels.${entry.permission};
+          })
+          folder.permissions;
       })
     orderedFolders;
     dashboards =
@@ -226,6 +254,7 @@ in {
           default = "Provisioned";
           description = "Title of the root folder.";
         };
+        permissions = folderPermissions;
       };
       interval = mkOption {
         type = top.idr-lib.types.timeSpan;
@@ -247,33 +276,7 @@ in {
             defaultText = lib.literalExpression "config.idr.grafana.provisioning.folder.uid";
             description = "Uid of the folder that holds this one, the root folder by default; at the top level when null.";
           };
-          allowEdits = mkOption {
-            type = types.bool;
-            default = false;
-            description = "Whether users may change the folder until its declaration changes; otherwise the UI shows it as read-only.";
-          };
-          permissions = mkOption {
-            type = types.nullOr (types.listOf (types.submodule {
-              options = {
-                role = mkOption {
-                  type = types.enum ["Viewer" "Editor"];
-                  description = "The organization's role that the permission is for.";
-                };
-                permission = mkOption {
-                  type = types.enum ["View" "Edit" "Admin"];
-                  description = "What the role may do in the folder.";
-                };
-              };
-            }));
-            default = null;
-            example = [
-              {
-                role = "Viewer";
-                permission = "View";
-              }
-            ];
-            description = "The folder's permissions by role, which replace all of its own, those of users and teams too; Grafana's when null. Admins keep theirs.";
-          };
+          permissions = folderPermissions;
         };
       });
       default = {};
@@ -360,6 +363,10 @@ in {
     {
       assertion = unplaced == [];
       message = "idr.grafana.folders of service ${unit}: ${lib.concatMapStringsSep ", " (folder: folder.uid) unplaced} have a parent that is unknown or contains them.";
+    }
+    {
+      assertion = ambiguous == [];
+      message = "idr.grafana of service ${unit}: the folders ${lib.concatMapStringsSep ", " (folder: folder.uid) ambiguous} give a role several permissions, of which Grafana keeps one.";
     }
     {
       assertion = misplacedDashboards == [];

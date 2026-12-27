@@ -12,6 +12,7 @@ def main [
   provision: path # The provisioner
   ...names: string # The credentials of Grafana and of the provisioner
   --bundle: path # What the provisioner applies
+  --external-cache # The remote cache is a server of its own
 ] {
   let work = $env.PWD
   let local = $work | path join credentials
@@ -56,6 +57,7 @@ def main [
     "cfg:unified_alerting.ha_peers="
     "cfg:unified_alerting.ha_redis_address="
     "cfg:live.ha_engine="
+    ...(if $external_cache { ["cfg:remote_cache.type=database"] } else { [] })
   ]
   let log = $work | path join grafana.log
   let job = job spawn {

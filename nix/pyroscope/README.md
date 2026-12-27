@@ -99,11 +99,14 @@ system.services.s3 = {config, ...}: {
 ```
 
 Start with fresh state on at least `metastore.raft.bootstrap_expect_peers`
-machines. The mesh records the voter names once in the shared value
-`pyroscope-voters`. Keep the count and the ports for gossip (TCP 7946),
-gRPC (TCP 9095) and Raft (TCP 9099) fixed across replicas. For an
-existing cluster, have all original voters online when first adopting
-shared membership and add new machines only after the list is recorded.
+machines. The first that many to start become the voters, once every
+replica registered in the mesh has started. The mesh records
+their names once in the shared value `pyroscope-voters`, and each replica
+keeps a copy with its data to restore a lost record from. Keep the count and
+the ports for gossip (TCP 7946), gRPC (TCP 9095) and Raft (TCP 9099) fixed
+across replicas. For an existing cluster, have all original voters online
+when first adopting shared membership and add new machines only after the
+list is recorded.
 
 To add ingestion, query and compaction capacity, start more VMs with
 the same configuration and fresh storage. They use the existing metastore.

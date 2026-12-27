@@ -1,5 +1,6 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
+    inherit (pkgs.pkgsLinux.stdenv.hostPlatform) system;
     tempoId = "7e3900000001";
     backendId = "7e3900000002";
     kafkaId = "4b61666b6101";
@@ -101,7 +102,19 @@ top: {lib, ...}: {
                 idr.mesh.peers.${s3Id} = {inherit psk;};
               };
             };
-            specialisation.rolling.configuration.system.services.traces.idr.tempo.settings.server.log_level = "warn";
+            specialisation.rolling.configuration.system.services.traces.idr.tempo.settings = {
+              server.log_level = "warn";
+              # A redaction reaches traces once the live-stores have dropped
+              # them, and blocks that are being compacted after a delay.
+              live_store = {
+                complete_block_timeout = "30s";
+                flush_op_timeout = "5s";
+              };
+              backend_scheduler = {
+                maintenance_interval = "5s";
+                provider.redaction.rescan_delay = "5s";
+              };
+            };
           })
           meshFixture.instances)
         {
@@ -115,7 +128,7 @@ top: {lib, ...}: {
                 clients = [tempoId backendId];
               };
             };
-            environment.systemPackages = [pkgs.apacheKafka pkgs.grpcurl];
+            environment.systemPackages = [pkgs.pkgsLinux.apacheKafka pkgs.pkgsLinux.grpcurl top.self.packages.${system}.idr-tempo];
           };
         }
       ];
@@ -186,8 +199,8 @@ top: {lib, ...}: {
               command = inside(f"{export} {host}:4317 opentelemetry.proto.collector.trace.v1.TraceService/Export")
               return f"printf %s {shlex.quote(json.dumps(request))} | {command}"
 
-          def found(number, host=tempo):
-              query = f"{curl} -H 'X-Scope-OrgID: replicas' http://{host}:3200/api/traces/{number:032x}"
+          def found(number, host=tempo, mode="all"):
+              query = f"{curl} -H 'X-Scope-OrgID: replicas' 'http://{host}:3200/api/traces/{number:032x}?mode={mode}'"
               return inside(query) + f" | grep -Fq '\"span-{number}\"'"
 
           def ready_addresses():
@@ -247,6 +260,7 @@ top: {lib, ...}: {
               for name in ("alpha", "gamma"):
                   alpha.wait_until_succeeds(found(2, endpoints[name]), timeout=30)
               alpha.wait_until_succeeds("test -n \"$(find -L /var/lib/s3/buckets/traces/replicas -name meta.json -print -quit)\"", timeout=60)
+              alpha.wait_until_succeeds(found(2, endpoints["gamma"], "blocks"), timeout=30)
 
           with subtest("traces stay readable and writable while the backend's machine is cut off"):
               if owner() == "alpha":
@@ -301,6 +315,31 @@ top: {lib, ...}: {
                   assert machine.succeed(invocation) != before[name]
                   machine.succeed("jq -e '.server.log_level == \"warn\"' /run/tempo-traces/config.json")
               alpha.succeed(found(1))
+
+          with subtest("a redaction that a backend restart ends early is noticed, and a second one removes the trace"):
+              redact = "idr-tempo traces redact --tenant replicas"
+              recent = alpha.fail(f"{redact} {number:x} 2>&1")
+              assert "among the recent traces of" in recent and "Nothing was submitted" in recent, recent
+              alpha.wait_until_fails(found(2, mode="ingesters"), timeout=60)
+              alpha.fail(f"{redact}:other 2")
+              for option in ("--no-block", ""):
+                  for machine in members.values():
+                      machine.succeed(f"systemctl stop {option} traces-backend-worker.service")
+              alpha.succeed(f"systemd-run --unit=redaction --setenv=PATH -- {redact} --timeout 10sec 2")
+              alpha.wait_until_succeeds("journalctl --unit=redaction | grep -F 'took the redaction'", timeout=15)
+              members[wait_owner(members)].succeed("systemctl restart traces-backend.service")
+              for machine in members.values():
+                  machine.succeed("systemctl start --no-block traces-backend-worker.service")
+              alpha.wait_until_succeeds("systemctl is-failed redaction.service", timeout=60)
+              alpha.succeed(f"journalctl --unit=redaction | grep -F '{2:032x}: still in the object storage'")
+              repeated = alpha.succeed(f"{redact} 2")
+              assert "took the redaction" in repeated, repeated
+              wait_ready(3)
+              alpha.fail(found(2))
+              alpha.succeed(found(1))
+              members[wait_owner(members)].succeed("systemctl stop traces-backend-block-builder.service")
+              waiting = alpha.fail(f"{redact} --timeout 5sec fff 2>&1")
+              assert "can still wait in Kafka" in waiting, waiting
         '';
     });
   };

@@ -27,6 +27,20 @@ top: {lib, ...}: {
         type = "grafana-testdata-datasource";
         access = "proxy";
       };
+      # A data source with correlations that have no label and differ in a field.
+      linked = fields:
+        datasource "linked"
+        // {
+          correlations =
+            map (field: {
+              targetUID = "linked";
+              config = {
+                inherit field;
+                target = {};
+              };
+            })
+            fields;
+        };
       contactPoint = name: extra: {
         inherit name;
         receivers = [
@@ -36,6 +50,20 @@ top: {lib, ...}: {
               settings.url = "http://127.0.0.1:9/hook";
             }
             // extra)
+        ];
+      };
+      muteTiming = days: {
+        name = "quiet";
+        time_intervals = [
+          ({
+              times = [
+                {
+                  start_time = "00:00";
+                  end_time = "01:00";
+                }
+              ];
+            }
+            // days)
         ];
       };
       replica = {
@@ -61,7 +89,11 @@ top: {lib, ...}: {
               inherit psk;
             };
             settings = {
-              server.root_url = "https://${domain}${path}/";
+              server = {
+                inherit domain;
+                enforce_domain = true;
+                root_url = "https://${domain}${path}/";
+              };
               database = {
                 type = "postgres";
                 host = "${postgresId}.mesh:${toString postgresPort}";
@@ -74,9 +106,27 @@ top: {lib, ...}: {
                 secret_key = config.idr.secrets.key;
               };
             };
-            dashboards.fleet.file = fleet "Fleet";
-            provision.datasources.datasources = [(datasource "original")];
+            provisioning.folder.permissions = [
+              {
+                role = "Viewer";
+                permission = "View";
+              }
+            ];
+            folders.ops.title = "Operations";
+            dashboards.fleet = {
+              file = fleet "Fleet";
+              folder = "ops";
+            };
+            plugins = [guestPkgs.grafanaPlugins.grafana-lokiexplore-app];
+            provision.plugins.apps = [
+              {
+                type = "grafana-lokiexplore-app";
+                secureJsonData.token = config.idr.secrets.hook;
+              }
+            ];
+            provision.datasources.datasources = [(datasource "original") (linked ["first" "second"])];
             provision.alerting = {
+              muteTimes = [(muteTiming {weekdays = ["saturday"];})];
               contactPoints = [
                 (contactPoint "primary" {})
                 (contactPoint "operators" {
@@ -95,15 +145,25 @@ top: {lib, ...}: {
             };
           };
         };
-        # A later declaration: another title, the contact point gone and a
-        # template added.
+        # A later declaration: another title, the contact point, a mute timing's
+        # days, a correlation and the settings of an app that Grafana always
+        # enables gone, and a folder and a template added.
         specialisation.updated.configuration.system.services.grafana.idr.grafana = {
           settings.log.level = "warn";
+          folders.extra.title = "Extra";
+          folders.ops.permissions = [
+            {
+              role = "Viewer";
+              permission = "Edit";
+            }
+          ];
           dashboards.fleet.file = lib.mkForce (fleet "Fleet v2");
-          provision.datasources.datasources = lib.mkForce [(datasource "replacement")];
+          provision.datasources.datasources = lib.mkForce [(datasource "replacement") (linked ["first"])];
+          provision.plugins = lib.mkForce {};
           provision.alerting = lib.mkForce {
             contactPoints = [(contactPoint "primary" {disableResolveMessage = true;})];
             policies = [{receiver = "primary";}];
+            muteTimes = [(muteTiming {})];
             templates = [
               {
                 orgId = 1;
@@ -216,6 +276,10 @@ top: {lib, ...}: {
           def folder(uid, title):
               return ["--header", "Content-Type: application/json", "--data", json.dumps({"uid": uid, "title": title})]
 
+          def grants(uid):
+              items = json.loads(local(alpha, f"/api/folders/{uid}/permissions", "--cookie", cookie))
+              return {(p.get("role"), p["userId"], p["teamId"], p["permissionName"]) for p in items if not p["inherited"]}
+
           def invocation(machine):
               return machine.succeed("systemctl show --property=InvocationID --value grafana.service").strip()
 
@@ -226,6 +290,7 @@ top: {lib, ...}: {
               dashboard = read("/api/dashboards/uid/fleet")
               points = read("/api/v1/provisioning/contact-points") or []
               policy = read("/api/v1/provisioning/policies") or {}
+              app = read("/api/plugins/grafana-lokiexplore-app/settings")
               return {
                   "sources": sorted(source["uid"] for source in read("/api/datasources") or []),
                   "receiver": policy.get("receiver"),
@@ -234,6 +299,9 @@ top: {lib, ...}: {
                   "contact points": sorted(point["name"] for point in points),
                   "muted resolutions": sorted(point["name"] for point in points if point.get("disableResolveMessage")),
                   "templates": sorted(template["name"] for template in read("/api/v1/provisioning/templates") or []),
+                  "quiet days": [timing["time_intervals"][0].get("weekdays") for timing in read("/api/v1/provisioning/mute-timings") or []],
+                  "correlations": sorted(link["config"]["field"] for link in (read("/api/datasources/correlations") or {}).get("correlations", [])),
+                  "app": app and (app["enabled"], list(app["secureJsonFields"])),
               }
 
           def provisioned(machine, cookie, expected):
@@ -247,11 +315,13 @@ top: {lib, ...}: {
 
           base = {
               "title": "Fleet", "contact points": ["operators", "primary"], "templates": [],
-              "sources": ["original"], "receiver": "primary", "routes": ["operators"], "muted resolutions": [],
+              "sources": ["linked", "original"], "receiver": "primary", "routes": ["operators"], "muted resolutions": [],
+              "quiet days": [["saturday"]], "correlations": ["first", "second"], "app": (True, ["token"]),
           }
           updated = {
               "title": "Fleet v2", "contact points": ["primary"], "templates": ["updated"],
-              "sources": ["replacement"], "receiver": "primary", "routes": [], "muted resolutions": ["primary"],
+              "sources": ["linked", "replacement"], "receiver": "primary", "routes": [], "muted resolutions": ["primary"],
+              "quiet days": [None], "correlations": ["first"], "app": (True, []),
           }
 
           with subtest("a deployment starts the first replica without its peers"):
@@ -290,6 +360,36 @@ top: {lib, ...}: {
               managed = json.loads(local(alpha, "/apis/dashboard.grafana.app/v1/namespaces/default/dashboards/fleet", "--cookie", cookie))["metadata"]["annotations"]
               assert managed["grafana.app/managedBy"] == "kubectl" and managed["grafana.app/managerId"] == "provisioned", managed
 
+          with subtest("the next pass restores the managed folders and leaves other grants alone"):
+              def post(path, body):
+                  return json.loads(local(alpha, path, "--cookie", cookie, "--json", json.dumps(body)))
+
+              viewer = post("/api/admin/users", {"name": "Viewer", "login": "viewer", "password": "viewer-pass", "OrgId": 1})["id"]
+              team = post("/api/teams", {"name": "Operators"})["teamId"]
+              assert grants("provisioned") == {("Viewer", 0, 0, "View")}
+              assert not grants("ops")
+              post("/api/folders/provisioned/permissions", {"items": []})
+              assert not grants("provisioned")
+              manual = {"items": [{"userId": viewer, "permission": 2}, {"teamId": team, "permission": 1}]}
+              for uid in ("ops", "shared"):
+                  post(f"/api/folders/{uid}/permissions", manual)
+                  assert grants(uid) == {(None, viewer, 0, "Edit"), (None, 0, team, "View")}
+
+              path = "/apis/folder.grafana.app/v1/namespaces/default/folders/ops"
+              edited = json.loads(local(alpha, path, "--cookie", cookie))
+              edited["spec"]["title"] = "Edited"
+              edited["metadata"]["annotations"]["grafana.app/managerAllowsEdits"] = "true"
+              changed = json.loads(local(alpha, path, "--cookie", cookie, "--request", "PUT", "--json", json.dumps(edited)))
+              assert changed["spec"]["title"] == "Edited" and changed["metadata"]["annotations"]["grafana.app/managerAllowsEdits"] == "true"
+              leader = next(machine for machine in members.values() if machine.execute(writer)[0] == 0)
+              leader.succeed("systemctl restart grafana-provision.service")
+              restored = json.loads(local(alpha, path, "--cookie", cookie))
+              assert restored["spec"]["title"] == "Operations" and "grafana.app/managerAllowsEdits" not in restored["metadata"]["annotations"]
+              assert grants("provisioned") == {("Viewer", 0, 0, "View")}
+              assert not grants("ops")
+              assert grants("shared") == {(None, viewer, 0, "Edit"), (None, 0, team, "View")}
+              assert resources(alpha, cookie) == base
+
           with subtest("switching all three replicas keeps reads and writes available"):
               before = {name: invocation(machine) for name, machine in members.items()}
               written = set()
@@ -327,6 +427,8 @@ top: {lib, ...}: {
                   uid = f"rollout-{name}"
                   assert json.loads(local(machine, f"/api/folders/{uid}", "--cookie", cookie))["uid"] == uid
               provisioned(beta, cookie, updated)
+              assert grants("ops") == {("Viewer", 0, 0, "Edit")}
+              post("/api/dashboards/db", {"dashboard": {"uid": "handmade", "title": "Hand made", "panels": []}, "folderUid": "extra"})
 
           with subtest("a rollback on one replica wins"):
               # The deployment of the older declaration to beta alone, which
@@ -334,6 +436,9 @@ top: {lib, ...}: {
               beta.succeed("/run/booted-system/bin/switch-to-configuration test", timeout=300)
               provisioned(alpha, cookie, base)
               assert provision_metric(beta, "current") == "1"
+              assert not grants("ops")
+              inherited = json.loads(local(beta, "/api/folders/ops", "--user", "viewer:viewer-pass"))
+              assert inherited["parentUid"] == "provisioned" and not inherited["canEdit"]
 
           with subtest("other replicas accept sign-ins while a stale replica stops and starts"):
               alpha.succeed("systemctl stop grafana.service", timeout=60)
@@ -347,8 +452,10 @@ top: {lib, ...}: {
               healthy_endpoints(3)
               assert provision_metric(alpha, "current") == "0"
               assert resources(gamma, cookie) == base
-              # What a user made stays.
+              # What a user made stays, and its folder where viewers see it.
               assert json.loads(local(gamma, "/api/folders/shared", "--cookie", cookie))["title"] == "Shared"
+              assert json.loads(local(gamma, "/api/folders/extra", "--user", "viewer:viewer-pass"))["parentUid"] == "provisioned"
+              local(gamma, "/api/dashboards/uid/handmade", "--user", "viewer:viewer-pass")
         '';
     });
   };

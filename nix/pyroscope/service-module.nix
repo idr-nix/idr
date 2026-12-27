@@ -28,6 +28,9 @@ top: {
   # paths lead. Setting some of them moves only part of it: Raft's snapshots
   # stay.
   state = "/var/lib/${instance}";
+  # The same directory on the host, also before the dynamic user's first start
+  # since a boot.
+  hostState = "/var/lib/private/${instance}";
   configFile = "/run/${instance}/config.json";
 
   inherit
@@ -137,6 +140,12 @@ top: {
   ];
   voters = "pyroscope-voters";
   proposesVoters = cfg.replicas.enable && discoversMetastore;
+  raftDir = let
+    dir = setting ["metastore" "raft" "dir"];
+  in
+    if dir == null
+    then "data/v2/metastore/raft"
+    else dir;
   launcher = lib.getExe (pkgs.writers.writeNuBin "idr-pyroscope-replica" {
     makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.coreutils pkgs.curl pkgs.getent systemdPackage])];
   } (builtins.readFile ../mesh/own-address.nu + builtins.readFile ../mesh/await-peer.nu + builtins.readFile ./replica.nu));
@@ -174,7 +183,7 @@ in {
     top.self.modules.service.preset
     top.self.modules.service.mesh
     top.self.modules.service.telemetry
-    ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
+    ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = hostState;};})
   ];
 
   options.idr.pyroscope = {
@@ -426,6 +435,10 @@ in {
             # The launcher reports its wait for peers, and the readiness
             # monitor the startup check.
             NotifyAccess = "all";
+            # The mesh reloads the unit when the recorded voters change. The
+            # running replicas thus restore a lost record at once, before new
+            # ones could form a cluster of their own.
+            ExecReload = lib.mkIf proposesVoters "+${lib.getExe' systemdPackage "systemctl"} start --no-block ${unit}-voters.service";
           }
           else {
             Type = "exec";
@@ -443,8 +456,13 @@ in {
         wantedBy = ["${unit}.service"];
         partOf = ["${unit}.service"];
         after = ["idr-mesh-netns@${unit}.service" "idr-mesh-prepare@${unit}.service"];
+        unitConfig = {
+          RequiresMountsFor = hostState;
+          # A start for a lost record must not fail for the starts before it.
+          StartLimitIntervalSec = 0;
+        };
         serviceConfig = {
-          ExecStart = "${launcher} propose ${mesh.sharedDirectory} ${mesh.id} ${voters} ${toString count} ${unit}";
+          ExecStart = "${launcher} propose ${config.systemd.lib.escapeSystemdExecArgs [hostState raftDir mesh.sharedDirectory mesh.id voters count unit]}";
           Restart = "on-failure";
           RestartSec = 5;
         };

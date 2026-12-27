@@ -107,8 +107,8 @@ Enable `idr.roles."grafana-<id>".enable` on `grafana-1`, `grafana-2` and
 `replicas.psk`.
 
 The `grafana-db` service declares `idr.postgresql.clients.grafana` with the
-Grafana mesh ID and a PSK. Its client module runs an HAProxy on
-`localhost:5432` in each Grafana workload. HAProxy connects to the primary
+Grafana mesh ID and a PSK. Its client module runs an Envoy on
+`localhost:5432` in each Grafana workload. Envoy connects to the primary
 over the encrypted mesh. To use another PostgreSQL-compatible or MySQL HA
 database, configure it in `settings.database`:
 
@@ -269,9 +269,10 @@ system.services.grafana = {config, ...}: {
   # ... the instance as above
   idr.secrets.hook-token = {sopsFile = ./grafana.enc.json; key = "hook_token";};
   idr.grafana = {
+    provisioning.folder.permissions = [{role = "Viewer"; permission = "View";}];
     folders.fleet = {
       title = "Fleet";
-      permissions = [{role = "Viewer"; permission = "View";}];
+      permissions = [{role = "Editor"; permission = "Edit";}];
     };
     dashboards.node = {
       file = ./dashboards/node.json;
@@ -308,17 +309,32 @@ system.services.grafana = {config, ...}: {
   fails the build.
 - Folders, dashboards and the folders of alert groups go below the root folder
   `provisioning.folder`, "Provisioned", unless their `folder` or `parent` is
-  null. `permissions` replace a folder's own permissions.
+  null.
+- Declare access for the whole tree in `provisioning.folder.permissions` and
+  additional grants on individual folders. Every managed folder loses all
+  undeclared direct grants, including Grafana's defaults and grants to users
+  and teams. Omitting `permissions` clears them all. Inherited access and
+  administrators' access remain.
 - `provision.alerting` and `provision.plugins` take Grafana's provisioning
   format. Use secret references for receiver settings that Grafana redacts,
   such as a webhook password, and for entries of an app's `secureJsonData`.
   Keep correlations, templates, rules and policies free of secrets.
-- What the declaration no longer has is removed. What was made by hand stays.
-  A folder that still holds such things is kept and is no longer managed.
-- The UI shows the provisioned resources as read-only, unless `allowEdits` is
-  set. An edit through the API is undone within `provisioning.interval`, 10
-  minutes. An edit that `allowEdits` allows lasts until the declaration
-  changes.
+- The provisioner removes resources dropped from the declaration. A folder
+  that still holds resources made by hand is kept where it is, with its
+  access, and is no longer managed. A plugin that Grafana always enables
+  stays enabled, without its secrets. The secrets of an app that is
+  uninstalled together with its declaration stay in Grafana's database
+  until the first pass after it is installed again.
+- A setting removed from a declared alert rule, contact point, mute timing,
+  plugin or correlation is withdrawn at the next pass.
+- The UI shows provisioned resources as read-only. The next pass undoes API
+  edits to folders and dashboards, including changes to folder permissions.
+  A setting added by hand to an alerting resource stays until that
+  resource's declaration changes. An app's secret entered by hand is
+  cleared when the provisioner next writes the app's settings. The
+  interval between passes
+  is `provisioning.interval`, 10 minutes by default. A dashboard with
+  `allowEdits` set keeps edits until its declaration changes.
 - The build of the machine has Grafana take every resource as the unit
   would. The build fails when Grafana refuses one.
 
@@ -341,8 +357,9 @@ system.services.grafana.idr.grafana = {
 ```
 
 The build of Grafana's machine evaluates every machine that runs the
-collector. A dashboard whose required input no data source of this Grafana
-receives fails evaluation. Read that tenant, or leave the dashboard out with
+collector. A dashboard none of whose inputs a data source of this Grafana
+receives is left out. One that gets only some of its required inputs fails
+evaluation. Read that tenant, or leave the dashboard out with
 `exclude = ["<source>/<name>"]`. Add dashboards of the role's own beside them
 with `lib.mkMerge`.
 

@@ -24,7 +24,7 @@ import System.Process (readProcessWithExitCode)
 
 usage :: IO a
 usage = do
-  hPutStrLn stderr "usage: idr-grafana-provision start <runtime directory> | render <spec> <out> | check <spec> | apply --bundle <file> --url <url> --key <file> --credentials <directory> [--lease <file>] [--metrics <file>] [--datasources <file> <file>] [--interval <seconds>] [--once] (--generation <n> | -- <the declaration's check command>...)"
+  hPutStrLn stderr "usage: idr-grafana-provision start <runtime directory> | render <spec> <out> | check <spec> | apply --bundle <file> --url <url> [--host <name>] --key <file> --credentials <directory> [--lease <file>] [--metrics <file>] [--datasources <file> <file>] [--interval <seconds>] [--once] (--generation <n> | -- <the declaration's check command>...)"
   exitFailure
 
 main :: IO ()
@@ -70,6 +70,7 @@ apply arguments = do
     Settings
       { bundlePath = bundle',
         url = url',
+        host = optional "host",
         keyPath = key',
         credentials = credentials',
         leasePath = optional "lease",

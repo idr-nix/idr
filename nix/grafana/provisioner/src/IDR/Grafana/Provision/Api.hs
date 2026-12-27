@@ -23,18 +23,21 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Base64.URL qualified as Base64
 import Data.ByteString.Lazy qualified as LBS
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding qualified as Text
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import IDR.Common.File (Durability (..), privateFile, write)
 import Network.HTTP.Client qualified as Http
-import Network.HTTP.Types (Method, Status (..), hContentType)
+import Network.HTTP.Types (HeaderName, Method, Status (..), hContentType, hHost)
 import System.FilePath ((</>))
 
 data Api = Api
   { manager :: Http.Manager,
     base :: String,
+    -- The host that Grafana answers, unless it answers any.
+    host :: Maybe ByteString,
     secret :: Ed25519.SecretKey,
     beforeWrite :: IO ()
   }
@@ -70,14 +73,14 @@ keygen directory = do
   publicFile <- privateFile (directory </> "jwks.json")
   write Atomic (Just 0o600) publicFile (LBS.toStrict (Aeson.encode jwks))
 
-connect :: String -> FilePath -> IO Api
-connect url keyPath = do
+connect :: String -> Maybe String -> FilePath -> IO Api
+connect url host' keyPath = do
   bytes <- BS.readFile keyPath
   key <- case Ed25519.secretKey bytes of
     CryptoPassed key -> pure key
     CryptoFailed problem -> fail ("The provisioner's key " <> keyPath <> " is no Ed25519 key: " <> show problem)
   manager' <- Http.newManager Http.defaultManagerSettings {Http.managerResponseTimeout = Http.responseTimeoutMicro 60000000}
-  pure Api {manager = manager', base = url, secret = key, beforeWrite = pure ()}
+  pure Api {manager = manager', base = url, host = Text.encodeUtf8 . Text.pack <$> host', secret = key, beforeWrite = pure ()}
 
 token :: Api -> IO ByteString
 token api = do
@@ -98,6 +101,9 @@ token api = do
       signature = Ed25519.sign (secret api) (Ed25519.toPublic (secret api)) signed
   pure (signed <> "." <> Base64.encodeUnpadded (convert signature))
 
+tokenHeader :: HeaderName
+tokenHeader = "X-Idr-Provisioner"
+
 -- | A request, with its status and body.
 call :: Api -> Method -> Text -> Maybe Value -> IO (Int, LBS.ByteString)
 call api method path body = do
@@ -107,8 +113,11 @@ call api method path body = do
         initial
           { Http.method = method,
             Http.requestHeaders =
-              [("X-Idr-Provisioner", bearer), ("Accept", "application/json")]
+              [(tokenHeader, bearer), ("Accept", "application/json")]
+                ++ maybe [] (\name -> [(hHost, name)]) (host api)
                 ++ maybe [] (const [(hContentType, "application/json")]) body,
+            -- The log shows the request of a connection that fails.
+            Http.redactHeaders = Set.insert tokenHeader (Http.redactHeaders initial),
             Http.requestBody = maybe mempty (Http.RequestBodyLBS . Aeson.encode) body
           }
   unless (method == "GET") (beforeWrite api)

@@ -343,6 +343,10 @@ in {
           };
           limits = {
             out_of_order_time_window = mkDefault "${toString outOfOrderWindow}s";
+            # Upstream's 13h, unless samples can arrive older than 10h: only
+            # the ingesters have them until their block can be queried in the
+            # store, up to 3h later.
+            query_ingesters_within = lib.mkIf (outOfOrderWindow > 10 * 60 * 60) (mkDefault "${toString (outOfOrderWindow + 3 * 60 * 60)}s");
             # One tenant holds what every machine sends. Upstream's limit of
             # 150000 series would refuse new series with a status that the
             # collector does not retry, and its rate of 10000 samples a second

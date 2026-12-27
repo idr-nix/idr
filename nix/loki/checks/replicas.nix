@@ -1,5 +1,6 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
+    inherit (pkgs.pkgsLinux.stdenv.hostPlatform) system;
     lokiId = "10c100000001";
     s3Id = "b2b2b2b2b2b2";
     port = 3100;
@@ -15,6 +16,7 @@ top: {lib, ...}: {
       defaults.imports = [top.self.modules.nixos.telemetry];
       nodes = lib.mkMerge [
         (lib.genAttrs ["alpha" "beta" "gamma"] (_: {
+          environment.systemPackages = [top.self.packages.${system}.idr-loki];
           system.services.loki = {config, ...}: let
             s3 = {
               endpoint = "${s3Id}.mesh:7070";
@@ -41,6 +43,9 @@ top: {lib, ...}: {
                 };
               };
             };
+            configData."runtime.json".text = builtins.toJSON {
+              overrides.replicas.deletion_mode = "filter-and-delete";
+            };
             idr.loki = {
               inherit port;
               replicas = {
@@ -48,6 +53,16 @@ top: {lib, ...}: {
                 inherit psk;
               };
               settings = {
+                ingester.lifecycler = {
+                  heartbeat_period = "3s";
+                  ring.heartbeat_timeout = "15s";
+                };
+                runtime_config.file = config.configData."runtime.json".path;
+                # Loki carries out a request a minute after this period.
+                compactor = {
+                  compaction_interval = "10s";
+                  delete_request_cancel_period = "20s";
+                };
                 schema_config.configs = [
                   {
                     from = "2020-01-01";
@@ -121,16 +136,15 @@ top: {lib, ...}: {
               payload = json.dumps({"streams": [{"stream": {"job": "replicas"}, "values": [[str(time.time_ns()), line]]}]})
               alpha.succeed(api("/loki/api/v1/push", "-H 'Content-Type: application/json' --data-binary " + shlex.quote(payload), host))
 
+          def found(line, host=hostname):
+              expression = '{job="replicas"} |= ' + json.dumps(line)
+              response = alpha.succeed(api("/loki/api/v1/query_range", "--get --data-urlencode " + shlex.quote("query=" + expression), host))
+              return any(value[1] == line for stream in json.loads(response)["data"]["result"] for value in stream["values"])
+
           # A line carries the time of the test's host, which a VM's clock may
           # not have reached yet.
           def query(line, host=hostname):
-              expression = '{job="replicas"} |= ' + json.dumps(line)
-
-              def found(_):
-                  response = alpha.succeed(api("/loki/api/v1/query_range", "--get --data-urlencode " + shlex.quote("query=" + expression), host))
-                  return any(value[1] == line for stream in json.loads(response)["data"]["result"] for value in stream["values"])
-
-              retry(found, timeout=timedelta(seconds=15))
+              retry(lambda _: found(line, host), timeout=timedelta(seconds=15))
 
           with subtest("three replicas form their rings, each with its local querier, on a cold boot"):
               for machine in members.values():
@@ -148,6 +162,7 @@ top: {lib, ...}: {
 
           with subtest("replicas share log data, the TSDB index and ruler groups"):
               push("written through alpha", endpoints["alpha"])
+              push("leaked token", endpoints["alpha"])
               query("written through alpha", endpoints["beta"])
               for machine in members.values():
                   machine.wait_until_succeeds(metric('loki_ingester_streams_created_total{tenant="replicas"} 1'), timeout=20)
@@ -192,16 +207,53 @@ top: {lib, ...}: {
                   machine.succeed("jq -e '.server.log_level == \"warn\"' /run/loki-loki/config.json")
               query("written with alpha stopped")
 
-          with subtest("a replica starts while its peers are cut off"):
+          with subtest("a deletion request goes to every replica, and so does its cancellation"):
+              instance = json.loads(gamma.succeed(inside("cat /run/idr-mesh/host/instance.json", "loki")))["state"]
+              end = int(alpha.succeed("date +%s"))
+
+              def deletion(command, selector, tenant="replicas"):
+                  selector = shlex.quote('{job="replicas"} |= ' + json.dumps(selector))
+                  return f"idr-loki loki {command} {selector} --tenant {tenant} --start {end - 3600} --end {end} 2>&1"
+
+              refused = alpha.fail(deletion("delete", "written", tenant="other"))
+              assert "deletion API is off" in refused, refused
+              alpha.fail(deletion("delete", "written", tenant="replicas:other"))
+              accepted = alpha.succeed(deletion("delete", "written"))
+              assert accepted.count("accepted") == 3, accepted
+              cancelled = beta.succeed(deletion("cancel-deletion", "written"))
+              assert cancelled.count("cancelled") == 3, cancelled
+              left = alpha.succeed("idr-loki loki deletions --tenant replicas")
+              assert "has no deletion requests" in left, left
+
+          with subtest("replicas forget an unreachable ingester and keep serving logs"):
+              alpha.wait_until_succeeds(ingesters(3), timeout=30)
+              gamma.block()
+              ring = api("/ring", "-H 'Accept: application/json'", endpoints["alpha"])
+              alpha.wait_until_succeeds(ring + " | jq -e '.shards | length == 2'", timeout=40)
+              push("written without gamma", endpoints["alpha"])
+              query("written without gamma", endpoints["beta"])
+              partial = alpha.fail(deletion("delete", "leaked"))
+              assert partial.count("accepted") == 2 and f"{instance}: unreachable" in partial, partial
+
+          with subtest("a replica starts in isolation and the forgotten ingester rejoins"):
               previous = alpha.succeed(invocation).strip()
-              for machine in (beta, gamma):
-                  machine.block()
+              beta.block()
               alpha.succeed("systemctl kill --signal=KILL loki.service")
               alpha.wait_until_succeeds(f"test $({invocation}) != {previous} && systemctl is-active loki.service", timeout=90)
               for machine in (beta, gamma):
                   machine.unblock()
               alpha.wait_until_succeeds(ingesters(3), timeout=60)
+              gamma.wait_until_succeeds(ingesters(3), timeout=60)
+              query("written without gamma", endpoints["gamma"])
               query("written with alpha stopped", endpoints["alpha"])
+
+          with subtest("the request sent again completes, and a replica deletes the lines"):
+              completed = alpha.succeed(deletion("delete", "leaked"))
+              assert completed.count("has it") == 2 and completed.count("accepted") == 1, completed
+              alpha.wait_until_succeeds("idr-loki loki deletions --tenant replicas | grep -F processed", timeout=90)
+              deleted = inside(f"{client} http://127.0.0.1:3101/metrics", "loki") + """ | grep -E '^loki_compactor_deleted_lines[{]user="replicas"[}] [1-9]'"""
+              assert any(machine.execute(deleted)[0] == 0 for machine in members.values())
+              assert not found("leaked token", endpoints["alpha"])
         '';
     });
   };

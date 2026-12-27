@@ -81,6 +81,7 @@ top: {
   # Whether the service's own telemetry has an OTLP endpoint, which listens
   # in Tempo's namespace.
   pushes = lib.any (declaration: declaration.format == "otlp") (lib.concatMap (kind: lib.attrValues config.idr.telemetry.${kind}) ["logs" "metrics" "traces"]);
+  grpcPort = lib.defaultTo 9095 (at ["server" "grpc_listen_port"] cfg.settings);
   # Ports of the listeners in Tempo's namespace; the internal server's gRPC
   # listener takes a random one.
   listeners =
@@ -88,12 +89,7 @@ top: {
       "idr.tempo.port" = cfg.port;
       "idr.tempo.otlpPort" = cfg.otlpPort;
       "the internal server" = telemetryPort;
-      "server.grpc_listen_port" = let
-        port = at ["server" "grpc_listen_port"] cfg.settings;
-      in
-        if port == null
-        then 9095
-        else port;
+      "server.grpc_listen_port" = grpcPort;
     }
     // lib.optionalAttrs pushes {
       "idr.telemetry.otlp.grpcPort" = config.idr.telemetry.otlp.grpcPort;
@@ -285,6 +281,24 @@ in {
         # has acknowledged them.
         overrides.defaults.ingestion.max_traces_per_user = mkDefault 0;
       };
+
+      # What the command idr-tempo reads.
+      configData."admin.json".text = builtins.toJSON ({
+          version = 1;
+          api = "http://127.0.0.1:${toString cfg.port}${lib.defaultTo "" (at ["http_api_prefix"] cfg.settings)}/api/traces";
+          otlp = "127.0.0.1:${toString cfg.otlpPort}";
+        }
+        # Tempo then takes each request for this tenant, whichever it names.
+        // lib.optionalAttrs (!lib.any (option: at [option] cfg.settings == true) ["multitenancy_enabled" "auth_enabled"]) {tenant = "single-tenant";}
+        // (
+          if cfg.replicas.enable
+          then {
+            scheduler = "${cfg.replicas.backendId}.mesh:${toString grpcPort}";
+            meshId = mesh.id;
+            inherit grpcPort;
+          }
+          else lib.optionalAttrs (lib.elem (at ["target"] cfg.settings) [null "all"]) {scheduler = "127.0.0.1:${toString grpcPort}";}
+        ));
     }
     (lib.mkIf (!cfg.replicas.enable) {
       idr.secrets-used = single.secrets;

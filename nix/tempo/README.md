@@ -296,6 +296,47 @@ Tempo reads the secret, without trailing newlines, when it starts.
 Import `tempo.idr.envoy.gateways.outbound.module` on the
 [Envoy egress](../envoy/README.md#gateways). Give the gateway a
 [route](../network/README.md#route-traffic) to the store on TCP port 443.
+With replicas, the backend reads and writes the store too: declare the
+gateway in `services.backend` as well, and import that module on the egress.
+
+### Remove traces
+
+Tempo reports a redaction as done once it is planned, and forgets it without
+an error when the backend restarts before the end. Use `idr-tempo`, which
+submits the redaction, waits and checks that the traces are gone. Install it
+on a machine of the service:
+
+```nix
+# nix/role/traces/nixos-module.nix
+environment.systemPackages = [top.inputs.idr.packages.${pkgs.stdenv.hostPlatform.system}.idr-tempo];
+```
+
+```console
+# idr-tempo tempo redact --tenant shop 5b8efff798038103d269b633813fc60c
+```
+
+Here `tempo` is the service's name. Give up to 1000 trace IDs, as arguments
+or on standard input. Without tenants (`multitenancy_enabled = false`), give
+`--tenant single-tenant`. With the default `storage.trace.blocklist_poll`
+the command takes 10 to 15 minutes, or 6 to 10 where the store has none of
+the traces, and `--timeout` (`30min` by default) ends its wait. It fails,
+and prints the command to run again, in four cases:
+
+- A trace is still among a replica's recent traces. A redaction does not
+  reach it there: run the command again about 25 minutes after the trace's
+  last span.
+- A trace is still in the object store, as after a restart of the backend,
+  or when spans of it arrived meanwhile.
+- Queries do not find every span that Tempo took before the command, as
+  when the block-builder is behind or a restarted querier could not read
+  the object store. To see this, the command writes a trace of its own,
+  named `idr-tempo redact`, to the tenant, where it stays for the retention.
+- A replica could not be asked, or its live-store has not read the command's
+  own trace from Kafka: it can still return older spans once it reads them.
+
+Running it again is safe. An ID that the store never had is printed as
+`not in the object storage` at the end and counts as removed, so check that
+line for a wrong tenant or ID.
 
 ### Deployments
 

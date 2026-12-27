@@ -81,8 +81,10 @@ top: {
   ];
   secrets = lib.unique (secretsIn cfg.settings ++ datasourceSecrets);
   # Replicas can name their units and secrets differently. Refer to each
-  # secret by its position in the list whose contents the mesh compares.
-  provisionSecrets = lib.unique (datasourceSecrets ++ apiSecrets);
+  # secret by its position in the list whose contents the mesh compares. With
+  # another secret_key, Grafana cannot read the data sources' secrets that it
+  # holds, and takes them again only from a newer declaration.
+  provisionSecrets = lib.unique (datasourceSecrets ++ apiSecrets ++ secretsIn (setting "security" "secret_key"));
   provisionCredential = secret: "provision-${toString (lib.lists.findFirstIndex (other: other.path == secret.path) null provisionSecrets)}";
 
   # grafana.ini. A value is a scalar or a secret, in a section or before the
@@ -367,10 +369,7 @@ top: {
   declaration = config.idr.mesh.declarations.provisioning;
   loadedDeclaration = "${runtime}/provision/loaded.json";
   # Check the credentials the process has, even as the host rotates them.
-  provisionCheck =
-    if provisionSecrets == []
-    then declaration.check
-    else lib.init declaration.check ++ [loadedDeclaration];
+  provisionCheck = lib.init declaration.check ++ [loadedDeclaration];
 
   # The ingress serves Grafana at server.root_url, and passes its path on
   # unchanged.
@@ -496,7 +495,7 @@ top: {
   # Grafana has no command that checks its configuration: the build starts
   # it, as the unit does, with stand-ins for the credentials.
   verify = pkgs.writers.writeNu "grafana-verify" (builtins.readFile ./verify.nu);
-  verifyArguments = "${grafana} ${home} ${iniFile} ${datasourcesFile} ${credentials} ${provision} ${lib.escapeShellArgs (map credentialOf secrets ++ map provisionCredential apiSecrets)}";
+  verifyArguments = "${lib.optionalString (lib.elem (setting "remote_cache" "type") ["redis" "memcached"]) "--external-cache "}${grafana} ${home} ${iniFile} ${datasourcesFile} ${credentials} ${provision} ${lib.escapeShellArgs (map credentialOf secrets ++ map provisionCredential apiSecrets)}";
   verified = pkgs.runCommand "grafana-${instance}.ini" {} ''
     HOME=$PWD ${verify} ${verifyArguments}
     cp ${iniFile} $out
@@ -614,9 +613,11 @@ in {
         the alerting files do.
       '';
       plugins = provisionFile "app plugins' settings" ''
-        Their `apps` go through Grafana's API, and a plugin that the file
-        no longer lists is disabled. Values are literal; a secret reference
-        can take the place of a value in `secureJsonData`.
+        Their `apps` go through Grafana's API. A plugin that the file no
+        longer lists is disabled, unless Grafana always enables it, and its
+        secrets are cleared, for one that is not installed once it is
+        installed again. Values are literal; a secret reference can take
+        the place of a value in `secureJsonData`.
       '';
       alerting = provisionFile "alerting resources" ''
         Their contact points, notification policies, templates, mute
@@ -843,10 +844,10 @@ in {
       bindsTo = ["${unit}.service"];
       partOf = ["${unit}.service"];
       serviceConfig = {
-        ExecStartPre = lib.optional (provisionSecrets != []) (lib.escapeShellArgs (
+        ExecStartPre = lib.escapeShellArgs (
           [(lib.head declaration.check) "seal" loadedDeclaration declarationFile]
           ++ map (secret: "%d/${provisionCredential secret}") provisionSecrets
-        ));
+        );
         # Ready after its first pass, which a deployment waits for.
         Type = "notify";
         ExecStart = lib.escapeShellArgs ([
@@ -869,8 +870,11 @@ in {
             "${runtime}/provisioning/datasources/idr.yaml"
             "--interval"
             (toString (top.idr-lib.seconds cfg.provisioning.interval))
-            "--"
           ]
+          # Grafana redirects requests for any other host. Its domain is
+          # localhost by default.
+          ++ lib.optionals (enabled (setting "server" "enforce_domain")) ["--host" (lib.defaultTo "localhost" (setting "server" "domain"))]
+          ++ ["--"]
           ++ provisionCheck);
         Restart = "on-failure";
         RestartSec = "30s";

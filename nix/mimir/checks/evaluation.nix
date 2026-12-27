@@ -103,6 +103,7 @@ top: {lib, ...}: {
         };
       }
     ];
+    buffered = withCollectors (machine "edge" [(collector "24h")]) [];
     refused = withCollectors edge [
       {
         system.services.metrics.idr.mimir = {
@@ -348,6 +349,9 @@ top: {lib, ...}: {
     assert (service fleet).idr.mimir.collectors.${collectors}.ports == [8080];
     assert lib.sort lib.lessThan (service fleet).idr.mimir.collectors.${collectors}.buffers == [3600 21600];
     assert (service fleet).idr.mimir.settings.limits.out_of_order_time_window == "23400s";
+    # Upstream's default of 13h covers it, but not a buffer of over 10h.
+    assert !((service fleet).idr.mimir.settings.limits ? query_ingesters_within);
+    assert failed buffered == [];
     assert (service fleet).idr.mimir.settings.limits.max_global_series_per_user == 2000000;
     # Each machine's module lists the port; the mesh's firewall takes it once.
     assert lib.unique (service fleet).idr.mesh.peers.${collectors}.activeInbound
@@ -430,6 +434,7 @@ top: {lib, ...}: {
         # Mimir's own check of the configurations, with placeholders.
         test -e ${checked plain}
         test -e ${checked fleet}
+        test -e ${checked buffered}
         test -e ${checked replicated}
         test -e ${checked remoteRules}
         test -x ${lib.head replica.process.argv}
@@ -437,6 +442,10 @@ top: {lib, ...}: {
         ${jq} --exit-status '.memberlist.advertise_port == 7948
           and .frontend.scheduler_address == "[::1]:9195"
           and .frontend_worker.scheduler_address == "[::1]:9195"' "$2" > /dev/null
+
+        set -- ${render buffered}
+        ${jq} --exit-status '.limits.out_of_order_time_window == "88200s"
+          and .limits.query_ingesters_within == "99000s"' "$2" > /dev/null
 
         # The start step writes the secret from the unit's credential, without
         # its trailing newline; the store holds a reference to it only.
