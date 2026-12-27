@@ -529,6 +529,7 @@ top: {lib, ...}: {
               idr.network.dns.nameservers = [hosts.alpha.address];
               system.services.gateway = {
                 imports = [(gateway nodes)];
+                idr.dataDirs = lib.optionalAttrs main {default.path = "/var/lib/sip-registrations";};
                 idr.telemetry.alerts.idr-sip.tests = alertTests;
               };
               # Other media ports, clear of the mesh's, which a new rtpengine
@@ -1103,6 +1104,23 @@ top: {lib, ...}: {
                 # The REGISTER with Expires 0, and again with credentials.
                 alpha.succeed("test \"$(grep -c 'Expires: 0' /tmp/registrar.log)\" -ge 2")
                 alpha.succeed("systemctl is-active registrar")
+
+            with subtest("a gateway that lost its state directory reaches the phone by the registration in its data directory"):
+                # The stopped gateway left nothing outside the data directory.
+                beta.succeed("systemctl stop /var/lib/private/idr-sip-gateway")
+                beta.succeed("rmdir /var/lib/private/idr-sip-gateway")
+                accepted = "journalctl -u phone | grep -c '200 OK ()'"
+                before = int(alpha.succeed(accepted).strip())
+                beta.succeed("systemctl start gateway.service")
+                # alpha's instance, which could share the registration, is stopped.
+                beta.wait_until_succeeds(rpc + "ul.dump | grep -q 'AoR: phone@'", timeout=120)
+                alpha.wait_until_succeeds(
+                    f"nsenter --net=/run/idr-mesh-netns/voice/namespace ${sipp} -sf ${appUac} [{holder}]:5060 -s phone -key domain sip.example.test"
+                    + f" -i {voice} -p 5090 -m 1 -d 2000 -pause_msg_ign -timeout 30 -timeout_error -nostdin",
+                    timeout=90,
+                )
+                # The phone has not registered again.
+                assert int(alpha.succeed(accepted).strip()) == before
           '';
       });
   in {

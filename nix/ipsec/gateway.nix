@@ -169,7 +169,7 @@ in {
       connection = swanctlSettings ''
         Additional strongSwan connection settings, using `swanctl.conf` field names
         and lists for fields that take multiple values. They may override IDR's
-        `mobike = no` and `keyingtries = 0`. IDR owns the IKE version, endpoint
+        `mobike = no`. IDR owns the IKE version, endpoint
         addresses, local port, authentication, child and XFRM interface IDs.
         `ikeProposals`, `ikeRekeyTime`, `dpdDelay` and `forceEncapsulation` set
         their fields.

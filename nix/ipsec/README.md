@@ -71,23 +71,44 @@ between its addresses and the customer's networks, such as ICMP.
 Allow UDP 500 and 4500 between the IKE endpoints, plus IP protocol 50 for
 native ESP. Set `forceEncapsulation = true` if the peer requires ESP over
 UDP. Coordinate changes of `authentication.psk` with the customer. If IDR
-generates it, set `rotate = null`. The IPsec gateway initiates by default. Set `initiate = false` for a responder.
+generates it, set `rotate = null`. The IPsec gateway initiates by default
+and retries if the customer rejects the connection. Set `initiate = false`
+for a responder.
 
 For certificate authentication, replace `authentication.psk` with
 `authentication.certificate` (leaf-first PEM chain), `authentication.privateKey`
 (matching unencrypted PEM key) and `authentication.ca` (trusted customer CA).
-Each IKE credential accepts a runtime secret reference or source. After
-rotation, new IKE authentications use the replacement. For immediate
-reauthentication, end the IKE association once both sides have the new credentials.
+Write a certificate subject in `localId` or `remoteId` with strongSwan's
+attribute names, as `pki --print --in <certificate>` prints it: `G` and `T`
+where OpenSSL prints `GN` and `title`.
+Each IKE credential accepts a runtime secret reference or source. Reloading
+credentials keeps the tunnel up. A fresh connection uses the replacement.
+Scheduled reauthentication can reuse the existing association's settings.
+For an immediate switch, end the IKE association after both sides have the
+new credentials. Traffic pauses while the tunnel reconnects.
+
+To change authorities, first let both sides trust the old and new authorities
+(`authentication.ca` takes a PEM bundle). Once both are ready, replace the
+certificates and keys. Remove the old authority once a fresh connection
+using the new certificates carries traffic.
 
 Set `ikeProposals`, `espProposals`, `ikeRekeyTime` and `childRekeyTime`
 to match the peer. Empty proposal lists use strongSwan's defaults.
 `swanctl.connection` and `swanctl.child` take the other settings of the
 connection and its child by their
 [swanctl.conf](https://docs.strongswan.org/docs/latest/swanctl/swanctlConf.html)
-names, such as `reauth_time` in the example above.
+names, such as `reauth_time` in the example above. With
+`swanctl.child.inactivity`, the gateway opens the tunnel only together with
+a new IKE association. A child that the timeout closed or the customer
+refused stays closed until the customer opens it or the association ends:
+traffic from the workloads does not open it.
 Sites on one machine share a strongSwan daemon and have separate XFRM
-interfaces. Give each PSK site its own remote IKE identity.
+interfaces. Give each PSK site its own remote IKE identity. Certificate
+sites with the same endpoints, identities and credentials share one IKE
+association: restarting one can pause the others for about ten seconds, and
+`inactivity` works only for the site that opened the association. Put the
+customer's subnets in one site, or give each site its own local IKE
+identity.
 
 ### Attach a workload
 
@@ -130,7 +151,9 @@ Choose how the customer reaches the active IPsec gateway.
   must move delivery even if the previous machine still holds the address.
   If a systemd service moves the address, add its name without `.service`
   to `idr.mesh.singleton.units`. Order it before
-  `idr-ipsec-vpn-<service>.service` and withdraw the address on stop.
+  `idr-ipsec-vpn-<service>.service` and withdraw the address on stop. The
+  uplink is in the `physical` namespace, so give the service
+  `serviceConfig.NetworkNamespacePath = "/run/netns/physical"`.
   [Floating IP power-loss and handoff test](checks/failover.nix)
 
 Traffic pauses while the new owner takes over and negotiates fresh security

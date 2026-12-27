@@ -289,10 +289,13 @@ See [published ports](../network/README.md#publish-ports).
 An internet relay sends to each call's peer, which may be at any address
 and port. The gateway can therefore send UDP to ports 1024–65535 anywhere,
 and TCP when TCP relays are enabled. This outbound permission opens no
-inbound ports. Coturn still limits destinations with `denied-peer-ip`,
-which by default covers private and other special-purpose ranges. A mesh
-gateway with public listeners gets the same outbound UDP access to reach
-clients after an idle flow expires. With mesh relays and mesh-only
+inbound ports. Coturn blocks private and other special-purpose ranges by
+default. A plain assignment to `idr.coturn.settings.denied-peer-ip` replaces
+all these ranges. To block an additional address while keeping them, set
+`idr.coturn.settings.denied-peer-ip = lib.mkDefault [address]`.
+
+A mesh gateway with public listeners gets the same outbound UDP access to
+reach clients after an idle flow expires. With mesh relays and mesh-only
 listeners, the gateway needs no internet access.
 
 ### Coturn settings
@@ -343,6 +346,8 @@ security.acme.certs."turn.example.com".group = "turn-tls";
 
 The gateway exports coturn's metrics from every generation through its
 metrics file. You can set `prometheus-username-labels` to include usernames.
+Set it only for long-term users: coturn keeps a series for every username,
+and each REST credential has a new one.
 
 ### User database
 
@@ -357,13 +362,21 @@ origins to realms. For third-party tokens, set `oauthKeys` and enable both
 
 For a separately managed database, leave `database = null` and set the
 connection in `settings`. For PostgreSQL, give the password in
-`userdbPassword`, which the gateway adds to the connection string:
+`userdbPassword`, which the gateway adds to the connection string. The
+gateway reaches the database only as a [mesh peer](../mesh/README.md):
+declare the database's service, here with the mesh ID `postgresId`, under
+the host name of the connection string, and let that service accept the
+gateway on its port.
 
 ```nix
 # In system.services.turn in nix/role/turn/nixos-module.nix
 idr.coturn = {
   settings.psql-userdb = "host=postgres.internal.example.com dbname=coturn user=coturn sslmode=verify-full sslrootcert=system";
   userdbPassword = {sopsFile = ./turn.enc.json; key = "postgres";};
+};
+idr.mesh.peers.${postgresId} = {
+  psk = {sopsFile = ./turn.enc.json; key = "postgres-psk";};
+  names = ["postgres.internal.example.com"];
 };
 ```
 

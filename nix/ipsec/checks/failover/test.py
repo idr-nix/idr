@@ -30,8 +30,22 @@ def standby(machine):
     machine.fail("systemctl is-active idr-ipsec-vpn-gateway.service")
 
 
-def gate_permit(table):
-    return f"nft get element inet {table} permit '{{ ipv4 }}'"
+def nft(machine, *commands):
+    # The replicas' uplinks and the outer fence are in this namespace.
+    machine.succeed(*[f"ip netns exec physical nft '{command}'" for command in commands])
+
+
+def gate_permit(namespace, table):
+    return f"ip netns exec {namespace} nft get element inet {table} permit '{{ ipv4 }}'"
+
+
+outer_permit = gate_permit("physical", host_gate)
+mesh_permit = gate_permit("idr-mesh-gateway", "idr_singleton")
+
+
+def has_vip(machine):
+    # A machine that has just booted may still be moving its uplink.
+    return f"{vip}/32" in machine.wait_until_succeeds("ip -n physical -4 address show dev eth1", timeout=30)
 
 
 def probe_ike():
@@ -44,7 +58,7 @@ def probe_ike():
 
 
 def probe_count():
-    data = json.loads(beta.succeed("nft -j list counter inet test_ike probe"))
+    data = json.loads(beta.succeed("ip netns exec physical nft -j list counter inet test_ike probe"))
     return next(obj["counter"]["packets"] for obj in data["nftables"] if "counter" in obj)
 
 
@@ -67,8 +81,8 @@ with subtest("the original gateway establishes the tunnel and the other machine 
     standby(west)
     west.wait_for_unit("idr-mesh-agent.service")
     if floating:
-        beta.succeed(f"ip -4 address show eth1 | grep -F '{vip}/32'")
-        west.fail(f"ip -4 address show eth1 | grep -F '{vip}/32'")
+        assert has_vip(beta)
+        assert not has_vip(west)
     else:
         # Rebuilding a passive candidate's namespace must reinstall its
         # default-closed firewall before it can campaign again.
@@ -77,7 +91,7 @@ with subtest("the original gateway establishes the tunnel and the other machine 
         west.succeed("systemctl start idr-mesh-netns@gateway.service")
         west.wait_for_unit("idr-mesh-firewall@gateway.service")
         west.succeed("ip netns exec idr-mesh-gateway nft list set inet idr_singleton permit")
-        west.fail("ip netns exec idr-mesh-gateway " + gate_permit("idr_singleton"))
+        west.fail(mesh_permit)
 
     round_trip()
     customer.succeed("systemctl start delayed-reply.service")
@@ -90,31 +104,36 @@ if floating:
         beta.crash()
         owner(west)
         release_reply()
-        west.succeed(f"ip -4 address show eth1 | grep -F '{vip}/32'")
+        assert has_vip(west)
         beta.start()
         standby(beta)
-        beta.fail(f"ip -4 address show eth1 | grep -F '{vip}/32'")
+        assert not has_vip(beta)
 else:
     with subtest("a partitioned, stalled owner loses the kernel permission to serve its customer"):
         # This counter runs after the single-owner fence and before the normal
         # host firewall. It records only probes which passed that fence.
-        beta.succeed(
-            "nft add table inet test_ike",
-            "nft add counter inet test_ike probe",
-            "nft 'add chain inet test_ike input { type filter hook input priority -200; policy accept; }'",
-            "nft add rule inet test_ike input udp sport 42000 udp dport 500 counter name probe",
+        nft(
+            beta,
+            "add table inet test_ike",
+            "add counter inet test_ike probe",
+            "add chain inet test_ike input { type filter hook input priority -200; policy accept; }",
+            "add rule inet test_ike input udp sport 42000 udp dport 500 counter name probe",
         )
         probe_ike()
         retry(lambda _: probe_count() > 0, timeout_seconds=10)
-        beta.succeed(gate_permit(host_gate), "ip netns exec idr-mesh-gateway " + gate_permit("idr_singleton"))
         beta.succeed(
+            outer_permit,
+            mesh_permit,
             f"systemctl kill --kill-whom=all --signal=STOP {control_units}",
-            "nft add table inet test_partition",
-            "nft 'add chain inet test_partition out { type filter hook output priority -50; policy accept; }'",
-            "nft add rule inet test_partition out ip daddr 192.168.1.1 tcp dport 2379 reject with tcp reset",
         )
-        beta.wait_until_fails(gate_permit(host_gate), timeout=20)
-        beta.wait_until_fails("ip netns exec idr-mesh-gateway " + gate_permit("idr_singleton"), timeout=20)
+        nft(
+            beta,
+            "add table inet test_partition",
+            "add chain inet test_partition out { type filter hook output priority -50; policy accept; }",
+            "add rule inet test_partition out ip daddr 192.168.1.1 tcp dport 2379 reject with tcp reset",
+        )
+        beta.wait_until_fails(outer_permit, timeout=20)
+        beta.wait_until_fails(mesh_permit, timeout=20)
         before = probe_count()
         probe_ike()
         owner(west)
@@ -123,7 +142,7 @@ else:
         # Even a late worker returning from the partition cannot reuse a grant.
         beta.succeed(f"systemctl kill --kill-whom=all --signal=CONT {control_units}")
         standby(beta)
-        beta.succeed("nft delete table inet test_partition")
+        nft(beta, "delete table inet test_partition")
         probe_ike()
         round_trip()
         assert probe_count() == before, "Former owner reopened IKE while its standby owned the site"
@@ -136,22 +155,23 @@ if floating:
         owner(beta)
         standby(west)
         west.wait_until_fails("ip -n idr-mesh-gateway link show dev ipsec0", timeout=20)
-        west.fail(f"ip -4 address show eth1 | grep -F '{vip}/32'")
+        assert not has_vip(west)
         west.succeed('test "$(systemctl show -p Result --value idr-ipsec-vpn-gateway.service)" = success')
 else:
     with subtest("a gateway yields ownership when its tunnel goes down while its mesh stays healthy"):
         # Leave both the mesh and lease authority reachable. Simulate the
         # active gateway losing its only route to its IKE peer while charon
         # knows the old SA has ended. It cannot reestablish the tunnel here.
-        west.succeed(
-            "nft add table inet test_uplink",
-            "nft 'add chain inet test_uplink out { type filter hook output priority -250; policy accept; }'",
-            "nft add rule inet test_uplink out ip daddr 192.168.1.3 udp dport '{ 500, 4500 }' drop",
-            "nft add rule inet test_uplink out ip daddr 192.168.1.3 ip protocol esp drop",
-            "swanctl --terminate --force --ike idr-site-gateway --uri unix:///run/idr-ipsec/charon.vici",
+        nft(
+            west,
+            "add table inet test_uplink",
+            "add chain inet test_uplink out { type filter hook output priority -250; policy accept; }",
+            "add rule inet test_uplink out ip daddr 192.168.1.3 udp dport { 500, 4500 } drop",
+            "add rule inet test_uplink out ip daddr 192.168.1.3 ip protocol esp drop",
         )
+        west.succeed("swanctl --terminate --force --ike idr-site-gateway --uri unix:///run/idr-ipsec/charon.vici")
         west.wait_until_fails(vpn_ready, timeout=10)
         owner(beta)
         standby(west)
-        west.succeed("nft delete table inet test_uplink")
+        nft(west, "delete table inet test_uplink")
         round_trip()

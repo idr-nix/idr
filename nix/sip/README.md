@@ -64,10 +64,17 @@ top: {...}: {
         top.self.nixosConfigurations.voice-1.config.system.services.voice.idr.sip.gateways.main.module
       ];
       idr.mesh.id = "bbbbbbbbbbbb";
+      idr.dataDirs.default.path = "/persist/sip-gateway";
     };
   };
 }
 ```
+
+With `idr.dataDirs.default.path` on persistent storage, the gateway can
+reuse unexpired phone registrations after an orderly reboot. Phones using
+TCP, TLS or WebSocket still need to reconnect. Set the path before the
+gateway first starts: one that already runs uses it only after
+`systemctl restart gateway`, and starts there without registrations.
 
 For outbound calls, `voice` uses the provider’s usual SIP URI,
 `sip:<number>@sip.provider.example`. Inside `voice`, the service mesh
@@ -536,7 +543,10 @@ before they are uploaded.
 
 The first audio channel contains the trunk or phone side of the call. The
 second contains the application side. If rtpengine or the recording daemon
-is replaced during a call, the recording continues in a new file.
+is replaced during a call, the recording continues in a new file. An
+interrupted recording that cannot be repaired moves to
+`recordings/.unrepaired/` and is not uploaded; the journal of the gateway's
+recording unit names it.
 
 - `%Y`, `%m`, `%d`, `%H`, `%M`, and `%S` use the recording’s UTC start
   time. `%c` is the SIP Call-ID and `%t` is `mix`. Every template must
@@ -637,18 +647,23 @@ hiding, Digest nonces and registered contacts from the shared secret.
 Drain calls before switching from the gateway's local Valkey or rotating
 the shared key. Existing route headers depend on it.
 
-Import the generated store module on the third machine.
+Import the generated store module on the third machine. With Impermanence,
+keep the store on persistent storage so a reboot preserves the dialogs and
+media sessions the standby needs to take over calls.
 
 ```nix
 # On the call-store machine
-system.services.sip-calls.imports = [
-  top.self.nixosConfigurations.gateway-1.config.system.services.private-sip.idr.sip.gateway.recovery.store.module
-];
+system.services.sip-calls = {
+  imports = [
+    top.self.nixosConfigurations.gateway-1.config.system.services.private-sip.idr.sip.gateway.recovery.store.module
+  ];
+  idr.dataDirs.default.path = "/persist/sip-calls";
+};
 ```
 
-The store saves dialogs and media sessions under
-`/var/lib/idr-sip-store-<store-id>`. It listens on mesh TCP port 6379 by
-default. Change it with `recovery.store.port`. A SOPS source supplies
+Drain calls before moving an existing store to a new directory. The store
+listens on mesh TCP port 6379 by default. Change it with
+`recovery.store.port`. A SOPS source supplies
 the peer PSK to both services. For a runtime reference, also set
 `idr.mesh.peers.<gateway-id>.psk` on the store.
 

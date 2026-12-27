@@ -68,7 +68,7 @@ data Family = Family {header :: [Text], samples :: [Text]}
 
 -- The families of an exposition, by name, in their order.
 families :: Text -> [(Text, Family)]
-families text = reverse (foldl' step [] (T.lines text))
+families text = [(name, family {samples = reverse (samples family)}) | (name, family) <- reverse (foldl' step [] (T.lines text))]
   where
     step found line
       | Just (name, _) <- comment line = add name (Family [line] []) found
@@ -85,7 +85,8 @@ families text = reverse (foldl' step [] (T.lines text))
     add name family found = case lookup name found of
       Just _ -> [(key, if key == name then merge existing family else existing) | (key, existing) <- found]
       Nothing -> (name, family) : found
-    merge (Family h s) (Family h' s') = Family (h ++ filter (`notElem` h) h') (s ++ s')
+    -- The samples in reverse: appending each to many would be quadratic.
+    merge (Family h s) (Family h' s') = Family (h ++ filter (`notElem` h) h') (s' ++ s)
 
 -- Samples with further labels.
 labelled :: [(Text, Text)] -> Family -> Family

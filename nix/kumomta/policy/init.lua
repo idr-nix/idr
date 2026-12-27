@@ -280,6 +280,10 @@ local function deliver(msg, conn_meta)
     if tostring(sender) ~= '' and not permitted(entry.senders, sender) then
       refuse(client, 'envelope sender', tostring(sender))
     end
+    -- from_header reads the first From field, but DKIM signs the last.
+    if #msg:get_all_named_header_values 'From' > 1 then
+      kumo.reject(550, '5.6.0 multiple From headers')
+    end
     local from = msg:from_header()
     for _, mailbox in ipairs(from and from.list or {}) do
       local permission = permitted(entry.senders, mailbox)

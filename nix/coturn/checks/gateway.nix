@@ -27,6 +27,7 @@ top: {lib, ...}: {
         systemd.tmpfiles.rules = [
           "C /run/mesh-test-secrets/turn-rest 0400 root root - ${pkgsLinux.writeText "turn-rest" "north"}"
           "C /run/mesh-test-secrets/turn-db 0400 root root - ${pkgsLinux.writeText "turn-db" "south"}"
+          "C /run/mesh-test-secrets/turn-db-previous 0400 root root - ${pkgsLinux.writeText "turn-db" "south"}"
           "C /run/mesh-test-secrets/turn-tls 0400 root root - ${certificate "one"}"
           # A file of the machine, which its secret's group reads.
           "C /run/turn-dh/parameters.pem 0440 root root - ${dhParameters "one"}"
@@ -117,7 +118,8 @@ top: {lib, ...}: {
                 no-udp = true;
                 no-tcp-relay = true;
               };
-              database.secrets."turn.test" = [(meshFixture.secret "turn-db")];
+              # Equal but while clients change from one to the other.
+              database.secrets."turn.test" = map meshFixture.secret ["turn-db" "turn-db-previous"];
             };
             systemd.service.wantedBy = lib.mkOverride 900 [];
           };
@@ -290,6 +292,9 @@ top: {lib, ...}: {
         with subtest("a restarted supervisor finds its generation again, which goes on serving"):
             before = current("turn")
             main = beta.succeed("systemctl show turn.service --property=MainPID --value").strip()
+            # The last request, which has its answer, came from another version.
+            beta.succeed("sed -i 's#\"supervisor\":\"[^\"]*\"#\"supervisor\":\"/another-version\"#' /run/idr-coturn-turn/requested")
+            beta.succeed("grep -q another-version /run/idr-coturn-turn/requested")
             beta.succeed("systemctl kill --kill-whom=main --signal=SIGKILL turn.service")
             stopped = int(beta.succeed("date +%s"))
             beta.wait_until_succeeds(f"test $(jq '.content.time' /run/idr-coturn-turn/status.json) -gt {stopped}", timeout=30)
@@ -311,7 +316,8 @@ top: {lib, ...}: {
 
         with subtest("the user database changes in place"):
             before = current("turnmesh")
-            beta.succeed("cp ${pkgsLinux.writeText "turn-db" "south2"} /run/mesh-test-secrets/turn-db")
+            for name in ["turn-db", "turn-db-previous"]:
+                beta.succeed(f"cp ${pkgsLinux.writeText "turn-db" "south2"} /run/mesh-test-secrets/{name}")
             beta.succeed("systemctl reload turnmesh.service", timeout=150)
             media = mesh_address(alpha, "media")
             lossless(client(f"-W south2 -u renewed -e {media} -r 3480 -n 20 -z 20 -t -p 443"))

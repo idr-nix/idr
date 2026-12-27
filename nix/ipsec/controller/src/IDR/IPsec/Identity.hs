@@ -5,7 +5,7 @@ import Control.Monad (forM_, guard)
 import Data.Aeson (FromJSON (..), withObject, (.:))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.Char (digitToInt, isAscii, isDigit, isHexDigit, isLetter)
+import Data.Char (digitToInt, isAscii, isDigit, isHexDigit, isLetter, toLower)
 import Data.IP (IP)
 import Data.List (isPrefixOf, sort)
 import Data.Map.Strict qualified as M
@@ -34,11 +34,15 @@ data Identity
 validate :: FilePath -> IO ()
 validate path = do
   sites <- readProfile path
-  keys <- fmap (filter (psk . snd . snd)) $
-    traverse (\(name, site) -> do
-      localId <- exactIdentity (local site)
-      remoteId <- exactIdentity (remote site)
-      pure (name, ((localId, remoteId), site))) (M.toList sites)
+  keys <-
+    fmap (filter (psk . snd . snd)) $
+      traverse
+        ( \(name, site) -> do
+            localId <- exactIdentity (local site)
+            remoteId <- exactIdentity (remote site)
+            pure (name, ((localId, remoteId), site))
+        )
+        (M.toList sites)
   forM_ keys $ \(name, ((_, remoteId), _)) ->
     forM_ keys $ \(other, ((otherLocal, otherRemote), _)) ->
       if name == other
@@ -77,8 +81,9 @@ hexBytes value = do
   BS.pack <$> pairs value
   where
     pairs [] = Just []
-    pairs (a : b : rest) | isHexDigit a && isHexDigit b =
-      (fromIntegral (16 * digitToInt a + digitToInt b) :) <$> pairs rest
+    pairs (a : b : rest)
+      | isHexDigit a && isHexDigit b =
+          (fromIntegral (16 * digitToInt a + digitToInt b) :) <$> pairs rest
     pairs _ = Nothing
 
 -- Compare OIDs so short and numeric names agree, independent of RDN order
@@ -109,9 +114,10 @@ parseDN value = case readP_to_S (dn <* eof) (T.unpack value) of
       case reverse parts of
         (_, True) : _ -> pfail
         _ -> text (BS.concat (map fst parts))
-    atom = ((, False) <$> escaped) <++ do
-      c <- satisfy (`notElem` ['\\', ',', '+', '"', '<', '>', ';', '\NUL'])
-      pure (character c, c == ' ')
+    atom =
+      ((,False) <$> escaped) <++ do
+        c <- satisfy (`notElem` ['\\', ',', '+', '"', '<', '>', ';', '\NUL'])
+        pure (character c, c == ' ')
     text = either (const pfail) pure . TE.decodeUtf8'
     escaped = char '\\' *> (octet <++ (character <$> satisfy (\c -> c `elem` ['\\', ',', '+', '"', '<', '>', ';', '=', ' ', '#'])))
     octet = do
@@ -121,7 +127,7 @@ parseDN value = case readP_to_S (dn <* eof) (T.unpack value) of
     character = TE.encodeUtf8 . T.singleton
 
 attributeOID :: String -> Maybe [Integer]
-attributeOID name = case lookup name known of
+attributeOID name = case lookup (map toLower name) known of
   Just oid -> Just oid
   Nothing -> do
     parts <- traverse (readMaybe . T.unpack) (T.splitOn "." (T.pack name))
@@ -130,6 +136,15 @@ attributeOID name = case lookup name known of
         | top >= 0 && top <= 2 && second >= 0 && (top == 2 || second < 40) && all (>= 0) rest -> Just parts
       _ -> Nothing
   where
-    known =
-      [(short, [2, 5, 4, suffix]) | (short, suffix) <- [("CN", 3), ("C", 6), ("L", 7), ("ST", 8), ("STREET", 9), ("O", 10), ("OU", 11)]]
-        ++ [("DC", [0, 9, 2342, 19200300, 100, 1, 25]), ("UID", [0, 9, 2342, 19200300, 100, 1, 1])]
+    -- The names in charon's x501rdns table, which it compares without case.
+    known = [(map toLower short, arc ++ [suffix]) | (arc, names) <- attributes, (short, suffix) <- names]
+    attributes =
+      [ ([2, 5, 4], [("CN", 3), ("SN", 4), ("serialNumber", 5), ("C", 6), ("L", 7), ("ST", 8), ("STREET", 9), ("O", 10), ("OU", 11)]),
+        ([2, 5, 4], [("T", 12), ("D", 13), ("postalAddress", 16), ("postalCode", 17), ("N", 41), ("G", 42), ("I", 43), ("ID", 45)]),
+        ([2, 5, 4], [("dnQualifier", 46), ("dmdName", 54), ("pseudonym", 65), ("organizationIdentifier", 97)]),
+        ([1, 2, 840, 113549, 1, 9], [("E", 1), ("Email", 1), ("emailAddress", 1), ("UN", 2), ("unstructuredName", 2), ("UA", 8), ("unstructuredAddress", 8)]),
+        ([0, 9, 2342, 19200300, 100, 1], [("UID", 1), ("DC", 25)]),
+        ([2, 16, 840, 1, 113730, 3, 1], [("EN", 3), ("employeeNumber", 3)]),
+        ([0, 2, 262, 1, 10, 7], [("ND", 20)]),
+        ([1, 3, 6, 1, 4, 1, 1201, 1, 1, 2, 2], [("TCGID", 75)])
+      ]

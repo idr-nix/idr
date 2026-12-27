@@ -310,7 +310,7 @@ top: {
     inherit listeners;
     public = cfg.public.enable;
     slotPorts = cfg.slotPorts.from;
-    maxLifetime = get "max-allocate-lifetime" 3600;
+    maxLifetime = lib.toIntBase10 (toString (get "max-allocate-lifetime" 3600));
     cli = set "cli";
     prometheusPath = "/metrics";
     # Whether a STUN Binding request without credentials shows that a new
@@ -524,7 +524,7 @@ in {
             type = types.attrsOf (types.listOf types.nonEmptyStr);
             default = {};
             example = {"turn.example.com" = ["203.0.113.10-203.0.113.20"];};
-            description = "Peer addresses or ranges (`<first>-<last>`) that the realm's sessions may relay to, as `allowed-peer-ip`.";
+            description = "Peer addresses or ranges (`<first>-<last>`) that the realm's sessions may relay to where `denied-peer-ip` or `deniedPeerIps` would refuse them, as `allowed-peer-ip`. The list is an exception to those and no limit: a peer that nothing denies stays reachable, as most are on an internet relay.";
           };
           deniedPeerIps = mkOption {
             type = types.attrsOf (types.listOf types.nonEmptyStr);

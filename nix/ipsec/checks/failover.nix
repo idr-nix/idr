@@ -42,6 +42,7 @@ top: {lib, ...}: {
           serviceConfig = {
             Type = "oneshot";
             RemainAfterExit = true;
+            NetworkNamespacePath = "/run/netns/physical";
             ExecStart = [
               "${guestPkgs.iproute2}/bin/ip address replace ${floatingOuter}/32 dev eth1"
               "${guestPkgs.iputils}/bin/arping -q -U -I eth1 -c 2 ${floatingOuter}"
@@ -50,6 +51,7 @@ top: {lib, ...}: {
           };
         };
         replica = address: {
+          idr.network.physical.enable = true;
           system.services.gateway = {
             imports = [top.self.modules.service.ipsec];
             idr.mesh = {

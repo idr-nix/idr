@@ -198,7 +198,8 @@ repair recording = do
       repaired = dropExtension recording <.> "repaired" ++ extension
       -- A WAV header of a recording that did not end tells no length.
       options = if extension == ".wav" then ["-ignore_length", "1"] else []
-  (status, _, _) <- filterBytes "ffmpeg" (["-nostdin", "-loglevel", "error", "-y"] ++ options ++ ["-i", recording, "-c", "copy", repaired]) BC.empty
+  (status, _, errors) <- filterBytes "ffmpeg" (["-nostdin", "-loglevel", "error", "-y"] ++ options ++ ["-i", recording, "-c", "copy", repaired]) BC.empty
+  unless (BC.null errors) $ logLine ("ffmpeg on " ++ recording ++ ": " ++ BC.unpack (BC.strip errors))
   written <- trySync (getSymbolicLinkStatus repaired)
   let audio = status == ExitSuccess && either (const False) (\found -> fileSize found > 100) written
   if audio then renameFile repaired recording else removeIfExists repaired
@@ -218,7 +219,11 @@ recover to = do
     audio <- repair (path entry)
     if audio
       then finished to (path entry)
-      else target (to </> ".unrepaired") partial (path entry) >>= mapM_ (move (path entry))
+      else do
+        aside <- target (to </> ".unrepaired") partial (path entry)
+        forM_ aside $ \name -> do
+          logLine (makeRelative to (path entry) ++ " was not repaired and goes to " ++ makeRelative to name)
+          move (path entry) name
   prune partial
 
 -- Captures the media on a range of ports in files of the directory that

@@ -77,6 +77,10 @@ with subtest("A refused connection can retry both alternatives, inline content a
     alpha.succeed("systemctl start twilio.service")
     first = wait_for_posts(1)
     assert first["sid"] == "primary"
+    # The alert for a stalled queue counts these deliveries by their route.
+    beta.wait_until_succeeds(inside(
+        """curl -fsS 'http://[::1]:8000/metrics' | grep -E '^total_messages_delivered_by_provider\\{[^}]*provider="[^"]*\\.idr-twilio\\.invalid"[^}]*\\} [1-9]'""",
+        "mail"), timeout=30)
     content = first["msg"]["content"]
     assert content["subject"] == "Rapport ✓" and content["text"].strip() == "Café <&> €"
     assert 'src="cid:logo"' in content["html"]

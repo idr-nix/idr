@@ -655,6 +655,16 @@ in {
     idr.telemetry = let
       own = ''source=${builtins.toJSON unit},endpoint="kumomta"'';
       receipts = ''source=${builtins.toJSON unit},endpoint="files"'';
+      # All deliveries by SMTP. The other services are their parts by
+      # destination, and the records that log hooks and TSA get. The exporter's
+      # label is exported_service if the operator's telemetry labels have one.
+      smtp = metric: let
+        by = label: ''increase(${metric}{${own},${label}="smtp_client"}[15m])'';
+      in "sum by (machine, source) (${by "service"} or ${by "exported_service"})";
+      # Mail for Twilio does not leave by SMTP.
+      submitted = ''sum by (machine, source) (increase(total_messages_delivered_by_provider{${own},provider=~".+[.]idr-twilio[.]invalid"}[15m]))'';
+      # The queues of log hooks and TSA hold such records.
+      queued = ''queued_count_by_provider{${own},provider!~".+[.](log_hook|tsa[.]kumomta)"}'';
     in {
       metrics.twilio = lib.mkIf twilio {
         format = "prometheus";
@@ -685,12 +695,12 @@ in {
       };
       alerts."idr-kumomta-${builtins.substring 0 12 (builtins.hashString "sha256" unit)}".rules = lib.mapAttrsRecursive (_: lib.mkDefault) {
         IdrKumoMTAQueueStalled = {
-          expr = "sum by (machine, source) (queued_count_by_provider{${own}}) > 0 unless on (machine, source) (sum by (machine, source) (increase(total_messages_delivered{${own}}[15m])) > 0)";
+          expr = "sum by (machine, source) (${queued}) > 0 unless on (machine, source) (${smtp "total_messages_delivered"} > 0 or ${submitted} > 0)";
           for = "15m";
           annotations.summary = "KumoMTA {{ $labels.source }} on {{ $labels.machine }} has queued mail and no successful deliveries.";
         };
         IdrKumoMTADeliveryFailures = {
-          expr = "sum by (machine, source) (increase(total_messages_fail{${own}}[15m])) > 10";
+          expr = "${smtp "total_messages_fail"} > 10";
           annotations.summary = "KumoMTA {{ $labels.source }} on {{ $labels.machine }} has over ten permanent delivery failures in 15 minutes.";
         };
       };

@@ -93,9 +93,9 @@ top: {
         type = types.enum ["udp" "tcp" "tls"];
         default = "udp";
         description = ''
-          Transport to the provider. The gateway must offer it for calls from the
-          provider. With `"tls"`, the gateway checks the provider's certificate
-          against the system's CAs.
+          Transport to the provider. The gateway needs a port for it, except
+          for `"tls"` on a trunk that only places calls. With `"tls"`, the
+          gateway checks the provider's certificate against the system's CAs.
         '';
       };
       tlsProfile = mkOption {

@@ -41,7 +41,8 @@ script at gateway declared = do
   pure $ do
     values <- sequence named
     let secret name = maybe "" id (lookup name values)
-        rows table columns entries = ["DELETE FROM " <> table <> ";"] ++ ["INSERT INTO " <> table <> " (" <> T.intercalate ", " columns <> ") VALUES (" <> T.intercalate ", " entry <> ");" | entry <- entries]
+        -- Two secrets of a realm have the same content while one is rotated.
+        rows table columns entries = ["DELETE FROM " <> table <> ";"] ++ ["INSERT OR IGNORE INTO " <> table <> " (" <> T.intercalate ", " columns <> ") VALUES (" <> T.intercalate ", " entry <> ");" | entry <- entries]
     pure . T.unlines $
       -- The schema of this coturn, for tables that the file lacks.
       [T.replace "CREATE TABLE " "CREATE TABLE IF NOT EXISTS " schemaText, "BEGIN IMMEDIATE;"]

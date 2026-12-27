@@ -25,7 +25,10 @@ top: {
   '';
 in {
   _class = "service";
-  imports = [top.self.modules.service.mesh];
+  imports = [
+    top.self.modules.service.mesh
+    ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${storage}";};})
+  ];
   options.idr.sip.callStore = {
     gatewayId = mkOption {
       type = types.strMatching "[0-9a-f]{12}";

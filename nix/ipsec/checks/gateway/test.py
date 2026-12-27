@@ -22,9 +22,9 @@ def expect_sender(machine, command, address, workload=None):
     assert ipaddress.ip_address(output.strip()) == ipaddress.ip_address(address), output
 
 
-def initiate(name):
-    customer.wait_until_succeeds(f"swanctl --initiate --timeout 8 --child {name}", timeout=90)
-    beta.wait_until_succeeds(f"test -f /run/idr-ipsec/{name}/ready")
+def initiate_site4():
+    customer.wait_until_succeeds("swanctl --initiate --timeout 8 --child site4", timeout=90)
+    beta.wait_until_succeeds("test -f /run/idr-ipsec/site4/ready")
 
 
 def capture(machine, unit, interface, workload=None):
@@ -40,7 +40,14 @@ def capture(machine, unit, interface, workload=None):
 setup_mesh()
 customer.wait_for_unit("strongswan-swanctl.service")
 customer.wait_for_unit("ipsec-test-traffic.service")
-beta.succeed("systemctl start " + " ".join(f"{name}.service" for name in sites))
+with subtest("the gateway retries after the customer refuses the connection"):
+    customer.succeed("echo 'connections {}' >/run/empty.conf", "swanctl --load-conns --file /run/empty.conf")
+    beta.succeed("systemctl start " + " ".join(f"{name}.service" for name in sites))
+    beta.wait_until_succeeds("journalctl -b -u idr-ipsec-charon -o cat | grep -F 'received NO_PROPOSAL_CHOSEN'", timeout=30)
+    customer.succeed("swanctl --load-conns")
+    beta.wait_until_succeeds("test -f /run/idr-ipsec/site6/ready", timeout=30)
+    assert beta.succeed("systemctl show idr-ipsec-vpn-site6 -p NRestarts --value").strip() == "0"
+
 alpha.succeed("systemctl start " + " ".join(f"{site['work']}.service" for site in sites.values()))
 for name, site in sites.items():
     for machine, unit in [(beta, name), (alpha, site["work"])]:
@@ -55,8 +62,8 @@ outside = capture(beta, "outside", "eth1")
 fallback = capture(alpha, "fallback", "idr-publish", "work4")
 
 with subtest("native IPv4 and IPv6 traffic in both directions over each authenticated site"):
-    for name, site in sites.items():
-        initiate(name)
+    initiate_site4()
+    for site in sites.values():
         for work_ip, remote_ip in zip(site["workload"], site["customer"], strict=True):
             for proto, size in [("tcp", 131072), ("udp", 1180)]:
                 # Ordinary workloads leave source address selection to Linux.
@@ -137,26 +144,58 @@ with subtest("the gateway reloads its PSK and requires the replacement for new I
         f"sed -i 's/{old_psk}/{replacement}/' /run/ipsec-test/site4.conf",
         "swanctl --load-creds --clear --noprompt",
     )
-    initiate("site4")
+    initiate_site4()
     expect_sender(alpha, exchange(sites["site4"]["customer"][0]), sites["site4"]["workload"][0], "work4")
+
+with subtest("rotating the CA and certificate keeps the initiating tunnel up"):
+    def association():
+        lines = customer.succeed("swanctl --list-sas --ike site6").splitlines()
+        assert lines and "ESTABLISHED" in lines[0], lines
+        return lines[0]
+
+    original = association()
+
+    def reload_gateway(*changes):
+        beta.succeed(*changes, "systemctl reload idr-ipsec-vpn-site6.service")
+        expect_sender(alpha, exchange(sites["site6"]["customer"][1]), sites["site6"]["workload"][1], "work6")
+        assert association() == original
+
+    reload_gateway(f"cat {new_certs}/ca.pem >> /run/mesh-test-secrets/ca")
+    reload_gateway(
+        f"install -m 0400 {new_certs}/gateway.pem /run/mesh-test-secrets/certificate",
+        f"install -m 0400 {new_certs}/gateway.key /run/mesh-test-secrets/privateKey",
+    )
+    # The customer now trusts only the new gateway but still uses its old leaf.
+    load_customer = "swanctl --load-all --clear --noprompt --file /run/rotated/swanctl.conf"
+    customer.succeed(
+        "cp -rL /etc/swanctl /run/rotated",
+        f"install -m 0400 {new_certs}/ca.pem /run/rotated/x509ca/site6.pem",
+        load_customer,
+    )
+    reload_gateway(f"install -m 0400 {new_certs}/ca.pem /run/mesh-test-secrets/ca")
 
 with subtest("only the site's current CA can authenticate its certificate peer"):
     customer.succeed("swanctl --terminate --ike site6 --timeout 10")
     beta.wait_until_fails("test -f /run/idr-ipsec/site6/ready")
     expect_sender(alpha, exchange(sites["site4"]["customer"][0]), second_site_addresses[0], "work6")
     alpha.fail(route_command(exchange(sites["site6"]["customer"][0]), "work6"))
-    beta.succeed(
-        f"install -m 0400 {unrelated_ca} /run/mesh-test-secrets/ca",
-        "systemctl reload idr-ipsec-vpn-site6.service",
-    )
-    # Same gateway, customer identity and leaf certificate. The original
-    # authority may still be in the shared IKE daemon's certificate cache.
+    # The original authority may still be in the gateway's certificate cache.
     customer.fail("swanctl --initiate --timeout 8 --child site6")
-    beta.succeed(
-        f"install -m 0400 {accepted_ca} /run/mesh-test-secrets/ca",
-        "systemctl reload idr-ipsec-vpn-site6.service",
+    # Nor may a negotiation that waits for an absent customer keep the trust
+    # it started with.
+    customer.succeed("systemctl stop strongswan-swanctl.service")
+    pending = "swanctl --uri unix:///run/idr-ipsec/charon.vici --list-sas --ike idr-site-site6 | grep -F CONNECTING"
+    waiting = beta.wait_until_succeeds(pending, timeout=30).strip()
+    beta.succeed("systemctl reload idr-ipsec-vpn-site6.service")
+    beta.fail(f"{pending} | grep -F {shlex.quote(waiting)}")
+    customer.succeed("systemctl start strongswan-swanctl.service")
+    customer.succeed(
+        f"install -m 0400 {new_certs}/customer.pem /run/rotated/x509/site6.pem",
+        f"install -m 0400 {new_certs}/customer.key /run/rotated/private/site6.pem",
+        load_customer,
     )
-    initiate("site6")
+    beta.wait_until_succeeds("test -f /run/idr-ipsec/site6/ready", timeout=30)
+    assert association() != original
     expect_sender(alpha, exchange(sites["site6"]["customer"][1]), sites["site6"]["workload"][1], "work6")
 
 with subtest("only ESP and UDP-encapsulated ESP carry protected payloads on the physical link"):

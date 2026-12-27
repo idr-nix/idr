@@ -17,6 +17,7 @@ top: {lib, ...}: {
         alpha = {nodes, ...}: {
           system.services.calls = {
             imports = [nodes.beta.system.services.gateway.idr.sip.gateway.recovery.store.module];
+            idr.dataDirs.default.path = "/persist/sip-calls";
             # An additional mesh peer permission must not grant this other
             # workload access to the SIP databases.
             idr.mesh.peers.${otherId} = {
@@ -89,6 +90,19 @@ top: {lib, ...}: {
             alpha.succeed("systemctl kill --kill-whom=main --signal=KILL calls.service")
             alpha.wait_until_succeeds(f"test $(systemctl show -P MainPID calls.service) -gt 0 && test $(systemctl show -P MainPID calls.service) != {pid}")
             beta.wait_until_succeeds(db + " -n 5 GET probe | grep -x acknowledged", timeout=40)
+
+        with subtest("acknowledged state survives loss of the ephemeral state directory"):
+            state = "/var/lib/private/idr-sip-store-${storeId}"
+            mounted = f"mountpoint -q {state} && test {state} -ef /persist/sip-calls/data"
+            alpha.succeed(mounted)
+            alpha.succeed("systemctl stop calls.service", f"systemctl stop {state}")
+            alpha.fail(f"mountpoint -q {state}")
+            # rmdir refuses a mount point and a directory that holds data.
+            alpha.succeed(f"rmdir {state}", "rm -f /var/lib/idr-sip-store-${storeId}")
+            alpha.succeed("systemctl start calls.service")
+            alpha.succeed(mounted)
+            # The gateway ID is no proof: an empty store gets it again.
+            alpha.succeed(inside("redis-cli --raw -h ::1 -p 6381 -n 5 GET probe | grep -x acknowledged", "calls"))
       '';
     });
   };

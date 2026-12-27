@@ -342,9 +342,14 @@ top: {lib, ...}: {
         with subtest("the recorder recovers audio left by a different UID"):
             partial = f"{records}/recordings/.partial/inbound"
             beta.succeed(f"sox -n -r 8000 -c 2 {partial}/recovered.wav synth 1 sine 1000")
-            beta.succeed(f"chgrp --reference={partial} {partial}/recovered.wav && chown -R 65534 {partial}")
+            beta.succeed(f"head -c 4096 /dev/urandom > {partial}/broken.wav")
+            beta.succeed(f"chgrp --reference={partial} {partial}/*.wav && chown -R 65534 {partial}")
             beta.succeed("systemctl restart gateway-recording.service && systemctl start gateway-upload-recordings.service")
             alpha.wait_until_succeeds(f"{s3} ls s3://records/recordings/beta/gateway/inbound/recovered.wav | grep -q recovered.wav", timeout=60)
+            beta.succeed(f"test -e {records}/recordings/.unrepaired/inbound/broken.wav")
+            journal = beta.succeed("journalctl -u gateway-recording.service -o cat")
+            assert "ffmpeg on /run/idr-sip/recordings/.partial/inbound/broken.wav: " in journal, journal
+            assert ".partial/inbound/broken.wav was not repaired and goes to .unrepaired/inbound/broken.wav" in journal, journal
 
         with subtest("the gateway keeps room on its filesystem: its oldest records go, unfinished recordings stay"):
             # Records that S3 does not take, as while it is down.

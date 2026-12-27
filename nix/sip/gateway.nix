@@ -22,6 +22,15 @@ top: {
   directory = dirOf config.configData."gateway.json".path;
   unit = baseNameOf directory;
   runtimeDirectory = "idr-sip-${unit}";
+  # rtpengine's user and group, which the recording unit joins: the unit's name
+  # up to an @, as a dynamic user has by default, unless it is invalid or longer
+  # than 31 characters. Then systemd would name the user by a hash of its own.
+  mediaUser = let
+    prefix = builtins.head (lib.splitString "@" "${unit}-rtpengine");
+  in
+    if builtins.match "[A-Za-z_][A-Za-z0-9_-]{0,30}" prefix != null
+    then prefix
+    else "idr-sip-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
   stateDirectory = "idr-sip-${unit}";
 
   apps = cfg.apps;
@@ -814,7 +823,7 @@ top: {
                 DynamicUser = true;
                 SystemCallFilter = config.idr.preset.systemCallFilter ++ ["@chown"];
                 # It reads rtpengine's spool as one of its group.
-                SupplementaryGroups = ["${unit}-rtpengine"];
+                SupplementaryGroups = [mediaUser];
                 # What a recording daemon that stopped left unfinished.
                 ExecStopPost = "${lib.getExe records} recover ${recordingWork}";
                 ExecStart = "${lib.getExe records} record ${recordingWork} ${lib.getExe' cfg.packages.rtpengine "rtpengine-recording"} ${recordingConfig}";
@@ -1132,7 +1141,14 @@ top: {
 in {
   _class = "service";
   key = toString ./gateway.nix;
-  imports = [top.self.modules.service.preset top.self.modules.service.mesh top.self.modules.service.telemetry recordUnits (lib.modules.importApply ./recovery.nix top)];
+  imports = [
+    top.self.modules.service.preset
+    top.self.modules.service.mesh
+    top.self.modules.service.telemetry
+    recordUnits
+    (lib.modules.importApply ./recovery.nix top)
+    ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${stateDirectory}";};})
+  ];
 
   options.idr.sip.gateway = {
     ipsecRules = mkOption {
@@ -1589,8 +1605,9 @@ in {
       {
         assertion =
           lib.all (client: client.transports == null || lib.all offers client.transports) (lib.attrValues clients)
-          && lib.all (trunk: !(isInbound trunk) || offers trunk.transport) (lib.attrValues trunks);
-        message = "Every transport of a SIP trunk that takes inbound calls, and every transport listed for a client group, must have a port on the gateway.";
+          # Without a TLS port, outbound TLS still has a socket.
+          && lib.all (trunk: (trunk.transport == "tls" && !(isInbound trunk)) || offers trunk.transport) (lib.attrValues trunks);
+        message = "Every transport listed for a SIP client group, and the transport of each SIP trunk, must have a port on the gateway. Only a trunk with transport = \"tls\" and direction = \"outbound\" needs none.";
       }
       {
         assertion = lib.all (kind: cfg.${kind}.s3 == null || cfg.${kind}.upload == null) (lib.attrNames kinds);
@@ -1770,6 +1787,8 @@ in {
         ExecStart = "${rtpengineLauncher} run ${directory} ${lib.getExe cfg.packages.rtpengine}";
         ExecReload = "${rtpengineLauncher} reload ${directory} ${lib.getExe cfg.packages.rtpengine}";
         ExecStop = "${rtpengineLauncher} stop";
+        DynamicUser = true;
+        User = mediaUser;
         # rtpengine exits on SIGHUP without closing its calls' DTLS sessions.
         KillSignal = "SIGHUP";
         RuntimeDirectory = "${runtimeDirectory}-rtpengine";

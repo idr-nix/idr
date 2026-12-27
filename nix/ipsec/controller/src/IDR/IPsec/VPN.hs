@@ -2,8 +2,8 @@
 module IDR.IPsec.VPN (run) where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (catch, finally, throwIO)
-import Control.Monad (filterM, forM_, forever, unless, when)
+import Control.Exception (catch, displayException, finally, throwIO)
+import Control.Monad (filterM, forM_, unless, when)
 import Data.Aeson
 import Data.Aeson.Types (parseMaybe)
 import Data.ByteString (ByteString)
@@ -27,6 +27,7 @@ import System.Directory (doesDirectoryExist, doesPathExist, getSymbolicLinkTarge
 import System.Exit (ExitCode (ExitSuccess))
 import System.FileLock (SharedExclusive (Exclusive), withFileLock)
 import System.FilePath ((</>))
+import System.IO (hPutStrLn, stderr)
 import System.Posix.Files (getSymbolicLinkStatus, isSymbolicLink)
 import Text.Read (readMaybe)
 
@@ -183,8 +184,7 @@ load site ike = withCredentialLock (install `finally` discardUnusedKeys ike)
     name = connectionName site
     install = do
       (localAuth, remoteAuth, keyId) <- loadCredentials site ike
-      let start = if initiate site then "start" else "none"
-          encapsulation = if forceEncapsulation site then "yes" else "no"
+      let encapsulation = if forceEncapsulation site then "yes" else "no"
           seconds key = field key . encodeUtf8
           idField = field "id" . encodeUtf8
           sameFamily = T.isInfixOf ":"
@@ -196,23 +196,21 @@ load site ike = withCredentialLock (install `finally` discardUnusedKeys ike)
           extend settings base =
             let extras = [(encodeUtf8 key, value) | (key, Setting value) <- M.toList (settings site)]
              in extras ++ filter ((`notElem` map fst extras) . fst) base
+          -- Leave lifecycle actions to runSite. A start action tears down the
+          -- tunnel on credential reload, and close/DPD restarts reuse old credentials.
           child =
             extend childSettings $
               [ textList "local_ts" (localSubnets site),
                 textList "remote_ts" (remoteSubnets site),
                 field "if_id_in" (BC.pack (interfaceId site)),
                 field "if_id_out" (BC.pack (interfaceId site)),
-                seconds "rekey_time" (childRekeyTime site),
-                field "start_action" start,
-                field "close_action" start,
-                field "dpd_action" (if initiate site then "restart" else "clear")
+                seconds "rekey_time" (childRekeyTime site)
               ]
                 ++ optionalList "esp_proposals" (espProposals site)
           connection =
             extend connectionSettings $
               [ field "version" "2",
                 field "mobike" "no",
-                field "keyingtries" "0",
                 field "encap" encapsulation,
                 textList "local_addrs" [fromMaybe "%any" (localAddress site)],
                 textList "remote_addrs" remotes,
@@ -235,6 +233,24 @@ load site ike = withCredentialLock (install `finally` discardUnusedKeys ike)
 listSAs :: Vici.Connection -> Vici.Message -> IO [Vici.Message]
 listSAs ike = Vici.stream ike "list-sas" "list-sa"
 
+associations :: Site -> Vici.Connection -> IO [Vici.Message]
+associations site ike = map (Vici.entries name) <$> listSAs ike [field "ike" name]
+  where
+    name = connectionName site
+
+terminate :: Site -> Vici.Connection -> (Vici.Message -> Bool) -> IO ()
+terminate site ike chosen = do
+  sas <- filter chosen <$> associations site ike
+  forM_ sas $ \sa -> do
+    unique <- maybe (fail "VICI did not return an IKE SA identifier") pure (Vici.atom "uniqueid" sa)
+    let selector = field "ike-id" unique
+    -- A powered-down peer cannot acknowledge a DELETE. A failed
+    -- termination is harmless only if the SA is already gone.
+    (Vici.stream ike "terminate" "control-log" [selector, field "force" "yes"] >> pure ())
+      `catch` \(err :: Vici.Rejected) -> do
+        remaining <- listSAs ike [selector]
+        unless (null remaining) $ throwIO err
+
 unload :: Site -> Vici.Connection -> IO ()
 unload site ike = withCredentialLock (withdraw `finally` revoke)
   where
@@ -242,16 +258,11 @@ unload site ike = withCredentialLock (withdraw `finally` revoke)
     withdraw = do
       conns <- Vici.values "conns" <$> Vici.request ike "get-conns" []
       when (name `elem` conns) $ command ike "unload-conn" [field "name" name]
-      sas <- listSAs ike [field "ike" name]
-      forM_ sas $ \sa -> do
-        unique <- maybe (fail "VICI did not return an IKE SA identifier") pure (Vici.atom "uniqueid" (Vici.entries name sa))
-        let selector = field "ike-id" unique
-        -- A powered-down peer cannot acknowledge a DELETE. A failed
-        -- termination is harmless only if unloading already removed the SA.
-        (Vici.stream ike "terminate" "control-log" [selector, field "force" "yes"] >> pure ())
-          `catch` \(err :: Vici.Rejected) -> do
-            remaining <- listSAs ike [selector]
-            unless (null remaining) $ throwIO err
+      terminate site ike (const True)
+      -- Charon would take a child left in another site's association for
+      -- installed once clearKernel has removed its SAs.
+      command ike "terminate" [field "child" name, field "timeout" "-1"]
+        `catch` \(_ :: Vici.Rejected) -> pure ()
     revoke =
       revokeShared ike name `finally` do
         removeIfExists (siteFile site "key-id")
@@ -323,15 +334,43 @@ runSite site = do
     clearKernel site
     gatewayLink site False
     load site ike
-    forever $ do
-      sas <- listSAs ike [field "ike" name]
-      let children = [child | sa <- sas, (_, Vici.Section child) <- Vici.entries "child-sas" (Vici.entries name sa)]
-      if any installed children then touch ready else removeIfExists ready
-      threadDelay 1000000
+    watch ike 0
   where
     ready = siteFile site "ready"
     name = connectionName site
-    installed child = Vici.atom "state" child == Just "INSTALLED" && Vici.atom "name" child == Just name
+    -- Charon keeps a rekeyed child for late packets.
+    carried sa =
+      [ state
+      | (_, Vici.Section child) <- Vici.entries "child-sas" sa,
+        Vici.atom "name" child == Just name,
+        Just state <- [Vici.atom "state" child],
+        state `notElem` ["DELETING", "DELETED"]
+      ]
+    idle sa =
+      Vici.atom "state" sa == Just "ESTABLISHED"
+        && all (\queue -> null (Vici.values queue sa)) ["tasks-queued", "tasks-active", "tasks-passive"]
+    closesUnused = or [BC.any (`elem` ['1' .. '9']) time | Just (Setting (Vici.Atom time)) <- [M.lookup "inactivity" (childSettings site)]]
+    watch :: Vici.Connection -> Int -> IO ()
+    watch ike !cooldown = do
+      sas <- associations site ike
+      let children = concatMap carried sas
+          vacant = null children && all idle sas
+          -- With an inactivity timeout, a tunnel opens only with its
+          -- association: charon does not say why the child is gone.
+          resting = closesUnused && vacant && not (null sas)
+          attempt = initiate site && cooldown == 0 && vacant && not resting
+      if "INSTALLED" `elem` children || resting then touch ready else removeIfExists ready
+      when attempt $ do
+        -- Sites with the same IKE settings share one association, under the
+        -- name of one of them.
+        everywhere <- concat <$> listSAs ike [field "child" name]
+        when (null (concat [carried sa | (_, Vici.Section sa) <- everywhere])) $ do
+          -- With charon's reuse_ikesa off, each attempt opens another association.
+          when (length sas > 1) $ terminate site ike (null . Vici.entries "child-sas")
+          command ike "initiate" [field "ike" name, field "child" name, field "timeout" "-1"]
+            `catch` \(err :: Vici.Rejected) -> hPutStrLn stderr (displayException err)
+      threadDelay 1000000
+      watch ike (if attempt then 9 else max 0 (cooldown - 1))
 
 run :: String -> FilePath -> IO ()
 run "identities" profile = Identity.validate profile
@@ -339,7 +378,11 @@ run action profile = do
   site <- readProfile profile
   case action of
     "run" -> runSite site
-    "reload" -> Vici.withConnection (load site)
+    "reload" -> Vici.withConnection $ \ike -> do
+      load site ike
+      -- A pending negotiation keeps the trust it started with. runSite then
+      -- initiates with the new one.
+      terminate site ike ((== Just "CONNECTING") . Vici.atom "state")
     "stop" -> do
       removeIfExists (siteFile site "ready")
       gatewayLink site True

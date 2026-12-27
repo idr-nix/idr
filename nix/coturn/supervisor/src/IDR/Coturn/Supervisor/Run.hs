@@ -36,6 +36,7 @@ import System.FilePath ((</>))
 import System.Posix.Process (executeFile, getProcessID)
 import System.Posix.Signals (sigKILL, sigTERM, sigUSR2, signalProcess)
 import System.Posix.Types (ProcessID)
+import Text.Read (readMaybe)
 
 -- What reload asks for, and the supervisor that asks: a running supervisor
 -- gives way to a newer one.
@@ -122,7 +123,7 @@ run from = do
           Right everyone -> pure everyone
   saveGenerations paths' generations'
   now' <- seconds
-  initial <- cached (runtime paths' </> "requested")
+  given <- cached (runtime paths' </> "answer.json")
   loop
     context
     self
@@ -134,9 +135,9 @@ run from = do
         filesSeen = if null adopted then files' else "",
         databaseApplied = either (const Nothing) (fmap (\sha -> (sha, now'))) database',
         failed = Nothing,
-        -- A request from before this supervisor started is answered once
-        -- the loop has looked at it.
-        answered = maybe 0 (subtract 1 . requestId) initial,
+        -- An answered request may name an older supervisor than this one.
+        -- One without an answer gets it once the loop has looked at it.
+        answered = maybe 0 answerId given,
         problem = Nothing,
         databaseFailure = Nothing,
         reported = Nothing,
@@ -455,9 +456,11 @@ reload _ = do
 stopGateway :: IO ()
 stopGateway = do
   main' <- lookupEnv "MAINPID"
-  if maybe True null main'
-    then logLine "the supervisor has exited: its coturn generations go on for the next one"
-    else do
+  case main' >>= readMaybe of
+    Nothing -> logLine "the supervisor has exited: its coturn generations go on for the next one"
+    Just running' -> do
+      -- It would start a new turnserver in place of those that end.
+      _ <- trySync (signalProcess sigTERM running')
       ours <- ownTurnservers
       forM_ ours $ \process -> trySync (signalProcess sigTERM process)
       let wait :: Int -> IO ()

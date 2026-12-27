@@ -325,14 +325,19 @@ top: {lib, ...}: {
           with subtest("the gateway refuses senders that a client may not use, signs none that only * allows, and refuses relaying"):
               status, out = submit("billing", "invoices@example.com", "x@customer.example", author="x@shop.example")
               assert status != 0 and "451 4.7.1" in out, out
+              status, out = submit("billing", "invoices@example.com", "x@customer.example", extra="--add-header 'From: x@shop.example'")
+              assert status != 0 and "550 5.6.0" in out, out
               status, out = submit("billing", "x@shop.example", "x@customer.example")
               assert status != 0 and "451 4.7.1" in out, out
               status, out = submit("billing", "<>", "null@customer.example", author="notices@example.com")
               assert status == 0, out
               wait_stored(alpha, "/var/lib/mx", lambda r: r["to"] == ["null@customer.example"], "the null sender's mail")
-              status, out = submit("shop", "orders@shop.example", "unsigned@customer.example", author="ceo@example.com")
+              authors = "ceo@example.com, orders@shop.example"
+              status, out = submit("shop", "orders@shop.example", "unsigned@customer.example",
+                                   author=authors, extra="--header 'Sender: orders@shop.example'")
               assert status == 0, out
               record = wait_stored(alpha, "/var/lib/mx", lambda r: r["to"] == ["unsigned@customer.example"], "shop's mail")
+              assert f"From: {authors}" in record["data"] and "Sender: orders@shop.example" in record["data"], record
               assert "DKIM-Signature" not in record["data"], record
               status, out = alpha.execute("swaks --server 192.168.1.2 --port 25 --from a@internet.example --to b@customer.example 2>&1")
               assert status != 0 and "relaying" in out.lower(), out
@@ -380,7 +385,7 @@ top: {lib, ...}: {
           with subtest("the local collector scrapes the gateway"):
               beta.wait_for_unit("telemetry-collector.service")
               address = "${nodes.beta.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.mail.metrics.kumomta.address}"
-              beta.wait_until_succeeds(inside(f"curl -fsS http://{address}/metrics | grep total_messages_delivered >/dev/null", "telemetry-collector"), timeout=60)
+              beta.wait_until_succeeds(inside(f"curl -fsS http://{address}/metrics | grep -F 'total_messages_delivered{{service=\"smtp_client\"}}' >/dev/null", "telemetry-collector"), timeout=60)
 
           with subtest("the inbox survives restart and prunes by age"):
               beta.succeed("systemctl stop inbox")

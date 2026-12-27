@@ -9,25 +9,27 @@ top: {lib, ...}: {
     rule = port: map (proto: {inherit proto port;}) ["tcp" "udp"];
     psk = "public-ipsec-test-key-one";
     # These ephemeral test keys sign only the public VM fixtures.
-    certs = guestPkgs.runCommand "ipsec-test-credentials" {nativeBuildInputs = [guestPkgs.openssl];} ''
-      mkdir "$out"
-      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-        -subj '/CN=IPsec test authority' -days 36500 \
-        -addext basicConstraints=critical,CA:true -addext keyUsage=critical,keyCertSign,cRLSign \
-        -keyout ca.key -out "$out/ca.pem"
-      for name in gateway customer; do
-        openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-          -subj "/CN=$name.ipsec.test" -keyout "$out/$name.key" -out "$name.csr"
-        cat > extensions <<EOF
-      basicConstraints=critical,CA:false
-      keyUsage=critical,digitalSignature
-      subjectAltName=DNS:$name.ipsec.test
-      EOF
-        openssl x509 -req -in "$name.csr" -extfile extensions -CA "$out/ca.pem" \
-          -CAkey ca.key -CAcreateserial -days 36500 -out "$out/$name.pem"
-      done
-      rm "$out"/ca.srl
-    '';
+    issue = authority:
+      guestPkgs.runCommand "ipsec-test-credentials-${authority}" {nativeBuildInputs = [guestPkgs.openssl];} ''
+        mkdir "$out"
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+          -subj '/CN=IPsec test authority ${authority}' -days 36500 \
+          -addext basicConstraints=critical,CA:true -addext keyUsage=critical,keyCertSign,cRLSign \
+          -keyout ca.key -out "$out/ca.pem"
+        for name in gateway customer; do
+          openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+            -subj "/CN=$name.ipsec.test/serialNumber=FGT60F0000000001/emailAddress=$name@ipsec.test" -keyout "$out/$name.key" -out "$name.csr"
+          cat > extensions <<EOF
+        basicConstraints=critical,CA:false
+        keyUsage=critical,digitalSignature
+        subjectAltName=DNS:$name.ipsec.test
+        EOF
+          openssl x509 -req -in "$name.csr" -extfile extensions -CA "$out/ca.pem" \
+            -CAkey ca.key -CAcreateserial -days 36500 -out "$out/$name.pem"
+        done
+        rm "$out"/ca.srl
+      '';
+    certs = issue "initial";
     credentials = name: {
       ca = "${certs}/ca.pem";
       certificate = "${certs}/${name}.pem";
@@ -55,7 +57,7 @@ top: {lib, ...}: {
         gatewayOuter = "2001:db8:1::2";
         customerOuter = "2001:db8:1::3";
         gatewayIdIke = "@gateway.ipsec.test";
-        customerIdIke = "@customer.ipsec.test";
+        customerIdIke = "CN=customer.ipsec.test, serialNumber=FGT60F0000000001, emailAddress=customer@ipsec.test";
         workload = ["10.66.0.6" "fd42:66::6"];
         customer = ["10.67.0.7" "fd42:67::7"];
         localSubnets = ["10.66.0.0/24" "fd42:66::/64"];
@@ -151,7 +153,7 @@ top: {lib, ...}: {
                 localId = site.gatewayIdIke;
                 remoteId = site.customerIdIke;
                 inherit (site) localSubnets remoteSubnets forceEncapsulation;
-                initiate = false;
+                initiate = lib.mkIf (name == "site4") false;
                 ikeProposals = ["aes256-sha256-prfsha256-ecp384"];
                 espProposals = ["aes256gcm16-ecp384"];
                 swanctl = {
@@ -220,8 +222,7 @@ top: {lib, ...}: {
           tcpdump = "${lib.getExe guestPkgs.tcpdump}"
           permitted, restricted, media_port = ${toString permitted}, ${toString restricted}, ${toString mediaPort}
           old_psk = "${psk}"
-          accepted_ca = "${certs}/ca.pem"
-          unrelated_ca = "${../../etcd/checks/fixtures/ca.pem}"
+          new_certs = "${issue "replacement"}"
         ''
         + builtins.readFile ./gateway/test.py;
     });
