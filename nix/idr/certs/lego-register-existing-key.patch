@@ -1,0 +1,25 @@
+diff --git a/cmd/cmd_accounts_register.go b/cmd/cmd_accounts_register.go
+--- a/cmd/cmd_accounts_register.go
++++ b/cmd/cmd_accounts_register.go
+@@ -63,6 +63,12 @@ func handleRegistration(ctx context.Context, cmd *cli.Command, lazyClient lzSetU
+ 		}
+ 
+ 		reg, err := client.Registration.ResolveAccountByKey(ctx)
++
++		problem := &acme.ProblemDetails{}
++		if allowRegister && errors.As(err, &problem) && problem.Type == acme.AccountDoesNotExistErrorType {
++			// An earlier run failed before it could register the key.
++			reg, err = registerAccount(ctx, cmd, client)
++		}
+ 		if err != nil {
+ 			return fmt.Errorf("resolve account by key: %w", err)
+ 		}
+@@ -86,8 +92,6 @@ func handleRegistration(ctx context.Context, cmd *cli.Command, lazyClient lzSetU
+ 
+ 			reg, err := registerAccount(ctx, cmd, client)
+ 			if err != nil {
+-				_ = accountsStorage.Delete(account)
+-
+ 				return fmt.Errorf("could not complete registration: %w", err)
+ 			}
+ 

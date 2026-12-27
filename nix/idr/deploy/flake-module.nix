@@ -10,6 +10,12 @@ top: {
       deploy = config.flake.deploy;
       projectConfig = (getSystem system).devshells.default.idr.sshConfig;
     };
+  deployRs = lib.mapAttrs (system: _:
+    import ./deploy-rs.nix {
+      inherit (top) inputs;
+      inherit system;
+    })
+  top.inputs.deploy-rs.lib;
 in {
   options.flake.deploy = lib.mkOption {
     type = lib.types.attrsOf lib.types.anything;
@@ -38,7 +44,7 @@ in {
         then 600
         else rolling + 120;
       activationTimeout = lib.mkDefault (config.flake.deploy.activationTimeout or defaultTimeout);
-      baseActivation = top.inputs.deploy-rs.lib.${system}.activate.nixos machine;
+      baseActivation = deployRs.${system}.lib.activate.nixos machine;
       activation =
         if isMicroVM
         then machine.config.idr.microvmGuest.guardActivation {activation = baseActivation;}

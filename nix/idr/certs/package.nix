@@ -2,11 +2,14 @@
   pkgs,
   certs,
 }: let
+  lego = pkgs.lego.overrideAttrs (old: {
+    patches = (old.patches or []) ++ [./lego-register-existing-key.patch];
+  });
   # umask is process-wide. Other parallel issuers and SOPS keep 0077.
   webroot = pkgs.writers.writeNu "lego-webroot" ''
     def --wrapped main [...args] {
       umask rwxr-xr-x | ignore
-      exec ${pkgs.lib.getExe' pkgs.lego "lego"} ...$args
+      exec ${pkgs.lib.getExe' lego "lego"} ...$args
     }
   '';
   compiler = pkgs.haskellPackages.ghcWithPackages (p: with p; [aeson bytestring containers crypton directory filepath process temporary time]);
@@ -30,7 +33,7 @@ in
       "--prefix"
       "PATH"
       ":"
-      (pkgs.lib.makeBinPath [pkgs.lego pkgs.sops pkgs.gitMinimal pkgs.coreutils pkgs.openssl pkgs.libidn2])
+      (pkgs.lib.makeBinPath [lego pkgs.sops pkgs.gitMinimal pkgs.coreutils pkgs.openssl pkgs.libidn2])
     ];
   } ''
     source ${../../scripts}/idr-update-certs.nu

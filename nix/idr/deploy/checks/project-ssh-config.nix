@@ -6,15 +6,34 @@ top: {lib, ...}: {
   }: let
     project = config.checks.mk-project;
     sshModule = pkgs.writeText "project-ssh-flake-module.nix" ''
-      _: {
+      top: {
         perSystem = {
           devshells.default.idr.sshConfig = '''
             Host build-host
               HostName 127.0.0.1
               User deploy
               Port 2222
+              ControlMaster auto
+              ControlPath /home/operator/.ssh/idr-%C
           ''';
         };
+        flake.deploy.nodes = let
+          inherit (top.config.flake.nixosConfigurations.test-machine) pkgs;
+          deployRs = import "''${top.inputs.idr}/nix/idr/deploy/deploy-rs.nix" {
+            inherit (top.inputs.idr) inputs;
+            inherit (pkgs.stdenv.hostPlatform) system;
+          };
+        in
+          pkgs.lib.genAttrs ["app-1" "app-2"] (version: {
+            hostname = "user-host";
+            sshUser = "deploy";
+            profiles.app = {
+              user = "deploy";
+              profilePath = "/home/deploy/app";
+              # Longer than the deployer needs to log in and confirm.
+              path = deployRs.lib.activate.custom (pkgs.writeTextDir "version" version) "sleep 5";
+            };
+          });
       }
     '';
     userConfig = pkgs.writeText "operator-ssh-config" ''
@@ -26,6 +45,8 @@ top: {lib, ...}: {
         HostName 127.0.0.1
         User deploy
         Port 2222
+      Host test-machine
+        ControlPersist 10m
       Host *
         ControlMaster auto
         ControlPath /tmp/user-ssh-%r@%h:%p
@@ -137,6 +158,7 @@ top: {lib, ...}: {
       };
 
       testScript = ''
+        import json
         import shlex
 
         def operator(command):
@@ -166,6 +188,11 @@ top: {lib, ...}: {
             assert settings["hostname"] == "127.0.0.1", settings
             assert settings["user"] == "deploy", settings
             assert settings["port"] == "2222", settings
+            assert settings["controlmaster"] == "auto", settings
+            assert settings["controlpath"].startswith("/home/operator/.ssh/idr-"), settings
+
+        with subtest("multiplexing stays off for other hosts despite the user's settings"):
+            settings = ssh_config("user-host")
             assert settings["controlmaster"] == "false", settings
             # OpenSSH omits ControlPath from -G output when it is set to none.
             assert "controlpath" not in settings, settings
@@ -177,6 +204,30 @@ top: {lib, ...}: {
             assert settings["port"] == "2223", settings
             assert ssh_config("build-host printf 123 true")["hostname"] == "127.0.0.1"
             assert ssh_config("-p 2222 -o UserKnownHostsFile=/dev/null build-host")["userknownhostsfile"] == "/dev/null"
+
+        with subtest("deployment SSH options disable the user's persistent connection sharing"):
+            ssh_opts = json.loads(operator("nix --offline eval --json .#deploy.nodes.test-machine.sshOpts"))
+            assert "-F" in ssh_opts, ssh_opts
+            settings = ssh_config("test-machine " + shlex.join(ssh_opts))
+            assert settings["controlpersist"] == "600", settings
+            assert settings["controlmaster"] == "false", settings
+            assert "controlpath" not in settings, settings
+
+        with subtest("a version that was rolled back without a confirmation stays when it is deployed again"):
+            deploy = "direnv exec . deploy -s .#{} -- --offline"
+            deployed = "direnv exec . ssh user-host cat /home/deploy/app/version"
+            operator(deploy.format("app-1"))
+            path = operator("nix --offline build --no-link --print-out-paths .#deploy.nodes.app-2.profiles.app.path").strip()
+            # As when the deployer is cut off before it confirms.
+            unconfirmed = (
+                f"direnv exec . ssh user-host {path}/activate-rs activate {path} --profile-path /home/deploy/app"
+                " --temp-path /tmp --confirm-timeout 1 --auto-rollback --magic-rollback 2>&1"
+            )
+            output = machine.fail("su - operator -c " + shlex.quote("cd project && " + unconfirmed))
+            assert "Timeout elapsed for confirmation" in output, output
+            assert operator(deployed) == "app-1"
+            operator(deploy.format("app-2"))
+            assert operator(deployed) == "app-2"
       '';
     });
   };

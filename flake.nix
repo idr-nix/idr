@@ -81,6 +81,41 @@
         reviewIntervalSec = 90 * 24 * 60 * 60;
       };
 
+      idr.reminders.deploy-rs-canary = {
+        description = ''
+          Check whether the deploy-rs input contains commit 61b01e23 of
+          https://github.com/serokell/deploy-rs/pull/415: then
+          `activation_confirmation` in src/bin/activate.rs removes its
+          canary file when the confirmation fails.
+
+          `nix flake update deploy-rs` brings it. Then remove
+          nix/idr/deploy/remove-canary.patch and its line in
+          nix/idr/deploy/deploy-rs.nix, build the checks project-ssh-config,
+          local-vm-rollback and microvm-management, and remove this reminder.
+        '';
+        lastReviewedAt = 1798329600; # 2026-12-27 UTC
+        reviewIntervalSec = 90 * 24 * 60 * 60;
+      };
+
+      idr.reminders.lego-existing-key = {
+        description = ''
+          Check whether Lego registers an account key that a failed first run
+          left unregistered, and never deletes the key: `handleRegistration`
+          in cmd/cmd_accounts_register.go. Lego 5.6.0 instead fails every
+          later run with accountDoesNotExist, and deletes a key that the
+          server refuses to register.
+
+          When nixpkgs has 5.10.0 or newer, the patch must also remove the
+          deletion after a failure to set up the client, which is new there.
+          Once Lego does both itself, use pkgs.lego in
+          nix/idr/certs/package.nix, remove
+          nix/idr/certs/lego-register-existing-key.patch, build the check
+          certificates-renew, and remove this reminder.
+        '';
+        lastReviewedAt = 1798329600; # 2026-12-27 UTC
+        reviewIntervalSec = 90 * 24 * 60 * 60;
+      };
+
       perSystem = {
         pkgs,
         system,

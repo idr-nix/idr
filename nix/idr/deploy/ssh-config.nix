@@ -16,6 +16,8 @@
     ${projectConfig}
     ${extraConfig}
     Host *
+      ControlMaster no
+      ControlPath none
       Include ~/.ssh/config
       Include /etc/ssh/ssh_config
     ${lib.concatStringsSep "\n" (lib.mapAttrsToList (name: node: let

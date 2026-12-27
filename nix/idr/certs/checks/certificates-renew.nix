@@ -18,8 +18,24 @@ top: {lib, ...}: {
 
         with subtest("issue a certificate with a custom persistent Lego directory"):
             prepare_certificates("${./fixtures/certificates-role.nix}")
+            # It fails until its webroot exists. Declared here, since a later
+            # change would evaluate the development shell again.
+            blocked = 'tls-blocked = certificate "fourth.example.test" ./certs.enc.yaml {legoFlags = ["--http" "--http.webroot" "/var/lib/acme-blocked"];};'
+            operator("sed -i " + shlex.quote("/idr.secrets = {/a " + blocked) + " nix/role/tls/flake-module.nix")
             update = 'direnv exec . env LEGO_PATH="$PWD/.data/custom-acme" idr-update-certs tls-first'
-            operator(update)
+            other = 'direnv exec . env LEGO_PATH="$PWD/.data/other-acme" idr-update-certs tls-second'
+            binding = "LEGO_EAB=true LEGO_EAB_KID=unknown LEGO_EAB_HMAC=" + "c3ludGhldGlj" * 4
+            # The first run on each account fails: before it registers the
+            # account's key, and because the server refuses to register it.
+            for directory, failing, reason, working in [
+                ("custom-acme", update.replace("tls-first", "tls-blocked"), "webroot path does not exist", update),
+                ("other-acme", other.replace("LEGO_PATH", binding + " LEGO_PATH"), "acme:error:unauthorized", other),
+            ]:
+                output = machine.fail("su - operator -c " + shlex.quote("cd project && " + failing + " 2>&1"), timeout=900)
+                assert reason in output, output
+                operator(f"find .data/{directory} -path '*/accounts/*' -name '*.key' -exec sha256sum {{}} + > /tmp/account-key.sha256")
+                operator(working)
+                operator("sha256sum --check /tmp/account-key.sha256")
             operator("test ! -e .data/lego")
             operator("bash -o pipefail -c " + shlex.quote("find .data/custom-acme -path '*/accounts/*' -type f -exec sha256sum {} + | sort > /tmp/account-before.sha256"))
             original = decrypt("nix/role/tls/certs.enc.yaml")

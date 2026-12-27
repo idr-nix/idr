@@ -49,6 +49,27 @@ top: {lib, ...}: {
             operator("git diff --exit-code -- nix/role/tls/certs.enc.yaml nix/role/tls/certs.enc.json")
             operator("git ls-files --error-unmatch nix/role/tls/certs.enc.yaml nix/role/tls/certs.enc.json")
 
+        with subtest("certificates with the same first domain and server keep their own domains and keys"):
+            public_keys = []
+            for path, name, domains in [
+                ("nix/role/tls/certs.enc.yaml", "tls-second", ["second.example.test"]),
+                ("nix/role/tls/certs.enc.json", "tls-shared", ["second.example.test", "fourth.example.test"]),
+            ]:
+                machine.succeed("printf %s " + shlex.quote(decrypt(path)[name + "_cert"]) + " > /tmp/issued.pem")
+                names = machine.succeed("openssl x509 -noout -ext subjectAltName -in /tmp/issued.pem").splitlines()[1]
+                assert {entry.strip() for entry in names.split(",")} == {"DNS:" + domain for domain in domains}, names
+                public_key = machine.succeed("openssl x509 -noout -pubkey -in /tmp/issued.pem")
+                saved_key = operator(
+                    "bash -euo pipefail -c "
+                    + shlex.quote(
+                        'SOPS_AGE_KEY_FILE="$HOME/.config/idr/operator.age" sops decrypt --extract '
+                        + f"""'["{name}_cert_key"]' {path} | openssl pkey -pubout"""
+                    )
+                )
+                assert saved_key == public_key, f"{name} was saved with another certificate's key"
+                public_keys.append(public_key)
+            assert public_keys[0] != public_keys[1]
+
         with subtest("forced rotation honors a pinned key in the same file"):
             file = "nix/role/tls/certs.enc.yaml"
             first_key = saved_public_key(file, "tls-first_cert_key")

@@ -109,7 +109,12 @@ top: {
           }
         ];
       };
-      installedProfile = top.inputs.deploy-rs.lib.${machine.pkgs.stdenv.hostPlatform.system}.activate.nixos installedMachine;
+      installedProfile =
+        (import ../deploy/deploy-rs.nix {
+          inherit (top) inputs;
+          inherit (machine.pkgs.stdenv.hostPlatform) system;
+        }).lib.activate.nixos
+        installedMachine;
     in
       (machine.extendModules {
         modules = [

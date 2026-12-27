@@ -21,6 +21,8 @@ in {
     tls-first = certificate "first.example.test" ./certs.enc.yaml {} // {rotate = null;};
     tls-second = certificate "second.example.test" ./certs.enc.yaml {};
     tls-third = certificate "third.example.test" ./certs.enc.json {};
+    # The first domain and the server of tls-second.
+    tls-shared = certificate "second.example.test" ./certs.enc.json {domains = ["second.example.test" "fourth.example.test"];};
     # As from a private authority, which the fixture's ACME server stands for.
     tls-fourth = certificate "second.example.test" ./certs.enc.yaml {acmeServer = "https://acme.test:14000/dir?private";};
     # Made by the updater itself, with no ACME account.

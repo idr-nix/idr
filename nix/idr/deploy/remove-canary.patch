@@ -1,0 +1,37 @@
+Upstream commit 61b01e23ece40248146d0dc4cea94ed6d5b47960, without its test.
+
+diff --git a/src/bin/activate.rs b/src/bin/activate.rs
+--- a/src/bin/activate.rs
++++ b/src/bin/activate.rs
+@@ -380,7 +380,7 @@ pub async fn activation_confirmation(
+ 
+     debug!("Creating notify watcher");
+ 
+-    let (_watcher, done) = confirmation_watcher(&temp_path, &lock_path)?;
++    let (watcher, done) = confirmation_watcher(&temp_path, &lock_path)?;
+ 
+     debug!("Creating canary file");
+ 
+@@ -388,9 +388,19 @@ pub async fn activation_confirmation(
+         .await
+         .map_err(ActivationConfirmationError::CreateConfirmFile)?;
+ 
+-    danger_zone(done, confirm_timeout)
+-        .await
+-        .map_err(ActivationConfirmationError::WaitingError)
++    let confirmed = danger_zone(done, confirm_timeout).await;
++    drop(watcher);
++
++    // A canary left behind would make the next 'wait' for this closure return at once.
++    if confirmed.is_err() {
++        match fs::remove_file(&lock_path).await {
++            Ok(()) => debug!("Removed canary file at {}", lock_path.display()),
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
++            Err(e) => debug!("Failed to remove canary file: {}", e),
++        }
++    }
++
++    confirmed.map_err(ActivationConfirmationError::WaitingError)
+ }
+ 
+ #[cfg(test)]

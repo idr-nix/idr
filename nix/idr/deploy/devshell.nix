@@ -6,16 +6,15 @@ top: {
   ...
 }: let
   scripts = ../../scripts;
-  upstreamDeploy = top.inputs.deploy-rs.packages.${pkgs.stdenv.hostPlatform.system}.default;
-  patchedDeploy = upstreamDeploy.overrideAttrs (old: {
-    # Remote derivation copies should honor the same signature policy as local deployments.
-    patches = (old.patches or []) ++ [./remote-build-signatures.patch];
-  });
+  deployRs = import ./deploy-rs.nix {
+    inherit (top) inputs;
+    inherit (pkgs.stdenv.hostPlatform) system;
+  };
   # Demarcated output pipes the remote activation through deploy, which exits
   # when activation fails and so interrupts the machine's automatic rollback.
   deploy = pkgs.symlinkJoin {
     name = "deploy-rs";
-    paths = [patchedDeploy];
+    paths = [deployRs.package];
     nativeBuildInputs = [pkgs.makeWrapper];
     postBuild = ''
       wrapProgram $out/bin/deploy --add-flags --no-demarcate-output
@@ -97,6 +96,4 @@ in {
     }
   ];
   packages = [pkgs.qemu];
-  # deploy-rs.lib.activate.nixos still embeds this package's activation helper.
-  idr.additionalPaths = [upstreamDeploy];
 }

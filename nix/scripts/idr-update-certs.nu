@@ -66,8 +66,8 @@ def cert-domains [cert_name: string, sops_file: string] {
   | str replace "DNS:" ""
 }
 
-# Lego keys accounts by host and certificates by first domain. Separate
-# directories, including two provisioners on the same host.
+# Lego keys accounts by host. Separate directories, including two provisioners
+# on the same host.
 def lego-path [server: string] {
   if $server == "https://acme-v02.api.letsencrypt.org/directory" { return $env.LEGO_PATH }
   $env.LEGO_PATH | path join "issuers" ($server | hash sha256)
@@ -82,9 +82,10 @@ def account-exists [server: string, email: string] {
   }
   let account_dir = [(lego-path $server) "accounts" ($authority | str replace --all --regex '[:\\]' "_") $email] | path join
 
-  let account_file_exists = [$account_dir "account.json"] | path join | path exists
+  # A first run that failed leaves the account's key without a registration.
+  let registered = (try { open ($account_dir | path join "account.json") | get registration.status } | default "") != ""
   let key_file_exists = [$account_dir $"($email).key"] | path join | path exists
-  $account_file_exists and $key_file_exists
+  $registered and $key_file_exists
 }
 
 def validate-chain [base: string, names: list<string>] {
@@ -135,10 +136,12 @@ def issue-cert [entry: record] {
       ["--private-key" $"($base).key" "--reuse-key"]
     } else { [] }
 
+    # The order does not name the certificate it replaces: an authority
+    # refuses that from another account, as after a change of `email`.
     do --capture-errors {
       let webroot = ($env.LEGO_HTTP_WEBROOT? | default "") != "" or ($flags | any {|f| $f == "--http.webroot" or ($f | str starts-with "--http.webroot=")})
       let lego = if $webroot { $env.IDR_LEGO_WEBROOT } else { "lego" }
-      ^$lego run --server $server --cert.name $cert_id --renew-force --force-cert-domains --no-random-sleep --pem -a -m $cert.email ...$reuse ...$flags ...($cert.domains | each {|d| ["-d" $d]} | flatten)
+      ^$lego run --server $server --cert.name $cert_id --renew-force --ari-disable --force-cert-domains --no-random-sleep --pem -a -m $cert.email ...$reuse ...$flags ...($cert.domains | each {|d| ["-d" $d]} | flatten)
     }
 
     validate-chain $base $cert.domains

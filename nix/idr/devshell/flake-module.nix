@@ -46,8 +46,6 @@ top: args @ {
     sshTemplate = pkgs.writeText "idr-ssh-config.template" (
       ''
         Host *
-          ControlMaster no
-          ControlPath none
           UserKnownHostsFile "''${PRJ_DATA_DIR}/@AGENT_PREFIX@.known_hosts" ~/.ssh/known_hosts ~/.ssh/known_hosts2
 
       ''
