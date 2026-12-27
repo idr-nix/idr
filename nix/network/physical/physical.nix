@@ -298,7 +298,9 @@ in {
         after = ["idr-physical-networkd.service"];
         # Workloads resolve names through it as a deployment reloads them.
         stopIfChanged = false;
-        reloadTriggers = [config.environment.etc."systemd/resolved.conf".source];
+        reloadTriggers =
+          [config.environment.etc."systemd/resolved.conf".source]
+          ++ map (name: config.environment.etc."systemd/dns-delegate.d/${name}.dns-delegate".source) (lib.attrNames config.services.resolved.dnsDelegates);
         # Keep the physical resolver off the host's system bus.
         environment.DBUS_SYSTEM_BUS_ADDRESS = "unix:path=/run/systemd/resolve/bus";
         serviceConfig = networkDaemon {
@@ -328,13 +330,16 @@ in {
         before = ["network.target"];
         stopIfChanged = false;
         reloadTriggers = [networkDirectory];
-        restartTriggers = [netdevDirectory];
+        restartTriggers = [netdevDirectory config.environment.etc."systemd/networkd.conf".source];
         environment.DBUS_SYSTEM_BUS_ADDRESS = "unix:path=/run/systemd/netif/bus";
         serviceConfig = networkDaemon {
           Type = "notify-reload";
           ExecStart = "${config.systemd.package}/lib/systemd/systemd-networkd";
           ExecStartPre = "+${syncNetworks}";
           ExecReload = ["+${syncNetworks}" "${pkgs.coreutils}/bin/kill -HUP $MAINPID"];
+          # The next process does not see rules that this one made
+          # (ManageForeignRoutingPolicyRules=no). Remove the withdrawn ones first.
+          ExecStop = ["+${syncNetworks}" "-${config.systemd.package}/bin/networkctl reload"];
           RestartKillSignal = "SIGUSR2";
           FileDescriptorStoreMax = 512;
           Restart = "on-failure";

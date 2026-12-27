@@ -14,6 +14,7 @@ import IDR.Common.File qualified as File
 import IDR.Common.NetworkNamespace qualified as NS
 import IDR.Common.Process
 import IDR.Common.State (decodeJson, encodeState)
+import IDR.Netlink (inNamespace)
 import IDR.Network.Config
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
@@ -78,7 +79,11 @@ ownedGroup = "4272"
 assignedGroup :: String
 assignedGroup = "4273"
 
+-- /proc/sys/net shows the network namespace of the thread that opens it.
+sysctls :: Namespace -> [String] -> IO [String]
+sysctls ns keys = inNamespace ns.path (mapM (fmap (B.unpack . B.strip) . B.readFile . ("/proc/sys" </>)) keys)
+
 sysctl :: Namespace -> String -> String -> IO ()
 sysctl ns key desired = do
-  old <- feed ns ["sysctl", "-n", key] ""
-  when (words old /= [desired]) $ run ns ["sysctl", "-qw", key ++ "=" ++ desired]
+  old <- sysctls ns [key]
+  when (old /= [desired]) $ run ns ["sysctl", "-qw", key ++ "=" ++ desired]

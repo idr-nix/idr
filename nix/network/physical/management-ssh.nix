@@ -88,12 +88,14 @@ in {
           }))
       entries);
       # NixOS opens the configured ports on every host interface. Guard
-      # excluded interfaces even before the namespace manager starts.
+      # excluded interfaces even before the namespace manager starts. It
+      # marks what a local link grants.
       networking.nftables.tables.idr_ssh = {
         family = "inet";
         content = ''
           chain input {
             type filter hook input priority filter - 1; policy accept;
+            iifgroup 4272 meta mark 0x494452 accept
             iifname != { "lo", "idr-physical" } ct state new tcp dport { ${lib.concatMapStringsSep ", " toString cfg.ports} } drop
           }
         '';

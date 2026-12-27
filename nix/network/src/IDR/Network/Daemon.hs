@@ -17,7 +17,7 @@ import Data.ByteString.Char8 qualified as B
 import Data.ByteString.Lazy.Char8 qualified as BL
 import Data.Char (isHexDigit)
 import Data.IORef
-import Data.List (isSuffixOf, nub)
+import Data.List (isSuffixOf, nub, (\\))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as M
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
@@ -177,7 +177,7 @@ retire = do
       File.removeIfExists receipt
     when cleaned (File.removeIfExists path)
   File.listIfPresent readyDir >>= mapM_ (File.removeIfExists . (readyDir </>))
-  forM_ ["status.json", "applied.json", "switch.json", "connectivity.json"] $ \file -> File.removeIfExists (runtime </> file)
+  forM_ ["status.json", "applied.json", "opened.json", "switch.json", "connectivity.json"] $ \file -> File.removeIfExists (runtime </> file)
   -- The retire unit is conditioned on the root pin and needs it to
   -- retry any host routes still recorded in the journal.
   checkRetirement mtuFaults
@@ -362,21 +362,33 @@ reconcile mtu source workspaceId previous notices trigger requested = do
         ]
   (blocked, blockedSpaces) <- requirements cfg active good absent
   mark "readiness"
-  when commit $ pooledForConcurrentlyN_ 8 (M.toList routed) $ \(name, g) -> do
+  -- After a boot no earlier publications serve clients. A receiver that is
+  -- not ready then holds back only its own, until they have opened once.
+  let booting = null stale && isNothing applied
+  opened <- if booting then fromMaybe M.empty <$> readSaved 1 (runtime </> "opened.json") else pure M.empty
+  published <- forResources 8 [name | commit, name <- M.keys routed] $ \name -> do
     let ready peer = M.member peer active && not (any (\d -> d.namespace == peer && d.required) absent)
         -- Publications can be declared on the namespace itself, without
         -- identifying which member owns the listening socket.
         connected l = null (deferred l.remote) || ((l.here, l.there) `elem` good && ready l.there && l.there `notElem` blockedSpaces)
-    when (ready name && all connected (connections ns name)) $ void . observe faults (name.label ++ "/publish") $ do
-      firewall (Firewall.publish ns g)
-      -- Draining TCP links may keep the journal for hours. Apply each
-      -- UDP handoff once, or a scan would evict the new sessions too.
-      let live = Firewall.publications ns name
-          receipt = udpReceipt name
-      oldPolicy <- readSaved 1 (runtime </> receipt)
-      when (oldPolicy /= Just live) $ do
-        Handoff.prune (ns M.! name) oldPolicy live
-        state receipt live
+        waiting = [l.there | l <- connections ns name, not (connected l)]
+        closed = waiting \\ M.findWithDefault [] name opened
+        withhold = M.adjust (\s -> s {links = M.adjust (\e -> e {publish = []}) name s.links})
+    if not (ready name && (booting || null waiting))
+      then pure Nothing
+      else observe faults (name.label ++ "/publish") $ do
+        firewall (Firewall.publish (foldr withhold ns closed) (routed M.! name))
+        -- Draining TCP links may keep the journal for hours. Apply each
+        -- UDP handoff once, or a scan would evict the new sessions too.
+        let live = Firewall.publications ns name
+            receipt = udpReceipt name
+        oldPolicy <- readSaved 1 (runtime </> receipt)
+        when (oldPolicy /= Just live) $ do
+          Handoff.prune (ns M.! name) oldPolicy live
+          state receipt live
+        pure (map (.there) (connections ns name) \\ closed)
+  let open = M.union published opened
+  when (booting && open /= opened) (state "opened.json" open)
   mark "publish"
   -- A client can connect until the publisher replaces DNAT. Sample
   -- conntrack after that transaction, before retiring either endpoint.

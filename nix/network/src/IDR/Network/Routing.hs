@@ -5,7 +5,7 @@
 -- let two links carry the same CIDR for different kinds of traffic.
 module IDR.Network.Routing (check, install, removeRoutes, publicationDevices) where
 
-import Control.Monad (filterM, forM_, unless, when)
+import Control.Monad (forM_, unless, when)
 import Data.IP (IP)
 import Data.List (isPrefixOf, isSuffixOf, nub, (\\))
 import Data.Map.Strict qualified as M
@@ -282,9 +282,9 @@ forwarding ns devices links = do
         | otherwise = ("net/ipv6/conf/all/forwarding", Nothing)
       wanted = nub [setting f d | (f, nic) <- concatMap (transit ns) links, Just d <- [M.lookup nic devices]]
       current = [setting f d | d <- M.elems devices, f <- [V4, V6]]
-      disabled (path, _) = (== ["0"]) . words <$> feed ns ["sysctl", "-n", path] ""
-  changes <- filterM disabled wanted
-  let owned = nub (saved ++ changes)
+  values <- sysctls ns (map fst wanted)
+  let changes = [s | (s, "0") <- zip wanted values]
+      owned = nub (saved ++ changes)
       keep = filter (`elem` wanted) owned
   when (owned /= saved) (state key owned)
   forM_ changes $ \(path, _) -> run ns ["sysctl", "-qw", path ++ "=1"]

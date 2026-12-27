@@ -192,7 +192,11 @@
       };
       serviceConfig =
         {IPAccounting = true;}
-        // lib.optionalAttrs udp {RuntimeDirectory = name;}
+        // lib.optionalAttrs udp {
+          RuntimeDirectory = name;
+          # Each client takes a descriptor, up to maxConnections.
+          LimitNOFILE = "infinity";
+        }
         // lib.optionalAttrs ((p.targetGroup or null) != null) {SupplementaryGroups = [p.targetGroup];};
     };
   built = lib.mapAttrs unit (lib.filterAttrs (_: p: valid p && spaces ? ${p.dst} && (spaces ? ${p.src} || p.src == dns.serverName)) sockets);

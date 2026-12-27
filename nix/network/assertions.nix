@@ -63,7 +63,7 @@
         && separate rest);
   in
     lib.all separate (lib.attrValues (lib.groupBy (r: r.rank) routes));
-  publications = name: lib.concatMap (s: s.links.${name}.publish or []) (lib.attrValues spaces);
+  publications = name: lib.concatMap (s: s.links.${name}.publish or []) (lib.attrValues members);
   declared = lib.attrNames cfg.providers;
   inherit (cfg.physical) ssh;
   usableName = name: !(lib.elem name ["." ".." "lo"]) && builtins.match "idr[-pvn].*" name == null;
@@ -157,7 +157,7 @@ in
         message = "A networkd device in ${name} uses a name reserved for namespace infrastructure.";
       }
       {
-        assertion = !s.host || (s.networkd.networks == {} && s.networkd.netdevs == {});
+        assertion = !s.host || lib.all (key: resolve key != name || (cfg.namespaces.${key}.networkd.networks == {} && cfg.namespaces.${key}.networkd.netdevs == {})) (lib.attrNames cfg.namespaces);
         message = "Set systemd.network.networks and systemd.network.netdevs on the machine for ${name}.";
       }
       {

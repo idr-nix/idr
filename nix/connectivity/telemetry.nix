@@ -96,7 +96,7 @@ in {
       # the daemon's unit, its socket would wait for the collector's
       # namespace and the daemon for the socket, while the mesh, which makes
       # that namespace, can need the daemon.
-      idr.telemetry.sources.idr-connectivity-traces.traces.changes = {};
+      idr.telemetry.sources.idr-connectivity-traces = lib.mkIf config.idr.telemetry.collecting {traces.changes = {};};
       idr.telemetry.sources.idr-connectivity = {
         units = ["idr-connectivity.service"] ++ lib.optionals config.idr.telemetry.collecting ["${proxy}.socket" "${proxy}.service"];
         metrics.connectivity = {

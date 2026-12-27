@@ -313,7 +313,9 @@ can use a Unix listener unless you set `listenGroup`. Give the proxy
 With `host` and `port`, applications use the original name, port and TLS
 settings. IDR maps the name to loopback in the caller and resolves it
 again in the destination namespace. Each UDP client has a session until
-`idleSeconds` elapse without traffic. `maxConnections` limits concurrent
+`idleSeconds` elapse without traffic. When a client's datagrams go
+unanswered for that long, the proxy resolves the name again and moves to a
+new address if the current one is gone. `maxConnections` limits concurrent
 clients per proxy.
 
 ### Assign interfaces
@@ -495,8 +497,10 @@ devices exist.
 }
 ```
 
-`firewall.input` runs before `inbound`. `firewall.output` filters traffic
-to the peer. A table can further restrict access. The peer still checks
+`firewall.input` runs before `inbound`, on connections from the peer
+namespace itself: it does not see the clients of a published port.
+`firewall.output` filters traffic to the peer, except what `natSources`
+translates. A table can further restrict access. The peer still checks
 the source and its own grants.
 
 Use `physical.extraForwardRules` for forwarding between interfaces inside
@@ -525,7 +529,18 @@ on the link.
 Use the usual NixOS deployment. Link rules, routes and publications change
 while applications run. Management SSH takes effect during network preparation.
 A publisher switches its application ports together once all
-units in the receiving namespaces have their network prerequisites.
+units in the receiving namespaces have their network prerequisites. After
+a boot it opens each receiver's ports as soon as that receiver is ready.
+A change of `systemd.network.config` restarts the uplinks' networkd,
+`idr-physical-networkd.service`, in under a second. Addresses, routes
+and open connections stay, except an uplink's temporary IPv6 address:
+networkd replaces it, which ends the connections from it. A lookup
+through `physical` that is not cached can fail meanwhile. A change of
+`systemd.network.networks` only reloads it. networkd removes routes that
+another program, such as a routing daemon, adds to an uplink. To keep them, set
+`systemd.network.config.networkConfig.ManageForeignRoutes = false`:
+networkd then also keeps a route it made before a restart after you
+withdraw that route.
 Losing a link does not stop running applications. IDR retries
 failed changes and reports them. A switch fails if required resources
 stay unavailable past `activationTimeoutSeconds`. The deployment tool

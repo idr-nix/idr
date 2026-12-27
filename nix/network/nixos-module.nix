@@ -402,14 +402,17 @@ in {
         })
         (lib.mkIf (!config.networking.nftables.enable) {
           extraCommands = ''
+            ${lib.optionalString (config.networking.firewall.checkReversePath != false) "ip46tables -t mangle -I nixos-fw-rpfilter -m devgroup --src-group 4272 -j RETURN"}
             iptables -A nixos-fw -m devgroup --src-group 4272 -m mark --mark 0x494452 -j ACCEPT
             ip6tables -A nixos-fw -m devgroup --src-group 4272 -m mark --mark 0x494452 -j ACCEPT
           '';
         })
       ];
+      # The routes on IDR's links are safe from networkd, which does not manage
+      # these links. Without ManageForeignRoutes, a restarted networkd forgets
+      # its own routes and never withdraws them.
       systemd.network.config.networkConfig = lib.mkIf (config.systemd.network.enable && connected.root != {}) {
         ManageForeignRoutingPolicyRules = lib.mkDefault false;
-        ManageForeignRoutes = lib.mkDefault false;
       };
     })
     (lib.mkIf cfg.enable proxyConfig)

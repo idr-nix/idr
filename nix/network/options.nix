@@ -101,7 +101,7 @@
       targetGroup = optional types.nonEmptyStr "Group to use when connecting to a Unix socket.";
       host = optional types.nonEmptyStr "For transparent forwarding, map this DNS name to a local loopback address.";
       port = optional types.port "Port of the transparent proxy, on both sides.";
-      idleSeconds = option types.ints.positive 90 "Idle lifetime of a UDP session or an idle TCP proxy process, in seconds.";
+      idleSeconds = option types.ints.positive 90 "Idle lifetime of a UDP session or an idle TCP proxy process, in seconds. A UDP proxy with `host` resolves the name again when a client's datagrams have gone unanswered for this long.";
       maxConnections = option types.ints.positive 256 "Maximum number of simultaneous connections or UDP clients.";
     };
   };
@@ -173,8 +173,8 @@
         publish = option (types.attrsOf publish) {} "Named ports or port ranges to forward from the peer into this namespace.";
         proxies = option (types.attrsOf proxy) {} "Socket proxies listening here and connecting in the peer namespace.";
         symmetric = option types.bool true "Send replies to published connections back through the incoming link.";
-        firewall.input = option types.lines "" "nftables rules for new connections from the peer before checking inbound grants.";
-        firewall.output = option types.lines "" "nftables rules for traffic to the peer, after source validation.";
+        firewall.input = option types.lines "" "nftables rules for new connections from the peer namespace itself, before checking inbound grants. The clients of a published port do not pass them.";
+        firewall.output = option types.lines "" "nftables rules for traffic to the peer, after source validation. What `natSources` translates does not pass them.";
         natSources = mkOption {
           type = types.attrsOf (types.submodule ({name, ...}: {
             options = {
@@ -229,7 +229,7 @@ in {
       match.macAddress = optional (types.strMatching "([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}") "MAC address of a dedicated interface.";
       parent = optional interface "Parent device in the uplink namespace for a virtual interface.";
       mode = optional (types.strMatching "[a-z0-9]+") "Virtual device mode. Defaults to l2 for ipvlan and bridge for macvlan.";
-      addresses = option ipList [] "Static addresses in CIDR notation. Use networkd.networks on the namespace for further configuration.";
+      addresses = option ipList [] "Static addresses in CIDR notation, set without duplicate address detection. Use networkd.networks on the namespace for further configuration.";
     };
   });
   namespace = types.submodule ({name, ...}: {

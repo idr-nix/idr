@@ -280,11 +280,15 @@
     restartTriggers = lib.optional (change == "restart") file;
     reloadTriggers = lib.optional (change == "reload") file;
     serviceConfig = {
-      BindReadOnlyPaths = [
-        "/run/idr-network-resolv/${name}.conf:/etc/resolv.conf"
-        "${nsswitch}:/etc/nsswitch.conf"
-        "/etc/idr-network/views/${name}:/etc/idr-network/views/root"
-      ];
+      BindReadOnlyPaths =
+        # /etc/resolv.conf points into resolved's runtime directory. Replacing
+        # the stub there would detach the file bind in every running service.
+        lib.optional config.services.resolved.enable "/run/idr-network-resolv:/run/systemd/resolve"
+        ++ [
+          "/run/idr-network-resolv/${name}.conf:/etc/resolv.conf"
+          "${nsswitch}:/etc/nsswitch.conf"
+          "/etc/idr-network/views/${name}:/etc/idr-network/views/root"
+        ];
       IPAddressAllow = ["${serverAddress}/128"];
       InaccessiblePaths = ["/run/nscd"];
     };
@@ -401,7 +405,9 @@ in {
         message = "idr.network.onResolversChange on ${unit} needs a reload command for reload and reloadIfChanged = false for restart.";
       })
       entries;
-    systemd.tmpfiles.rules = ["d /run/nscd 0755 - - -" "d /run/idr-network-resolv 0755 root root -"];
+    systemd.tmpfiles.rules =
+      ["d /run/nscd 0755 - - -" "d /run/idr-network-resolv 0755 root root -"]
+      ++ lib.optional config.services.resolved.enable "f /run/idr-network-resolv/stub-resolv.conf 0644 root root -";
     environment.etc =
       {
         "idr-network/Corefile".source = corefile;

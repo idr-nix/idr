@@ -57,7 +57,7 @@ in {
     (lib.optionalAttrs (options ? idr.telemetry) {
       # The network journal spans several namespaces. The daemon pushes
       # from root and must not wait for the collector's namespace at boot.
-      idr.telemetry.sources.idr-networkd.traces.reconcile = {};
+      idr.telemetry.sources.idr-networkd = lib.mkIf config.idr.telemetry.collecting {traces.reconcile = {};};
       idr.telemetry.sources.network = {
         units =
           ["idr-network-dns.service" "idr-network-dns-zones.service" "idr-network-resolv@.service" "idr-network-metrics.service" "idr-network-metrics.timer"]

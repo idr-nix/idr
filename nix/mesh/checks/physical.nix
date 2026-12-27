@@ -71,6 +71,16 @@ top: {lib, ...}: {
           address = ["192.168.1.2/24" "2001:db8:1::2/64"];
           gateway = ["192.168.1.1"];
           dns = ["192.168.1.1"];
+          routes = [
+            {
+              Destination = "198.51.100.0/24";
+              Gateway = "192.168.1.1";
+            }
+            {
+              Destination = "203.0.113.0/24";
+              Gateway = "192.168.1.1";
+            }
+          ];
         };
         boot.initrd = {
           systemd.network.enable = true;
@@ -136,6 +146,8 @@ top: {lib, ...}: {
           sources = ["192.168.1.1/32" "2001:db8:1::1/128"];
         };
         specialisation.ingressOnly.configuration = {
+          # A route that networkd made before its restart leaves with a reload.
+          systemd.network.networks."05-test-bridge".routes = lib.mkForce [];
           idr.network.physical.ssh.sources = sshSources;
           idr.network.namespaces.root.links.physical = {
             publish = {
@@ -185,6 +197,13 @@ top: {lib, ...}: {
           };
         };
         specialisation.migration.configuration = {
+          # A route that leaves the configuration with the change that restarts networkd.
+          systemd.network.networks."05-test-bridge".routes = lib.mkForce [
+            {
+              Destination = "203.0.113.0/24";
+              Gateway = "192.168.1.1";
+            }
+          ];
           services.openssh.listenAddresses = lib.mkForce [];
           idr.network.physical.ssh.sources = sshSources;
           system.services.probe.idr.network.placement = "physical";
@@ -436,8 +455,13 @@ top: {lib, ...}: {
           resolver_ids = beta.succeed(resolvers)
           stub = "stat -L -c %i /etc/resolv.conf"
           old_stub = beta.succeed(stub)
+          beta.succeed("ip -n physical route | grep 198.51.100.0/24")
+          booted_networkd = beta.succeed("systemctl show idr-physical-networkd -p InvocationID --value")
           beta.succeed("/run/booted-system/specialisation/migration/bin/switch-to-configuration test")
+          beta.succeed("ip -n physical route | grep 203.0.113.0/24")
+          beta.fail("ip -n physical route | grep 198.51.100.0/24")
           networkd = beta.succeed("systemctl show idr-physical-networkd -p InvocationID --value")
+          assert networkd != booted_networkd
           ${time.switched}
           beta.wait_for_unit("sshd.service")
           beta.fail("systemctl is-active sshd.socket")
@@ -536,6 +560,7 @@ top: {lib, ...}: {
           assert alpha.succeed(fetch(8083)).strip() == "mesh"
           assert alpha.succeed(fetch(8084)).strip() == "root"
           assert beta.succeed("systemctl show idr-physical-networkd -p InvocationID --value") == networkd
+          beta.fail("ip -n physical route | grep 203.0.113.0/24")
           beta.succeed("systemctl restart systemd-resolved")
           assert alpha.succeed(fetch(8084)).strip() == "root"
           alpha.succeed("touch /run/drained")

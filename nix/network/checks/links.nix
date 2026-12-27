@@ -78,6 +78,7 @@ top: {lib, ...}: {
                 proto = "tcp";
               };
             in {
+              physical.networkd.networks.uplink.matchConfig.Name = "eth0";
               merged.dns.nameservers = lib.take 8 resolvers;
               merged.dns.zones."large.test".nameservers = resolvers;
               a = {
@@ -141,7 +142,7 @@ top: {lib, ...}: {
       routes = invalid.system.services.worker.idr.network.links.root.routes;
     in
       lib.attrNames routes == ["https"] && routes.https.masquerade && routes.https.destinations == ["192.0.2.5"];
-    assert lib.all rejects ["Two network proxies share" "networking.enableIPv6" "filterForward" "join of worker" "Required links of worker" "required link from c to disabled" "Routes of equal" "Published addresses" "DNS forwarding in b" "Each network proxy" "15 forwarders for . in merged, got 16" "15 forwarders for large.test in merged, got 16"];
+    assert lib.all rejects ["Two network proxies share" "networking.enableIPv6" "filterForward" "join of worker" "Required links of worker" "required link from c to disabled" "Routes of equal" "Published addresses" "systemd.network.netdevs on the machine" "DNS forwarding in b" "Each network proxy" "15 forwarders for . in merged, got 16" "15 forwarders for large.test in merged, got 16"];
     assert lib.assertMsg (acceptsPublication {sources = top.idr-lib.allNetworks;}
       && !lib.any acceptsPublication [
         {}
@@ -157,9 +158,10 @@ top: {lib, ...}: {
           networking.firewall.filterForward = true;
           networking.firewall.allowedUDPPorts = [9055];
           networking.hosts."127.0.0.1" = ["datagrams.test"];
+          networking.hosts."127.0.0.9" = lib.mkDefault ["moving.test"];
           networking.hosts."192.0.2.90" = ["inherited.test" "ASSETS.example.test" "peer.example.test"];
           networking.dhcpcd.denyInterfaces = ["probe0"];
-          virtualisation.vlans = [1 2 3 4 5 6];
+          virtualisation.vlans = [1 2 3 4 5 6 7];
           boot.kernelModules = ["vrf"];
           environment.systemPackages = [guest.jq guest.socat guest.curl guest.nftables guest.dig guest.conntrack-tools];
           idr.network = {
@@ -169,6 +171,8 @@ top: {lib, ...}: {
                 Name = "off";
                 Kind = "dummy";
               };
+              disabled.links.storage.publish = published;
+              late.links.storage.publish.web = published.web4 // {port = 10083;};
               isolated.links.other.required = false;
               isolated.links.worker.required = true;
               isolated.networkd.netdevs."20-alone".netdevConfig = {
@@ -240,6 +244,13 @@ top: {lib, ...}: {
                     listen = "0.0.0.0:9053";
                     target = "127.0.0.1:9055";
                     idleSeconds = 2;
+                  };
+                  moving = {
+                    proto = "udp";
+                    listen = "127.0.0.1:9061";
+                    target = "moving.test:9061";
+                    idleSeconds = 5;
+                    maxConnections = 2000;
                   };
                 };
               };
@@ -315,7 +326,11 @@ top: {lib, ...}: {
             interfaces.data = {
               namespace = "worker";
               match.macAddress = "52:54:00:12:02:01";
-              addresses = ["10.89.0.1/24"];
+              addresses = ["10.89.0.1/24" "2001:db8:89::1/64"];
+            };
+            interfaces.late = {
+              namespace = "late";
+              match.macAddress = "02:00:00:aa:bb:01";
             };
             interfaces.left = {
               name = "swap";
@@ -425,6 +440,10 @@ top: {lib, ...}: {
               interfaces.missing.required = true;
               links.storage.publish = published;
             };
+          };
+          specialisation.udpOnly.configuration.networking.hosts = {
+            "127.0.0.9" = [];
+            "127.0.0.10" = ["moving.test"];
           };
           specialisation.udpOnly.configuration.idr.network.namespaces.worker.links.storage.proxies = {
             v6.listen = lib.mkForce "[::1]:9997";
@@ -543,6 +562,31 @@ top: {lib, ...}: {
         testScript = ''
           import hashlib
           import json
+          def inside(name, cmd):
+              return "ip netns exec idr-" + name + " " + cmd
+          def request(name, address, port=9080):
+              host = f"[{address}]" if ":" in address else address
+              return inside(name, f"curl --noproxy '*' -gfsS --max-time 2 http://{host}:{port}/")
+          machine.start()
+          machine.send_monitor_command("set_link vlan2 off")
+          with subtest("services with a static IPv6 address start without carrier"):
+              machine.wait_for_unit("worker.service")
+              machine.succeed("ip -n idr-worker link show dev data | grep NO-CARRIER",
+                              "ip -n idr-worker addr show dev data | grep 2001:db8:89::1")
+              machine.send_monitor_command("set_link vlan2 on")
+          with subtest("after a boot, a receiver without its interface holds back only its own publications"):
+              machine.wait_for_unit("caller.service")
+              assert machine.wait_until_succeeds(request("caller", "10.88.0.1", 10080), timeout=30).strip() == "worker"
+              late_port = inside("storage", "nft list table inet idr_network_nat | grep 'dport 10083'")
+              machine.succeed("idr-network status | jq -e '.observed.blocked == [\"late/late\"]'")
+              machine.fail(late_port)
+              # A receiver that is already open stays open through a failed pass.
+              machine.succeed("ip -n idr-worker rule add pref 20000 to 192.0.2.88 lookup 43210")
+              machine.wait_until_succeeds("idr-network status | jq -e '.observed.errors | has(\"worker/routes\")'", timeout=30)
+              assert machine.succeed(request("caller", "10.88.0.1", 10080)).strip() == "worker"
+              machine.succeed("ip -n idr-worker rule del pref 20000 to 192.0.2.88 lookup 43210",
+                              "ip link set dev eth7 address 02:00:00:aa:bb:01")
+              machine.wait_until_succeeds(late_port, timeout=30)
           machine.wait_for_unit("multi-user.target")
           machine.wait_for_unit("bind-address.service")
           machine.succeed("systemctl show bind-address -p After | grep -F idr-network-prepare.service",
@@ -586,11 +630,6 @@ top: {lib, ...}: {
               machine.fail("test -e /run/idr-network/ready/storage")
               machine.succeed("ip -n idr-worker rule del pref 20000 to 192.0.2.88 lookup 43210")
               machine.wait_until_succeeds("test -e /run/idr-network/ready/storage", timeout=30)
-          def inside(name, cmd):
-              return "ip netns exec idr-" + name + " " + cmd
-          def request(name, address, port=9080):
-              host = f"[{address}]" if ":" in address else address
-              return inside(name, f"curl --noproxy '*' -gfsS --max-time 2 http://{host}:{port}/")
           direct = request("worker", addresses["storage"]["ipv6"])
           reverse = request("storage", addresses["worker"]["ipv4"])
           assert machine.succeed(direct).strip() == "storage"
@@ -766,12 +805,52 @@ top: {lib, ...}: {
               machine.fail("/run/booted-system/specialisation/renumber/bin/switch-to-configuration test >/run/renumber.log 2>&1", timeout=20)
               machine.succeed("grep -F 'Cannot replace published address' /run/renumber.log", direct)
               assert machine.succeed(request("caller", "10.88.0.1", 10080)).strip() == "worker"
+              # Only the new address of the target answers.
+              machine.succeed("systemd-run --unit=silent " + inside("storage", "${echo} -u UDP4-RECV:9061,bind=127.0.0.9 OPEN:/dev/null"),
+                              "systemd-run --unit=answering " + inside("storage", "${guest.python3}/bin/python3 ${guest.writeText "answering.py" ''
+            import socket
+
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+                server.bind(("127.0.0.10", 9061))
+                while True:
+                    data, client = server.recvfrom(64)
+                    server.sendto(data, client)
+          ''}"),
+                              "systemd-run --unit=clients -p LimitNOFILE=4096 " + inside("worker", "${guest.python3}/bin/python3 ${guest.writeText "clients.py" ''
+            import socket
+            import time
+            from pathlib import Path
+
+            waiting = {socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(1100)}
+            for client in waiting:
+                client.connect(("127.0.0.1", 9061))
+                client.setblocking(False)
+            while waiting:
+                for client in waiting:
+                    client.send(b"x")
+                    time.sleep(0.001)
+                for client in list(waiting):
+                    try:
+                        client.recv(64)
+                        waiting.remove(client)
+                    except BlockingIOError:
+                        pass
+            Path("/run/all-answered").touch()
+          ''}"))
+              machine.wait_until_succeeds("idr-network metrics /run/network.prom && grep -E '^idr_network_proxy_sessions.*worker/udp/127.0.0.1:9061.* 1100$' /run/network.prom", timeout=30)
+              moving = machine.succeed("jq -r '.proxies | to_entries[] | select(.value == \"worker/udp/127.0.0.1:9061\").key' /etc/idr-network/config.json").strip()
+              moving_id = f"systemctl show -P InvocationID {moving}.service"
+              moving_before = machine.succeed(moving_id)
               machine.succeed("/run/booted-system/specialisation/udpOnly/bin/switch-to-configuration test",
                               "idr-network status | jq -e '.observed.draining > 0'")
               with subtest("disabling one imported publication preserves the other"):
                   machine.fail("echo new | ip netns exec sender socat -T2 - TCP4:198.18.0.1:9056,connect-timeout=2 | grep -Fx new")
                   assert machine.succeed("echo udp | ip netns exec sender socat -T2 - UDP4:198.18.0.1:9055,shut-none,readbytes=4").strip() == "udp"
               check_listeners(9997, 9054)
+              with subtest("clients that keep sending follow a silent target to its new address"):
+                  machine.wait_until_succeeds("test -e /run/all-answered", timeout=30)
+                  assert machine.succeed(moving_id) == moving_before
+                  machine.succeed("systemctl stop silent answering")
               caller_pid = machine.succeed("systemctl show caller -p MainPID --value")
               lookup_proxy = lookup("caller", "getent ahostsv4 datagrams.test")
               proxy = machine.succeed(lookup_proxy).split()[0]

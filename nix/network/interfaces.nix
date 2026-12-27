@@ -31,7 +31,16 @@
         Name=${d.name}
         [Network]
         ConfigureWithoutCarrier=yes
-        ${lib.concatMapStrings (addr: "Address=${addr}\n") d.addresses}
+        ${
+          # Detection never finishes without carrier, and services wait for
+          # these addresses.
+          lib.concatMapStrings (addr: ''
+            [Address]
+            Address=${addr}
+            DuplicateAddressDetection=none
+          '')
+          d.addresses
+        }
       '')) (inSpace name));
     unmanaged = pkgs.writeText "idr-internal.network" ''
       [Match]
@@ -46,6 +55,7 @@
     settings = pkgs.writeText "idr-networkd.conf" ''
       [Network]
       ManageForeignRoutes=no
+      ManageForeignNextHops=no
       ManageForeignRoutingPolicyRules=no
     '';
   in {
