@@ -15,12 +15,12 @@ module IDR.Connectivity.Server
     networkChanged,
     recheckMapping,
     state,
-    bound,
   )
 where
 
+import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (concurrently_, mapConcurrently_, race_, wait, withAsync)
+import Control.Concurrent.Async (concurrently_, mapConcurrently_, race, race_, wait, withAsync)
 import Control.Concurrent.STM
 import Control.Exception (bracket, bracketOnError, bracket_, fromException, throwIO)
 import Control.Monad (forM_, forever, unless, void, when)
@@ -28,21 +28,25 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as C
 import Data.Containers.ListUtils (nubOrd)
+import Data.Either (isRight)
+import Data.Foldable (toList)
 import Data.IORef
 import Data.IP (IP (..), fromHostAddress, fromHostAddress6, toHostAddress, toHostAddress6)
 import Data.List (nub)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as M
-import Data.Maybe (fromMaybe, isJust, listToMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as S
+import Data.Text (Text)
 import Data.Text.Encoding qualified as TE
+import Data.Unique (hashUnique, newUnique)
 import Foreign.Marshal.Alloc (allocaBytes)
 import Foreign.Ptr (castPtr)
 import IDR.Common.File (readRegularFile)
 import IDR.Common.Log (logLine, trySync)
 import IDR.Connectivity.Check qualified as Check
-import IDR.Connectivity.Local (LocalNetwork, addressOK, unknownNetwork)
+import IDR.Connectivity.Local (LocalNetwork, addressOK, publicAddress, unknownNetwork)
 import IDR.Connectivity.Rendezvous qualified as Nats
 import IDR.Connectivity.Telemetry qualified as T
 import IDR.Connectivity.Turn qualified as Turn
@@ -53,10 +57,12 @@ import System.Random (randomRIO)
 import System.Timeout (timeout)
 import UnliftIO.Async (pooledForConcurrentlyN)
 
-data Origin = UDP Contact | ViaTurn Contact | Broker ByteString deriving (Eq, Ord, Show)
+data Origin = UDP Contact | ViaTurn Lease Contact | Broker ByteString deriving (Eq, Ord, Show)
 
 data RelayInfo = RelayInfo
-  { transport :: Contact,
+  { lease :: Lease,
+    name :: Text,
+    transport :: Contact,
     allocated :: Contact,
     mode :: Turn.Mode,
     overhead :: Int,
@@ -76,17 +82,17 @@ data Demand = Demand
 
 data Transport = Transport
   { sockets :: Map Bool Socket,
-    multiple :: IORef (Bool, Bool),
-    resolved :: TVar [Candidate],
+    counts :: TVar (Int, Int),
+    resolved :: TVar (Map Bool (Text, [Candidate])),
     exposed :: TVar (Maybe RelayInfo),
     demand :: TVar (Maybe Demand),
-    channels :: TVar (Map Contact Turn.Channel),
+    channels :: TVar (Map Contact (Lease, Turn.Channel)),
     outbound :: TBQueue (ByteString, ByteString),
     discovery :: TVar (Map Contact (TBQueue ByteString)),
     updated :: TMVar (),
-    recheck :: TMVar (),
+    recheck :: TVar Int,
     epoch :: TVar Int,
-    broker :: TVar String
+    broker :: TVar (Maybe Text, String)
   }
 
 withTransport :: Config -> (Transport -> IO a) -> IO a
@@ -95,17 +101,17 @@ withTransport cfg use = bracket (open False) close $ \s4 -> bracket (open True) 
   -- A port conflict on one family must not advertise another process.
   let sockets = M.fromList [(False, s4), (True, s6)]
   ( Transport sockets
-      <$> newIORef (True, True)
-      <*> newTVarIO []
+      <$> newTVarIO (0, 0)
+      <*> newTVarIO M.empty
       <*> newTVarIO Nothing
       <*> newTVarIO Nothing
       <*> newTVarIO M.empty
       <*> newTBQueueIO 256
       <*> newTVarIO M.empty
       <*> newEmptyTMVarIO
-      <*> newEmptyTMVarIO
       <*> newTVarIO 0
-      <*> newTVarIO "disabled"
+      <*> newTVarIO 0
+      <*> newTVarIO (Nothing, "disabled")
     )
     >>= use
   where
@@ -125,18 +131,15 @@ set t var new = do
 updates :: Transport -> STM ()
 updates t = takeTMVar t.updated
 
-state :: Transport -> STM ([Candidate], Maybe RelayInfo, String)
-state t = (,,) <$> readTVar t.resolved <*> readTVar t.exposed <*> readTVar t.broker
-
-bound :: Transport -> STM (Set Contact)
-bound t = M.keysSet <$> readTVar t.channels
+state :: Transport -> STM (Map Bool (Text, [Candidate]), Maybe RelayInfo, Set Contact, (Maybe Text, String))
+state t = (,,,) <$> readTVar t.resolved <*> readTVar t.exposed <*> (M.keysSet <$> readTVar t.channels) <*> readTVar t.broker
 
 -- Reading and sending packet info for every shared datagram costs
 -- throughput. A family with one local address needs no source selection.
 localAddresses :: Transport -> [IP] -> IO ()
 localAddresses t ips = do
-  let several v6 = length (filter ((== v6) . isV6) ips) /= 1
-  atomicWriteIORef t.multiple (several False, several True)
+  let count v6 = length (filter ((== v6) . isV6) ips)
+  atomically (writeTVar t.counts (count False, count True))
 
 networkChanged :: Transport -> IO ()
 networkChanged t = atomically (modifyTVar' t.epoch (+ 1))
@@ -144,7 +147,7 @@ networkChanged t = atomically (modifyTVar' t.epoch (+ 1))
 -- A gateway can change its public address without a local netlink
 -- notification. All overdue peers share one rediscovery request.
 recheckMapping :: Transport -> IO ()
-recheckMapping t = atomically (void (tryPutTMVar t.recheck ()))
+recheckMapping t = atomically (modifyTVar' t.recheck (+ 1))
 
 requireRelay :: Transport -> Maybe Demand -> IO ()
 requireRelay t wanted = atomically $ do
@@ -162,9 +165,20 @@ offer q x = do
 sendFrom :: Transport -> Maybe IP -> Origin -> ByteString -> IO Bool
 sendFrom t local origin bytes = case origin of
   Broker dest -> atomically (offer t.outbound (dest, bytes))
-  ViaTurn target -> do
+  ViaTurn lease target -> do
     table <- readTVarIO t.channels
-    maybe (pure False) (\c -> either (const False) id <$> trySync (Turn.send c bytes)) (M.lookup target table)
+    case M.lookup target table of
+      Just (current, channel) | current == lease -> do
+        sent <- either (const False) id <$> trySync (Turn.send channel bytes)
+        -- Retry a lost channel independently, without disturbing the
+        -- users of the other channels or rebinding on a queue drop.
+        unless sent $ atomically $ do
+          live <- readTVar t.channels
+          forM_ (M.lookup target live) $ \(_, c) -> do
+            valid <- Turn.channelBound c
+            unless valid (writeTVar t.channels (M.delete target live))
+        pure sent
+      _ -> pure False
   UDP target -> case M.lookup (isV6 target.address) t.sockets of
     Nothing -> pure False
     Just s ->
@@ -179,17 +193,18 @@ sendFrom t local origin bytes = case origin of
     packetInfo (IPv6 a) = encodeCmsg (IPv6PktInfo 0 (toHostAddress6 a))
 
 serve :: Config -> Check.Credentials -> Transport -> T.Telemetry -> (Origin -> Maybe IP -> ByteString -> IO ()) -> IO ()
-serve cfg keys t metrics receive = concurrently_ (mapConcurrently_ listenOnSocket (M.toList t.sockets)) $
-  forM_ cfg.server $ \server ->
-    concurrently_ (turn server) (restart (concurrently_ (stun server) (nats server)))
+serve cfg keys t metrics receive =
+  concurrently_ (mapConcurrently_ listenOnSocket (M.toList t.sockets)) $
+    concurrently_ (unless (null cfg.turn) turn) $
+      unless (null cfg.stun && null cfg.nats) (restart (concurrently_ stun nats))
   where
     net = unknownNetwork cfg
     -- A queued check must not retain a 64 KiB receive buffer. Each
     -- socket copies only the bytes received out of its own buffer.
     listenOnSocket (v6, s) = allocaBytes 65535 $ \buffer -> forever $ do
-      multiple <- (if v6 then snd else fst) <$> readIORef t.multiple
+      count <- (if v6 then snd else fst) <$> readTVarIO t.counts
       (addr, size, info) <-
-        if multiple
+        if count /= 1
           then do
             (addr, size, info, _) <- recvBufMsg s [(buffer, 65535)] 128 mempty
             pure (addr, size, info)
@@ -216,32 +231,49 @@ serve cfg keys t metrics receive = concurrently_ (mapConcurrently_ listenOnSocke
             check (current /= start)
       race_ change (action >> atomically retry)
       atomically $ do
-        set t t.resolved []
-        when (maybe False (M.member "nats" . (.credentials)) cfg.server) (brokerStatus "backoff")
-    brokerStatus status = do
+        set t t.resolved M.empty
+        unless (null cfg.nats) (brokerStatus Nothing "backoff")
+    brokerStatus name status = when (status == "connected" || status == "backoff") $ do
       -- Introductions are time bound. A reconnect starts a fresh round,
       -- without first sending the last network's stale offers.
       when (status /= "connected") (void (flushTBQueue t.outbound))
-      set t t.broker status
-    nats server = case M.lookup "nats" server.credentials of
-      Just (p : ps) -> do
-        let host = Nats.Server server.domain server.natsPort server.group server.caFile p (listToMaybe ps) False
-            topics = Check.subject keys (Right (Check.localIdentity keys)) : map (Check.subject keys . Left) (M.keys cfg.publish)
-        Nats.run
-          host
-          (pure topics)
-          t.outbound
-          (\topic -> receive (Broker topic) Nothing)
-          (atomically . brokerStatus)
-      _ -> pure ()
-    stun server = discover server (0 :: Int)
-    discover server misses = do
-      atomically (void (tryTakeTMVar t.recheck))
+      set t t.broker (if status == "connected" then name else Nothing, status)
+    nats = do
+      let host (NatsServer name domain group ca port password previous) =
+            (Nats.Server domain port group ca password (Just previous) False, atomically . brokerStatus (Just name))
+          topics = Check.subject keys (Right (Check.localIdentity keys)) : map (Check.subject keys . Left) (M.keys cfg.publish)
+      Nats.runServers (map host cfg.nats) (pure topics) t.outbound (\topic -> receive (Broker topic) Nothing)
+    -- A working IPv4 mapping says nothing about IPv6, and vice versa.
+    -- Both searches wake on the same recheck request.
+    stun = unless (null cfg.stun) $ mapConcurrently_ startFamily [False, True]
+    startFamily v6 = do
+      atomically (readTVar t.counts >>= check . (> 0) . (if v6 then snd else fst))
+      discover v6 (0 :: Int) cfg.stun
+    publish v6 entry = atomically $ do
+      before <- readTVar t.resolved
+      set t t.resolved (M.alter (const entry) v6 before)
+    discover v6 misses servers = do
+      startCheck <- readTVarIO t.recheck
+      locate v6 Nothing servers >>= \case
+        Nothing -> do
+          let delay = min 60000000 (3000000 * 2 ^ min misses 5)
+          when (misses >= 2) (publish v6 Nothing)
+          threadDelay =<< randomRIO (div delay 2, delay)
+          discover v6 (min 5 (misses + 1)) cfg.stun
+        Just (active, entry) -> do
+          publish v6 (Just entry)
+          threadDelay 5000000
+          waitFor <- randomRIO (40000000, 55000000)
+          void (timeout waitFor (atomically (readTVar t.recheck >>= check . (/= startCheck))))
+          discover v6 0 active
+    locate _ private [] = pure private
+    locate v6 private servers@(server : rest) = do
       result <- trySync $ T.operation metrics T.Discovery [] (complete . not . null) $ \span' -> do
-        hosts <- T.stage span' T.Resolve (complete . not . null) (const (addresses net server))
+        hosts <- T.stage span' T.Resolve (complete . not . null) (const (addresses net (Just v6) server.domain))
         fmap concat $ pooledForConcurrentlyN 2 hosts $ \ip -> do
-          let binding mode = do
-                let target = Contact ip (if mode == Turn.UDP then server.port else server.tlsPort)
+          let binding mode port = do
+                let target = Contact ip port
+                    host = Turn.Server (C.pack server.domain) server.caFile Nothing
                 q <- newTBQueueIO 64
                 let start = atomically (modifyTVar' t.discovery (M.insert target q))
                     stop = atomically (modifyTVar' t.discovery (M.delete target))
@@ -249,52 +281,57 @@ serve cfg keys t metrics receive = concurrently_ (mapConcurrently_ listenOnSocke
                 answer <-
                   trySync $
                     bracket_ start stop $
-                      Turn.discover (turnServer server) mode (socketAddress target) transmit (atomically (readTBQueue q))
-                pure (either (const Nothing) contact answer)
-          result <- T.stage span' T.Discover (complete . isJust) $ \_ ->
-            binding Turn.UDP >>= maybe (binding Turn.DTLS) (pure . Just)
-          pure [Candidate Mapped c | Just c <- [result], addressOK net c.address]
+                      Turn.discover host mode (socketAddress target) transmit (atomically (readTBQueue q))
+                pure $ case either (const Nothing) contact answer of
+                  Just c | c.port /= 0 && addressOK net c.address -> Just c
+                  _ -> Nothing
+          result <- T.stage span' T.Discover (complete . isJust) $ \_ -> do
+            let fallback = maybe (pure Nothing) (binding Turn.DTLS) server.tlsPort
+            binding Turn.UDP server.port >>= maybe fallback (pure . Just)
+          pure [Candidate Mapped c | Just c <- [result]]
       case result of
         Right mappings@(_ : _) -> do
-          atomically (set t t.resolved mappings)
-          threadDelay 5000000
-          waitFor <- randomRIO (40000000, 55000000)
-          void (timeout waitFor (atomically (takeTMVar t.recheck)))
-          discover server 0
-        _ -> do
-          let delay = min 60000000 (3000000 * 2 ^ min misses 5)
-          when (misses >= 2) (atomically (set t t.resolved []))
-          threadDelay =<< randomRIO (delay `div` 2, delay)
-          discover server (min 5 (misses + 1))
-    turn server = forM_ (M.lookup "turn" server.credentials) $ \files -> do
-      let run = do
-            wanted <- atomically (readTVar t.demand >>= maybe retry pure)
-            let current = do
-                  d <- readTVar t.demand
-                  pure $ case d of
-                    -- A change in what to try next must not tear down a
-                    -- healthy allocation when a quarantine expires.
-                    Just w -> w.revision == wanted.revision
-                    Nothing -> False
-            race_ (atomically (current >>= check . not)) (allocations server files wanted)
-      forever run
-    allocations server files wanted = do
-      ips <- either (const []) id <$> trySync (addresses net server)
+          -- A server inside the outer NAT cannot tell us its public
+          -- mapping. Keep the first private result if no server can.
+          let found = Just (servers, (server.name, mappings))
+          if any (publicAddress net . (.destination.address)) mappings
+            then pure found
+            else locate v6 (private <|> found) rest
+        _ -> locate v6 private rest
+    turn = search cfg.turn
+    search [] = do
+      threadDelay =<< randomRIO (3000000, 8000000)
+      search cfg.turn
+    search (server : rest) = do
+      wanted <- atomically (readTVar t.demand >>= maybe retry pure)
+      -- A change in what to try next must not tear down a healthy
+      -- allocation when a quarantine expires.
+      let changed = atomically $ do
+            d <- readTVar t.demand
+            check (fmap (.revision) d /= Just wanted.revision)
+            pure d
+      race changed (allocations server wanted) >>= \case
+        Left Nothing -> search cfg.turn
+        Left (Just _) -> search (if null rest then cfg.turn else rest)
+        Right held -> search (if held && null rest then cfg.turn else rest)
+    allocations server wanted = do
+      ips <- either (const []) id <$> trySync (addresses net Nothing server.domain)
+      let files = [server.password, server.previous]
+          host = Turn.Server (C.pack server.domain) server.caFile (TE.encodeUtf8 <$> server.realm)
       credentials <- nub . mapMaybe (either (const Nothing) (Just . B.dropWhileEnd (\x -> x == 13 || x == 10))) <$> mapM (trySync . readRegularFile) files
       let modes = if wanted.secure then [Turn.DTLS, Turn.TLS] else [Turn.UDP, Turn.DTLS, Turn.TLS]
-          choices = take (length modes) (drop wanted.attempt (cycle modes))
-          passwords = [(TE.encodeUtf8 server.group <> suffix, p) | p <- credentials, not (B.null p), suffix <- ["-a", "-b"]]
-          -- Losing a lease after a handover doesn't rule out its carrier.
-          -- Start again at the preferred carrier on a fresh connection.
-          dial [] = threadDelay =<< randomRIO (3000000, 8000000)
+          choices = take (length modes) (drop (mod wanted.attempt (length modes)) (cycle modes))
+          passwords = [(TE.encodeUtf8 user, p) | p <- credentials, not (B.null p), user <- toList server.usernames]
+          dial [] = pure False
           dial ((mode, ip) : rest) = do
             established <- newIORef False
             let target = Contact ip (if mode == Turn.UDP then server.port else server.tlsPort)
                 tryPasswords [] = pure ()
                 tryPasswords ((username, password) : remaining) = do
-                  result <- trySync $ withAllocation metrics (turnServer server) target mode username password $ \allocation -> do
+                  result <- trySync $ withAllocation metrics host target mode username password $ \allocation -> do
                     addr <- maybe (fail "Missing relay address") pure (contact (Turn.relayAddress allocation))
                     unless (addressOK net addr.address) (fail "Invalid TURN relay address")
+                    lease <- Lease . hashUnique <$> newUnique
                     epoch <- readTVarIO t.epoch
                     let report = do
                           mtu <- Turn.pathMTU allocation
@@ -303,7 +340,7 @@ serve cfg keys t metrics receive = concurrently_ (mapConcurrently_ listenOnSocke
                               budget = case mode of
                                 Turn.TLS -> Nothing
                                 _ -> Just (max 1280 (min 1500 (fromMaybe 1500 mtu) - base - extra))
-                          atomically (set t t.exposed (Just (RelayInfo target addr mode extra budget)))
+                          atomically (set t t.exposed (Just (RelayInfo lease server.name target addr mode extra budget)))
                         verify prior = do
                           -- Linux can learn a smaller route MTU while the
                           -- allocation is in use on the same uplink.
@@ -323,8 +360,8 @@ serve cfg keys t metrics receive = concurrently_ (mapConcurrently_ listenOnSocke
                           T.relayMode metrics Nothing
                         deliver = forever $ do
                           (source, packet) <- Turn.receive allocation
-                          forM_ (contact source) $ \from -> receive (ViaTurn from) Nothing packet
-                    bracket_ up down (concurrently_ (verify epoch) (concurrently_ (manageChannels t allocation) deliver))
+                          forM_ (contact source) $ \from -> receive (ViaTurn lease from) Nothing packet
+                    bracket_ up down (concurrently_ (verify epoch) (concurrently_ (manageChannels t lease allocation addr) deliver))
                   case result of
                     Left e | fromException e == Just Turn.Unauthorized -> tryPasswords remaining
                     Left _ -> do
@@ -333,7 +370,7 @@ serve cfg keys t metrics receive = concurrently_ (mapConcurrently_ listenOnSocke
                     Right () -> pure ()
             tryPasswords passwords
             ready <- readIORef established
-            unless ready (dial rest)
+            if ready then pure True else dial rest
       dial [(mode, ip) | mode <- choices, ip <- ips]
 
 complete :: Bool -> T.Outcome
@@ -345,12 +382,13 @@ carrier Turn.UDP = T.OverUdp
 carrier Turn.DTLS = T.OverDtls
 carrier Turn.TLS = T.OverTls
 
-turnServer :: Server -> Turn.Server
-turnServer cfg = Turn.Server (C.pack cfg.domain) cfg.caFile
-
-addresses :: LocalNetwork -> Server -> IO [IP]
-addresses net server = do
-  let get = getAddrInfo (Just defaultHints {addrSocketType = Datagram}) (Just server.domain) Nothing
+addresses :: LocalNetwork -> Maybe Bool -> String -> IO [IP]
+addresses net family domain = do
+  let af = case family of
+        Just True -> AF_INET6
+        Just False -> AF_INET
+        Nothing -> AF_UNSPEC
+      get = getAddrInfo (Just defaultHints {addrFamily = af, addrSocketType = Datagram}) (Just domain) Nothing
   candidates <- fromMaybe [] <$> timeout 5000000 get
   let ips = nubOrd [c.address | a <- candidates, Just c <- [contact (addrAddress a)], addressOK net c.address]
   pure (take 2 (filter isV6 ips) ++ take 2 (filter (not . isV6) ips))
@@ -380,11 +418,14 @@ withAllocation metrics server target mode user password run = do
       Just (Turn.Untrusted _) -> T.Tls
       _ -> T.Unreachable
 
-manageChannels :: Transport -> Turn.Allocation -> IO ()
-manageChannels t allocation = loop
+manageChannels :: Transport -> Lease -> Turn.Allocation -> Contact -> IO ()
+manageChannels t lease allocation addr = loop initial
   where
-    target = maybe S.empty (.desired) <$> readTVar t.demand
-    loop = do
+    initial = 500000
+    -- A lease of the other family may still be advertised during failover.
+    compatible c = isV6 c.address == isV6 addr.address
+    target = maybe S.empty (S.filter compatible . (.desired)) <$> readTVar t.demand
+    loop delay = do
       (old, needed) <- atomically $ do
         old <- readTVar t.channels
         needed <- target
@@ -393,11 +434,17 @@ manageChannels t allocation = loop
       let retired = M.withoutKeys old needed
           pending = S.toList (needed S.\\ M.keysSet old)
       atomically (modifyTVar' t.channels (`M.restrictKeys` needed))
-      mapM_ Turn.releaseChannel retired
-      _ <- pooledForConcurrentlyN 4 pending $ \peer -> do
+      mapM_ (Turn.releaseChannel . snd) retired
+      results <- pooledForConcurrentlyN 4 pending $ \peer -> do
         result <- trySync (Turn.bindChannel allocation (socketAddress peer))
         forM_ result $ \channel -> atomically $ do
-          modifyTVar' t.channels (M.insert peer channel)
+          modifyTVar' t.channels (M.insert peer (lease, channel))
           void (tryPutTMVar t.updated ())
-      when (not (null pending)) (threadDelay 500000)
-      loop
+        pure (isRight result)
+      if and results
+        then loop initial
+        else do
+          -- A server may deny channels to another provider's addresses.
+          -- A new peer or a new advertised address should not have to wait.
+          changed <- timeout delay (atomically (target >>= check . (/= needed)))
+          loop (if isJust changed then initial else min 30000000 (2 * delay))

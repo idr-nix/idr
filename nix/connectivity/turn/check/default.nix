@@ -1,5 +1,5 @@
 # idr-turn against idr's coturn: discovery on a shared socket, and relaying
-# between private IPv6 addresses in each mode.
+# between private IPv6 and IPv4 addresses in each mode.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
     inherit (pkgs) pkgsLinux;
@@ -59,6 +59,7 @@ top: {lib, ...}: {
         listening-ip={SERVER4}
         listening-ip={SERVER6}
         relay-ip=fd7e::1
+        stun-backward-compatibility
         realm=turn.test
         cert=/run/turn/cert.pem
         pkey=/run/turn/key.pem
@@ -92,7 +93,7 @@ top: {lib, ...}: {
         def fragments():
             return client.succeed("nstat -asz IpFragCreates Ip6FragCreates | awk '/Frag/ {total += $2} END {print total}'").strip()
 
-        with subtest("a shared socket learns its address over UDP and DTLS at once, repeatedly"):
+        with subtest("a shared socket accepts both mapped address attributes over UDP and DTLS"):
             for address, own in [(SERVER4, "192.168.1.1"), (SERVER6, "[2001:db8:1::1]")]:
                 output = client.succeed(f"timeout 60 turn-client discover turn.test /run/turn/ca.pem {address}")
                 assert output.count(f"mapped {own}:") == 4, output
@@ -139,10 +140,17 @@ top: {lib, ...}: {
             client.succeed("sleep 25")
             for mode in modes:
                 assert arrived(mode) > before[mode] + 20, (mode, before[mode], arrived(mode))
-            server.succeed("systemctl restart coturn")
+            ipv4 = configuration.replace("fd7e::1", SERVER4)
+            server.succeed(f"printf %s {shlex.quote(ipv4)} > /run/turn/turnserver.conf", "systemctl restart coturn")
             for mode in modes:
                 client.wait_until_succeeds(f"journalctl -u hold-{mode} -o cat | grep '^failed: '", timeout=60)
             server.wait_for_open_port(5349, SERVER4)
+
+        with subtest("an IPv4-only relay carries data even when the client connects over IPv6"):
+            for mode in modes:
+                output = run("relay", mode, credentials(f"ipv4-{mode}"))
+                assert f"relay {SERVER4}:" in output and "done" in output, output
+            assert fragments() == "0", fragments()
 
         with subtest("TLS works where UDP is blocked"):
             # Dropped on arrival, as by a network on the way: the client is not told.

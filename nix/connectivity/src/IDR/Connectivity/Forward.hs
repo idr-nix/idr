@@ -73,7 +73,7 @@ telemetry :: LocalNetwork -> Path -> IP -> T.Path
 telemetry net route ip = T.Path tier (if isV6 ip then T.IPv6 else T.IPv4)
   where
     tier = case route of
-      Relay _ -> T.Relay
+      Relay {} -> T.Relay
       Punched _ -> T.Punched
       Direct c -> if onLink net c.address then T.Lan else T.Public
 
@@ -83,7 +83,7 @@ replace (Forwarder context _ _ _) network routes = do
       via r = case r.path of
         Direct _ -> []
         Punched to -> [UDP to]
-        Relay to -> [ViaTurn to]
+        Relay lease to -> [ViaTurn lease to]
       candidates = M.fromListWith (++) [(dest, [binding r dest]) | r <- routes, dest <- via r]
       -- A NAT mapping or relay address can be reassigned while an old
       -- mesh peer is retained. Keep a lone last-known path, but never

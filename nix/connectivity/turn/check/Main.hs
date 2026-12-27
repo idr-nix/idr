@@ -25,7 +25,7 @@ main = do
   hSetBuffering stdout LineBuffering
   getArgs >>= \case
     command : domain : authority : host : arguments -> do
-      let server = Server {domain = BC.pack domain, certificateAuthority = if authority == "system" then Nothing else Just authority}
+      let server = Server {domain = BC.pack domain, certificateAuthority = if authority == "system" then Nothing else Just authority, realm = Nothing}
       case (command, arguments) of
         ("discover", []) -> discoverShared server host
         (_, [mode', user, passwordFile]) -> do
@@ -108,6 +108,8 @@ relay mode allocated = allocated $ \a -> allocated $ \b -> allocated $ \c -> do
   again <- bindChannel a (relayAddress b)
   expect b (relayAddress a) "again" (send again "again")
   releaseChannel toB
+  live <- atomically $ mapM channelBound [toB, again, toC]
+  unless (live == [False, False, True]) $ fail "channel release"
   released <- send again "released"
   when released $ fail "a released channel sends"
   rebound <- bindChannel a (relayAddress b)

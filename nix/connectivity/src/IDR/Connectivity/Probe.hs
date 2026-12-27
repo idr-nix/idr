@@ -10,7 +10,7 @@ import Data.Containers.ListUtils (nubOrd)
 import Data.IP (IP)
 import Data.List (sortOn)
 import Data.Map.Strict qualified as M
-import Data.Maybe (isJust, listToMaybe)
+import Data.Maybe (isJust, listToMaybe, mapMaybe)
 import Data.Ord (Down (..))
 import Data.Set qualified as S
 import Data.Text (Text)
@@ -34,6 +34,7 @@ data Round = Round
     connected :: Bool,
     metrics :: T.Telemetry,
     relay :: Maybe Server.RelayInfo,
+    channels :: S.Set Contact,
     now :: Double,
     sources :: Sources,
     retired :: S.Set IP
@@ -62,7 +63,7 @@ data RequestPath = Native | Shared | SharedOnly deriving (Eq)
 -- subject is a return mailbox only and can never become a data path.
 via :: Server.Origin -> Bool -> Maybe Path
 via (Server.UDP c) shared = Just (if shared then Punched c else Direct c)
-via (Server.ViaTurn c) _ = Just (Relay c)
+via (Server.ViaTurn lease c) _ = Just (Relay lease c)
 via Server.Broker {} _ = Nothing
 
 scope :: Maybe Text -> Maybe Identity -> Server.Origin -> Bool -> Bool -> B.ByteString
@@ -89,7 +90,7 @@ pathMetric :: Round -> Path -> T.Path
 pathMetric r path = F.telemetry r.net path $ case path of
   Direct c -> c.address
   Punched c -> c.address
-  Relay c -> maybe c.address (.transport.address) r.relay
+  Relay _ c -> maybe c.address (.transport.address) r.relay
 
 consume :: Round -> P.Peers -> [(Double, Server.Origin, Maybe IP, B.ByteString)] -> IO (P.Peers, Bool, Maybe IP)
 consume r peers packets = do
@@ -105,7 +106,7 @@ consume r peers packets = do
           Just msg | acceptable source, Ck.verify r.keys known identities packet msg -> exchange state source local msg
           _ -> state <$ T.dropped r.metrics T.Forbidden 1
     acceptable (Server.UDP c) = addressOK r.net c.address
-    acceptable (Server.ViaTurn c) = addressOK r.net c.address
+    acceptable (Server.ViaTurn lease c) = Just lease == fmap (.lease) r.relay && addressOK r.net c.address
     acceptable (Server.Broker _) = True
     exchange state@(proofs, changed) source local msg = do
       let remote = msg.advert.identity
@@ -150,27 +151,36 @@ consume r peers packets = do
 -- Healthy peers need only one periodic check. An unanswered check
 -- schedules alternatives. A previously better route gets a second
 -- observation before it takes over again.
-checkAll :: Round -> Bool -> S.Set Identity -> Bool -> P.Peers -> IO P.Peers
-checkAll r changed revised solicit peers = do
+checkAll :: Round -> Bool -> S.Set Identity -> Bool -> [(Text, Advert)] -> P.Peers -> IO P.Peers
+checkAll r changed revised solicit hints peers = do
   let named = P.named peers
+  forM_ hints $ \(name, ad) -> do
+    let held = maybe M.empty (.quarantine) (M.lookup ad.identity peers)
+    forM_ (mapMaybe toPath ad.candidates) (probe (Just name) (Just ad.identity) held)
   when (solicit || changed) $ forM_ (M.toList r.inventory.hosts) $ \(name, targets) ->
     when (changed || maybe True (not . P.ready r.now r.relay) (M.lookup name named)) $ do
       let held = maybe M.empty (.quarantine) (M.lookup name named)
-      forM_ targets $ \c -> probe (Just name) Nothing held c
+      forM_ (mapMaybe toPath targets) (probe (Just name) Nothing held)
       when broker $ query r (Just name) Nothing Nothing (Server.Broker (Ck.subject r.keys (Left name))) Native False
   M.traverseWithKey check peers
   where
     broker = r.connected
-    probe name ident suppressed c = do
-      let target = c.destination
-          -- Linux can send during carrier acquisition, before the first
+    toPath (Candidate Local c) = Just (Direct c)
+    toPath (Candidate Mapped c) = Just (Punched c)
+    toPath (Candidate Relayed c) = (\a -> Relay a.lease c) <$> r.relay
+    probe name ident suppressed path = case path of
+      Relay lease target ->
+        when (S.member target r.channels && addressOK r.net target.address) (query r name ident Nothing (Server.ViaTurn lease target) Shared (M.member path suppressed))
+      Direct target -> udp name ident suppressed target Native
+      Punched target -> udp name ident suppressed target Shared
+    udp name ident suppressed target preferred = do
+      let -- Linux can send during carrier acquisition, before the first
           -- complete address dump. Do not present an empty offer as NAT.
           source = any (\c' -> c'.kind == Local && isV6 c'.destination.address == isV6 target.address) r.local.candidates
           permitted = source && addressOK r.net target.address && target.address `notElem` map fst r.net.assigned
           mode
             | ambiguous r ident target || M.member (Direct target) suppressed = SharedOnly
-            | c.kind == Mapped = Shared
-            | otherwise = Native
+            | otherwise = preferred
           local = do
             peer <- ident >>= (`M.lookup` peers)
             path <- peer.current
@@ -178,9 +188,7 @@ checkAll r changed revised solicit peers = do
             proof <- M.lookup path peer.observations
             guard (r.now - proof.received < 45)
             proof.source
-      case c.kind of
-        Relayed -> when (isJust r.relay && addressOK r.net target.address) (query r name ident Nothing (Server.ViaTurn target) Shared (M.member (Relay target) suppressed))
-        _ -> when permitted (query r name ident local (Server.UDP target) mode (mode /= Native && M.member (Punched target) suppressed))
+      when permitted (query r name ident local (Server.UDP target) mode (mode /= Native && M.member (Punched target) suppressed))
     conflict p = case p.current of
       Just (Direct c) -> P.ready r.now r.relay p && ambiguous r (Just p.advert.identity) c
       _ -> False
@@ -188,23 +196,20 @@ checkAll r changed revised solicit peers = do
       | not changed && S.notMember ident revised && p.next > r.now && not (conflict p) = pure p
       | otherwise = do
           let active = P.ready r.now r.relay p
-              force candidate = M.member (Direct candidate.destination) p.quarantine
+              force (Punched c) = M.member (Direct c) p.quarantine
+              force path = M.member path p.quarantine
               -- Revoking one grant must not strand the other services on
               -- this machine. Use the most recently proven grant for path
               -- checks, renewing the others independently on the same path.
               address = fmap fst (listToMaybe (sortOn (Down . snd) (M.toList p.groups)))
-              allTargets = P.candidates r.inventory p
+              allTargets = mapMaybe toPath (P.candidates r.inventory p)
               current = case p.current of
-                Just (Direct c) -> [Candidate Local c]
-                Just (Punched c) -> [Candidate Mapped c]
-                Just (Relay c) -> [Candidate Relayed c]
+                Just (Relay lease _) | Just lease /= fmap (.lease) r.relay -> []
+                Just path -> [path]
                 Nothing -> []
               better c = case p.current of
                 Nothing -> True
-                Just a -> P.preference r.net (toPath c) < P.preference r.net a
-              toPath (Candidate Local c) = Direct c
-              toPath (Candidate Mapped c) = Punched c
-              toPath (Candidate Relayed c) = Relay c
+                Just a -> P.preference r.net c < P.preference r.net a
               sample = p.current >>= (\key -> M.lookup key p.observations)
               readyForLonger = case p.current of
                 Just (Direct c) -> Candidate Local c `elem` p.advert.candidates && maybe False P.settled sample && M.null p.quarantine
@@ -222,15 +227,15 @@ checkAll r changed revised solicit peers = do
               lost = age >= interval + 3
               due = urgent || age >= interval || isJust p.attempted || conflict p
               search = urgent || lost || r.now >= p.nextSearch
-              followUp c = case M.lookup (toPath c) p.observations of
+              followUp c = case M.lookup c p.observations of
                 Just o -> o.confirmations == 1 && r.now - o.received < 3
                 _ -> False
               alternatives = [c | c <- allTargets, urgent || lost || (force c && search) || (better c && (search || followUp c))]
               targets = nubOrd ((if due then current else []) ++ alternatives)
           case p.current of
-            Just Punched {} | active && lost && isJust r.cfg.server -> Server.recheckMapping r.socket
+            Just Punched {} | active && lost && not (null r.cfg.stun) -> Server.recheckMapping r.socket
             _ -> pure ()
-          forM_ (take 12 (sortOn (P.preference r.net . toPath) targets)) $ \c ->
+          forM_ (take 12 (sortOn (P.preference r.net) targets)) $ \c ->
             probe address (Just ident) p.quarantine c
           when (broker && (changed || not active)) $
             query r address (Just ident) Nothing (Server.Broker (Ck.subject r.keys (Right ident))) Native False

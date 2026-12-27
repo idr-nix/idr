@@ -1,6 +1,4 @@
-# Clients of idr-rendezvous and NATS servers on one machine: one server that
-# speaks first, one that expects TLS first, one without TLS and one whose first
-# message arrives together with injected data.
+# Clients of idr-rendezvous and NATS servers on one machine.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
     inherit (pkgs) pkgsLinux;
@@ -37,6 +35,10 @@ top: {lib, ...}: {
         port = 4223;
         config = "";
       };
+      small = {
+        port = 4226;
+        config = tls "" + "\nmax_payload: 16";
+      };
     };
     clients = {
       beta = ["nats.test" "4222" "" "${certificates}/ca.crt"];
@@ -48,6 +50,7 @@ top: {lib, ...}: {
       untrusting = ["nats.test" "4222" "" "${certificates}/other.crt"];
       injected = ["nats.test" "4225" "" ""];
       refused = ["nats.test" "4222" "" ""];
+      fallback = ["nats.test" "4226 4222" "" ""];
     };
   in {
     checks = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
@@ -109,15 +112,15 @@ top: {lib, ...}: {
           machine.wait_for_unit("multi-user.target")
           one, two, three, unused = [machine.succeed("openssl rand -hex 24").strip() for _ in range(4)]
           users(one, unused)
-          for name in ["beta", "gamma", "first", "plain", "misnamed", "untrusting", "injected"]:
+          for name in ["beta", "gamma", "first", "plain", "misnamed", "untrusting", "injected", "fallback"]:
               write(name, "password", one)
               write(name, "subjects", f"idr.connectivity.{name}")
           write("refused", "password", three)
           write("beta", "publish", "idr.connectivity.gamma from-beta")
           write("gamma", "publish", "idr.connectivity.beta from-gamma")
           write("first", "publish", "idr.connectivity.denied nothing")
-          machine.succeed("systemctl start nats-{main,first,plain,injected}")
-          for port in [4222, 4223, 4224, 4225]:
+          machine.succeed("systemctl start nats-{main,first,plain,injected,small}")
+          for port in [4222, 4223, 4224, 4225, 4226]:
               machine.wait_until_succeeds(f"ss -Hltn 'sport = :{port}' | grep .")
           machine.succeed("systemctl start client-{beta,gamma,first,plain,misnamed,untrusting,injected,refused}")
 
@@ -130,6 +133,13 @@ top: {lib, ...}: {
               arrives("gamma", "gamma", "from-beta")
               arrives("beta", "beta", "from-gamma")
               invocations = machine.succeed("systemctl show -P InvocationID client-beta client-gamma")
+
+          with subtest("a broker that cannot carry an introduction gives way to the next"):
+              write("fallback", "publish", "idr.connectivity.gamma over-sixteen-bytes")
+              machine.succeed("systemctl start client-fallback")
+              status("fallback", "limit")
+              arrives("gamma", "gamma", "over-sixteen-bytes")
+              machine.succeed("systemctl stop client-fallback")
 
           with subtest("no password goes to a server that is not the right one"):
               status("misnamed", "certificate")

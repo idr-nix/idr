@@ -45,7 +45,8 @@ data Method = Binding | Allocate | Refresh | Data | ChannelBind | OtherMethod Wo
   deriving stock (Eq)
 
 data Attribute
-  = UserName
+  = MappedAddress
+  | UserName
   | MessageIntegrity
   | ErrorCode
   | ChannelNumber
@@ -112,6 +113,7 @@ toClass t = case t .&. 0x0110 of
 
 attributeNumber :: Attribute -> Word16
 attributeNumber = \case
+  MappedAddress -> 0x0001
   UserName -> 0x0006
   MessageIntegrity -> 0x0008
   ErrorCode -> 0x0009
@@ -129,6 +131,8 @@ attributeNumber = \case
 
 toAttribute :: Word16 -> Attribute
 toAttribute = \case
+  -- Some servers include this legacy address alongside XOR-MAPPED-ADDRESS.
+  0x0001 -> MappedAddress
   0x0006 -> UserName
   0x0008 -> MessageIntegrity
   0x0009 -> ErrorCode

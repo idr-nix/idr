@@ -7,6 +7,7 @@ module IDR.Connectivity.Local
     localNetwork,
     onLink,
     addressOK,
+    publicAddress,
     discover,
     Inventory (..),
     inventory,
@@ -61,6 +62,12 @@ addressOK net ip =
   usable ip && case ip of
     IPv4 v -> not (isMatchedTo v net.v4Range)
     IPv6 v -> not (isMatchedTo v net.v6Range)
+
+publicAddress :: LocalNetwork -> IP -> Bool
+publicAddress net ip =
+  addressOK net ip && case ip of
+    IPv4 a -> not (any (isMatchedTo a) ["10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15"])
+    IPv6 a -> isMatchedTo a "2000::/3"
 
 onLink :: LocalNetwork -> IP -> Bool
 onLink net dest = any same net.assigned

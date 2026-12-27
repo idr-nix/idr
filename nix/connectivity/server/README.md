@@ -88,6 +88,11 @@ in {
 ```
 
 On Alpha use `server.idr.connectivity.clients.alpha.endpoint`.
+For [separate servers or backups](../README.md#between-networks), take
+`clients.beta.endpoints.stun`, `clients.beta.endpoints.turn` and
+`clients.beta.endpoints.nats` individually. Each group exports only the
+protocols it can use.
+
 Both ends need TURN access on the same server for a relay. NATS access
 lets them find each other before either knows a working address.
 

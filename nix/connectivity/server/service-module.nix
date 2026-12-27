@@ -5,6 +5,7 @@
 top: {
   config,
   lib,
+  options,
   systemdPackage,
   ...
 }: let
@@ -55,9 +56,9 @@ top: {
       "${group}-${kind}-users" = {
         secrets = {
           CURRENT = client.${password};
-          PREVIOUS = config.idr.secrets."${group}-${kind}-previous";
+          PREVIOUS = cfg.loginFiles."${group}-${kind}-previous";
         };
-        exec = "${assignUsers} ${config.idr.secrets."${group}-${kind}-users".path}";
+        exec = "${assignUsers} ${cfg.loginFiles."${group}-${kind}-users".path}";
       };
     })
     (withPassword password);
@@ -68,7 +69,7 @@ top: {
   turnUsers = lib.listToAttrs (lib.concatMap (group:
     map (user:
       lib.nameValuePair "${group}-${user}" {
-        secrets.USERS = config.idr.secrets."${group}-turn-users";
+        secrets.USERS = cfg.loginFiles."${group}-turn-users";
         exec = "${turnUser} ${user}";
       }) ["a" "b"])
   turnGroups);
@@ -82,7 +83,7 @@ top: {
       nats-server -t -c ${format.generate "nats-check.json" (removeAttrs cfg.nats.settings ["tls"])}
     ''}
   '';
-  configuration = config.idr.secrets.nats-config;
+  configuration = cfg.loginFiles.nats-config;
   files = [configuration cfg.certificate.cert cfg.certificate.certKey];
 
   source = "source=${builtins.toJSON unit}";
@@ -93,6 +94,16 @@ in {
   imports = [top.self.modules.service.preset top.self.modules.service.telemetry];
 
   options.idr.connectivity = {
+    # Selecting users can force a reference to a machine secret. The
+    # machine collects the names in each service's idr.secrets before
+    # resolving any such reference. Keep the same service-scoped names
+    # and provide these files through idr.secrets-used instead.
+    loginFiles = mkOption {
+      type = options.idr.secrets.type;
+      internal = true;
+      readOnly = true;
+      description = "Derived login files for the enabled client groups.";
+    };
     domain = mkOption {
       type = types.strMatching "[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?";
       example = "connectivity.example.com";
@@ -187,6 +198,13 @@ in {
             defaultText = lib.literalMD "the server's address and the group's access to it";
             description = "What a machine of the group needs to use the server, for its `idr.connectivity.server`.";
           };
+          endpoints = mkOption {
+            type = types.raw;
+            readOnly = true;
+            default = import ../endpoints.nix lib config.endpoint;
+            defaultText = lib.literalMD "the group's STUN, TURN and NATS endpoints";
+            description = "Entries for the machine's `idr.connectivity.stun`, `turn` and `nats`. Only protocols available to this group are included.";
+          };
         };
       }));
     };
@@ -209,13 +227,13 @@ in {
       }
     ];
 
-    idr.secrets =
+    idr.connectivity.loginFiles =
       users "nats" "natsPassword"
       // users "turn" "turnPassword"
       // lib.mapAttrs' (user: lib.nameValuePair "turn-user-${user}") turnUsers
       // lib.optionalAttrs nats {
         nats-config = {
-          secrets = lib.listToAttrs (lib.imap0 (index: group: lib.nameValuePair "USERS_${toString index}" config.idr.secrets."${group}-nats-users") natsGroups);
+          secrets = lib.listToAttrs (lib.imap0 (index: group: lib.nameValuePair "USERS_${toString index}" cfg.loginFiles."${group}-nats-users") natsGroups);
           exec = pkgs.writers.writeNu "nats-config" ''
             let users = ${builtins.toJSON (builtins.toJSON natsGroups)} | from json | enumerate | each {|group|
               $env | get $"USERS_($group.index)" | from json | select a b | transpose user password
@@ -226,7 +244,10 @@ in {
           '';
         };
       };
-    idr.secrets-used = lib.concatMap (client: lib.filter (value: value != null) [client.natsPassword client.turnPassword]) (lib.attrValues cfg.clients) ++ [cfg.certificate.cert cfg.certificate.certKey];
+    idr.secrets-used =
+      lib.attrValues cfg.loginFiles
+      ++ lib.concatMap (client: lib.filter (value: value != null) [client.natsPassword client.turnPassword]) (lib.attrValues cfg.clients)
+      ++ [cfg.certificate.cert cfg.certificate.certKey];
     idr.secrets-reloads = lib.optionals nats (lib.unique (map (file: file.reloadTarget) files));
 
     idr.connectivity.nats.settings = {
@@ -327,7 +348,7 @@ in {
         };
         # An empty user list revokes the last group in the database
         # still used by a draining TURN generation.
-        database.users.${cfg.domain} = lib.mapAttrs (user: _: config.idr.secrets."turn-user-${user}") turnUsers;
+        database.users.${cfg.domain} = lib.mapAttrs (user: _: cfg.loginFiles."turn-user-${user}") turnUsers;
       };
     };
 

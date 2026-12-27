@@ -14,11 +14,13 @@ import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BC
 
 data Server = Server
-  { -- | The host name in its certificate, and the realm of its credentials.
+  { -- | The host name in its certificate.
     domain :: ByteString,
     -- | A PEM file with the only certificate authorities to trust, or the
     -- system's when absent.
-    certificateAuthority :: Maybe FilePath
+    certificateAuthority :: Maybe FilePath,
+    -- | Expected TURN realm, if different from the host name.
+    realm :: Maybe ByteString
   }
   deriving stock (Eq, Show)
 

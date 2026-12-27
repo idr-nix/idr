@@ -14,6 +14,15 @@ top: {
   own = metric: ''idr_connectivity_${metric}{source="idr-connectivity"}'';
   selected = metric: labels: ''idr_connectivity_${metric}{source="idr-connectivity", ${labels}}'';
   modified = ''node_textfile_mtime_seconds{source="idr-connectivity"}'';
+  dhtRules = lib.optionalAttrs config.idr.connectivity.dht.enable {
+    IdrConnectivityDhtUnavailable = let
+      attempts = outcome: ''increase(${selected "operations_total" ''operation="dht_publish",outcome="${outcome}"''}[5m]) > 0'';
+    in {
+      expr = ''${attempts "failure"} unless on (machine) ${attempts "success"}'';
+      for = "5m";
+      annotations.summary = "DHT publication on {{ $labels.machine }} keeps failing. Check bootstrap nodes and UDP connectivity.";
+    };
+  };
   rules = {
     IdrConnectivityReconciliationPending = {
       expr = "${own "reconciliation_pending"} > 0";
@@ -85,7 +94,7 @@ in {
           format = "prometheus";
           file = metrics;
         };
-        alerts.idr-connectivity.rules = lib.mapAttrsRecursive (_: lib.mkDefault) rules;
+        alerts.idr-connectivity.rules = lib.mapAttrsRecursive (_: lib.mkDefault) (rules // dhtRules);
         dashboards.connectivity = {
           file = ./dashboard.json;
           folder = lib.mkDefault "Network";

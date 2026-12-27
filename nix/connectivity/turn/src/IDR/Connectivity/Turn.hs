@@ -16,6 +16,7 @@ module IDR.Connectivity.Turn
     pathMTU,
     relayAddress,
     bindChannel,
+    channelBound,
     releaseChannel,
     send,
     receive,

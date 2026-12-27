@@ -4,9 +4,12 @@
   async,
   base,
   base16-bytestring,
+  bencoding,
+  binary,
   bytestring,
   clock,
   containers,
+  crc32c,
   crypton,
   directory,
   filepath,
@@ -44,9 +47,12 @@ mkDerivation {
     async
     base
     base16-bytestring
+    bencoding
+    binary
     bytestring
     clock
     containers
+    crc32c
     crypton
     directory
     filepath

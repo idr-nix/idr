@@ -110,10 +110,11 @@ endpoint. Allow the configured UDP ports on upstream firewalls. The defaults
 are 61009 for connectivity, 61011 and 61012 for the member's clients and
 30000–32767 for the mesh. The member's HTTP port stays private.
 
-When neither machine can be reached, give each one the endpoint of a
-[connectivity server you run](server/README.md). They can use different
-groups on the same server. These settings also work for a machine using
-only the mesh. A remote host etcd endpoint enables connectivity itself.
+When neither machine can be reached, use the [Mainline DHT](#find-a-peer-through-the-mainline-dht)
+or give each machine the endpoint of a [connectivity server you run](server/README.md).
+They can use different groups on the same server. These settings also
+work for a machine using only the mesh. A remote host etcd endpoint
+enables connectivity itself.
 
 ```nix
 # Beta, for an optional server on a machine called public
@@ -129,10 +130,116 @@ in {
 }
 ```
 
-The default `server = null` uses neither a rendezvous service nor a relay.
-Port mapping is also off by default. Enable it on networks where you want
+The `server` setting supplies a STUN entry named `default` and, when the
+group has the corresponding passwords, TURN and NATS entries of the same
+name. Leave it unset to choose all three independently. Port mapping
+works independently of the server. Enable it on networks where you want
 to request and renew a mapping for the shared UDP port using PCP, NAT-PMP
-or UPnP. It can run independently of the server.
+or UPnP.
+
+For separate servers or backups, give each endpoint a name. This role
+uses a public STUN server and two IDR servers. A machine can override a
+single setting such as `idr.connectivity.stun.public.enable = false`.
+
+```nix
+# Beta
+top: {...}: let
+  endpoints = name: let
+    server = top.self.nixosConfigurations.${name}.config.system.services.connectivity;
+  in server.idr.connectivity.clients.beta.endpoints;
+  east = endpoints "public-east";
+  west = endpoints "public-west";
+in {
+  imports = [top.inputs.idr.modules.nixos.connectivity];
+  idr.connectivity = {
+    enable = true;
+    stun.public = {domain = "stun.example.org"; port = 3478; priority = 10;};
+    stun.east = east.stun;
+    turn.east = east.turn // {priority = 10;};
+    turn.west = west.turn;
+    turn.hosted = {
+      priority = 200;
+      domain = "turn.example.org";
+      realm = "example.org";
+      username = "beta";
+      password = {sopsFile = ./beta.enc.json; key = "turn";};
+    };
+    nats.east = east.nats // {priority = 10;};
+    nats.west = west.nats;
+  };
+}
+```
+
+IDR tries each protocol's endpoints one at a time, lowest `priority` first,
+then by name. The default priority is 100. It stays with a working
+endpoint. Each IDR server exports its ports and `caFile`. For TURN and
+NATS it also exports the `group`, `password` source and `retainFor`.
+
+STUN searches separately for IPv4 and IPv6. Set `tlsPort` to try DTLS
+if UDP fails. The first public mapping ends the search for that family,
+even if the peer cannot use it. When all replies give private addresses,
+IDR uses the first one. A public STUN server sees the machine's public
+address and port. It cannot introduce two machines. For that, use NATS,
+the DHT or an existing mesh connection to etcd.
+
+Use the same order on both machines. Each keeps one NATS connection.
+Independent brokers can introduce the machines only if both connect to
+the same one. Use brokers that route the same subjects to each other
+when one machine might lose access to a broker on its own. Both machines
+also need a common TURN server for relayed traffic. If a peer remains
+visible through NATS, the DHT or the mesh but the relay path fails, IDR
+can try another server. It keeps a working relay while any peer uses it.
+
+For a TURN provider with a fixed login, set `username` in place of
+`group`. Set `realm` if it differs from the domain on the certificate.
+IDR requests an IPv6 relay first and can use an IPv4 relay over either
+IPv4 or IPv6. IDR does not fetch short-lived credentials from a provider.
+
+### Find a peer through the Mainline DHT
+
+Two machines behind NAT can find each other before either can reach
+etcd, without running a public server or opening an account. Add this
+role to **both** machines. Keep the host member and client declarations
+above, or the UDP service grants below. For the simplest setup, give
+each caller its own group with a random PSK.
+
+```nix
+top: {...}: {
+  imports = [top.inputs.idr.modules.nixos.connectivity];
+  idr.connectivity = {
+    enable = true;
+    stun.public.domain = "stun.cloudflare.com";
+    dht.enable = true;
+  };
+}
+```
+
+Enabling the DHT opts into the public BitTorrent network. Its nodes see
+the source IP and can correlate lookups. IDR encrypts and signs the
+addresses with keys derived from the group secret. During rotation it
+also uses the retained PSK. Keep the clocks on both machines synchronized.
+IDR ignores records older than five minutes and checks the actual path
+before forwarding traffic. It gives existing discovery methods a head
+start and stops DHT queries once all expected peers are connected.
+
+The default starting node is `dht.libtorrent.org:25401`. To replace it,
+set `idr.connectivity.dht.bootstrap.router = {domain = "dht.example.org"; port = 6881;};`
+in the same role. Additional named nodes take `priority` and `enable`
+like the STUN servers. IDR makes outbound UDP requests and serves no
+DHT queries. The DHT exchanges addresses only. Keep TURN for networks
+where punching fails. Where UDP is blocked altogether, use NATS and TURN
+over TLS.
+
+When several installations use the same grant, each needs a separate
+name to publish its address. For example, set
+`idr.connectivity.publish.tunnel.dhtClients = {laptop = true; tablet = true;};`
+on the listener and `idr.connectivity.peers.tunnel.dhtClient = "laptop";`
+on the laptop. Use `"tablet"` on the tablet. Both sides use `"default"`
+when no names are given. The names keep records separate. All holders
+of the PSK have the same access. IDR counts all connected holders when
+deciding whether to stop looking. Give callers that do not use the DHT
+a separate grant with an empty `dhtClients` and set their `dhtClient`
+to `null`.
 
 ### Path selection
 
@@ -296,7 +403,12 @@ address book across arbitrary network changes.
 
 Run `idr-connectivity status` on the machine to see selected addresses,
 transports, availability, recent transitions, the rendezvous connection
-and the relay. Availability indicates that signed checks have passed.
+and the relay. `stunServers` lists the last successful endpoint by address
+family. `natsServer` and `turnServer` identify the connected broker and
+the server holding the relay. When enabled, `dht` shows how many groups
+are searching, how many peer records are available to try, and the last
+successful publication and lookup in seconds since boot. Availability
+indicates that signed checks have passed.
 If `reconciliationFailed` is true, the last observation is stale.
 If `networkPending` is true, check `idr-network status`. Discovery and
 forwarding continue, but WireGuard endpoint and MTU updates can lag.

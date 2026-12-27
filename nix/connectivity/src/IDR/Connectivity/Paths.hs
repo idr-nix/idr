@@ -253,7 +253,7 @@ learnProof now ps (Proof ad group path requireShared remoteBlocked local) =
     superseded _ = False
     listed (Direct c) advert = Candidate Local c `elem` advert.candidates
     listed (Punched c) advert = any ((== c) . (.destination)) advert.candidates
-    listed (Relay c) advert = Candidate Relayed c `elem` advert.candidates
+    listed (Relay _ c) advert = Candidate Relayed c `elem` advert.candidates
     observe (Just old)
       | now - old.received < 0.25 = old
       | now - old.received < 60 = old {received = now, confirmations = min 2 (old.confirmations + 1), source = local}
@@ -277,7 +277,7 @@ preference :: LocalNetwork -> Path -> (Int, Bool, Int)
 preference net path = case path of
   Direct c -> (if onLink net c.address then 0 else 1, not (isV6 c.address), 0)
   Punched c -> (1, not (isV6 c.address), 1)
-  Relay _ -> (2, False, 0)
+  Relay {} -> (2, False, 0)
 
 -- A service port can be blocked even though a fresh signed exchange
 -- confirmed which machine owns the shared endpoint.
@@ -289,7 +289,7 @@ confirmed now relay p via = case M.lookup via p.observations of
     timeout sample = case via of
       Direct _ -> if settled sample then 45 else 20
       Punched _ -> 23
-      Relay _ -> if isJust relay then 23 else 0
+      Relay lease _ -> if Just lease == fmap (.lease) relay then 23 else 0
 
 usablePath :: Double -> Maybe RelayInfo -> Peer -> Path -> Bool
 usablePath now relay p via =
@@ -387,7 +387,7 @@ update net now relay p =
         usablePath now relay p path && case path of
           Direct c -> available c.address
           Punched c -> available c.address
-          Relay _ -> True
+          Relay {} -> True
       rank = preference net
       best = listToMaybe (sortOn rank (filter valid (M.keys p.observations)))
       selectedPath = case (p.current, best) of
@@ -444,7 +444,10 @@ route cfg inv relay now p = do
   (destination, overhead) <- case path of
     Direct c -> Just (c, 0)
     Punched c -> Just (c, 4)
-    Relay _ -> (\r -> (r.transport, r.overhead)) <$> relay
+    Relay lease _ -> do
+      r <- relay
+      guard (lease == r.lease)
+      pure (r.transport, r.overhead)
   let mesh = M.findWithDefault [] p.advert.identity inv.services
       clients = M.intersection cfg.peers p.groups
       serving = M.intersection cfg.publish p.groups
@@ -457,7 +460,7 @@ route cfg inv relay now p = do
       -- machine reaches the same relay over a stream.
       base = if isV6 destination.address then 80 else 60
       limit = case path of
-        Relay _ -> minimum (1500 : [base + overhead + budget | Just budget <- [p.advert.relayBudget, relay >>= (.budget)]])
+        Relay {} -> minimum (1500 : [base + overhead + budget | Just budget <- [p.advert.relayBudget, relay >>= (.budget)]])
         _ -> 1500
       -- Source selection at the peer can differ from our destination
       -- selection, for example with global and private IPv6 addresses.
@@ -475,6 +478,6 @@ route cfg inv relay now p = do
                     M.notMember key p.remoteHold
                   ]
             Punched c -> S.singleton c.address
-            Relay _ -> S.empty
+            Relay {} -> S.empty
       source = M.lookup path p.observations >>= (.source)
   pure (Route p.advert.identity p.addresses path (confirmed now relay p path) source verified destination overhead limit (S.fromList (outgoingSetup ++ incomingSetup)) ports listeners)

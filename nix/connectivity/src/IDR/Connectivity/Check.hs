@@ -12,6 +12,7 @@ module IDR.Connectivity.Check
     reload,
     Role (..),
     roles,
+    dhtSecrets,
     subject,
     Step (..),
     Message (..),
@@ -89,6 +90,12 @@ reload cfg (Credentials key salt _) = do
 
 authenticate :: ByteString -> ByteString -> ByteString
 authenticate key payload = BA.convert (hmac key payload :: HMAC SHA256)
+
+-- Introduction tags always cover a packet beginning with the binary
+-- marker. The DHT has its own keys per grant, including during rotation.
+dhtSecrets :: Credentials -> Text -> [ByteString]
+dhtSecrets (Credentials _ _ groups) name =
+  [authenticate key ("idr-connectivity/v1/dht/" <> T.encodeUtf8 name) | key <- M.findWithDefault [] name groups]
 
 -- A subject is a mailbox, not a credential. It remains stable across
 -- rotations so the receiver need not change subscriptions before a peer.

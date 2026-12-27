@@ -15,7 +15,7 @@ import System.IO (BufferMode (LineBuffering), hSetBuffering, stdout)
 
 main :: IO ()
 main = do
-  [directory, name, to, first, authority] <- getArgs
+  [directory, name, ports, first, authority] <- getArgs
   hSetBuffering stdout LineBuffering
   subjects <- newTVarIO []
   outgoing <- newTBQueueIO 16
@@ -23,7 +23,7 @@ main = do
       linesOf path = do
         present <- doesFileExist path
         if present then B8.lines <$> B8.readFile path else pure []
-      server =
+      server to =
         Server
           { domain = name,
             port = read to,
@@ -44,4 +44,7 @@ main = do
       status text
         | text `elem` statuses = putStrLn ("status " <> text)
         | otherwise = errorWithoutStackTrace "undeclared status"
-  race_ follow (run server (readTVar subjects) outgoing arrived status)
+      connect = case words ports of
+        [to] -> run (server to) (readTVar subjects) outgoing arrived status
+        many -> runServers [(server to, status) | to <- many] (readTVar subjects) outgoing arrived
+  race_ follow connect

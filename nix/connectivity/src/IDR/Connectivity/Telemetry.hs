@@ -33,6 +33,7 @@ module IDR.Connectivity.Telemetry
     Drop (..),
     Probe (..),
     traffic,
+    dhtTraffic,
     enqueued,
     dequeued,
     dispatched,
@@ -83,12 +84,15 @@ data Path = Path {tier :: Tier, family :: Family}
   deriving (Show, Eq, Ord, Bounded, Ix)
 
 -- A round of work with an end. Another try is another operation.
-data Operation = Discovery | Establishment | Recheck | Handover | Reconciliation
+data Operation = Discovery | Establishment | Recheck | Handover | Reconciliation | DhtLookup | DhtPublish
   deriving (Show, Eq, Ord, Enum, Bounded, Ix)
 
 data Stage
   = Discover
   | Resolve
+  | DhtBootstrap
+  | DhtGet
+  | DhtPut
   | Authenticate
   | Allocate
   | CheckPeer
@@ -140,6 +144,8 @@ data Telemetry = Off | On Live
 data Live = Live
   { packets :: Table (Direction, Path),
     bytes :: Table (Direction, Path),
+    dhtPackets :: Table Direction,
+    dhtBytes :: Table Direction,
     drops :: Table Drop,
     probes :: Table (Path, Probe),
     notices :: Table Trigger,
@@ -176,6 +182,8 @@ newLive :: Maybe Otlp.Exporter -> IO Live
 newLive exporter = do
   packets <- newTable
   bytes <- newTable
+  dhtPackets <- newTable
+  dhtBytes <- newTable
   drops <- newTable
   probes <- newTable
   notices <- newTable
@@ -212,6 +220,9 @@ whenOn Off _ = pure ()
 traffic :: Telemetry -> Direction -> Path -> Int -> Int -> IO ()
 traffic t direction path count size = whenOn t $ \l -> add l.packets (direction, path) count >> add l.bytes (direction, path) size
 {-# INLINE traffic #-}
+
+dhtTraffic :: Telemetry -> Direction -> Int -> IO ()
+dhtTraffic t direction size = whenOn t $ \l -> add l.dhtPackets direction 1 >> add l.dhtBytes direction size
 
 enqueued :: Telemetry -> IO ()
 enqueued t = whenOn t $ \l -> add l.gauges Queued 1
@@ -469,6 +480,8 @@ render l = do
     sequence
       [ table "counter" "traffic_packets_total" "Packets carried between machines." l.packets,
         table "counter" "traffic_bytes_total" "Bytes carried between machines." l.bytes,
+        table "counter" "dht_packets_total" "UDP packets for DHT rendezvous." l.dhtPackets,
+        table "counter" "dht_bytes_total" "UDP payload bytes for DHT rendezvous." l.dhtBytes,
         table "counter" "probes_total" "Path probes by result." l.probes,
         table "counter" "path_switches_total" "Changes of a machine's path, also within a tier." l.switches,
         table "counter" "attempts_total" "Attempts to establish a TURN allocation." l.attempts,

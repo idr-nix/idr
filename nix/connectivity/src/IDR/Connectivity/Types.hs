@@ -11,6 +11,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 import Data.ByteString.Base16 qualified as Hex
 import Data.IP
+import Data.List.NonEmpty (NonEmpty)
 import Data.Map.Strict (Map)
 import Data.Set (Set)
 import Data.Text (Text)
@@ -36,14 +37,46 @@ data Group = Group {psk :: FilePath, previous :: Maybe FilePath, ports :: [Word1
 
 data Request = Request {psk :: FilePath, previous :: Maybe FilePath, ports :: [Word16], setupPorts :: [Word16], port :: Word16, lan :: Maybe Text, addresses :: [String]} deriving (Generic, FromJSON)
 
-data Server = Server
-  { domain :: String,
-    group :: Text,
+data StunServer = StunServer
+  { name :: Text,
+    domain :: String,
+    caFile :: Maybe FilePath,
+    port :: Word16,
+    tlsPort :: Maybe Word16
+  }
+  deriving (Generic, FromJSON)
+
+data TurnServer = TurnServer
+  { name :: Text,
+    domain :: String,
+    usernames :: NonEmpty Text,
+    realm :: Maybe Text,
     caFile :: Maybe FilePath,
     port :: Word16,
     tlsPort :: Word16,
-    natsPort :: Word16,
-    credentials :: Map Text [FilePath]
+    password :: FilePath,
+    previous :: FilePath
+  }
+  deriving (Generic, FromJSON)
+
+data NatsServer = NatsServer
+  { name :: Text,
+    domain :: String,
+    group :: Text,
+    caFile :: Maybe FilePath,
+    port :: Word16,
+    password :: FilePath,
+    previous :: FilePath
+  }
+  deriving (Generic, FromJSON)
+
+data Bootstrap = Bootstrap {name :: Text, domain :: String, port :: Word16}
+  deriving (Generic, FromJSON)
+
+data DhtConfig = DhtConfig
+  { bootstrap :: NonEmpty Bootstrap,
+    listeners :: Map Text [Text],
+    callers :: Map Text Text
   }
   deriving (Generic, FromJSON)
 
@@ -56,7 +89,10 @@ data Config = Config
     ipv4Prefix :: String,
     ipv6Prefix :: Transport.Prefix,
     maxPeers :: Int,
-    server :: Maybe Server,
+    stun :: [StunServer],
+    turn :: [TurnServer],
+    nats :: [NatsServer],
+    dht :: Maybe DhtConfig,
     publish :: Map Text Group,
     peers :: Map Text Request
   }
@@ -188,9 +224,13 @@ instance FromJSON Service where
   parseJSON = withObject "authorized UDP service" $ \o ->
     Service <$> o .: "transport" <*> o .: "port" <*> o .: "localPort" <*> o .:? "present" .!= True
 
+-- Relay addresses can repeat across servers and after reconnects.
+-- The local allocation is part of the path that answered the challenge.
+newtype Lease = Lease Int deriving (Eq, Ord, Show)
+
 -- A direct path remembers the control socket separately from the service
 -- ports. Its verified return address can belong to the peer's NAT.
-data Path = Direct Contact | Punched Contact | Relay Contact deriving (Eq, Ord, Show)
+data Path = Direct Contact | Punched Contact | Relay Lease Contact deriving (Eq, Ord, Show)
 
 -- Keep transport state separate from the allowed ports. Overlapping
 -- credentials for a machine never grant ports on other machines.

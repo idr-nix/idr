@@ -26,6 +26,29 @@ no-downgrade (suc n) = refl
 no-flap false = refl
 no-flap true = refl
 
+-- A DHT replica may replay a signed item forever. Its sequence number
+-- is also its publication time. Neither replay nor rollback may extend
+-- the lifetime of a previously accepted address.
+fresh : (oldest latest seen offered : Nat) → Bool
+fresh oldest latest seen offered with oldest < offered | latest < offered
+... | true | false = seen < offered
+... | _ | _ = false
+{-# COMPILE GHC fresh as fresh #-}
+
+@0 expired : ∀ lo hi seen n → (lo < n) ≡ false → fresh lo hi seen n ≡ false
+expired lo hi seen n old rewrite old = refl
+
+@0 future : ∀ lo hi seen n → (hi < n) ≡ true → fresh lo hi seen n ≡ false
+future lo hi seen n ahead rewrite ahead with lo < n
+... | false = refl
+... | true = refl
+
+@0 no-rollback : ∀ lo hi seen n → (seen < n) ≡ false → fresh lo hi seen n ≡ false
+no-rollback lo hi seen n prior with lo < n | hi < n
+... | true | false = prior
+... | false | _ = refl
+... | true | true = refl
+
 -- The local and remote port must agree on who can initiate. A remote
 -- listener can answer a local request only if the kernel tracked it.
 deliver : Bool → Bool → Bool → Bool

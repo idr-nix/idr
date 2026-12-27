@@ -57,7 +57,7 @@ top: {lib, ...}: {
           in {
             beta-nats = clients.beta.endpoint.natsPassword;
             beta-turn = clients.beta.endpoint.turnPassword;
-            alpha-nats = clients.alpha.endpoint.natsPassword;
+            alpha-nats = clients.alpha.endpoints.nats.password;
           };
         };
 
@@ -79,6 +79,8 @@ top: {lib, ...}: {
               format = "json";
               key = "api_token";
             };
+            alpha-login.template = "alpha-test";
+            tablet-login.template = "tablet";
             tls-cert.exec = lib.mkDefault "cat ${pki}/one.pem";
             tls-key.exec = lib.mkDefault "cat ${pki}/one.key";
           };
@@ -104,7 +106,7 @@ top: {lib, ...}: {
                     exec = ''printf %s "$TOKEN" | sha256sum | cut -d ' ' -f 1'';
                   };
                 };
-                alpha.natsPassword.template = "alpha-test";
+                alpha.natsPassword = config.idr.secrets.alpha-login;
               };
             };
           };
@@ -116,7 +118,7 @@ top: {lib, ...}: {
               inherit (config.system.services.connectivity.idr.connectivity) certificate public;
               port = 3479;
               tlsPort = 5350;
-              clients.tablet.turnPassword.template = "tablet";
+              clients.tablet.turnPassword = config.idr.secrets.tablet-login;
             };
           };
           specialisation = let

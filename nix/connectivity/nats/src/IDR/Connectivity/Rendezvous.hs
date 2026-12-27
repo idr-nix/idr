@@ -4,6 +4,7 @@
 module IDR.Connectivity.Rendezvous
   ( Server (..),
     run,
+    runServers,
     statuses,
     maximumPayload,
   )
@@ -22,7 +23,7 @@ import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (nub, partition)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as M
-import Data.Maybe (catMaybes, fromMaybe, mapMaybe)
+import Data.Maybe (catMaybes, mapMaybe)
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as T
@@ -39,13 +40,14 @@ maximumPayload = 65_536
 
 -- | Every status that 'run' reports.
 statuses :: [String]
-statuses = [connected, backoff, permission, tooLarge, invalidSubject, serverError] ++ map word [minBound ..]
+statuses = [connected, backoff, permission, tooLarge, serverLimit, invalidSubject, serverError] ++ map word [minBound ..]
 
-connected, backoff, permission, tooLarge, invalidSubject, serverError :: String
+connected, backoff, permission, tooLarge, serverLimit, invalidSubject, serverError :: String
 connected = "connected"
 backoff = "backoff"
 permission = "permission"
 tooLarge = "payload"
+serverLimit = "limit"
 invalidSubject = "subject"
 serverError = "error"
 
@@ -68,19 +70,42 @@ run ::
   (ByteString -> ByteString -> IO ()) ->
   (String -> IO ()) ->
   IO ()
-run server wanted outgoing receive report = go Nothing 0
+run server wanted outgoing receive report = runServers [(server, report)] wanted outgoing receive
+
+type Broker = (Server, String -> IO (), Maybe Login)
+
+-- | Stay with the first working broker. A connection failure advances to
+-- the next broker, as does a broker that forbids the required subjects
+-- or cannot carry a publication. Only "connected" and "backoff" mark
+-- changes in connection state. Back off only after a complete pass.
+runServers ::
+  [(Server, String -> IO ())] ->
+  STM [ByteString] ->
+  TBQueue (ByteString, ByteString) ->
+  (ByteString -> ByteString -> IO ()) ->
+  IO ()
+runServers [] _ _ _ = pure ()
+runServers servers wanted outgoing receive = go 0 [(s, f, Nothing) | (s, f) <- servers]
   where
-    go :: Maybe Login -> Int -> IO ()
-    go accepted failures = do
-      end <- attempt server accepted $ \connection onConnected ->
-        exchange connection wanted outgoing receive report (report connected *> onConnected)
-      report (word end.failure)
-      report backoff
-      let failures' = if end.lasted >= 60 then 0 else failures
+    go :: Int -> [Broker] -> IO ()
+    go failures hosts = do
+      results <- mapM connectTo hosts
+      let failures' = if any ((>= 60) . fst) results then 0 else failures
           longest = min 60 (2 * 2 ^ min 5 failures') :: Double
       -- Clients that lost the same server spread over the whole wait.
       pause 0.25 longest
-      go end.login (failures' + 1)
+      go (failures' + 1) (map snd results)
+    connectTo :: Broker -> IO (Word64, Broker)
+    connectTo (server, report, accepted) = do
+      let status result = do
+            report result
+            when (hasAlternative && result `elem` [permission, serverLimit]) (throwIO Refused)
+      end <- attempt server accepted $ \connection onConnected ->
+        exchange connection wanted outgoing receive status (report connected *> onConnected)
+      report (word end.failure)
+      report backoff
+      pure (end.lasted, (server, report, end.login))
+    hasAlternative = not (null (drop 1 servers))
 
 pause :: Double -> Double -> IO ()
 pause shortest longest = randomRIO (shortest, longest) >>= threadDelay . round . (* 1_000_000)
@@ -239,5 +264,6 @@ exchange connection wanted outgoing receive report onConnected = do
     publication (name, payload) = case subject name of
       Nothing -> Nothing <$ report invalidSubject
       Just to
-        | BS.length payload > min maximumPayload (fromMaybe maximumPayload connection.serverPayload) -> Nothing <$ report tooLarge
+        | BS.length payload > maximumPayload -> Nothing <$ report tooLarge
+        | Just limit <- connection.serverPayload, BS.length payload > limit -> Nothing <$ report serverLimit
         | otherwise -> pure (Just (publish to payload))

@@ -12,45 +12,89 @@ top: {
   transport6 = "${cfg.ipv6Prefix}::/48";
   lanType = import ./lan/endpoint-type.nix {inherit lib top;};
   source = types.nullOr top.idr-lib.types.secretSource;
-  server = cfg.server;
+  defaults =
+    if cfg.server == null
+    then {}
+    else import ./endpoints.nix lib cfg.server;
   password = name:
     mkOption {
       type = source;
       default = null;
       description = "Source of the ${name} password on this machine.";
     };
+  portType = types.ints.between 1 65535;
   port = default: description:
     mkOption {
       inherit default description;
-      type = types.port;
+      type = portType;
     };
-  serverType = types.submodule {
-    options = {
-      domain = mkOption {
-        type = types.nonEmptyStr;
-        description = "DNS name on the certificate of your rendezvous and relay server.";
-      };
-      group = mkOption {
-        type = types.nonEmptyStr;
-        description = "Client group on that server. Instances can share a group.";
-      };
-      natsPassword = password "NATS rendezvous";
-      turnPassword = password "TURN relay";
-      port = port 3478 "UDP listener for STUN and TURN.";
-      tlsPort = port 5349 "DTLS and TLS listener for STUN and TURN.";
-      natsPort = port 4222 "Rendezvous listener for Core NATS with TLS.";
-      caFile = mkOption {
-        type = types.nullOr types.path;
-        default = null;
-        description = "PEM certificate authority for this server. Null uses the system roots.";
-      };
-      retainFor = mkOption {
-        type = types.ints.unsigned;
-        default = 86400;
-        description = "Seconds to retain the old server credentials on this machine.";
-      };
+  host = {
+    domain = mkOption {
+      type = types.nonEmptyStr;
+      description = "Host to contact. For TLS or DTLS, use the DNS name on the certificate.";
+    };
+    caFile = mkOption {
+      type = types.nullOr types.path;
+      default = null;
+      description = "PEM certificate authority for this server. Null uses the system roots.";
     };
   };
+  access = {
+    group = mkOption {
+      type = types.nonEmptyStr;
+      description = "Client group on that server. Instances can share a group.";
+    };
+    retainFor = mkOption {
+      type = types.ints.unsigned;
+      default = 86400;
+      description = "Seconds to retain the old server credentials on this machine.";
+    };
+  };
+  datagram = {
+    port = port 3478 "UDP listener for STUN and TURN.";
+    tlsPort = port 5349 "DTLS and TLS listener for STUN and TURN.";
+  };
+  rendezvous = port 4222 "Rendezvous listener for Core NATS with TLS.";
+  serverType = types.submodule {
+    options =
+      host
+      // access
+      // datagram
+      // {
+        natsPassword = password "NATS rendezvous";
+        turnPassword = password "TURN relay";
+        natsPort = rendezvous;
+      };
+  };
+  authenticated =
+    access
+    // {
+      password = mkOption {
+        type = top.idr-lib.types.secretSource;
+        description = "Source of the password, provided separately on each machine.";
+      };
+    };
+  named = description: default: options:
+    mkOption {
+      type = types.attrsOf (types.submodule {
+        options =
+          options
+          // {
+            enable = mkOption {
+              type = types.bool;
+              default = true;
+              description = "Use this endpoint on this machine.";
+            };
+            priority = mkOption {
+              type = types.int;
+              default = 100;
+              description = "Try lower numbers first, then names in alphabetical order. A working endpoint stays in use until it fails.";
+            };
+          };
+      });
+      inherit description default;
+    };
+  endpoints = description: options: named description {} (host // options);
   groups = client:
     types.attrsOf (types.submodule ({config, ...}: {
       options =
@@ -82,7 +126,19 @@ top: {
             description = "Additional UDP ports for setup. A reply on a setup port alone does not prove that service traffic is getting through.";
           };
         }
+        // lib.optionalAttrs (!client) {
+          dhtClients = mkOption {
+            type = types.attrsOf types.bool;
+            default = {default = true;};
+            description = "Client names to look up when DHT discovery is enabled. Each installation sharing a group needs its own name. An empty set excludes this group.";
+          };
+        }
         // lib.optionalAttrs client {
+          dhtClient = mkOption {
+            type = types.nullOr types.nonEmptyStr;
+            default = "default";
+            description = "Name of this installation in the publisher's `dhtClients`. Null excludes this peer from DHT discovery.";
+          };
           addresses = mkOption {
             type = types.listOf types.nonEmptyStr;
             default = [];
@@ -96,12 +152,20 @@ top: {
           port = port 61009 "Connectivity listener of the remote machine.";
         };
     }));
-  slots = lib.filter (n: server != null && server."${n}Password" != null) ["nats" "turn"];
-  credential = n: "idr-connectivity-${n}";
-  current = n: config.idr.secrets.${credential n};
-  previous = n: config.idr.secrets."${credential n}-previous";
+  enabled = lib.filterAttrs (_: endpoint: endpoint.enable);
+  stun = enabled cfg.stun;
+  turn = enabled cfg.turn;
+  nats = enabled cfg.nats;
+  bootstrap = enabled cfg.dht.bootstrap;
+  dhtClients = lib.mapAttrs (_: c: lib.attrNames (lib.filterAttrs (_: use: use) c.dhtClients)) cfg.publish;
+  # Keep the previous passwords of the single-server configuration in place.
+  credential = kind: name: "idr-connectivity-${kind}" + lib.optionalString (name != "default") "-${top.idr-lib.shortHash 16 name}";
+  slots = kind: lib.mapAttrs' (name: lib.nameValuePair (credential kind name));
+  passwords = slots "turn" turn // slots "nats" nats;
+  current = n: config.idr.secrets.${n};
+  previous = n: config.idr.secrets."${n}-previous";
   grants = lib.concatMap (c: [c.psk] ++ lib.optional (c.previousPsk != null) c.previousPsk) (lib.attrValues (cfg.publish // cfg.peers));
-  secrets = lib.concatMap (n: [(current n) (previous n)]) slots ++ grants;
+  secrets = lib.concatMap (n: [(current n) (previous n)]) (lib.attrNames passwords) ++ grants;
   reloads = lib.unique (map (s: s.reloadTarget) grants);
   targets = lib.unique (map (s: s.restartTarget) secrets);
   hostEntries = lib.filterAttrs (_: c: c.lan != null) cfg.peers;
@@ -111,6 +175,29 @@ top: {
   package = pkgs.callPackage ./. {};
   tool = lib.getExe package;
   path = s: toString s.path;
+  ordered = render: entries:
+    map (name: {inherit name;} // render name entries.${name})
+    (lib.sort (a: b: entries.${a}.priority < entries.${b}.priority) (lib.attrNames entries));
+  client = kind:
+    ordered (name: endpoint: let
+      n = credential kind name;
+    in
+      {
+        inherit (endpoint) domain caFile port;
+        password = path (current n);
+        previous = path (previous n);
+      }
+      // (
+        if kind == "turn"
+        then {
+          inherit (endpoint) tlsPort realm;
+          usernames =
+            if endpoint.group != null
+            then map (suffix: "${endpoint.group}-${suffix}") ["a" "b"]
+            else [endpoint.username];
+        }
+        else {inherit (endpoint) group;}
+      ));
   group = c: {
     psk = path c.psk;
     previous = lib.mapNullable path c.previousPsk;
@@ -139,13 +226,17 @@ top: {
           else null;
       })
     cfg.peers;
-    server =
-      if server == null
-      then null
-      else {
-        inherit (server) domain group caFile port tlsPort natsPort;
-        credentials = lib.genAttrs slots (n: [(path (current n)) (path (previous n))]);
-      };
+    stun = ordered (_: endpoint: {inherit (endpoint) domain port tlsPort caFile;}) stun;
+    turn = client "turn" turn;
+    nats = client "nats" nats;
+    dht =
+      if cfg.dht.enable
+      then {
+        bootstrap = ordered (_: node: {inherit (node) domain port;}) bootstrap;
+        listeners = lib.filterAttrs (_: names: names != []) dhtClients;
+        callers = lib.mapAttrs (_: c: c.dhtClient) (lib.filterAttrs (_: c: c.dhtClient != null) cfg.peers);
+      }
+      else null;
   });
   portText = p:
     if p.from == p.to
@@ -196,7 +287,49 @@ in {
     server = mkOption {
       type = types.nullOr serverType;
       default = null;
-      description = "One self-hosted server's client endpoint. With null, use only direct discovery and configured paths.";
+      description = "Shorthand for the `default` STUN endpoint and, with their passwords, TURN and NATS endpoints.";
+    };
+    stun = endpoints "Named STUN servers for discovering the public address of the shared UDP socket." {
+      inherit (datagram) port;
+      tlsPort = mkOption {
+        type = types.nullOr portType;
+        default = null;
+        description = "DTLS port to try if plain STUN fails. Null uses UDP alone.";
+      };
+    };
+    turn = endpoints "Named TURN servers for relaying traffic when direct paths fail." (authenticated
+      // datagram
+      // {
+        group =
+          access.group
+          // {
+            type = types.nullOr types.nonEmptyStr;
+            default = null;
+          };
+        username = mkOption {
+          type = types.nullOr types.nonEmptyStr;
+          default = null;
+          description = "Exact TURN username for a server that does not use IDR client groups.";
+        };
+        realm = mkOption {
+          type = types.nullOr types.nonEmptyStr;
+          default = null;
+          description = "Expected TURN authentication realm. Null uses the server's domain.";
+        };
+      });
+    nats = endpoints "Named Core NATS servers for exchanging machine addresses." (authenticated // {port = rendezvous;});
+    dht = {
+      enable = lib.mkEnableOption "encrypted peer introductions through the BitTorrent Mainline DHT";
+      bootstrap =
+        named "Starting nodes for the Mainline DHT. Setting these replaces the public default." {
+          libtorrent = {
+            domain = "dht.libtorrent.org";
+            port = 25401;
+          };
+        } {
+          inherit (host) domain;
+          port = port 6881 "UDP port of this DHT node.";
+        };
     };
     portMapping.enable = lib.mkEnableOption "automatic PCP, NAT-PMP and UPnP mappings for the shared UDP port";
     listenPort = port 61009 "UDP port reserved for authenticated checks and shared datagrams.";
@@ -240,7 +373,20 @@ in {
 
   config = lib.mkIf cfg.enable (lib.mkMerge [
     {
+      idr.connectivity = lib.genAttrs ["stun" "turn" "nats"] (kind: {
+        default = lib.mkIf (defaults ? ${kind}) (lib.mapAttrs (_: lib.mkDefault) (defaults.${kind} or {}));
+      });
+    }
+    {
       assertions = [
+        {
+          assertion = lib.all (s: (s.group == null) != (s.username == null)) (lib.attrValues turn);
+          message = "idr.connectivity.turn: set exactly one of group and username for each enabled TURN server.";
+        }
+        {
+          assertion = lib.all (s: lib.all (user: user == null || builtins.stringLength user <= 508) s.usernames) (client "turn" turn);
+          message = "idr.connectivity.turn: usernames, including the -a or -b suffix for groups, must fit in 508 bytes.";
+        }
         {
           assertion = lib.all (n: builtins.match "[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?" n != null) (lib.attrNames (cfg.peers // cfg.publish));
           message = "idr.connectivity: group identifiers must be lowercase DNS labels.";
@@ -254,8 +400,16 @@ in {
           message = "idr.connectivity: publicAddresses and peer addresses must be unicast IP literals outside the transport prefixes.";
         }
         {
-          assertion = lib.all (p: p.addresses != [] || p.lan != null || (server != null && server.natsPassword != null)) (lib.attrValues cfg.peers);
-          message = "idr.connectivity: to find a peer at startup, provide addresses, its signed LAN endpoint or a server with rendezvous credentials.";
+          assertion = !cfg.dht.enable || bootstrap != {};
+          message = "idr.connectivity.dht: enable at least one bootstrap node.";
+        }
+        {
+          assertion = !cfg.dht.enable || lib.all (names: !(lib.elem "" names)) (lib.attrValues dhtClients);
+          message = "idr.connectivity.publish: DHT client names must not be empty.";
+        }
+        {
+          assertion = lib.all (p: p.addresses != [] || p.lan != null || nats != {} || (cfg.dht.enable && p.dhtClient != null)) (lib.attrValues cfg.peers);
+          message = "idr.connectivity: to find a peer at startup, provide addresses, its signed LAN endpoint, NATS or DHT discovery.";
         }
         {
           assertion = let
@@ -279,13 +433,15 @@ in {
         }
       ];
       idr.connectivity.lan.peers = lib.mapAttrs (_: p: removeAttrs p.lan ["id"]) hostEntries;
-      idr.secrets = lib.concatMapAttrs (n: _: {
-        "${credential n}" = server."${n}Password";
-        "${credential n}-previous" = {
-          previousOf = current n;
-          inherit (server) retainFor;
-        };
-      }) (lib.genAttrs slots (_: true));
+      idr.secrets =
+        lib.concatMapAttrs (n: endpoint: {
+          "${n}" = endpoint.password;
+          "${n}-previous" = {
+            previousOf = current n;
+            inherit (endpoint) retainFor;
+          };
+        })
+        passwords;
       idr.secrets-used = secrets;
       boot.kernelModules = ["tun" "nf_conntrack"];
       idr.network.reservedPorts = ports;

@@ -7,6 +7,7 @@ module IDR.Connectivity.Turn.Allocation
     pathMTU,
     relayAddress,
     bindChannel,
+    channelBound,
     releaseChannel,
     send,
     receive,
@@ -27,11 +28,12 @@ import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe)
 import IDR.Connectivity.Turn.Message
 import IDR.Connectivity.Turn.Transport
 import IDR.Connectivity.Turn.Types
 import MAlonzo.Code.IDR.Connectivity.Turn.Foreign qualified as Kernel
-import Network.Socket (PortNumber, SockAddr (..))
+import Network.Socket (PortNumber, SockAddr (..), hostAddressToTuple)
 import System.Clock (Clock (Boottime), getTime, sec)
 import System.Timeout (timeout)
 
@@ -40,7 +42,7 @@ type Time = Integer
 
 data Allocation = Allocation
   { transport :: Transport,
-    server :: Server,
+    realm :: ByteString,
     username :: ByteString,
     key :: Key,
     nonce :: TVar ByteString,
@@ -70,7 +72,7 @@ data Channel = Channel
     peer :: SockAddr
   }
 
--- | Runs the action with an allocation of an IPv6 relay address, over a
+-- | Runs the action with an allocation of a relay address, over a
 -- connection of its own, and deletes the allocation after it. The allocation
 -- and its channels are kept alive meanwhile. If the allocation ends early, the
 -- action is cancelled and the reason thrown.
@@ -84,7 +86,8 @@ withAllocation server mode address (Username username) (Password password) actio
     channels <- newTVarIO IntMap.empty
     inbound <- newTBQueueIO 1024
     ended <- newEmptyTMVarIO
-    let pending = Allocation {transport, server, username, key = longTermKey username server.domain password, nonce, waiting, numbers, channels, inbound, ended, relay = SockAddrInet6 0 0 (0, 0, 0, 0) 0}
+    let realm = fromMaybe server.domain server.realm
+        pending = Allocation {transport, realm, username, key = longTermKey username realm password, nonce, waiting, numbers, channels, inbound, ended, relay = SockAddrInet6 0 0 (0, 0, 0, 0) 0}
         end reason = atomically $ writeTVar channels IntMap.empty >> void (tryPutTMVar ended reason)
         reader = forever (mapM_ (dispatch pending) =<< transport.frames) `catch` \e -> end e >> throwIO e
         user = do
@@ -118,7 +121,7 @@ authenticated a method attributes = attempt (3 :: Int)
   where
     attempt tries = do
       nonce <- readTVarIO a.nonce
-      let message transaction = encode (Just a.key) Request method transaction (attributes transaction ++ [(UserName, a.username), (Realm, a.server.domain), (Nonce, nonce)])
+      let message transaction = encode (Just a.key) Request method transaction (attributes transaction ++ [(UserName, a.username), (Realm, a.realm), (Nonce, nonce)])
       answer <- exchange a message $ \m -> m.method == method && maybe (m.kind == Failure) (authentic a.key) m.integrity
       case (answer.kind, errorCode answer) of
         (Success, _) | not (unknownRequired answer) -> pure answer
@@ -129,11 +132,22 @@ authenticated a method attributes = attempt (3 :: Int)
 
 -- | The relay address and the allocation's lifetime in seconds.
 allocate :: Allocation -> IO (SockAddr, Time)
-allocate a = do
+allocate a =
+  -- IDR relays use IPv6 even when reached over IPv4. An older server
+  -- may reject the attribute itself. Omitting it requests IPv4.
+  request [udp, (RequestedAddressFamily, word32 (2 `shiftL` 24))] `catch` \case
+    Refused code | code `elem` [420, 440, 508] -> request [udp]
+    e -> throwIO e
+  where
+    udp = (RequestedTransport, word32 (17 `shiftL` 24))
+    request = allocateWith a
+
+allocateWith :: Allocation -> [(Attribute, ByteString)] -> IO (SockAddr, Time)
+allocateWith a wanted = do
   challenge <- exchange a (\transaction -> encode Nothing Request Allocate transaction wanted) $ \m -> m.method == Allocate
   case (challenge.kind, errorCode challenge, find Realm challenge, find Nonce challenge) of
     (Failure, Just 401, Just realm, Just nonce)
-      | realm == a.server.domain -> atomically $ writeTVar a.nonce nonce
+      | realm == a.realm -> atomically $ writeTVar a.nonce nonce
       | otherwise -> throwIO (Unexpected "realm of the server")
     (Failure, Just code, _, _) | code /= 401 -> throwIO (Refused code)
     _ -> throwIO (Unexpected "answer to a request without credentials")
@@ -141,9 +155,6 @@ allocate a = do
   case (findAddress XorRelayedAddress answer, findWord32 Lifetime answer) of
     (Just relay, Just lifetime) | Just _ <- peerKey relay -> pure (relay, fromIntegral lifetime)
     _ -> throwIO (Unexpected "relay address")
-  where
-    -- Protocol 17, UDP, and address family 2, IPv6.
-    wanted = [(RequestedTransport, word32 (17 `shiftL` 24)), (RequestedAddressFamily, word32 (2 `shiftL` 24))]
 
 delete :: Allocation -> IO ()
 delete a = void . timeout 1000000 $ void (authenticated a Refresh (const [(Lifetime, word32 0)])) `catch` \(_ :: TurnError) -> pure ()
@@ -197,7 +208,7 @@ now = fromIntegral . sec <$> getTime Boottime
 relayAddress :: Allocation -> SockAddr
 relayAddress a = a.relay
 
--- | A channel to the peer's relay address, or other IPv6 address that the
+-- | A channel to the peer's relay address, or other address that the
 -- server may relay to. A peer has one channel, which every call returns. Data
 -- arrives from a peer once both sides have bound one to the other.
 bindChannel :: Allocation -> SockAddr -> IO Channel
@@ -246,15 +257,24 @@ forget a number peer = atomically $ modifyTVar' a.channels (IntMap.update (\use 
 releaseChannel :: Channel -> IO ()
 releaseChannel channel = forget channel.allocation channel.number channel.peer
 
+-- | The server can refuse renewal of one channel while the allocation
+-- and its other channels stay up.
+channelBound :: Channel -> STM Bool
+channelBound channel = boundIn channel <$> readTVar channel.allocation.channels
+
+boundIn :: Channel -> IntMap Use -> Bool
+boundIn channel channels = case IntMap.lookup channel.number channels of
+  Just Use {peer, confirmed = Just _} -> peer == channel.peer
+  _ -> False
+
 -- | Sends a datagram to the channel's peer. False when it is dropped: the
 -- kernel or the stream's queue does not take it, or the channel has ended.
 send :: Channel -> ByteString -> IO Bool
 send channel datagram = do
-  use <- IntMap.lookup channel.number <$> readTVarIO channel.allocation.channels
-  case use of
-    Just Use {peer, confirmed = Just _}
-      | peer == channel.peer && BS.length datagram <= 65535 -> channel.allocation.transport.content (channelFrame channel.number datagram)
-    _ -> pure False
+  channels <- readTVarIO channel.allocation.channels
+  if boundIn channel channels && BS.length datagram <= 65535
+    then channel.allocation.transport.content (channelFrame channel.number datagram)
+    else pure False
 
 -- | The next datagram from a peer with a channel, and the peer's address.
 receive :: Allocation -> IO (SockAddr, ByteString)
@@ -277,6 +297,7 @@ overhead = \case
 -- | One form per address, as the peers' channels are found by it.
 canonical :: SockAddr -> Maybe SockAddr
 canonical = \case
+  SockAddrInet port host | port /= 0, let (first, _, _, _) = hostAddressToTuple host, first > 0 && first < 224 -> Just (SockAddrInet port host)
   SockAddrInet6 port _ host _ | port /= 0 && routable host -> Just (SockAddrInet6 port 0 host 0)
   _ -> Nothing
   where
@@ -287,8 +308,12 @@ canonical = \case
 peerKey :: SockAddr -> Maybe Integer
 peerKey to =
   canonical to >>= \case
-    SockAddrInet6 port _ (a, b, c, d) _ -> Just (foldl (\sofar word -> (sofar `shiftL` 32) .|. fromIntegral word) 0 [a, b, c, d] `shiftL` 16 .|. fromIntegral @PortNumber port)
+    SockAddrInet port host -> Just (pack port [host])
+    SockAddrInet6 port _ (a, b, c, d) _ -> Just (pack port [a, b, c, d])
     _ -> Nothing
+  where
+    -- The leading one preserves the number of address words in the key.
+    pack port words' = foldl (\n word -> (n `shiftL` 32) .|. fromIntegral word) 1 words' `shiftL` 16 .|. fromIntegral @PortNumber port
 
 dispatch :: Allocation -> ByteString -> IO ()
 dispatch a frame = case channelContent frame of

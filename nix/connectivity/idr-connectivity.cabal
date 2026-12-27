@@ -31,6 +31,9 @@ executable idr-connectivity
 
   other-modules:
     IDR.Connectivity.Check
+    IDR.Connectivity.Dht
+    IDR.Connectivity.Dht.Network
+    IDR.Connectivity.Dht.Record
     IDR.Connectivity.Engine
     IDR.Connectivity.Forward
     IDR.Connectivity.Kernel
@@ -54,9 +57,12 @@ executable idr-connectivity
     , async
     , base
     , base16-bytestring
+    , bencoding
+    , binary
     , bytestring
     , clock
     , containers
+    , crc32c
     , crypton
     , directory
     , filepath
