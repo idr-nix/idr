@@ -1,0 +1,54 @@
+--- a/crates/mod-http/src/lib.rs
++++ b/crates/mod-http/src/lib.rs
+@@ -27,4 +27,6 @@
+     #[serde(default)]
+     accept_invalid_certs: Option<bool>,
++    #[serde(default)]
++    single_attempt: bool,
+ }
+
+@@ -96,5 +98,5 @@
+     }
+
+-    async fn send(&self) -> mlua::Result<Response> {
++    async fn send(&self) -> mlua::Result<reqwest::Result<ResponseWrapper>> {
+         let b = self
+             .builder
+@@ -104,5 +106,8 @@
+             .ok_or_else(|| mlua::Error::external("broken request builder"))?;
+
+-        b.send().await.map_err(any_err)
++        Ok(b.send().await.map(|response| ResponseWrapper {
++            status: response.status(),
++            response: Arc::new(Mutex::new(Some(response))),
++        }))
+     }
+ }
+@@ -238,10 +243,11 @@
+
+         methods.add_async_method("send", |_, this, _: ()| async move {
+-            let response = this.send().await?;
+-            let status = response.status();
+-            Ok(ResponseWrapper {
+-                status,
+-                response: Arc::new(Mutex::new(Some(response))),
+-            })
++            this.send().await?.map_err(any_err)
++        });
++        methods.add_async_method("try_send", |_, this, _: ()| async move {
++            match this.send().await? {
++                Ok(response) => Ok((Some(response), false)),
++                Err(err) => Ok((None, err.is_connect())),
++            }
+         });
+
+@@ -547,4 +553,9 @@
+             }
+
++            if options.single_attempt {
++                builder = builder
++                    .redirect(reqwest::redirect::Policy::none())
++                    .retry(reqwest::retry::never());
++            }
+             let client = builder.build().map_err(any_err)?;
+             Ok(ClientWrapper {

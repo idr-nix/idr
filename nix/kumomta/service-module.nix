@@ -55,7 +55,8 @@ top: {
   received = lib.concatLists (lib.mapAttrsToList (name: client: map (domain: {inherit name client domain;}) client.receive.domains) receiving);
 
   isObject = value: lib.isAttrs value && !(value ? outPath) && !(isSecret value);
-  datasets = {inherit (cfg) listener spool logs queues shaping dkim listenerDomains;};
+  twilio = cfg.twilio != {};
+  datasets = {inherit (cfg) listener spool logs queues shaping dkim listenerDomains twilio;};
   # A client module declares the gateway as its peer with this.
   peerModule = id: config.idr.mesh.peers.${id}.module;
   secrets =
@@ -99,7 +100,13 @@ top: {
     // lib.optionalAttrs (cfg.listenerDomains != {}) {listenerDomains = path "listener-domains.json";};
   settings = secretPath: path: monitor:
     {
-      clients = lib.mapAttrs (_: client: {senders = map lib.toLower client.senders;}) cfg.clients;
+      clients =
+        lib.mapAttrs (_: client: {
+          inherit (client) meshId;
+          senders = map lib.toLower client.senders;
+        })
+        cfg.clients;
+      twilio = mapSettingsSecrets secretPath cfg.twilio;
       received = lib.listToAttrs (map (entry:
         lib.nameValuePair (lib.toLower entry.domain) {
           domain = lib.toLower entry.domain;
@@ -430,6 +437,27 @@ in {
       name is a message's tenant, unless `default_tenant` or `tenant_header`
       give another. A change reloads kumod.
     '';
+    twilio = mkOption {
+      default = {};
+      description = ''
+        Twilio Email accounts by routing domain. A matching `routing_domain`
+        in the queue data selects HTTPS submission to comms.twilio.com
+        for external mail from a declared mesh client. Keep each name
+        bound to the same account for the life of its queued mail.
+      '';
+      type = types.attrsOf (types.submodule {
+        options = {
+          apiKeySid = mkOption {
+            type = types.nonEmptyStr;
+            description = "Twilio API key SID for email submission and delivery status queries.";
+          };
+          apiKeySecret = mkOption {
+            type = top.idr-lib.types.secret;
+            description = "Runtime file containing the secret of this Twilio API key.";
+          };
+        };
+      });
+    };
     shaping = data ''
       Data of KumoMTA's shaping helper, as in a `shaping.toml`, which applies
       after KumoMTA's default rules. `default.ehlo_domain` defaults to
@@ -502,8 +530,12 @@ in {
         message = "idr.kumomta.clients of service ${unit}: each domain of receive.domains belongs to one client.";
       }
       {
-        assertion = (capture == null && (cfg.spool.flush or false) != true) || !deferred (mapSettingsSecrets (secret: toString secret.path) cfg.listener);
-        message = "idr.kumomta of service ${unit}: capture and spool.flush require deferred_queue and deferred_spool to be off throughout listener, including peer and via blocks.";
+        assertion = (capture == null && !twilio && (cfg.spool.flush or false) != true) || !deferred (mapSettingsSecrets (secret: toString secret.path) cfg.listener);
+        message = "idr.kumomta of service ${unit}: capture, Twilio and spool.flush require deferred_queue and deferred_spool to be off throughout listener, including peer and via blocks.";
+      }
+      {
+        assertion = lib.all (name: builtins.match "[a-zA-Z0-9._-]+" name != null && !lib.hasSuffix ".idr-twilio.invalid" name) (lib.attrNames cfg.twilio);
+        message = "idr.kumomta.twilio of service ${unit}: use a routing domain of letters, digits, dots, underscores and dashes outside the reserved .idr-twilio.invalid suffix.";
       }
       {
         assertion = owned == [];
@@ -586,7 +618,28 @@ in {
 
     idr.telemetry = let
       own = ''source=${builtins.toJSON unit},endpoint="kumomta"'';
+      receipts = ''source=${builtins.toJSON unit},endpoint="files"'';
     in {
+      metrics.twilio = lib.mkIf twilio {
+        format = "prometheus";
+        file = "/run/${instance}/twilio.prom";
+      };
+      alerts."idr-twilio-${builtins.substring 0 12 (builtins.hashString "sha256" unit)}" = lib.mkIf twilio {
+        rules = lib.mapAttrsRecursive (_: lib.mkDefault) {
+          IdrTwilioDeliveryFailed = {
+            expr = ''idr_kumomta_twilio_receipts{${receipts},status=~"expired|failed|unknown|UNDELIVERED|FAILED|CANCELED"} > 0'';
+            annotations.summary = "Twilio mail for {{ $labels.client }} on {{ $labels.machine }} has a failed or unconfirmed submission or delivery.";
+          };
+          IdrTwilioAccountPaused = {
+            expr = "idr_kumomta_twilio_pause{${receipts}} > 0";
+            annotations.summary = "Twilio route {{ $labels.provider }} on {{ $labels.machine }} paused after HTTP {{ $labels.status }}.";
+          };
+          IdrTwilioTrackingDelayed = {
+            expr = "idr_kumomta_twilio_scan_lag_seconds{${receipts}} > 120 or time() - idr_kumomta_twilio_last_scan_seconds{${receipts}} > 120";
+            annotations.summary = "Twilio delivery tracking on {{ $labels.machine }} is over two minutes behind.";
+          };
+        };
+      };
       metrics.kumomta = {
         format = "prometheus";
         tcp = {
@@ -630,6 +683,7 @@ in {
         deployed."policy.lua"
         (builtins.toJSON (startup (secret: toString secret.path)))
         (builtins.toJSON {
+          inherit twilio;
           max_connections = cfg.listener.max_connections or null;
           require_proxy_protocol = proxied cfg.listener;
         })

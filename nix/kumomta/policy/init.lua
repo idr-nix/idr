@@ -4,6 +4,7 @@
 -- module writes; a new epoch loads them anew.
 local kumo = require 'kumo'
 local mesh = require 'idr.mesh'
+local twilio = require 'idr.twilio'
 
 local config = kumo.json_load(os.getenv 'IDR_KUMOMTA_CONFIG')
 config.received = kumo.domain_map.new(config.received)
@@ -13,10 +14,12 @@ local tsa = 'http://[::1]:8008'
 -- The operator's handlers of the events that IDR handles itself run after
 -- IDR's. Helpers call kumo.on through this table too.
 local register = kumo.on
+local operator_policy = true
+local has_twilio = next(config.twilio) ~= nil
 local collected = {
   init = {},
   smtp_server_ehlo = {},
-  smtp_server_split_transaction = config.capture and {} or nil,
+  smtp_server_split_transaction = (config.capture or has_twilio) and {} or nil,
   smtp_server_message_received = {},
 }
 kumo.on = function(name, handler)
@@ -26,8 +29,10 @@ kumo.on = function(name, handler)
     or name == 'requeue_message'
     or name == 'throttle_insert_ready_queue'
   then
+    -- Keep the queue helper's per-tenant throttles even on frozen routes.
+    local rebind = operator_policy or name ~= 'throttle_insert_ready_queue'
     register(name, function(msg, ...)
-      if msg:get_meta 'queue' ~= mesh.capture_queue then
+      if msg:get_meta 'queue' ~= mesh.capture_queue and not (rebind and msg:get_meta 'x_idr_twilio') then
         return handler(msg, ...)
       end
     end)
@@ -40,11 +45,15 @@ end
 
 -- First, as the queue helper answers every domain.
 local queue_helper
+twilio.setup(config, function(...)
+  return queue_helper:resolve_config(...)
+end)
 mesh.setup(config, function(domain)
   return queue_helper:resolve_config(domain)
 end)
 
 dofile(config.policy)
+operator_policy = false
 
 local shaper = require('policy-extras.shaping'):setup_with_automation {
   no_default_files = true,
@@ -208,9 +217,13 @@ local function refuse(client, what, address)
   )
 end
 
-if config.capture then
+if collected.smtp_server_split_transaction then
   register('smtp_server_split_transaction', function(msg, conn_meta)
     local recipients = msg:recipient_list()
+    -- After splitting, a blind copy can look like a separate notification.
+    if has_twilio and #recipients > 1 then
+      msg:set_meta('x_idr_multiple', true)
+    end
     local batches
     for _, handler in ipairs(collected.smtp_server_split_transaction) do
       batches = handler(msg, conn_meta)
@@ -220,7 +233,7 @@ if config.capture then
     end
     -- An empty split makes kumod reject DATA. Adding a copy there would
     -- accept the transaction without running any ordinary policy.
-    if #recipients == 0 or (batches and #batches == 0) then
+    if not config.capture or #recipients == 0 or (batches and #batches == 0) then
       return batches
     end
     if not batches then
@@ -291,6 +304,24 @@ local function deliver(msg, conn_meta)
   end
   if config.capture and config.capture.mode == 'local' and not internal then
     msg:set_meta('queue', 'null')
+  elseif has_twilio and not internal and config.twilio[msg:get_meta 'routing_domain'] then
+    -- The operator may have changed the sender or the tenant. Authorize the
+    -- final message against the original mesh peer before selecting a key.
+    if not client or msg:get_meta 'tenant' ~= client then
+      kumo.reject(451, '4.7.1 Twilio delivery requires the submitting mesh client as tenant')
+    end
+    local senders = config.clients[client].senders
+    local sender = msg:sender()
+    if tostring(sender) ~= '' and permitted(senders, sender) ~= true then
+      refuse(client, 'envelope sender', tostring(sender))
+    end
+    local from = msg:from_header()
+    for _, mailbox in ipairs(from and from.list or {}) do
+      if permitted(senders, mailbox) ~= true then
+        refuse(client, 'From', mailbox.email)
+      end
+    end
+    twilio.accept(msg, client, config.clients[client].meshId, queue_helper)
   elseif signed and sign then
     sign(msg)
   end

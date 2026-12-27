@@ -277,6 +277,84 @@ change reloads it, and new connections, messages and queues follow. kumod
 finishes its sessions as it stops, and a single instance refuses connections
 for the seconds of a restart.
 
+### Twilio Email
+
+Use a [Twilio Email](https://www.twilio.com/docs/email/api/getting-started)
+account as a routing domain. Verify the From domain in that account and give
+the gateway an API key that can send and list emails. Applications keep their
+SMTP settings. This gateway uses two accounts through an
+[Envoy egress](../envoy/README.md#gateways).
+
+```nix
+# In the mail role, with the gateway and clients as above
+system.services.mail = {
+  imports = [top.inputs.idr.modules.service.envoy-gateways];
+  idr.envoy.gateways.outbound = {
+    id = envoyId;
+    psk = {sopsFile = ./outbound-psk.enc.json; key = "psk";};
+    egress.hosts = ["comms.twilio.com:443"];
+  };
+  idr.network = {
+    dns.upstream = null;
+    links.physical.routes = {
+      smtp.enable = false;
+      mta-sts.enable = false;
+    };
+  };
+  idr.kumomta = {
+    twilio = {
+      "company.invalid" = {
+        apiKeySid = companyKeySid;
+        apiKeySecret = {sopsFile = ./company.enc.json; key = "secret";};
+      };
+      "billing.invalid" = {
+        apiKeySid = billingKeySid;
+        apiKeySecret = {sopsFile = ./billing.enc.json; key = "secret";};
+      };
+    };
+    queues.queue = {
+      default.routing_domain = "company.invalid";
+      "*".billing.routing_domain = "billing.invalid";
+    };
+  };
+};
+```
+
+Import the gateway's `idr.envoy.gateways.outbound.module` on Envoy. The
+account name is local to the mail gateway. Use distinct names under
+`.invalid` and keep each name with its account. Other routing domains keep
+their usual SMTP handling. KumoMTA looks up one domain entry in addition
+to `default`. If you add specific destination rules, include the client
+overrides there too. Check overlapping wildcards before sharing a gateway.
+
+Use this route for one recipient per transaction with a matching To, one
+ASCII From (including its display name) that matches the envelope sender
+and an explicit sender grant, and a subject. Send plain text, HTML or both,
+with named attachments and named inline images. Twilio builds and signs
+the outgoing email. Use SMTP for mail that
+needs its original headers, envelope return path, Reply-To, Cc, Bcc,
+signatures or literal Liquid templates. The gateway refuses unsupported
+messages during SMTP submission. Received domains and inbox copies keep
+their usual destinations.
+
+SMTP acceptance means the gateway has saved the message. KumoMTA logs a
+delivery when Twilio accepts the request. Use the operation ID or the
+`kumo_id` tag in [Twilio Email](https://www.twilio.com/docs/email/api/operations-and-email-tracking)
+for the recipient's result. The gateway tracks outcomes for seven days in
+`twilio.sqlite` in its state directory. Failed connections can retry.
+After an uncertain submission, including a crash during the request,
+the gateway only looks up the result. Check it before sending again.
+With monitoring enabled, the gateway alerts on delivery failures,
+unconfirmed requests, paused accounts and delayed tracking.
+
+Set `queues.tenant.<client>.retry_interval` and `max_age` to suit the
+application. Keep the queue age shorter than the lifetime of a login code.
+To rotate a key, deploy its new SID and secret together and retire the old
+pair once all replicas use the new one. To retire a route, direct new mail
+elsewhere and keep the account configured until its queues drain and any
+pending receipts settle. Adding the first account or removing the last
+restarts kumod.
+
 ### A shared inbox
 
 For development, run one [Mailpit](https://mailpit.axllent.org/) inbox for

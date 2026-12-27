@@ -48,6 +48,7 @@ in {
       ../idr/roles/checks
       ../idr/search/checks
       ../idr/sops/checks
+      ../kumomta/checks
       ../nginx/checks
       ../secrets/checks
     ];

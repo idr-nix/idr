@@ -1,6 +1,4 @@
 top: {lib, ...}: {
-  imports = top.idr-lib.importApplyAll top [./checks/kumomta.nix ./checks/replicas.nix];
-
   flake.modules.nixos.kumomta = {
     config,
     options,
@@ -23,6 +21,28 @@ top: {lib, ...}: {
 
   flake.modules.service.mailpit = lib.modules.importApply ./mailpit.nix top;
   flake.modules.service.kumomta = lib.modules.importApply ./service-module.nix top;
+
+  idr.reminders.kumomta-mime-children = {
+    description = ''
+      Check whether KumoMTA exposes the immediate children of a MIME part to
+      Lua. Once it does, use that API in twilio_content.lua, remove
+      mime-children.patch from the package and run the kumomta-twilio check.
+      The simplified structure can omit parts, including text/x-amp-html.
+    '';
+    lastReviewedAt = 1798329600; # 2026-12-27 UTC
+    reviewIntervalSec = 90 * 24 * 60 * 60;
+  };
+
+  idr.reminders.kumomta-http-attempt = {
+    description = ''
+      Check whether kumo.http exposes connection failures separately from
+      ambiguous request failures and can disable redirects and retries.
+      Once it does, use those options in the Twilio policy, remove
+      http-attempt.patch from the package and run the kumomta-twilio check.
+    '';
+    lastReviewedAt = 1798329600; # 2026-12-27 UTC
+    reviewIntervalSec = 90 * 24 * 60 * 60;
+  };
 
   idr.reminders.kumomta-package = {
     description = ''

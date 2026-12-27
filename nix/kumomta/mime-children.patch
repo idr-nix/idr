@@ -1,0 +1,20 @@
+--- a/crates/mod-mimepart/src/mimepart.rs
++++ b/crates/mod-mimepart/src/mimepart.rs
+@@ -116,6 +116,16 @@
+                 Ok(())
+             },
+         );
++
++        methods.add_method("get_child_parts", |lua, this, ()| {
++            let count = this.resolve().map_err(any_err)?.child_parts().len();
++            let children = lua.create_table_with_capacity(count, 0)?;
++            for index in 0..count {
++                let child = PartPointer::nth(u8::try_from(index).map_err(any_err)?);
++                children.push(this.make_ref(this.ptr.clone().append(child)))?;
++            }
++            Ok(children)
++        });
+-
++
+         methods.add_method("get_simple_structure", move |lua, this, ()| {
+             let s = this.get_simple_structure().map_err(any_err)?;

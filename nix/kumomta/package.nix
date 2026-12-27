@@ -28,6 +28,7 @@ in
     };
 
     cargoHash = "sha256-xjW54150MpCx8LL57AN57e3aOvmXTQpLavVFp91XScs=";
+    patches = [./mime-children.patch ./http-attempt.patch];
 
     # librdkafka's configure scripts, which its crate runs from a copy.
     postPatch = ''
