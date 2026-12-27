@@ -69,6 +69,19 @@ top: {
   in
     lib.concatStrings (lib.mapAttrsToList change accessRoles))
   logins);
+  # CREATE EXTENSION keeps the version that a database has. After a failover or
+  # a rollback, the primary can run older libraries than the catalogs, and
+  # there is no update to an older version.
+  updates = ''
+    BEGIN;
+    SELECT format('ALTER EXTENSION %I UPDATE', name)
+    FROM unnest(ARRAY['documentdb_core', 'documentdb', 'documentdb_extended_rum']) WITH ORDINALITY AS extensions (name, place)
+    JOIN pg_available_extensions USING (name)
+    WHERE regexp_split_to_array(installed_version, '[-.]')::int[] < regexp_split_to_array(default_version, '[-.]')::int[]
+    ORDER BY place
+    \gexec
+    COMMIT;
+  '';
   cert = mesh.tls.certificates.documentdb;
   schema = pkgs.writeText "documentdb-schema.sql" ("CREATE EXTENSION IF NOT EXISTS documentdb CASCADE;\n" + grants);
   # Concurrent catalog writes invalidate the long transaction installing
@@ -241,6 +254,8 @@ in {
         CertificateOptions = {
           CertType = "PemFile";
           FilePath = cert.cert;
+          # FilePath loads only the leaf. CaPath also reads the chain during CA rotation.
+          CaPath = lib.mkDefault cert.cert;
           KeyFilePath = cert.key;
         };
       };
@@ -288,7 +303,7 @@ in {
       };
     }
     (lib.optionalAttrs (options ? idr.postgresql) (lib.mkIf pg {
-      systemd.service.restartTriggers = [(builtins.toJSON config.idr.postgresql.patroni.settings.postgresql.parameters."cron.use_background_workers")];
+      systemd.service.restartTriggers = [(builtins.toJSON (lib.getAttrs ["cron.log_run" "cron.use_background_workers"] config.idr.postgresql.patroni.settings.postgresql.parameters))];
       idr.postgresql = {
         package = lib.mkOverride 1100 pkgs.postgresql_18;
         extraPlugins = server: let
@@ -309,6 +324,9 @@ in {
             # pg_cron stores the creating primary's socket in each job.
             # Run locally after promotion, including for existing jobs.
             "cron.use_background_workers" = true;
+            # Two index jobs run every two seconds, and nothing purges the
+            # table of runs. Failed runs are in PostgreSQL's log.
+            "cron.log_run" = lib.mkDefault false;
             "documentdb.localhost_connection_string" = "host=${sqlRuntime}";
           };
           pg_hba = map (role: ''local "${database}" "${role}" peer map=idr'') localRoles;
@@ -320,9 +338,13 @@ in {
           extensions = lib.mkBefore ["documentdb_core" "pg_cron" "tsm_system_rows" "vector" "postgis" "documentdb" "documentdb_extended_rum"];
           # The extension looks up its types even for pg_is_in_recovery(),
           # which Patroni's rewind user runs against postgres after promotion.
-          sql = lib.mkBefore (lib.optionalString (database == "postgres") ''
+          sql = lib.mkBefore (updates
+            + lib.optionalString (database == "postgres") ''
               GRANT USAGE ON SCHEMA documentdb_core, documentdb_api_internal TO rewind;
             ''
+            # Upstream grants it to the other access roles. Without it, a query
+            # of a collection with an index is refused.
+            + "GRANT USAGE ON SCHEMA documentdb_extended_rum_catalog TO ${accessRoles.readWriteAnyDatabase};\n"
             + grants);
         };
       };
@@ -360,6 +382,7 @@ in {
           ysql_enable_documentdb = true;
           enable_pg_cron = true;
           ysql_cron_database_name = database;
+          ysql_pg_conf_csv = lib.mkIf (kind == "tserver") ["cron.log_run=off"];
           # The gateway uses the private socket. The extension opens
           # connections back to YSQL on the node's own mesh address.
           ysql_hba_conf_csv = lib.mkIf (kind == "tserver") (lib.concatMap (role: [

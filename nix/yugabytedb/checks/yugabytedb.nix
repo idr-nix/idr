@@ -5,7 +5,8 @@
 # refuses other logins, and a role that it no longer declares loses its
 # login. Goose migrates a database through its client module alone. A person
 # on alpha logs in through beta's ingress with an access token, as the role of
-# the token's group. A backup brings a dropped database back.
+# the token's group. One node makes up for a missed backup, which brings a
+# dropped database back.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: {
     checks.yugabytedb = pkgs.testers.runNixOSTest ({
@@ -85,7 +86,7 @@ top: {lib, ...}: {
           ysql.roles.analysts.options.LOGIN = true;
           gateways.public.hba = ["shop analysts jwt map=idp jwt_jwks_path=${keys}/jwks.json jwt_issuers=https://auth.example.test jwt_audiences=yugabyte jwt_matching_claim_key=groups"];
           settings.tserver.ysql_ident_conf_csv = ["idp analysts analysts"];
-          backup.schedule = "*:*:0/30";
+          backup.schedule = "yearly";
         };
         idr.envoy.gateways.public = {
           id = gatewayId;
@@ -165,6 +166,8 @@ top: {lib, ...}: {
         meshFixture.script
         + yugabytedbFixture.script
         + ''
+          import time
+
           start_cluster()
           for service in ["shop", "events"]:
               beta.succeed(f"systemctl start {service}")
@@ -189,7 +192,6 @@ top: {lib, ...}: {
               beta.wait_until_succeeds(sql("shop", "CREATE TABLE orders (id int PRIMARY KEY, item text)"), timeout=60)
               beta.succeed(sql("shop", "INSERT INTO orders VALUES (1, 'book')"))
               beta.succeed(sql("shop", "SELECT item FROM orders WHERE id = 1") + " | grep -x book")
-              inserted = alpha.succeed("date -u +%Y-%m-%dT%H:%M:%SZ").strip()
 
           with subtest("a person logs in through the ingress with an access token, as the role of its group"):
               beta.succeed("systemctl start gateway")
@@ -227,13 +229,29 @@ top: {lib, ...}: {
           with subtest("the wrapper finalizes an upgrade"):
               alpha.succeed("idr-yugabytedb db-1 yb-admin finalize_upgrade")
 
+          with subtest("one node makes a missed backup once the mesh decides on the lease"):
+              sets = "ls -d /var/lib/private/idr-yugabytedb-db-*/backups/*Z"
+              alpha.fail(sets)
+              timers = " ".join(f"{db}-backup.timer" for db in dbs)
+              alpha.succeed(f"systemctl stop {timers}")
+              alpha.succeed("touch -d '2 years ago' /var/lib/systemd/timers/stamp-db-{1,2,3}-backup.timer")
+              # The backup units would start a stopped agent.
+              alpha.succeed("systemctl freeze idr-mesh-agent")
+              for db in dbs:
+                  alpha.wait_until_succeeds(inside("cat /run/idr-mesh/leases/backup.json", db) + " | jq -e '.until <= now'", timeout=30)
+              alpha.succeed(f"systemctl start {timers}")
+              time.sleep(5)
+              for db in dbs:
+                  alpha.succeed(f"test $(systemctl show {db}-backup -P SubState) = condition")
+              alpha.succeed("systemctl thaw idr-mesh-agent")
+              for db in dbs:
+                  alpha.wait_until_succeeds(f"test $(systemctl show {db}-backup -P ActiveState) = inactive", timeout=90)
+              [latest] = alpha.succeed(sets).split()
+              # The unit keeps the TRIGGER_UNIT of the timer's start.
+              alpha.succeed("systemctl restart " + " ".join(f"{db}-backup" for db in dbs))
+              assert alpha.succeed(sets).split() == [latest]
+
           with subtest("a backup brings a dropped database back"):
-              # The lease holder's newest set, taken after the insert.
-              def newest():
-                  sets = alpha.succeed("ls -d /var/lib/private/idr-yugabytedb-db-*/backups/*Z || true").split()
-                  return max(sets, key=lambda path: path.rsplit("/", 1)[1], default="")
-              retry(lambda _: newest().rsplit("/", 1)[-1] > inserted, timeout_seconds=120)
-              latest = newest()
               alpha.succeed(f"test -s {latest}/globals.sql && grep -q book {latest}/shop.sql")
               alpha.succeed("idr-yugabytedb db-1 ysqlsh -c 'DROP DATABASE shop'")
               beta.fail(sql("shop", "SELECT 1"))

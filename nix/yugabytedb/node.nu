@@ -132,10 +132,15 @@ def capture [command: string, ...arguments: string] {
   $result.stdout
 }
 
-# What libpq needs to log in as yugabyte over the tablet server's socket,
-# which the tablet server creates in its tmp_dir.
+# YSQL's socket directory, which the tablet server creates in its tmp_dir when
+# it starts YSQL.
+def ysql-sockets [node: record] {
+  ls --all $node.runtime | get name | where {|name| ($name | path basename | str starts-with ".yb.") and ($name | str ends-with ":5433") }
+}
+
+# What libpq needs to log in as yugabyte over the tablet server's socket.
 def ysql-environment [node: record] {
-  let sockets = ls --all $node.runtime | get name | where {|name| ($name | path basename | str starts-with ".yb.") and ($name | str ends-with ":5433") }
+  let sockets = ysql-sockets $node
   if ($sockets | is-empty) {
     error make {msg: "The tablet server has no YSQL socket yet."}
   }
@@ -176,44 +181,110 @@ def versioned [file: path] {
   $data
 }
 
-# The names that can become the first masters, from the mesh's files as the
-# host or the workload sees them.
-def candidates [directory: path, id: string] {
-  (versioned ($directory | path join peers $"($id).json")).members
-  | each {|peer| $peer.name? }
-  | append (versioned ($directory | path join host instance.json)).state
-  | uniq
-  | sort
+def peers [node: record] {
+  (versioned ($node.directory | path join peers $"($node.meshId).json")).members
 }
 
-# Runs as root beside the tablet server's unit, which starts it. The
-# proposal is create-only. Concurrent starts may see different peers,
-# but no daemon uses a proposal until the mesh publishes the winning list.
-def "main discover" [node_file: path, output: path, master_file: path, runtime: path, digest: string, unit: string] {
+# The mesh's record lists the `masters`, or the `candidates` of a cluster that
+# still forms. A mesh whose etcd was rebuilt has lost it.
+def recorded [directory: path, id: string] {
+  let file = $directory | path join $id yb-masters.json
+  let record = if ($file | path exists) { versioned $file } else { {revision: null, value: {version: 2}} }
+  if $record.value.version != 2 {
+    error make {msg: "Unsupported yb-masters membership format. Expected version 2 with instance names."}
+  }
+  $record
+}
+
+# The masters that this node last started with, or null before its first
+# start. An earlier release saved none.
+def saved-masters [node: record] {
+  let file = $node.state | path join masters.json
+  if ($file | path exists) { (versioned $file).masters }
+}
+
+def check-masters [node: record, masters: list<string>] {
+  let saved = saved-masters $node
+  if $saved != null and ($saved | sort) != ($masters | sort) {
+    error make {msg: $"The mesh's yb-masters, ($masters | str join ', '), are not those of this node's data, ($saved | str join ', ')."}
+  }
+}
+
+# A proposal whose revision another node's has replaced is dropped.
+def propose [node: record, revision: any, value: record] {
+  let draft = mktemp --tmpdir-path /var/lib/idr-mesh/drafts "yugabytedb-XXXXXX"
+  {replaces: $revision, value: ({version: 2} | merge $value)} | to json | ^install -g idr-mesh -m 0640 /dev/stdin $draft
+  mv --force $draft ($node.directory | path join proposals yb-masters.json)
+}
+
+# The other registered members, as the mesh's agent read them from etcd, or
+# null until it read this node's registration with them. The workload's own
+# list is empty until the mesh first applies it, and then shows every member as
+# not registered until this node is.
+def registered-members [node: record] {
+  if not ($node.directory | path join values .fresh.json | path exists) { return null }
+  let view = (versioned $"/run/idr-mesh-agent/peers/($node.unit).json").state
+  if $view.self?.registrationPresent? == true {
+    $view.peers | where serviceId == $node.meshId and registrationPresent == true
+  }
+}
+
+# An empty node cannot tell a new cluster from one whose record is lost. It
+# offers only itself: the list is complete once enough empty nodes are on it,
+# and until then a node that saved the masters replaces it.
+def nominate [node: record, offered: list<string>, name: string] {
+  let present = registered-members $node
+  if $present == null or $name in $offered { return null }
+  # A node that serves has saved the masters and restores the record.
+  if ($present | any {|peer| $peer.readiness.state in [ready draining] }) { return null }
+  # One that has gone would never start its master, nor would one whose
+  # database is stopped, which reports no checks.
+  let running = $present | where {|peer| $peer.readiness.state != unready or ($peer.readiness.checks | is-not-empty) }
+  let candidates = $offered | where $it in ($running | each {|peer| $peer.instanceName? }) | append $name
+  if ($candidates | length) < $node.count { {candidates: $candidates} } else { {masters: ($candidates | first $node.count | sort)} }
+}
+
+# The tablet server's unit runs it when the mesh's record changes: a running
+# cluster restores a lost record before empty nodes could form another.
+def "main restore" [node_file: path] {
   let node = open $node_file
+  let record = recorded ($node.directory | path join values) $node.meshId
+  let masters = $record.value.masters? | default (saved-masters $node)
+  if $masters == null { return }
+  check-masters $node $masters
+  if $record.value.masters? == null { propose $node $record.revision {masters: $masters} }
+}
+
+def has-data [daemon: record, kind: string] {
+  data-directory $daemon | path join yb-data $kind instance | path exists
+}
+
+# Runs as root beside the tablet server's unit, which starts it. No daemon
+# uses a proposal until the mesh publishes the winning list.
+def "main discover" [node_file: path, output: path, master_file: path, tserver_file: path, runtime: path, digest: string, unit: string] {
+  let node = open $node_file
+  let master = open $master_file
   let registered = $"/run/idr-mesh-agent/registered/($node.unit)"
   while not ($registered | path exists) { sleep 1sec }
   let id = (versioned $registered).state
   let address = $"($node.prefix):($id | str substring 0..<4):($id | str substring 4..)"
   let name = (versioned ($node.directory | path join host instance.json)).state
-  let shared = $node.directory | path join values $node.meshId yb-masters.json
-  while not ($shared | path exists) {
-    let names = candidates $node.directory $node.meshId
-    if ($names | length) >= $node.count {
-      let draft = $"/var/lib/idr-mesh/drafts/($node.unit)-yb-masters.json"
-      {replaces: null, value: {version: 2, masters: ($names | first $node.count)}}
-      | to json | ^install -g idr-mesh -m 0640 /dev/stdin $draft
-      mv --force $draft ($node.directory | path join proposals yb-masters.json)
-      break
-    }
+  let values = $node.directory | path join values
+  let saved = saved-masters $node
+  let has_data = (has-data $master master) or (has-data (open $tserver_file) tserver)
+  mut record = recorded $values $node.meshId
+  if $saved == null and $has_data and $record.value.masters? == null {
+    print --stderr "Waiting for the mesh's yb-masters: this node has data, but no saved masters of its cluster."
+  }
+  while $record.value.masters? == null {
+    let value = if $saved != null { {masters: $saved} } else if not $has_data { nominate $node ($record.value.candidates? | default []) $name }
+    if $value != null { propose $node $record.revision $value }
     sleep 1sec
+    $record = recorded $values $node.meshId
   }
-  while not ($shared | path exists) { sleep 1sec }
-  let group = (versioned $shared).value
-  if $group.version != 2 {
-    error make {msg: "Unsupported yb-masters membership format. Expected version 2 with instance names."}
-  }
-  if ($group.masters | length) != $node.count {
+  let masters = $record.value.masters
+  check-masters $node $masters
+  if ($masters | length) != $node.count {
     error make {msg: "The stored yb-masters membership does not match the configured master count."}
   }
   let hostname = {|member| $"($member).($node.meshId).mesh" }
@@ -221,11 +292,11 @@ def "main discover" [node_file: path, output: path, master_file: path, runtime: 
     name: $name
     host: (do $hostname $name)
     address: $address
-    selected: ($name in $group.masters)
-    others: ($group.masters | where {|member| $member != $name })
-    masterAddresses: ($group.masters | each {|member| $"(do $hostname $member):7100" })
+    masters: $masters
+    selected: ($name in $masters)
+    others: ($masters | where {|member| $member != $name })
+    masterAddresses: ($masters | each {|member| $"(do $hostname $member):7100" })
   }
-  let master = open $master_file
   let restart = master-changed $resolved $master $runtime $digest
   # The tablet server starts once the output exists. The previous master
   # must not make the node look ready by then.
@@ -257,7 +328,7 @@ def await-member [node: record] {
   if ($node.others | is-empty) { return }
   let deadline = (date now) + 2min
   loop {
-    let names = try { candidates $node.directory $node.meshId } catch { [] }
+    let names = try { peers $node | each {|peer| $peer.name? } } catch { [] }
     if ($node.others | any {|name| $name in $names }) or ((date now) > $deadline) { return }
     sleep 2sec
   }
@@ -269,13 +340,12 @@ def mesh-addresses [] {
 
 # Startup check of the tablet server's unit. The tablet server binds its RPC
 # socket before it needs a leader. Before that, a registered node may only
-# wait for the members that form the cluster.
+# wait for the mesh's record of the masters.
 def "main started" [node_file: path] {
   if (^ss -Hntl "sport = :9100" | str trim | is-not-empty) { return }
   let node = open $node_file
   let registered = mesh-addresses | any {|address| $address | str starts-with "fd" }
-  let undecided = not ($"/run/idr-mesh/shared/($node.meshId)/yb-masters.json" | path exists)
-  if $registered and $undecided and (candidates /run/idr-mesh $node.meshId | length) < $node.count { return }
+  if $registered and (recorded /run/idr-mesh/shared $node.meshId).value.masters? == null { return }
   exit 1
 }
 
@@ -322,7 +392,7 @@ def make-data-directories [daemon: record] {
 # peers.
 def "main validate" [daemon_file: path] {
   let daemon = open $daemon_file
-  if not (data-directory $daemon | path join yb-data/tserver/instance | path exists) { touch (first-start) }
+  if not (has-data $daemon tserver) { touch (first-start) }
   $daemon.flags | values | each {|value| flag-value $value } | ignore
   make-data-directories $daemon
 }
@@ -353,16 +423,42 @@ def "main prepare-master" [node_file: path, daemon_file: path, runtime: path, di
 
 # The main process, which becomes the tablet server once discovery has
 # resolved the node.
-def "main serve" [node_file: path, daemon_file: path, runtime: path, discovery: string] {
+def "main serve" [node_file: path, daemon_file: path, runtime: path, rules: path, discovery: string] {
   while not ($node_file | path exists) {
     if (^systemctl is-failed --quiet $discovery | complete).exit_code == 0 {
       error make {msg: $"($discovery) failed."}
     }
     sleep 1sec
   }
+  let node = open $node_file
+  if (saved-masters $node) == null {
+    let file = $node.state | path join masters.json
+    {version: 1, masters: $node.masters} | to json | save --force $"($file).new"
+    # A power failure would leave an empty file, and the node could not start.
+    ^sync $"($file).new"
+    mv --force $"($file).new" $file
+    ^sync $node.state
+  }
   prepare $node_file tserver $daemon_file $runtime
-  let command = program (open $node_file) yb-tserver
-  exec $command $"--flagfile=($runtime)/tserver.flags"
+  let command = program $node yb-tserver
+  # refresh_flags rereads only the last flagfile.
+  exec $command $"--flagfile=($runtime)/tserver.flags" $"--flagfile=($rules)"
+}
+
+# Writes the flagfile of the YSQL authentication rules. It runs as root: with
+# the groups of the rules' secrets in the unit, a rule with another secret
+# would restart the node.
+def "main rules" [rules_file: path, output: path, user: string] {
+  # Within a pipeline to install, an unusable secret would only cut the flags
+  # short.
+  let flags = open $rules_file | get flags | transpose name value
+    | each {|flag| $"--($flag.name)=(flag-value $flag.value)\n" } | str join
+  # Upstream would end the flag there, and log all of its rules to refuse it.
+  if ($flags | str contains "\r") {
+    error make {msg: "A YSQL authentication rule holds a carriage return, which a flag cannot."}
+  }
+  $flags | ^install -m 0600 -o $user /dev/stdin $"($output).new"
+  mv --force $"($output).new" $output
 }
 
 # Whether a selected node's master does not run, or runs with another unit or
@@ -377,11 +473,21 @@ def master-changed [node: record, daemon: record, runtime: path, digest: string]
 
 # Replicas that lag, as those of a new node, catch up by themselves. A server
 # that does not answer may be down: its replicas are no reason to wait.
-def await-quorum [node: record, ids: string, timeout: int, deadline: datetime] {
+def await-quorum [node: record, tablet_server: string, ids: string, timeout: int, deadline: datetime] {
+  let ask = { admin $node $"--timeout_ms=($timeout * 1000)" are_nodes_safe_to_take_down $ids | ignore }
   loop {
-    let failure = try { admin $node $"--timeout_ms=($timeout * 1000)" are_nodes_safe_to_take_down $ids; return } catch {|error| $error.msg }
+    let failure = try {
+      # This request waits for a leader. Only an answer of one that already
+      # knew this node's tablets counts.
+      do $ask
+      let leader = informed-leader $node $tablet_server
+      do $ask
+      if (leader-host $node) == $leader { return }
+      "The leading master changed during the check."
+    } catch {|error| $error.msg }
     let lagging = ($failure | str contains "not have enough replicas") and not ($failure | str contains "did not respond")
-    if not $lagging or (date now) > $deadline { error make {msg: $failure} }
+    let uninformed = $failure | str starts-with "The leading master"
+    if not ($lagging or $uninformed) or (date now) > $deadline { error make {msg: $failure} }
     sleep ((random int 1..3) * 1sec)
   }
 }
@@ -394,6 +500,22 @@ def leader-host [node: record] {
     if (try { http-master --timeout 4sec $host /api/v1/is-leader; true } catch { false }) { return $host }
   }
   error make {msg: "No master leads."}
+}
+
+# The host of the leading master, once it knows this node's tablets. A new
+# leader learns them from the tablet server's next heartbeat. Before, it finds
+# none that the node's stop could harm.
+def informed-leader [node: record, tablet_server: string] {
+  let leader = leader-host $node
+  let own = run-external (program $node yb-ts-cli) $"--server_address=[($node.address)]:9100" is_server_ready | complete
+    | get stdout | parse --regex '/(?<tablets>[0-9]+) tablets' | first --strict | get tablets | into int
+  let known = http-master --timeout 4sec $leader /api/v1/tablet-servers | values | each { values } | flatten
+    | where permanent_uuid == $tablet_server | each {|server| $server.user_tablets_total + $server.system_tablets_total }
+    | append 0 | math max
+  if $known < $own {
+    error make {msg: $"The leading master knows ($known) of this node's ($own) tablets."}
+  }
+  $leader
 }
 
 # Run inside the mesh turn. A tablet server and its master can have
@@ -412,7 +534,7 @@ def "main restart-check" [node_file: path, master_file: path, runtime: path, dig
       masters-of --timeout 4sec $node.address | where {|m| $node.host in $m.hosts } | first --strict | get uuid
     }
     let ids = [$tablet $master] | compact | str join ","
-    await-quorum $node $ids $timeout $deadline
+    await-quorum $node $tablet $ids $timeout $deadline
     if $master == null { return false }
     # Stepdown acts on the current leader. Confirm its identity after the
     # safety RPC, then require a successor that can serve that same RPC.
@@ -543,16 +665,42 @@ def "main master-ready" [node_file: path] {
   exit 1
 }
 
-# Applies the flags that upstream rereads at runtime, as the tablet server's
-# flags now give them. A node that still waits for its cluster reads them when
-# it starts the tablet server.
-def "main reload" [node_file: path, daemon_file: path] {
+# Applies the written authentication rules. A node that still waits for its
+# cluster reads them when it starts the tablet server.
+def "main reload" [node_file: path, rules: path] {
   if not ($node_file | path exists) { return }
   let node = open $node_file
-  let daemon = open $daemon_file
-  for flag in [ysql_hba_conf_csv ysql_ident_conf_csv] {
-    let value = flag-value ($daemon.flags | get --optional $flag | default "")
-    run-external (program $node yb-ts-cli) $"--server_address=[($node.address)]:9100" set_flag $flag $value
+  if not (open --raw $"/proc/($env.MAINPID)/cmdline" | str contains $"--flagfile=($rules)") {
+    error make {msg: $"The tablet server started without ($rules). It applies the rules when it restarts."}
+  }
+  # YSQL's configuration follows only set_flag, whose arguments every process
+  # can see. Setting any flag of YSQL to the value that it started with applies
+  # the refreshed rules too. An explicit flag overrides ysql_pg_conf_csv, so
+  # this is one that nobody sets there.
+  let trigger = "ysql_yb_index_state_flags_update_delay"
+  let value = open --raw ($node.runtime | path join tserver.flags) | lines | parse $"--($trigger)={value}" | get value | append "0" | first
+  let before = date now | format date "%+"
+  for arguments in [[refresh_flags] [set_flag $trigger $value]] {
+    run-external (program $node yb-ts-cli) $"--server_address=[($node.address)]:9100" ...$arguments
+  }
+  # A YSQL that has not started yet reads the refreshed rules when it does.
+  if (ysql-sockets $node | is-empty) { return }
+  # set_flag also succeeds when YSQL's files could not be written, and YSQL
+  # only logs that it keeps the old rules of a file with a line that it cannot
+  # read. Its views show the line without fields, but not always with an error.
+  # YSQL accepts this connection after it has handled the reload.
+  let query = $"
+    SELECT 'It keeps the old ysql_hba_conf_csv: pg_hba_file_rules shows the lines that it cannot read.' FROM pg_hba_file_rules WHERE type IS NULL
+    UNION SELECT 'It keeps the old ysql_ident_conf_csv: pg_ident_file_mappings shows the lines that it cannot read.' FROM pg_ident_file_mappings WHERE map_name IS NULL
+    UNION SELECT 'It has not reloaded its files.' WHERE pg_conf_load_time\(\) < '($before)'"
+  let ask = { with-env (ysql-environment $node) { capture timeout "10" (program $node ysqlsh) "-X" "-A" "-t" "-c" $query | lines } }
+  let unused = try { do $ask } catch {
+    # As while a tablet elects its leader.
+    sleep 5sec
+    try { do $ask } catch {|error| error make {msg: $"YSQL did not answer and may still use the old authentication rules: ($error.msg)"} }
+  }
+  if ($unused | is-not-empty) {
+    error make {msg: $"YSQL does not use all of the new authentication rules. ($unused | str join ' ')"}
   }
 }
 
@@ -591,17 +739,37 @@ def "main reconcile" [node_file: path, plan_file: path] {
   if $serving { ^systemd-notify --ready }
 }
 
-# ExecCondition of the backup: its timer started it, and this instance
-# holds the backup lease. The main unit's start, which wants the backup unit,
-# takes none. A backup missed while the machine was off is due at the main
-# unit's start, before YSQL answers.
-def "main backup-due" [node_file: path] {
-  if ($env.TRIGGER_UNIT? | is-empty) {
-    exit 1
+# Whether this instance holds the backup lease, or null without a current
+# report. The mesh also dates a report that another instance holds it.
+def holds-backup-lease [] {
+  try {
+    let lease = open /run/idr-mesh/leases/backup.json
+    if $lease.version == 1 and $lease.until * 1_000_000_000 > (date now | into int) { $lease.held }
   }
+}
+
+# ExecCondition of the backup, as root: its timer started it. The main unit's
+# start, which wants the backup unit, takes none. Ask the start's own job: a
+# later start keeps the TRIGGER_UNIT of an earlier one.
+def "main backup-triggered" [unit: string] {
+  let job = ^systemctl show --property=Job --value $unit | str trim
+  let trigger = ^busctl --json=short get-property org.freedesktop.systemd1 $"/org/freedesktop/systemd1/job/($job)" org.freedesktop.systemd1.Job ActivationDetails | from json | get data
+  if ($trigger | is-empty) { exit 1 }
+}
+
+# ExecCondition of the backup: this instance holds the backup lease. A backup
+# missed while the machine was off is due at the main unit's start, before
+# YSQL answers. The mesh decides on the lease only after that, once the
+# node's readiness checks pass.
+def "main backup-due" [node_file: path] {
   await-ysql (await-node $node_file)
-  let lease = try { open /run/idr-mesh/leases/backup.json } catch { exit 1 }
-  if not ($lease.held and ($lease.until * 1_000_000_000 > (date now | into int))) {
+  mut held = holds-backup-lease
+  for _ in 1..30 {
+    if $held != null { break }
+    sleep 1sec
+    $held = holds-backup-lease
+  }
+  if $held != true {
     exit 1
   }
 }
@@ -612,7 +780,10 @@ def "main backup" [node_file: path, keep: int] {
   let node = open $node_file
   let backups = $env.STATE_DIRECTORY | path join backups
   let name = date now | date to-timezone UTC | format date "%Y-%m-%dT%H:%M:%SZ"
-  let partial = $backups | path join $"($name).partial"
+  # The backup's unit removes it by this name when it stops. An earlier release
+  # named each by its time.
+  let partial = $backups | path join current.partial
+  rm --recursive --force $partial ...(glob ($backups | path join "*.partial"))
   mkdir $partial
   with-env (ysql-environment $node) {
     run-external (program $node ysql_dumpall) "--globals-only" $"--file=($partial | path join globals.sql)"
@@ -622,10 +793,7 @@ def "main backup" [node_file: path, keep: int] {
     }
   }
   mv $partial ($backups | path join $name)
-  let sets = ls $backups | where type == dir | get name | sort
-  let complete = $sets | where {|set| not ($set | str ends-with ".partial") }
-  let stale = ($sets | where {|set| $set | str ends-with ".partial" }) ++ ($complete | drop $keep)
-  for set in $stale {
+  for set in (ls $backups | where type == dir | get name | sort | drop $keep) {
     rm --recursive --force $set
   }
 }

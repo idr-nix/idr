@@ -36,12 +36,30 @@ top: {
     else if lib.isList value
     then {csv = map render value;}
     else toString value;
-  flagSecrets = lib.filter top.idr-lib.isSecret (lib.flatten (lib.attrValues cfg.settings.master ++ lib.attrValues cfg.settings.tserver));
+  # The YSQL authentication rules, which have a flagfile of their own.
+  rules = lib.genAttrs ["ysql_hba_conf_csv" "ysql_ident_conf_csv"] (flag: cfg.settings.tserver.${flag} or []);
+  # YSQL writes its messages in English, which the journal stage knows. First,
+  # so that an entry of the operator's wins. Not beside the older ysql_pg_conf,
+  # which YugabyteDB reads only while this flag is empty, nor into a secret.
+  english = flags: let
+    given = flags.ysql_pg_conf_csv or [];
+  in
+    flags
+    // lib.optionalAttrs (!(flags ? ysql_pg_conf) && !top.idr-lib.isSecret given) {
+      ysql_pg_conf_csv =
+        if lib.isList given
+        then ["lc_messages=C"] ++ given
+        else lib.concatStringsSep "," (["lc_messages=C"] ++ lib.optional (given != "") given);
+    };
+  settings = cfg.settings // {tserver = english (removeAttrs cfg.settings.tserver (lib.attrNames rules));};
+  secretsOf = flags: lib.filter top.idr-lib.isSecret (lib.flatten (lib.attrValues flags));
+  flagSecrets = secretsOf settings.master ++ secretsOf settings.tserver;
+  ruleSecrets = secretsOf rules;
   enabled = flag: (cfg.settings.tserver.${flag} or true) != false;
   ysql = enabled "enable_ysql";
   ycql = enabled "start_cql_proxy";
 
-  daemon = kind: {flags = lib.mapAttrs (_: render) cfg.settings.${kind};};
+  daemon = flags: {flags = lib.mapAttrs (_: render) flags;};
   # Flags that apply without a restart: running masters follow their Raft
   # configuration and tablet servers the masters' heartbeats, so the
   # addresses of the masters matter only at a start; the tablet server
@@ -49,10 +67,10 @@ top: {
   # `<database> <user> <method> [options]`, split after the user.
   hbaRule = line: builtins.match "[[:space:]]*([^[:space:]]+[[:space:]]+[^[:space:]]+)[[:space:]]+([^[:space:]].*)" line;
   gatewayCluster = "${mesh.id}-ysql";
-  runtimeFlags = ["master_addresses" "tserver_master_addrs" "ysql_hba_conf_csv" "ysql_ident_conf_csv"];
+  runtimeFlags = ["master_addresses" "tserver_master_addrs"] ++ lib.attrNames rules;
   digest = value: builtins.hashString "sha256" (builtins.toJSON value);
-  restartDigest = kind: digest (removeAttrs (daemon kind).flags runtimeFlags);
-  reloadDigest = digest (removeAttrs (daemon "tserver").flags (lib.subtractLists ["ysql_hba_conf_csv" "ysql_ident_conf_csv"] (lib.attrNames cfg.settings.tserver)));
+  restartDigest = kind: digest (removeAttrs (daemon settings.${kind}).flags runtimeFlags);
+  reloadDigest = digest (daemon rules);
 
   node = lib.getExe (pkgs.writers.writeNuBin "idr-yugabytedb-node" {
     makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.curl pkgs.coreutils pkgs.getent pkgs.iproute2 systemdPackage])];
@@ -70,12 +88,15 @@ top: {
     node = null;
     master = null;
     tserver = null;
+    rules = null;
   };
 
   inherit (config.idr.telemetry) collecting;
   metricsFile = "${runtime}-metrics/yugabytedb.prom";
   own = "source=${builtins.toJSON unit}";
   endpoints = "/run/${name}-endpoints.json";
+  rulesFlagfile = "/run/${name}-auth.flags";
+  writeRules = "+${node} rules ${files.rules} ${rulesFlagfile} ${user}";
   # The units of the node share one user and its state directory.
   common = {
     MemoryDenyWriteExecute = false;
@@ -226,7 +247,7 @@ top: {
     proto = "tcp";
     inherit port;
   };
-  newlines = value: lib.any (element: lib.isString element && lib.hasInfix "\n" element) (lib.toList value);
+  newlines = value: lib.any (element: lib.isString element && (lib.hasInfix "\n" element || lib.hasInfix "\r" element)) (lib.toList value);
   clientIds = lib.mapAttrsToList (_: client: client.meshId) cfg.clients;
 in {
   _class = "service";
@@ -282,8 +303,9 @@ in {
       default = 120;
       description = ''
         How long a restart waits while every server answers but replicas
-        of this node's tablets lag, as after another node's start. The
-        node takes no new clients meanwhile.
+        of this node's tablets lag, as after another node's start, or the
+        leading master does not know this node's tablets yet, as after a
+        change of the leader. The node takes no new clients meanwhile.
       '';
     };
     location = mkOption {
@@ -549,7 +571,7 @@ in {
         }
         {
           assertion = !(lib.any newlines (lib.attrValues cfg.settings.master ++ lib.attrValues cfg.settings.tserver));
-          message = "idr.yugabytedb.settings of ${unit}: a flag's value has no newline.";
+          message = "idr.yugabytedb.settings of ${unit}: a flag's value has no newline or carriage return.";
         }
         {
           assertion = !(lib.any (flags: flags ? flagfile || flags ? master_join_existing_universe) [cfg.settings.master cfg.settings.tserver]);
@@ -654,7 +676,7 @@ in {
       "node.json".text = builtins.toJSON {
         version = 1;
         bin = "${cfg.package}/bin";
-        inherit runtime;
+        inherit runtime state;
         meshId = mesh.id;
         inherit unit endpoints;
         count = cfg.masters;
@@ -668,8 +690,9 @@ in {
         directory = mesh.sharedDirectory;
         prefix = lib.removeSuffix "::" (top.idr-lib.envoySourceRange mesh).address_prefix;
       };
-      "master.json".text = builtins.toJSON (daemon "master");
-      "tserver.json".text = builtins.toJSON (daemon "tserver");
+      "master.json".text = builtins.toJSON (daemon settings.master);
+      "tserver.json".text = builtins.toJSON (daemon settings.tserver);
+      "rules.json".text = builtins.toJSON (daemon rules);
     };
 
     idr.telemetry = {
@@ -677,6 +700,20 @@ in {
         format = "prometheus";
         file = metricsFile;
       };
+      # YSQL logs the rule of a failed login with a RADIUS secret as it is,
+      # and with the end of a quoted LDAP password. Quotes can stand anywhere
+      # in an option, also in its name, so all after the rule's first `=` goes.
+      # YSQL also logs the part of a rule that it cannot read, as of a secret
+      # with a blank or a comma, and names an option in other messages, as when
+      # the method is missing. A translated message still names pg_hba.conf.
+      journal.stages = [
+        {
+          "stage.replace" = {
+            expression = ''(?:Connection matched [^=]*=|pg_hba[.]conf[^=]*=|ldapbindpasswd=|radiussecrets=|RADIUS secret list |not in name=value format: |authentication option name: )(.*)'';
+            replace = "redacted";
+          };
+        }
+      ];
       alerts."idr-yugabytedb-${builtins.substring 0 12 (digest unit)}".rules = lib.mapAttrsRecursive (_: lib.mkDefault) {
         IdrYugabyteDBLeaderlessTablets = {
           expr = "max by (source) (idr_yugabytedb_leaderless_tablets{${own}}) > 0";
@@ -702,15 +739,21 @@ in {
     };
 
     idr.stateDirectories.default = "/var/lib/private/${name}";
-    idr.secrets-used = flagSecrets ++ lib.mapAttrsToList (_: role: role.password) passwordRoles;
+    idr.secrets-used = flagSecrets ++ ruleSecrets ++ lib.mapAttrsToList (_: role: role.password) passwordRoles;
     # The tablet server's start restarts the master for its changed secrets.
     idr.secrets-restarts = map (secret: secret.restartTarget) flagSecrets;
+    idr.secrets-reloads = lib.unique (map (secret: secret.reloadTarget) ruleSecrets);
     idr.secrets-restarts-units.reconcile = lib.mapAttrsToList (_: role: role.password.restartTarget) passwordRoles;
 
     idr.network.restartOnAddressChange = lib.mkDefault true;
     idr.mesh = {
       instanceName = lib.mkDefault {generate = true;};
-      shared = ["yb-masters"];
+      # The tablet server validates every master name before it binds.
+      # Keep the full list so a returning master can take the lead.
+      dnsFallback = {
+        value = "yb-masters";
+        field = "masters";
+      };
       rolling.enable = lib.mkDefault true;
       # A group of one or two cannot keep a majority through any restart.
       rolling.restartCheck = lib.mkIf (cfg.masters >= 3 && !lib.elem cfg.settings.master.replication_factor [1 2 "1" "2"]) (lib.mkDefault ["${restartCheck}"]);
@@ -765,7 +808,7 @@ in {
         };
     };
 
-    process.argv = [node "serve" endpoints files.tserver runtime discovery];
+    process.argv = [node "serve" endpoints files.tserver runtime rulesFlagfile discovery];
     systemd.service = {
       description = "YugabyteDB tablet server of ${unit}";
       # The flags' files keep their paths: what changes in them restarts the
@@ -781,15 +824,16 @@ in {
           NotifyAccess = "all";
           ExecStartPre = [
             "${node} validate ${files.tserver}"
+            writeRules
             "+${systemctl} restart ${discovery}"
           ];
           # A later start can bring up the master before discovery has
           # learned the new mesh address.
           ExecStopPost = [
             "+${systemctl} stop ${discovery}"
-            "+${lib.getExe' pkgs.coreutils "rm"} -f ${endpoints}"
+            "+${lib.getExe' pkgs.coreutils "rm"} -f ${endpoints} ${rulesFlagfile}"
           ];
-          ExecReload = "${node} reload ${endpoints} ${files.tserver}";
+          ExecReload = ["+${node} restore ${files.node}" writeRules "${node} reload ${endpoints} ${rulesFlagfile}"];
           RuntimeDirectory = [name];
         };
     };
@@ -805,7 +849,7 @@ in {
           unitConfig.StartLimitIntervalSec = 0;
           serviceConfig = {
             Type = "exec";
-            ExecStart = "+${node} discover ${files.node} ${endpoints} ${files.master} ${runtime}-master ${masterDigest} ${unit}-master.service";
+            ExecStart = "+${node} discover ${files.node} ${endpoints} ${files.master} ${files.tserver} ${runtime}-master ${masterDigest} ${unit}-master.service";
           };
         };
         # Discovery restarts it. A restart propagated from the tablet
@@ -863,8 +907,10 @@ in {
             common
             // {
               Type = "oneshot";
-              ExecCondition = "${node} backup-due ${endpoints}";
+              ExecCondition = ["+${node} backup-triggered ${unit}-backup.service" "${node} backup-due ${endpoints}"];
               ExecStart = "${node} backup ${endpoints} ${toString cfg.backup.keep}";
+              # The unfinished dumps of a failed run take the database's disk.
+              ExecStopPost = "${lib.getExe' pkgs.coreutils "rm"} -rf ${state}/backups/current.partial";
               Restart = "no";
             };
         };

@@ -71,14 +71,15 @@ A single VM can run a cluster with `masters = 1;`.
 
 The mesh keeps the selected names in the
 [shared value](../mesh/README.md#shared-values) `yb-masters` across restarts,
-even when every VM stops. Keep the same master count. When moving a
-database to another VM, move `instance-name.json` with it, here in
-`/p1/orders-db`. The mesh address can change.
+even when every VM stops. Each node also saves them with its data and
+restores a lost record, as after the mesh's etcd was rebuilt. Keep the same
+master count. When moving a database to another VM, move
+`instance-name.json` with it, here in `/p1/orders-db`. The mesh address can
+change.
 
 To add tablet servers, deploy more VMs with the same configuration and
-empty disks. A fresh VM gets a new identity
-even when an earlier VM has stopped. It does not take over a missing
-master's vote.
+empty disks. A fresh VM gets a new identity. To [replace a master](#machines),
+give the VM the lost master's mesh name.
 
 Choose an odd number of masters, usually three or five. A majority must
 run for the cluster to work.
@@ -215,9 +216,9 @@ first deployment. A role or client removed from the configuration loses its
 login and password; what it owns stays, and so do databases.
 
 A role with a `password` logs in from the cluster's mesh peers, such as a
-client's workload or a service that the cluster's service lets in on TCP
-port 5433, as the scraper's peer under [Administration](#administration),
-by upstream's line `host all all all scram-sha-256`.
+client's workload or a service that the cluster's service
+[lets in](../mesh/README.md#firewall) on TCP port 5433, by upstream's line
+`host all all all scram-sha-256`.
 
 ### Team access
 
@@ -233,6 +234,7 @@ idr.yugabytedb = {
   ysql.roles.analysts.options.LOGIN = true;
   ysql.databases.shop.sql = ''
     GRANT SELECT ON ALL TABLES IN SCHEMA public TO analysts;
+    ALTER DEFAULT PRIVILEGES FOR ROLE shop IN SCHEMA public GRANT SELECT ON TABLES TO analysts;
   '';
   gateways.public.hba = [''shop analysts jwt map=idp jwt_jwks_url=https://auth.example.com/jwks.json jwt_issuers=https://auth.example.com jwt_audiences=yugabyte jwt_matching_claim_key=groups''];
   # The group analysts logs in as the role analysts.
@@ -252,8 +254,9 @@ The ingress publishes port 5432 and has a listener `postgresql` on it,
 with the TLS inspector and a server-name matcher, as its `https` listener in
 [Envoy's example](../envoy/README.md#example-an-ingress-for-a-public-status-page).
 Authelia's client `yugabyte` is public, with the redirect URI
-`http://127.0.0.1:18581/callback`, the audience `yugabyte`, JWT access
-tokens and a claims policy that puts `groups` in them. A person takes a
+`http://127.0.0.1:18581/callback`, the audience `yugabyte`,
+`requested_audience_mode = "implicit"`, JWT access tokens and a claims
+policy that puts `groups` in them. A person takes a
 token with `idr-oidc-login` and connects with psql 17 or later, whose direct
 SSL the ingress takes:
 
@@ -286,11 +289,19 @@ A list is one CSV value, as the flags ending in `_csv` take. A
 or of a list's element stands for its file's content, which never enters
 the Nix store. The module sets the flags of addresses, directories and
 placement, which change only with `lib.mkForce`; it also logs to the
-journal, turns off upstream's call home and turns on YSQL authentication.
+journal, turns off upstream's call home, turns on YSQL authentication and
+has YSQL write its messages in English, which the redaction of secrets in
+forwarded log entries relies on.
 
-A change of `ysql_hba_conf_csv` or `ysql_ident_conf_csv` applies at once,
-after the lines of the clients and one that refuses the superuser
-`yugabyte` over the network. Every other change restarts the nodes in turn.
+A change of `ysql_hba_conf_csv` or `ysql_ident_conf_csv` applies without a
+restart. The tablet server reads these rules from a private file, so a
+secret in a rule stays out of command arguments. The two lists apply
+separately: if YSQL cannot read one, the reload fails and that list's old
+rules stay in force, while a valid change of the other applies. The reload
+also fails while YSQL does not answer, as without a quorum: run `systemctl
+reload <service>` once it does. The client rules and the rule denying
+network access to the superuser `yugabyte` precede your `ysql_hba_conf_csv`
+entries. Other flag changes restart the nodes in turn.
 
 ### Changes and upgrades
 
@@ -334,40 +345,89 @@ With `backup.schedule`, the node that holds the service's mesh lease
 its name, in a set of the time it started, in `backups/` of its data
 directory. Each node keeps its newest `backup.keep` sets, 7 by default.
 [Backups](../backup/README.md) of the machines' ZFS datasets carry them
-off-site. Only the timer takes a dump; for one on demand, as before an
-upgrade, run `ysql_dump` through `idr-yugabytedb`:
+off-site.
+
+If a node was off at the scheduled time, its timer fires at startup.
+Once YSQL answers, the node waits up to 30 seconds for the mesh to report
+who holds the lease. If no decision arrives, the node skips that run.
+Starting the backup unit by hand takes no dump.
+
+For a dump on demand, as before an upgrade, run `ysql_dump` through
+`idr-yugabytedb`:
 
 ```console
 # idr-yugabytedb orders-db ysql_dump --create --include-yb-metadata -f /p1/orders-db/shop.sql shop
 ```
 
-To restore a database, stop its applications and replace it with its file,
-here of the set on `db-2`:
+To restore a database, stop its applications and choose a backup set.
+This example uses the December 9 backup on `db-2`.
 
 ```console
 # ls /p1/orders-db/data/backups/
 2026-12-08T00:00:00Z  2026-12-09T00:00:00Z
-# idr-yugabytedb orders-db ysqlsh -c 'DROP DATABASE shop'
+```
+
+On a new cluster, restore the roles from `globals.sql` first. Let `ysqlsh`
+continue past errors for roles that already exist, including `yugabyte`.
+Check the output for any other errors and resolve them before restoring
+the databases.
+
+```console
+# idr-yugabytedb orders-db ysqlsh -X -f /p1/orders-db/data/backups/2026-12-09T00:00:00Z/globals.sql
+```
+
+Drop `shop` if it exists, then restore it from the same backup set. Stop
+on the first error in the database dump.
+
+```console
+# idr-yugabytedb orders-db ysqlsh -c 'DROP DATABASE IF EXISTS shop'
 # idr-yugabytedb orders-db ysqlsh -v ON_ERROR_STOP=1 -f /p1/orders-db/data/backups/2026-12-09T00:00:00Z/shop.sql
 ```
 
-For a new cluster, restore `globals.sql` first. The dumps cover YSQL only:
-YCQL's keyspaces are not in them, and snapshots of the data directory
-while a node runs are not consistent. For point-in-time recovery, add a
-snapshot schedule with `yb-admin create_snapshot_schedule`.
+The dumps cover YSQL only. They omit YCQL keyspaces. Snapshots of the data
+directory while a node runs are not consistent. For point-in-time recovery,
+add a snapshot schedule with `yb-admin create_snapshot_schedule`.
 
 ### Machines
 
-A master that loses its database but keeps its instance name can rejoin
-a running majority. It becomes ready after it catches up.
+A master that loses its data can rejoin a running majority under its
+original mesh name. To replace its VM, first make sure the old VM is off
+and cannot start again. On a surviving node, check that a majority of the
+masters are `ALIVE` and one is `LEADER`.
+
+```console
+# idr-yugabytedb orders-db yb-admin list_all_masters
+```
+
+The lost master's name is the part before the first dot in its
+`RPC Host/Port` column. Restore `instance-name.json` on the replacement's
+empty dataset before its first boot with the database role. If the file
+was lost, recreate it as root with that name in place of `<name>`.
+
+```console
+# echo '{"version":1,"state":"<name>"}' | install -m 0600 /dev/stdin /p1/orders-db/instance-name.json
+```
+
+Start the replacement with the same configuration. It takes the lost
+master's place and becomes ready after it catches up.
 
 Upstream replaces the replicas of a node that stays away for the tablet
 servers' `follower_unavailable_considered_failed_sec`, 15 minutes by
 default, on the other nodes where the placement allows it, or on the node
-that replaces it. Until then each tablet still counts the lost replica:
-after replacing a node, wait until the masters' `/api/v1/health-check` on
-port 7000 lists no `under_replicated_tablets` before a deployment that
-restarts nodes, or each restart takes tablets below a majority.
+that replaces it. Until then each tablet still counts the lost replica.
+
+After replacing a node, wait for `list_all_masters` to show all configured
+masters `ALIVE`. On a running node, check replication using the leader's
+full host name from that list in place of `<leader-host>`.
+
+```console
+# nsenter --target "$(systemctl show -P MainPID orders-db.service)" --mount --net -- \
+    curl -fsS --noproxy '*' 'http://<leader-host>:7000/api/v1/health-check'
+```
+
+Before a deployment that restarts nodes, wait for a response with no
+`error` and an empty `under_replicated_tablets` array. An earlier restart
+can take tablets below a majority.
 
 To retire a tablet server that runs no master, move its tablets away
 first and remove the machine once the move is complete. Its tablet server

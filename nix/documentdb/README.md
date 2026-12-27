@@ -88,8 +88,21 @@ TLS. Give each connection its own local `port` when importing several
 clusters. Reuse the driver's pool. The gateway manages the SQL connections.
 
 For uninterrupted password rotation, declare a second login with the same
-access and mesh credentials. Deploy it before switching applications to
-its module. Remove the original login after every application has switched.
+access and mesh credentials. A login's `database` defaults to its own name,
+so set it to the first login's, here `database = "messages";`. Deploy the
+login before switching applications to its module. Remove the original login
+after every application has switched.
+
+The module turns off pg_cron's run history, which DocumentDB's jobs would
+fill without end, so `cron.job_run_details` stays empty. A failed job is in
+the service's journal. To record runs, set
+`idr.postgresql.patroni.settings.postgresql.parameters."cron.log_run" = true`.
+
+An update of the DocumentDB package also updates its extensions in the
+database, once a member with the new version leads. Back up first and
+deploy all members together: the older package does not work on the updated
+database, so do not roll such a deployment back. While the update fails,
+the declared grants and `sql` wait, and `idr_postgresql_apply_failing` is 1.
 
 ### YugabyteDB preview
 
