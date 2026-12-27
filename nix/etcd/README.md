@@ -268,15 +268,20 @@ restart for a new trust bundle. Even a new proxy can verify credentials
 issued before the rotation. A forced authority replacement cuts earlier
 trust immediately on updated clients and can interrupt access.
 
-For daily issuance on the member itself, give `idr.etcd.ca` the generated
-authority's `certificate` attribute and omit `cert` and `certKey`. Only
-use this mode on machines authorized to sign. Set `certDays` for the
-local certificate's validity (default 7, minimum 3). In the issuing
+For daily issuance on the member itself, give `idr.etcd.ca` the
+generated authority's `certificate` attribute and omit `cert` and
+`certKey`. Only use this mode on machines authorized to sign. Set
+`certDays` for the local certificate's validity (default 7, minimum 3).
+Before you add or rename such a member, make sure that the authority
+permits its `publicHostname`: where the authority's `domains` are
+limited, add the name and run `idr-update-certs`. Otherwise its
+deployment fails: a member that has a certificate keeps it until it
+expires, and a member without one does not start. In the issuing
 project, IDR retains the public authorities for at least `certDays` plus
 three days, including the 24-hour rollout. With the defaults, this is
-ten days. If members live in another project, set `generate.ca.retainFor`
-in the issuing project to cover their lifetimes and rollout.
-The member serves the issuer's published chain. For a bare
+ten days. If members live in another project, set
+`generate.ca.retainFor` in the issuing project to cover their lifetimes
+and rollout. The member serves the issuer's published chain. For a bare
 authority file, `idr.etcd.crossCertificates` controls how many previous
 authorities a member signs back to locally (default 4).
 
@@ -485,7 +490,10 @@ Change live membership manually with
 from an authorized workload. Add one member at a time with
 `etcdctl member add delta --learner --peer-urls=http://delta.aaaaaaaaaaaa.mesh:2380`,
 include `delta` in the role's `members`, start it with empty storage and
-promote it with `etcdctl member promote <id>` once caught up. To retire
+promote it with `etcdctl member promote <id>` once caught up. The deployment
+that starts it can wait for that promotion, so do not wait for the
+deployment first, and check with `etcdctl member list` that the member
+votes before the next change. To retire
 a member, remove it with `etcdctl member remove <id>`, disable its service
 and drop its name from the list. To replace a lost member, fence the old
 machine, retire the member and add a fresh one while a quorum remains.

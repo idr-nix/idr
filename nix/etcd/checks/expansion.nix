@@ -39,7 +39,12 @@ top: {lib, ...}: {
         };
       };
     in {
-      imports = [(lib.modules.importApply ./auth-fixture.nix {inherit top;})];
+      imports = [
+        (lib.modules.importApply ./auth-fixture.nix {
+          inherit top;
+          authority = true;
+        })
+      ];
       name = "etcd-expansion";
       defaults.virtualisation.writableStore = true;
       nodes = {
@@ -201,7 +206,11 @@ top: {lib, ...}: {
             assert format(old["gamma"], "x") in result and "etcd-beta.example.test:2379 healthy" in result, result
             assert all(format(old[name], "x") in result for name in ("alpha", "beta")), result
             assert {m["name"] for m in json.loads(alpha.succeed(admin + "member list -w json"))["members"]} == {"alpha", "beta"}
-            gamma.succeed("rm -rf /p1/etcd-gamma/data/member", "systemctl start --no-block idr-etcd-main@gamma")
+            certificate = "/var/lib/idr-etcd-tls/main@gamma/served/cert.pem"
+            gamma.succeed("rm -rf /p1/etcd-gamma/data/member", f"mv {certificate} {certificate}.away")
+            # Asking for admission would outlast the timeout.
+            assert gamma.execute("systemctl start idr-etcd-main@gamma", timeout=30)[0] == 1
+            gamma.succeed(f"mv {certificate}.away {certificate}", "systemctl start --no-block idr-etcd-main@gamma")
             gamma.wait_until_succeeds("systemctl show idr-etcd-main@gamma -P SubState | grep -Fx start-post", timeout=timedelta(seconds=30))
             joining_id = invocations()["gamma"]
             move(gamma)

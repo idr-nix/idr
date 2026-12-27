@@ -157,6 +157,21 @@ top: {lib, ...}: {
             for name, machine in members:
                 assert main_pid(machine, f"idr-etcd-main@{name}.service") == running[name], name
 
+        with subtest("keep the certificate and its authority when a new authority forbids the name"):
+            digest = "sha256sum /var/lib/idr-etcd-tls/main@alpha/{served/*,state/ca.pem,state/ca.key,state/cross/*}"
+            before = alpha.succeed(digest)
+            alpha.succeed(
+                "${lib.getExe pkgs.openssl} req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -subj /CN=forbidding "
+                "-addext 'nameConstraints=critical,permitted;DNS:other.example.test' -keyout /run/forbidding.key -out /run/forbidding.pem",
+                f"sed -E 's#\"{second}\" (\"[^\"]*\" \"[^\"]*\") \"[^\"]*\"#\"/run/forbidding.pem\" \\1 \"/run/forbidding.key\"#' "
+                "'/etc/systemd/system/idr-etcd-tls-renew-main@alpha.service' > /run/systemd/system/forbidden.service",
+            )
+            alpha.fail("systemctl start forbidden.service")
+            alpha.succeed("journalctl -u forbidden.service | grep -F 'permitted subtree violation'")
+            assert alpha.succeed(digest) == before
+            alpha.succeed("systemctl start 'idr-etcd-tls-renew-main@alpha.service'")
+            proxy.succeed(health(second))
+
         with subtest("authorize serializable reads after an authorized caller warms the proxy"):
             query = "get /application/ --prefix --print-value-only"
             # The upstream proxy also caches successful linearizable reads.

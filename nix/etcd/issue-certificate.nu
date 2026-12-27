@@ -125,8 +125,6 @@ def main [
   if (^openssl x509 -in $authority -noout -pubkey | complete | must "read the authority") != $pub {
     error make {msg: "The signing key does not match the configured etcd authority."}
   }
-  let chain = presentation $state $authority $bundle $root $signing $keep
-
   let leaf = $state | path join leaf.pem
   let leaf_key = $state | path join leaf.key
   let leaf_names = $state | path join leaf.names
@@ -163,12 +161,19 @@ def main [
     let until = $deadline | date to-timezone UTC | format date "%Y%m%d%H%M%SZ"
     ($signing | ^openssl x509 -req -in $request -CA $authority -CAkey /dev/stdin -not_before $from -not_after $until -extfile $extensions
       -out $"($leaf).new" | complete | must "issue the member's certificate" | ignore)
-    ^openssl verify -partial_chain -CAfile $authority $"($leaf).new" | complete | must "verify the member's certificate" | ignore
+    # OpenSSL also signs a name that the authority does not permit, and that
+    # clients then refuse. Whatever the time: the clock may still be behind.
+    (^openssl verify -no_check_time -partial_chain -CAfile $authority $"($leaf).new"
+      | complete | must $"issue a certificate that the authority permits for ($names | str join ', '). List it in the authority's domains, run idr-update-certs and deploy" | ignore)
     ^mv -T $"($leaf_key).new" $leaf_key
     ^mv -T $"($leaf).new" $leaf
     $issued_for | save --force $leaf_names
     rm --force $request $extensions
   }
+  # After the certificate is known to be good: a cross-certificate that leads
+  # through an authority that does not permit the names would not permit them
+  # either.
+  let chain = presentation $state $authority $bundle $root $signing $keep
 
   let served_key = $served | path join key.pem
   let before = if ($served_key | path exists) { open --raw $served_key } else { "" }

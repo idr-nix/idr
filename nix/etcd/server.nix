@@ -294,6 +294,16 @@ in {
         })
         instances
         ++ lib.mapAttrsToList (name: instance: let
+          hosted = peer:
+            lib.any (host: lib.elem peer (host.etcdPeers.${instance.cluster} or [])) cfg.privateNetwork.peers
+            || instances ? "${instance.cluster}@${peer}";
+          missing = lib.filter (peer: !hosted peer) (lib.attrNames instance.peers);
+        in {
+          assertion = missing == [];
+          message = "etcd ${name}: no host in idr.etcd.privateNetwork.peers lists ${lib.concatStringsSep ", " missing} in etcdPeers.${instance.cluster}, but the member's idr.etcd.peers does. The members cannot reach each other until both use the same name.";
+        })
+        instances
+        ++ lib.mapAttrsToList (name: instance: let
           reaches = client: lib.any (endpoint: endpoint.domain == instance.publicHostname && endpoint.port == instance.publicPort) client.endpoints;
           clients =
             lib.mapAttrsToList (cluster: _: "the RBAC controller of ${cluster}") (lib.filterAttrs (_: cluster: cluster.rbac != null && reaches cluster.rbac) cfg.clusters)
@@ -336,6 +346,9 @@ in {
             };
           };
           "idr-etcd-tls-renew-${name}" = issueUnit name instance // {description = "Daily certificate of etcd member ${name}";};
+          # etcd joins the others and only then misses the file. Promoted
+          # meanwhile, it would cost them their quorum.
+          ${instance.unit}.serviceConfig.ExecStartPre = ["${lib.getExe' pkgs.coreutils "test"} -r ${tlsState name}/served/cert.pem"];
         })
         issuing;
       systemd.timers = lib.mapAttrs' (name: _:

@@ -5,11 +5,16 @@ top: {lib, ...}: {
       name = "etcd-cluster";
       defaults = {pkgs, ...}: {environment.systemPackages = [pkgs.curl];};
       nodes =
-        (lib.genAttrs ["alpha" "beta" "gamma"] (name: {config, ...}: {
+        (lib.genAttrs ["alpha" "beta" "gamma"] (name: {
+          config,
+          extendModules,
+          ...
+        }: {
           imports = lib.optional (name == "gamma") {
             virtualisation.writableStore = true;
             specialisation.join.configuration.system.services."idr-etcd-main@gamma".idr.etcd.initialClusterState = "existing";
           };
+          system.build.misnamedPeer = (extendModules {modules = [{system.services.second.idr.etcd.peers.gama = {};}];}).config.assertions;
           idr.network.wireguardMTU.enable = true;
           system.services."idr-etcd-main@${name}".idr.etcd = {
             allowedIPs = lib.mkForce ["192.168.1.0/30" "2001:db8:1::/126"];
@@ -53,12 +58,20 @@ top: {lib, ...}: {
           };
         }))
         // {
-          outsider.networking.interfaces.eth1.ipv6.addresses = [
-            {
-              address = "2001:db8:1::4";
-              prefixLength = 64;
-            }
-          ];
+          outsider = {nodes, ...}: {
+            assertions = [
+              {
+                assertion = map (a: lib.hasInfix "lists gama in etcdPeers.test" a.message) (lib.filter (a: !a.assertion) nodes.beta.system.build.misnamedPeer) == [true];
+                message = "etcd must refuse only the peer that no host in idr.etcd.privateNetwork.peers lists.";
+              }
+            ];
+            networking.interfaces.eth1.ipv6.addresses = [
+              {
+                address = "2001:db8:1::4";
+                prefixLength = 64;
+              }
+            ];
+          };
         };
       testScript = {nodes, ...}: let
         psk = machine: nodes.${machine}.idr.secrets.alpha-beta-psk;
