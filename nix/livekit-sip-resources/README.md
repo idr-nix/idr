@@ -96,3 +96,30 @@ shared value](../mesh/README.md#shared-values) at its current revision.
 Keep every other entry, record the confirmed ID under its local name if
 the create succeeded, and set `pending` to `null`. A matching name alone
 cannot establish ownership.
+
+### A single controller outside the mesh
+
+Omit `idr.mesh.id` and run one controller in the LiveKit server's private
+network namespace. Give it a persistent directory for the ownership record.
+
+```nix
+# In the role with a LiveKit server in the media namespace
+system.services.routes = {
+  imports = [top.inputs.idr.modules.service.livekit-sip-resources];
+  idr.network.join = "media";
+  idr.dataDirs.default = {
+    path = "/persist/routes";
+    requiredMount = "/persist";
+  };
+  idr.livekit-sip.resources = {
+    url = "http://127.0.0.1:7880";
+    apiKey = "routes";
+    apiSecret = {sopsFile = ./media.enc.json; key = "routes";};
+    inboundTrunks.provider.numbers = ["+12025550100"];
+  };
+};
+```
+
+Keep `/persist/routes/data/livekit-sip-ids.json` with this controller.
+Stop it before moving the directory or resolving an uncertain create in
+the file's `value` field.

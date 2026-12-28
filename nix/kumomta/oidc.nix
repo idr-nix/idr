@@ -213,7 +213,7 @@ in {
     }));
   };
 
-  config = lib.mkIf (oidc != null) {
+  config = lib.mkIf (oidc != null && mesh.enable) {
     assertions = [
       {
         assertion =

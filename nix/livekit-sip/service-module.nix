@@ -10,6 +10,7 @@ top: {
   inherit (systemdPackage.stdenv.hostPlatform) system;
   pkgs = top.inputs.nixpkgs.legacyPackages.${system};
   cfg = config.idr.livekit-sip;
+  mesh = config.idr.mesh;
   inherit (cfg) settings replicas;
   unit = config.systemd.unitName or name;
   runtime = "idr-livekit-sip-${unit}";
@@ -34,6 +35,8 @@ top: {
 
   redis = settings.redis or {};
   health = settings.health_port;
+  # SIP auto-discovery needs a non-loopback IPv4 address.
+  discover = (settings.nat_1_to_1_ip or "") == "" && (settings.local_net or "") == "";
   # Zero selects the default advertised port or, for a listener, the
   # advertised port.
   portOr = port: fallback:
@@ -52,7 +55,7 @@ in {
   key = toString ./service-module.nix;
   imports = [
     top.self.modules.service.preset
-    top.self.modules.service.mesh
+    (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
     (lib.modules.importApply ./telemetry.nix top)
   ];
@@ -96,8 +99,12 @@ in {
   config = {
     assertions = [
       {
-        assertion = !replicas.enable || (replicas.psk != null && !config.idr.mesh.singleton.enable);
-        message = "idr.livekit-sip.replicas on ${unit} needs a psk and cannot use a mesh singleton.";
+        assertion = !lib.elem config.idr.network.namespace ["root" "physical"];
+        message = "LiveKit SIP on ${unit} needs a private namespace. Set idr.mesh.id or use idr.network.join outside the mesh.";
+      }
+      {
+        assertion = !replicas.enable || (mesh.enable && replicas.psk != null && !mesh.singleton.enable);
+        message = "idr.livekit-sip.replicas on ${unit} needs the mesh and a psk and cannot use a mesh singleton.";
       }
       {
         assertion =
@@ -147,10 +154,10 @@ in {
       };
     };
 
-    idr.mesh = {
-      # SIP's address discovery selects an IPv4 interface. The gateway
-      # relays media to the source of the SIP messages on the mesh.
-      ipv4Placeholder = lib.mkDefault ((settings.nat_1_to_1_ip or "") == "" && (settings.local_net or "") == "");
+    idr.network.ipv4.enable = lib.mkIf (!mesh.enable) (lib.mkDefault discover);
+    idr.mesh = lib.mkIf mesh.enable {
+      # The gateway relays media to the source of the SIP messages.
+      ipv4Placeholder = lib.mkDefault discover;
       startupCheck = lib.mkIf (health > 0) (lib.mkDefault [
         (lib.getExe pkgs.curl)
         "--silent"
@@ -185,7 +192,7 @@ in {
         wait = lib.mkDefault 10;
       };
       peers = lib.mkIf replicas.enable {
-        ${config.idr.mesh.id}.psk = replicas.psk;
+        ${mesh.id}.psk = replicas.psk;
       };
     };
   };

@@ -5,6 +5,7 @@ _: {
   ...
 }: let
   port = config.idr.livekit-sip.settings.prometheus_port or 0;
+  withMesh = config.idr.mesh.enable;
   unit = config.systemd.unitName or name;
   own = ''source=${builtins.toJSON unit},endpoint="livekit-sip"'';
   instance = "{{ $labels.source }} on {{ $labels.machine }}";
@@ -60,11 +61,11 @@ in {
     };
     alerts.idr-livekit-sip.rules = lib.mapAttrsRecursive (_: lib.mkDefault) alerts;
     dashboards.livekit-sip = {
-      file = builtins.toFile "livekit-sip-dashboard.json" (builtins.toJSON (import ./dashboard.nix {inherit lib;}));
+      file = builtins.toFile "livekit-sip-dashboard.json" (builtins.toJSON (import ./dashboard.nix {inherit lib withMesh;}));
       sourceVariable = "source";
       folder = lib.mkDefault "LiveKit";
       inputs.metrics.signal = "metrics";
-      inputs.mesh = {
+      inputs.mesh = lib.mkIf withMesh {
         source = "idr-mesh";
         signal = "metrics";
         optional = true;

@@ -1,7 +1,8 @@
 ## LiveKit
 
 Run [LiveKit](https://docs.livekit.io/transport/self-hosting/) on the
-[mesh](../mesh/README.md) to host WebRTC rooms. Applications use its API
+[mesh](../mesh/README.md) to host WebRTC rooms. Use
+[replicas](#replicas) for high availability. Applications use its API
 and can sign room tokens. Give a signing secret only to a service trusted
 to grant any LiveKit permission.
 
@@ -206,6 +207,28 @@ server by adding one and retiring the old one. Keep `replicas.count` equal
 to the number of server instances for managed key rotation. Preserve the
 store and its credentials. The server's local media state lasts for the
 life of its process.
+
+### A single server outside the mesh
+
+For a local deployment, join a [private namespace](../network/README.md)
+and use LiveKit's own API keys. Leave out `idr.mesh.id` or keep the ID
+and set `idr.mesh.enable = false`.
+
+```nix
+# In the media role
+idr.network.namespaces.media = {};
+system.services.media = {
+  imports = [top.inputs.idr.modules.service.livekit];
+  idr.network.join = "media";
+  idr.livekit.settings.keys.studio = {sopsFile = ./studio.enc.json; key = "api-secret";};
+};
+```
+
+An application in the same namespace connects to `ws://127.0.0.1:7880`
+with the `studio` key and its signing secret. By default LiveKit advertises
+the IPv6 address of `idr-local` for ICE. To rotate a key, add a second
+key ID, deploy it on the server, then switch the applications. Remove the
+old key when all tokens it signed have expired.
 
 ### Key rotation
 

@@ -1,6 +1,7 @@
 ## TURN and STUN gateways
 
-A TURN gateway runs coturn on the [service mesh](../mesh/README.md). Clients
+A TURN gateway runs coturn on the [service mesh](../mesh/README.md) or in
+[a private network namespace](#a-gateway-without-the-mesh). Clients
 use STUN to discover their public address and TURN to allocate a relay.
 Set `idr.coturn.relay` on each TURN gateway for the peers its clients reach.
 For STUN alone, set `idr.coturn.settings.stun-only = true` and omit `relay`.
@@ -13,7 +14,8 @@ For STUN alone, set `idr.coturn.settings.stun-only = true` and omit `relay`.
 | `"local"` | Gateway's own IPv6 address | Other clients that hold a relay on the same instance |
 
 Mesh and IPv6-only private relays default to IPv6 when clients omit the
-address family. Give each relay mode its own gateway service and mesh ID.
+address family. Give each relay mode its own gateway service and, on the
+mesh, its own mesh ID.
 Use different listening ports for gateways that publish listeners on the same
 host.
 
@@ -172,18 +174,18 @@ fails, the client must allocate again and renegotiate its ICE candidate.
 
 ### A gateway without the mesh
 
-A gateway that must work before etcd and the mesh runs in a private network
-namespace. With `relay = "local"`, two clients that each allocate a relay
-exchange the addresses and reach each other through the gateway, and nothing
-else. The [connectivity server](../connectivity/server/README.md) runs one
-like this beside NATS.
+For STUN or a local or private TURN relay, omit `idr.mesh.id` and join a
+private network namespace. To keep a configured ID outside the mesh, set
+`idr.mesh.enable = false`. With `relay = "local"`, two clients that each
+allocate a relay exchange the addresses and reach each other through the
+gateway, and nothing else. The [connectivity server](../connectivity/server/README.md)
+runs one like this beside NATS.
 
 ```nix
 # In config of nix/role/turn/nixos-module.nix
 idr.network.namespaces.turn = {};
 system.services.turn = {config, ...}: {
   imports = [top.inputs.idr.modules.service.coturn];
-  idr.mesh.enable = false;
   idr.network.join = "turn";
   idr.secrets.alice = {sopsFile = ./turn.enc.json; key = "alice";};
   idr.coturn = {

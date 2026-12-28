@@ -9,6 +9,7 @@ _: {
   source = "source=${builtins.toJSON unit}";
   worker = ''${source},endpoint="livekit-ingress"'';
   mesh = ''source="idr-mesh",workload=${builtins.toJSON unit}'';
+  withMesh = config.idr.mesh.enable;
   instance = "{{ $labels.source }} on {{ $labels.machine }}";
   alerts = {
     IdrLivekitIngressScrapeFailed = {
@@ -71,11 +72,11 @@ in {
       };
     };
     dashboards.livekit-ingress = {
-      file = builtins.toFile "livekit-ingress-dashboard.json" (builtins.toJSON (import ./dashboard.nix {inherit lib;}));
+      file = builtins.toFile "livekit-ingress-dashboard.json" (builtins.toJSON (import ./dashboard.nix {inherit lib withMesh;}));
       sourceVariable = "source";
       folder = lib.mkDefault "LiveKit";
       inputs.metrics.signal = "metrics";
-      inputs.mesh = {
+      inputs.mesh = lib.mkIf withMesh {
         source = "idr-mesh";
         signal = "metrics";
         optional = true;

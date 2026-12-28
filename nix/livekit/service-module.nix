@@ -12,8 +12,8 @@ top: {
   cfg = config.idr.livekit;
   inherit (cfg) settings replicas;
   inherit (settings) rtc port;
-  managed = cfg.clients != {};
   mesh = config.idr.mesh;
+  managed = mesh.enable && cfg.clients != {};
   unit = config.systemd.unitName or name;
   runtime = "idr-livekit-${unit}";
   file = "/run/${runtime}/livekit.json";
@@ -27,7 +27,7 @@ top: {
     json
     ;
 
-  meshAddress = rtc: (rtc.node_ip or "") == "" && !(rtc.use_external_ip or false);
+  ice = import ./rtc.nix {inherit config lib pkgs;};
   defaults = raw: let
     supplied = top.idr-lib.mapSettingsSecrets lib.id raw;
     monitoring = config.idr.telemetry.collecting && (supplied.prometheus_port or 0) == 0;
@@ -40,11 +40,9 @@ top: {
           "psrpc.IngressInternal.StartIngress" = "error";
           "psrpc.EgressInternal.StartEgress" = "error";
         };
-        # Rewriting the DNS interface's candidate to the mesh IP leaves
-        # duplicate candidates. ICE can then send from the DNS address.
         rtc =
           {tcp_port = 7881;}
-          // lib.optionalAttrs (meshAddress (supplied.rtc or {}) && !(supplied ? rtc.interfaces) && !(supplied ? rtc.ips)) {interfaces.includes = ["idr-mesh"];}
+          // ice.defaults (supplied.rtc or {})
           // lib.optionalAttrs ((supplied.rtc.port_range_start or 0) == 0) {udp_port = 7882;};
       }
       // lib.optionalAttrs monitoring {prometheus.port = 6789;})
@@ -54,8 +52,8 @@ top: {
     inherit top lib pkgs unit settings;
     name = "livekit";
   };
-  useMeshAddress = meshAddress rtc;
-  finalize = pkgs.writers.writeNu "idr-livekit-settings" (builtins.readFile ../mesh/own-address.nu + builtins.readFile ./settings.nu);
+  automaticAddress = ice.automatic rtc;
+  finalize = pkgs.writers.writeNu "idr-livekit-settings" (ice.addressScript + builtins.readFile ./settings.nu);
   # 'ports' uses the server's strict configuration parser. Supply an IP
   # when the server would discover one and keep discovery out of the build.
   verified = pkgs.runCommand "livekit-verified" {} ''
@@ -139,11 +137,11 @@ in {
     (top.idr-lib.blockSecretRotation "LiveKit on ${unit} needs a second key ID before replacing an explicit signing secret. Use clients for managed rotation."
       (lib.attrValues (settings.keys or {})))
     top.self.modules.service.preset
-    top.self.modules.service.mesh
+    (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.envoy-gateways
     top.self.modules.service.telemetry
     (lib.modules.importApply ./clients.nix top)
-    (lib.modules.importApply ./telemetry.nix top)
+    (lib.modules.importApply ./telemetry.nix {inherit top host;})
   ];
 
   options.idr.livekit = {
@@ -161,7 +159,8 @@ in {
         LiveKit's native configuration. A secret reference or SOPS source
         supplies the value at runtime, or the path of a credential for
         fields ending in `_file`. Lists concatenate. Set `rtc.node_ip` to
-        advertise an address other than this instance's mesh address.
+        override this instance's mesh address or its private namespace's
+        local IPv6 address.
         The HTTP port defaults to 7880, ICE/TCP to 7881 and the UDP mux
         to 7882 unless an ICE port range is given. With monitoring, the
         Prometheus listener defaults to port 6789.
@@ -185,8 +184,16 @@ in {
   config = {
     assertions = [
       {
-        assertion = !replicas.enable || (distributed && replicas.psk != null && !mesh.singleton.enable);
-        message = "idr.livekit.replicas on ${unit} needs its psk and a shared settings.redis server, Sentinel or cluster, and cannot use a mesh singleton.";
+        assertion = !lib.elem config.idr.network.namespace ["root" "physical"];
+        message = "LiveKit service ${unit} needs a private namespace. Set idr.mesh.id on a mesh machine or idr.network.join outside the mesh.";
+      }
+      {
+        assertion = mesh.enable || cfg.clients == {};
+        message = "Managed idr.livekit.clients on ${unit} require the mesh for key rotation. Outside the mesh, use settings.keys or settings.key_file.";
+      }
+      {
+        assertion = !replicas.enable || (mesh.enable && distributed && replicas.psk != null && !mesh.singleton.enable);
+        message = "idr.livekit.replicas on ${unit} needs the mesh, its psk and a shared settings.redis server, Sentinel or cluster, and cannot use a mesh singleton.";
       }
       {
         assertion = !replicas.enable || !managed || replicas.count != null;
@@ -251,9 +258,9 @@ in {
           [
             (rendered.render file)
           ]
-          ++ lib.optional (useMeshAddress || managed) (lib.escapeShellArgs (
+          ++ lib.optional (automaticAddress || managed) (lib.escapeShellArgs (
             [finalize file]
-            ++ lib.optionals useMeshAddress ["--ip" (lib.getExe' pkgs.iproute2 "ip")]
+            ++ lib.optional automaticAddress "--address"
             ++ lib.optional managed "--clients"
           ));
         TimeoutStopSec = lib.mkDefault "infinity";
@@ -262,8 +269,8 @@ in {
         RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_NETLINK" "AF_UNIX"];
       };
     };
-    idr.network.restartOnAddressChange = lib.mkDefault useMeshAddress;
-    idr.mesh = {
+    idr.network.restartOnAddressChange = lib.mkDefault (mesh.enable && automaticAddress);
+    idr.mesh = lib.mkIf mesh.enable {
       healthChecks.livekit.http = {
         inherit host port;
         path = "/";

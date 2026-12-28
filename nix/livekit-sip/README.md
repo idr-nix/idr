@@ -3,7 +3,7 @@
 [LiveKit SIP](https://docs.livekit.io/transport/self-hosting/sip-server/)
 connects calls to [LiveKit](../livekit/README.md) rooms. Use the
 [SIP gateway](../sip/README.md) to reach carriers and phones. The bridge
-talks to the gateway, room servers and Redis over the mesh.
+in this example talks to the gateway, room servers and Redis over the mesh.
 
 ### A bridge
 
@@ -107,11 +107,36 @@ LiveKit server. All bridges for that server need access to the same Redis
 service. For a single Redis endpoint, replace the two Sentinel settings
 with `address = "${db.host}:${toString db.port}";`.
 
-The bridge uses an IPv4 placeholder for address discovery by default.
+On the mesh the bridge uses an IPv4 placeholder for address discovery by default.
 The gateway takes its actual mesh address from the SIP messages.
 Keep the SIP and RTP ports in agreement with the application's settings.
 The gateway uses the HTTP health check to avoid sending calls to a
 draining or overloaded bridge.
+
+### A single bridge outside the mesh
+
+For a local bridge, place LiveKit, Redis and the bridge in the same
+[private namespace](../network/README.md#place-a-service). Omit the mesh
+ID, or set `idr.mesh.enable = false` to keep an ID. The bridge requests
+an IPv4 address for SIP discovery in that namespace.
+
+```nix
+# In the voice role, with LiveKit and Redis listening on loopback in "voice".
+idr.network.namespaces.voice = {};
+system.services.bridge = {
+  imports = [top.inputs.idr.modules.service.livekit-sip];
+  idr.network.join = "voice";
+  idr.livekit-sip.settings = {
+    api_key = "telephony";
+    api_secret = {sopsFile = ./voice.enc.json; key = "telephony";};
+    ws_url = "ws://127.0.0.1:7880";
+    redis.address = "127.0.0.1:6379";
+  };
+};
+```
+
+Use the same API key and secret on LiveKit. The local bridge has no
+carrier access by default.
 
 ### Operation
 
@@ -131,6 +156,6 @@ bridge. Allow time for all replicas to drain when choosing key retention.
 
 With [monitoring](../telemetry/README.md), the LiveKit SIP dashboard shows
 availability, calls, setup latency, media and errors. Set
-`settings.prometheus_port` to change the default port of 6790. A failed
+`settings.prometheus_port` to change the default port of 6790. On the mesh a failed
 Redis probe withdraws the bridge from new gateway calls. A healthy HTTP
 response alone reports only the process's lifecycle and CPU load.

@@ -144,7 +144,8 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = with top.self.modules.service; [
-    mesh
+    preset
+    (lib.modules.importApply ../mesh/service-module.nix top)
     telemetry
     (lib.modules.importApply ./telemetry.nix top)
     (top.idr-lib.blockSecretRotation "Matrix on ${unit} and its bridges accept only one token per direction. Change the registration together."
@@ -226,6 +227,13 @@ in {
         }
         {
           assertion =
+            unix
+            || !lib.elem config.idr.network.namespace ["root" "physical"]
+            || lib.all (host: lib.elem host ["::1" "127.0.0.1"]) addresses;
+          message = "Continuwuity on ${unit} needs a private namespace for non-loopback listeners. Set idr.mesh.id or idr.network.join.";
+        }
+        {
+          assertion =
             if shared
             then state == "${mount}/data"
             else
@@ -304,7 +312,7 @@ in {
       ];
       idr.secrets-used = rendered.secrets;
       idr.secrets-restarts = rendered.restartTargets;
-      idr.mesh.healthChecks.ready = probe;
+      idr.mesh.healthChecks.ready = lib.mkIf config.idr.mesh.enable probe;
       # Hickory snapshots /etc/resolv.conf when the client service starts.
       idr.network.onResolversChange = lib.mkDefault "restart";
       process.argv = [(lib.getExe cfg.package) "--config" "${runtime}/continuwuity.toml"];

@@ -89,7 +89,7 @@ in {
   key = toString ./service-module.nix;
   imports = [
     top.self.modules.service.preset
-    top.self.modules.service.mesh
+    (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.envoy-gateways
     top.self.modules.service.telemetry
     (lib.modules.importApply ./telemetry.nix top)
@@ -144,8 +144,12 @@ in {
     {
       assertions = [
         {
-          assertion = !replicas.enable || (replicas.psk != null && !config.idr.mesh.singleton.enable);
-          message = "idr.livekit-egress.replicas on ${unit} needs a psk and cannot use a mesh singleton.";
+          assertion = !lib.elem config.idr.network.namespace ["root" "physical"];
+          message = "LiveKit Egress service ${unit} needs a private network namespace. Set idr.mesh.id on a mesh machine or idr.network.join outside the mesh.";
+        }
+        {
+          assertion = !replicas.enable || (config.idr.mesh.enable && replicas.psk != null && !config.idr.mesh.singleton.enable);
+          message = "idr.livekit-egress.replicas on ${unit} needs an enabled mesh, a psk and no mesh singleton.";
         }
         {
           assertion =
@@ -217,7 +221,7 @@ in {
         };
       };
 
-      idr.mesh = {
+      idr.mesh = lib.mkIf config.idr.mesh.enable {
         startupCheck = lib.mkIf (health > 0) (lib.mkDefault [
           (lib.getExe pkgs.curl)
           "--silent"

@@ -107,7 +107,7 @@ in {
     };
   };
 
-  config = lib.mkIf (names != []) {
+  config = lib.mkIf (mesh.enable && names != []) {
     assertions = [
       {
         assertion = lib.all (client: builtins.match "[a-zA-Z0-9_-]+" client != null) names;

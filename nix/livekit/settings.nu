@@ -1,7 +1,7 @@
-def main [file: path, --ip: path, --clients] {
+def main [file: path, --address, --clients] {
   mut settings = open --raw $file | from json
-  if $ip != null {
-    $settings = ($settings | upsert rtc.node_ip (own-address $ip))
+  if $address {
+    $settings = ($settings | upsert rtc.node_ip (node-address))
   }
   if $clients {
     let credentials = open --raw ($env.CREDENTIALS_DIRECTORY | path join livekit-keys) | from json

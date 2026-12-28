@@ -85,7 +85,6 @@ top: {lib, ...}: {
       evaluate {
         turn = {
           imports = [top.self.modules.service.coturn];
-          idr.mesh.enable = false;
           idr.coturn = {settings.no-auth = true;} // settings;
         };
       };

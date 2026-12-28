@@ -373,7 +373,7 @@ in {
   key = toString ./gateway.nix;
   imports = [
     top.self.modules.service.preset
-    top.self.modules.service.mesh
+    (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
     (top.idr-lib.blockSecretRotation "Coturn on ${unit} needs overlapping REST secrets. Use database.secrets for generated credentials or stage static-auth-secret changes manually."
       (staticSecrets
@@ -399,8 +399,8 @@ in {
         the services in `relayTo` from the gateway's mesh IPv6 address.
         `"private"` relays to the networks in `privatePeers` from the workload's
         `privateAddresses`. `"local"` relays between the gateway's own
-        clients, from an IPv6 address that only the gateway reaches. With
-        `idr.mesh.enable = false`, use `"local"` or `"private"`.
+        clients, from an IPv6 address that only the gateway reaches. Outside
+        the mesh, use `"local"` or `"private"`.
       '';
     };
 
@@ -608,7 +608,7 @@ in {
     assertions = [
       {
         assertion = inMesh || !lib.elem config.idr.network.namespace ["root" "physical"];
-        message = "A coturn gateway with idr.mesh.enable = false needs a private network namespace: set idr.network.join.";
+        message = "A coturn gateway outside the mesh needs a private network namespace: set idr.network.join.";
       }
       {
         assertion = inMesh || !lib.elem cfg.relay ["internet" "mesh"];
@@ -690,7 +690,7 @@ in {
         message = "Each family of idr.coturn.privatePeers needs an address of its family in privateAddresses.";
       }
       {
-        assertion = lib.all (id: mesh.peers.${id}.psk != null && mesh.peers.${id}.etcd == null) cfg.relayTo;
+        assertion = inMesh -> lib.all (id: mesh.peers.${id}.psk != null && mesh.peers.${id}.etcd == null) cfg.relayTo;
         message = "Each service of idr.coturn.relayTo must be a peer in idr.mesh.peers of the gateway's own cluster.";
       }
       {
@@ -759,7 +759,7 @@ in {
           "2001:db8::-2001:db8:ffff:ffff:ffff:ffff:ffff:ffff"
         ];
       })
-      (lib.mkIf (cfg.relay == "mesh") {
+      (lib.mkIf (inMesh && cfg.relay == "mesh") {
         allocation-default-address-family = lib.mkDefault "ipv6";
         # Only the services of relayTo, whose ranges coturn allows although
         # they are unique-local.

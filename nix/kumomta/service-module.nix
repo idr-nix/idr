@@ -1,4 +1,4 @@
-# KumoMTA as a mesh workload, deployed as upstream's reference
+# KumoMTA deployed as upstream's reference
 # configuration: its policy helpers read the data of idr.kumomta, in their own
 # formats, and policy/init.lua adds what the mesh gives, its clients by their
 # addresses and delivery to them.
@@ -15,10 +15,18 @@ top: {
   # machine's system.
   inherit (systemdPackage.stdenv.hostPlatform) system;
   pkgs = top.inputs.nixpkgs.legacyPackages.${system};
-  meshId = config.idr.mesh.id;
-  capture = cfg.capture;
+  mesh = config.idr.mesh;
+  meshId = mesh.id;
+  capture =
+    if mesh.enable
+    then cfg.capture
+    else null;
+  clients =
+    if mesh.enable
+    then cfg.clients
+    else {};
   local = capture != null && capture.mode == "local";
-  prefix = config.idr.mesh.ipv6Prefix;
+  prefix = mesh.ipv6Prefix;
 
   # idr's systemd module names the unit; without it, the directory of the
   # configuration data has its name.
@@ -51,7 +59,7 @@ top: {
 
   # A client's addresses on the mesh: its instances are in the /96 of its ID.
   network = client: "${prefix}:${lib.concatMapStringsSep ":" (offset: builtins.substring offset 4 client.meshId) [0 4 8]}::";
-  receiving = lib.filterAttrs (_: client: client.receive.domains != []) cfg.clients;
+  receiving = lib.filterAttrs (_: client: client.receive.domains != []) clients;
   received = lib.concatLists (lib.mapAttrsToList (name: client: map (domain: {inherit name client domain;}) client.receive.domains) receiving);
 
   isObject = value: lib.isAttrs value && !(value ? outPath) && !(isSecret value);
@@ -91,11 +99,11 @@ top: {
   listener =
     cfg.listener
     // {
-      relay_hosts = (cfg.listener.relay_hosts or ["127.0.0.1" "::1"]) ++ map (client: "${network client}/96") (lib.attrValues cfg.clients);
+      relay_hosts = (cfg.listener.relay_hosts or ["127.0.0.1" "::1"]) ++ map (client: "${network client}/96") (lib.attrValues clients);
     }
-    // lib.optionalAttrs (cfg.clients != {}) {
+    // lib.optionalAttrs (clients != {}) {
       # A client's connections carry its name.
-      peer = lib.recursiveUpdate (cfg.listener.peer or {}) (lib.mapAttrs' (name: client: lib.nameValuePair "${network client}/96" {meta.x_idr_client = name;}) cfg.clients);
+      peer = lib.recursiveUpdate (cfg.listener.peer or {}) (lib.mapAttrs' (name: client: lib.nameValuePair "${network client}/96" {meta.x_idr_client = name;}) clients);
     };
   # Listener parameters that kumod reads before it asks for the dynamic ones,
   # anywhere in the parameters, as in peer blocks.
@@ -125,7 +133,7 @@ top: {
           inherit (client) meshId;
           senders = map lib.toLower client.senders;
         })
-        cfg.clients;
+        clients;
       twilio = mapSettingsSecrets secretPath accounts;
       received = lib.listToAttrs (map (entry:
         lib.nameValuePair (lib.toLower entry.domain) {
@@ -136,7 +144,12 @@ top: {
           inherit (entry.client.receive) port;
         })
       received);
-      gatewayNetwork = network {inherit meshId;};
+      # A leftover capture queue needs an unreachable destination even
+      # after leaving the mesh. An unscoped link-local address cannot route.
+      gatewayNetwork =
+        if mesh.enable
+        then network {inherit meshId;}
+        else "fe80::";
       inherit monitor;
     }
     // startup secretPath
@@ -201,7 +214,7 @@ top: {
   validationConfig = pkgs.writeText "kumomta-validation.json" (builtins.toJSON (settings (_: "/run/kumomta-validation/secret") (name: "${validationFiles.${name}}") (map toString (lib.attrValues validationFiles))));
   # The epoch changes with the pinned configuration, which names the data in
   # the store, and with the clients' ready instances.
-  monitor = [pinned "/run/idr-mesh/peers/*.json"];
+  monitor = [pinned] ++ lib.optional mesh.enable "/run/idr-mesh/peers/*.json";
   deployedConfig = pkgs.writeText "kumomta.json" (builtins.toJSON (settings (secret: toString secret.path) (name: "${deployed.${name}}") monitor));
   luaPath = "${./policy}/?.lua;${cfg.package}/share/kumomta/?.lua;;";
   validated =
@@ -269,7 +282,7 @@ in {
   # The client's options too, for the option reference.
   imports = [
     top.self.modules.service.preset
-    top.self.modules.service.mesh
+    (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
     clientOptions
     (top.idr-lib.blockSecretRotation "KumoMTA on ${unit} needs a matching Twilio SID and secret. Issue them together with generate.public."
@@ -541,16 +554,24 @@ in {
 
   config = {
     assertions = let
-      ids = map (client: client.meshId) (lib.attrValues cfg.clients) ++ lib.optional (capture != null) capture.meshId;
+      ids = map (client: client.meshId) (lib.attrValues clients) ++ lib.optional (capture != null) capture.meshId;
       domains = map (entry: lib.toLower entry.domain) received;
       owned = lib.filter (path: lib.hasAttrByPath path cfg) [["listener" "listen"] ["spool" "name"] ["spool" "path"] ["logs" "log_dir"]];
     in [
+      {
+        assertion = !lib.elem config.idr.network.namespace ["root" "physical"];
+        message = "KumoMTA service ${unit} needs a private network namespace. Set idr.mesh.id or use idr.network.join outside the mesh.";
+      }
+      {
+        assertion = mesh.enable || (cfg.clients == {} && cfg.capture == null && !twilio);
+        message = "KumoMTA service ${unit} needs the mesh for clients, capture and Twilio delivery. Outside the mesh use the SMTP listener and native routing settings.";
+      }
       {
         assertion = lib.all (name: builtins.match "[a-z0-9][a-z0-9-]*" name != null) (lib.attrNames cfg.clients);
         message = "idr.kumomta.clients of service ${unit} are named with lowercase letters, digits and dashes.";
       }
       {
-        assertion = lib.allUnique ids && !(lib.elem meshId ids);
+        assertion = !mesh.enable || (lib.allUnique ids && !(lib.elem meshId ids));
         message = "idr.kumomta.clients and capture of service ${unit} have one mesh ID each, other than the gateway's.";
       }
       {
@@ -609,7 +630,7 @@ in {
         received);
     };
 
-    idr.mesh = {
+    idr.mesh = lib.mkIf mesh.enable {
       instanceName = lib.mkDefault {generate = true;};
       peers = lib.mkMerge (lib.optional (capture != null) {
           ${capture.meshId}.psk = capture.psk;
@@ -631,20 +652,23 @@ in {
       };
       units = lib.optional cfg.tsa.enable "tsa";
     };
-    idr.network = lib.mkIf (!local) {
-      # Deliveries to MX hosts, and MTA-STS policies over HTTPS.
-      dns.upstream = lib.mkDefault "physical";
-      links.physical.routes = top.idr-lib.uplinkRoutes {
-        smtp = {
-          proto = "tcp";
-          port = 25;
-        };
-        mta-sts = {
-          proto = "tcp";
-          port = 443;
+    idr.network = {
+      units = lib.optional (!mesh.enable && cfg.tsa.enable) "tsa";
+      onResolversChange = lib.mkIf (!local) "restart";
+      # Outside the mesh a shared namespace also shares uplink grants.
+      dns.upstream = lib.mkIf (mesh.enable && !local) (lib.mkDefault "physical");
+      links = lib.mkIf (mesh.enable && !local) {
+        physical.routes = top.idr-lib.uplinkRoutes {
+          smtp = {
+            proto = "tcp";
+            port = 25;
+          };
+          mta-sts = {
+            proto = "tcp";
+            port = 443;
+          };
         };
       };
-      onResolversChange = "restart";
     };
 
     idr.stateDirectories = {
@@ -717,6 +741,7 @@ in {
 
     systemd.service = {
       description = "KumoMTA mail gateway ${unit}";
+      wants = lib.optional (!mesh.enable && cfg.tsa.enable) "${unit}-tsa.service";
       environment = {
         IDR_KUMOMTA_CONFIG = pinned;
         LUA_PATH = luaPath;
@@ -770,6 +795,7 @@ in {
       lib.optionalAttrs cfg.tsa.enable {
         tsa = {
           description = "KumoMTA traffic shaping automation of ${unit}";
+          unitConfig.StopWhenUnneeded = lib.mkIf (!mesh.enable) true;
           environment = {
             IDR_KUMOMTA_CONFIG = config.configData."idr.json".path;
             LUA_PATH = luaPath;

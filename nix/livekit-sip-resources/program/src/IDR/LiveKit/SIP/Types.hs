@@ -68,6 +68,16 @@ instance ToJSON Registry where
            | k <- [Inbound, Outbound, Dispatch]
            ]
 
+data Mesh = Mesh
+  { proposal :: FilePath,
+    lease :: FilePath,
+    check :: [String]
+  }
+
+instance FromJSON Mesh where
+  parseJSON = withObject "SIP mesh coordination" $ \o ->
+    Mesh <$> o .: "proposal" <*> o .: "lease" <*> o .: "check"
+
 data Settings = Settings
   { url :: Text,
     controller :: String,
@@ -75,9 +85,7 @@ data Settings = Settings
     interval :: Int,
     desired :: FilePath,
     registry :: FilePath,
-    proposal :: FilePath,
-    lease :: FilePath,
-    check :: [String],
+    mesh :: Maybe Mesh,
     metrics :: Maybe FilePath
   }
 
@@ -91,9 +99,7 @@ instance FromJSON Settings where
       <*> o .: "interval"
       <*> o .: "desired"
       <*> o .: "registry"
-      <*> o .: "proposal"
-      <*> o .: "lease"
-      <*> o .: "check"
+      <*> o .: "mesh"
       <*> o .: "metrics"
 
 field :: (FromJSON a) => Object -> Key -> IO a

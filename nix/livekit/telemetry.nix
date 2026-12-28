@@ -1,4 +1,7 @@
-top: {
+{
+  top,
+  host,
+}: {
   config,
   lib,
   name,
@@ -14,7 +17,6 @@ top: {
     then lib.defaultTo 0 (metrics.port or null)
     else legacy;
   valid = lib.types.ints.between 0 65535;
-  host = config.idr.mesh.healthChecks.livekit.http.host;
   address =
     if host == "localhost"
     then "127.0.0.1"
@@ -22,7 +24,11 @@ top: {
   # Across namespaces the collector sends a GET without credentials.
   scrape = valid.check port && port > 0 && address != null && lib.elem (metrics.username or null) [null ""] && lib.elem (metrics.password or null) [null ""];
   unit = config.systemd.unitName or name;
-  cluster = config.idr.mesh.id;
+  withMesh = config.idr.mesh.enable;
+  cluster =
+    if withMesh
+    then config.idr.mesh.id
+    else unit;
   own = "source=${builtins.toJSON unit}";
   api = ''${own},endpoint="livekit"'';
   mesh = ''source="idr-mesh",workload=${builtins.toJSON unit}'';
@@ -124,11 +130,11 @@ in {
     alerts."idr-livekit-capacity-${cluster}".rules = lib.mkIf (scrape && cfg.replicas.enable) (defaults capacity);
     alerts.idr-livekit-rotation.rules = lib.mkIf (cfg.clients != {}) (defaults rotation);
     dashboards.livekit = lib.mkIf scrape {
-      file = builtins.toFile "livekit-dashboard.json" (builtins.toJSON (import ./dashboard.nix {inherit lib;}));
+      file = builtins.toFile "livekit-dashboard.json" (builtins.toJSON (import ./dashboard.nix {inherit lib withMesh;}));
       sourceVariable = "source";
       folder = lib.mkDefault "LiveKit";
       inputs.metrics.signal = "metrics";
-      inputs.mesh = {
+      inputs.mesh = lib.mkIf withMesh {
         source = "idr-mesh";
         signal = "metrics";
         optional = true;

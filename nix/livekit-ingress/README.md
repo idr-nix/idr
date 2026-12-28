@@ -66,6 +66,25 @@ including `cpu_cost`, in `idr.livekit-ingress.settings`. Supply a
 secret, password or private key file. Set `rtmp_port` or `whip_port` to
 `-1` to disable that listener. Zero selects its upstream default.
 
+For one worker outside the mesh, join the [private namespace](../network/README.md)
+of LiveKit and Redis. Supply the API key that LiveKit accepts and leave
+`replicas.enable` off. WHIP advertises the namespace's IPv6 address by
+default.
+
+```nix
+# In the role with LiveKit and Redis in the media namespace
+system.services.ingest = {
+  imports = [top.inputs.idr.modules.service.livekit-ingress];
+  idr.network.join = "media";
+  idr.livekit-ingress.settings = {
+    api_key = "ingest";
+    api_secret = {sopsFile = ./media.enc.json; key = "ingest";};
+    ws_url = "ws://127.0.0.1:7880";
+    redis.address = "127.0.0.1:6379";
+  };
+};
+```
+
 ### Publishing through Envoy
 
 Set the public URL prefixes on the **LiveKit server** before creating
@@ -205,7 +224,7 @@ With WHIP passthrough, the publisher sends media directly to the
 Encoders that use the ICE servers in the `Link` headers can use that
 server's TURN configuration.
 
-With transcoding, media goes to the selected Ingress worker. IDR advertises
+With transcoding, media goes to the selected Ingress worker. On the mesh IDR advertises
 the worker's mesh address and UDP port 7885 by default. Allow that port to
 mesh publishers or to a [coturn mesh relay](../coturn/README.md#configure-a-gateway)
 with the Ingress service in `relayTo`. Configure TURN on the encoder for

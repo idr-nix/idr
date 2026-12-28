@@ -4,6 +4,7 @@ _: {
   name,
   ...
 }: let
+  meshEnabled = config.idr.mesh.enable;
   port = config.idr.livekit-egress.settings.prometheus_port or 0;
   scrape = (lib.types.ints.between 1 65535).check port;
   unit = config.systemd.unitName or name;
@@ -100,11 +101,11 @@ in {
     };
     alerts.idr-livekit-egress.rules = lib.mapAttrsRecursive (_: lib.mkDefault) alerts;
     dashboards.livekit-egress = {
-      file = builtins.toFile "livekit-egress-dashboard.json" (builtins.toJSON (import ./dashboard.nix {inherit lib;}));
+      file = builtins.toFile "livekit-egress-dashboard.json" (builtins.toJSON (import ./dashboard.nix {inherit lib meshEnabled;}));
       sourceVariable = "source";
       folder = lib.mkDefault "LiveKit";
       inputs.metrics.signal = "metrics";
-      inputs.mesh = {
+      inputs.mesh = lib.mkIf meshEnabled {
         source = "idr-mesh";
         signal = "metrics";
         optional = true;

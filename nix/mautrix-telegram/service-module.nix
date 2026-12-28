@@ -10,6 +10,7 @@ top: {
   inherit (systemdPackage.stdenv.hostPlatform) system;
   pkgs = top.inputs.nixpkgs.legacyPackages.${system};
   cfg = config.idr.mautrix-telegram;
+  mesh = config.idr.mesh;
   unit = config.systemd.unitName;
   instance = "mautrix-telegram-${unit}";
   file = "/run/${instance}/config.yaml";
@@ -37,16 +38,20 @@ top: {
   defaults = raw: let
     supplied = top.idr-lib.mapSettingsSecrets lib.id raw;
     port = supplied.appservice.port or 29317;
+    callback =
+      if mesh.enable
+      then "${mesh.id}.mesh"
+      else top.idr-lib.normalizeHost host;
   in
     lib.recursiveUpdate {
       appservice =
         {
           id = "telegram";
           hostname = "[::]";
-          port = 29317;
+          inherit port;
         }
-        // lib.optionalAttrs config.idr.mesh.enable {
-          address = "http://${config.idr.mesh.id}.mesh:${toString port}";
+        // lib.optionalAttrs (mesh.enable || isHttp supplied) {
+          address = "http://${callback}:${toString port}";
         };
       database = lib.optionalAttrs (!(lib.hasPrefix "postgres" (supplied.database.type or ""))) {
         # After a takeover, the homeserver does not send again what the
@@ -109,7 +114,8 @@ top: {
     })));
 
   # With a websocket the bridge runs no HTTP server.
-  http = !(lib.hasPrefix "/" appservice.hostname) && !(homeserver.websocket or false);
+  isHttp = value: !(lib.hasPrefix "/" (value.appservice.hostname or "")) && !(value.homeserver.websocket or false);
+  http = isHttp settings;
   bare = lib.removeSuffix "]" (lib.removePrefix "[" appservice.hostname);
   host = lib.defaultTo bare (top.idr-lib.listenerAddress (
     if bare == ""
@@ -146,7 +152,8 @@ in {
     (top.idr-lib.blockSecretRotation "The Telegram bridge on ${unit} needs encryption.pickle_key to read existing encrypted state." [
       (encryption.pickle_key or null)
     ])
-    top.self.modules.service.mesh
+    top.self.modules.service.preset
+    (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
     (lib.modules.importApply ./telemetry.nix top)
   ];
@@ -167,7 +174,8 @@ in {
         `network`. Use runtime secrets in place of values. The bridge listens
         on `[::]:29317` and keeps an SQLite database by default. The
         provisioning API is off until you set its `shared_secret`.
-        On the mesh, `appservice.address` defaults to the service's mesh name.
+        For HTTP, `appservice.address` defaults to the service's mesh name
+        or the local listener outside the mesh.
       '';
     };
     databasePassword = mkOption {
@@ -211,6 +219,10 @@ in {
   config = lib.mkMerge [
     {
       assertions = [
+        {
+          assertion = !http || lib.elem bare ["::1" "127.0.0.1"] || !lib.elem config.idr.network.namespace ["root" "physical"];
+          message = "The Telegram bridge ${unit} needs a private namespace for a non-loopback listener. Set idr.mesh.id or idr.network.join.";
+        }
         {
           assertion = (homeserver.address or "") != "" && lib.isString domain && !(lib.elem domain ["" "example.com"]);
           message = "Set homeserver.address and homeserver.domain in idr.mautrix-telegram.settings on ${unit}. The bridge refuses the domain example.com.";
@@ -256,9 +268,9 @@ in {
         {
           assertion =
             if shared
-            then config.idr.mesh.enable && config.idr.mesh.singleton.enable
-            else !config.idr.mesh.singleton.enable || postgresql;
-          message = "A mesh singleton of the Telegram bridge ${unit} needs idr.mautrix-telegram.ha for its SQLite database, or PostgreSQL.";
+            then mesh.enable && mesh.singleton.enable
+            else !mesh.singleton.enable || (mesh.enable && postgresql);
+          message = "Takeover of the Telegram bridge ${unit} needs the mesh and either idr.mautrix-telegram.ha for its SQLite database or PostgreSQL.";
         }
       ];
 
@@ -275,7 +287,7 @@ in {
 
       # The bridge is ready once the homeserver has reached it, so peers must
       # reach it before.
-      idr.mesh.healthChecks = lib.mkIf http {
+      idr.mesh.healthChecks = lib.mkIf (mesh.enable && http) {
         live.http = lib.mapAttrs (_: lib.mkDefault) (probe live);
         ready = {
           http = lib.mapAttrs (_: lib.mkDefault) (probe "/_matrix/mau/ready");

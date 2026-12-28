@@ -1,4 +1,7 @@
-{lib}: let
+{
+  lib,
+  meshEnabled,
+}: let
   worker = ''source="$source",endpoint="livekit-egress"'';
   mesh = ''source="idr-mesh",workload="$source"'';
   chart = input: title: unit: legendFormat: expr: {
@@ -29,6 +32,8 @@
     (egress "Free space on worker filesystems" "bytes" "{{machine}} {{mountpoint}}" ''node_filesystem_avail_bytes{source="host",endpoint="node",fstype!~"tmpfs|ramfs"} and on (machine) up{${worker}}'')
     (egress "Draining" "short" "{{machine}}" "livekit_egress_is_disabled{${worker}}")
     (egress "Stopping" "short" "{{machine}}" "livekit_egress_is_terminating{${worker}}")
+  ];
+  meshPanels = [
     (chart "mesh" "Redis connectivity" "short" "{{machine}}" ''idr_mesh_readiness_check_pass{${mesh},check="livekit-egress-redis"}'')
     (chart "mesh" "Ready in the mesh" "short" "{{machine}}" "idr_mesh_workload_ready{${mesh}}")
     (chart "mesh" "Rolling restart" "short" "{{machine}} {{phase}}" "idr_mesh_roll_phase{${mesh}}")
@@ -69,5 +74,5 @@ in {
         }
       ];
     })
-    panels;
+    (panels ++ lib.optionals meshEnabled meshPanels);
 }

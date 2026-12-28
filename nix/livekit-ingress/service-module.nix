@@ -9,6 +9,7 @@ top: {
   inherit (systemdPackage.stdenv.hostPlatform) system;
   pkgs = top.inputs.nixpkgs.legacyPackages.${system};
   cfg = config.idr.livekit-ingress;
+  mesh = config.idr.mesh;
   inherit (cfg) settings replicas;
   unit = config.systemd.unitName or name;
   # Each handler creates a Unix socket below TMPDIR and its resource ID.
@@ -30,7 +31,7 @@ top: {
     json
     ;
 
-  meshAddress = rtc: (rtc.node_ip or "") == "" && !(rtc.use_external_ip or false);
+  ice = import ../livekit/rtc.nix {inherit config lib pkgs;};
   defaults = raw: let
     supplied = top.idr-lib.mapSettingsSecrets lib.id raw;
     rtc = supplied.rtc_config or {};
@@ -43,8 +44,7 @@ top: {
         block_internal_srt_pull = true;
         rtc_config =
           lib.optionalAttrs ((rtc.port_range_start or 0) == 0) {udp_port = 7885;}
-          # Avoid announcing the DNS interface as another mesh ICE candidate.
-          // lib.optionalAttrs (meshAddress rtc && !(rtc ? interfaces) && !(rtc ? ips)) {interfaces.includes = ["idr-mesh"];};
+          // ice.defaults rtc;
       }
       // lib.optionalAttrs config.idr.telemetry.collecting {prometheus_port = 6792;})
     supplied;
@@ -53,10 +53,10 @@ top: {
     name = "livekit-ingress";
   };
   setAddress = pkgs.writers.writeNu "idr-livekit-ingress-address" ''
-    ${builtins.readFile ../mesh/own-address.nu}
+    ${ice.addressScript}
     def main [file: path] {
       let settings = open --raw $file | from json
-      $settings | upsert rtc_config.node_ip (own-address ${lib.getExe' pkgs.iproute2 "ip"}) | to json --raw | save --force $file
+      $settings | upsert rtc_config.node_ip (node-address) | to json --raw | save --force $file
     }
   '';
   verified = pkgs.runCommand "livekit-ingress-verified" {} ''
@@ -71,7 +71,7 @@ top: {
     else port;
   whip = portOr settings.whip_port 8080;
   rtmp = portOr settings.rtmp_port 1935;
-  useMeshAddress = whip > 0 && meshAddress settings.rtc_config;
+  automaticAddress = whip > 0 && ice.automatic settings.rtc_config;
   ports =
     [(portOr settings.http_relay_port 9090)]
     ++ lib.filter (port: port != -1) [whip rtmp]
@@ -92,7 +92,7 @@ in {
   key = toString ./service-module.nix;
   imports = [
     top.self.modules.service.preset
-    top.self.modules.service.mesh
+    (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
     (lib.modules.importApply ./telemetry.nix top)
   ];
@@ -113,8 +113,9 @@ in {
         at startup, or credential paths for fields ending in `_file`.
         Defaults are 1935 for RTMP, 8080 for WHIP, 7885 for its UDP mux,
         8081 for health, 9090 for the internal relay and, with monitoring,
-        6792 for Prometheus. WHIP advertises this instance's mesh address
-        by default. SRT pulls block internal addresses by default.
+        6792 for Prometheus. WHIP advertises the mesh address or, outside
+        the mesh, the namespace's IPv6 address by default. SRT pulls
+        block internal addresses by default.
       '';
     };
     replicas = {
@@ -130,8 +131,12 @@ in {
   config = {
     assertions = [
       {
-        assertion = !replicas.enable || (replicas.psk != null && !config.idr.mesh.singleton.enable);
-        message = "idr.livekit-ingress.replicas on ${unit} needs a psk and cannot use a mesh singleton.";
+        assertion = !lib.elem config.idr.network.namespace ["root" "physical"];
+        message = "LiveKit Ingress on ${unit} needs a private namespace. Set idr.mesh.id or use idr.network.join outside the mesh.";
+      }
+      {
+        assertion = !replicas.enable || (mesh.enable && replicas.psk != null && !mesh.singleton.enable);
+        message = "idr.livekit-ingress.replicas on ${unit} needs the mesh and a psk and cannot use a mesh singleton.";
       }
       {
         assertion =
@@ -156,7 +161,7 @@ in {
 
     idr.secrets-used = rendered.secrets ++ lib.optional (replicas.psk != null) replicas.psk;
     idr.secrets-restarts = rendered.restartTargets;
-    idr.network.restartOnAddressChange = lib.mkDefault useMeshAddress;
+    idr.network.restartOnAddressChange = lib.mkDefault (mesh.enable && automaticAddress);
     process.argv = [(lib.getExe cfg.package) "--config" file];
     systemd.service = {
       description = "LiveKit Ingress worker ${unit}";
@@ -171,7 +176,7 @@ in {
         RuntimeDirectoryMode = "0700";
         UMask = "0077";
         LoadCredential = rendered.credentials;
-        ExecStartPre = [(rendered.render file)] ++ lib.optional useMeshAddress "${setAddress} ${file}";
+        ExecStartPre = [(rendered.render file)] ++ lib.optional automaticAddress "${setAddress} ${file}";
         # The server drains its sessions. SIGTERM to a handler interrupts it.
         KillMode = "mixed";
         TimeoutStopSec = lib.mkDefault "infinity";
@@ -180,7 +185,7 @@ in {
         RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_NETLINK" "AF_UNIX"];
       };
     };
-    idr.mesh = {
+    idr.mesh = lib.mkIf mesh.enable {
       startupCheck = lib.mkIf (health > 0) (lib.mkDefault [
         (lib.getExe pkgs.curl)
         "--silent"
@@ -218,7 +223,7 @@ in {
         wait = lib.mkDefault 10;
       };
       peers = lib.mkIf replicas.enable {
-        ${config.idr.mesh.id}.psk = replicas.psk;
+        ${mesh.id}.psk = replicas.psk;
       };
     };
   };

@@ -7,13 +7,13 @@ top: {
   inherit (lib) mkOption types;
   cfg = config.idr.mailpit;
   pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
-  unit = config.systemd.unitName or config.idr.mesh.id;
+  unit = config.systemd.unitName;
   instance = "mailpit-" + builtins.substring 0 16 (builtins.hashString "sha256" unit);
   inherit (cfg.retention) maxAge maxMessages;
 in {
   _class = "service";
   key = toString ./mailpit.nix;
-  imports = [(lib.modules.importApply ./oidc.nix top) top.self.modules.service.preset top.self.modules.service.mesh top.self.modules.service.envoy-gateways];
+  imports = [(lib.modules.importApply ./oidc.nix top) top.self.modules.service.preset top.self.modules.service.envoy-gateways];
 
   options.idr.mailpit = {
     smtpPort = mkOption {
@@ -43,6 +43,14 @@ in {
   config = {
     assertions = [
       {
+        assertion = !lib.elem config.idr.network.namespace ["root" "physical"];
+        message = "Mailpit service ${unit} needs a private network namespace. Set idr.mesh.id or use idr.network.join outside the mesh.";
+      }
+      {
+        assertion = config.idr.mesh.enable || cfg.oidc == null;
+        message = "Mailpit service ${unit} needs the mesh to publish the inbox through an OIDC ingress.";
+      }
+      {
         assertion = cfg.httpPort != cfg.smtpPort;
         message = "Mailpit needs distinct SMTP and HTTP ports.";
       }
@@ -65,7 +73,7 @@ in {
       }
     ];
     idr.stateDirectories.default = "/var/lib/private/${instance}";
-    idr.mesh.healthChecks.ready.http = {
+    idr.mesh.healthChecks.ready.http = lib.mkIf config.idr.mesh.enable {
       port = cfg.httpPort;
       path = "/readyz";
     };

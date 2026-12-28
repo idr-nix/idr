@@ -1,9 +1,10 @@
 ## Mail gateways
 
-A mail gateway runs [KumoMTA](https://kumomta.com) as a workload on the
-[IDR service mesh](../mesh/README.md). Applications on the mesh submit their
-mail to it over SMTP, without credentials or TLS: the mesh encrypts the
-connection, and the gateway knows each application by its mesh address. The
+A mail gateway runs [KumoMTA](https://kumomta.com) on the
+[IDR service mesh](../mesh/README.md) or in a private network namespace.
+Applications on the mesh submit mail over SMTP without credentials or TLS.
+The mesh encrypts the connection, and the gateway knows each application by
+its mesh address. The
 gateway signs their mail with DKIM and delivers it to the recipients' MX hosts
 or through a provider. It also takes the mail of the applications' own
 domains, from the internet and from other applications, and delivers it to
@@ -613,6 +614,44 @@ Applications retry, and reach another instance in time. Once
 on the machine and remove these lines. Mail that a remote site keeps deferring
 stays queued until its `max_age`, a week by default;
 `idr-kumomta mail bounce --everything --reason retired` gives it up sooner.
+
+### Outside the mesh
+
+Run either service independently in a [private namespace](../network/README.md).
+For direct internet delivery, give the gateway DNS and routes for SMTP and
+MTA-STS. Omit them for an isolated gateway.
+
+```nix
+top: {...}: {
+  idr.network.namespaces = {mail = {}; inbox = {};};
+  system.services.mail = {
+    imports = [top.inputs.idr.modules.service.kumomta];
+    idr.dataDirs.default = {path = "/persist/mail"; requiredMount = "/persist";};
+    idr.network = {
+      join = "mail";
+      dns.upstream = "physical";
+      links.physical.routes = top.idr-lib.uplinkRoutes {
+        smtp = {proto = "tcp"; port = 25;};
+        mta-sts = {proto = "tcp"; port = 443;};
+      };
+    };
+    idr.kumomta.hostname = "mx1.example.com";
+  };
+  system.services.inbox = {
+    imports = [top.inputs.idr.modules.service.mailpit];
+    idr.dataDirs.default = {path = "/persist/inbox"; requiredMount = "/persist";};
+    idr.network.join = "inbox";
+  };
+}
+```
+
+With `idr.kumomta.tsa.enable`, map `idr.dataDirs.tsa` to a separate
+directory on the same persistent mount. Only trusted programs should
+share these namespaces. In `mail`, loopback permits SMTP relay on port 25
+and administration on port 8000. In `inbox`,
+submit directly to Mailpit on port 1025 and browse the inbox on port 8025.
+The gateway's named clients, DKIM signing for them, Twilio delivery,
+`capture` and the inbox's OIDC ingress use the mesh.
 
 ### DNS records
 

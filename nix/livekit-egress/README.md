@@ -85,6 +85,30 @@ hosts or a restricted [forward proxy](../envoy/README.md#forward-proxy-for-runti
 for proxy-aware clients. Grant access only to the destinations that
 applications and their recording requests need.
 
+For a single worker outside the mesh, omit `idr.mesh.id` and the client
+imports. Here LiveKit and Redis already run in the same private
+[network namespace](../network/README.md) as the recorder. With monitoring
+enabled, give the recorder a different metrics port from LiveKit.
+
+```nix
+# In the role
+idr.network.namespaces.studio = {};
+system.services.recorder = {config, lib, ...}: {
+  imports = [top.inputs.idr.modules.service.livekit-egress];
+  idr.network.join = "studio";
+  idr.livekit-egress.settings = {
+    api_key = "recorder";
+    api_secret = {sopsFile = ./studio.enc.json; key = "recorder";};
+    ws_url = "ws://127.0.0.1:7880";
+    prometheus_port = lib.mkIf config.idr.telemetry.collecting 6791;
+    redis = {
+      address = "127.0.0.1:6379";
+      password = {sopsFile = ./studio.enc.json; key = "redis";};
+    };
+  };
+};
+```
+
 ### Storage
 
 Egress uploads a file when the recording finishes. Segmented outputs

@@ -20,21 +20,21 @@ import Data.ByteString.Lazy qualified as BL
 import Data.Map.Strict qualified as Map
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import GHC.Clock (getMonotonicTime)
-import IDR.Common.File (handOff, private, readOptionalFile)
-import IDR.Common.MeshValue (Proposal (..), Revision, Stored (..), thisVersion)
+import IDR.Common.File (Durability (Durable), handOff, private, privateFile, readOptionalFile, write)
+import IDR.Common.MeshValue (Proposal (..), Revision, Stored (..), nextRevision, thisVersion, toRevision)
 import IDR.Common.Process (tryChild)
 import IDR.LiveKit.SIP.Types
 import System.Exit (ExitCode (ExitSuccess))
 import System.FilePath (takeDirectory, (</>))
 
-data Writer = Writer Settings FilePath BS.ByteString
+data Writer = Local FilePath | Leased Settings Mesh FilePath BS.ByteString
 
 data Snapshot = Snapshot {revision :: Maybe Revision, state :: Registry}
 
-leaseHeld :: Settings -> IO Bool
-leaseHeld settings = do
+leaseHeld :: Mesh -> IO Bool
+leaseHeld mesh = do
   now <- getPOSIXTime
-  raw <- readOptionalFile settings.lease
+  raw <- readOptionalFile mesh.lease
   let leased = withObject "lease" $ \o -> do
         thisVersion o
         held <- o .: "held"
@@ -42,29 +42,36 @@ leaseHeld settings = do
         pure (held && fromIntegral (end :: Integer) > now)
   pure ((raw >>= decodeStrict' >>= parseMaybe leased) == Just True)
 
+begin :: Settings -> IO (Maybe Writer)
+begin settings = case settings.mesh of
+  Nothing -> pure (Just (Local settings.registry))
+  Just mesh -> beginLeased settings mesh
+
 -- Run the declaration checker once per reconciliation. Before each write,
 -- require that very same declaration and a current mesh observation.
-begin :: Settings -> IO (Maybe Writer)
-begin settings = do
-  held <- leaseHeld settings
+beginLeased :: Settings -> Mesh -> IO (Maybe Writer)
+beginLeased settings mesh = do
+  held <- leaseHeld mesh
   if not held
     then pure Nothing
-    else case settings.check of
+    else case mesh.check of
       exe : args@["check", _, declaration, _] -> do
         before <- readOptionalFile declaration
         (code, _, _) <- tryChild exe args ""
         pure $ case before of
-          Just bytes | code == ExitSuccess -> Just (Writer settings declaration bytes)
+          Just bytes | code == ExitSuccess -> Just (Leased settings mesh declaration bytes)
           _ -> Nothing
       _ -> fail "Invalid mesh declaration check"
 
 owns :: Writer -> Snapshot -> IO ()
-owns (Writer settings declaration checked) snapshot = do
+-- The standalone unit is the sole writer of its private state directory.
+owns (Local _) _ = pure ()
+owns (Leased settings mesh declaration checked) snapshot = do
   let fresh = takeDirectory (takeDirectory declaration) </> ".fresh.json"
   current <- readOptionalFile declaration
   ledger <- readRegistry settings
   certainty <- readOptionalFile fresh
-  held <- leaseHeld settings
+  held <- leaseHeld mesh
   unless
     ( current == Just checked
         && snapshot.revision == ledger.revision
@@ -86,7 +93,12 @@ readRegistry settings =
 -- The proposal must win its compare-and-swap before the next API operation.
 -- A unique pending token distinguishes competing creates of the same name.
 publish :: Writer -> Snapshot -> Registry -> IO Snapshot
-publish writer@(Writer settings _ _) previous next = do
+publish (Local path) previous next = do
+  rev <- maybe (toRevision 1) nextRevision previous.revision
+  file <- privateFile path
+  write Durable (Just 0o600) file (BL.toStrict (encode (Stored rev (toJSON next))))
+  pure (Snapshot (Just rev) next)
+publish writer@(Leased settings mesh _ _) previous next = do
   stage <- private "/var/lib/idr-mesh/drafts"
   -- A create in flight can outlive the lease. Its response is still the
   -- only evidence of ownership. Complete just that pending revision by
@@ -94,7 +106,7 @@ publish writer@(Writer settings _ _) previous next = do
   case previous.state.pending of
     Nothing -> owns writer previous
     Just _ -> unless (next.pending == Nothing) (fail "Unresolved SIP resource creation")
-  handOff stage 0o644 settings.proposal (BL.toStrict (encode (Proposal previous.revision (toJSON next))))
+  handOff stage 0o644 mesh.proposal (BL.toStrict (encode (Proposal previous.revision (toJSON next))))
   start <- getMonotonicTime
   let wait = do
         found <- readRegistry settings

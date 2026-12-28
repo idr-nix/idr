@@ -1,4 +1,7 @@
-{lib}: let
+{
+  lib,
+  withMesh,
+}: let
   api = ''source="$source",endpoint="livekit"'';
   files = ''source="$source",endpoint="files"'';
   mesh = ''source="idr-mesh",workload="$source"'';
@@ -7,13 +10,15 @@
     inherit input title unit queries;
   };
   server = chart "metrics";
-  panels = [
+  readiness = [
     (chart "mesh" "Ready for new work" "short" [
       (query "{{machine}}" "idr_mesh_workload_ready{${mesh}}")
     ])
     (chart "mesh" "Rolling restart" "short" [
       (query "{{machine}} {{phase}}" "idr_mesh_roll_phase{${mesh}}")
     ])
+  ];
+  panels = [
     (server "Current rooms and participants" "short" [
       (query "{{machine}} rooms" "livekit_room_total{${api}}")
       (query "{{machine}} participants" "livekit_participant_total{${api}}")
@@ -53,6 +58,8 @@
     (server "Resident memory" "bytes" [
       (query "{{machine}}" "process_resident_memory_bytes{${api}}")
     ])
+  ];
+  rotation = [
     (server "Time waiting for key activation" "s" [
       (query "{{machine}} {{client}}" "time() - idr_livekit_rotation_started_timestamp_seconds{${files}} and idr_livekit_rotation_pending{${files}} == 1")
     ])
@@ -108,5 +115,5 @@ in {
         })
       panel.queries;
     })
-    panels;
+    (lib.optionals withMesh readiness ++ panels ++ lib.optionals withMesh rotation);
 }

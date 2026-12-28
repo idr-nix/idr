@@ -2,8 +2,8 @@
 
 Run the Go version of [mautrix-telegram](https://docs.mau.fi/bridges/go/telegram/)
 as a Matrix application service. The homeserver sends room events to the
-bridge, and the bridge uses the homeserver's client API. Both connections
-stay on the mesh. One bridge can serve many Telegram accounts.
+bridge, and the bridge uses the homeserver's client API. One bridge can
+serve many Telegram accounts.
 
 ### Bridge role
 
@@ -129,10 +129,35 @@ requests can fail until both sides have switched. Continuwuity keeps
 pending deliveries under the registration ID. After a pause, a new message
 can trigger delivery of queued events.
 
+### On one machine without the mesh
+
+Omit the mesh IDs, peer grants and Envoy gateway declarations. Put the
+bridge and [homeserver](../continuwuity/README.md#one-homeserver-outside-the-mesh)
+in the same private namespace. Keep the tokens and registration above,
+taking `telegram` from the local machine.
+
+```nix
+# In the role on a machine with /persist, alongside the other bridge settings
+system.services = {
+  telegram = {
+    idr.network.join = "matrix";
+    idr.dataDirs.default = {path = "/persist/telegram"; requiredMount = "/persist";};
+    idr.mautrix-telegram.settings.homeserver.address = "http://[::1]:8008";
+  };
+  telegram-socks = {
+    idr.network.join = "matrix";
+    idr.gost.upstream = "http://egress.internal:3128";
+  };
+};
+```
+
+The default callback is `http://[::1]:29317`. Give the SOCKS adapter
+the URL of an HTTP CONNECT gateway reachable from `matrix`.
+
 ### Connect an account
 
 From the homeserver, check for HTTP 200 on
-`http://<telegramId>.mesh:29317/_matrix/mau/ready`. Open a private
+`/_matrix/mau/ready` at the bridge's callback URL. Open a private
 chat with `@telegrambot:example.org` and send `help`.
 Send `login qr` and scan the code in Telegram under **Settings → Devices →
 Link Desktop Device**. Follow the bot's prompts to finish

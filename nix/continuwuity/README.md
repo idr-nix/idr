@@ -4,7 +4,8 @@ Choose `server_name` before the first start and keep it with the data.
 This [role](../../docs/mk-role.md) gives users addresses such as
 `@alice:example.com` while clients connect to `matrix.example.com`.
 It uses an [Envoy gateway](../envoy/README.md#gateways) with an HTTPS
-listener and certificates for both names.
+listener and certificates for both names. For [automatic takeover](#takeover-and-maintenance),
+add the shared storage settings below and enable this role on every candidate.
 
 ```nix
 # In the Matrix role, matrixId and edgeId are the services' mesh IDs.
@@ -401,3 +402,20 @@ pending deliveries and federation failures. Log alerts flag repeated OIDC
 discovery failures and rejected LiveKit webhooks. Set
 `settings.global.allow_otlp = true` for traces. Keep `/_continuwuity/metrics`
 private if you enable Prometheus scraping.
+
+### One homeserver outside the mesh
+
+Give the homeserver a [private namespace](../network/README.md#place-a-service)
+and a persistent directory. A client or bridge in the same namespace
+can connect to `http://[::1]:8008`.
+
+```nix
+# In the Matrix role on a machine with /persist
+idr.network.namespaces.matrix = {};
+system.services.matrix = {
+  imports = [top.inputs.idr.modules.service.continuwuity];
+  idr.network.join = "matrix";
+  idr.dataDirs.default = {path = "/persist/matrix"; requiredMount = "/persist";};
+  idr.continuwuity.settings.global.server_name = "example.com";
+};
+```
