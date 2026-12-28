@@ -1,5 +1,4 @@
 {pkgs}: let
-  nixos-anywhere = pkgs.callPackage ../../nixos-anywhere-package.nix {};
   test = pkgs.writers.writeNu "installation-store-settings" ''
     for settings in [
       [--ssh-store-setting remote-program "nix-daemon%20--option%20require-sigs%20false"]
@@ -7,7 +6,7 @@
     ] {
       # --help exercises the parser and exits before any target connection.
       let result = (
-        ^${pkgs.lib.getExe nixos-anywhere}
+        ^${pkgs.lib.getExe pkgs.nixos-anywhere}
           --target-host root@example.invalid
           ...$settings
           --ssh-port 2223
