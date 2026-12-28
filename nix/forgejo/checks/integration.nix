@@ -143,7 +143,7 @@ top: {lib, ...}: {
             clients.authelia = {
               meshId = autheliaId;
               inherit psk;
-              passwords = [(file "ldap-password")];
+              passwords = [{exec = "printf authelia-ldap-password";}];
             };
             users = lib.genAttrs ["bob" "carol"] (name:
               staff name
