@@ -37,6 +37,7 @@ in {
       ../mariadb/checks/service.nix
       ../mautrix-telegram/checks/bridge.nix
       ../nats/checks/service.nix
+      ../ntfy/checks/service.nix
       ../pdns/checks/service.nix
       ../pdns-recursor/checks/service.nix
       ../rspamd/checks/service.nix

@@ -1,0 +1,37 @@
+cabal-version: 3.0
+name:          idr-ntfy-relay
+version:       0.1.0.0
+build-type:    Simple
+license:       MIT
+synopsis:      Forward ntfy messages to chat services
+
+executable idr-ntfy-relay
+  default-language:   GHC2021
+  default-extensions:
+    DuplicateRecordFields
+    LambdaCase
+    OverloadedRecordDot
+    OverloadedStrings
+
+  ghc-options:        -Wall -Werror=incomplete-patterns -threaded
+  hs-source-dirs:     src
+  main-is:            Main.hs
+  other-modules:
+    Cursor
+    Destinations
+    Metrics
+
+  build-depends:
+    , aeson
+    , async
+    , base
+    , bytestring
+    , containers
+    , filepath
+    , http-client
+    , http-client-tls
+    , http-types
+    , idr-common
+    , postgresql-simple
+    , text
+    , time
