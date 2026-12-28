@@ -181,7 +181,9 @@ top: {lib, ...}: {
         with subtest("a member waits for its etcd store outside the deployment"):
             alpha.start()
             alpha.wait_for_unit("orders-store.service")
-            retry(lambda _: leads(alpha), 180)
+            # Patroni already leads during its first bootstrap, which it does
+            # not resume after losing etcd.
+            alpha.wait_until_succeeds("jq -e .ready /run/idr-mesh-readiness/orders/status.json", timeout=180)
             alpha.succeed("systemctl stop orders-store.service")
             beta.start()
             deployed_while_waiting(beta)
