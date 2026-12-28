@@ -155,6 +155,7 @@ and run `nix run "git+https://github.com/idr-nix/idr" -- idr-mk-project .`
 - [Mail gateways](./nix/kumomta/README.md)
 - [Rspamd](./nix/rspamd/README.md)
 - [ClamAV](./nix/clamav/README.md)
+- [listmonk](./nix/listmonk/README.md)
 - [Ceph](./nix/ceph/README.md)
 - [RustFS](./nix/rustfs/README.md)
 - [nix-grpc-store](./nix/nix-grpc-store/README.md)

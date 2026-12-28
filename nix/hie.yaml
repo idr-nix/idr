@@ -42,3 +42,5 @@ cradle:
       component: "exe:idr-time-sources"
     - path: "pdns/provision"
       component: "exe:idr-pdns-provision"
+    - path: "listmonk/provision"
+      component: "exe:idr-listmonk-provision"

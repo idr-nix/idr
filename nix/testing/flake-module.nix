@@ -24,6 +24,7 @@ in {
       ../etcd/admission/checks/admission.nix
       ../etcd/etcd-proxy/checks/etcd-proxy-service.nix
       ../jellyfin/checks/service.nix
+      ../listmonk/checks/service.nix
       ../livekit/checks/cluster.nix
       ../livekit/checks/rotation.nix
       ../livekit/checks/standalone.nix

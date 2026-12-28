@@ -37,3 +37,4 @@ packages:
   weaviate/provision
   nats/provision
   pdns/provision
+  listmonk/provision
