@@ -841,8 +841,10 @@ top: {lib, ...}: {
               eventually("Beyla's restart counter", lambda: metrics('node_systemd_service_restart_total{source="alloy",endpoint="beyla-systemd",machine="beta",name="alloy-beyla.service"} == 0'))
               eventually("Beyla's healthy scrape", lambda: metrics(f'up{{{selector}}} == 1'))
               beta.succeed("systemctl stop alloy-beyla.service")
-              # The rule deliberately waits five minutes before notifying.
-              eventually("the pending Beyla alert", lambda: metrics(f'ALERTS{{{selector},alertname="IdrAlloyTargetDown",alertstate="pending"}}'), timeout=125)
+              # The rule deliberately waits five minutes before notifying. It is
+              # pending within three: Alloy scrapes and the ruler evaluates once a
+              # minute, and the ruler queries the data of a minute ago.
+              eventually("the pending Beyla alert", lambda: metrics(f'ALERTS{{{selector},alertname="IdrAlloyTargetDown",alertstate="pending"}}'), timeout=200)
         '';
     });
   };
