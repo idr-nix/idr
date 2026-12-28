@@ -94,6 +94,7 @@
   - [Tempo](./nix/tempo/README.md)
   - [Pyroscope](./nix/pyroscope/README.md)
   - [GlitchTip](./nix/glitchtip/README.md)
+  - [Gatus](./nix/gatus/README.md)
   - [Grafana](./nix/grafana/README.md)
   - [Alertmanager](./nix/alertmanager/README.md)
 

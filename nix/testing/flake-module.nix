@@ -23,6 +23,7 @@ in {
       ../envoy/checks/forward-proxy.nix
       ../etcd/admission/checks/admission.nix
       ../etcd/etcd-proxy/checks/etcd-proxy-service.nix
+      ../gatus/checks/service.nix
       ../jellyfin/checks/service.nix
       ../listmonk/checks/service.nix
       ../livekit/checks/cluster.nix
