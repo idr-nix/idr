@@ -1,0 +1,62 @@
+cabal-version:      3.0
+name:               idr-vaultwarden
+version:            0.1.0.0
+build-type:         Custom
+license:            MIT
+synopsis:           Reconcile Vaultwarden organizations and published logins
+extra-source-files: src/IDR/Vaultwarden/*.agda
+
+custom-setup
+  setup-depends:
+    , base
+    , idr-agda-setup
+
+executable idr-vaultwarden
+  default-language:   GHC2021
+  default-extensions:
+    DuplicateRecordFields
+    LambdaCase
+    OverloadedRecordDot
+    OverloadedStrings
+
+  ghc-options:        -Wall -Werror=incomplete-patterns -threaded
+  hs-source-dirs:     src
+  main-is:            Main.hs
+  autogen-modules:
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.IDR.Vaultwarden.Foreign
+    MAlonzo.Code.IDR.Vaultwarden.Kernel
+    MAlonzo.RTE
+
+  other-modules:
+    IDR.Vaultwarden.Api
+    IDR.Vaultwarden.Cli
+    IDR.Vaultwarden.Loop
+    IDR.Vaultwarden.Organization
+    IDR.Vaultwarden.Publication
+    IDR.Vaultwarden.Types
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.Code.IDR.Vaultwarden.Foreign
+    MAlonzo.Code.IDR.Vaultwarden.Kernel
+    MAlonzo.RTE
+
+  build-depends:
+    , aeson
+    , base
+    , bytestring
+    , containers
+    , directory
+    , filepath
+    , http-client
+    , http-client-tls
+    , http-types
+    , idr-common
+    , network
+    , process
+    , text
+    , time
+    , unix
