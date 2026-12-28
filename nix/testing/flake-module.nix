@@ -41,6 +41,8 @@ in {
       ../pdns/checks/service.nix
       ../pdns-recursor/checks/service.nix
       ../rspamd/checks/service.nix
+      ../sonarqube/checks/oidc.nix
+      ../sonarqube/checks/service.nix
       ../temporal/checks/oidc.nix
       ../temporal/checks/service.nix
       ../weaviate/checks/service.nix

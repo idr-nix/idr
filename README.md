@@ -161,6 +161,7 @@ and run `nix run "git+https://github.com/idr-nix/idr" -- idr-mk-project .`
 - [RustFS](./nix/rustfs/README.md)
 - [nix-grpc-store](./nix/nix-grpc-store/README.md)
 - [Forgejo](./nix/forgejo/README.md)
+- [SonarQube Community Build](./nix/sonarqube/README.md)
 - [MongoDB](./nix/mongodb/README.md)
 - [DocumentDB](./nix/documentdb/README.md)
 - [PostgreSQL](./nix/postgresql/README.md)

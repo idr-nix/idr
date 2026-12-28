@@ -1,6 +1,9 @@
 # The host cluster runs mesh discovery. A separate mesh service holds
 # Patroni's state, including when the PostgreSQL primary fails over.
-{top}: {
+{
+  top,
+  gamma ? false,
+}: {
   lib,
   config,
   meshFixture,
@@ -46,7 +49,7 @@
     };
   };
 in {
-  imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
+  imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top gamma;})];
   _module.args.postgresqlFixture = {
     inherit psk value client orders storeId storePort;
     script = ''

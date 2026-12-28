@@ -38,6 +38,8 @@ cradle:
       component: "exe:idr-weaviate-provision"
     - path: "nats/provision"
       component: "exe:idr-nats-provision"
+    - path: "sonarqube/provision"
+      component: "exe:idr-sonarqube-provision"
     - path: "time/sources"
       component: "exe:idr-time-sources"
     - path: "pdns/provision"

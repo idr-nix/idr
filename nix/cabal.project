@@ -36,6 +36,7 @@ packages:
   forgejo/programs
   weaviate/provision
   nats/provision
+  sonarqube/provision
   pdns/provision
   ntfy/relay
   listmonk/provision
