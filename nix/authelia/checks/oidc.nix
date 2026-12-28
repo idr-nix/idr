@@ -22,43 +22,7 @@ top: {lib, ...}: {
           system.services.ingress = autheliaFixture.ingressWithGlobalAuthz [
             nodes.beta.system.services.auth.idr.envoy.gateways.public.module
             nodes.beta.system.services.inbox.idr.envoy.gateways.public.module
-            {
-              idr.envoy.resources.listeners = [
-                {
-                  name = "https";
-                  listener_filters = [
-                    {
-                      name = "envoy.filters.listener.tls_inspector";
-                      typed_config."@type" = "type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector";
-                    }
-                  ];
-                  filter_chain_matcher.matcher_tree = {
-                    input = {
-                      name = "server-name";
-                      typed_config."@type" = "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.ServerNameInput";
-                    };
-                    custom_match = {
-                      name = "domains";
-                      typed_config = {
-                        "@type" = "type.googleapis.com/xds.type.matcher.v3.ServerNameMatcher";
-                        domain_matchers = [
-                          {
-                            domains = ["*.example.test"];
-                            on_match.action = {
-                              name = "wildcard";
-                              typed_config = {
-                                "@type" = "type.googleapis.com/google.protobuf.StringValue";
-                                value = "wildcard";
-                              };
-                            };
-                          }
-                        ];
-                      };
-                    };
-                  };
-                }
-              ];
-            }
+            autheliaFixture.wildcardSni
             nodes.beta.system.services.gateway.idr.envoy.gateways.public.module
             # The gateway reaches the portal through the ingress.
             {

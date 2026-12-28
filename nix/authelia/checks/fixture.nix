@@ -1,7 +1,10 @@
 # Authelia's checks build on the mesh fixture: alpha runs etcd and the
 # ingress, beta Authelia and what it protects, and is the browser too, as its
 # connections reach alpha's published port from outside.
-{top}: {
+{
+  top,
+  withMesh ? true,
+}: {
   lib,
   config,
   meshFixture,
@@ -216,12 +219,49 @@
     };
   };
 in {
-  imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
+  imports = lib.optional withMesh (lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;});
   _module.args.autheliaFixture = {
     inherit fixtures file psk whoami ingressId autheliaId hosts;
     ingress = ingress false 443;
     ingressWithGlobalAuthz = ingress true 443;
     ingressWithGlobalAuthzOn = ingress true;
+    wildcardSni = {
+      idr.envoy.resources.listeners = [
+        {
+          name = "https";
+          listener_filters = [
+            {
+              name = "envoy.filters.listener.tls_inspector";
+              typed_config."@type" = "type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector";
+            }
+          ];
+          filter_chain_matcher.matcher_tree = {
+            input = {
+              name = "server-name";
+              typed_config."@type" = "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.ServerNameInput";
+            };
+            custom_match = {
+              name = "domains";
+              typed_config = {
+                "@type" = "type.googleapis.com/xds.type.matcher.v3.ServerNameMatcher";
+                domain_matchers = [
+                  {
+                    domains = ["*.example.test"];
+                    on_match.action = {
+                      name = "wildcard";
+                      typed_config = {
+                        "@type" = "type.googleapis.com/google.protobuf.StringValue";
+                        value = "wildcard";
+                      };
+                    };
+                  }
+                ];
+              };
+            };
+          };
+        }
+      ];
+    };
     # The README's configurations, with the fixtures' secrets.
     examples = import ./examples.nix {
       secret = name:
