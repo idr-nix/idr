@@ -152,6 +152,7 @@ and run `nix run "git+https://github.com/idr-nix/idr" -- idr-mk-project .`
 - [Element Web](./nix/element-web/README.md)
 - [Telegram bridge for Matrix](./nix/mautrix-telegram/README.md)
 - [Mail gateways](./nix/kumomta/README.md)
+- [Rspamd](./nix/rspamd/README.md)
 - [Ceph](./nix/ceph/README.md)
 - [RustFS](./nix/rustfs/README.md)
 - [nix-grpc-store](./nix/nix-grpc-store/README.md)

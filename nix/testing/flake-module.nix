@@ -34,6 +34,7 @@ in {
       ../mautrix-telegram/checks/bridge.nix
       ../pdns/checks/service.nix
       ../pdns-recursor/checks/service.nix
+      ../rspamd/checks/service.nix
     ]
     ++ lib.concatMap (directory: top.idr-lib.importModules directory top) [
       ../goose/checks
