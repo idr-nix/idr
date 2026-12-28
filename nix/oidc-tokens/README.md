@@ -113,10 +113,9 @@ workload's machine imports `modules.nixos.oidc-tokens`:
 config = lib.mkIf cfg.enable {
   system.services.farm-node = {config, ...}: {
     imports = with top.inputs.idr.modules.service; [nix-grpc-store oidc-tokens];
-    idr.secrets.outbound-psk = {sopsFile = ./outbound-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     idr.envoy.gateways.outbound = {
       id = "e2e2e2e2e2e2";
-      psk = top.inputs.idr.lib.secretSourceOf config.idr.secrets.outbound-psk;
+      psk = {sopsFile = ./outbound-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     };
     idr.oidc-tokens.niks3 = {
       issuer = "https://auth.example.com";

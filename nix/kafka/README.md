@@ -125,13 +125,8 @@ ACL bindings. The principal is this service's own by default.
 system.services.orders = {config, ...}: {
   imports = [top.inputs.idr.modules.service.kafka-client];
   idr.mesh.id = "0d0e00000001";
-  idr.secrets.kafka-psk = {
-    sopsFile = ./kafka-psk.enc.json;
-    key = "psk";
-    generate.wireguard.psk = true;
-  };
   idr.kafkaClients."4b61666b6101" = {
-    psk = top.idr-lib.secretSourceOf config.idr.secrets.kafka-psk;
+    psk = {sopsFile = ./kafka-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     topics.orders = {
       partitions = 3;
       config."retention.ms" = 604800000;

@@ -209,7 +209,7 @@ file and gives the service the same key.
 
 ```nix
 # In nix/role/app/nixos-module.nix
-system.services.app.idr.secrets.rest = top.idr-lib.secretSourceOf
+system.services.app.idr.secrets.rest =
   top.self.nixosConfigurations.turn-1.config.system.services.turn.idr.secrets.rest;
 ```
 

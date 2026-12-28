@@ -27,10 +27,9 @@ in {
     port = 8008;
   };
   idr.mesh.peers.${edgeId}.inbound.http = {proto = "tcp"; inherit port;};
-  idr.secrets.edge-psk = {sopsFile = ./edge-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
   idr.envoy.gateways.edge = {
     id = edgeId;
-    psk = top.inputs.idr.lib.secretSourceOf config.idr.secrets.edge-psk;
+    psk = {sopsFile = ./edge-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     ingress.envoy = {
       meshClusters.${cluster} = {peer = matrixId; inherit port;};
       resources.routes = [{
@@ -264,7 +263,7 @@ to at least `turn_ttl` so clients' credentials remain valid through rotation.
 system.services.matrix = {config, ...}: let
   turn = top.self.nixosConfigurations.turn-1.config.system.services.turn;
 in {
-  idr.secrets.turn = top.inputs.idr.lib.secretSourceOf turn.idr.secrets.rest;
+  idr.secrets.turn = turn.idr.secrets.rest;
   idr.continuwuity.settings.global = {
     turn_uris = ["turn:turn.example.com:3478?transport=udp"];
     turn_secret_file = config.idr.secrets.turn;
@@ -317,7 +316,7 @@ system.services.matrix = {config, ...}: let
 in {
   imports = [media.idr.livekit.clients.matrix.module];
   idr.mesh.peers.${media.idr.mesh.id}.inbound.events = {proto = "tcp"; port = 8008;};
-  idr.secrets.events = top.inputs.idr.lib.secretSourceOf media.idr.livekit.clients.matrix.apiSecret;
+  idr.secrets.events = media.idr.livekit.clients.matrix.apiSecret;
   idr.secrets.previous = {previousOf = config.idr.secrets.events; retainFor = 432000;};
   idr.continuwuity.settings.global.matrix_rtc.livekit = {
     url = "wss://calls.example.com";

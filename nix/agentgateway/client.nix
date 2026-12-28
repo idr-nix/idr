@@ -181,10 +181,7 @@ in {
         };
         psk = mkOption {
           type = top.idr-lib.types.secretSource;
-          description = ''
-            Secret source of the PSK that this service and the gateway share.
-            The gateway's machine reads it too, so it cannot be a reference.
-          '';
+          description = "Source of the PSK that this service and the gateway share. Both machines read it.";
         };
         names = mkOption {
           type = types.listOf types.str;

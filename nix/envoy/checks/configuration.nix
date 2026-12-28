@@ -1610,7 +1610,7 @@ in
   && lib.assertMsg ((file "envoy.json").admin.address.pipe.path == "/run/idr-envoy-proxy/admin") "Setting an admin field must keep the admin socket."
   && lib.assertMsg (lib.length (file "envoy.json").node.metadata.resources.clusters == 2 && !((file "envoy.json").node.metadata.credential ? sds_config)) "Metadata must stay as written."
   && lib.assertMsg (map (chain: chain.name or null) (lib.head (file "xds/listeners/lds.json").resources).filter_chains == ["http" null]) "Named filter chains must merge beside unnamed ones."
-  && lib.assertMsg (!(builtins.tryEval (builtins.deepSeq localInput.idr.envoy.gateways.outbound.egress.secrets.header true)).success) "A gateway secret must reject machine-local references even in nested generators."
+  && lib.assertMsg (localInput.idr.envoy.gateways.outbound.egress.secrets.header.secrets.TOKEN.secrets.RAW == top.idr-lib.secretSourceOf localInput.idr.secrets.token) "A gateway must get a secret's source instead of its path on the machine, also in nested generators."
   && lib.assertMsg (lib.any (lib.hasInfix "allow_paths") (failed exactStats) && !(lib.any (lib.hasInfix "allow_paths") (failed service))) "Admin paths must allow the statistics query that deployments read."
   && lib.assertMsg (lib.any (cluster: removeAttrs cluster ["@type"] == {name = "ordered";}) (file "xds/clusters/cds.json").resources) "An element placed by mkBefore must merge as its content."
   && lib.assertMsg (map (cluster: removeAttrs cluster ["@type"]) (lib.filter (cluster: cluster.name == "backend") (file "xds/clusters/cds.json").resources)

@@ -65,7 +65,7 @@ top: {config, lib, ...}: let
     insecure = true;
     s3forcepathstyle = true;
     access_key_id = accessKey;
-    secret_access_key = top.idr-lib.secretSourceOf ceph.cluster.rgw.users.loki.keys.${accessKey};
+    secret_access_key = ceph.cluster.rgw.users.loki.keys.${accessKey};
   };
 in {
   key = toString ./nixos-module.nix;
@@ -77,7 +77,7 @@ in {
         [top.inputs.idr.modules.service.loki]
         ++ top.idr-lib.alloy.sinkModules {service = "alloy"; sink = "logs"; id = lokiGatewayId;} top.self.nixosConfigurations;
       idr.mesh.id = lokiId;
-      idr.mesh.peers.${rgw.mesh.id}.psk = top.idr-lib.secretSourceOf rgw.mesh.peers.${lokiId}.psk;
+      idr.mesh.peers.${rgw.mesh.id}.psk = rgw.mesh.peers.${lokiId}.psk;
       idr.dataDirs.default = {
         path = "/p1/loki";
         requiredMount = true;
@@ -260,12 +260,11 @@ own.
 
 ```nix
 # nix/role/logs/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.loki = {config, ...}: {
+system.services.loki = {
   # ...
-  idr.secrets.alerts-psk = {sopsFile = ./alerting-psk.enc.json; key = "loki"; generate.wireguard.psk = true;};
   idr.loki.alertmanager = {
     id = "a1e100000001";
-    psk = top.idr-lib.secretSourceOf config.idr.secrets.alerts-psk;
+    psk = {sopsFile = ./alerting-psk.enc.json; key = "loki"; generate.wireguard.psk = true;};
   };
   idr.loki.rules.anonymous.operations.ssh.rules = [{
     alert = "SshUnknownUsers";

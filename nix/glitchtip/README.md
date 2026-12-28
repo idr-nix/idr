@@ -45,10 +45,9 @@ in {
       ];
       idr.mesh.id = "aaaaaaaaaaaa";
       idr.mesh.peers."bbbbbbbbbbbb".names = ["auth.example.com"];
-      idr.secrets.ingress-psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.envoy.gateways.public = {
         id = "bbbbbbbbbbbb";
-        psk = top.inputs.idr.lib.secretSourceOf config.idr.secrets.ingress-psk;
+        psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         ingress.certificates = [top.config.idr.secrets."tls-${(lib.importJSON ./meta.json).id}".certificate];
       };
       idr.glitchtip = {

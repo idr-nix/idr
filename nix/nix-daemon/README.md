@@ -16,17 +16,12 @@ in {
   options.my-project.ci.enable = lib.mkEnableOption "the CI machine";
 
   config = lib.mkIf cfg.enable {
-    idr.secrets.builds-psk = {
-      sopsFile = ./egress-psk.enc.json;
-      key = "builds";
-      generate.wireguard.psk = true;
-    };
     system.services.farm-builds = {
       imports = [top.inputs.idr.modules.service.nix-daemon];
       idr.mesh.id = "f2f2f2f2f2f2";
       idr.envoy.gateways.outbound = {
         id = "e2e2e2e2e2e2";
-        psk = top.idr-lib.secretSourceOf config.idr.secrets.builds-psk;
+        psk = {sopsFile = ./egress-psk.enc.json; key = "builds"; generate.wireguard.psk = true;};
         egress.forwardProxies.downloads.allowPublic = true;
       };
       idr.nix-daemon = {

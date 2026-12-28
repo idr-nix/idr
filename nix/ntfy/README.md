@@ -31,7 +31,7 @@ every value in that file.
 
 ```nix
 # In the notify role
-system.services.notify = {config, ...}: let
+system.services.notify = let
   db = top.self.nixosConfigurations.db1.config.system.services.db;
 in {
   imports = [
@@ -42,10 +42,9 @@ in {
     id = notifyId;
     singleton.enable = true;
   };
-  idr.secrets.edge = {sopsFile = ./edge.enc.json; key = "psk"; generate.wireguard.psk = true;};
   idr.envoy.gateways.public = {
     id = edgeId;
-    psk = top.idr-lib.secretSourceOf config.idr.secrets.edge;
+    psk = {sopsFile = ./edge.enc.json; key = "psk"; generate.wireguard.psk = true;};
     ingress.tlsListeners = ["https"];
   };
   idr.ntfy = {
@@ -205,10 +204,9 @@ system.services.notify = {config, ...}: {
       };
     };
   };
-  idr.secrets.egress = {sopsFile = ./egress.enc.json; key = "psk"; generate.wireguard.psk = true;};
   idr.envoy.gateways.outbound = {
     id = egressId;
-    psk = top.idr-lib.secretSourceOf config.idr.secrets.egress;
+    psk = {sopsFile = ./egress.enc.json; key = "psk"; generate.wireguard.psk = true;};
     egress.hosts = [
       "api.telegram.org:443"
       "workflows.example.com:443"

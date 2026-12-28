@@ -109,7 +109,8 @@ top: moduleArgs @ {
   own = lib.filterAttrs (name: secret: (secret.source.identity or null) == name) config.idr.secrets;
   declared = lib.concatMap provided (lib.attrValues own);
   names = lib.genAttrs (map (source: source.identity) declared) (_: null);
-  used = lib.filter (source: !(names ? ${source.identity})) (lib.concatMap provided (lib.attrValues (removeAttrs config.idr.secrets (lib.attrNames own)) ++ config.idr.secrets-used));
+  taken = lib.concatMap provided (lib.attrValues (removeAttrs config.idr.secrets (lib.attrNames own)) ++ config.idr.secrets-used);
+  used = lib.filter (source: !(names ? ${source.identity})) taken;
   flattened = map (source: lib.nameValuePair source.identity source) (declared ++ used);
   sources = lib.listToAttrs flattened;
   # What tells two sources of one name apart, without comparing the machines
@@ -130,7 +131,7 @@ top: moduleArgs @ {
         inputs = lib.mapAttrs (_: input: toString input.path) source.secrets;
       }
     );
-  conflicting = lib.attrNames (lib.filterAttrs (_: same: lib.length (lib.unique (map fingerprint same)) > 1) (lib.groupBy (source: source.identity) (map (entry: entry.value) flattened)));
+  conflicting = lib.attrNames (lib.filterAttrs (_: same: lib.length (lib.unique (map fingerprint same)) > 1) (lib.groupBy (source: source.identity) (declared ++ taken)));
   sopsSources = lib.filterAttrs (_: isSopsSecret) sources;
   # sops-nix must know the fields at evaluation. A legacy document can
   # lack the predecessor entirely. The build reads the full metadata and
@@ -426,7 +427,7 @@ in {
         }
         {
           assertion = conflicting == [];
-          message = "idr.secrets: these names are given to different secrets; a nested source is named <parent>-<variable>: ${lib.concatStringsSep ", " conflicting}";
+          message = "idr.secrets: these names are given to different secrets: ${lib.concatStringsSep ", " conflicting}. A nested source is named <parent>-<variable>. A secret of another machine keeps its name: pass idr-lib.secretSourceOf <secret> instead, which gets a name on this machine.";
         }
         {
           assertion = invalidPrevious == [];

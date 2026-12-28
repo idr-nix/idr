@@ -97,8 +97,7 @@ Add these settings inside `system.services.gateway` in the same role. They
 also open the new gateway's port to the application.
 
 ```nix
-idr.secrets.tools-psk = {sopsFile = ./tools-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-idr.mesh.peers."bbbbbbbbbbbb".psk = config.idr.secrets.tools-psk;
+idr.mesh.peers."bbbbbbbbbbbb".psk = {sopsFile = ./tools-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
 idr.mesh.peers."aaaaaaaaaaaa".inbound.mcp = {proto = "tcp"; port = 8080;};
 idr.agentgateway-server = {
   gateways.mcp.port = 8080;
@@ -170,9 +169,7 @@ top: {
 In the deployment project, the application's role sets the mesh IDs and
 supplies the keys. Use a secret source wherever the gateway's own
 configuration takes a secret reference. Use the fields of `idr.secrets`
-here, omitting `recipientMachines`. For a value generated in the owning
-role, pass `top.idr-lib.secretSourceOf top.config.idr.secrets.<name>`.
-For a SOPS source, give `sopsFile`
+here, omitting `recipientMachines`. For a SOPS source, give `sopsFile`
 (the file path) with `key`. A source takes `asPath = true` as well, with the
 same effect as on a [reference](#secrets). For a generated secret, give `exec` or
 `template` with its inputs in `secrets`. The inputs may be empty, as in
@@ -200,13 +197,12 @@ in {
   # ... generated role declarations
 
   config = lib.mkIf cfg.enable {
-    system.services.chat = {config, ...}: {
+    system.services.chat = {
       imports = [top.inputs.chat.modules.service.chat];
-      idr.secrets.gateway-psk = {sopsFile = ./gateway-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.mesh.id = "aaaaaaaaaaaa";
       idr.agentgateway = {
         id = "cccccccccccc";
-        psk = top.idr-lib.secretSourceOf config.idr.secrets.gateway-psk;
+        psk = {sopsFile = ./gateway-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         llm.models = [{
           id = "aaaaaaaaaaaa-chat";
           params.apiKey.file = {sopsFile = ./provider.enc.json; key = "key";};
@@ -388,7 +384,6 @@ imports = [
   top.inputs.idr.modules.service.envoy-gateways
 ];
 idr.secrets.partner-key = {sopsFile = ./partner.enc.json; key = "key";};
-idr.secrets.ingress-psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
 # Allow the ingress to connect to the public gateway's port.
 idr.mesh.peers.${config.idr.envoy.gateways.public.id}.inbound.http = {proto = "tcp"; port = 8082;};
 idr.agentgateway-server = {
@@ -408,7 +403,7 @@ idr.envoy.gateways.public = let
   name = "${config.idr.mesh.id}-llm";
 in {
   id = "b2b2b2b2b2b2";
-  psk = top.idr-lib.secretSourceOf config.idr.secrets.ingress-psk;
+  psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
   ingress.certificates = [top.config.idr.secrets."tls-${(lib.importJSON ./meta.json).id}".certificate];
   ingress.envoy.resources = {
     routes = [{

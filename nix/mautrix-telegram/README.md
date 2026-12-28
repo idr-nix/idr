@@ -57,10 +57,9 @@ system.services = {
         pickle_key = {sopsFile = ./telegram.enc.json; key = "pickle_key"; generate.random.bytes = 32; rotate = null;};
       };
     };
-    idr.secrets.edge-psk = {sopsFile = ./edge-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     idr.envoy.gateways.edge = {
       id = edgeId;
-      psk = top.inputs.idr.lib.secretSourceOf config.idr.secrets.edge-psk;
+      psk = {sopsFile = ./edge-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       egress.listeners = [];
       egress.forwardProxy = {allowPublic = true; tls = false;};
     };

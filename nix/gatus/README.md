@@ -18,20 +18,15 @@ database. Use the mesh IDs of the two services for `statusId` and `egressId`.
 
 ```nix
 # In the status role
-system.services.status = {config, ...}: {
+system.services.status = {
   imports = [top.inputs.idr.modules.service.gatus];
   idr.mesh = {
     id = statusId;
     singleton.enable = true;
   };
-  idr.secrets.outbound-psk = {
-    sopsFile = ./outbound.enc.json;
-    key = "psk";
-    generate.wireguard.psk = true;
-  };
   idr.envoy.gateways.outbound = {
     id = egressId;
-    psk = top.idr-lib.secretSourceOf config.idr.secrets.outbound-psk;
+    psk = {sopsFile = ./outbound.enc.json; key = "psk"; generate.wireguard.psk = true;};
     egress.hosts = ["api.example.com:443" "db.example.com:5432"];
   };
   idr.gatus = {
@@ -133,15 +128,10 @@ ingress's HTTPS listener with a certificate for the domain.
 
 ```nix
 # In the status role
-system.services.status = {config, ...}: {
-  idr.secrets.ingress-psk = {
-    sopsFile = ./ingress.enc.json;
-    key = "psk";
-    generate.wireguard.psk = true;
-  };
+system.services.status = {
   idr.envoy.gateways.public = {
     id = ingressId;
-    psk = top.idr-lib.secretSourceOf config.idr.secrets.ingress-psk;
+    psk = {sopsFile = ./ingress.enc.json; key = "psk"; generate.wireguard.psk = true;};
     ingress.tlsListeners = ["https"];
   };
   idr.gatus.ingress = {

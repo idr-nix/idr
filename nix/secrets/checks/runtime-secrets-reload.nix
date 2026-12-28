@@ -16,7 +16,8 @@ top: {lib, ...}: {
         pkgs,
         ...
       }: let
-        token = {
+        # Of the configuration that takes effect, which can replace a secret.
+        token = config: {
           issuer = "http://127.0.0.1:8123";
           clientId = "ci";
           clientSecret = config.idr.secrets.api-token;
@@ -100,7 +101,7 @@ top: {lib, ...}: {
           auth-header.group = "my-app";
           api-token.group = "my-app";
         };
-        specialisation.updated.configuration = {
+        specialisation.updated.configuration = {config, ...}: {
           users.users.worker = {
             isSystemUser = true;
             group = "jobs";
@@ -112,7 +113,7 @@ top: {lib, ...}: {
               user = "worker";
             }
           ];
-          idr.oidc-tokens.ci = lib.recursiveUpdate token {
+          idr.oidc-tokens.ci = lib.recursiveUpdate (token config) {
             files.header.template = "Bearer $ACCESS_TOKEN";
           };
           idr.secrets = {
@@ -120,8 +121,8 @@ top: {lib, ...}: {
             a-new.template = "added";
           };
         };
-        specialisation.fewer.configuration = {
-          idr.oidc-tokens.ci = token;
+        specialisation.fewer.configuration = {config, ...}: {
+          idr.oidc-tokens.ci = token config;
           systemd.services.my-app.enable = false;
         };
         specialisation.other.configuration.idr.secrets.other.template = "other";

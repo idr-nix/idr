@@ -31,7 +31,7 @@ to the sink of its kind.
 top: {config, lib, ...}: let
   roleName = "monitoring-${(lib.importJSON ./meta.json).id}";
   cfg = config.idr.roles.${roleName};
-  psk = key: top.idr-lib.secretSourceOf config.system.services.alloy.idr.secrets."${key}-psk";
+  psk = key: {sopsFile = ./. + "/${key}-psk.enc.json"; inherit key; generate.wireguard.psk = true;};
 in {
   key = toString ./nixos-module.nix;
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the collector role";
@@ -40,12 +40,6 @@ in {
     system.services.alloy = {
       imports = [top.inputs.idr.modules.service.alloy];
       idr.mesh.id = "a110c0000001";
-      idr.secrets = lib.listToAttrs (map (key:
-        lib.nameValuePair "${key}-psk" {
-          sopsFile = ./. + "/${key}-psk.enc.json";
-          inherit key;
-          generate.wireguard.psk = true;
-        }) ["loki" "mimir" "tempo" "pyroscope"]);
       idr.alloy = {
         sinks = {
           logs = {kind = "loki"; id = "10c100000011"; psk = psk "loki";};
@@ -304,28 +298,26 @@ in {
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the collector role";
 
   config = lib.mkIf cfg.enable {
-    system.services.alloy = {config, ...}: {
+    system.services.alloy = {
       imports = [top.inputs.idr.modules.service.alloy];
-      idr.secrets.beta-loki-psk = {
-        sopsFile = ./beta-loki.enc.json;
-        key = "psk";
-        generate.wireguard.psk = true;
-        recipientMachines = [top.inputs.beta.nixosConfigurations.logs-1];
-      };
-      idr.secrets.loki-psk = {sopsFile = ./loki-psk.enc.json; key = "loki"; generate.wireguard.psk = true;};
       idr.mesh.id = "a110c0000001";
       idr.alloy = {
         sinks = {
           logs = {
             kind = "loki";
             id = "10c100000001";
-            psk = top.idr-lib.secretSourceOf config.idr.secrets.loki-psk;
+            psk = {sopsFile = ./loki-psk.enc.json; key = "loki"; generate.wireguard.psk = true;};
           };
           beta-logs = {
             kind = "loki";
             id = "b10c00000001";
             cluster = "beta";
-            psk = top.idr-lib.secretSourceOf config.idr.secrets.beta-loki-psk;
+            psk = {
+              sopsFile = ./beta-loki.enc.json;
+              key = "psk";
+              generate.wireguard.psk = true;
+              recipientMachines = [top.inputs.beta.nixosConfigurations.logs-1];
+            };
           };
         };
         routes = [
@@ -433,13 +425,12 @@ in {
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the collector role";
 
   config = lib.mkIf cfg.enable {
-    system.services.alloy = {config, ...}: {
+    system.services.alloy = {
       imports = [top.inputs.idr.modules.service.alloy];
-      idr.secrets.egress-psk = {sopsFile = ./egress-psk.enc.json; key = "egress"; generate.wireguard.psk = true;};
       idr.mesh.id = "a110c0000001";
       idr.envoy.gateways.outbound = {
         id = "e9e55e000001";
-        psk = top.idr-lib.secretSourceOf config.idr.secrets.egress-psk;
+        psk = {sopsFile = ./egress-psk.enc.json; key = "egress"; generate.wireguard.psk = true;};
       };
       idr.alloy = {
         sinks.cloud = {

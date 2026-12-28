@@ -390,14 +390,22 @@ in {
 }
 ```
 
-Then [connect the service](#connect-a-service). For a secret that a module
-hands to another machine, pass `top.idr-lib.secretSourceOf secret` to an option
-of type `top.idr-lib.types.secretSource` there: that machine provides it under
-a name of its own. When your module only names a source for another machine
-and its own machine does not read it, list the source's SOPS file in
-`idr.secrets-recipients`, as `{file = source.sopsFile; inherit (source) recipientMachines;}`:
-the machines of other projects that the source names become recipients of the
-file then too.
+Then [connect the service](#connect-a-service).
+
+A secret of another machine works in the same option and keeps the name that
+it has there, which this machine must not give to another secret. When your
+module knows that a secret belongs to another machine, give the option the
+type `top.idr-lib.types.sharedSecret` instead: the secret then gets a name of
+its own on this machine.
+
+For a secret that only another machine reads, use
+`top.idr-lib.types.secretSource`, which takes the same values and gives the
+secret's source. Elsewhere, get the source with
+`top.idr-lib.secretSourceOf secret`. When your module only names a source for
+another machine and its own machine does not read it, list the source's SOPS
+file in `idr.secrets-recipients`, as
+`{file = source.sopsFile; inherit (source) recipientMachines;}`: the machines
+of other projects that the source names become recipients of the file then too.
 
 ### Modular services
 

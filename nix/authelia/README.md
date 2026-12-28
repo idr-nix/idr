@@ -220,12 +220,11 @@ in {
   # ... generated role declarations
 
   config = lib.mkIf cfg.enable {
-    system.services.auth = {config, ...}: {
+    system.services.auth = {
       # ... the instance as above
-      idr.secrets.ingress-psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.envoy.gateways.public = {
         id = "b2b2b2b2b2b2";
-        psk = top.inputs.idr.lib.secretSourceOf config.idr.secrets.ingress-psk;
+        psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         ingress.certificates = [top.config.idr.secrets."tls-${(lib.importJSON ./meta.json).id}".certificate];
       };
     };

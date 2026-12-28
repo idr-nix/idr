@@ -33,7 +33,6 @@ in {
         media.idr.livekit.clients.telephony.module
         database.idr.valkey.clients.telephony.module
       ];
-      idr.secrets.peer-psk = {sopsFile = ./peer.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.mesh.id = id;
       idr.livekit-sip = {
         replicas = {
@@ -56,22 +55,16 @@ in {
           health_port = 8080;
         };
       };
-      idr.secrets.gateway-password = {
-        sopsFile = ./gateway.enc.json;
-        key = "password";
-        generate.password = {};
-        rotate = null;
-      };
       idr.sip = {
         mediaPorts = {from = 10000; to = 20000;};
         health.port = config.idr.livekit-sip.settings.health_port;
         authentication = {
           username = "gateway";
-          password = top.idr-lib.secretSourceOf config.idr.secrets.gateway-password;
+          password = {sopsFile = ./gateway.enc.json; key = "password"; generate.password = {}; rotate = null;};
         };
         gateways.main = {
           id = "bbbbbbbbbbbb"; # SIP gateway mesh ID.
-          psk = top.idr-lib.secretSourceOf config.idr.secrets.peer-psk;
+          psk = {sopsFile = ./peer.enc.json; key = "psk"; generate.wireguard.psk = true;};
           trunks.provider = {
             host = "sip.provider.example";
             numbers = ["+4930123456"];

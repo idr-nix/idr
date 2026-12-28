@@ -332,11 +332,17 @@ in {
         default = {};
         description = "Rotate generated keys when due. Set null to keep the initial key, even on a forced sweep.";
       };
+      generation = mkOption {
+        type = types.nullOr types.raw;
+        default = null;
+        internal = true;
+        description = "What an option of type secretSource resolved generate and rotate to.";
+      };
     };
   secret = name: source:
     if source.generate == null && (source.rotate == null || source.rotate.interval != null)
     then invalid name "set rotate on the generating declaration."
     else if source.generate != null || lib.any (k: source.${k} != null) (lib.attrNames relations)
     then resolve name source
-    else idr-lib.secretAt name (removeAttrs source extras);
+    else idr-lib.secretAt name (removeAttrs source (extras ++ lib.optional (source.generation == null) "generation"));
 }

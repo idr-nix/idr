@@ -120,11 +120,6 @@ route, and the gateway role chooses the listener and the clients it serves.
 
 ```nix
 top: {config, ...}: {
-  idr.secrets.nginx-psk = {
-    sopsFile = ./nginx-psk.enc.json;
-    key = "psk";
-    generate.wireguard.psk = true;
-  };
   system.services.application = {
     imports = [
       top.self.modules.service.application
@@ -134,7 +129,7 @@ top: {config, ...}: {
     idr.nginx.gateways.frontend = {
       mesh = {
         id = "bbbbbbbbbbbb";
-        psk = top.idr-lib.secretSourceOf config.idr.secrets.nginx-psk;
+        psk = {sopsFile = ./nginx-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         upstreams.application.port = 9000;
       };
       settings.http.server.website.location."/api/".proxy_pass =

@@ -33,7 +33,7 @@ in {
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the alerting role";
 
   config = lib.mkIf cfg.enable {
-    system.services.alertmanager = {config, ...}: {
+    system.services.alertmanager = {
       imports = [
         top.inputs.idr.modules.service.alertmanager
         top.inputs.idr.modules.service.envoy-gateways
@@ -41,7 +41,6 @@ in {
         (services "logs-1").loki.idr.loki.alertmanager.module
         (services "grafana-1").grafana.idr.grafana.datasources.alerts.module
       ];
-      idr.secrets.egress-psk = {sopsFile = ./egress-psk.enc.json; key = "egress"; generate.wireguard.psk = true;};
       idr.mesh.id = "a1e100000001";
       idr.dataDirs.default = {
         path = "/p1/alertmanager";
@@ -49,7 +48,7 @@ in {
       };
       idr.envoy.gateways.outbound = {
         id = "c3c3c3c3c3c3";
-        psk = top.idr-lib.secretSourceOf config.idr.secrets.egress-psk;
+        psk = {sopsFile = ./egress-psk.enc.json; key = "egress"; generate.wireguard.psk = true;};
         egress.hosts = ["chat.example.com:443" "pager.example.com:443"];
       };
       idr.alertmanager = {
@@ -95,33 +94,30 @@ The rulers and Grafana each have a PSK for Alertmanager.
 
 ```nix
 # nix/role/metrics/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.mimir = {config, ...}: {
+system.services.mimir = {
   # ...
-  idr.secrets.alerts-psk = {sopsFile = ./alerting-psk.enc.json; key = "mimir"; generate.wireguard.psk = true;};
   idr.mimir.alertmanager = {
     id = "a1e100000001";
-    psk = top.idr-lib.secretSourceOf config.idr.secrets.alerts-psk;
+    psk = {sopsFile = ./alerting-psk.enc.json; key = "mimir"; generate.wireguard.psk = true;};
   };
 };
 
 # nix/role/logs/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.loki = {config, ...}: {
+system.services.loki = {
   # ...
-  idr.secrets.alerts-psk = {sopsFile = ./alerting-psk.enc.json; key = "loki"; generate.wireguard.psk = true;};
   idr.loki.alertmanager = {
     id = "a1e100000001";
-    psk = top.idr-lib.secretSourceOf config.idr.secrets.alerts-psk;
+    psk = {sopsFile = ./alerting-psk.enc.json; key = "loki"; generate.wireguard.psk = true;};
   };
 };
 
 # nix/role/grafana/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.grafana = {config, ...}: {
+system.services.grafana = {
   # ...
-  idr.secrets.alerts-psk = {sopsFile = ./alerting-psk.enc.json; key = "grafana"; generate.wireguard.psk = true;};
   idr.grafana.datasources.alerts = {
     kind = "alertmanager";
     id = "a1e100000001";
-    psk = top.idr-lib.secretSourceOf config.idr.secrets.alerts-psk;
+    psk = {sopsFile = ./alerting-psk.enc.json; key = "grafana"; generate.wireguard.psk = true;};
   };
 };
 ```

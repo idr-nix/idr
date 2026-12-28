@@ -289,12 +289,11 @@ SMTP settings. This gateway uses two accounts through an
 
 ```nix
 # In the mail role, with the gateway and clients as above
-system.services.mail = {config, ...}: {
+system.services.mail = {
   imports = [top.inputs.idr.modules.service.envoy-gateways];
-  idr.secrets.outbound-psk = {sopsFile = ./outbound-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
   idr.envoy.gateways.outbound = {
     id = envoyId;
-    psk = top.inputs.idr.lib.secretSourceOf config.idr.secrets.outbound-psk;
+    psk = {sopsFile = ./outbound-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     egress.hosts = ["comms.twilio.com:443"];
   };
   idr.network = {
@@ -494,24 +493,11 @@ that selects TLS chains by server name. Here the ingress already serves
 hosts. Only the ingress gets HTTP access.
 
 ```nix
-# In the inbox role's flake-module.nix
-top: {lib, ...}: {
-  idr.secrets."mailpit-cookie-${(lib.importJSON ./meta.json).id}" = {
-    sopsFile = ./mailpit-oidc.enc.json;
-    key = "cookie";
-    generate.random.bytes = 32;
-    rotate = null;
-  };
-}
-```
-
-```nix
-# In the inbox role's nixos-module.nix
-system.services.inbox = {config, ...}: {
-  idr.secrets.ingress-psk = {sopsFile = ./ingress.enc.json; key = "psk"; generate.wireguard.psk = true;};
+# In the inbox role
+system.services.inbox = {
   idr.envoy.gateways.public = {
     id = "444444444444";
-    psk = top.inputs.idr.lib.secretSourceOf config.idr.secrets.ingress-psk;
+    psk = {sopsFile = ./ingress.enc.json; key = "psk"; generate.wireguard.psk = true;};
     ingress.tlsListeners = ["https"];
   };
   idr.mailpit.oidc = {
@@ -520,7 +506,12 @@ system.services.inbox = {config, ...}: {
     issuer = "https://auth.example.com";
     clientId = "mailpit";
     clientSecret = {sopsFile = ./mailpit-oidc.enc.json; key = "client";};
-    cookieSecret = top.inputs.idr.lib.secretSourceOf top.config.idr.secrets."mailpit-cookie-${(lib.importJSON ./meta.json).id}";
+    cookieSecret = {
+      sopsFile = ./mailpit-oidc.enc.json;
+      key = "cookie";
+      generate.random.bytes = 32;
+      rotate = null;
+    };
     readGroups = ["staff"];
     writeGroups = ["admins"];
   };

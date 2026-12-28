@@ -9,14 +9,13 @@ that serves both public names.
 
 ```nix
 # In the role
-system.services.forge = {config, ...}: {
+system.services.forge = {
   imports = [top.inputs.idr.modules.service.forgejo];
   idr.mesh.id = id;
   idr.mesh.peers.${ingressId}.names = ["auth.example.com"];
-  idr.secrets.ingress-psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
   idr.envoy.gateways.public = {
     id = ingressId;
-    psk = top.inputs.idr.lib.secretSourceOf config.idr.secrets.ingress-psk;
+    psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
   };
   idr.forgejo = {
     ingress.gateways = ["public"];
@@ -249,11 +248,10 @@ on an Envoy gateway and import each gateway's module there. Keep uplink
 routes on the gateway.
 
 ```nix
-system.services.forge = {config, ...}: {
-  idr.secrets.outbound-psk = {sopsFile = ./outbound-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+system.services.forge = {
   idr.envoy.gateways.outbound = {
     id = outboundId;
-    psk = top.inputs.idr.lib.secretSourceOf config.idr.secrets.outbound-psk;
+    psk = {sopsFile = ./outbound-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     egress = {
       listeners = [];
       forwardProxy.hostnames = ["codeberg.org"];

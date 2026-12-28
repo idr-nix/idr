@@ -20,16 +20,15 @@ in {
   # ...
   config = {
     # ...
-    system.services.voice = {config, ...}: {
+    system.services.voice = {
       imports = [inputs.idr.modules.service.sip];
-      idr.secrets.gateway-psk = {sopsFile = ./gateway-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.mesh.id = "aaaaaaaaaaaa";
       idr.sip.transport = "tcp";
       idr.sip.mediaPorts = {from = 10000; to = 20000;};
 
       idr.sip.gateways.main = {
         id = "bbbbbbbbbbbb"; # Mesh ID of the gateway service.
-        psk = top.idr-lib.secretSourceOf config.idr.secrets.gateway-psk;
+        psk = {sopsFile = ./gateway-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         trunks.provider = {
           host = "sip.provider.example";
           numbers = ["+4930123456"];

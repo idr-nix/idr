@@ -314,7 +314,7 @@ in {
   idr.connectivity = {
     enable = true;
     peers.tunnel = {
-      psk = top.idr-lib.secretSourceOf grant.psk;
+      psk = grant.psk;
       inherit (grant) ports setupPorts;
       port = host.idr.connectivity.listenPort;
       addresses = ["192.0.2.11"];

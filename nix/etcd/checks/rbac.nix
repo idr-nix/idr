@@ -17,7 +17,8 @@ top: {lib, ...}: {
         pkgs,
         ...
       }: let
-        updatedRBAC = {
+        # Of the configuration that takes effect, which can replace a secret.
+        updatedRBAC = config: {
           endpoints = map (name: {domain = "etcd-${name}.example.test";}) ["alpha" "beta" "gamma"];
           caCert = ./fixtures/ca.pem;
           rootPassword = config.idr.secrets.root-password;
@@ -57,13 +58,15 @@ top: {lib, ...}: {
           };
         };
         specialisation = {
-          permissions.configuration.idr.etcd.clusters.main.rbac = lib.mkForce updatedRBAC;
-          password.configuration = {
-            idr.etcd.clusters.main.rbac = lib.mkForce updatedRBAC;
+          permissions.configuration = {config, ...}: {
+            idr.etcd.clusters.main.rbac = lib.mkForce (updatedRBAC config);
+          };
+          password.configuration = {config, ...}: {
+            idr.etcd.clusters.main.rbac = lib.mkForce (updatedRBAC config);
             idr.secrets.application-password.sopsFile = lib.mkForce ./fixtures/updated.enc.json;
           };
-          root.configuration = {
-            idr.etcd.clusters.main.rbac = lib.mkForce (updatedRBAC
+          root.configuration = {config, ...}: {
+            idr.etcd.clusters.main.rbac = lib.mkForce (updatedRBAC config
               // {
                 rootPassword = {
                   path = "/run/etcd-rbac-test/root-password";

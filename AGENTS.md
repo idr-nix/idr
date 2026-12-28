@@ -114,9 +114,12 @@ offer it as a module in its own configuration, as
 `idr.mesh.peers.<id>.module` and `idr.envoy.gateways.<name>.module` do. The
 counterpart imports that module.
 
-- A secret that goes to another machine goes as its source
-  (`top.idr-lib.secretSourceOf`, taken as `top.idr-lib.types.secretSource`):
-  each machine provides it under a name of its own.
+- Users pass a secret of another machine as it is. A module that knows that
+  a secret belongs to another machine, or that hands one to another machine,
+  gives it a name of its own there: with an option of type
+  `top.idr-lib.types.sharedSecret`, or of type
+  `top.idr-lib.types.secretSource` if only the other machine reads it, or
+  with `top.idr-lib.secretSourceOf`.
 - One role takes what another declares through Nix attributes, such as
   `top.self.nixosConfigurations.<machine>.config`, never by a path into the
   other role's folder.

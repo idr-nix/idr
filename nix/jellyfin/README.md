@@ -43,7 +43,7 @@ with mesh ID `edgeId` serves `media.example.com` over HTTPS.
 # In the cinema role
 users.groups.cinema.gid = 15105;
 users.users.cinema = {isSystemUser = true; uid = 15105; group = "cinema";};
-system.services.cinema = {config, ...}: let
+system.services.cinema = let
   ceph = top.self.nixosConfigurations.storage1.config.system.services.ceph;
   films = "/srv/films";
 in {
@@ -53,10 +53,9 @@ in {
     imports = [ceph.idr.ceph.clients.cinema.module];
     idr.mesh.id = storageId;
   };
-  idr.secrets.edge = {sopsFile = ./edge.enc.json; key = "psk"; generate.wireguard.psk = true;};
   idr.envoy.gateways.public = {
     id = edgeId;
-    psk = top.idr-lib.secretSourceOf config.idr.secrets.edge;
+    psk = {sopsFile = ./edge.enc.json; key = "psk"; generate.wireguard.psk = true;};
     ingress.tlsListeners = ["https"];
   };
   idr.jellyfin = {

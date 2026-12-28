@@ -299,6 +299,33 @@ in
       };
     }
     && refused {idr.ceph-client.app.rbd.maps."rbd/copy@base".perInstanceSize = "1G";};
+  # Another cluster's secret may have the name of one of this machine's. An
+  # option that does not expect a foreign secret refuses the clash.
+  assert let
+    named = name: {idr.secrets.shared = common.key name;};
+    theirs = (machine {ceph = named "client-other";}).system.services.ceph.idr.secrets.shared;
+    ours = changes: let
+      config = machine {
+        ceph.imports = [(common.service (common.cluster changes) common.daemons.alpha) (named "client-psk")];
+      };
+    in {
+      peer = config.system.services.ceph.idr.ceph.peers.site-b;
+      refused = lib.any (lib.hasInfix "different secrets: svc-ceph--shared.") (failed config);
+    };
+    expected = ours {
+      idr.ceph.peers.site-b = {
+        meshId = "d0d0d0d0d0d0";
+        inherit (common) fsid;
+        mons = ["x"];
+        psk = theirs;
+        entity = "client.other";
+        key = theirs;
+      };
+    };
+  in
+    !expected.refused
+    && lib.all (secret: secret.path != theirs.path && secret.source.key == "client-other") [expected.peer.psk expected.peer.key]
+    && (ours {idr.secrets-used = [theirs];}).refused;
   # Mistakes.
   assert failed monitors.system.services.ceph == [];
   assert refuses {idr.ceph.settings.global.fsid = "main";} "must be the cluster's UUID";

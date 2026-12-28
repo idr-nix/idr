@@ -39,27 +39,22 @@ in {
       idr.mesh.id = "9a9a9a9a9a9a";
       idr.envoy.gateways.public = {
         id = "b2b2b2b2b2b2";
-        psk = top.inputs.idr.lib.secretSourceOf config.idr.secrets.ingress-psk;
+        psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         ingress.certificates = [top.config.idr.secrets."tls-${(lib.importJSON ./meta.json).id}".certificate];
       };
       # Grafana reaches Authelia through the ingress, by its public name.
       idr.mesh.peers.${config.idr.envoy.gateways.public.id}.names = ["auth.example.com"];
       idr.secrets = {
-        ingress-psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         secret-key = {sopsFile = ./grafana.enc.json; key = "secret_key"; generate.random.bytes = 32; rotate = null;};
         oidc-client = {sopsFile = ./grafana.enc.json; key = "oidc_client";};
-      } // lib.mapAttrs' (name: _: lib.nameValuePair "backend-${name}" {
-        sopsFile = ./. + "/${name}-psk.enc.json";
-        key = "psk";
-        generate.wireguard.psk = true;
-      }) config.idr.grafana.datasources;
+      };
       idr.grafana = {
         replicas = {
           enable = true;
           psk = {sopsFile = ./replicas-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         };
         datasources = let
-          psk = name: top.inputs.idr.lib.secretSourceOf config.idr.secrets."backend-${name}";
+          psk = name: {sopsFile = ./. + "/${name}-psk.enc.json"; key = "psk"; generate.wireguard.psk = true;};
         in {
           logs = {kind = "loki"; id = "1a1a1a1a1a1a"; queryGateway = "1a1a1a1a1a1b"; psk = psk "logs";};
           metrics = {kind = "mimir"; id = "2b2b2b2b2b2b"; queryGateway = "2b2b2b2b2b2c"; psk = psk "metrics";};

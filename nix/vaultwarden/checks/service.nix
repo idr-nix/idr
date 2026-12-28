@@ -207,6 +207,7 @@ top: {lib, ...}: {
         };
       };
       nodes.beta.system.services.staging-login.systemd.service.after = ["staging.service"];
+      nodes.beta.imports = [({config, ...}: {system.services.staging.idr.secrets.login = config.idr.secrets.staging-login;})];
       nodes.beta.system.services.staging = {config, ...}: {
         idr.mesh = {
           id = stagingId;
@@ -218,7 +219,6 @@ top: {lib, ...}: {
             };
           };
         };
-        idr.secrets.login = nodes.beta.idr.secrets.staging-login;
         idr.secrets-restarts = [config.idr.secrets.login.restartTarget];
         process.argv = [(toString serve)];
         systemd.service.serviceConfig = {

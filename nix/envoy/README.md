@@ -105,21 +105,17 @@ The deployment role imports the worker module and binds the two names to
 mesh peers. The worker continues to run its own application process.
 
 ```nix
-system.services.worker = {config, ...}: {
+system.services.worker = {
   imports = [top.self.modules.service.worker];
   idr.mesh.id = "aaaaaaaaaaaa";
-  idr.secrets = {
-    public-psk = {sopsFile = ./public-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    partner-psk = {sopsFile = ./partner-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-  };
   idr.envoy.gateways = {
     public = {
       id = "bbbbbbbbbbbb";
-      psk = top.idr-lib.secretSourceOf config.idr.secrets.public-psk;
+      psk = {sopsFile = ./public-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     };
     partner = {
       id = "cccccccccccc";
-      psk = top.idr-lib.secretSourceOf config.idr.secrets.partner-psk;
+      psk = {sopsFile = ./partner-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     };
   };
 };
@@ -217,11 +213,10 @@ in {
         top.self.modules.service.webhook-worker
         top.inputs.idr.modules.service.envoy-gateways
       ];
-      idr.secrets.egress-psk = {sopsFile = ./webhook-egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.mesh.id = "bbbbbbbbbbbb";
       idr.envoy.gateways.outbound = {
         id = "cccccccccccc";
-        psk = top.idr-lib.secretSourceOf config.idr.secrets.egress-psk;
+        psk = {sopsFile = ./webhook-egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         egress.listeners = [];
         egress.forwardProxies = {
           public.allowPublic = true;
@@ -365,25 +360,15 @@ in {
     idr.mesh.id = "dddddddddddd";
     idr.envoy.gateways.outbound = {
       id = "cccccccccccc";
-      psk = top.idr-lib.secretSourceOf config.idr.secrets.host-psk;
+      psk = {sopsFile = ./host-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       egress.listeners = [];
       egress.forwardProxy = {
         hostnames = ["auth.example.com"];
         tls = false;
         exposeTo = ["root"];
-        passwords = [(top.idr-lib.secretSourceOf config.idr.secrets.proxy-password)];
+        passwords = [{sopsFile = ./proxy.enc.json; key = "password"; generate.password = {};}];
       };
     };
-  };
-  idr.secrets.host-psk = {
-    sopsFile = ./host-psk.enc.json;
-    key = "psk";
-    generate.wireguard.psk = true;
-  };
-  idr.secrets.proxy-password = {
-    sopsFile = ./proxy.enc.json;
-    key = "password";
-    generate.password = {};
   };
   idr.oidc-tokens.ci.proxy = grant.exposed.root.environment;
 }
@@ -582,17 +567,16 @@ in {
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the monitoring role";
 
   config = lib.mkIf cfg.enable {
-    system.services.public-status = {config, ...}: {
+    system.services.public-status = {
       imports = [top.inputs.ops-services.modules.service.uptime-monitor];
       idr.mesh.id = "a1a1a1a1a1a1";
       uptime-monitor = {
         dashboardDomain = "status.example.com";
         checkHosts = ["api.example.com" "auth.example.com"];
       };
-      idr.secrets.ingress-psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.envoy.gateways.public = {
         id = "b2b2b2b2b2b2";
-        psk = top.idr-lib.secretSourceOf config.idr.secrets.ingress-psk;
+        psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         # The monitoring role declares this certificate in its flake-module.nix.
         ingress.certificates = [top.config.idr.secrets."tls-${(lib.importJSON ./meta.json).id}".certificate];
       };
@@ -1028,12 +1012,11 @@ in {
   # ... generated role declarations
 
   config = lib.mkIf cfg.enable {
-    system.services.public-status = {config, ...}: {
+    system.services.public-status = {
       # ... imports, mesh ID, uptime-monitor settings and ingress
-      idr.secrets.egress-psk = {sopsFile = ./egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.envoy.gateways.outbound = {
         id = "c3c3c3c3c3c3";
-        psk = top.idr-lib.secretSourceOf config.idr.secrets.egress-psk;
+        psk = {sopsFile = ./egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       };
     };
   };

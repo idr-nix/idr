@@ -152,7 +152,7 @@ extend the database service as follows.
 
 ```nix
 # In the catalog role
-system.services.catalog = {config, ...}: {
+system.services.catalog = {
   imports = [
     top.inputs.idr.modules.service.weaviate
     top.inputs.idr.modules.service.envoy-gateways
@@ -161,14 +161,9 @@ system.services.catalog = {config, ...}: {
     ENABLE_MODULES = "text2vec-openai";
     OPENAI_APIKEY = {sopsFile = ./provider.enc.json; key = "api-key";};
   };
-  idr.secrets.egress-psk = {
-    sopsFile = ./egress.enc.json;
-    key = "psk";
-    generate.wireguard.psk = true;
-  };
   idr.envoy.gateways.provider = {
     id = egressId;
-    psk = top.idr-lib.secretSourceOf config.idr.secrets.egress-psk;
+    psk = {sopsFile = ./egress.enc.json; key = "psk"; generate.wireguard.psk = true;};
     egress.hosts = ["api.openai.com:443"];
   };
 };

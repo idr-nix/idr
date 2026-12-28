@@ -77,7 +77,7 @@ in {
               endpoint = "${s3.idr.mesh.id}.mesh:${toString s3.idr.ceph-rgw.port}";
               insecure = true;
               access_key_id = accessKey;
-              secret_access_key = top.idr-lib.secretSourceOf rgw.users.mimir.keys.${accessKey};
+              secret_access_key = rgw.users.mimir.keys.${accessKey};
             };
           };
           blocks_storage.s3.bucket_name = "mimir-blocks";
@@ -159,11 +159,10 @@ of your choice.
 
 ```nix
 # nix/role/metrics/nixos-module.nix, in the role's config
-system.services.mimir = {config, ...}: {
-  idr.secrets.alerts-psk = {sopsFile = ./alerting-psk.enc.json; key = "mimir"; generate.wireguard.psk = true;};
+system.services.mimir = {
   idr.mimir.alertmanager = {
     id = "a1e100000001";
-    psk = top.idr-lib.secretSourceOf config.idr.secrets.alerts-psk;
+    psk = {sopsFile = ./alerting-psk.enc.json; key = "mimir"; generate.wireguard.psk = true;};
   };
   idr.mimir.rules.anonymous.operations.disks.rules = [{
     alert = "DiskAlmostFull";

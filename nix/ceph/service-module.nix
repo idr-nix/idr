@@ -892,7 +892,7 @@ in {
             description = "The other cluster's `mons`.";
           };
           psk = mkOption {
-            type = secretType;
+            type = top.idr-lib.types.sharedSecret;
             description = "The preshared key with the other cluster's service on the mesh: the `psk` of the client that it declares for this cluster.";
           };
           entity = mkOption {
@@ -901,7 +901,7 @@ in {
             description = "The entity of the other cluster as which this cluster reaches it: one of its `clients`, with this cluster's mesh ID as its `meshId`.";
           };
           key = mkOption {
-            type = secretType;
+            type = top.idr-lib.types.sharedSecret;
             description = "The entity's key.";
           };
         };
@@ -1602,7 +1602,7 @@ in {
                 description = "The access key of a system user of the master zone, of `users` there, with `system = true`.";
               };
               secret_key = mkOption {
-                type = secretType;
+                type = top.idr-lib.types.sharedSecret;
                 description = "Its secret key.";
               };
             };

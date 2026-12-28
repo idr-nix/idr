@@ -81,15 +81,14 @@ top: {config, lib, ...}: let
   s3 = top.self.nixosConfigurations.gateway-a.config.system.services.s3.idr;
   # What the replicas and the backend each need, by their mesh ID.
   storageClient = id: {
-    idr.mesh.peers.${s3.mesh.id}.psk = top.idr-lib.secretSourceOf s3.mesh.peers.${id}.psk;
+    idr.mesh.peers.${s3.mesh.id}.psk = s3.mesh.peers.${id}.psk;
   };
 in {
   key = toString ./nixos-module.nix;
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the trace store role";
 
   config = lib.mkIf cfg.enable {
-    system.services.tempo = {config, ...}: {
-      idr.secrets.kafka-psk = {sopsFile = ./kafka-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+    system.services.tempo = {
       imports =
         [
           top.inputs.idr.modules.service.tempo
@@ -107,7 +106,7 @@ in {
           inherit backendId;
           kafka = {
             id = "4b61666b6101";
-            psk = top.idr-lib.secretSourceOf config.idr.secrets.kafka-psk;
+            psk = {sopsFile = ./kafka-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
           };
         };
         settings = {
@@ -120,7 +119,7 @@ in {
               insecure = true;
               forcepathstyle = true;
               access_key = accessKey;
-              secret_key = top.idr-lib.secretSourceOf ceph.cluster.rgw.users.tempo.keys.${accessKey};
+              secret_key = ceph.cluster.rgw.users.tempo.keys.${accessKey};
             };
           };
           backend_worker.compaction.block_retention = "168h";
@@ -290,13 +289,12 @@ object store:
 
 ```nix
 # nix/role/traces/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.tempo = {config, ...}: {
+system.services.tempo = {
   # ...
   imports = [top.inputs.idr.modules.service.envoy-gateways];
-  idr.secrets.egress-psk = {sopsFile = ./egress-psk.enc.json; key = "egress"; generate.wireguard.psk = true;};
   idr.envoy.gateways.outbound = {
     id = "c3c3c3c3c3c3";
-    psk = top.idr-lib.secretSourceOf config.idr.secrets.egress-psk;
+    psk = {sopsFile = ./egress-psk.enc.json; key = "egress"; generate.wireguard.psk = true;};
     egress.hosts = ["s3.example.com:443"];
   };
   idr.tempo.settings.storage.trace = {

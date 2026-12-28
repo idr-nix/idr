@@ -59,7 +59,7 @@ in {
               bucket_lookup_type = "path-style";
               bucket_name = "profiles";
               access_key_id = accessKey;
-              secret_access_key = top.idr-lib.secretSourceOf rgw.users.pyroscope.keys.${accessKey};
+              secret_access_key = rgw.users.pyroscope.keys.${accessKey};
             };
           };
           limits.retention_period = "14d";
@@ -140,14 +140,13 @@ in {
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the collector role";
 
   config = lib.mkIf cfg.enable {
-    system.services.alloy = {config, ...}: {
+    system.services.alloy = {
       imports = [top.inputs.idr.modules.service.alloy];
-      idr.secrets.pyroscope-psk = {sopsFile = ./pyroscope-psk.enc.json; key = "pyroscope"; generate.wireguard.psk = true;};
       idr.mesh.id = "cccccccccccc";
       idr.alloy.sinks.profiles = {
         kind = "pyroscope";
         id = "aaaaaaaaaaab";
-        psk = top.idr-lib.secretSourceOf config.idr.secrets.pyroscope-psk;
+        psk = {sopsFile = ./pyroscope-psk.enc.json; key = "pyroscope"; generate.wireguard.psk = true;};
       };
       idr.alloy.routes = [{signals = ["profiles"]; to = ["profiles"];}];
     };

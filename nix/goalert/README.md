@@ -53,10 +53,9 @@ in {
     id = oncallId;
     singleton.enable = true;
   };
-  idr.secrets.edge = {sopsFile = ./edge.enc.json; key = "psk"; generate.wireguard.psk = true;};
   idr.envoy.gateways.public = {
     id = edgeId;
-    psk = top.idr-lib.secretSourceOf config.idr.secrets.edge;
+    psk = {sopsFile = ./edge.enc.json; key = "psk"; generate.wireguard.psk = true;};
     ingress.tlsListeners = ["https"];
   };
   idr.goalert = {

@@ -15,7 +15,7 @@ resolve `db.example.net` independently of the zones this role serves.
 
 ```nix
 # In the DNS role, dnsId and egressId are the services' mesh IDs.
-system.services.dns = {config, ...}: {
+system.services.dns = {
   imports = [
     top.inputs.idr.modules.service.pdns
     top.inputs.idr.modules.service.envoy-gateways
@@ -28,14 +28,9 @@ system.services.dns = {config, ...}: {
     dns-udp = {proto = "udp"; port = 53; sources = top.idr-lib.allNetworks;};
     dns-tcp = {proto = "tcp"; port = 53; sources = top.idr-lib.allNetworks;};
   };
-  idr.secrets.egress = {
-    sopsFile = ./egress.enc.json;
-    key = "psk";
-    generate.wireguard.psk = true;
-  };
   idr.envoy.gateways.database = {
     id = egressId;
-    psk = top.idr-lib.secretSourceOf config.idr.secrets.egress;
+    psk = {sopsFile = ./egress.enc.json; key = "psk"; generate.wireguard.psk = true;};
     egress.hosts = ["db.example.net:5432"];
   };
   idr.pdns = {

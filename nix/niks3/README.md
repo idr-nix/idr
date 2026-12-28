@@ -29,7 +29,7 @@ in {
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the binary cache";
 
   config = lib.mkIf cfg.enable {
-    system.services.cache = {config, ...}: {
+    system.services.cache = {
       imports = [top.inputs.idr.modules.service.niks3];
       idr.mesh.id = id;
       idr.mesh.rolling.enable = true;
@@ -41,14 +41,9 @@ in {
         psk = {sopsFile = ./objects-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         names = ["objects.internal.example.com"];
       };
-      idr.secrets.ingress-psk = {
-        sopsFile = ./ingress-psk.enc.json;
-        key = "psk";
-        generate.wireguard.psk = true;
-      };
       idr.envoy.gateways.public = {
         id = ingressId;
-        psk = top.idr-lib.secretSourceOf config.idr.secrets.ingress-psk;
+        psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       };
 
       idr.niks3 = {

@@ -1148,7 +1148,7 @@ system.services.ceph-b = {
     zone.endpoints = ["http://e5e5e5e5e5e5.mesh"];
     zone.system_key = {
       access_key = "AKIAEXAMPLESYNC00001";
-      secret_key = top.idr-lib.secretSourceOf
+      secret_key =
         top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph.cluster.rgw.users.sync.keys.AKIAEXAMPLESYNC00001;
     };
     master = "http://b2b2b2b2b2b2.mesh";
@@ -1311,9 +1311,9 @@ in {
     meshId = "c0c0c0c0c0c0";
     fsid = "6f1c2a34-9d0e-4b7a-8c15-2e9f0a1b3c4d";
     mons = ["a" "b" "c"];
-    psk = top.idr-lib.secretSourceOf client.psk;
+    psk = client.psk;
     inherit (client) entity;
-    key = top.idr-lib.secretSourceOf client.key;
+    key = client.key;
   };
   cluster = {
     auth."client.rbd-mirror.a".key = cephxKey ./rbd-mirror-a.enc.json;
@@ -1335,7 +1335,7 @@ system.services.ceph-b.idr.ceph.clients.fs-peer = let
 in {
   entity = "client.mirror-remote";
   meshId = "c0c0c0c0c0c0";
-  psk = top.idr-lib.secretSourceOf sender.peers.site-b.psk;
+  psk = sender.peers.site-b.psk;
   key = cephxKey ./mirror-remote.enc.json;
   caps = {
     mon = "allow r";
@@ -1360,7 +1360,7 @@ system.services.ceph.idr.ceph = {
     mons = ["x"];
     psk = {sopsFile = ./site-b-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     entity = "client.mirror-remote";
-    key = top.idr-lib.secretSourceOf
+    key =
       top.self.nixosConfigurations.storage-b.config.system.services.ceph-b.idr.ceph.clients.fs-peer.key;
   };
   cluster = {

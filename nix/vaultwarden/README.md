@@ -26,7 +26,7 @@ system.services.db.idr.postgresql.clients.vault = {
 
 ```nix
 # In the vault role
-system.services.vault = {config, ...}: let
+system.services.vault = let
   db = top.self.nixosConfigurations.db1.config.system.services.db;
 in {
   imports = [
@@ -37,10 +37,9 @@ in {
     id = vaultId;
     singleton.enable = true;
   };
-  idr.secrets.edge = {sopsFile = ./edge.enc.json; key = "psk"; generate.wireguard.psk = true;};
   idr.envoy.gateways.public = {
     id = edgeId;
-    psk = top.idr-lib.secretSourceOf config.idr.secrets.edge;
+    psk = {sopsFile = ./edge.enc.json; key = "psk"; generate.wireguard.psk = true;};
     ingress.tlsListeners = ["https"];
   };
   idr.vaultwarden = {
@@ -344,12 +343,11 @@ TCP port 443. A publisher needs the same settings. The egress role imports
 
 ```nix
 # In the vault-team role, in place of the ingress and the server's `client`
-system.services.vault-team = {config, ...}: {
+system.services.vault-team = {
   imports = [top.inputs.idr.modules.service.envoy-gateways];
-  idr.secrets.egress = {sopsFile = ./egress.enc.json; key = "psk"; generate.wireguard.psk = true;};
   idr.envoy.gateways.outbound = {
     id = egressId;
-    psk = top.idr-lib.secretSourceOf config.idr.secrets.egress;
+    psk = {sopsFile = ./egress.enc.json; key = "psk"; generate.wireguard.psk = true;};
     egress.hosts = ["vault.partner.example:443"];
   };
   idr.vaultwarden.server.url = "https://vault.partner.example";
@@ -434,10 +432,9 @@ system.services.vault = {config, ...}: let
   smtp = config.idr.kumomta-client.vault;
 in {
   imports = [mail.idr.kumomta.clients.vault.module];
-  idr.secrets.office = {sopsFile = ./office.enc.json; key = "psk"; generate.wireguard.psk = true;};
   idr.envoy.gateways.office = {
     id = officeId;
-    psk = top.idr-lib.secretSourceOf config.idr.secrets.office;
+    psk = {sopsFile = ./office.enc.json; key = "psk"; generate.wireguard.psk = true;};
     ingress.tlsListeners = ["https"];
   };
   idr.vaultwarden = {

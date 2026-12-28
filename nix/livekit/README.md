@@ -135,7 +135,7 @@ in {
     proto = "udp";
     port = config.idr.livekit.settings.rtc.udp_port;
   };
-  idr.secrets.turn = top.inputs.idr.lib.secretSourceOf turn.idr.secrets.rest;
+  idr.secrets.turn = turn.idr.secrets.rest;
   idr.livekit.settings.rtc.turn_servers = [{
     host = "turn.example.com";
     port = 3478;

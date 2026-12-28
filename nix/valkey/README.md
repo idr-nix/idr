@@ -233,7 +233,7 @@ file from its systemd credentials.
 system.services.shop = {config, ...}: let
   roots = config.idr.secrets.orders-roots;
 in {
-  idr.secrets.orders-roots = top.idr-lib.secretSourceOf top.config.idr.secrets."roots-${ordersId}";
+  idr.secrets.orders-roots = top.config.idr.secrets."roots-${ordersId}";
   idr.secrets-restarts = [roots.restartTarget];
   systemd.service.serviceConfig.LoadCredential = "orders-ca.pem:${roots.path}";
 };

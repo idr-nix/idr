@@ -81,16 +81,11 @@ with uplink DNS and a route to TCP port 443.
 
 ```nix
 # In the antivirus role, alongside feed.seed
-system.services.antivirus = {config, ...}: {
+system.services.antivirus = {
   imports = [top.inputs.idr.modules.service.envoy-gateways];
-  idr.secrets.mirror = {
-    sopsFile = ./mirror.enc.json;
-    key = "psk";
-    generate.wireguard.psk = true;
-  };
   idr.envoy.gateways.outbound = {
     id = egressId;
-    psk = top.idr-lib.secretSourceOf config.idr.secrets.mirror;
+    psk = {sopsFile = ./mirror.enc.json; key = "psk"; generate.wireguard.psk = true;};
     egress.hosts = ["mirror.example.com:443"];
   };
   idr.clamav.feed = {

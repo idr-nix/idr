@@ -42,7 +42,7 @@
         process.argv = ["true"];
         idr.envoy.gateways.public = {
           id = "333333333333";
-          psk = {
+          psk = top.idr-lib.secretFrom "declared" {
             sopsFile = role + "/psk.enc.json";
             key = "psk";
           };
@@ -62,6 +62,7 @@
           psk = {
             sopsFile = role + "/psk.enc.json";
             key = "psk";
+            generate.wireguard.psk = true;
           };
           egress.secrets.api-key = {
             template = "Bearer $KEY";
@@ -124,11 +125,15 @@
   };
   rules = rulesFor (appHost {recipientMachines = [gateway];});
   keyRule = rule "api-key.enc.json";
+  generated = service: peer: map (request: request.generate) (top.idr-lib.secretGenerationRequests service.idr.mesh.peers.${peer}.psk.source);
   plain = source: !(source ? previousOf || source ? retainFor);
 in
   lib.assertMsg (plain unlisted.system.services.app.idr.envoy.gateways.external.psk
     && plain (top.idr-lib.secretSourceOf localGateway.system.services.egress.idr.mesh.peers."222222222222".psk))
   "An ordinary shared PSK must not require the other project to understand retention."
+  && lib.assertMsg (generated unlisted.system.services.app "444444444444"
+    == [{wireguard.psk = true;}]
+    && generated localGateway.system.services.egress "222222222222" == [{wireguard.psk = true;}]) "Both machines must ask for a PSK written in place with the same generator."
   && lib.assertMsg (builtins.elem (rule "certs.enc.json" [(key ./fixtures/gateway-host.json)]) rules) "A gateway's certificate must be readable by the machines its declaration lists, and only them."
   && lib.assertMsg (builtins.elem (keyRule [(key ./fixtures/gateway-host.json)]) rules) "A nested gateway input must be readable by an explicitly listed machine of another project."
   && lib.assertMsg (lib.all (entry: entry.rule.path_regex != (keyRule []).rule.path_regex) (rulesFor unlisted)) "An unlisted external gateway must not add a sharing rule for the nested input."

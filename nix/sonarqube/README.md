@@ -147,30 +147,17 @@ This example uses an [Envoy ingress](../envoy/README.md#gateways) that
 already serves [Authelia](../authelia/README.md) and has TLS certificates
 for both names. The ingress verifies the user's ID token and supplies
 [sign-in headers](https://docs.sonarsource.com/sonarqube-community-build/instance-administration/authentication/http-header)
-to SonarQube. Generate one cookie key in the role's flake module for
-all ingress replicas. Generate the client secret and its digest as a
-pair with [Authelia](../authelia/README.md). Keep the secret on the
-ingress and the digest on the issuer.
-
-```nix
-# In the quality role's flake-module.nix
-top: {lib, ...}: {
-  idr.secrets."quality-cookie-${(lib.importJSON ./meta.json).id}" = {
-    sopsFile = ./quality-oidc.enc.json;
-    key = "cookie";
-    generate.random.bytes = 32;
-    rotate = null;
-  };
-}
-```
+to SonarQube. All ingress replicas share the generated cookie key.
+Generate the client secret and its digest as a pair with
+[Authelia](../authelia/README.md). Keep the secret on the ingress and the
+digest on the issuer.
 
 ```nix
 # In the quality role
-system.services.quality = {config, ...}: {
-  idr.secrets.edge-psk = {sopsFile = ./quality-edge.enc.json; key = "psk"; generate.wireguard.psk = true;};
+system.services.quality = {
   idr.envoy.gateways.public = {
     id = edgeId;
-    psk = top.inputs.idr.lib.secretSourceOf config.idr.secrets.edge-psk;
+    psk = {sopsFile = ./quality-edge.enc.json; key = "psk"; generate.wireguard.psk = true;};
     ingress.tlsListeners = ["https"];
   };
   idr.sonarqube.ingress = {
@@ -181,7 +168,12 @@ system.services.quality = {config, ...}: {
       clientId = "quality";
       groups = ["engineering" "release"];
       clientSecret = {sopsFile = ./quality-oidc.enc.json; key = "client";};
-      cookieSecret = top.inputs.idr.lib.secretSourceOf top.config.idr.secrets."quality-cookie-${(lib.importJSON ./meta.json).id}";
+      cookieSecret = {
+        sopsFile = ./quality-oidc.enc.json;
+        key = "cookie";
+        generate.random.bytes = 32;
+        rotate = null;
+      };
     };
   };
 };

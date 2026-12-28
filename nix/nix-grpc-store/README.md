@@ -28,21 +28,17 @@ an [egress](../envoy/README.md#gateways):
 ```nix
 # nix/role/builder/nixos-module.nix
 config = lib.mkIf cfg.enable {
-  system.services.builder = {config, ...}: {
+  system.services.builder = {
     imports = [top.inputs.idr.modules.service.nix-grpc-store];
     idr.mesh.id = "b1b1b1b1b1b1";
-    idr.secrets = {
-      ingress-psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-      egress-psk = {sopsFile = ./egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    };
     idr.envoy.gateways = {
       public = {
         id = "e1e1e1e1e1e1";
-        psk = top.idr-lib.secretSourceOf config.idr.secrets.ingress-psk;
+        psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       };
       outbound = {
         id = "e2e2e2e2e2e2";
-        psk = top.idr-lib.secretSourceOf config.idr.secrets.egress-psk;
+        psk = {sopsFile = ./egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       };
     };
     idr.nix-grpc-store = {
@@ -342,21 +338,17 @@ config = lib.mkIf cfg.enable {
       egress = "outbound";
       files.token.template = "$ACCESS_TOKEN";
     };
-    idr.secrets = {
-      ingress-psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-      egress-psk = {sopsFile = ./egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    };
     idr.envoy.gateways = {
       # The farm's balancer over the mesh. It reaches the active
       # scheduler and the builder of each build. It serves
       # farm.example.com.
       public = {
         id = "e1e1e1e1e1e1";
-        psk = top.idr-lib.secretSourceOf config.idr.secrets.ingress-psk;
+        psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       };
       outbound = {
         id = "e2e2e2e2e2e2";
-        psk = top.idr-lib.secretSourceOf config.idr.secrets.egress-psk;
+        psk = {sopsFile = ./egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         # Where niks3 sends uploads.
         egress.hosts = ["s3.example.com:443"];
       };
@@ -388,13 +380,12 @@ config = lib.mkIf cfg.enable {
       backend.daemon = "farm-builds";
     };
   };
-  system.services.farm-builds = {config, ...}: {
+  system.services.farm-builds = {
     imports = [top.inputs.idr.modules.service.nix-daemon];
-    idr.secrets.egress-psk = {sopsFile = ./egress-psk.enc.json; key = "builds"; generate.wireguard.psk = true;};
     idr.mesh.id = "f2f2f2f2f2f2";
     idr.envoy.gateways.outbound = {
       id = "e2e2e2e2e2e2";
-      psk = top.idr-lib.secretSourceOf config.idr.secrets.egress-psk;
+      psk = {sopsFile = ./egress-psk.enc.json; key = "builds"; generate.wireguard.psk = true;};
       egress.forwardProxies.downloads.allowPublic = true;
     };
     idr.nix-daemon = {

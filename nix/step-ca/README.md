@@ -211,10 +211,9 @@ through on its `https` listener:
 
 ```nix
 # nix/role/ca/nixos-module.nix, in system.services.ca
-idr.secrets.ingress-psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
 idr.envoy.gateways.public = {
   id = "b2b2b2b2b2b2";
-  psk = top.idr-lib.secretSourceOf config.idr.secrets.ingress-psk;
+  psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
 };
 idr.step-ca.gateways = ["public"];
 ```

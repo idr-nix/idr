@@ -41,10 +41,9 @@ in {
     gzip_vary = true;
     gzip_types = "application/javascript application/json application/wasm text/css image/svg+xml";
   };
-  idr.secrets.edge-psk = {sopsFile = ./edge-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
   idr.envoy.gateways.edge = {
     id = edgeId;
-    psk = top.inputs.idr.lib.secretSourceOf config.idr.secrets.edge-psk;
+    psk = {sopsFile = ./edge-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     ingress.envoy = {
       meshClusters.${cluster} = {peer = chatId; inherit port;};
       resources.routes = [{

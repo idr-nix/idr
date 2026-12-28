@@ -198,10 +198,9 @@ in {
   ];
   idr.mesh.id = uiId;
   idr.mesh.peers.${edgeId}.names = ["auth.example.com"];
-  idr.secrets.edge = {sopsFile = ./edge.enc.json; key = "ui"; generate.wireguard.psk = true;};
   idr.envoy.gateways.public = {
     id = edgeId;
-    psk = top.idr-lib.secretSourceOf config.idr.secrets.edge;
+    psk = {sopsFile = ./edge.enc.json; key = "ui"; generate.wireguard.psk = true;};
   };
   idr.temporal-ui = {
     ingress.gateways = ["public"];

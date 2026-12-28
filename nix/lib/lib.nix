@@ -562,6 +562,22 @@ in
     in "${lib.optionalString (owner != "") "svc-${owner}--"}${lib.concatStringsSep "-" words}-${idr-lib.shortHash 8 (lib.concatStringsSep "." place)}");
 
     /**
+    # Type
+
+
+        types.sharedSecret :: OptionType
+
+
+    As `types.secret`, for a secret that belongs to a service on another
+    machine: a declared one gets a name from the option's location too, so
+    that it cannot meet a secret of this machine under the name that it has
+    there.
+    */
+    types.sharedSecret =
+      lib.types.coercedTo (lib.types.addCheck idr-lib.types.secret (value: idr-lib.isSecret value && value ? source)) idr-lib.secretSourceOf idr-lib.types.secret
+      // {inherit (idr-lib.types.secret) name description descriptionClass;};
+
+    /**
     The type of `idr.secrets.<name>`: a secret named by its attribute, which
     `identityOf` turns into the name the machine provides it under.
     */
@@ -793,17 +809,22 @@ in
     How a secret is derived, as in `idr.secrets.<name>`: a key in a SOPS
     file, a previous value, or a file generated from other sources. Each
     input is itself a source, so another machine can resolve the same tree.
+    Takes what `types.secret` takes. A secret written in place may have no
+    other declaration, so its source keeps what `generate` asks for.
     */
-    types.secretSource = let
-      source = secretSourceWith {} idr-lib.types.secretSource;
-    in
-      lib.mkOptionType {
-        name = "secretSource";
-        description = "secret source";
-        descriptionClass = "noun";
-        inherit (source) check getSubOptions;
-        merge = loc: defs: exportedSource (source.merge loc defs);
-      };
+    types.secretSource = lib.mkOptionType {
+      name = "secretSource";
+      description = "secret source";
+      descriptionClass = "noun";
+      inherit (idr-lib.types.secret) check getSubOptions;
+      merge = loc: defs: let
+        secret = idr-lib.types.secret.merge loc defs;
+        declared = lib.any (def: idr-lib.isSecret def.value) defs;
+        generation = secret.generation or null;
+      in
+        idr-lib.secretSourceOf secret
+        // lib.optionalAttrs (!declared && generation != null && generation.part == "private" && !generation.next) {inherit generation;};
+    };
 
     /**
     The source that a secret was made from, for another machine to provide
@@ -811,7 +832,7 @@ in
     */
     secretSourceOf = secret:
       exportedSource (
-        removeAttrs secret.source ["identity"]
+        removeAttrs (secret.source or (throw "Another machine cannot provide the secret at ${secret.path}, which has no source.")) ["identity"]
         // {
           secrets = lib.mapAttrs (_: idr-lib.secretSourceOf) secret.source.secrets;
           previousOf = lib.mapNullable idr-lib.secretSourceOf (secret.source.previousOf or null);
