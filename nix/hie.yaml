@@ -36,3 +36,5 @@ cradle:
       component: "exe:idr-forgejo"
     - path: "time/sources"
       component: "exe:idr-time-sources"
+    - path: "pdns/provision"
+      component: "exe:idr-pdns-provision"

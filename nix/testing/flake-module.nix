@@ -32,6 +32,7 @@ in {
       ../livekit-sip/checks/bridge.nix
       ../livekit-sip-resources/checks/resources.nix
       ../mautrix-telegram/checks/bridge.nix
+      ../pdns/checks/service.nix
     ]
     ++ lib.concatMap (directory: top.idr-lib.importModules directory top) [
       ../goose/checks
