@@ -194,13 +194,12 @@ switch to `"existing"` after bootstrap. Set `membershipCoordinator` to `null`
 to manage membership manually in an existing cluster.
 
 Host members of a cluster restart one at a time, so a change deployed to all
-of them keeps the quorum. A member waits for its turn before it stops, for at
-most a minute. A member that has not caught up within 30 seconds loses its
-turn. A stop, a shutdown and a start do not wait. The machine of the member
-whose name sorts first keeps the turns and answers the others over WireGuard
-on TCP 1021. While it is unreachable, a member restarts after ten seconds
-without a turn. Each member's journal says how long it waited and why it went
-on.
+of them keeps the quorum, in whatever order the machines are deployed. A
+member waits for its turn, and until enough others run to keep the quorum
+without it, for at most a minute. A stop, a shutdown and a start do not
+wait. Each member's machine answers the others about turns over WireGuard on
+TCP 1021. One that does not answer for ten seconds is left out. Each member's
+journal says how long it waited and why it went on.
 
 Members retain about 24 hours of revision history; current values remain.
 Configure the service's `idr.etcd.autoCompactionRetention`

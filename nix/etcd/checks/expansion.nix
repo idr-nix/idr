@@ -24,9 +24,16 @@ top: {lib, ...}: {
         };
         initialClusterState = "existing";
       };
-      # `tune` also changes the member's own unit.
+      # `move` takes no turns, as an older version of the module. `tune` also
+      # changes the member's own unit.
       moving = name: moved: {
-        move.configuration = moved;
+        move.configuration = {
+          imports = [moved];
+          system.services."idr-etcd-main@${name}" = {
+            systemd.services.turn.enable = lib.mkForce false;
+            idr.network.links.physical.routes.turn.enable = false;
+          };
+        };
         tune.configuration = {
           imports = [moved];
           system.services."idr-etcd-main@${name}".idr.etcd.settings.heartbeat-interval = 120;
@@ -118,7 +125,7 @@ top: {lib, ...}: {
       testScript = ''
         import json
         import time
-        from concurrent.futures import ThreadPoolExecutor
+        from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
         from datetime import datetime, timedelta, timezone
 
         admin = "ip netns exec physical env ETCDCTL_ENDPOINTS=https://etcd-alpha.example.test:2379 etcdctl --user=root:public-test-root "
@@ -238,13 +245,21 @@ top: {lib, ...}: {
             assert gamma.wait_until_succeeds(client + "get /application/item --print-value-only", timeout=timedelta(seconds=30)).strip() == "retained"
             assert invocations() == dict(before, gamma=joining_id)
 
-        with subtest("a setting changed on all members restarts them by turns, without a pause in the writes"):
+        with subtest("the deployment that introduces turns restarts all members by turns, in any order, without a pause in the writes"):
             before = invocations()
+            earlier = {name: len(waits(name)) for name in members}
+            for name, vm in members.items():
+                vm.succeed("systemctl stop 'idr-etcd-turn-*.socket'", f"systemctl show idr-etcd-main@{name}-turn -P LoadState | grep -Fx masked")
             gamma.succeed("rm /run/done; systemd-run --unit=writing --setenv=PATH --setenv=ETCDCTL_CACERT --setenv=ETCDCTL_ENDPOINTS --collect sh -c '"
                           "while ! test -e /run/done; do etcdctl --dial-timeout=1s --command-timeout=1s --user=application:public-test-application "
                           "put /application/turns yes && cat /proc/uptime >> /run/writes; sleep 0.1; done; touch /run/stopped'")
             gamma.wait_for_file("/run/writes")
-            switch_all("tune")
+            # Alpha's machine gives no turns before its own deployment.
+            with ThreadPoolExecutor(3) as executor:
+                followers = [executor.submit(switch, vm, "tune") for vm in (beta, gamma)]
+                wait(followers, return_when=FIRST_COMPLETED)
+                for switched in [*followers, executor.submit(switch, alpha, "tune")]:
+                    switched.result()
             written = int(gamma.succeed("wc -l < /run/writes"))
             gamma.wait_until_succeeds(f"test $(wc -l < /run/writes) -gt {written}", timeout=timedelta(seconds=30))
             gamma.succeed("touch /run/done")
@@ -263,24 +278,24 @@ top: {lib, ...}: {
             down.sort()
             writes = [float(line.split()[0]) for line in gamma.succeed("cat /run/writes").splitlines()]
             pause = max(b - a for a, b in zip(writes, writes[1:]))
-            print(f"down: {down}, longest time without a write: {pause:.2f} s, waits: {[waits(name) for name in members]}")
+            waited = [line for name in members for line in waits(name)[earlier[name]:]]
+            print(f"down: {down}, longest time without a write: {pause:.2f} s, waits: {waited}")
+            assert not any(line.startswith("Restarting") for line in waited), waited
             assert all(first[1] < second[0] for first, second in zip(down, down[1:])), down
             assert pause < 5, pause
 
-        with subtest("a member that does not return holds the next one up for its turn only"):
+        with subtest("a member waits for one that does not return, but no longer than a minute"):
             gamma.succeed(f"mv {certificate} {certificate}.away")
             assert gamma.execute("systemctl restart idr-etcd-main@gamma")[0] == 1
             before = len(waits("beta"))
-            beta.succeed("systemctl restart idr-etcd-main@beta", timeout=timedelta(seconds=60))
-            assert [line for line in waits("beta")[before:] if line.startswith("Waited") and "gamma" in line], waits("beta")
-            beta.wait_until_succeeds("systemctl show idr-etcd-main@beta-turn -P SubState | grep -Fx exited", timeout=timedelta(seconds=30))
+            beta.succeed("systemctl restart idr-etcd-main@beta", timeout=timedelta(seconds=90))
+            [line] = waits("beta")[before:]
+            seconds, reason = line.removeprefix("Restarting without a turn after ").split(" s: ")
+            assert 60 <= int(seconds) < 75 and reason == "too few other members run to keep the quorum.", line
+            beta.wait_until_succeeds("systemctl show idr-etcd-main@beta-turn -P SubState | grep -Fx exited", timeout=timedelta(seconds=60))
 
-        with subtest("without a leader, a member does not wait for a held turn, and voters restart without the coordinator"):
+        with subtest("without a leader, a member does not wait, and voters restart without the coordinator"):
             beta.shutdown()
-            gamma.succeed(f"mv {certificate}.away {certificate}", "systemctl start idr-etcd-main@gamma")
-            gamma.wait_until_succeeds("systemctl is-active idr-etcd-main@gamma-turn", timeout=timedelta(seconds=30))
-            gamma.succeed(f"mv {certificate} {certificate}.away")
-            assert gamma.execute("systemctl restart idr-etcd-main@gamma")[0] == 1
             before = len(waits("alpha"))
             alpha.succeed("systemctl restart idr-etcd-main@alpha.service", timeout=timedelta(seconds=60))
             assert [line.split(": ")[-1] for line in waits("alpha")[before:]] == ["the cluster has no leader."], waits("alpha")

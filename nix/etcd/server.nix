@@ -96,7 +96,21 @@ top: {
   # Apart from admission, which waits for the RBAC controller, and with it for
   # the restart of the member itself.
   turnListener = listener "turn" turn.port;
-  keepers = lib.optionals raft (lib.filter turn.keeps members);
+  turnMembers = lib.optionals raft clustered;
+  turnSocket = instance: let
+    early = ["sysinit-reactivation.target"];
+    socket = peerSocket (turnListener instance) {};
+  in
+    socket
+    // {
+      value = lib.mkMerge [
+        socket.value
+        {
+          before = early;
+          wantedBy = early;
+        }
+      ];
+    };
   peerSocket = listener: settings:
     lib.nameValuePair listener.unit (physical.socket {
       wantedBy = ["sockets.target"];
@@ -228,11 +242,11 @@ top: {
         port = membershipPort;
         destinations = [instance.peers.${instance.membershipCoordinator}.address];
       };
-      turn = lib.mkIf (peers != [] && !turn.keeps instance) {
+      turn = lib.mkIf (peers != []) {
         inherit interface;
         proto = "tcp";
         inherit (turn) port;
-        destinations = [instance.peers.${turn.keeper instance}.address];
+        destinations = peers;
       };
     };
   };
@@ -258,7 +272,7 @@ top: {
       })
       cfg.privateNetwork.peers)
     ++ fromPeers membershipPort (lib.attrValues coordinators)
-    ++ fromPeers turn.port keepers;
+    ++ fromPeers turn.port turnMembers;
   inputRules = lib.concatMapStringsSep "\n" (rule: let
     family =
       if lib.hasInfix ":" rule.source
@@ -435,7 +449,7 @@ in {
       # Serialize requests so two first starts cannot both propose a learner.
       systemd.sockets =
         lib.mapAttrs' (_: instance: peerSocket (admissionListener instance) {MaxConnections = 1;}) coordinators
-        // lib.listToAttrs (map (instance: peerSocket (turnListener instance) {}) keepers);
+        // lib.listToAttrs (map turnSocket turnMembers);
       systemd.network = {
         enable = true;
         netdevs.${interface} = {
@@ -542,7 +556,7 @@ in {
             };
           }))
         controllers
-        // lib.listToAttrs (map (instance: lib.nameValuePair "${(turnListener instance).unit}@" (turn.service pkgs instance)) keepers)
+        // lib.listToAttrs (map (instance: lib.nameValuePair "${(turnListener instance).unit}@" (turn.service pkgs instance)) turnMembers)
         // lib.mapAttrs' (_: instance:
           lib.nameValuePair instance.unit {
             requires = lib.optional (!physical.enabled) deviceUnit;
@@ -555,7 +569,7 @@ in {
       idr.telemetry.sources.idr-etcd = {
         units =
           lib.optional raft "idr-etcd-wg-keys.service"
-          ++ lib.concatMap (unit: ["${unit}.socket" "${unit}@.service"]) (map admissionUnit (lib.attrValues coordinators) ++ map (instance: (turnListener instance).unit) keepers)
+          ++ lib.concatMap (unit: ["${unit}.socket" "${unit}@.service"]) (map admissionUnit (lib.attrValues coordinators) ++ map (instance: (turnListener instance).unit) turnMembers)
           ++ lib.concatMap (name: ["${tlsUnit name}.service" "idr-etcd-tls-renew-${name}.service" "idr-etcd-tls-renew-${name}.timer"]) (lib.attrNames issuing);
         # One definition each: members whose names become alike conflict
         # instead of one hiding the other.

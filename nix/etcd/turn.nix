@@ -1,14 +1,14 @@
-# Turns by which the host members of a cluster restart. The machine of the
-# first of them keeps whose turn it is, also while its own member is down, and
-# serves the others on the members' private network.
-{top}: rec {
+# Turns by which the host members of a cluster restart. Each member's machine
+# keeps whose turn it is, also while its own member is down, and serves the
+# others on the members' private network.
+{top}: let
+  inherit (import ./host-names.nix {inherit top;}) peerURL;
+in rec {
   # Only privileged processes may bind it.
   port = 1021;
-  keeper = instance: builtins.head (builtins.sort builtins.lessThan ([instance.name] ++ builtins.attrNames instance.peers));
-  keeps = instance: instance.peers != {} && keeper instance == instance.name;
   state = instance: "etcd-turn-${top.idr-lib.shortHash 16 "${instance.cluster}@${instance.name}"}";
-  # The keeper's own member and the service for the others share the state, and
-  # with it the user.
+  # The machine's own member and the service for the others share the state,
+  # and with it the user.
   sharing = instance: {
     User = state instance;
     RuntimeDirectory = state instance;
@@ -17,7 +17,7 @@
   };
   script = pkgs:
     pkgs.writers.writeNu "idr-etcd-turn" {
-      makeWrapperArgs = ["--prefix" "PATH" ":" (pkgs.lib.makeBinPath [pkgs.coreutils pkgs.netcat pkgs.util-linux])];
+      makeWrapperArgs = ["--prefix" "PATH" ":" (pkgs.lib.makeBinPath [pkgs.coreutils pkgs.curl pkgs.netcat pkgs.util-linux])];
     } (builtins.readFile ./turn.nu);
 
   # systemd stops this unit before the member and starts it after, so that the
@@ -33,22 +33,27 @@
       inherit port;
       unit = "${unit}.service";
       metrics = metricsURL;
-      keeper = keeper instance;
-      address = instance.peers.${keeper instance}.address or null;
+      members = peerURL "::1";
+      machines = map (name: {
+        inherit name;
+        address = instance.peers.${name}.address or null;
+      }) (builtins.sort builtins.lessThan ([instance.name] ++ builtins.attrNames instance.peers));
       directory = "/run/${state instance}";
     };
   in {
     description = "Take turns to restart etcd member ${instance.cluster}@${instance.name}";
     after = ["${unit}.service"];
     partOf = ["${unit}.service"];
-    # The target starts it beside a member that already runs.
-    wantedBy = ["${unit}.service" "multi-user.target"];
+    # A switch reaches this target before it restarts the member, also when this
+    # unit is new.
+    before = ["sysinit-reactivation.target"];
+    wantedBy = ["${unit}.service" "sysinit-reactivation.target" "multi-user.target"];
     # A switch that restarted it for its own change would do so without a turn,
     # and the restart of the member could then find it stopped already.
     restartIfChanged = false;
     stopIfChanged = false;
     serviceConfig =
-      pkgs.lib.optionalAttrs (keeps instance) (sharing instance)
+      sharing instance
       // {
         Type = "exec";
         ExecStart = "-${script pkgs} finish ${settings}";
