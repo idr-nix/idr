@@ -340,11 +340,7 @@ guardJob ns = do
       status <- lookupEnv "SERVICE_RESULT"
       allowed <- case found of
         Just r | phase r == "starting" && reason r == unannounced -> pure (Right False)
-        Just r | phase r == "starting" && status == Just "success" -> do
-          inv <- property ns "InvocationID"
-          if inv == invocation r
-            then tryBegin ns r Turn.ValidateDrain
-            else pure (Left "Workload invocation changed")
+        Just r | phase r == "starting" && status == Just "success" -> validate j (3 :: Int) r
         _ -> pure (Left "Drain hook timed out or failed")
       -- A newer deployment can roll back while this job waits for a
       -- reservation or runs its restart check. Only the still-blocked
@@ -372,6 +368,23 @@ guardJob ns = do
           -- before the switch goes on, which waits for the job until then.
           failed <- report why result `finally` cancel j
           void (request Turn.Release ns failed Nothing)
+    -- The agent can also restart after the drain hook, which costs the
+    -- registration and the turn. The workload then withdraws again.
+    validate j attempts r
+      | phase r == "starting" && reason r == unannounced = pure (Right False)
+      | otherwise = do
+          inv <- property ns "InvocationID"
+          if inv /= invocation r
+            then pure (Left "Workload invocation changed")
+            else
+              tryBegin ns r Turn.ValidateDrain >>= \case
+                Left why | kind j /= "stop" && attempts > 1 -> do
+                  logLine (unitName ns ++ ": withdrawing again: " ++ why)
+                  trySync (drain ns >> loadResult ns) >>= \case
+                    Right (Just again) | operation again == operation r && phase again == "starting" -> validate j (attempts - 1) again
+                    Right _ -> pure (Left why)
+                    Left err -> pure (Left (describe err))
+                decision -> pure decision
     report why result = do
       r <- result
       let failed = r {phase = "failed", reason = why ++ ": " ++ reason r}

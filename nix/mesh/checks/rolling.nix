@@ -339,6 +339,15 @@ top: {lib, ...}: {
               assert inv(beta) != before
               all_ready()
 
+          with subtest("a registration lost after routing grace requires a fresh withdrawal too"):
+              before = inv(beta)
+              beta.succeed("touch /run/hold-beta", "systemctl --no-block restart rolling.service")
+              beta.wait_until_succeeds("pgrep -f [m]esh-restart-check")
+              beta.succeed("systemctl restart idr-mesh-agent.service", "rm /run/hold-beta")
+              phase(beta, "ready")
+              assert inv(beta) != before
+              all_ready()
+
           with subtest("a refused restart cancels the waiting systemd job and preserves its process"):
               beta.succeed("touch /run/mesh-test-unready-beta")
               alpha.wait_until_succeeds(f"{admin} get {prefix}health/ --prefix --print-value-only | jq -es 'any(.state == \"unready\")'")
