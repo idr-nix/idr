@@ -96,7 +96,8 @@ For initial passwords configure a [password volume](#replicas) and
 user can change a password over LDAP. No reader or administrator can reset
 it. OpenLDAP accepts a temporary password for a restricted bind. A client
 that checks only whether the bind succeeded can mistakenly grant access.
-Use only clients that enforce the change for these users.
+Use only clients that enforce the change for these users, or
+[exclude them](../dex/README.md#directory-accounts) in the client's search.
 
 A user can also delete the own password. The entry then stays searchable
 without a login, and redeploying the same hash does not bring one back:

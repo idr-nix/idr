@@ -74,7 +74,8 @@ takes one deployment in either order.
 Use the imported client's credential settings so it can follow both
 the name and password. Restart on a change or select `onChange = "reload"`
 for a client that rereads the credential file. Use fixed logins when an
-external system depends on the name. When rolling application code back
+external system depends on the name. [Dex](../nix/dex/README.md#rotate-secrets)
+rotates its clients' IDs and secrets in the same way. When rolling application code back
 after expiry, keep the current credentials.
 
 For [Authelia storage](../nix/authelia/README.md#state-and-backups),

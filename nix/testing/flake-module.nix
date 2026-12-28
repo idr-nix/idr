@@ -19,6 +19,7 @@ in {
       ../continuwuity/checks/ha.nix
       ../continuwuity/checks/rtc.nix
       ../continuwuity/checks/server.nix
+      ../dex/checks/service.nix
       ../element-web/checks/web.nix
       ../envoy/checks/forward-proxy.nix
       ../etcd/admission/checks/admission.nix

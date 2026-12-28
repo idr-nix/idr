@@ -138,6 +138,7 @@ and run `nix run "git+https://github.com/idr-nix/idr" -- idr-mk-project .`
 - [Nix daemons of services](./nix/nix-daemon/README.md)
 - [agentgateway](./nix/agentgateway/README.md)
 - [Authelia](./nix/authelia/README.md)
+- [Dex](./nix/dex/README.md)
 - [Vaultwarden](./nix/vaultwarden/README.md)
 - [niks3 binary caches](./nix/niks3/README.md)
 - [Coraza HTTP inspection](./nix/coraza/README.md)
