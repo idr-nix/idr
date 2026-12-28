@@ -157,11 +157,12 @@ replicas and deployments restart them in turn. No directory state needs a
 backup. A revocation takes full effect for new binds after all replicas
 have updated. Applications can retain existing sessions.
 
-For user-managed passwords, use a [mesh singleton](../mesh/README.md#a-single-active-instance)
-with a dedicated, exclusively mounted block volume. Configure all candidates
-with the same mesh ID, volume and service UID. For example, declare a
-[Ceph RBD image and client](../ceph/README.md#clients) for the directory,
-then extend the role above.
+For user-managed passwords, the directory runs as a
+[mesh singleton](../mesh/README.md#a-single-active-instance) on a Ceph RBD
+image with exclusive locking. Declare the image and a
+[Ceph client](../ceph/README.md#clients) for storage, whose mesh ID differs
+from the directory's. Configure all candidates with the same IDs, image
+and service UID, then extend the role above.
 
 ```nix
 # In the directory role's config = lib.mkIf cfg.enable { ... }
@@ -171,31 +172,28 @@ users.users.directory = {
   group = "directory";
   uid = 15100;
 };
-system.services.directory = {config, ...}: {
-  imports = [
-    top.inputs.idr.modules.service.ldap
-    top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph.clients.directory.module
-  ];
+system.services.directory = {
+  imports = [top.inputs.idr.modules.service.ldap];
   idr.mesh.id = id;
   # ... domain, users and applications
-  idr.ceph-client.directory.rbd.maps."rbd/directory".mount = {
-    path = config.idr.ldap.passwordVolume.mount;
-    fsType = "ext4";
-  };
-  idr.ldap.passwordVolume = {
-    mount = "/srv/directory";
-    user = "directory";
+  idr.ldap.passwordVolume = {user = "directory"; client = "directory"; image = "rbd/directory";};
+  services.storage = {
+    imports = [top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph.clients.directory.module];
+    idr.mesh.id = storageId;
   };
 };
 ```
 
 Keep the same set of password secrets and declarations on every
 candidate. A candidate with an older declaration waits for the current
-deployment before it can serve. Only the elected machine serves LDAP. During takeover, new binds wait for
-the previous owner to release the image and the new owner to start.
-Clients should retry by name. Keep the volume configured even when the
-last user-managed password is removed. Back up the image and keep the
-team input and role secrets. Restoring an older image can restore older
+deployment before it can serve. Only the elected machine mounts the image
+and serves LDAP. During takeover, new binds wait for the previous owner to
+release the image and the new owner to start. The new owner has 240
+seconds by default to become ready, allowing 180 seconds for RBD
+attachment. It yields to another candidate if the timeout expires. Clients
+should retry by name. Keep the volume configured even when the last
+user-managed password is removed. Back up the image and keep the team
+input and role secrets. Restoring an older image can restore older
 passwords.
 
 To add or replace a candidate, enable the role with the same storage

@@ -36,6 +36,13 @@ top: {
     lib.mapAttrs (_: lib.mkDefault) (lib.intersectAttrs fields member);
   volume = cfg.passwordVolume;
   persistent = volume != null;
+  storage = "${unit}-storage";
+  attach = "${storage}-ceph-${
+    if persistent
+    then volume.client
+    else ""
+  }-attach";
+  mount = "/srv/${runtime}";
   check = lib.init config.idr.mesh.declarations.directory.check ++ ["/run/${runtime}/loaded.json"];
   team = lib.filterAttrs (_: member: !(member.system or false)) top.idr-lib.team;
   server = pkgs.replaceVars ./slapd.conf {
@@ -70,16 +77,20 @@ in {
   options.idr.ldap = {
     passwordVolume = mkOption {
       default = null;
-      description = "Exclusive shared volume for user-managed passwords. Enables active/passive mesh failover. Keep it configured on every candidate.";
+      description = "Exclusive Ceph RBD image for user-managed passwords. Enables active/passive mesh failover. Keep it configured on every candidate.";
       type = types.nullOr (types.submodule {
         options = {
-          mount = mkOption {
-            type = types.strMatching "(/[A-Za-z0-9_-][A-Za-z0-9._-]*)+";
-            description = "Dedicated mount point of the same exclusive block volume on each candidate.";
-          };
           user = mkOption {
             type = types.addCheck (types.strMatching "[a-z_][a-z0-9_-]*") (user: user != "root");
             description = "Dedicated non-root system account with the same UID on each candidate.";
+          };
+          client = mkOption {
+            type = types.nonEmptyStr;
+            description = "Ceph client configured in services.storage.";
+          };
+          image = mkOption {
+            type = types.nonEmptyStr;
+            description = "Exclusive RBD pool/image for the password database.";
           };
         };
       });
@@ -161,7 +172,13 @@ in {
           };
         })
         cfg.clients);
-      singleton.enable = lib.mkIf persistent true;
+      singleton = lib.mkIf persistent {
+        enable = true;
+        units = [storage attach];
+        # The lease's readiness clock starts before RBD attachment. Allow
+        # its full 180 seconds, then 60 to load the directory.
+        healthTimeoutSeconds = lib.mkDefault 240;
+      };
       declarations.directory = lib.mkIf persistent {
         file = contents;
         secrets = lib.attrValues directory.secrets;
@@ -172,12 +189,22 @@ in {
     idr.secrets-used = lib.attrValues secrets;
     idr.secrets-restarts = lib.unique (map (s: s.restartTarget) (lib.attrValues secrets));
 
-    process.argv = [load contents server suffix "${pkgs.openldap}/libexec/slapd" "ldap://[::]:${toString cfg.port}"] ++ lib.optionals persistent (["${volume.mount}/ldap"] ++ check);
+    # The image keeps a mesh connection of its own. Fencing the directory
+    # would otherwise cut the old owner off while it flushes and detaches.
+    services.storage = lib.mkIf persistent {
+      imports = [top.self.modules.service.mesh];
+      idr.ceph-client.${volume.client}.rbd.maps.${volume.image}.mount.path = mount;
+    };
+
+    process.argv = [load contents server suffix "${pkgs.openldap}/libexec/slapd" "ldap://[::]:${toString cfg.port}"] ++ lib.optionals persistent (["${mount}/ldap"] ++ check);
     notificationProtocol.systemd = !persistent;
     systemd.service = {
       description = "OpenLDAP directory ${cfg.domain}";
+      wants = lib.optional persistent "${storage}.service";
+      after = lib.optionals persistent ["${storage}.service" "${attach}.service"];
+      partOf = lib.optional persistent "${attach}.service";
       serviceConfig = {
-        ReadWritePaths = lib.optional persistent volume.mount;
+        ReadWritePaths = lib.optional persistent mount;
         DynamicUser = !persistent;
         User = lib.mkIf persistent volume.user;
         RuntimeDirectory = runtime;
@@ -185,8 +212,8 @@ in {
         WorkingDirectory = "/run/${runtime}";
         LoadCredential = lib.mapAttrsToList (name: s: "${name}:${toString s.path}") secrets;
         ExecStartPre = lib.mkAfter (lib.optionals persistent [
-          "+${pkgs.util-linux}/bin/mountpoint -q ${volume.mount}"
-          "+${pkgs.coreutils}/bin/install -d -m 0700 -o ${volume.user} ${volume.mount}/ldap"
+          "+${pkgs.util-linux}/bin/mountpoint -q ${mount}"
+          "+${pkgs.coreutils}/bin/install -d -m 0700 -o ${volume.user} ${mount}/ldap"
         ]);
         # A proposal started by the namespace can have checked for this
         # unit before it was active. Queue a fresh one after activation.

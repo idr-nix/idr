@@ -1,12 +1,16 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: {
     checks.authelia-ldap = pkgs.testers.runNixOSTest ({
-      hostPkgs,
       autheliaFixture,
       meshFixture,
+      nodes,
       ...
     }: let
       inherit (autheliaFixture) psk ingressId autheliaId;
+      common = import ../../ceph/checks/common.nix {inherit top lib;};
+      storage = "directory-storage";
+      attach = "${storage}-ceph-app-attach";
+      mount = "/srv/ldap-directory";
       # Two generations of the same public test password, including each successor.
       reader = key: {
         inherit key;
@@ -27,16 +31,17 @@ top: {lib, ...}: {
           // {idr-lib = top.idr-lib // {team.alice.initialPasswordHash = initial;};});
       directory = {
         imports = [ldap];
-        systemd.service = {
-          requires = ["directory-volume.service"];
-          after = ["directory-volume.service"];
+        services.storage = {
+          imports = [nodes.alpha.system.services.ceph.idr.ceph.clients.app.module];
+          idr.mesh.id = common.rbdFixture.clientId;
         };
         idr.mesh.id = "cccccccccccc";
         idr.ldap = {
           domain = "example.test";
           passwordVolume = {
-            mount = "/srv/ldap";
             user = "directory";
+            client = "app";
+            image = "rbd/disk";
           };
           clients.authelia = {
             meshId = autheliaId;
@@ -61,20 +66,6 @@ top: {lib, ...}: {
           group = "directory";
           uid = 15100;
         };
-        # Both guests see the same block device. Only the elected guest mounts it.
-        virtualisation.qemu.options = [
-          "-drive file=/tmp/ldap-volume.raw,file.locking=off,format=raw,if=none,id=ldap,cache=none"
-          "-device virtio-blk-pci,drive=ldap,serial=ldap,share-rw=on"
-        ];
-        systemd.services.directory-volume = {
-          unitConfig.StopWhenUnneeded = true;
-          serviceConfig = {
-            Type = "oneshot";
-            RemainAfterExit = true;
-            ExecStart = "${pkgs.util-linux}/bin/mount --mkdir /dev/disk/by-id/virtio-ldap /srv/ldap";
-            ExecStop = "${pkgs.util-linux}/bin/umount /srv/ldap";
-          };
-        };
         specialisation.reset.configuration.system.services.directory.idr.ldap = {
           clients.authelia.passwords = lib.mkForce [(reader "promoted")];
           users.alice.initialPasswordHash = lib.mkForce "{CRYPT}$6$reset-alice$7ytEFFpLUAsOQ25mGCzSiqoEvPCQ43.Nz3EqHKWNPdlDmjdFYEvU6AnpDx.UFSuWRmDh12EDgL1h7Vmy6xrdK/";
@@ -83,14 +74,18 @@ top: {lib, ...}: {
 
       nodes = {
         alpha = {nodes, ...}: {
+          imports = [(common.machine "alpha")];
+          system.services.ceph = common.rbdFixture.ceph;
           system.services.directory = directory;
-          virtualisation.memorySize = lib.mkForce 1536;
+          virtualisation.memorySize = lib.mkOverride 40 4096;
+          virtualisation.cores = lib.mkForce 4;
           system.services.ingress = autheliaFixture.ingress [
             nodes.beta.system.services.auth.idr.envoy.gateways.public.module
             nodes.beta.system.services.whoami.idr.envoy.gateways.public.module
           ];
         };
         beta = {nodes, ...}: {
+          boot.kernelPackages = lib.mkDefault pkgs.linuxPackages_latest;
           environment.systemPackages = [pkgs.openldap];
           system.services.directory = directory;
           system.services.auth = {
@@ -130,17 +125,18 @@ top: {lib, ...}: {
               wait_registered(beta, "whoami")
               portal_ready()
 
-          import subprocess
-
-          with open("/tmp/ldap-volume.raw", "xb") as image:
-              image.truncate(128 * 1024 * 1024)
-          subprocess.run(["${hostPkgs.e2fsprogs}/bin/mkfs.ext4", "-F", "/tmp/ldap-volume.raw"], check=True)
+          def check_volume(owner, standby):
+              owner.succeed("mountpoint -q ${mount}", "systemctl is-active --quiet ${attach}.service")
+              standby.fail("mountpoint -q ${mount}")
+              standby.succeed("test $(systemctl show -P ActiveState ${attach}.service) = inactive")
+              wait_registered(standby, "${storage}")
 
           start_all()
           alpha.wait_for_unit("idr-etcd-rbac-main.service")
-          alpha.succeed("systemctl start ingress.service")
+          alpha.succeed("systemctl start ceph", "systemctl restart idr-mesh-declare@ceph", "systemctl start ingress.service")
           alpha.wait_for_unit("ingress.service")
           wait_registered(alpha, "ingress")
+          retry(lambda _: any(m.execute("systemctl is-active --quiet directory.service")[0] == 0 for m in (alpha, beta)), 220)
           ready()
 
           url = "ldap://cccccccccccc.mesh:389"
@@ -174,9 +170,11 @@ top: {lib, ...}: {
 
           with subtest("the other machine takes over with the user's chosen password"):
               owner, standby = (alpha, beta) if alpha.execute("systemctl is-active directory.service")[0] == 0 else (beta, alpha)
+              check_volume(owner, standby)
               owner.succeed("systemctl stop idr-mesh-netns@directory.service")
-              owner.wait_until_fails("mountpoint /srv/ldap")
+              owner.wait_until_fails("mountpoint ${mount}")
               standby.wait_until_succeeds("systemctl is-active --quiet directory.service", timeout=100)
+              check_volume(standby, owner)
               ldap_ready()
               beta.succeed(bind("staged-reader"))
               beta.fail(bind("future-reader"))
