@@ -64,6 +64,7 @@
 - [Telegram bridge for Matrix](./nix/mautrix-telegram/README.md)
 - [Mail gateways](./nix/kumomta/README.md)
 - [Rspamd](./nix/rspamd/README.md)
+- [ClamAV](./nix/clamav/README.md)
 - [Ceph](./nix/ceph/README.md)
 - [RustFS](./nix/rustfs/README.md)
 - [nix-grpc-store](./nix/nix-grpc-store/README.md)

@@ -8,6 +8,7 @@ in {
   # Projects import the IDR framework. Its checks belong only to IDR's own flake.
   imports =
     top.idr-lib.importApplyAll top [
+      ../clamav/checks/service.nix
       ../connectivity/portmap/check.nix
       ../connectivity/checks/relay.nix
       ../connectivity/lan/checks/discovery.nix

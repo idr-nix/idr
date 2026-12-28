@@ -196,7 +196,8 @@ system.services.scan.idr = {
 
 Keep the store's data when replacing a scanner. For an existing Redis
 service, set `servers` and `username` directly and give `password` a
-[secret](../secrets/README.md#secrets-in-module-options).
+[secret](../secrets/README.md#secrets-in-module-options). To scan
+attachments, connect [ClamAV](../clamav/README.md#rspamd).
 
 ### A local scanner
 

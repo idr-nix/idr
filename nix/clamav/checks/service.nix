@@ -1,0 +1,277 @@
+top: {lib, ...}: {
+  perSystem = {pkgs, ...}: {
+    checks.clamav = pkgs.testers.runNixOSTest ({
+      meshFixture,
+      nodes,
+      ...
+    }: let
+      linux = pkgs.pkgsLinux;
+      socketGroup = "scan-clients";
+      hex = text:
+        lib.toLower (lib.concatMapStrings
+          (character: lib.toHexString (lib.strings.charToInt character))
+          (lib.stringToCharacters text));
+      # What each signature finds. The worms' signatures are in versions of the
+      # test database that upstream publishes for its tests of FreshClam.
+      contents = {
+        amber = {
+          signature = "Idr.Test.amber.UNOFFICIAL";
+          hex = hex "harmless-amber";
+        };
+        basalt = {
+          signature = "Idr.Test.basalt.UNOFFICIAL";
+          hex = hex "harmless-basalt";
+        };
+        cobalt = {
+          signature = "Idr.Test.cobalt.UNOFFICIAL";
+          hex = hex "harmless-cobalt";
+        };
+        # From version 5 on.
+        sobig = {
+          signature = "Win.Worm.Sobig-1";
+          hex = "6fec40cb4ad432859b126508015369262a47554a451edfaae437057ac6d6683e4a187189b7daf883e3768a107b1f263cbf2dfaeef372e9258f2ded8943fe63fd5dbd6a317ce6f8953634874247aab83228a5caf585c1d3823cc123678823552d71af200b";
+        };
+        # From version 6 on.
+        klez = {
+          signature = "Win.Worm.Klez-1";
+          hex = "2d4000bd08104000e89eeaffff80bd08104000be7d2d4000e849eaffff6a00e83500000064756d6d792e65786500653a5c77696e646f77735c53795374656d33325c644c6c63616368655c6464642e65786500ff254c404000ff25544040";
+        };
+        nothing = {
+          signature = null;
+          hex = hex "nothing";
+        };
+      };
+      local = name: linux.writeText "${name}.ndb" "Idr.Test.${name}:0:*:${contents.${name}.hex}\n";
+      # Verified with the release key that ClamAV embeds. The detached .sign
+      # files beside them have a test certificate that expires in 2027.
+      release = version:
+        linux.runCommand "clamav-test-database-${version}" {} ''
+          mkdir $out
+          tar --extract --file=${linux.clamav.src} --to-stdout --wildcards \
+            '*/freshclam_testfiles/test-${version}.cvd' > $out/test.cvd
+        '';
+      scanner = {
+        imports = [top.self.modules.service.clamav];
+        idr.clamav.feed.databases = {
+          "test.ndb" = local "amber";
+          "withdrawn.ndb" = local "basalt";
+        };
+      };
+      mirror = {
+        id = "ac0000000013";
+        port = 8080;
+        directory = "/srv/mirror";
+      };
+      replica = nodes.alpha.system.services.scanner.idr;
+      offMesh = nodes.beta.system.services.local-scanner.idr.clamav;
+      endpoint = nodes.alpha.system.services.mail.idr.clamav-client.mail;
+      # Prints the names of the contents that are found, each by its own
+      # signature. Only a failed connection prints "unreachable". Any other
+      # reply or failure exits with an error, so that a broken probe never looks
+      # like a denied one.
+      probe = linux.writeText "clamav-probe.py" ''
+        import json
+        import socket
+        import struct
+        import sys
+
+        target = sys.argv[1]
+        local = target.startswith("/")
+        found = []
+        for name, content in json.loads('${builtins.toJSON contents}').items():
+            connection = socket.socket(socket.AF_UNIX if local else socket.AF_INET6, socket.SOCK_STREAM)
+            connection.settimeout(5)
+            try:
+                connection.connect(target if local else (target, ${toString endpoint.port}))
+            except OSError:
+                print("unreachable")
+                sys.exit()
+            data = b"An ordinary message with " + bytes.fromhex(content["hex"]) + b" inside."
+            connection.sendall(b"zINSTREAM" + bytes(1) + struct.pack("!I", len(data)) + data + bytes(4))
+            reply = connection.makefile("rb").read().rstrip(bytes(1)).decode()
+            if reply == f"stream: {content['signature']} FOUND":
+                found.append(name)
+            elif reply != "stream: OK":
+                sys.exit(f"{name}: {reply}")
+        print(*found)
+      '';
+    in {
+      imports = [(lib.modules.importApply ../../mesh/checks/fixture.nix {inherit top;})];
+      name = "clamav";
+
+      defaults.system.services.scanner = {
+        imports = [scanner];
+        idr.mesh = {
+          id = "ac0000000011";
+          rolling.enable = true;
+          peers.${mirror.id}.psk = meshFixture.secret "psk";
+        };
+        idr.dataDirs.default.path = "/srv/scanner";
+        idr.clamav = {
+          clients.mail = {
+            meshId = "ac0000000012";
+            psk.exec = "printf %s ${lib.escapeShellArg meshFixture.psk}";
+          };
+          feed = {
+            seed = release "1";
+            settings = {
+              PrivateMirror = "http://${mirror.id}.mesh:${toString mirror.port}";
+              ExtraDatabase = "test";
+              ExcludeDatabase = ["main" "daily" "bytecode"];
+            };
+          };
+        };
+      };
+
+      nodes.alpha = {
+        imports = [(lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})];
+        system.services.mail = {
+          imports = [nodes.alpha.system.services.scanner.idr.clamav.clients.mail.module];
+          idr.mesh.id = "ac0000000012";
+          process.argv = ["${linux.coreutils}/bin/sleep" "infinity"];
+          systemd.service.serviceConfig.DynamicUser = true;
+        };
+        specialisation.updated.configuration.system.services.scanner.idr.clamav.feed = {
+          seed = lib.mkForce (release "5");
+          databases = lib.mkForce {"test.ndb" = local "cobalt";};
+        };
+      };
+
+      nodes.beta = {
+        imports = [top.self.modules.nixos.private-groups];
+        idr.privateGroups = [
+          {
+            name = socketGroup;
+            owner = "local scanner";
+          }
+        ];
+        system.services.local-scanner = {
+          imports = [scanner];
+          idr.dataDirs.default.path = "/srv/local-scanner";
+          idr.clamav.settings.LocalSocketGroup = socketGroup;
+        };
+        systemd.tmpfiles.rules = ["d ${mirror.directory} 0755 root root -"];
+        system.services.mirror = {
+          idr.mesh = {
+            inherit (mirror) id;
+            peers.ac0000000011 = {
+              psk = meshFixture.secret "psk";
+              inbound.http = {
+                proto = "tcp";
+                inherit (mirror) port;
+              };
+            };
+          };
+          process.argv = [(lib.getExe linux.busybox) "httpd" "-f" "-p" "[::]:${toString mirror.port}" "-h" mirror.directory];
+          systemd.service.serviceConfig.DynamicUser = true;
+        };
+      };
+
+      testScript = ''
+        from datetime import timedelta
+
+        ${meshFixture.script}
+
+        socket_path = "${replica.clamav.socket}"
+        process = "systemctl show scanner.service -p MainPID -p InvocationID"
+        update = "systemctl start scanner-freshclam.service"
+
+        def probe(target):
+            return f"${linux.python3}/bin/python3 ${probe} {target}"
+
+        def scan(machine, target, service=None):
+            command = probe(target)
+            status, output = machine.execute(inside(command, service) if service else command)
+            return output.strip() if status == 0 else f"probe exited with {status}: {output.strip()}"
+
+        def addresses():
+            status, output = alpha.execute(inside("getent ahostsv6 ${endpoint.host}", "mail"))
+            return sorted({line.split()[0] for line in output.splitlines()}) if status == 0 else []
+
+        def replicas(count):
+            found = []
+
+            def settled(_):
+                found[:] = addresses()
+                return len(found) == count
+
+            retry(settled, timeout=timedelta(seconds=120))
+            return found
+
+        setup_mesh()
+        alpha.wait_for_unit("mail.service")
+        wait_registered(alpha, "mail")
+
+        with subtest("every instance scans over its local socket"):
+            for machine in [alpha, beta]:
+                retry(lambda _: scan(machine, socket_path) == "amber basalt", timeout=timedelta(seconds=120))
+            retry(lambda _: scan(beta, "${offMesh.socket}") == "amber basalt", timeout=timedelta(seconds=120))
+            listeners = beta.succeed(inside("ss -Hltn 'sport = :${toString offMesh.port}'", "local-scanner"))
+            assert listeners.strip() == "", listeners
+
+        with subtest("an unprivileged service needs the socket's group to scan"):
+            unprivileged = "systemd-run --quiet --pipe --wait --collect -p DynamicUser=yes "
+            local_scan = probe("${offMesh.socket}")
+            reply = beta.succeed(unprivileged + "-p SupplementaryGroups=${socketGroup} " + local_scan).strip()
+            assert reply == "amber basalt", reply
+            refused = beta.succeed(unprivileged + local_scan).strip()
+            assert refused == "unreachable", refused
+
+        with subtest("each replica serves the granted client only"):
+            for address in replicas(2):
+                retry(lambda _: scan(alpha, address, "mail") == "amber basalt", timeout=timedelta(seconds=60))
+                denied = scan(alpha, address, "app")
+                assert denied == "unreachable", denied
+                assert scan(alpha, address, "mail") == "amber basalt"
+
+        with subtest("monitoring reports the scanner as up"):
+            alpha.wait_until_succeeds("grep '^idr_clamav_up 1$' ${replica.telemetry.metrics.clamav.file}", timeout=90)
+
+        with subtest("a deployment replaces the signatures in the running clamd"):
+            before = alpha.succeed(process)
+            alpha.succeed("/run/booted-system/specialisation/updated/bin/switch-to-configuration test", timeout=90)
+            retry(lambda _: scan(alpha, socket_path) == "cobalt sobig", timeout=timedelta(seconds=90))
+            assert alpha.succeed(process) == before
+
+        with subtest("FreshClam updates the signatures in the running clamd"):
+            alpha.succeed("systemctl is-active scanner-freshclam.timer")
+            beta.wait_for_unit("mirror.service")
+            wait_registered(beta, "mirror")
+            beta.succeed("cp ${release "6"}/test.cvd ${mirror.directory}")
+            for machine, found in [(alpha, "cobalt klez sobig"), (beta, "amber basalt klez sobig")]:
+                running = machine.succeed(process)
+                machine.succeed(update)
+                retry(lambda _: scan(machine, socket_path) == found, timeout=timedelta(seconds=60))
+                assert machine.succeed(process) == running
+            alpha.succeed(update)
+
+        with subtest("the replaced signatures survive a restart"):
+            alpha.succeed("systemctl restart scanner.service")
+            retry(lambda _: scan(alpha, socket_path) == "cobalt klez sobig", timeout=timedelta(seconds=60))
+            assert alpha.succeed(process) != before
+
+        with subtest("monitoring reports the updates"):
+            for sample in ['runs_total{result="updated"} 1', 'runs_total{result="current"} [1-9]', "duration_seconds [0-9.]*[1-9]"]:
+                alpha.wait_until_succeeds(f"grep '^idr_clamav_feed_{sample}' ${replica.telemetry.metrics.clamav.file}", timeout=60)
+
+        with subtest("the service name keeps working when a replica is withdrawn"):
+            replicas(2)
+            beta.succeed("systemctl stop scanner.service")
+            replicas(1)
+            # Only alpha has the new signature, so this reply is from the remaining replica.
+            retry(lambda _: scan(alpha, "${endpoint.host}", "mail") == "cobalt klez sobig", timeout=timedelta(seconds=30))
+
+        with subtest("a rebooted replica scans and serves the client again"):
+            beta.shutdown()
+            beta.start()
+            # The older seed leaves the update in place.
+            retry(lambda _: scan(beta, socket_path) == "amber basalt klez sobig", timeout=timedelta(seconds=120))
+            retry(
+                lambda _: {scan(alpha, address, "mail") for address in addresses()}
+                == {"amber basalt klez sobig", "cobalt klez sobig"},
+                timeout=timedelta(seconds=120),
+            )
+      '';
+    });
+  };
+}
