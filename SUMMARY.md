@@ -58,6 +58,7 @@
 - [LiveKit SIP resources](./nix/livekit-sip-resources/README.md)
 - [LiveKit Egress](./nix/livekit-egress/README.md)
 - [LiveKit Ingress](./nix/livekit-ingress/README.md)
+- [Jellyfin](./nix/jellyfin/README.md)
 - [TURN and STUN gateways](./nix/coturn/README.md)
 - [Matrix with Continuwuity](./nix/continuwuity/README.md)
 - [Element Web](./nix/element-web/README.md)
