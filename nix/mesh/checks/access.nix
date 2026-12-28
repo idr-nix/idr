@@ -32,6 +32,8 @@ top: {lib, ...}: {
           beta = enrolled;
         };
       in {
+        # Controllers in a separate network namespace cannot use the host's nscd.
+        systemd.services.idr-etcd-rbac-main.serviceConfig.InaccessiblePaths = ["-/run/nscd"];
         idr.etcd.clusters.main.rbac = {
           mesh.authority = authority original;
           roles = lib.mkForce rbac.roles;

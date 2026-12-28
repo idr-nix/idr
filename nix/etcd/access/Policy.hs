@@ -182,12 +182,12 @@ verify e raw = case document raw >>= parseMaybe envelope of
           BS.writeFile signature sig
           BS.writeFile message body
           withBinaryFile message ReadMode $ \input ->
-            withCreateProcess ((proc "ssh-keygen" options) {std_in = UseHandle input, std_out = NoStream, std_err = NoStream}) $ \_ _ _ p ->
+            withCreateProcess ((proc "ssh-keygen" options) {std_in = UseHandle input, std_out = NoStream}) $ \_ _ _ p ->
               (== ExitSuccess) <$> waitForProcess p
     pure $
       if valid
         then maybe (Left "invalid declaration or enrollment mismatch") Right (document body >>= parseMaybe (payload e))
-        else Left "untrusted declaration signature"
+        else Left "signature verification failed"
 
 floorFor :: Enrollment -> Integer -> Maybe Grant -> Integer
 floorFor e saved old = Decision.floorFor e.allowRollback saved e.minimumGeneration (maybe 0 generation old)

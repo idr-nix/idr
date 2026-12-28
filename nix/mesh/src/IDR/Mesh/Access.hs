@@ -91,6 +91,7 @@ submit (Request key body) client = forever $ do
     committed <- E.transaction client [expected] [E.Put key body Nothing]
     when (isNothing committed) $ fail "Mesh access request changed concurrently"
     logLine ("Published " ++ T.unpack key)
-  threadDelay 30000000
+  -- Reuse the authenticated connection before HTTP/2's 30s idle timeout.
+  threadDelay 20000000
   where
     same entry = E.entryValue entry == body && isNothing (E.entryLease entry)

@@ -174,6 +174,11 @@ in {
                 ETCDCTL_DIAL_TIMEOUT = "5s";
                 ETCDCTL_COMMAND_TIMEOUT = "10s";
               }
+              // lib.optionalAttrs signed {
+                # ssh-keygen looks up its dynamic user before verification.
+                # IDR masks /run/nscd to isolate the namespace's DNS lookups.
+                LD_LIBRARY_PATH = lib.mkDefault "${config.systemd.package}/lib";
+              }
               // lib.optionalAttrs (signed && (config.idr.telemetry.collecting or false)) {
                 IDR_MESH_ACCESS_METRICS = "1";
               }
