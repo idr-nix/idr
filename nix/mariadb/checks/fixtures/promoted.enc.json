@@ -1,0 +1,31 @@
+{
+  "password": "ENC[AES256_GCM,data:ZL1Q6zcu2pT55Lw34b1TcLkd3JmX2/rv7gvWMJGmu+hDfxEaU5se/jIByxUEsO7zB6+04/yjS13pljdaV4yFLg==,iv:zfFzK1eWHfK6ahujxNvpiPMTejMwboknkQoWvaKfSQg=,tag:RG7wSBRLU3SuA+Wou0KviA==,type:str]",
+  "password@_unencrypted": "interval=1sec modified_ts=1798419583",
+  "password_generation_unencrypted": {
+    "version": 1,
+    "id": "f9e706b7-0e05-4d79-b6cf-520eb9841d32",
+    "next": true,
+    "public": false,
+    "nixKey": false,
+    "history": true,
+    "retainFor": 172800,
+    "retainPrivate": true,
+    "generation": 1,
+    "loginBase": 0
+  },
+  "password_next": "ENC[AES256_GCM,data:PfMiPJzbQliqSOa6dHevrTeCxhElpT+hALtZVchxKbnM8syfmf79WX0VTwEqUP317fGBBvHAcn4nARFi75jnFg==,iv:i/eTPz900r8V+S7xUhcqpdmVUUQyZz712MJe2jMfSYg=,tag:osTDKOfW+k2ZodyIXjDiwA==,type:str]",
+  "password_previous": "ENC[AES256_GCM,data:cprqc6oP43pYpKXNcJm3lyWE+dlif2v+cMbGbz+8KCHkOdL0e4c4cddWS9snt36K7rt9/JfyiaIRtQrQODJljg==,iv:zlgIThQdDf5Yq16g+kLxd26pApkgtoF7e4SGwYLrODI=,tag:ymyMDZowuDBjZUtqh9ebxA==,type:str]",
+  "password_previous_at_unencrypted": 2051222400,
+  "sops": {
+    "age": [
+      {
+        "enc": "-----BEGIN AGE ENCRYPTED FILE-----\nYWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBaVFF1eWY2NXNwT2Q2UURN\nNVVTZklRaThaNDJXZHc1L05qUzBna2xKWWpJCnpCSjBpaWdJSEMyNThZTVBOQXBv\neFdzVFl6YTBlcjFBTmNNMUJHSUNUcGcKLS0tIFh6a3dQeXZVd2phYUZUVi96dXBx\nNXJBb2lhcm1rcHNBekxOa09RNjJiWGcKn4yYyGuYDo+6jSoRHo6UjlXklV74rSsN\nAasPUQ1dd4lLijc65+JBpAeR3kxpoM9S8oDgnak8aaCPHkwTs59EYg==\n-----END AGE ENCRYPTED FILE-----\n",
+        "recipient": "age14d3809cnn99cdr77jfqxwgnf93s9fl7ukg9dgswrwhgq5ntmya4qc9gj0w"
+      }
+    ],
+    "lastmodified": "2026-12-28T02:23:31Z",
+    "mac": "ENC[AES256_GCM,data:kEW2IGFAKHAsoEeBUbqfHk7okOs0rkdZUtPu94s2G4KmXc1Fd6uJSi0z5qtGulXXWXQ6n+oEaSvm8+dM4CjrZNYzoB3cARmylA3BsZ/YL/4AIyrx+kvjwo/3KSq+E0+3gnHJe1B0OboaFqPb2VlwHjRJrRQcrRWF1qYkhC1w1zA=,iv:Oqb975TpeADxh3o0gfRA736eKnS7RKZWX/ZRhC5E9Pc=,tag:hI8yAAKOBcbLVz8sAtH0rw==,type:str]",
+    "unencrypted_suffix": "_unencrypted",
+    "version": "3.13.3"
+  }
+}

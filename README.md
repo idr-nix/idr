@@ -161,6 +161,7 @@ and run `nix run "git+https://github.com/idr-nix/idr" -- idr-mk-project .`
 - [MongoDB](./nix/mongodb/README.md)
 - [DocumentDB](./nix/documentdb/README.md)
 - [PostgreSQL](./nix/postgresql/README.md)
+- [MariaDB](./nix/mariadb/README.md)
 - [Goose](./nix/goose/README.md)
 - [RabbitMQ](./nix/rabbitmq/README.md)
 - [YugabyteDB](./nix/yugabytedb/README.md)

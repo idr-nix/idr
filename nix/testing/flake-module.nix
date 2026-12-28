@@ -32,6 +32,7 @@ in {
       ../livekit-ingress/checks/whip.nix
       ../livekit-sip/checks/bridge.nix
       ../livekit-sip-resources/checks/resources.nix
+      ../mariadb/checks/service.nix
       ../mautrix-telegram/checks/bridge.nix
       ../pdns/checks/service.nix
       ../pdns-recursor/checks/service.nix
