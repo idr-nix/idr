@@ -244,8 +244,10 @@ top: {lib, ...}: {
               for db in dbs:
                   alpha.succeed(f"test $(systemctl show {db}-backup -P SubState) = condition")
               alpha.succeed("systemctl thaw idr-mesh-agent")
+              # ysql_dump asks the leading master about each of a database's
+              # 3000 functions in turn, which takes a busy host minutes.
               for db in dbs:
-                  alpha.wait_until_succeeds(f"test $(systemctl show {db}-backup -P ActiveState) = inactive", timeout=90)
+                  alpha.wait_until_succeeds(f"test $(systemctl show {db}-backup -P ActiveState) = inactive", timeout=300)
               [latest] = alpha.succeed(sets).split()
               # The unit keeps the TRIGGER_UNIT of the timer's start.
               alpha.succeed("systemctl restart " + " ".join(f"{db}-backup" for db in dbs))
