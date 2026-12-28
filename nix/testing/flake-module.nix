@@ -34,6 +34,7 @@ in {
       ../livekit-sip-resources/checks/resources.nix
       ../mariadb/checks/service.nix
       ../mautrix-telegram/checks/bridge.nix
+      ../nats/checks/service.nix
       ../pdns/checks/service.nix
       ../pdns-recursor/checks/service.nix
       ../rspamd/checks/service.nix

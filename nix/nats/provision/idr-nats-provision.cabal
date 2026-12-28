@@ -1,0 +1,33 @@
+cabal-version: 3.0
+name:          idr-nats-provision
+version:       0.1.0.0
+build-type:    Simple
+license:       MIT
+synopsis:      Reconcile NATS JetStream streams and consumers
+
+executable idr-nats-provision
+  default-language:   GHC2021
+  default-extensions:
+    DuplicateRecordFields
+    LambdaCase
+    OverloadedRecordDot
+    OverloadedStrings
+
+  ghc-options:        -Wall -Werror=incomplete-patterns -threaded
+  hs-source-dirs:     src
+  main-is:            Main.hs
+  pkgconfig-depends:  libnats >=3.13
+  other-modules:
+    Api
+    Resources
+
+  build-depends:
+    , aeson
+    , base
+    , bytestring
+    , containers
+    , filepath
+    , idr-common
+    , text
+    , time
+    , vector

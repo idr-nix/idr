@@ -164,6 +164,7 @@ and run `nix run "git+https://github.com/idr-nix/idr" -- idr-mk-project .`
 - [MariaDB](./nix/mariadb/README.md)
 - [Goose](./nix/goose/README.md)
 - [RabbitMQ](./nix/rabbitmq/README.md)
+- [NATS and JetStream](./nix/nats/README.md)
 - [YugabyteDB](./nix/yugabytedb/README.md)
 - [Kafka](./nix/kafka/README.md)
 - [step-ca](./nix/step-ca/README.md)

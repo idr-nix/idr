@@ -34,4 +34,5 @@ packages:
   valkey/programs
   rustfs/programs
   forgejo/programs
+  nats/provision
   pdns/provision
