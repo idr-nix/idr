@@ -1,12 +1,12 @@
 ## niks3 binary caches
 
-Run [niks3](https://github.com/Mic92/niks3) as a workload on the
-[IDR service mesh](../mesh/README.md): a Nix binary cache that keeps its files
-in an S3 bucket and its index in PostgreSQL.
+[niks3](https://github.com/Mic92/niks3) is a Nix binary cache that keeps
+its files in an S3 bucket and its index in PostgreSQL. Run replicas on
+the [mesh](../mesh/README.md) or a single cache in a private namespace.
 
 Import `modules.service.niks3` into a modular service. Write the flags of
 `niks3-server`, as its `--help` and niks3's documentation describe them, under
-`idr.niks3.settings`. The server listens on port 5751 of its mesh namespace.
+`idr.niks3.settings`. The server listens on port 5751 of its namespace.
 
 ### A cache
 
@@ -32,6 +32,7 @@ in {
     system.services.cache = {config, ...}: {
       imports = [top.inputs.idr.modules.service.niks3];
       idr.mesh.id = id;
+      idr.mesh.rolling.enable = true;
       idr.mesh.peers.${postgresId} = {
         psk = {sopsFile = ./postgres-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         names = ["postgres.internal.example.com"];
@@ -78,7 +79,8 @@ in {
 }
 ```
 
-Each machine, such as `cache-1`, sets `idr.roles."cache-<id>".enable = true`.
+Set `idr.roles."cache-<id>".enable = true;` on each cache machine,
+such as `cache-1` and `cache-2`.
 The ingress role imports
 `top.self.nixosConfigurations.cache-1.config.system.services.cache.idr.envoy.gateways.public.module`.
 
@@ -276,20 +278,51 @@ the request.
 
 ### Several machines
 
-Enable the role on several machines to run the cache on each: they share the
-mesh ID, the database, the bucket and the secrets. With
+The replicas share the mesh ID, the database, the bucket and the secrets. With
 [rolling restarts](../mesh/README.md#health-checks-and-rolling-restarts),
 which use the server's readiness, a deployment or a changed secret restarts
-the machines' servers one at a time:
-
-```nix
-system.services.cache.idr.mesh.rolling.enable = true;
-```
+the machines' servers one at a time.
 
 niks3 knows one API token. A deployment that changes it reaches the machines
 one after another, and until it has reached them all, each server refuses the
 token that the others have. Uploads that carry the token stay in their queue
 until then.
+
+### A standalone cache
+
+Without a mesh ID, join a [private namespace](../network/README.md#place-a-service).
+Here PostgreSQL serves the machine's Unix socket and S3 shares the namespace
+with the cache and its clients.
+
+```nix
+# In the cache role
+idr.network.namespaces.local-cache = {};
+system.services.cache = {
+  imports = [top.inputs.idr.modules.service.niks3];
+  idr.network.join = "local-cache";
+  idr.niks3 = {
+    public = true;
+    databasePassword = {sopsFile = ./cache.enc.json; key = "database-password";};
+    signingKeys."local-cache-1" = {sopsFile = ./cache.enc.json; key = "signing-key";};
+    settings = {
+      server-url = "http://localhost:5751";
+      cache-url = "http://localhost:5751";
+      enable-read-proxy = true;
+      db = "host=/run/postgresql dbname=cache user=cache sslmode=disable";
+      s3-endpoint = "127.0.0.1:9000";
+      s3-use-ssl = false;
+      s3-bucket = "cache";
+      s3-bucket-lookup = "path";
+      s3-access-key = "cache";
+      s3-secret-key-path = {sopsFile = ./cache.enc.json; key = "s3-secret";};
+      api-token-path = {sopsFile = ./cache.enc.json; key = "api-token";};
+    };
+  };
+};
+```
+
+The timer collects locally without a lease. If several such caches share
+a database, enable collection on just one of them.
 
 ### Upload what a machine builds
 

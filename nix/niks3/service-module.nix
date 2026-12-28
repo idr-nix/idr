@@ -5,6 +5,7 @@ top: {
   ...
 }: let
   cfg = config.idr.niks3;
+  mesh = config.idr.mesh;
   pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
   unit = config.systemd.unitName;
   flags = import ./flags.nix {
@@ -57,7 +58,7 @@ in {
   key = toString ./service-module.nix;
   imports = [
     top.self.modules.service.preset
-    top.self.modules.service.mesh
+    (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
     (lib.modules.importApply ./ingress.nix top)
     (top.idr-lib.blockSecretRotation "Publish a new named signing key to the readers of ${unit} before switching the cache to it."
@@ -72,6 +73,8 @@ in {
 
   config = {
     assertions = [
+      (assertion (!lib.elem config.idr.network.namespace ["root" "physical"]) "set idr.mesh.id or use idr.network.join to place the cache in a private namespace.")
+      (assertion (mesh.enable || cfg.ingress.gateways == []) "ingress.gateways requires the mesh.")
       (assertion (lib.all given ["s3-endpoint" "s3-bucket" "api-token-path"]) "settings needs s3-endpoint, s3-bucket and api-token-path.")
       (assertion (!given "api-token" && !given "s3-secret-key") "give the API token and the S3 secret key as files, in settings.api-token-path and settings.s3-secret-key-path.")
       # niks3 takes every verified certificate for an administrator when no
@@ -122,21 +125,23 @@ in {
         };
       };
     };
-    idr.mesh.leases = lib.optional cfg.gc.enable "gc";
     idr.network.units = lib.optional cfg.gc.enable "gc";
-    idr.mesh.healthChecks.ready =
-      if given "tls-cert"
-      then {
-        # The server's certificate names the cache's host, not ::1, and the
-        # probe asks only its own instance.
-        exec = [(lib.getExe pkgs.curl) "-q" "--globoff" "--noproxy" "*" "--insecure" "--fail" "--silent" "--show-error" "--output" "/dev/null" "https://[::1]:${toString cfg.port}/readyz"];
-      }
-      else {
-        http = {
-          inherit (cfg) port;
-          path = "/readyz";
+    idr.mesh = lib.mkIf mesh.enable {
+      leases = lib.optional cfg.gc.enable "gc";
+      healthChecks.ready =
+        if given "tls-cert"
+        then {
+          # The server's certificate names the cache's host, not ::1, and the
+          # probe asks only its own instance.
+          exec = [(lib.getExe pkgs.curl) "-q" "--globoff" "--noproxy" "*" "--insecure" "--fail" "--silent" "--show-error" "--output" "/dev/null" "https://[::1]:${toString cfg.port}/readyz"];
+        }
+        else {
+          http = {
+            inherit (cfg) port;
+            path = "/readyz";
+          };
         };
-      };
+    };
 
     process.argv = [(lib.getExe' cfg.package "niks3-server")] ++ server.args;
     notificationProtocol.systemd = true;
@@ -168,8 +173,8 @@ in {
         wants = gc.restarts;
         serviceConfig = {
           Type = "oneshot";
-          BindReadOnlyPaths = ["-${config.idr.mesh.sharedDirectory}/leases:/run/idr-mesh/leases"];
-          ExecCondition = "${holdsLease}";
+          BindReadOnlyPaths = lib.mkIf mesh.enable ["-${mesh.sharedDirectory}/leases:/run/idr-mesh/leases"];
+          ExecCondition = lib.mkIf mesh.enable "${holdsLease}";
           LoadCredential = gc.credentials;
           ExecStart = config.systemd.lib.escapeSystemdExecArgs ([(lib.getExe' cfg.package "niks3") "gc"] ++ gc.args);
         };

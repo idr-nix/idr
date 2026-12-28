@@ -89,7 +89,7 @@ top: {
     ];
   };
 in {
-  config = {
+  config = lib.mkIf config.idr.mesh.enable {
     assertions = [
       {
         assertion = cfg.ingress.gateways == [] || (parsed != null && (port == null || (lib.toIntBase10 port > 0 && lib.toIntBase10 port <= 65535)));

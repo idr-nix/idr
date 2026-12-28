@@ -1,7 +1,8 @@
 ## agentgateway
 
 Run [agentgateway](https://agentgateway.dev) as a gateway for LLM providers,
-MCP servers and agents on the [IDR service mesh](../mesh/README.md).
+MCP servers and agents on the [IDR service mesh](../mesh/README.md) or in a
+[private namespace](../network/README.md).
 
 For HTTP inspection on selected client workloads and incoming routes, see
 [Coraza HTTP inspection](../coraza/README.md).
@@ -459,6 +460,36 @@ authority. Set `idr.mesh.tls.caSecret` to the same passphrase on each machine.
 
 A deployment applies to each machine's instance on its own. The machines may
 deploy at the same time.
+
+### Outside the mesh
+
+For a local application, put the gateway and its callers in the same private
+namespace. Omit `idr.mesh.id` or set `idr.mesh.enable = false` to keep the ID.
+Configure the gateway directly. Application modules that grant access by
+mesh identity require the mesh.
+
+```nix
+# In the role
+idr.network.namespaces.tools = {};
+system.services = {
+  gateway = {
+    imports = [top.inputs.idr.modules.service.agentgateway-server];
+    idr.network.join = "tools";
+    idr.agentgateway-server = {
+      gateways.mcp.port = 8080;
+      mcp = {
+        gateways = ["mcp"];
+        targets = [{name = "tools"; mcp.host = "http://127.0.0.1:8000/mcp";}];
+      };
+    };
+  };
+  tools.idr.network.join = "tools";
+  chat.idr.network.join = "tools";
+};
+```
+
+The `chat` service calls `http://127.0.0.1:8080/mcp`. Services that share
+the namespace can also reach the tools server directly on port 8000.
 
 ### Merging
 

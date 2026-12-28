@@ -103,7 +103,7 @@ restarts the service; the files stay meanwhile.
 
 ### A workload's token
 
-A [mesh workload](../mesh/README.md) gets a token of its own with
+A workload gets a token of its own with
 `modules.service.oidc-tokens`. This module takes the same options as
 `modules.nixos.oidc-tokens`, with `egress` in place of `proxy`. The
 workload's machine imports `modules.nixos.oidc-tokens`:
@@ -136,7 +136,10 @@ runs in the workload's network, with the workload's names. Only this unit
 reads the client's secret. It reaches the issuer as the workload's other
 programs do:
 
-- by a mesh peer's `names`, as for an issuer behind the mesh's ingress.
+- outside the mesh, through an issuer in the workload's
+  [network namespace](../network/README.md). Omit `egress`.
+- by a [mesh](../mesh/README.md) peer's `names`, as for an issuer behind the
+  mesh's ingress.
 - through the egress of the [gateway](../envoy/README.md#gateways) that
   `egress` names. The egress role imports that gateway's `module`, and the
   egress forwards connections to the issuer's host.

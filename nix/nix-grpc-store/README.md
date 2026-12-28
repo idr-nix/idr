@@ -446,6 +446,32 @@ of the cache's
 `{bound_claims.client_id = ["farm-node"]; scopes = ["write"];}`. The farm's
 calls to niks3 need only `write`.
 
+### A private store without the mesh
+
+Join the store and its trusted client to the same
+[private namespace](../network/README.md#place-a-service). Omit `idr.mesh.id`
+or set `idr.mesh.enable = false` to keep an ID while running outside the mesh.
+
+```nix
+config = lib.mkIf cfg.enable {
+  idr.network.namespaces.builds = {};
+  system.services.builder = {
+    imports = [top.inputs.idr.modules.service.nix-grpc-store];
+    idr.network.join = "builds";
+    idr.nix-grpc-store = {
+      listen = "[::1]:50051";
+      networkTrust = true;
+    };
+  };
+  system.services.ci.idr.network.join = "builds";
+};
+```
+
+The client uses `grpc://[::1]:50051?insecure=true`. With `networkTrust`,
+every process in this namespace can write to the store. Use client
+certificates or OIDC to distinguish callers. The farm gateway, automatic
+ingress and egress, and mesh certificates require the mesh.
+
 ### nix-daemons
 
 The nix-daemon behind a workload is the machine's own, unless
@@ -553,7 +579,8 @@ Set `idr.nix-grpc-store.metricsListen = "127.0.0.1:9464";` on the service.
 The [telemetry collector](../telemetry/README.md) scrapes `/metrics` every
 15 seconds for an IP address or `localhost`. Remove `metricsTextfile` from
 existing configurations. The `worker` label on `nix_grpc_build_info` is
-the persistent mesh instance name unless you set `workerName`.
+the persistent mesh instance name, or the host name outside the mesh,
+unless you set `workerName`.
 
 A node that loses the lead can report old `nix_grpc_sched` values until
 its clients and builders leave. nix-grpc-store's

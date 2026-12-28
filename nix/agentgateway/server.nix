@@ -24,7 +24,10 @@ top: {
     inherit (cfg.coraza) callers routes endpoints;
     settings = builtins.removeAttrs cfg ["package" "args" "drainOnStop" "threadPerCore" "oidcCookieSecret" "issued" "coraza" "htpasswd"];
     inherit (config.idr.coraza) port;
-    gateway = config.idr.mesh.id;
+    gateway =
+      if config.idr.mesh.enable
+      then config.idr.mesh.id
+      else unit;
   };
   native = coraza.settings;
 
@@ -306,7 +309,7 @@ in {
     (top.idr-lib.blockSecretRotation "Agentgateway on ${unit} needs the same key on all replicas to read session cookies."
       ([cfg.oidcCookieSecret] ++ map (entry: entry.secret) (lib.filter (entry: entry.path == session) found)))
     top.self.modules.service.preset
-    top.self.modules.service.mesh
+    (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.coraza
     top.self.modules.service.telemetry
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${runtimeDirectory}";};})
@@ -434,6 +437,10 @@ in {
 
   config = {
     assertions = lib.flatten [
+      {
+        assertion = !lib.elem config.idr.network.namespace ["root" "physical"];
+        message = "agentgateway service ${unit} needs a private network namespace. Set idr.mesh.id on a mesh machine or idr.network.join outside the mesh.";
+      }
       {
         assertion = lib.all (argument: !lib.hasInfix "\n" argument) cfg.args;
         message = "idr.agentgateway-server.args must not contain newlines.";

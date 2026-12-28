@@ -61,7 +61,7 @@ def main [directory: path, config: path, suffix: string, server: path, url: stri
   let template = open --raw $directory
   # The mesh proposes a declaration only once the unit is active. Do not
   # touch a newer directory while waiting for this candidate to catch up.
-  if $volume != null {
+  if not ($check | is-empty) {
     # The host can already have recorded a rotation while this process
     # still holds the previous systemd credential snapshot.
     let credentials = $template | lines | where $it starts-with 'userPassword: ' | sort | each {|line|
@@ -107,7 +107,7 @@ def main [directory: path, config: path, suffix: string, server: path, url: stri
     cd next
     $ldif | ^slapadd -f $config -b $suffix
   }
-  if $volume != null { run-external $check.0 ...($check | skip 1) }
+  if not ($check | is-empty) { run-external $check.0 ...($check | skip 1) }
   if ("data" | path exists) {
     ^mv --exchange -T next/data data
   } else {

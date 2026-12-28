@@ -39,7 +39,7 @@ in {
     };
   };
 
-  config = lib.mkIf (cfg.ingress.gateways != []) {
+  config = lib.mkIf (config.idr.mesh.enable && cfg.ingress.gateways != []) {
     idr.mesh.peers = lib.listToAttrs (map (name:
       lib.nameValuePair config.idr.envoy.gateways.${name}.id {
         inbound.grpc = {

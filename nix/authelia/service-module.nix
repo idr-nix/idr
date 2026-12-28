@@ -1,4 +1,4 @@
-# Authelia as a mesh workload: its own configuration format, with secrets
+# Authelia in its own configuration format, with secrets
 # that reach it as systemd credentials, never through the store.
 top: {
   config,
@@ -458,7 +458,6 @@ in {
         ]
         ++ inList "key" jwksPath ++ inList "client_secret" clientsPath)))
     top.self.modules.service.preset
-    top.self.modules.service.mesh
     top.self.modules.service.envoy-gateways
     top.self.modules.service.telemetry
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
@@ -488,7 +487,7 @@ in {
     port = mkOption {
       type = types.port;
       default = 9091;
-      description = "TCP port that Authelia listens on, on every address of its mesh namespace. Peers reach it at `<mesh id>.mesh` when their entry lists the port in `inbound`.";
+      description = "TCP port that Authelia listens on in its private network namespace. Mesh peers reach it at `<mesh id>.mesh` when their entry lists the port in `inbound`.";
     };
     settings = mkOption {
       type = types.submodule {freeformType = types.attrsOf json;};
@@ -583,6 +582,10 @@ in {
       }
       ++ [
         {
+          assertion = config.idr.mesh.enable || !lib.elem (config.idr.network.namespace or "root") ["root" "physical"];
+          message = "Authelia service ${unit} needs a private network namespace. Set idr.mesh.id on a mesh machine or idr.network.join outside the mesh.";
+        }
+        {
           assertion = scalarSecrets ? "storage.encryption_key";
           message = "idr.authelia.storage.encryption_key of service ${unit} is required: Authelia encrypts its database with it. Supply it in secrets or as a runtime secret reference in settings.";
         }
@@ -604,7 +607,7 @@ in {
         }
         {
           assertion = !serverTLS;
-          message = "idr.authelia.settings of service ${unit} sets server TLS: the mesh encrypts connections to Authelia, and browsers' TLS ends at the ingress.";
+          message = "idr.authelia.settings of service ${unit} sets server TLS. Terminate browser TLS at the ingress. Between machines the mesh encrypts connections to Authelia.";
         }
         {
           assertion = !traces;
@@ -724,11 +727,11 @@ in {
 
     # The ingress reaches the portal, which it serves at the hosts of the
     # cookies' authelia_url.
-    idr.mesh.peers = lib.genAttrs ingressIds (_: {
+    idr.mesh.peers = lib.mkIf config.idr.mesh.enable (lib.genAttrs ingressIds (_: {
       inbound.http = {
         proto = "tcp";
         inherit (cfg) port;
       };
-    });
+    }));
   };
 }

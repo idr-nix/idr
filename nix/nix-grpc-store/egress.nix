@@ -46,7 +46,7 @@ in {
     '';
   };
 
-  config = lib.mkIf (cfg.egress != null) {
+  config = lib.mkIf (config.idr.mesh.enable && cfg.egress != null) {
     assertions = [
       {
         assertion = config.idr.envoy.gateways ? ${cfg.egress};

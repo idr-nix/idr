@@ -1,5 +1,5 @@
-# nix-grpc-daemon as a mesh workload: a gRPC front for a nix-daemon of its
-# machine, as a store, a builder, a scheduler, or all of them.
+# nix-grpc-daemon fronts a nix-daemon on its machine as a store, a builder,
+# a scheduler, or all of them.
 #
 # The daemon reads its certificate, its callers' authorities and its tokens
 # again while it runs, so they reach it as the files themselves, which its
@@ -34,7 +34,8 @@ top: {
 
   builder = lib.elem "builder" cfg.roles;
   scheduler = lib.elem "scheduler" cfg.roles;
-  meshId = config.idr.mesh.id;
+  mesh = config.idr.mesh;
+  meshId = mesh.id;
   meshName = "${meshId}.mesh";
   meshBundles = "/run/idr-mesh/trust/spiffe.json";
   machineSocket = "/nix/var/nix/daemon-socket/socket";
@@ -146,13 +147,14 @@ top: {
         else toString value
       ));
 
-  meshCertificate = config.idr.mesh.tls.certificates.nix-grpc-store;
+  meshCertificate = mesh.tls.certificates.nix-grpc-store;
+  meshTls = mesh.enable && cfg.tls.mesh.enable;
   certificate =
-    if cfg.tls.mesh.enable
+    if meshTls
     then meshCertificate.cert
     else pathOf "tls-certificate";
   key =
-    if cfg.tls.mesh.enable
+    if meshTls
     then meshCertificate.key
     else pathOf "tls-key";
   tls = certificate != null;
@@ -161,7 +163,7 @@ top: {
   bundles =
     if cfg.tls.clientSpiffeBundlesFile != null
     then "${cfg.tls.clientSpiffeBundlesFile}"
-    else if cfg.tls.mesh.enable && cfg.tls.clientCaFile == null
+    else if meshTls && cfg.tls.clientCaFile == null
     then meshBundles
     else null;
   clientCa =
@@ -192,8 +194,8 @@ top: {
   # A farm's member knows its balancer and the other members by their mesh
   # certificates, or, without them, by the mesh alone, which lets nobody
   # else reach its port: whoever comes there without a token is one of them.
-  certified = cfg.farm != null && cfg.tls.mesh.enable;
-  plain = cfg.farm != null && !cfg.tls.mesh.enable;
+  certified = cfg.farm != null && meshTls;
+  plain = mesh.enable && cfg.farm != null && !cfg.tls.mesh.enable;
   # The farm's gateway, as `idr.envoy.gateways` has it.
   gatewayId = config.idr.envoy.gateways.${cfg.farm.gateway}.id;
   gatewayIdentity = "spiffe://${gatewayId}.mesh/${cfg.farm.spiffe}";
@@ -241,13 +243,12 @@ top: {
   schedulerAddress =
     if cfg.scheduler != null
     then cfg.scheduler
-    else if cfg.farm != null && builder
+    else if mesh.enable && cfg.farm != null && builder
     then "${lib.optionalString plain "http://"}${gatewayId}.mesh:${toString cfg.farm.nodesPort}"
     else null;
   tunnelled = cfg.tunnel.balancers != [];
-  # A builder that takes its work from elsewhere is reached at the address
-  # of its own workload, which only the machine knows.
-  advertiseMesh = cfg.advertise == null && builder && schedulerAddress != null && !tunnelled;
+  # Only the machine knows the workload's current mesh address.
+  advertiseMesh = mesh.enable && cfg.advertise == null && builder && schedulerAddress != null && !tunnelled;
 
   oidc = import ./oidc.nix {inherit lib;} {
     inherit unit;
@@ -438,7 +439,7 @@ top: {
       if advertiseMesh
       then listening.port
       else null;
-    nameWorker = cfg.workerName == null;
+    nameWorker = mesh.enable && cfg.workerName == null;
     # The balancer's authority: a builder reads it only when it starts, to
     # reach the scheduler through the balancer, and every member needs it in
     # its bundle map to know the balancer.
@@ -464,7 +465,13 @@ top: {
 in {
   _class = "service";
   key = toString ./service-module.nix;
-  imports = [top.self.modules.service.preset top.self.modules.service.mesh top.self.modules.service.telemetry (lib.modules.importApply ./ingress.nix top) (lib.modules.importApply ./egress.nix top)];
+  imports = [
+    top.self.modules.service.preset
+    (lib.modules.importApply ../mesh/service-module.nix top)
+    top.self.modules.service.telemetry
+    (lib.modules.importApply ./ingress.nix top)
+    (lib.modules.importApply ./egress.nix top)
+  ];
 
   options.idr.nix-grpc-store = import ./options.nix {
     inherit top lib packages;
@@ -482,7 +489,9 @@ in {
       in
         [
           (check supported "its package is nix-grpc-store ${cfg.package.version}; idr supports 1.x.")
-          (check (cfg.workerName != null || config.idr.mesh.instanceName != null) "set workerName or idr.mesh.instanceName.")
+          (check (!lib.elem config.idr.network.namespace ["root" "physical"]) "set idr.mesh.id or use idr.network.join to run in a private network namespace.")
+          (check (mesh.enable || (cfg.farm == null && !cfg.tls.mesh.enable && cfg.ingress.gateways == [] && cfg.egress == null)) "farm, tls.mesh.enable, ingress.gateways and egress require an enabled mesh ID.")
+          (check (!mesh.enable || cfg.workerName != null || mesh.instanceName != null) "set workerName or idr.mesh.instanceName.")
           (check (cfg.backend.daemon == null || nixDaemon != null) "backend.daemon names ${toString cfg.backend.daemon}, which is no service of this machine with modules.service.nix-daemon, or the machine lacks modules.nixos.nix-grpc-store.")
           (check (cfg.backend.daemon == null || managed) "backend.daemon names a nix-daemon of idr's, and proxySocket another's: set one of them.")
           (check (tls || !published) "its port is published without TLS: give it a certificate, with tls.certFile and tls.keyFile or tls.mesh.enable, or leave the port to the mesh and to ingress.gateways.")
@@ -598,7 +607,7 @@ in {
 
       # The farm's gateway is this service's gateway too: its entry gives
       # the two their peering.
-      idr.envoy.gateways = lib.mkIf (cfg.farm != null) {
+      idr.envoy.gateways = lib.mkIf (mesh.enable && cfg.farm != null) {
         ${cfg.farm.gateway}.ingress.chain = lib.mkIf (cfg.farm.domains != []) {
           # Uploads keep their speed, without changing the listener for others.
           serverNames = cfg.farm.domains;
@@ -606,7 +615,7 @@ in {
         };
       };
       idr.network.restartOnAddressChange = lib.mkDefault advertiseMesh;
-      idr.mesh = {
+      idr.mesh = lib.mkIf mesh.enable {
         instanceName = lib.mkIf (cfg.workerName == null) (lib.mkDefault {generate = true;});
         # The daemon follows its certificate's file by itself.
         tls.onRenew = lib.mkIf cfg.tls.mesh.enable (lib.mkDefault "none");

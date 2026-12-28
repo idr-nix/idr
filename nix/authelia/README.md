@@ -1,26 +1,27 @@
 ## Authelia
 
-Run [Authelia](https://www.authelia.com) as a workload on the
-[IDR service mesh](../mesh/README.md): a login portal, single sign-on for
-applications behind an [Envoy ingress](../envoy/README.md), and an OpenID
-Connect provider.
+Run [Authelia](https://www.authelia.com) as a login portal, single sign-on
+for applications behind an [Envoy ingress](../envoy/README.md), and an
+OpenID Connect provider.
 
 Import `modules.service.authelia` into a modular service. Write Authelia's own
 configuration, as described in the
 [default package's configuration template (4.39.28)](https://github.com/authelia/authelia/blob/v4.39.28/config.template.yml),
-under `idr.authelia.settings`. Authelia listens on port 9091 of its mesh
-namespace. No peer reaches it unless its entry lists the port in `inbound`.
+under `idr.authelia.settings`. Authelia listens on port 9091 of its private
+network namespace. On the [mesh](../mesh/README.md), no peer reaches it
+unless its entry lists the port in `inbound`.
 
-### A single instance
+### Shared storage and sessions
 
-The `auth` role reads users and password hashes from a SOPS secret. Its
-SQLite database and filesystem notifications live on the `p1/authelia`
-dataset. With the pool's root dataset at `/p1`, ZFS mounts the child at
-`/p1/authelia`.
+Enable the same `auth` role on several machines. The replicas share a mesh
+ID, a PostgreSQL or MySQL database, Redis sessions and the same users,
+storage key, session secret and any OIDC keys and HMAC secret. Provide
+the database and Redis separately. Each machine stores its filesystem
+notifications in its own `p1/authelia` dataset.
 
 ```nix
 # nix/role/auth/nixos-module.nix
-top: {config, lib, pkgs, ...}: let
+top: {config, lib, ...}: let
   roleName = "auth-${(lib.importJSON ./meta.json).id}";
   cfg = config.idr.roles.${roleName};
 in {
@@ -31,12 +32,22 @@ in {
     system.services.auth = {
       imports = [top.inputs.idr.modules.service.authelia];
       idr.mesh.id = "aaaaaaaaaaaa";
+      idr.mesh.rolling.enable = true;
+      idr.mesh.peers = {
+        "dddddddddddd".psk = {sopsFile = ./redis-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+        "eeeeeeeeeeee".psk = {sopsFile = ./postgres-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+      };
       idr.dataDirs.default = {
         path = "/p1/authelia";
         requiredMount = true;
       };
       idr.authelia = {
-        secrets."storage.encryption_key" = {sopsFile = ./authelia.enc.json; key = "storage_key"; generate.password.length = 64; rotate = null;};
+        secrets = {
+          "storage.encryption_key" = {sopsFile = ./authelia.enc.json; key = "storage_key"; generate.password.length = 64; rotate = null;};
+          "storage.postgres.password" = {sopsFile = ./authelia.enc.json; key = "postgres";};
+          "session.secret" = {sopsFile = ./authelia.enc.json; key = "session"; generate.password.length = 64; rotate = null;};
+          "session.redis.password" = {sopsFile = ./authelia.enc.json; key = "redis";};
+        };
         users.alice = {
           displayname = "Alice";
           email = "alice@example.com";
@@ -44,6 +55,12 @@ in {
           password = {sopsFile = ./authelia.enc.json; key = "alice";};
         };
         settings = {
+          storage.postgres = {
+            address = "tcp://eeeeeeeeeeee.mesh:5432";
+            database = "authelia";
+            username = "authelia";
+          };
+          session.redis = {host = "dddddddddddd.mesh"; port = 6379;};
           session.cookies = [{
             domain = "example.com";
             authelia_url = "https://auth.example.com";
@@ -64,7 +81,6 @@ in {
     };
 
     disko.devices.zpool.p1.datasets.authelia.type = "zfs_fs";
-    environment.systemPackages = [pkgs.sqlite];
   };
 }
 ```
@@ -72,6 +88,37 @@ in {
 Each machine sets `idr.roles."auth-<id>".enable = true`. The browser-facing
 URL is `authelia_url`, which must be HTTPS below the cookie's `domain`; mesh
 names are refused. The portal needs an [ingress](#portal-through-an-ingress).
+
+The database and Redis services import the corresponding mesh peer modules
+from Authelia and list the ports in their own `inbound`
+for Authelia's service ID. Reach a server outside the mesh through an
+egress, as for [external LDAP](#ldap). Use an egress for external SMTP too.
+Authelia checks its clock against `ntp.address` at start and only logs a
+warning when it cannot reach it. Keep the host's clock synchronized for TOTP.
+
+### A single instance
+
+For SQLite and in-memory sessions, omit `idr.mesh.rolling`, `idr.mesh.peers`,
+`settings.storage.postgres`, `settings.session.redis` and their passwords.
+Keep the storage encryption key. Each SQLite instance is a separate portal.
+For its [backups](#state-and-backups), add `pkgs` to the role's arguments and
+`environment.systemPackages = [pkgs.sqlite];` beside the dataset.
+
+To run outside the mesh, replace `idr.mesh.id` with a
+[private namespace](../network/README.md#place-a-service). To keep an
+existing ID, set `idr.mesh.enable = false` as well.
+
+```nix
+# In the auth role's config
+{
+  idr.network.namespaces.login = {};
+  system.services.auth.idr.network.join = "login";
+}
+```
+
+Serve HTTPS through a trusted reverse proxy in the same namespace, forwarding
+requests to `http://127.0.0.1:9091`. The automatic Envoy gateway declaration
+requires the mesh.
 
 On the host, the database is `/p1/authelia/data/db.sqlite3` and the
 notification file is `/p1/authelia/data/notification.txt`. IDR binds that
@@ -352,7 +399,7 @@ Protect agentgateway with its OIDC policy instead.
 ### LDAP
 
 Declare Authelia as a [directory client](../ldap/README.md#a-directory)
-and import its module from a directory machine. In the single instance
+and import its module from a directory machine. In the shared storage
 example, omit `users` and use the following backend. The reader account
 is outside `ou=users`, so it cannot sign in at the portal.
 
@@ -500,53 +547,12 @@ to `system.services.ingress`. agentgateway fetches the issuer's discovery
 document and keys when it loads the policy, so Authelia and the ingress must
 answer then.
 
-### Shared storage and sessions
-
-Several instances, on several machines, can share one service ID when they
-share a PostgreSQL or MySQL database and Redis sessions, the same storage key,
-session secret, OIDC keys and HMAC secret, and the same users: from LDAP, or the
-same `users`. Each instance with its own SQLite database
-or its sessions in memory is a separate portal whose sessions others do not
-know. idr does not provision the database or Redis.
-
-```nix
-system.services.auth = {
-  # ...
-  idr.mesh.peers = {
-    "dddddddddddd".psk = {sopsFile = ./redis-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    "eeeeeeeeeeee".psk = {sopsFile = ./postgres-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-  };
-  idr.authelia = {
-    secrets = {
-      "storage.postgres.password" = {sopsFile = ./authelia.enc.json; key = "postgres";};
-      "session.secret" = {sopsFile = ./authelia.enc.json; key = "session"; generate.password.length = 64; rotate = null;};
-      "session.redis.password" = {sopsFile = ./authelia.enc.json; key = "redis";};
-    };
-    settings = {
-      storage.postgres = {
-        address = "tcp://eeeeeeeeeeee.mesh:5432";
-        database = "authelia";
-        username = "authelia";
-      };
-      session.redis = {host = "dddddddddddd.mesh"; port = 6379;};
-    };
-  };
-};
-```
-
-The database and Redis services import the corresponding mesh peer modules
-from Authelia and list the ports in their own `inbound`
-for Authelia's service ID. Reach a server outside the mesh through an
-egress instead, as for [external LDAP](#ldap); so too for SMTP. Authelia checks its clock
-against `ntp.address` at start, and only logs a warning when it cannot reach
-it; keep the host's clock synchronized, as TOTP codes depend on it.
-
 ### State and backups
 
 Keep the matching `storage.encryption_key` recoverable for each database
 backup. Authelia uses that key to read stored second factors.
-The single-instance role installs `sqlite3`. Before an upgrade, take a
-consistent backup as root while Authelia is running. The copy stays in
+For a [single instance](#a-single-instance) with SQLite, take a consistent
+backup before an upgrade, as root while Authelia is running. The copy stays in
 the root-only directory on the `p1/authelia` dataset and survives a reboot.
 
 ```console

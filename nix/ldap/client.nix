@@ -2,8 +2,7 @@
   top,
   name,
   client,
-  id,
-  peer,
+  server,
   port,
   bindDN,
   baseDN,
@@ -15,7 +14,11 @@
 }: let
   first = lib.head client.passwords;
   password = config.idr.secrets."ldap-${name}";
-  host = "${id}.mesh";
+  local = client.meshId == null;
+  host =
+    if local
+    then "localhost"
+    else "${server.id}.mesh";
   field = type: description:
     lib.mkOption {
       inherit type description;
@@ -23,10 +26,14 @@
     };
 in {
   _class = "service";
-  key = "${toString ./client.nix}#${id}#${name}";
-  imports = [peer];
+  key = "${toString ./client.nix}#${
+    if local
+    then server.unit
+    else server.id
+  }#${name}";
+  imports = lib.optional (!local) server.peer;
   options.idr.ldap-client.${name} = {
-    host = field lib.types.str "Mesh DNS name of the directory.";
+    host = field lib.types.str "Host name of the directory.";
     port = field lib.types.port "LDAP port.";
     address = field lib.types.str "LDAP URL of the directory.";
     bindDN = field lib.types.str "Reader's distinguished name.";
@@ -37,12 +44,18 @@ in {
   config = {
     assertions = [
       {
-        assertion = config.idr.mesh.id == client.meshId;
-        message = "The LDAP client ${name} of ${id} requires the service ID ${client.meshId}.";
+        assertion = local || (config.idr.mesh.enable && config.idr.mesh.id == client.meshId);
+        message = "The LDAP client ${name} of ${server.unit} requires the declared mesh identity to be enabled.";
+      }
+      {
+        assertion = !local || config.idr.network.namespace == server.namespace;
+        message = "The local LDAP client ${name} must share the directory's network namespace. Set idr.network.join.";
       }
     ];
     idr.secrets."ldap-${name}" =
-      if first ? source
+      if local
+      then first
+      else if first ? source
       then top.idr-lib.secretSourceOf first
       else throw "The first password of LDAP client ${name} must carry its secret source.";
     idr.ldap-client.${name} = {

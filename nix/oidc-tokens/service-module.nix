@@ -1,7 +1,7 @@
 # A workload's OIDC tokens, each kept current in its files by a unit of the
-# workload, which reaches the issuer as the workload's other programs do: by a
-# mesh peer's names, or through an egress. The machine's oidc-tokens module
-# makes the files' directories and groups, and tells the files' followers.
+# workload, which reaches the issuer as the workload's other programs do.
+# The machine's oidc-tokens module makes the files' directories and groups,
+# and tells the files' followers.
 top: {
   config,
   lib,
@@ -13,8 +13,11 @@ top: {
   shared = import ./token.nix {inherit top lib;};
   pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
   owner = config.systemd.unitName;
+  mesh = config.idr.mesh.enable;
   # The token's unit, under the workload's `systemd.services`.
   unitOf = name: "oidc-token-${name}";
+  units = map unitOf (lib.attrNames cfg);
+  services = map (name: "${(shared.parts owner name).unit}.service") (lib.attrNames cfg);
   confidential = lib.filterAttrs (_: token: token.clientSecret != null) cfg;
   egressed = lib.filterAttrs (_: token: token.egress != null) cfg;
 in {
@@ -77,7 +80,9 @@ in {
     # In the workload's network, with its names. The main unit wants each,
     # and they stop when it stops; a restart of the main unit leaves them
     # running.
-    idr.mesh.units = map unitOf (lib.attrNames cfg);
+    idr.mesh.units = lib.optionals mesh units;
+    idr.network.units = lib.optionals (!mesh) units;
+    systemd.service.wants = lib.optionals (!mesh) services;
     systemd.services = lib.mapAttrs' (name: token:
       lib.nameValuePair (unitOf name) (lib.recursiveUpdate (shared.unit {
           inherit pkgs name token owner;
@@ -88,6 +93,7 @@ in {
           # once more.
           resume = true;
         }) {
+          unitConfig.StopWhenUnneeded = lib.mkIf (!mesh) true;
           # Ready once the files hold a token, or a user is asked for a
           # login: files in /run are gone after a reboot. A down issuer holds
           # a start for a minute, and restarts then take over.
@@ -98,6 +104,6 @@ in {
         }))
     cfg;
     # A program that reads its token once when it starts finds it there.
-    systemd.service.after = map (name: "${(shared.parts owner name).unit}.service") (lib.attrNames cfg);
+    systemd.service.after = services;
   };
 }

@@ -25,7 +25,7 @@ in {
     };
     publishStats = lib.mkEnableOption "serving the cache's statistics, which need no credential, through the gateways";
   };
-  config = lib.mkIf (cfg.ingress.gateways != []) {
+  config = lib.mkIf (config.idr.mesh.enable && cfg.ingress.gateways != []) {
     assertions = [
       {
         assertion = domains != null;

@@ -8,7 +8,11 @@ top: {
   inherit (lib) mkOption types;
   inherit (top.idr-lib) isSecret;
   cfg = config.idr.agentgateway;
-  meshId = config.idr.mesh.id;
+  meshId =
+    if config.idr.mesh.enable
+    then config.idr.mesh.id
+    else config.systemd.unitName;
+  connected = cfg.id != null && config.idr.mesh.enable;
   meshPrefix = toString config.idr.mesh.ipv6Prefix;
 
   format = import ./options.nix {
@@ -95,6 +99,10 @@ top: {
   # two may be on different machines.
   refused = [
     {
+      assertion = cfg.id == null || config.idr.mesh.enable;
+      message = "idr.agentgateway.id requires a mesh workload. Set idr.mesh.id and enable the mesh on the application.";
+    }
+    {
       assertion = !hasCoraza || cfg.id != null;
       message = "Service ${toString meshId} needs idr.agentgateway.id to use coraza, corazaRoutes or corazaEndpoints.";
     }
@@ -128,14 +136,14 @@ top: {
   # Whether a gateway is the one this service chose, in its mesh, which both
   # must have. A gateway gets this service's configuration, secrets and PSK
   # only then.
-  chosen = gateway: gateway.idr.mesh.id == cfg.id && gateway.idr.mesh.ipv6Prefix != null && toString gateway.idr.mesh.ipv6Prefix == meshPrefix;
+  chosen = gateway: connected && gateway.idr.mesh.enable && gateway.idr.mesh.id == cfg.id && gateway.idr.mesh.ipv6Prefix != null && toString gateway.idr.mesh.ipv6Prefix == meshPrefix;
 
   # The ports of routes, LLM and MCP that clients reach at this gateway.
   listeners = import ./listeners.nix {inherit lib;};
 in {
   _class = "service";
   key = toString ./client.nix;
-  imports = [top.self.modules.service.mesh];
+  imports = [(lib.modules.importApply ../mesh/service-module.nix top)];
 
   options.idr.agentgateway = mkOption {
     description = ''
@@ -226,13 +234,13 @@ in {
 
     # The gateway reads these files, which only this service's project can
     # give it access to.
-    idr.secrets-recipients = lib.optionals (cfg.id != null) (
+    idr.secrets-recipients = lib.optionals connected (
       top.idr-lib.secretSopsFiles [cfg.psk]
       ++ map (entry: entry // {recipientMachines = entry.recipientMachines ++ cfg.recipientMachines;})
       (top.idr-lib.secretSopsFiles (map (entry: entry.source) sources))
     );
 
-    idr.mesh.peers = lib.mkIf (cfg.id != null) {
+    idr.mesh.peers = lib.mkIf connected {
       ${cfg.id} = {
         inherit (cfg) psk names;
         trust = lib.optional (cfg.tls != []) "ca";
@@ -246,7 +254,10 @@ in {
         ++ [
           {
             assertion = chosen gateway.config;
-            message = "The agentgateway with mesh ID ${toString gateway.config.idr.mesh.id} in mesh ${toString gateway.config.idr.mesh.ipv6Prefix} imports the idr.agentgateway.module of service ${toString meshId}, whose idr.agentgateway.id is ${toString cfg.id} in mesh ${meshPrefix}.";
+            message =
+              if !connected || !gateway.config.idr.mesh.enable
+              then "idr.agentgateway.module requires a mesh application with idr.agentgateway.id and a mesh gateway."
+              else "The agentgateway with mesh ID ${toString gateway.config.idr.mesh.id} in mesh ${toString gateway.config.idr.mesh.ipv6Prefix} imports the idr.agentgateway.module of service ${toString meshId}, whose idr.agentgateway.id is ${toString cfg.id} in mesh ${meshPrefix}.";
           }
         ];
       # This service may connect to the ports that serve requests.

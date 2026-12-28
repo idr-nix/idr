@@ -1,8 +1,7 @@
 ## step-ca
 
 [step-ca](https://smallstep.com/docs/step-ca/) is a private certificate
-authority on the [service mesh](../mesh/README.md). It issues people
-short-lived client certificates after a login at the
+authority. It issues people short-lived client certificates after login at the
 [identity provider](../authelia/README.md), with their groups in them, and
 services their certificates by ACME, in place of Let's Encrypt.
 
@@ -37,6 +36,10 @@ in {
 }
 ```
 
+Enable the same role on three machines in the [mesh](../mesh/README.md).
+Give the authority a [PostgreSQL client](../postgresql/README.md#a-database-for-an-application)
+named `ca` with the authority's mesh ID. All replicas use that database.
+
 ```nix
 # nix/role/ca/nixos-module.nix
 top: {config, lib, ...}: let
@@ -46,15 +49,25 @@ top: {config, lib, ...}: let
 in {
   # ... role options
   config = lib.mkIf cfg.enable {
-    system.services.ca = {config, ...}: {
-      imports = [top.inputs.idr.modules.service.step-ca];
+    system.services.ca = {config, ...}: let
+      pg = config.idr.postgresql-client.ca;
+    in {
+      imports = [
+        top.inputs.idr.modules.service.step-ca
+        top.self.nixosConfigurations.db-1.config.system.services.database.idr.postgresql.clients.ca.module
+      ];
       idr.mesh.id = "5c5c5c5c5c5c";
-      idr.dataDirs.default.path = "/persist/ca";
+      idr.mesh.rolling.enable = true;
       idr.step-ca = {
         rootCertificate = s."root-${id}".certificate.caCert;
         key = s."signer-${id}";
         settings = {
           dnsNames = ["ca.example.com"];
+          db = {
+            type = "postgresql";
+            dataSource = "${pg.url}?sslmode=disable";
+            inherit (pg) database;
+          };
           authority.provisioners = [{
             type = "ACME";
             name = "acme";
@@ -74,12 +87,9 @@ all three together. Before replacing a root, distribute the new trust to
 all clients and retain the old root through the last certificate step-ca
 issued under it.
 
-`settings` is step-ca's `ca.json`; a secret can stand for any value in it.
-The module sets the certificates, the key and the address, port 9000 on the
-mesh, and keeps the database in Badger in the state directory, which serves
-one instance. Put `idr.dataDirs.default.path` on persistent storage so a
-reboot keeps the authority's accounts and issuance records. For several
-instances, configure a shared PostgreSQL or MySQL database in `settings.db`.
+`settings` is step-ca's `ca.json`. A secret can stand for any value in it.
+The module sets the certificates, the key and the address, port 9000 by
+default. For a shared database, use PostgreSQL or MySQL in `settings.db`.
 When `dataSource` uses an IDR PostgreSQL client's `url`, step-ca waits for a
 successful query before starting. A deployment that changes
 `settings` or the key applies it with a reload. A restart applies a change
@@ -94,6 +104,33 @@ listener opens and closes only at a start.
 Peers reach the authority at `ca.example.com` with
 `idr.mesh.peers.<id>.names`, and trust `s."root-${id}".certificate.caBundle`, as its clients check
 step-ca's own certificate against it.
+
+### A single instance
+
+For a new single instance, omit the PostgreSQL client and `settings.db` to
+keep accounts and issuance records in Badger on persistent storage. Outside
+the mesh, omit `idr.mesh.id` or keep it with `idr.mesh.enable = false`.
+Join the authority and its local clients to a private namespace.
+
+```nix
+config = lib.mkIf cfg.enable {
+  idr.network.namespaces.signing = {};
+  system.services.ca = {
+    imports = [top.inputs.idr.modules.service.step-ca];
+    idr.network.join = "signing";
+    idr.dataDirs.default.path = "/persist/ca";
+    idr.step-ca = {
+      rootCertificate = s."root-${id}".certificate.caCert;
+      key = s."signer-${id}";
+      settings.dnsNames = ["localhost"];
+      settings.authority.provisioners = [{type = "ACME"; name = "acme";}];
+    };
+  };
+};
+```
+
+Clients there trust `s."root-${id}".certificate.caBundle` and reach
+`https://localhost:9000`. The Envoy ingress below requires the mesh.
 
 ### People's certificates
 
@@ -154,9 +191,9 @@ next one.
 
 ### Services' certificates
 
-The ACME provisioner validates the names that a service asks for at the
-service itself, as the mesh resolves them for step-ca: a peer's
-`names`. Mesh workloads ask for their certificates with any ACME client, as
+The ACME provisioner validates the requested names at the service itself.
+On the mesh, declare the service's `names` on its peer entry in step-ca.
+Mesh workloads ask for their certificates with any ACME client, as
 `step ca certificate`, Caddy or lego. A certificate that `idr-update-certs`
 keeps in SOPS comes from step-ca with
 [`acmeServer`](../idr/certs/README.md#issue-and-update). For its DNS

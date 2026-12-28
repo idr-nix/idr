@@ -75,7 +75,7 @@ in {
     enable = mkOption {
       type = types.bool;
       default = true;
-      description = "Run scheduled garbage collection on the replica holding the mesh lease `gc`.";
+      description = "Run scheduled garbage collection locally. On the mesh only the replica holding the `gc` lease runs it.";
     };
     schedule = mkOption {
       type = types.nonEmptyStr;

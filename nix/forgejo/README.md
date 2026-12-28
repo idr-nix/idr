@@ -1,7 +1,8 @@
 ## Forgejo
 
-Run one Forgejo 17 instance, or let the [mesh](../mesh/README.md) elect
-one of several candidates. Start with SQLite and the service directory.
+For [automatic takeover](#takeover-and-maintenance), enable this Forgejo 17
+role on each candidate and add the shared storage settings below. A single
+instance defaults to SQLite and the service directory.
 This example uses [Authelia](../authelia/README.md) with the
 [LDAP directory](../ldap/README.md) and an [Envoy gateway](../envoy/README.md)
 that serves both public names.
@@ -174,9 +175,9 @@ Returning it restores access when the module disabled it. An operator's
 suspension persists unless the declaration explicitly changes it. Omitted
 teams and organizations retain their data. Assign a successor before
 retiring the last owner. Keep the private `idr-admin` account and its
-token for administration. On first installation the service waits for
-the mesh declaration and creates this administrator before accepting
-signups. After a failed application check the service
+token for administration. On first installation the service creates this
+administrator before accepting signups. On the mesh it first waits for the
+shared declaration. After a failed application check the service
 journal and the metrics `idr_forgejo_apply_failing` and
 `idr_forgejo_apply_last_success_seconds`. Failures retry while Git runs.
 
@@ -320,3 +321,20 @@ by deploying overlapping provider credentials where supported, changing
 the secret and then retiring the old credential. For providers accepting
 one secret, coordinate the cutover. Replacing an encryption key requires
 migrating the data it protects first.
+
+### A single instance outside the mesh
+
+Put Forgejo and its local clients in a [private namespace](../network/README.md#place-a-service).
+Clients there can reach `http://127.0.0.1:3000/`. The user, organization and
+repository declarations work locally. Envoy gateway grants and automatic
+takeover require the mesh.
+
+```nix
+# In the role on a machine with /persist
+idr.network.namespaces.forge = {};
+system.services.forge = {
+  imports = [top.inputs.idr.modules.service.forgejo];
+  idr.network.join = "forge";
+  idr.dataDirs.default = {path = "/persist/forge"; requiredMount = "/persist";};
+};
+```

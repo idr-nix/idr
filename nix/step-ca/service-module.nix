@@ -1,4 +1,4 @@
-# step-ca, a private certificate authority, as a mesh workload. Its own
+# step-ca, a private certificate authority. Its own
 # configuration, ca.json, takes a secret at any leaf, which the machine
 # renders into the file at run time; the signing key and its password reach
 # it as secrets. A reload applies a changed configuration or key.
@@ -92,6 +92,7 @@ top: {
   } (builtins.readFile ./retry.nu);
   secrets = [cfg.key] ++ lib.optional (cfg.password != null) cfg.password;
   managedSigner = cfg.key ? certificate.caChain && !cfg.key.certificate.isRoot && cfg.certificate == null && cfg.password == null;
+  inMesh = config.idr.mesh.enable;
   cluster = "${config.idr.mesh.id}-step-ca";
   metricsPort =
     if cfg.port == 9001
@@ -132,7 +133,7 @@ in {
     (top.idr-lib.blockSecretRotation "The step-ca signing key and its password must match the deployed certificate and key file."
       (lib.optionals (!managedSigner) secrets))
     top.self.modules.service.preset
-    top.self.modules.service.mesh
+    (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
     top.self.modules.service.envoy-gateways
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
@@ -148,7 +149,7 @@ in {
     port = mkOption {
       type = types.port;
       default = 9000;
-      description = "Port of step-ca's HTTPS API on each instance's mesh address.";
+      description = "Port of step-ca's HTTPS API in its network namespace.";
     };
     rootCertificate = mkOption {
       type = types.path;
@@ -201,6 +202,17 @@ in {
   };
 
   config = {
+    assertions = [
+      {
+        assertion = inMesh || !lib.elem config.idr.network.namespace ["root" "physical"];
+        message = "step-ca service ${unit} listens on all addresses. Set idr.mesh.id or join a private namespace with idr.network.join.";
+      }
+      {
+        assertion = inMesh || cfg.gateways == [];
+        message = "Enable the mesh on ${unit} to use idr.step-ca.gateways.";
+      }
+    ];
+
     idr.step-ca.settings =
       lib.optionalAttrs (cfg.certificate != null) certificates
       // {
@@ -276,9 +288,12 @@ in {
     # Over TLS, as step-ca logs a connection that closes before it, without
     # its certificate's names, which the authority's own clients check.
     # As step-ca's user, which may signal it.
-    idr.mesh.units = ["retry"];
+    idr.network.units = lib.optional (!inMesh) "retry";
+    systemd.service.wants = lib.optional (!inMesh) "${unit}-retry.service";
     systemd.services.retry = {
       description = "Reloads of ${unit} for its disabled provisioners";
+      after = lib.optional (!inMesh) "${unit}.service";
+      unitConfig.StopWhenUnneeded = lib.mkIf (!inMesh) true;
       serviceConfig = {
         ExecStart = "${retry} ${toString cfg.port} ${unit}.service";
         User = instance;
@@ -288,17 +303,19 @@ in {
       };
     };
 
-    idr.mesh.healthChecks.api.exec = lib.mkDefault [(lib.getExe pkgs.curl) "--fail" "--silent" "--output" "/dev/null" "--insecure" "--max-time" "3" "https://[::1]:${toString cfg.port}/health"];
-
-    idr.mesh.peers = lib.listToAttrs (map (name:
-      lib.nameValuePair config.idr.envoy.gateways.${name}.id {
-        inbound.https = {
-          proto = "tcp";
-          inherit (cfg) port;
-        };
-      })
-    cfg.gateways);
-    idr.envoy.gateways = lib.genAttrs cfg.gateways (_: {
+    idr.mesh = lib.mkIf inMesh {
+      units = ["retry"];
+      healthChecks.api.exec = lib.mkDefault [(lib.getExe pkgs.curl) "--fail" "--silent" "--output" "/dev/null" "--insecure" "--max-time" "3" "https://[::1]:${toString cfg.port}/health"];
+      peers = lib.listToAttrs (map (name:
+        lib.nameValuePair config.idr.envoy.gateways.${name}.id {
+          inbound.https = {
+            proto = "tcp";
+            inherit (cfg) port;
+          };
+        })
+      cfg.gateways);
+    };
+    idr.envoy.gateways = lib.genAttrs (lib.optionals inMesh cfg.gateways) (_: {
       ingress.envoy = {
         meshClusters.${cluster} = {
           peer = config.idr.mesh.id;

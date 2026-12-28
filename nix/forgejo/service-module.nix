@@ -10,6 +10,7 @@ top: {
   inherit (systemdPackage.stdenv.hostPlatform) system;
   pkgs = top.inputs.nixpkgs.legacyPackages.${system};
   cfg = config.idr.forgejo;
+  mesh = config.idr.mesh;
   unit = config.systemd.unitName;
   instance =
     "forgejo-"
@@ -134,11 +135,16 @@ top: {
     '';
   # The machine can record a rotated secret before the running service
   # receives it. Check the credential snapshot used by this process.
-  check = lib.init config.idr.mesh.declarations.forgejo.check ++ ["${runtime}/loaded.json"];
+  check =
+    if mesh.enable
+    then lib.init mesh.declarations.forgejo.check ++ ["${runtime}/loaded.json"]
+    else ["--local"];
   start = pkgs.writers.writeNu "forgejo-start" ''
     cd ${state}
     let check = ${builtins.toJSON check}
-    run-external $check.0 seal ($check | last) ${plan} ...(${builtins.toJSON (map credential loaded)})
+    ${lib.optionalString mesh.enable ''
+      run-external $check.0 seal ($check | last) ${plan} ...(${builtins.toJSON (map credential loaded)})
+    ''}
     mut values = open ${pkgs.writers.writeJSON "forgejo-env.json" env}
     ${generate "security" "SECRET_KEY"}
     ${generate "security" "INTERNAL_TOKEN"}
@@ -162,7 +168,7 @@ in {
   _class = "service";
   key = toString ./service-module.nix;
   imports = with top.self.modules.service; [
-    mesh
+    preset
     telemetry
     envoy-gateways
     (lib.modules.importApply ./gateways.nix top)
@@ -207,6 +213,14 @@ in {
         resources.assertions
         ++ [
           {
+            assertion = !lib.elem config.idr.network.namespace ["root" "physical"];
+            message = "Forgejo service ${unit} needs a private namespace. Set idr.mesh.id or use idr.network.join outside the mesh.";
+          }
+          {
+            assertion = mesh.enable || (!shared && cfg.ingress.gateways == [] && cfg.ssh.gateways == [] && cfg.egress.gateway == null && cfg.egress.webhookGateway == null);
+            message = "Forgejo HA and Envoy gateways need an enabled mesh ID on ${unit}.";
+          }
+          {
             assertion = settings.security.INSTALL_LOCK && settings.server.PROTOCOL or "http" == "http";
             message = "Forgejo needs its installation locked and a loopback HTTP endpoint for local administration. Terminate TLS at Envoy.";
           }
@@ -215,7 +229,7 @@ in {
             message = "Forgejo HA needs a PostgreSQL client with replicas enabled.";
           }
           {
-            assertion = shared == config.idr.mesh.singleton.enable;
+            assertion = shared == mesh.singleton.enable;
             message = "Use idr.forgejo.ha for singleton storage.";
           }
           {
@@ -279,13 +293,15 @@ in {
       };
       idr.secrets-used = loaded;
       idr.secrets-restarts = map (s: s.restartTarget) loaded;
-      idr.mesh.declarations.forgejo = {
-        file = plan;
-        secrets = loaded;
-      };
-      idr.mesh.healthChecks.ready.http = {
-        inherit port;
-        path = "/api/healthz";
+      idr.mesh = lib.mkIf mesh.enable {
+        declarations.forgejo = {
+          file = plan;
+          secrets = loaded;
+        };
+        healthChecks.ready.http = {
+          inherit port;
+          path = "/api/healthz";
+        };
       };
       idr.telemetry.metrics = {
         forgejo = lib.mkIf settings.metrics.ENABLED {

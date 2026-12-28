@@ -1,6 +1,6 @@
 ## LDAP
 
-Run OpenLDAP on the [service mesh](../mesh/README.md). The directory
+Run OpenLDAP on the [service mesh](../mesh/README.md) or locally. The directory
 publishes team members and groups. Each application has its own reader
 account. Users can change their own password when given an initial
 password. All other changes come from the team input or role by deployment.
@@ -37,7 +37,7 @@ in {
 Enable the role on each directory machine. The example listens on port
 389 inside the workload namespace. Set `idr.ldap.port` to change it.
 Only Authelia's mesh service can reach the port. WireGuard encrypts the
-connection. For clients outside the mesh use an
+connection. For remote clients outside the mesh use an
 [Envoy ingress](../envoy/README.md#gateways) with TLS.
 
 Keep each application's preshared key and bind password in a separate
@@ -91,7 +91,7 @@ Give each user one of the following in `idr.ldap.users`.
   deploy, switch passwords, then remove the old hash and deploy again.
 - With neither, the entry remains searchable without password login.
 
-For initial passwords configure a [shared volume](#replicas) and
+For initial passwords configure a [password volume](#replicas) and
 [Authelia's password change flow](../authelia/README.md#ldap). Only the
 user can change a password over LDAP. No reader or administrator can reset
 it. OpenLDAP accepts a temporary password for a restricted bind. A client
@@ -140,12 +140,12 @@ load.
 In the application's role, import `idr.ldap.clients.<name>.module` from
 the directory service on any replica. See the [Authelia example](../authelia/README.md#ldap).
 
-The module configures mesh peering and exposes the following fields under
+The module configures any mesh peering and exposes the following fields under
 `config.idr.ldap-client.<name>` in the application.
 
 | Field | Value |
 |---|---|
-| `host`, `port`, `address` | Mesh DNS name, port and complete LDAP URL |
+| `host`, `port`, `address` | Mesh DNS name or `localhost`, port and complete LDAP URL |
 | `baseDN` | Search base, here `dc=example,dc=com` |
 | `bindDN` | Reader DN, here `cn=authelia,ou=services,dc=example,dc=com` |
 | `passwordChanges` | Whether the client must enforce an initial password change |
@@ -216,3 +216,38 @@ To add or replace a candidate, enable the role with the same storage
 and verify registration with `idr-mesh status`. To retire the active
 candidate, stop `idr-mesh-netns@directory.service`, check that another
 machine serves the directory, then disable the role on the old one.
+
+### A local directory
+
+On one machine, join the directory and its applications to the same
+private [network namespace](../network/README.md). Omit the mesh IDs
+and preshared key. To keep a service ID, set `idr.mesh.enable = false;`.
+This example adds a reader to an existing application.
+
+```nix
+# In the role, config is the machine configuration.
+idr.network.namespaces.login = {};
+system.services = {
+  directory = {
+    imports = [top.inputs.idr.modules.service.ldap];
+    idr.network.join = "login";
+    idr.ldap = {
+      domain = "example.com";
+      clients.auth.passwords = [{sopsFile = ./auth.enc.json; key = "bind";}];
+    };
+  };
+  auth = {
+    imports = [config.system.services.directory.idr.ldap.clients.auth.module];
+    idr.network.join = "login";
+  };
+};
+```
+
+The reader connects to `localhost`. For user-managed passwords declare a
+system user and mount a dedicated local volume that only this instance
+uses. Without the mesh there is no failover.
+
+```nix
+# In the role's configuration
+system.services.directory.idr.ldap.passwordVolume = {user = "directory"; mount = "/srv/directory";};
+```

@@ -62,7 +62,8 @@ in {
     example = "builder-1";
     description = ''
       Name in build log prefixes, error messages and `nix_grpc_build_info`,
-      and of a tunnelled builder. Defaults to the persistent mesh instance name.
+      and of a tunnelled builder. Defaults to the persistent mesh instance
+      name, or to the host name outside the mesh.
     '';
   };
   logLevel = mkOption {
@@ -190,7 +191,7 @@ in {
     default = false;
     description = ''
       Run without telling callers apart: with no client certificates and no
-      tokens, every caller that the mesh admits has `write`, or `trusted`
+      tokens, every caller that can reach the port has `write`, or `trusted`
       with `trustClients`. Only for a port that is not published, whose
       peers are all trusted alike.
     '';
@@ -561,7 +562,8 @@ in {
     description = ''
       The `IP:port` at which the balancer reaches this builder, which the
       scheduler passes on. By default the workload's own mesh address with
-      the port of `listen`, read when the daemon starts.
+      the port of `listen`, read when the daemon starts. Outside the mesh
+      the daemon uses `listen` by default.
     '';
   };
   tunnel = {
