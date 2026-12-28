@@ -574,30 +574,6 @@ top: {lib, ...}: {
             def established(service):
                 return int(alpha.succeed(f"journalctl -u {service} | grep -c 'Call established' || true").strip())
 
-            # The audio streams of a capture, by the port that they went to: when
-            # each packet came, and its RTP sequence number.
-            def streams(pcap, expression):
-                found = {}
-                for line in alpha.succeed(f"tcpdump -tt -T rtp -r {pcap} -n '{expression}' 2>/dev/null").splitlines():
-                    port = re.search(r" > \S+\.(\d+): udp/rtp ", line)
-                    if port:
-                        fields = line.split("udp/rtp ", 1)[1].split()
-                        if fields[1] in ("c0", "c8"):
-                            found.setdefault(port.group(1), []).append((float(line.split()[0]), int(fields[-2])))
-                return found
-
-            # Packets missing between two of a stream's, by their RTP sequence
-            # numbers; a duplicate or a late one misses none.
-            def missing(a, b):
-                step = (b[1] - a[1]) % 65536
-                return step - 1 if 0 < step < 32768 else 0
-
-            def lost(pairs):
-                return sum(missing(a, b) for a, b in pairs)
-
-            def longest(pairs):
-                return max((b[0] - a[0] for a, b in pairs), default=0.0)
-
             # The mesh prefix, as SIP messages may spell it.
             import ipaddress
             prefixes = [mesh_prefix, str(ipaddress.ip_network(f"{mesh_prefix}::/48")).split("::")[0]]
@@ -919,9 +895,9 @@ top: {lib, ...}: {
                 current = "/run/idr-sip-gateway-rtpengine/current.json"
 
                 def now():
-                    return float(alpha.succeed("date +%s.%N"))
+                    return float(beta.succeed("date +%s.%N"))
 
-                # Another rtpengine carries the calls on. When it was, by the
+                # Another rtpengine carries the calls on. When it began, by the
                 # capturing machine's clock.
                 def replace(command):
                     replaced = beta.succeed(f"jq -e .content.pid {current}").strip()
@@ -932,7 +908,7 @@ top: {lib, ...}: {
                     beta.wait_until_succeeds(f"pid=$(jq -e .content.pid {current}) && test \"$pid\" != {replaced} && kill -0 \"$pid\"", timeout=30)
                     beta.fail(f"kill -0 {replaced}")
                     alpha.sleep(3)
-                    return (command, started, now())
+                    return (command, started)
 
                 def dial_phone(service, control, uri):
                     before = established(service)
@@ -943,8 +919,10 @@ top: {lib, ...}: {
                         alpha.wait_until_succeeds(f"test $(journalctl -u {service} | grep -c 'DTLS-SRTP complete (audio/RTP)') -gt {shaken}", timeout=30)
 
                 alpha.succeed("systemctl start dtls-phone.service sdes-phone.service")
-                capture(alpha, "long-public", "eth1")
-                capture(alpha, "long-mesh", "any", "voice")
+                # At the gateway: on a busy host, the test's network holds packets
+                # back for seconds.
+                capture(beta, "long-public", "eth1")
+                capture(beta, "long-mesh", "any", "gateway")
                 calls = [("phone", 5556, "sip:1001@sip.example.test"), ("dtls-phone", 5560, "sip:1001@srtp.example.test")]
                 for call in calls:
                     dial_phone(*call)
@@ -1015,40 +993,60 @@ top: {lib, ...}: {
                     command(alpha, control, "/hangup")
                 alpha.wait_until_succeeds(f"test $(journalctl -u voice | grep -c 'BYE from remote') -ge {before + 3}", timeout=30)
                 wait_left("sip_")
-                stop_capture(alpha, "long-public")
-                stop_capture(alpha, "long-mesh")
-                restart = steps[1]
+                stop_capture(beta, "long-public")
+                stop_capture(beta, "long-mesh")
+                # The restart brought rtpengine back at the first try, which the
+                # length of the pause does not tell.
+                assert beta.succeed("systemctl show gateway-rtpengine --property=NRestarts --value").strip() == "0"
 
-                # Every gap in a stream until the hangups: hardly any packets lost,
-                # but for about half a second when rtpengine restarted. Packets
-                # that the busy senders here send late come late, but they come.
-                def check(direction, stream, first):
-                    stream = [packet for packet in stream if packet[0] < ended]
-                    pairs = list(zip(stream, stream[1:]))
-                    during = [(a, b) for a, b in pairs if restart[1] - 1.0 <= a[0] <= restart[2]]
-                    other = [(a, b) for a, b in pairs if not restart[1] - 1.0 <= a[0] <= restart[2]]
-                    worst = max(other, key=lambda pair: pair[1][0] - pair[0][0])
-                    print(direction, len(stream), "restart", lost(during), round(longest(during), 2), "other", lost(other), round(longest(other), 2),
-                          "at", [(step, round(worst[0][0] - start, 2)) for step, start, end in steps])
-                    assert stream[0][0] < first and stream[-1][0] > ended - 1.0, (direction, stream[0][0], stream[-1][0])
-                    assert lost(during) <= 60 and longest(during) < 2.0, (direction, lost(during), longest(during))
-                    assert lost(other) <= 4 and longest(other) < 1.0, (direction, lost(other), longest(other))
+                # A capture's audio packets: when each passed, the port that it came
+                # from, and its SSRC and sequence number, which the gateway keeps.
+                # Through a file: the driver loses parts of large outputs when the
+                # host is busy.
+                def audio(name, expression):
+                    beta.succeed(f"tcpdump -tt -vv -T rtp -r /tmp/{name}.pcap -n '{expression}' 2>/dev/null > /tmp/shared/{name}.txt")
+                    lines = (beta.shared_dir / f"{name}.txt").read_text().splitlines()
+                    packets = [re.search(r"^(\S+) .*\.(\d+) > \S+: udp/rtp \d+ c[08] [* ]*(\d+) \d+ (\d+)$", line) for line in lines]
+                    return [(float(packet[1]), packet[2], (packet[4], packet[3])) for packet in packets if packet]
 
-                for direction, pcap, expression in [
-                    ("to the phones", "/tmp/long-public.pcap", "ip6 src ${hosts.beta.address} and udp dst portrange 40000-40999"),
-                    ("to LiveKit", "/tmp/long-mesh.pcap", "udp dst portrange 10000-10100"),
+                # A stream from the gateway goes on, on its port, until the hangups.
+                # What comes to the gateway for it goes on at once while rtpengine
+                # is replaced. A restart silences it for a second, or for some on a
+                # busy host; an rtpengine has ten to become ready.
+                def check(direction, came, went, changes):
+                    assert went[0][0] < changes[0][1] and went[-1][0] > ended - 1.0, (direction, went[0], went[-1], changes, ended)
+                    left = {packet: time for time, _, packet in reversed(went)}
+                    sources = {source for source, _ in left}
+                    # A hole in the sequence numbers is audio that was sent, but never
+                    # came to the gateway.
+                    for source in sources:
+                        numbers = [int(number) for time, _, (origin, number) in came if origin == source and time < ended]
+                        offsets = {(number - numbers[0] + 32768) % 65536 for number in numbers}
+                        holes = max(offsets) - min(offsets) + 1 - len(offsets)
+                        assert holes <= 4, (direction, source, holes)
+                    for (change, began), until in zip(changes, [began for _, began in changes[1:]] + [ended]):
+                        passed = {packet: time for time, _, packet in came if packet[0] in sources and began <= time < until}
+                        lost = sum(packet not in left for packet in passed)
+                        late = max((left[packet] - time for packet, time in passed.items() if packet in left), default=0.0)
+                        print(f"{direction}, {change}: lost {lost} of {len(passed)} packets, {lost * 0.02:.2f} s, the others at most {late:.2f} s late")
+                        if change == "systemctl restart gateway-rtpengine":
+                            assert lost * 0.02 < 10, (direction, change, lost)
+                        else:
+                            assert lost <= 4 and late < 1.0, (direction, change, lost, late)
+
+                for direction, came, name, expression in [
+                    ("to the phones", audio("long-mesh", "udp src portrange 10000-10100"), "long-public", "ip6 src ${hosts.beta.address} and udp dst portrange 40000-40999"),
+                    ("to LiveKit", audio("long-public", "ip6 dst ${hosts.beta.address} and udp src portrange 40000-40999"), "long-mesh", "udp dst portrange 10000-10100"),
                 ]:
-                    # The two calls from the start, on the gateway's ports.
-                    found = streams(pcap, f"udp src portrange 20000-29999 and {expression}")
-                    assert len(found) == 2, (direction, list(found))
-                    for stream in found.values():
-                        check(direction, stream, steps[0][1])
-                    # The call on the other ports, from its start.
-                    found = streams(pcap, f"udp src portrange 35000-35999 and {expression}")
-                    assert len(found) == 1, (direction, list(found))
-                    for stream in found.values():
-                        assert len(stream) > 300, (direction, len(stream))
-                        check(direction, stream, steps[-1][1])
+                    # The two calls from the start, on the gateway's ports, and the
+                    # call on the other ports.
+                    for ports, calls_there, changes in [("20000-29999", 2, steps), ("35000-35999", 1, steps[-1:])]:
+                        found = {}
+                        for packet in audio(name, f"udp src portrange {ports} and {expression}"):
+                            found.setdefault(packet[1], []).append(packet)
+                        assert len(found) == calls_there, (direction, ports, list(found))
+                        for went in found.values():
+                            check(direction, came, went, changes)
                 for service in ["dtls-phone", "sdes-phone"]:
                     alpha.fail(f"journalctl -u {service} | grep -q 'failed to decrypt'")
 
