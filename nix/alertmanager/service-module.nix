@@ -1,7 +1,5 @@
-# Prometheus Alertmanager as a mesh workload: it takes the alerts of the
-# rulers and notifies their receivers. Its configuration is a file in the
-# store, which names each secret by the path of its file, in a field of
-# Alertmanager's that takes a file.
+# Alertmanager's configuration lives in the store. Its file-valued fields
+# name the paths where it reads secrets at runtime.
 top: {
   config,
   lib,
@@ -11,6 +9,8 @@ top: {
   inherit (lib) mkOption types;
   inherit (top.idr-lib) isSecret;
   cfg = config.idr.alertmanager;
+  mesh = config.idr.mesh;
+  replicas = cfg.replicas.enable && mesh.enable;
   # Service modules receive no pkgs; the service manager's package tells the
   # machine's system.
   inherit (systemdPackage.stdenv.hostPlatform) system;
@@ -18,7 +18,7 @@ top: {
   alertmanager = lib.getExe' cfg.package "alertmanager";
   startReplica = pkgs.writers.writeNu "idr-alertmanager-replica" (builtins.readFile ./start-replica.nu);
   gossipPort = 9094;
-  gossipPeer = "${config.idr.mesh.id}.mesh:${toString gossipPort}";
+  gossipPeer = "${mesh.id}.mesh:${toString gossipPort}";
 
   # idr's systemd module names the unit; without it, the directory of the
   # configuration data has its name.
@@ -71,8 +71,8 @@ top: {
   };
 
   # The launcher adds the replica addresses after process.argv is evaluated.
-  runtimeFlags = lib.optionals cfg.replicas.enable ["cluster.listen-address" "cluster.advertise-address"];
-  ownedFlags = ["config.file" "storage.path" "web.route-prefix"] ++ lib.optional (!cfg.replicas.enable) "cluster.listen-address";
+  runtimeFlags = lib.optionals replicas ["cluster.listen-address" "cluster.advertise-address"];
+  ownedFlags = ["config.file" "storage.path" "web.route-prefix"] ++ lib.optional (!replicas) "cluster.listen-address";
   repeated = lib.filter (flag: let
     occurrences = lib.count (argument: builtins.match "--${lib.escapeRegex flag}(=.*)?" argument != null) config.process.argv;
   in
@@ -87,7 +87,7 @@ in {
   key = toString ./service-module.nix;
   imports = [
     top.self.modules.service.preset
-    top.self.modules.service.mesh
+    (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
   ];
@@ -102,7 +102,7 @@ in {
     port = mkOption {
       type = types.ints.between 1 65535;
       default = 9093;
-      description = "TCP port of Alertmanager's HTTP API and web interface, where the rulers send alerts, on every address of its mesh namespace. Peers reach it at `<mesh id>.mesh` when their entry lists the port in `inbound`, as the modules of the rulers' `alertmanager` options and of Grafana's data sources do.";
+      description = "TCP port of Alertmanager's HTTP API and web interface, where the rulers send alerts, on every address of its network namespace. Mesh peers reach it at `<mesh id>.mesh` when their entry lists the port in `inbound`, as the modules of the rulers' `alertmanager` options and of Grafana's data sources do.";
     };
     replicas = {
       enable = lib.mkEnableOption "clustering Alertmanager replicas on the mesh";
@@ -141,6 +141,14 @@ in {
     assertions =
       [
         {
+          assertion = !lib.elem config.idr.network.namespace ["root" "physical"];
+          message = "Alertmanager service ${unit} needs a private network namespace. Set idr.mesh.id or use idr.network.join outside the mesh.";
+        }
+        {
+          assertion = !cfg.replicas.enable || mesh.enable;
+          message = "idr.alertmanager.replicas on ${unit} needs the mesh for gossip.";
+        }
+        {
           assertion = misplaced == [];
           message = "idr.alertmanager.settings of service ${unit} has secrets at ${lib.concatStringsSep ", " misplaced}: Alertmanager takes a secret only as a file, in a field whose name ends in `_file`, such as `url_file` in place of `url`, or in `http_headers.<name>.files` in place of `secrets`.";
         }
@@ -149,7 +157,7 @@ in {
           message = "process.argv of service ${unit} gives ${lib.concatMapStringsSep ", " (flag: "--${flag}") repeated} a second time: idr sets them, and Alertmanager does not start with a flag given twice.";
         }
       ]
-      ++ lib.optionals cfg.replicas.enable [
+      ++ lib.optionals replicas [
         {
           assertion = cfg.replicas.psk != null;
           message = "idr.alertmanager.replicas on ${unit} needs a psk shared by all replicas.";
@@ -159,12 +167,12 @@ in {
           message = "idr.alertmanager.port on ${unit} cannot be ${toString gossipPort} with replicas enabled: the gossip listener uses that port.";
         }
         {
-          assertion = !config.idr.mesh.singleton.enable;
+          assertion = !mesh.singleton.enable;
           message = "idr.alertmanager.replicas on ${unit} cannot run as a mesh singleton.";
         }
       ];
 
-    idr.secrets-used = secrets ++ lib.optional (cfg.replicas.enable && cfg.replicas.psk != null) cfg.replicas.psk;
+    idr.secrets-used = secrets ++ lib.optional (replicas && cfg.replicas.psk != null) cfg.replicas.psk;
     # Alertmanager reads a secret's file for each notification, or, for a few
     # receivers, when it loads its configuration: a reload suffices.
     idr.secrets-reloads = lib.unique (map (secret: secret.reloadTarget) secrets);
@@ -173,7 +181,7 @@ in {
     configData."alertmanager.json".source = configuration;
 
     process.argv =
-      lib.optionals cfg.replicas.enable [startReplica (lib.getExe' pkgs.iproute2 "ip") (toString gossipPort)]
+      lib.optionals replicas [startReplica (lib.getExe' pkgs.iproute2 "ip") (toString gossipPort)]
       ++ [
         alertmanager
         "--config.file=${config.configData."alertmanager.json".path}"
@@ -187,7 +195,7 @@ in {
       # first publish peers that passed the readiness check.
       ++ [
         (
-          if cfg.replicas.enable
+          if replicas
           then "--cluster.peer=${gossipPeer}"
           else "--cluster.listen-address="
         )
@@ -210,12 +218,12 @@ in {
         StateDirectoryMode = "0700";
         WorkingDirectory = state;
         SupplementaryGroups = lib.unique (map (secret: secret.group) secrets);
-        RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_UNIX"] ++ lib.optional cfg.replicas.enable "AF_NETLINK";
+        RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_UNIX"] ++ lib.optional replicas "AF_NETLINK";
       };
     };
 
-    idr.mesh.peers = lib.mkIf cfg.replicas.enable {
-      ${config.idr.mesh.id} = {
+    idr.mesh.peers = lib.mkIf replicas {
+      ${mesh.id} = {
         inherit (cfg.replicas) psk;
         inbound = lib.genAttrs ["tcp" "udp"] (proto: {
           inherit proto;
@@ -223,13 +231,15 @@ in {
         });
       };
     };
-    idr.network.restartOnAddressChange = lib.mkDefault cfg.replicas.enable;
-    idr.mesh.rolling.enable = lib.mkIf cfg.replicas.enable (lib.mkDefault true);
+    idr.network.restartOnAddressChange = lib.mkDefault replicas;
+    idr.mesh.rolling.enable = lib.mkIf replicas (lib.mkDefault true);
 
     # Peers send alerts to ready instances only.
-    idr.mesh.healthChecks.ready.http = {
-      inherit (cfg) port;
-      path = "/-/ready";
+    idr.mesh.healthChecks = lib.mkIf mesh.enable {
+      ready.http = {
+        inherit (cfg) port;
+        path = "/-/ready";
+      };
     };
 
     idr.telemetry.metrics.alertmanager = {

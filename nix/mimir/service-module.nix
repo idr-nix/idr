@@ -7,6 +7,7 @@ top: {
   inherit (lib) mkDefault mkOption types;
   cfg = config.idr.mimir;
   mesh = config.idr.mesh;
+  replicas = cfg.replicas.enable && mesh.enable;
   # Service modules receive no pkgs; the service manager's package tells the
   # machine's system.
   inherit (systemdPackage.stdenv.hostPlatform) system;
@@ -70,7 +71,7 @@ top: {
   settings = top.idr-lib.secretSettings {
     inherit pkgs;
     name = instance;
-    settings = lib.recursiveUpdate (lib.recursiveUpdate (lib.optionalAttrs cfg.replicas.enable replicaDefaults) cfg.settings) provided;
+    settings = lib.recursiveUpdate (lib.recursiveUpdate (lib.optionalAttrs replicas replicaDefaults) cfg.settings) provided;
   };
 
   buffers = lib.concatMap (collector: collector.buffers) (lib.attrValues cfg.collectors);
@@ -120,14 +121,14 @@ top: {
     instance_enable_ipv6 = mkDefault true;
   };
   ring =
-    if cfg.replicas.enable
+    if replicas
     then meshAddress // {kvstore.store = mkDefault "memberlist";}
     else {
       instance_addr = mkDefault "::1";
       kvstore.store = mkDefault "inmemory";
     };
   replicationFactor =
-    if cfg.replicas.enable
+    if replicas
     then 3
     else 1;
   backend = component:
@@ -167,7 +168,7 @@ top: {
   # Building the service runs Mimir's own check of its configuration, with
   # placeholders for the secrets.
   checked = pkgs.runCommand "${instance}-config-checked" {} ''
-    ${mimir} -config.file=${settings.placeholders} -modules ${lib.escapeShellArgs (lib.optionals cfg.replicas.enable (map (flag: "-${flag}=fd00::1") meshAddressFlags))} > /dev/null
+    ${mimir} -config.file=${settings.placeholders} -modules ${lib.escapeShellArgs (lib.optionals replicas (map (flag: "-${flag}=fd00::1") meshAddressFlags))} > /dev/null
     touch "$out"
   '';
 in {
@@ -175,7 +176,7 @@ in {
   key = toString ./service-module.nix;
   imports = [
     top.self.modules.service.preset
-    top.self.modules.service.mesh
+    (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
     (lib.modules.importApply ./ruler.nix top)
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
@@ -192,9 +193,9 @@ in {
       type = types.port;
       default = 8080;
       description = ''
-        TCP port of Mimir's HTTP API, on every address of its mesh namespace:
+        TCP port of Mimir's HTTP API, on every address of its network namespace:
         it takes samples, answers queries and administrative requests, and
-        serves Mimir's own metrics. Peers reach it at `<mesh id>.mesh` when
+        serves Mimir's own metrics. Mesh peers reach it at `<mesh id>.mesh` when
         their entry lists the port in `inbound`, as the sink modules of
         collectors do without `gateway`.
       '';
@@ -269,6 +270,14 @@ in {
       owned
       ++ [
         {
+          assertion = !lib.elem config.idr.network.namespace ["root" "physical"];
+          message = "Mimir service ${unit} needs a private network namespace. Set idr.mesh.id on a mesh machine or idr.network.join outside the mesh.";
+        }
+        {
+          assertion = mesh.enable || (!cfg.replicas.enable && cfg.gateway.id == null && cfg.alertmanager == null);
+          message = "idr.mimir.replicas, gateway.id and alertmanager of service ${unit} require the mesh. For a local Alertmanager set idr.mimir.settings.limits.ruler_alertmanager_client_config.alertmanager_url.";
+        }
+        {
           assertion = !(defined ["server" "http_path_prefix"]);
           message = "idr.mimir.settings.server.http_path_prefix of service ${unit}: the readiness check, the declaration of Mimir's metrics and the collectors use Mimir's paths without a prefix.";
         }
@@ -281,7 +290,7 @@ in {
           message = "idr.mimir.collectors of service ${unit}: ${lib.concatStringsSep ", " (lib.mapAttrsToList (id: collector: "the collectors ${id} send to port ${lib.concatMapStringsSep " and " toString collector.ports}") wrongPorts)}, but Mimir listens on idr.mimir.port ${toString cfg.port}. Give their sinks that port.";
         }
       ]
-      ++ lib.optionals cfg.replicas.enable ([
+      ++ lib.optionals replicas ([
           {
             assertion = lib.elem "all" (lib.splitString "," (settingOr ["target"] "all"));
             message = "idr.mimir.settings.target of service ${unit} must include all with replicas enabled.";
@@ -331,7 +340,7 @@ in {
           };
           store_gateway.sharding_ring.replication_factor = mkDefault replicationFactor;
           frontend =
-            if cfg.replicas.enable
+            if replicas
             then meshAddress
             else {address = mkDefault "::1";};
           ruler.poll_interval = mkDefault "1m";
@@ -358,7 +367,7 @@ in {
             max_global_exemplars_per_user = mkDefault 100000;
           };
         }
-        (lib.mkIf cfg.replicas.enable {
+        (lib.mkIf replicas {
           memberlist = {
             bind_addr = mkDefault ["::"];
             join_members = mkDefault ["dns+${mesh.id}.mesh:${toString gossipPort}"];
@@ -371,7 +380,7 @@ in {
         })
       ]);
 
-    idr.secrets-used = settings.secrets ++ lib.optional cfg.replicas.enable cfg.replicas.psk;
+    idr.secrets-used = settings.secrets ++ lib.optional replicas cfg.replicas.psk;
     # Mimir reads its configuration when it starts, so a changed secret
     # restarts it.
     idr.secrets-restarts = settings.restartTargets;
@@ -380,7 +389,7 @@ in {
     configData = lib.optionalAttrs (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) {"config-checked".source = checked;};
 
     process.argv =
-      if cfg.replicas.enable && meshAddressFlags != []
+      if replicas && meshAddressFlags != []
       then [startReplica mimir configFile]
       else [mimir "-config.file=${configFile}"];
     # Mimir tells systemd once its modules run, after it has replayed its
@@ -401,22 +410,24 @@ in {
         # The start ends when Mimir is ready or has gone. A limit would kill
         # the replay of a long write-ahead log and start it over.
         TimeoutStartSec = "infinity";
-        TimeoutStopSec = lib.mkIf cfg.replicas.enable (mkDefault "15min");
+        TimeoutStopSec = lib.mkIf replicas (mkDefault "15min");
         # Mimir lists the namespace's interfaces, and logs a warning for each
         # of its rings that cannot. A replica finds its mesh address there.
         RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_NETLINK" "AF_UNIX"];
       };
     };
 
-    idr.mesh.healthChecks.ready.http = {
-      inherit (cfg) port;
-      path = "/ready";
+    idr.mesh.healthChecks = lib.mkIf mesh.enable {
+      ready.http = {
+        inherit (cfg) port;
+        path = "/ready";
+      };
     };
 
-    idr.network.restartOnAddressChange = lib.mkDefault cfg.replicas.enable;
-    idr.mesh.instanceName = lib.mkIf cfg.replicas.enable (lib.mkDefault {generate = true;});
-    idr.mesh.rolling.enable = lib.mkIf cfg.replicas.enable (mkDefault true);
-    idr.mesh.peers = lib.mkIf cfg.replicas.enable {
+    idr.network.restartOnAddressChange = mkDefault replicas;
+    idr.mesh.instanceName = lib.mkIf replicas (mkDefault {generate = true;});
+    idr.mesh.rolling.enable = lib.mkIf replicas (mkDefault true);
+    idr.mesh.peers = lib.mkIf replicas {
       ${mesh.id} = {
         inherit (cfg.replicas) psk;
         inbound = {

@@ -63,7 +63,16 @@ top: {lib, ...}: {
     settingsFile = config: (service config).configData."settings.json".source;
     render = config: lib.findFirst (lib.hasInfix "idr-render-settings") null (unit config).serviceConfig.ExecStartPre;
 
-    plain = machine "tempo-test" [(traces [])];
+    plain = machine "tempo-test" [
+      (traces [])
+      {
+        idr.network.namespaces.local = {};
+        system.services.local = {
+          imports = [top.self.modules.service.tempo];
+          idr.network.join = "local";
+        };
+      }
+    ];
     other = machine "app-1" [(sending "1h")];
     # Tempo on a machine that runs the collector too, with the sink modules
     # of both machines.
@@ -205,6 +214,8 @@ top: {lib, ...}: {
     checks.tempo-evaluation =
       # The defaults of a single instance in its state directory.
       assert failed plain == [];
+      assert !plain.system.services.local.idr.mesh.enable;
+      assert plain.system.services.local.idr.mesh.healthChecks == {};
       assert (service plain).idr.tempo.settings
       == {
         stream_over_http_enabled = true;

@@ -1,8 +1,8 @@
 ## Alertmanager
 
 Run [Prometheus Alertmanager](https://prometheus.io/docs/alerting/latest/alertmanager/)
-as a workload on the [IDR service mesh](../mesh/README.md). It takes the
-alerts of the rulers of [Mimir](../mimir/README.md) and
+on the [IDR service mesh](../mesh/README.md) or in a private network
+namespace. It takes the alerts of the rulers of [Mimir](../mimir/README.md) and
 [Loki](../loki/README.md) and groups them. It sends notifications, for
 example to a chat's webhook or by e-mail. [Grafana](../grafana/README.md)
 shows its alerts and silences.
@@ -11,7 +11,7 @@ Import `modules.service.alertmanager` into a modular service. Write
 Alertmanager's own configuration, as described in the
 [configuration reference of the default package (0.35.1)](https://github.com/prometheus/alertmanager/blob/v0.35.1/docs/configuration.md),
 under `idr.alertmanager.settings`. Alertmanager listens on port 9093 of its
-mesh namespace. No peer reaches it unless its entry lists the port in
+network namespace. No mesh peer reaches it unless its entry lists the port in
 `inbound`.
 
 ### Three replicas
@@ -145,8 +145,32 @@ replicas crash, changes since their last snapshots can be lost. Without
 [Service data directories](../systemd/README.md#data-directories-of-modular-services)
 explains.
 
-For a single instance, enable the role on one machine and omit
+### Single instance
+
+For a single instance on the mesh, enable the role on one machine and omit
 `idr.alertmanager.replicas`.
+
+Outside the mesh, omit `idr.mesh.id` and join a [private network
+namespace](../network/README.md) with the local webhook receiver and the
+rulers. They can reach Alertmanager at `http://127.0.0.1:9093`. Share the
+namespace only with services trusted to manage alerts and silences.
+
+```nix
+# In the alerting role
+idr.network.namespaces.alerting = {};
+system.services.alertmanager = {
+  imports = [top.inputs.idr.modules.service.alertmanager];
+  idr.network.join = "alerting";
+  idr.dataDirs.default = {path = "/p1/alertmanager"; requiredMount = true;};
+  idr.alertmanager.settings = {
+    route.receiver = "local";
+    receivers = [{
+      name = "local";
+      webhook_configs = [{url = "http://127.0.0.1:9080/";}];
+    }];
+  };
+};
+```
 
 ### Settings
 

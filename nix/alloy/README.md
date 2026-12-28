@@ -1,8 +1,7 @@
 ## Alloy
 
 Run [Grafana Alloy](https://grafana.com/oss/alloy-opentelemetry-collector/)
-as the telemetry collector of each machine, a workload on the
-[IDR service mesh](../mesh/README.md). It collects what the machine's
+as the telemetry collector of each machine. It collects what the machine's
 [sources](../telemetry/README.md) emit. It sends each signal to the backends
 that the routes choose:
 
@@ -13,8 +12,9 @@ that the routes choose:
 - Any of them can go to [backends outside the mesh](#sinks-outside-the-mesh),
   such as Grafana Cloud.
 
-Import `modules.service.alloy` into one modular service of the machine. A
-role gives it one mesh ID for the whole fleet. Every machine's collector is a
+Import `modules.service.alloy` into one modular service of the machine. On
+the [IDR service mesh](../mesh/README.md), a role gives it one mesh ID for
+the whole fleet. Every machine's collector is a
 replica of one mesh service. Its only peers are the backends, its
 [links to other clusters](#sinks-in-other-clusters) and the egress gateways to
 backends outside the mesh. Alloy writes its own configuration from the
@@ -529,6 +529,31 @@ Where the backend also takes Prometheus remote write, as Grafana Cloud does, a
 `mimir` sink takes scraped metrics as Prometheus does, at the default stability
 level. A sink outside the mesh has no module, so its backend gets no alert
 groups.
+
+### A collector outside the mesh
+
+Give the collector a [namespace](../network/README.md#place-a-service) of
+its own. Only Alloy and its helpers may use it, as every process there can
+reach the machine's telemetry endpoints. Omit `idr.mesh.id`, or keep the ID
+and set `idr.mesh.enable = false`. Use `url` sinks without `egressGateway`.
+
+This role sends the journal to [Loki](../loki/README.md#a-single-instance-outside-the-mesh)
+on the same machine. The link grants Alloy access to Loki's whole HTTP API.
+
+```nix
+# In the role, config is the machine configuration.
+idr.network.namespaces.alloy = {};
+idr.network.namespaces.logs.links.alloy.inbound.push = {proto = "tcp"; port = 3100;};
+idr.telemetry.namespaces.${config.idr.telemetry.unitNamespaces."alloy.service"}.private = true;
+system.services.alloy = {
+  imports = [top.inputs.idr.modules.service.alloy];
+  idr.network.join = "alloy";
+  idr.alloy = {
+    sinks.logs = {kind = "loki"; url = "http://logs.link.idr:3100"; tenant = "anonymous";};
+    routes = [{to = ["logs"];}];
+  };
+};
+```
 
 ### Alerts
 

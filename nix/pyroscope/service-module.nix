@@ -1,6 +1,3 @@
-# Grafana Pyroscope, the store of profiles, as a mesh workload: its own
-# configuration format, with secrets that reach it as systemd credentials,
-# never through the store.
 top: {
   config,
   lib,
@@ -101,6 +98,7 @@ top: {
     else "${operational.address}:${toString operational.port}";
 
   mesh = config.idr.mesh;
+  replicas = mesh.enable && cfg.replicas.enable;
   gossipPort = setting ["memberlist" "bind_port"];
   grpcPort = setting ["server" "grpc_listen_port"];
   raftBind = setting ["metastore" "raft" "bind_address"];
@@ -139,7 +137,7 @@ top: {
     ["segment_writer" "lifecycler" "ring" "kvstore" "store"]
   ];
   voters = "pyroscope-voters";
-  proposesVoters = cfg.replicas.enable && discoversMetastore;
+  proposesVoters = replicas && discoversMetastore;
   raftDir = let
     dir = setting ["metastore" "raft" "dir"];
   in
@@ -152,7 +150,7 @@ top: {
 
   wrongCollectors = lib.attrNames (lib.filterAttrs (_: collector: lib.any (port: port != cfg.port) collector.ports) cfg.collectors);
 
-  replicaDefaults = lib.optionalAttrs cfg.replicas.enable {
+  replicaDefaults = lib.optionalAttrs replicas {
     memberlist = lib.optionalAttrs (isPort gossipPort) {
       advertise_port = gossipPort;
       join_members = ["dns+${mesh.id}.mesh:${toString gossipPort}"];
@@ -181,7 +179,7 @@ in {
   key = toString ./service-module.nix;
   imports = [
     top.self.modules.service.preset
-    top.self.modules.service.mesh
+    (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = hostState;};})
   ];
@@ -199,7 +197,7 @@ in {
     port = mkOption {
       type = types.port;
       default = 4040;
-      description = "TCP port of Pyroscope's HTTP API, which takes profiles and answers queries, on every address of its mesh namespace. Peers reach it at `<mesh id>.mesh` when their entry lists the port in `inbound`.";
+      description = "TCP port of Pyroscope's HTTP API, which takes profiles and answers queries on every address of its network namespace.";
     };
     gateway.id = mkOption {
       type = types.nullOr (types.strMatching "[0-9a-f]{12}");
@@ -254,6 +252,14 @@ in {
     assertions =
       [
         {
+          assertion = !lib.elem config.idr.network.namespace ["root" "physical"];
+          message = "Pyroscope service ${unit} needs a private network namespace. Set idr.mesh.id on a mesh machine or idr.network.join outside the mesh.";
+        }
+        {
+          assertion = mesh.enable || (!cfg.replicas.enable && cfg.gateway.id == null && cfg.collectors == {});
+          message = "Pyroscope service ${unit} needs the mesh for replicas, an ingest gateway or collector peer grants.";
+        }
+        {
           assertion = ownedSettings == [];
           message = "idr.pyroscope.settings of service ${unit} sets ${lib.concatMapStringsSep " and " (lib.concatStringsSep ".") ownedSettings}: idr listens on every address, on idr.pyroscope.port.";
         }
@@ -274,7 +280,7 @@ in {
           message = "The sinks of the collectors ${lib.concatStringsSep ", " wrongCollectors} send profiles to service ${unit} on another port than its idr.pyroscope.port, ${toString cfg.port}.";
         }
       ]
-      ++ lib.optionals cfg.replicas.enable [
+      ++ lib.optionals replicas [
         {
           assertion = mesh.instanceName != null;
           message = "Pyroscope replicas of service ${unit} require a persistent mesh instance name.";
@@ -345,7 +351,7 @@ in {
           max_query_length = mkDefault "0s";
         };
       }
-      (lib.mkIf (!cfg.replicas.enable) {
+      (lib.mkIf (!replicas) {
         # Pyroscope looks for IPv4 by default, which the mesh does not assign.
         server.grpc_listen_address = mkDefault "127.0.0.1";
         memberlist = {
@@ -357,7 +363,7 @@ in {
         frontend.instance_addr = mkDefault "127.0.0.1";
         segment_writer.lifecycler.address = mkDefault "127.0.0.1";
       })
-      (lib.mkIf cfg.replicas.enable {
+      (lib.mkIf replicas {
         target = mkDefault "all";
         server = {
           grpc_listen_address = mkDefault "::";
@@ -396,7 +402,7 @@ in {
       })
     ];
 
-    idr.secrets-used = rendered.secrets ++ lib.optional cfg.replicas.enable cfg.replicas.psk;
+    idr.secrets-used = rendered.secrets ++ lib.optional replicas cfg.replicas.psk;
     # Pyroscope reads its configuration when it starts, so a changed secret
     # restarts it.
     idr.secrets-restarts = rendered.restartTargets;
@@ -406,7 +412,7 @@ in {
     configData."pyroscope.json".source = checked;
 
     process.argv =
-      if cfg.replicas.enable
+      if replicas
       then [launcher "run" pyroscope (lib.getExe' pkgs.iproute2 "ip") configFile mesh.id (toString grpcPort) (toString raftPort)] ++ lib.optional discoversMetastore voters
       else [pyroscope "-config.file=${configFile}"];
 
@@ -429,7 +435,7 @@ in {
           RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_NETLINK" "AF_UNIX"];
         }
         // (
-          if cfg.replicas.enable
+          if replicas
           then {
             Type = "notify";
             # The launcher reports its wait for peers, and the readiness
@@ -469,16 +475,16 @@ in {
       };
     };
 
-    idr.network.restartOnAddressChange = lib.mkIf cfg.replicas.enable (mkDefault true);
+    idr.network.restartOnAddressChange = lib.mkIf replicas (mkDefault true);
     idr.mesh = lib.mkMerge [
-      {
+      (lib.mkIf mesh.enable {
         healthChecks.ready.http = {
           host = operational.address;
           inherit (operational) port;
           path = "/ready";
         };
-      }
-      (lib.mkIf cfg.replicas.enable {
+      })
+      (lib.mkIf replicas {
         shared = lib.optional discoversMetastore voters;
         startupCheck = [launcher "started" "http://${authority}"];
         rolling.enable = mkDefault true;

@@ -7,6 +7,7 @@ top: {
   inherit (lib) mkDefault mkOption types;
   cfg = config.idr.tempo;
   mesh = config.idr.mesh;
+  replicated = mesh.enable && cfg.replicas.enable;
   # Service modules receive no pkgs; the service manager's package tells the
   # machine's system.
   inherit (systemdPackage.stdenv.hostPlatform) system;
@@ -101,7 +102,7 @@ in {
   key = toString ./service-module.nix;
   imports = [
     top.self.modules.service.preset
-    top.self.modules.service.mesh
+    (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
     top.self.modules.service.kafka-client
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
@@ -111,7 +112,7 @@ in {
     package = mkOption {
       type = types.package;
       default =
-        if cfg.replicas.enable
+        if replicated
         then
           pkgs.tempo.overrideAttrs (old: {
             patches = (old.patches or []) ++ [./live-store-start.patch ./block-builder-shutdown.patch];
@@ -123,12 +124,12 @@ in {
     port = mkOption {
       type = types.port;
       default = 3200;
-      description = "TCP port of Tempo's HTTP API, which answers queries, on every address of its mesh namespace. Peers reach it at `<mesh id>.mesh` when their entry lists the port in `inbound`.";
+      description = "TCP port of Tempo's HTTP API, which answers queries, on every address of its network namespace. Mesh peers reach it at `<mesh id>.mesh` when their entry lists the port in `inbound`.";
     };
     otlpPort = mkOption {
       type = types.port;
       default = 4317;
-      description = "TCP port on which Tempo receives traces with OTLP over gRPC, on every address of its mesh namespace: the `port` of the collectors' sinks of kind `tempo`.";
+      description = "TCP port on which Tempo receives traces with OTLP over gRPC, on every address of its network namespace. Use this `port` for the collectors' sinks of kind `tempo`.";
     };
     gateway.id = mkOption {
       type = types.nullOr (types.strMatching "[0-9a-f]{12}");
@@ -230,6 +231,14 @@ in {
     {
       assertions = [
         {
+          assertion = !lib.elem config.idr.network.namespace ["root" "physical"];
+          message = "Tempo service ${unit} needs a private network namespace. Set idr.network.join outside the mesh.";
+        }
+        {
+          assertion = mesh.enable || (!cfg.replicas.enable && cfg.gateway.id == null);
+          message = "idr.tempo.replicas.enable and idr.tempo.gateway.id of service ${unit} require the mesh. Set idr.mesh.id and enable the mesh.";
+        }
+        {
           assertion = ownedSet == [];
           message = "idr.tempo.settings of service ${unit} sets ${lib.concatMapStringsSep ", " (lib.concatStringsSep ".") ownedSet}: idr sets the listeners from idr.tempo.port and idr.tempo.otlpPort, and runs the internal server for the machine's collector.";
         }
@@ -250,7 +259,7 @@ in {
         multitenancy_enabled = mkDefault true;
         server = {
           # Tempo's components reach each other on gRPC within the process.
-          grpc_listen_address = lib.mkIf (!cfg.replicas.enable) (mkDefault "127.0.0.1");
+          grpc_listen_address = lib.mkIf (!replicated) (mkDefault "127.0.0.1");
           # Metrics and profiles are on the internal server.
           register_instrumentation = mkDefault false;
         };
@@ -265,8 +274,8 @@ in {
           shutdown_marker_dir = mkDefault "${state}/live-store/shutdown-marker";
         };
         # With replicas, the block-builder writes the blocks that last.
-        block_builder = lib.mkIf cfg.replicas.enable {wal.ingestion_time_range_slack = slack;};
-        backend_scheduler.local_work_path = lib.mkIf (!cfg.replicas.enable) (mkDefault "${state}/scheduler");
+        block_builder = lib.mkIf replicated {wal.ingestion_time_range_slack = slack;};
+        backend_scheduler.local_work_path = lib.mkIf (!replicated) (mkDefault "${state}/scheduler");
         # Stops sooner; the scheduler gives an unfinished job out again.
         backend_worker.finish_on_shutdown_timeout = mkDefault "5s";
         usage_report.reporting_enabled = mkDefault false;
@@ -291,7 +300,7 @@ in {
         # Tempo then takes each request for this tenant, whichever it names.
         // lib.optionalAttrs (!lib.any (option: at [option] cfg.settings == true) ["multitenancy_enabled" "auth_enabled"]) {tenant = "single-tenant";}
         // (
-          if cfg.replicas.enable
+          if replicated
           then {
             scheduler = "${cfg.replicas.backendId}.mesh:${toString grpcPort}";
             meshId = mesh.id;
@@ -300,7 +309,7 @@ in {
           else lib.optionalAttrs (lib.elem (at ["target"] cfg.settings) [null "all"]) {scheduler = "127.0.0.1:${toString grpcPort}";}
         ));
     }
-    (lib.mkIf (!cfg.replicas.enable) {
+    (lib.mkIf (!replicated) {
       idr.secrets-used = single.secrets;
       # Tempo reads its settings when it starts, so a changed secret restarts it.
       idr.secrets-restarts = single.restartTargets;
@@ -322,9 +331,11 @@ in {
           };
       };
 
-      idr.mesh.healthChecks.ready.http = {
-        inherit (cfg) port;
-        path = "/ready";
+      idr.mesh = lib.mkIf mesh.enable {
+        healthChecks.ready.http = {
+          inherit (cfg) port;
+          path = "/ready";
+        };
       };
 
       idr.telemetry = {
@@ -335,7 +346,7 @@ in {
         profiles.tempo.tcp.port = telemetryPort;
       };
     })
-    (lib.mkIf cfg.replicas.enable (lib.mkMerge [
+    (lib.mkIf replicated (lib.mkMerge [
       replicas.service
       {
         inherit (replicas) assertions;

@@ -1,4 +1,4 @@
-# Grafana as a mesh workload. Its grafana.ini and data sources' file are in
+# Grafana's grafana.ini and data sources' file are in
 # the store: a secret is a `$__file{}` reference to one of the unit's
 # credentials, or the credential's path where Grafana takes a file, which
 # Grafana reads when it starts. A unit of the workload, the provisioner,
@@ -14,6 +14,8 @@ top: {
   inherit (lib) mkDefault mkOption types;
   inherit (top.idr-lib) isSecret;
   cfg = config.idr.grafana;
+  mesh = config.idr.mesh;
+  replicas = mesh.enable && cfg.replicas.enable;
   # Service modules receive no pkgs; the service manager's package tells the
   # machine's system.
   inherit (systemdPackage.stdenv.hostPlatform) system;
@@ -36,8 +38,7 @@ top: {
   credentials = "/run/credentials/${unit}.service";
 
   datasources = import ./datasources.nix {
-    inherit top lib cfg unit;
-    mesh = config.idr.mesh;
+    inherit top lib cfg unit mesh;
   };
 
   isObject = value: lib.isAttrs value && !(value ? outPath) && !(isSecret value);
@@ -93,8 +94,7 @@ top: {
   owned = {
     server = {
       http_port = cfg.port;
-      # Grafana listens on every address, and serves plain HTTP: the mesh
-      # encrypts connections to it, and browsers' TLS ends at the ingress.
+      # Grafana listens on every address of its private namespace.
       http_addr = null;
       protocol = null;
     };
@@ -162,7 +162,7 @@ top: {
   '';
 
   meshAddress = "$__env{IDR_GRAFANA_MESH_ADDRESS}";
-  gossip = cfg.replicas.enable && !disabled (setting "unified_alerting" "enabled") && lib.elem (setting "unified_alerting" "ha_redis_address") [null ""];
+  gossip = replicas && !disabled (setting "unified_alerting" "enabled") && lib.elem (setting "unified_alerting" "ha_redis_address") [null ""];
   gossipAddress = setting "unified_alerting" "ha_listen_address";
   gossipPort = let
     parts =
@@ -198,11 +198,11 @@ top: {
   # Defaults that depend on another key of their section, which a definition
   # of the settings cannot read; the settings replace them.
   defaults =
-    lib.optionalAttrs (!cfg.replicas.enable && lib.elem (setting "database" "type") [null "sqlite3"]) {
+    lib.optionalAttrs (!replicas && lib.elem (setting "database" "type") [null "sqlite3"]) {
       # One instance, on SQLite.
       database.high_availability = false;
     }
-    // lib.optionalAttrs (cfg.replicas.enable && databaseUrlType != null) {
+    // lib.optionalAttrs (replicas && databaseUrlType != null) {
       # The resource store also uses database.type to decide whether it is in HA mode.
       database.type = databaseUrlType;
     }
@@ -366,7 +366,7 @@ top: {
     sha256sum < ${resources.bundle} > "$out"
     sha256sum < ${pkgs.writeText "grafana-datasources.json" (builtins.toJSON sharedDatasources)} >> "$out"
   '';
-  declaration = config.idr.mesh.declarations.provisioning;
+  declaration = mesh.declarations.provisioning;
   loadedDeclaration = "${runtime}/provision/loaded.json";
   # Check the credentials the process has, even as the host rotates them.
   provisionCheck = lib.init declaration.check ++ [loadedDeclaration];
@@ -374,7 +374,7 @@ top: {
   # The ingress serves Grafana at server.root_url, and passes its path on
   # unchanged.
   ingressIds = map (gateway: gateway.id) (lib.filter (gateway: gateway.ingress != null) (lib.attrValues config.idr.envoy.gateways));
-  meshId = config.idr.mesh.id;
+  meshId = mesh.id;
   cluster = "${meshId}-grafana";
   rootUrl = setting "server" "root_url";
   # Scheme, authority, and the path without its final `/`, in segments that
@@ -411,7 +411,7 @@ top: {
       peer = meshId;
       inherit (cfg) port;
     };
-    resources.clusters = lib.optional cfg.replicas.enable {
+    resources.clusters = lib.optional replicas {
       name = cluster;
       health_checks = [
         {
@@ -519,7 +519,6 @@ in {
       (setting "security" "secret_key")
     ])
     top.self.modules.service.preset
-    top.self.modules.service.mesh
     top.self.modules.service.envoy-gateways
     top.self.modules.service.telemetry
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
@@ -546,7 +545,7 @@ in {
     port = mkOption {
       type = types.port;
       default = 3000;
-      description = "TCP port that Grafana listens on, on every address of its mesh namespace. Peers reach it at `<mesh id>.mesh` when their entry lists the port in `inbound`.";
+      description = "TCP port that Grafana listens on, on every address of its network namespace. Mesh peers reach it at `<mesh id>.mesh` when their entry lists the port in `inbound`.";
     };
     replicas = {
       enable = lib.mkEnableOption "Grafana replicas sharing one SQL database and mesh service ID";
@@ -648,6 +647,14 @@ in {
       resources.assertions
       ++ [
         {
+          assertion = !lib.elem config.idr.network.namespace ["root" "physical"];
+          message = "Grafana service ${unit} needs a private network namespace. Set idr.mesh.id or use idr.network.join outside the mesh.";
+        }
+        {
+          assertion = mesh.enable || (!cfg.replicas.enable && cfg.datasources == {} && config.idr.envoy.gateways == {});
+          message = "Grafana replicas, mesh data sources and Envoy gateways on ${unit} require the mesh. Outside the mesh use idr.grafana.provision.datasources.";
+        }
+        {
           assertion = pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform || secretsIn (cfg.provision.alerting.contactPoints or []) == [];
           message = "idr.grafana.provision.alerting of service ${unit}: build on a platform that can run Grafana to verify that it redacts receiver secrets.";
         }
@@ -709,7 +716,7 @@ in {
           message = "idr.grafana.provision.datasources of service ${unit}: idr sets the version of every data source from the declaration's generation, which ${lib.concatStringsSep ", " versionedDatasources} set.";
         }
       ]
-      ++ lib.optionals cfg.replicas.enable [
+      ++ lib.optionals replicas [
         {
           assertion =
             lib.elem databaseType ["postgres" "mysql"]
@@ -767,9 +774,9 @@ in {
       public_dashboards.enabled = mkDefault false;
       auth.disable_login_form = lib.mkIf (enabled (setting "auth.generic_oauth" "enabled")) (mkDefault true);
       "auth.basic".enabled = lib.mkIf (enabled (setting "auth.generic_oauth" "enabled")) (mkDefault false);
-      database.high_availability = lib.mkIf cfg.replicas.enable (mkDefault true);
+      database.high_availability = lib.mkIf replicas (mkDefault true);
       # Memberlist advertises the address it binds to.
-      unified_alerting.ha_listen_address = lib.mkIf cfg.replicas.enable (mkDefault "[${meshAddress}]:9094");
+      unified_alerting.ha_listen_address = lib.mkIf replicas (mkDefault "[${meshAddress}]:9094");
     };
 
     idr.grafana.provision = {
@@ -781,7 +788,7 @@ in {
       };
     };
 
-    idr.secrets-used = secrets ++ apiSecrets ++ lib.optional cfg.replicas.enable cfg.replicas.psk;
+    idr.secrets-used = secrets ++ apiSecrets ++ lib.optional replicas cfg.replicas.psk;
     # Grafana and its provisioner read their credentials when they start, so
     # a changed secret restarts them.
     idr.secrets-restarts = lib.unique (map (secret: secret.restartTarget) secrets);
@@ -810,7 +817,7 @@ in {
         LoadCredential = map (secret: "${credentialOf secret}:${toString secret.path}") secrets;
         ExecStartPre =
           ["${provision} start ${runtime}"]
-          ++ lib.optional (cfg.replicas.enable && isSecret databaseUrl) "${checkDatabaseUrl} ${lib.escapeShellArgs [databaseType (credentialOf databaseUrl)]}"
+          ++ lib.optional (replicas && isSecret databaseUrl) "${checkDatabaseUrl} ${lib.escapeShellArgs [databaseType (credentialOf databaseUrl)]}"
           ++ lib.optional (datasourceSecrets != []) "${checkProvisionSecrets} ${lib.escapeShellArgs (map (secret: "${credentialOf secret}:${toString secret.path}") datasourceSecrets)}";
         # Started once Grafana answers; failed once it has gone. The wait has
         # no time limit, which would stop a long migration of the database
@@ -830,24 +837,26 @@ in {
     # The service's instances apply the declaration that one of them
     # received last, with its secrets: the provisioner of any other applies
     # nothing.
-    idr.mesh.declarations.provisioning = {
+    idr.mesh.declarations.provisioning = lib.mkIf mesh.enable {
       lease = "provisioning";
       file = declarationFile;
       secrets = provisionSecrets;
     };
-    idr.mesh.units = ["provision"];
+    idr.mesh.units = lib.optional mesh.enable "provision";
+    idr.network.units = lib.optional (!mesh.enable) "provision";
     systemd.services.provision = {
       description = "Provisioner of Grafana ${unit}";
+      wantedBy = lib.optional (!mesh.enable) "${unit}.service";
       # Grafana answers once its unit has started. A restart of Grafana, with
       # a new key, restarts it; a new declaration changes its command.
       after = ["${unit}.service"];
       bindsTo = ["${unit}.service"];
       partOf = ["${unit}.service"];
       serviceConfig = {
-        ExecStartPre = lib.escapeShellArgs (
+        ExecStartPre = lib.mkIf mesh.enable (lib.escapeShellArgs (
           [(lib.head declaration.check) "seal" loadedDeclaration declarationFile]
           ++ map (secret: "%d/${provisionCredential secret}") provisionSecrets
-        );
+        ));
         # Ready after its first pass, which a deployment waits for.
         Type = "notify";
         ExecStart = lib.escapeShellArgs ([
@@ -861,8 +870,6 @@ in {
             "${runtime}/provision/key"
             "--credentials"
             "%d"
-            "--lease"
-            "/run/idr-mesh/leases/provisioning.json"
             "--metrics"
             "${runtime}/provision.prom"
             "--datasources"
@@ -874,8 +881,11 @@ in {
           # Grafana redirects requests for any other host. Its domain is
           # localhost by default.
           ++ lib.optionals (enabled (setting "server" "enforce_domain")) ["--host" (lib.defaultTo "localhost" (setting "server" "domain"))]
-          ++ ["--"]
-          ++ provisionCheck);
+          ++ (
+            if mesh.enable
+            then ["--lease" "/run/idr-mesh/leases/provisioning.json" "--"] ++ provisionCheck
+            else ["--generation" "now"]
+          ));
         Restart = "on-failure";
         RestartSec = "30s";
         TimeoutStartSec = "15min";
@@ -890,7 +900,7 @@ in {
 
     idr.mesh.peers = lib.mkMerge (
       map (datasource: {${datasources.endpointId datasource}.psk = datasource.psk;}) (lib.attrValues cfg.datasources)
-      ++ lib.optional cfg.replicas.enable {
+      ++ lib.optional replicas {
         ${meshId} = {
           inherit (cfg.replicas) psk;
           inbound = lib.mkIf (gossip && validGossipPort) (lib.genAttrs ["tcp" "udp"] (proto: {
@@ -910,10 +920,12 @@ in {
     );
 
     idr.network.restartOnAddressChange = mkDefault needsMeshAddress;
-    idr.mesh.rolling.enable = lib.mkIf cfg.replicas.enable (mkDefault true);
-    idr.mesh.healthChecks.ready.http = {
-      inherit (cfg) port;
-      path = "${servedPath}/api/health";
+    idr.mesh.rolling.enable = lib.mkIf replicas (mkDefault true);
+    idr.mesh.healthChecks = lib.mkIf mesh.enable {
+      ready.http = {
+        inherit (cfg) port;
+        path = "${servedPath}/api/health";
+      };
     };
 
     idr.telemetry.metrics.grafana = lib.mkIf (setting "metrics" "enabled" != false && setting "metrics" "enabled" != "false") {

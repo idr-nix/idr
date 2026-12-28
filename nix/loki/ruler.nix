@@ -14,6 +14,7 @@
   inherit (lib) mkOption types;
   cfg = config.idr.loki;
   ruler = config.idr.mesh;
+  sendsToPeer = ruler.enable && cfg.alertmanager != null;
   inherit (systemdPackage.stdenv.hostPlatform) system;
   pkgs = top.inputs.nixpkgs.legacyPackages.${system};
   unit = config.systemd.unitName or (baseNameOf (dirOf config.configData.rules.path));
@@ -85,7 +86,6 @@
   };
 in {
   _class = "service";
-  imports = [top.self.modules.service.mesh];
 
   options.idr.loki = {
     rules = mkOption {
@@ -169,7 +169,7 @@ in {
 
     configData.rules.source = rulesDirectory;
 
-    idr.loki.settings = lib.mkIf (cfg.alertmanager != null) {ruler.alertmanager_url = lib.mkDefault "dns+http://${cfg.alertmanager.id}.mesh:${toString cfg.alertmanager.port}";};
-    idr.mesh.peers = lib.mkIf (cfg.alertmanager != null) {${cfg.alertmanager.id}.psk = cfg.alertmanager.psk;};
+    idr.loki.settings = lib.mkIf sendsToPeer {ruler.alertmanager_url = lib.mkDefault "dns+http://${cfg.alertmanager.id}.mesh:${toString cfg.alertmanager.port}";};
+    idr.mesh.peers = lib.mkIf sendsToPeer {${cfg.alertmanager.id}.psk = cfg.alertmanager.psk;};
   };
 }

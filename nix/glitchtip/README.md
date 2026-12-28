@@ -1,6 +1,7 @@
 ## GlitchTip
 
-Run [GlitchTip](https://glitchtip.com/) on the [mesh](../mesh/README.md).
+Run [GlitchTip](https://glitchtip.com/) on the [mesh](../mesh/README.md)
+or as a single instance in a private namespace.
 Each replica serves HTTP and processes background tasks. Give them the same
 PostgreSQL database, object store, signing key and configuration.
 
@@ -134,6 +135,31 @@ Use [GlitchTip environment settings](https://glitchtip.com/documentation/install
 under `settings`. PostgreSQL holds the queue, cache and sessions by default.
 To use Valkey, point every instance at the same service with `VALKEY_URL`.
 Keep shared uploads and any cold storage accessible to every replica.
+
+### Outside the mesh
+
+Give the database one GlitchTip instance to apply its declarations. Omit
+`idr.mesh.id` and the mesh clients and gateways. Here PostgreSQL and the
+HTTP client share the [network namespace](../network/README.md) with
+GlitchTip, which listens on port 8000.
+
+```nix
+# In the role
+idr.network.namespaces.errors = {};
+system.services.errors = {
+  imports = [top.inputs.idr.modules.service.glitchtip];
+  idr.network.join = "errors";
+  idr.dataDirs.default.path = "/persist/errors";
+  idr.glitchtip.settings = {
+    GLITCHTIP_DOMAIN = "https://errors.example.com";
+    SECRET_KEY = {sopsFile = ./errors.enc.json; key = "signing";};
+    DATABASE_HOST = "::1";
+    DATABASE_NAME = "errors";
+    DATABASE_USER = "errors";
+    DATABASE_PASSWORD = {sopsFile = ./errors.enc.json; key = "database";};
+  };
+};
+```
 
 ### Login
 

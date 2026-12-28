@@ -15,7 +15,8 @@ top: {
   pkg = c.package;
   home = "${pkg}/lib/glitchtip";
   python = pkg.python;
-  id = config.idr.mesh.id;
+  inherit (config.idr) mesh;
+  rolling = mesh.enable && mesh.rolling.enable;
   instance = "gt-${builtins.substring 0 18 (builtins.hashString "sha256" unit)}";
   domain = lib.removeSuffix "/" s.GLITCHTIP_DOMAIN;
   parsed = builtins.match "https?://([a-zA-Z0-9.-]+|[[][0-9a-fA-F:]+[]])(:([0-9]{1,5}))?" domain;
@@ -92,7 +93,7 @@ top: {
       ${lib.getExe pkg} idr_apply --validate ${source}
       cp ${source} "$out"
     '';
-  meshDecl = config.idr.mesh.declarations.glitchtip;
+  meshDecl = mesh.declarations.glitchtip;
   loaded = "/run/${instance}-apply/loaded.json";
   credentials = prefix: list: map (x: "${cred prefix list x}:${toString x.path}") list;
   targets = list: lib.unique (map (x: x.restartTarget) list);
@@ -123,7 +124,7 @@ top: {
       PYTHONUNBUFFERED = "1";
     };
   ingress = lib.filter (g: g.ingress != null) (lib.attrValues config.idr.envoy.gateways);
-  cluster = "${id}-glitchtip";
+  cluster = "${mesh.id}-glitchtip";
   common = {
     DynamicUser = true;
     PrivateTmp = true;
@@ -136,7 +137,6 @@ in {
   key = toString ./service-module.nix;
   imports = with top.self.modules.service; [
     preset
-    mesh
     envoy-gateways
     telemetry
     (top.idr-lib.blockSecretRotation "GlitchTip on ${unit} needs the signing keys of unexpired sessions and tokens. Stage new keys in secretKeyFallbacks."
@@ -148,7 +148,7 @@ in {
         type = types.nullOr (types.submodule ({config, ...}: {
           config.envoy = {
             meshClusters.${cluster} = {
-              peer = id;
+              peer = mesh.id;
               inherit (c) port;
             };
             resources.routes = [
@@ -193,7 +193,7 @@ in {
     port = mkOption {
       type = types.port;
       default = 8000;
-      description = "HTTP port inside the mesh workload.";
+      description = "HTTP port in the service's network namespace.";
     };
     settings = mkOption {
       type = types.submodule {
@@ -299,6 +299,10 @@ in {
     {
       assertions = [
         {
+          assertion = !lib.elem config.idr.network.namespace ["root" "physical"];
+          message = "GlitchTip service ${unit} needs a private network namespace. Set idr.mesh.id or use idr.network.join outside the mesh.";
+        }
+        {
           assertion = lib.all (o: lib.allUnique (map lib.toLower (lib.attrNames o.members))) (lib.attrValues orgs);
           message = "GlitchTip membership emails are case insensitive.";
         }
@@ -340,19 +344,28 @@ in {
         ENABLE_USER_REGISTRATION = mkDefault false;
         MEDIA_ROOT = mkDefault "/var/lib/${instance}";
       };
-      idr.mesh.peers = lib.mkMerge (map (g: {
-          ${g.id}.inbound.http = {
-            proto = "tcp";
-            inherit (c) port;
-          };
-        })
-        ingress);
-      idr.mesh.rolling.enable = mkDefault (!config.idr.mesh.singleton.enable);
-      idr.mesh.healthChecks.ready.http = {
-        inherit (c) port;
-        path = "/api/settings/";
+      idr.mesh = lib.mkIf mesh.enable {
+        peers = lib.mkMerge (map (g: {
+            ${g.id}.inbound.http = {
+              proto = "tcp";
+              inherit (c) port;
+            };
+          })
+          ingress);
+        rolling.enable = mkDefault (!mesh.singleton.enable);
+        healthChecks.ready.http = {
+          inherit (c) port;
+          path = "/api/settings/";
+        };
+        startupCheck = lib.mkIf rolling [(lib.getExe pkgs.curl) "-q" "--globoff" "--noproxy" "*" "--silent" "--fail" "--output" "/dev/null" "http://[::1]:${toString c.port}/api/settings/"];
+        declarations.glitchtip = {
+          file = declaration;
+          secrets = provisionSecrets;
+          lease = "glitchtip";
+        };
+        units = ["provision"];
       };
-      idr.mesh.startupCheck = lib.mkIf config.idr.mesh.rolling.enable [(lib.getExe pkgs.curl) "-q" "--globoff" "--noproxy" "*" "--silent" "--fail" "--output" "/dev/null" "http://[::1]:${toString c.port}/api/settings/"];
+      idr.network.units = lib.optional (!mesh.enable) "provision";
       idr.telemetry.metrics.glitchtip = lib.mkIf (lib.elem (s.ENABLE_OBSERVABILITY_API or false) [true 1 "true" "True"]) {
         format = "prometheus";
         tcp = {
@@ -387,8 +400,8 @@ in {
         serviceConfig =
           common
           // {
-            Type = lib.mkIf config.idr.mesh.rolling.enable "notify";
-            NotifyAccess = lib.mkIf config.idr.mesh.rolling.enable "all";
+            Type = lib.mkIf rolling "notify";
+            NotifyAccess = lib.mkIf rolling "all";
             StateDirectory = instance;
             LoadCredential = mainCreds;
             KillMode = "mixed";
@@ -396,14 +409,9 @@ in {
             TimeoutStopSec = "90s";
           };
       };
-      idr.mesh.declarations.glitchtip = {
-        file = declaration;
-        secrets = provisionSecrets;
-        lease = "glitchtip";
-      };
-      idr.mesh.units = ["provision"];
       systemd.services.provision = {
         inherit environment;
+        wantedBy = lib.optional (!mesh.enable) "${unit}.service";
         after = ["${unit}.service"];
         bindsTo = ["${unit}.service"];
         partOf = ["${unit}.service"];
@@ -412,8 +420,8 @@ in {
           // {
             RuntimeDirectory = "${instance}-apply";
             LoadCredential = mainCreds ++ credentials "provision" provisionSecrets;
-            ExecStartPre = lib.escapeShellArgs ([(lib.head meshDecl.check) "seal" loaded declaration] ++ map (x: "%d/${cred "provision" provisionSecrets x}") provisionSecrets);
-            ExecStart = lib.escapeShellArgs ([(lib.getExe pkg) "idr_apply" declaration] ++ lib.init meshDecl.check ++ [loaded]);
+            ExecStartPre = lib.mkIf mesh.enable (lib.escapeShellArgs ([(lib.head meshDecl.check) "seal" loaded declaration] ++ map (x: "%d/${cred "provision" provisionSecrets x}") provisionSecrets));
+            ExecStart = lib.escapeShellArgs ([(lib.getExe pkg) "idr_apply" declaration] ++ lib.optionals mesh.enable (lib.init meshDecl.check ++ [loaded]));
           };
       };
     }

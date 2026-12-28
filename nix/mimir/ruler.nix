@@ -79,7 +79,6 @@ top: {
   };
 in {
   _class = "service";
-  imports = [top.self.modules.service.mesh];
 
   options.idr.mimir = {
     rules = mkOption {
@@ -164,7 +163,7 @@ in {
 
     configData.rules.source = rulesDirectory;
 
-    idr.mimir.settings = lib.mkIf (cfg.alertmanager != null) {limits.ruler_alertmanager_client_config.alertmanager_url = lib.mkDefault "dns+http://${cfg.alertmanager.id}.mesh:${toString cfg.alertmanager.port}";};
-    idr.mesh.peers = lib.mkIf (cfg.alertmanager != null) {${cfg.alertmanager.id}.psk = cfg.alertmanager.psk;};
+    idr.mimir.settings = lib.mkIf (ruler.enable && cfg.alertmanager != null) {limits.ruler_alertmanager_client_config.alertmanager_url = lib.mkDefault "dns+http://${cfg.alertmanager.id}.mesh:${toString cfg.alertmanager.port}";};
+    idr.mesh.peers = lib.mkIf (ruler.enable && cfg.alertmanager != null) {${cfg.alertmanager.id}.psk = cfg.alertmanager.psk;};
   };
 }

@@ -341,6 +341,11 @@ class Command(BaseCommand):
         if data["version"] != 1:
             raise CommandError("Unknown declaration version")
         guard = options["guard"]
+        standalone = not guard
+
+        def authorized():
+            return standalone or (current(guard) and holds_lease())
+
         metrics = Path(os.environ["RUNTIME_DIRECTORY"]) / "provision.prom"
         # The main unit is active while another replica still initializes the
         # database. Accounts created before that ends would conflict with the
@@ -349,19 +354,19 @@ class Command(BaseCommand):
             time.sleep(3)
         while True:
             success = True
-            active = current(guard)
-            leader = active and holds_lease()
+            active = standalone or current(guard)
+            leader = active and (standalone or holds_lease())
             if leader:
                 try:
                     with transaction.atomic(), connection.cursor() as cursor:
                         cursor.execute("SELECT pg_advisory_xact_lock(7701556)")
-                        if current(guard) and holds_lease():
+                        if authorized():
                             apply(data)
                             # Keep projects created in the UI above explicitly assigned IDs.
                             cursor.execute("""SELECT setval(pg_get_serial_sequence('projects_project','id'), max(id))
                                 FROM projects_project HAVING max(id) > COALESCE(pg_sequence_last_value(
                                 pg_get_serial_sequence('projects_project','id')::regclass),0)""")
-                            if not current(guard) or not holds_lease():
+                            if not authorized():
                                 raise CommandError("Lost provisioning lease")
                     clear_metrics_cache()
                 except Exception as error:

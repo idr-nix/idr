@@ -1,15 +1,15 @@
 ## Tempo
 
-Run [Grafana Tempo](https://grafana.com/oss/tempo/) as a workload on the
-[IDR service mesh](../mesh/README.md). Tempo stores the traces that the
-machines' [collectors](../alloy/README.md) send, and
+Run [Grafana Tempo](https://grafana.com/oss/tempo/) on the
+[IDR service mesh](../mesh/README.md) or in a private namespace.
+Tempo stores traces from the machines' [collectors](../alloy/README.md), and
 [Grafana](../grafana/README.md) queries them.
 
 Import `modules.service.tempo` into a modular service. Write Tempo's own
 configuration under `idr.tempo.settings`, as the
 [default package's configuration reference (3.1.1)](https://github.com/grafana/tempo/blob/v3.1.1/docs/sources/tempo/configuration/_index.md)
-describes. Tempo receives traces with OTLP over gRPC on port 4317 of its mesh
-namespace, and answers queries on port 3200. No peer reaches either port
+describes. Tempo receives traces with OTLP over gRPC on port 4317 of its
+namespace, and answers queries on port 3200. No mesh peer reaches either port
 unless its entry lists the port in `inbound`.
 
 ### Three replicas with Kafka and S3
@@ -181,6 +181,26 @@ and keeps its blocks in its state directory. Set
 [`idr.dataDirs.default.path`](../systemd/README.md#data-directories-of-modular-services).
 Without it, the default machine loses the traces at every boot. Instances that
 shared the service ID would each keep only the traces that reached them.
+
+Outside the mesh, give Tempo a private
+[network namespace](../network/README.md#place-a-service). Omit `idr.mesh.id`
+or keep the ID and set `idr.mesh.enable = false`.
+
+```nix
+# In the traces role
+{
+  idr.network.namespaces.traces = {};
+  system.services.tempo = {
+    imports = [top.inputs.idr.modules.service.tempo];
+    idr.network.join = "traces";
+    idr.dataDirs.default.path = "/persist/tempo";
+  };
+}
+```
+
+Trusted clients in `traces` can send spans to `127.0.0.1:4317` and query
+`http://127.0.0.1:3200`. Supply the tenant in `X-Scope-OrgID`.
+Tempo accepts any tenant from a client that can reach it.
 
 ### Settings
 

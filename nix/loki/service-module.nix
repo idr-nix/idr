@@ -1,4 +1,4 @@
-# Grafana Loki as a mesh workload: the store of the logs that collectors send,
+# Grafana Loki, the store of the logs that collectors send,
 # configured in its own format, with secrets that reach it as systemd
 # credentials, never through the store.
 top: {
@@ -75,8 +75,8 @@ top: {
     ${loki} -verify-config -config.file=${rendered.placeholders} > "$out" 2>&1 || { cat "$out"; exit 1; }
   '';
 
-  replicas = cfg.replicas.enable;
   mesh = config.idr.mesh;
+  replicas = mesh.enable && cfg.replicas.enable;
   target = settingOr ["target"] "all";
   joinMembers = settingOr ["memberlist" "join_members"] [];
   # Manual clusters also bypass the single-instance defaults.
@@ -195,7 +195,7 @@ in {
   key = toString ./service-module.nix;
   imports = [
     top.self.modules.service.preset
-    top.self.modules.service.mesh
+    (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
     (lib.modules.importApply ./ruler.nix {
       inherit top;
@@ -221,7 +221,7 @@ in {
       type = types.port;
       default = 3100;
       description = ''
-        TCP port of Loki's HTTP API, on every address of its mesh namespace.
+        TCP port of Loki's HTTP API, on every address of its network namespace.
         The port serves Loki's whole API, without authentication: pushes,
         queries of every tenant and the administrative endpoints. Peers reach
         it at `<mesh id>.mesh` when their entry lists the port in `inbound`,
@@ -295,6 +295,14 @@ in {
   config = {
     assertions = [
       {
+        assertion = !lib.elem config.idr.network.namespace ["root" "physical"];
+        message = "Loki service ${unit} serves an unauthenticated API. Set idr.mesh.id on a mesh machine or use idr.network.join to run it in a private network namespace.";
+      }
+      {
+        assertion = mesh.enable || (!cfg.replicas.enable && cfg.gateway.id == null && cfg.alertmanager == null);
+        message = "The replicas, gateway and Alertmanager options of idr.loki on ${unit} require the mesh. Outside the mesh, configure Loki directly in idr.loki.settings.";
+      }
+      {
         assertion = lib.isList schemas && schemas != [];
         message = ''
           idr.loki.settings.schema_config.configs of service ${unit} is empty: give Loki's schema periods, such as
@@ -314,7 +322,7 @@ in {
         message = "Listeners of service ${unit} share a port, so Loki cannot start: ${lib.concatStringsSep "; " (lib.mapAttrsToList (port: names: "${lib.concatStringsSep " and " names} on ${port}") sharedPorts)}.";
       }
       {
-        assertion = lib.elem (settingOr ["server" "http_listen_network"] "tcp") ["" "tcp" "tcp6"];
+        assertion = !mesh.enable || lib.elem (settingOr ["server" "http_listen_network"] "tcp") ["" "tcp" "tcp6"];
         message = "Loki's HTTP listener needs IPv6 to serve peers of ${unit}.";
       }
       {
@@ -534,10 +542,12 @@ in {
     };
 
     # The mesh registers the instance while it is ready.
-    idr.mesh.healthChecks.ready.http = {
-      host = "127.0.0.1";
-      port = telemetryPort;
-      path = "/ready";
+    idr.mesh.healthChecks = lib.mkIf mesh.enable {
+      ready.http = {
+        host = "127.0.0.1";
+        port = telemetryPort;
+        path = "/ready";
+      };
     };
     idr.network.restartOnAddressChange = lib.mkDefault replicas;
     idr.mesh.instanceName = lib.mkIf replicas (lib.mkDefault {generate = true;});

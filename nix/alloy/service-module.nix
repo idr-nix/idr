@@ -1,8 +1,5 @@
-# Grafana Alloy as the machine's telemetry collector, a mesh workload whose
-# only peers are its sinks and the gateways to those outside the mesh. It
-# collects what the machine's sources declare
-# and the routes send somewhere, in a configuration of Alloy's own format
-# that users can extend and override.
+# Grafana Alloy collects what the machine's sources declare and the routes
+# send somewhere, in Alloy's own format that users can extend and override.
 top: {
   config,
   lib,
@@ -11,6 +8,7 @@ top: {
 }: let
   inherit (lib) mkOption types;
   cfg = config.idr.alloy;
+  mesh = config.idr.mesh.enable;
   # Service modules receive no pkgs; the service manager's package tells the
   # machine's system.
   inherit (systemdPackage.stdenv.hostPlatform) system;
@@ -134,8 +132,12 @@ top: {
     metrics = routes.instrumented "metrics" != [];
   };
 
+  helpers = lib.optional cfg.ebpf.active "ebpf" ++ lib.optional cfg.beyla.active "beyla";
+  localHelpers = lib.optionals (!mesh) helpers;
+  helper = service: lib.mkMerge [service (lib.mkIf (!mesh) {unitConfig.StopWhenUnneeded = true;})];
+
   sinks = lib.attrValues cfg.sinks;
-  meshSinks = lib.filter (sink: sink.id != null) sinks;
+  meshSinks = lib.filter (sink: mesh && sink.id != null) sinks;
   peersOf = shared: lib.mkMerge (map (sink: {${sink.id}.psk = sink.psk;}) shared);
   # Sinks in other clusters, by cluster. The collector reaches them through
   # a sub-service of its own in each, linked to it, which forwards its
@@ -195,8 +197,8 @@ top: {
     then config.idr.mesh.ipv6Prefix
     else config.services."link-${cluster}".idr.mesh.ipv6Prefix;
   # The machine sets no prefix for a cluster that it does not declare.
-  undeclared = lib.attrNames (lib.filterAttrs (_: sink: sink.cluster != null && prefixOf sink.cluster == null) cfg.sinks);
-  homeward = lib.attrNames (lib.filterAttrs (_: sink: sink.cluster != null && sink.cluster == config.idr.mesh.cluster) cfg.sinks);
+  undeclared = lib.attrNames (lib.filterAttrs (_: sink: mesh && sink.cluster != null && prefixOf sink.cluster == null) cfg.sinks);
+  homeward = lib.attrNames (lib.filterAttrs (_: sink: mesh && sink.cluster != null && sink.cluster == config.idr.mesh.cluster) cfg.sinks);
   byId = lib.groupBy (sink: sink.id) (lib.filter (sink: sink.id != null) (lib.mapAttrsToList (name: sink: sink // {inherit name;}) cfg.sinks));
   # Sinks of one backend, which must agree on what they share. The
   # collector reaches a sink as <id>.mesh, whatever its cluster.
@@ -224,7 +226,7 @@ top: {
   shortBuffers = lib.attrNames (lib.filterAttrs (_: sink: top.idr-lib.seconds sink.buffer < 60) cfg.sinks);
   emptyQueues = lib.attrNames (lib.filterAttrs (_: sink: top.idr-lib.bytes sink.queueSize == 0) cfg.sinks);
   untyped = lib.attrNames (lib.filterAttrs (_: sink: sink.keepMetricTypes && sink.kind != "otlp") cfg.sinks);
-  ownId = lib.attrNames (lib.filterAttrs (_: sink: sink.id == config.idr.mesh.id) cfg.sinks);
+  ownId = lib.attrNames (lib.filterAttrs (_: sink: mesh && sink.id == config.idr.mesh.id) cfg.sinks);
   # Components whose names coincide once the labels keep only letters,
   # digits and _.
   collisions = lib.filterAttrs (_: same: lib.length same > 1) (lib.groupBy (component: "${component.type}.${component.label}") generated);
@@ -305,7 +307,10 @@ top: {
     (lib.subtractLists (routes.sinksOf "idr-mesh" "metrics") (lib.filter ruled (routes.sinksOf inventory.collector "metrics")));
 
   sinkModule = import ./sink.nix {inherit top lib;} {
-    meshId = config.idr.mesh.id;
+    meshId =
+      if mesh
+      then config.idr.mesh.id
+      else null;
     collector = unit;
     inherit linkId prefixOf;
     machine =
@@ -353,7 +358,6 @@ in {
   key = toString ./service-module.nix;
   imports = [
     top.self.modules.service.preset
-    top.self.modules.service.mesh
     top.self.modules.service.telemetry
     top.self.modules.service.envoy-gateways
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
@@ -568,13 +572,15 @@ in {
     # on loopback, which no other process can. Whether it exists depends on
     # the names and labels of the inventory's sources, never on their units,
     # which list it.
-    idr.mesh.units = lib.optional cfg.ebpf.active "ebpf" ++ lib.optional cfg.beyla.active "beyla";
+    idr.mesh.units = lib.optionals mesh helpers;
+    idr.network.units = localHelpers;
+    systemd.service.wants = map (name: "${unit}-${name}.service") localHelpers;
     # Beyla's socket filter needs a packet socket. Its other capabilities
     # already reach every process of the machine.
     idr.network.keepCapabilities.services = lib.mkIf cfg.beyla.active {beyla = ["CAP_NET_RAW"];};
     systemd.services = lib.mkMerge [
-      (lib.mkIf cfg.ebpf.active {ebpf = profiler.service;})
-      (lib.mkIf cfg.beyla.active {beyla = beyla.service;})
+      (lib.mkIf cfg.ebpf.active {ebpf = helper profiler.service;})
+      (lib.mkIf cfg.beyla.active {beyla = helper beyla.service;})
     ];
     idr.mesh.peers = lib.mkMerge ([(peersOf (lib.filter (sink: sink.cluster == null) meshSinks))]
       ++ lib.mapAttrsToList (cluster: shared: {
@@ -616,6 +622,10 @@ in {
       {
         assertion = inventory != null;
         message = "idr.alloy of service ${unit} collects nothing: the machine must import idr's NixOS module telemetry and run no other collector, and the collector does not run in a container.";
+      }
+      {
+        assertion = mesh || lib.all (sink: sink.id == null && sink.egressGateway == null) sinks;
+        message = "idr.alloy.sinks of service ${unit}: sinks with id or egressGateway need the mesh. Outside it, use url and a local network link.";
       }
       {
         assertion = unknownSinks == [];

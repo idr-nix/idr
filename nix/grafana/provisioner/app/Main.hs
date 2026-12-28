@@ -10,6 +10,7 @@ import Data.Map.Strict qualified as Map
 import Data.Scientific (toBoundedInteger)
 import Data.Text qualified as Text
 import Data.Text.Encoding qualified as Text
+import Data.Time.Clock.POSIX (getPOSIXTime)
 import IDR.Grafana.Provision.Api (keygen)
 import IDR.Grafana.Provision.Apply
 import IDR.Grafana.Provision.Json (field, textField)
@@ -24,7 +25,7 @@ import System.Process (readProcessWithExitCode)
 
 usage :: IO a
 usage = do
-  hPutStrLn stderr "usage: idr-grafana-provision start <runtime directory> | render <spec> <out> | check <spec> | apply --bundle <file> --url <url> [--host <name>] --key <file> --credentials <directory> [--lease <file>] [--metrics <file>] [--datasources <file> <file>] [--interval <seconds>] [--once] (--generation <n> | -- <the declaration's check command>...)"
+  hPutStrLn stderr "usage: idr-grafana-provision start <runtime directory> | render <spec> <out> | check <spec> | apply --bundle <file> --url <url> [--host <name>] --key <file> --credentials <directory> [--lease <file>] [--metrics <file>] [--datasources <file> <file>] [--interval <seconds>] [--once] (--generation <n|now> | -- <the declaration's check command>...)"
   exitFailure
 
 main :: IO ()
@@ -63,6 +64,10 @@ apply arguments = do
   key' <- one "key"
   credentials' <- one "credentials"
   standing' <- case (optional "generation", drop 1 command) of
+    -- Keep local versions comparable with any stored while on the mesh.
+    (Just "now", []) -> do
+      since <- floor <$> getPOSIXTime
+      pure (pure (Current (generationOf since)))
     (Just generation', []) -> pure (pure (Current (read generation')))
     (Nothing, program : programArguments) -> pure (declared program programArguments)
     _ -> usage

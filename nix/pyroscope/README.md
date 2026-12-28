@@ -1,8 +1,7 @@
 ## Pyroscope
 
-Run [Grafana Pyroscope](https://grafana.com/oss/pyroscope/) on the
-[IDR service mesh](../mesh/README.md) to store the profiles that the
-machines' [collectors](../alloy/README.md) send and that Grafana queries.
+[Grafana Pyroscope](https://grafana.com/oss/pyroscope/) stores the profiles that
+the machines' [collectors](../alloy/README.md) send and that Grafana queries.
 
 ### Replicas with object storage
 
@@ -198,6 +197,25 @@ Pyroscope's [telemetry](../telemetry/README.md) comes from its admin port,
 object store browser. With `admin_server.mode = "disabled"`, these endpoints
 move to the API port.
 
-For evaluation, omit `replicas` and `storage` to run a single instance on its
-local filesystem. Keep `idr.dataDirs.default.path` to retain its metastore and profiles
-across reboots on an impermanent machine.
+### Single instance
+
+Omit `replicas` and `settings.storage` to run one instance on its local
+filesystem. Keep `idr.mesh.id` for the mesh integrations above. Outside the
+mesh, put Pyroscope and trusted clients in a private
+[network namespace](../network/README.md#place-a-service).
+
+```nix
+# In the role on a machine with /persist
+config = lib.mkIf cfg.enable {
+  idr.network.namespaces.profiles = {};
+  system.services.pyroscope = {
+    imports = [top.inputs.idr.modules.service.pyroscope];
+    idr.network.join = "profiles";
+    idr.dataDirs.default = {path = "/persist/pyroscope"; requiredMount = "/persist";};
+  };
+};
+```
+
+Clients in `profiles` use `http://127.0.0.1:4040` with their tenant in
+`X-Scope-OrgID`. Anyone in the namespace can access every tenant and the admin
+port.

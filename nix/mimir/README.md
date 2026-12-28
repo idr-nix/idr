@@ -1,12 +1,12 @@
 ## Mimir
 
-Run [Grafana Mimir](https://grafana.com/oss/mimir/) on the
-[IDR service mesh](../mesh/README.md) to store metrics from
+Run [Grafana Mimir](https://grafana.com/oss/mimir/) to store metrics from
 [collectors](../alloy/README.md) and serve queries from Grafana.
 
 ### Three replicas on object storage
 
-Give all three replicas the same mesh ID, peer PSK and storage settings.
+Give all three replicas the same [mesh ID](../mesh/README.md), peer PSK
+and storage settings.
 Prepare the [Ceph cluster and its RADOS gateway](../ceph/README.md#rados-gateways),
 then declare an S3 user and bucket for Mimir. The cluster creates the bucket
 through the RADOS gateway.
@@ -105,9 +105,28 @@ collector. Each sink module grants that collector access, and brings its
 buffer and its alert rules. It also makes the Mimir role evaluate that
 collector's machine.
 
-For evaluation, import the service with a mesh ID and omit `replicas` and
-the object storage settings. A single instance keeps its data on its
-local filesystem.
+### Single instance
+
+Omit `replicas` and the object storage settings for one instance with
+local storage. Outside the mesh, put Mimir in a
+[private namespace](../network/README.md) with its trusted clients.
+
+```nix
+# In a role on a machine with /persist
+config = lib.mkIf cfg.enable {
+  idr.network.namespaces.metrics = {};
+  system.services.mimir = {
+    imports = [top.inputs.idr.modules.service.mimir];
+    idr.network.join = "metrics";
+    idr.dataDirs.default = {path = "/persist/mimir"; requiredMount = "/persist";};
+  };
+};
+```
+
+Clients in this namespace use `http://[::1]:8080`. Set
+`idr.mimir.settings.limits.ruler_alertmanager_client_config.alertmanager_url`
+to reach a local Alertmanager. The collector gateway and
+`idr.mimir.alertmanager` use the mesh.
 
 ### Settings and access
 

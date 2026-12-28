@@ -1,8 +1,8 @@
 ## Grafana
 
-Run [Grafana](https://grafana.com/oss/grafana/) as a workload on the
-[IDR service mesh](../mesh/README.md), with data sources for the stores of
-the machines' telemetry: [Loki](../loki/README.md),
+Run [Grafana](https://grafana.com/oss/grafana/) on the
+[IDR service mesh](../mesh/README.md) or in a private network namespace.
+Grafana can read the machines' telemetry from [Loki](../loki/README.md),
 [Mimir](../mimir/README.md), [Tempo](../tempo/README.md) and
 [Pyroscope](../pyroscope/README.md).
 
@@ -10,7 +10,7 @@ Import `modules.service.grafana` into a modular service. Write Grafana's own
 configuration, `grafana.ini`, under `idr.grafana.settings`, by section and
 key, as the
 [documentation of the default package (13.3)](https://grafana.com/docs/grafana/v13.3/setup-grafana/configure-grafana/)
-describes. Grafana listens on port 3000 of its mesh namespace. No peer reaches
+describes. Grafana listens on port 3000 of its network namespace. No mesh peer reaches
 it unless its entry lists the port in `inbound`.
 
 ### Three replicas
@@ -160,6 +160,27 @@ one instance on SQLite. To keep the database across boots, set
 `idr.dataDirs.default.requiredMount` to `true`. See
 [service data directories](../systemd/README.md#data-directories-of-modular-services).
 
+Outside the mesh, omit `idr.mesh.id` and join a
+[private network namespace](../network/README.md). Give Grafana its own
+database, since it provisions directly without a mesh lease. Use Grafana's
+native `provision.datasources.datasources` for local data sources.
+
+```nix
+# In the Grafana role
+idr.network.namespaces.charts = {};
+system.services.grafana = {
+  imports = [top.inputs.idr.modules.service.grafana];
+  idr.network.join = "charts";
+  idr.dataDirs.default.path = "/persist/grafana";
+  idr.grafana.settings.security = {
+    secret_key = {sopsFile = ./grafana.enc.json; key = "secret_key";};
+    admin_password = {sopsFile = ./grafana.enc.json; key = "admin_password";};
+  };
+};
+```
+
+An HTTPS proxy in `charts` can reach Grafana at `http://127.0.0.1:3000`.
+
 ### Settings
 
 idr sets `server.http_port` from `idr.grafana.port`. It also sets the paths of
@@ -253,7 +274,7 @@ removes previously provisioned data sources that the declaration drops.
 
 The provisioner, a unit of Grafana's workload, applies dashboards, folders,
 alerting resources, app plugin settings and correlations through Grafana's
-API. One ready instance holds the provisioning lease and applies the
+API. On the mesh, one ready instance holds the provisioning lease and applies the
 [declaration](../mesh/README.md#declarations) received last. All ready
 replicas serve requests.
 
@@ -396,8 +417,8 @@ it gives no role (`role_attribute_strict`).
 
 Grafana reads its secrets only when it starts, so a changed secret restarts
 it. The provisioner reads the provisioning secrets. Changing only an alerting
-or plugin secret restarts the provisioner, which writes it again when it
-holds the lease.
+or plugin secret restarts the provisioner, which writes it again on a
+single instance or on the replica holding the lease.
 
 - Keep `rotate = null` on the generated `security.secret_key`. Grafana encrypts the secrets in its
   database with it, and has no command that encrypts them again with another

@@ -8,7 +8,7 @@ machines' [collectors](../alloy/README.md) send, and
 Import `modules.service.loki` into a modular service. Write Loki's own
 configuration under `idr.loki.settings`, as the
 [default package's configuration reference (3.7.10)](https://github.com/grafana/loki/blob/v3.7.10/docs/sources/shared/configuration.md)
-describes. Loki serves its HTTP API on port 3100 of its mesh namespace. No
+describes. Loki serves its HTTP API on port 3100 of its network namespace. No
 peer reaches it unless its entry lists the port in `inbound`.
 
 ### Three replicas with S3
@@ -159,6 +159,36 @@ If one replica stops sending heartbeats, the other two remove it from
 Loki's ingester ring after the heartbeat timeout. It can rejoin with its
 original state. To manage removal manually on Loki's `/ring` page, set
 `idr.loki.settings.ingester.autoforget_unhealthy = false`.
+
+### A single instance outside the mesh
+
+Use a [private namespace](../network/README.md#place-a-service) for Loki
+and its trusted clients. Omit `idr.mesh.id`, or keep the ID and set
+`idr.mesh.enable = false`.
+
+```nix
+# In the logs role on a machine with /persist
+idr.network.namespaces.logs = {};
+system.services.loki = {
+  imports = [top.inputs.idr.modules.service.loki];
+  idr.network.join = "logs";
+  idr.dataDirs.default = {path = "/persist/loki"; requiredMount = "/persist";};
+  idr.loki.settings.schema_config.configs = [{
+    from = "2026-12-01";
+    store = "tsdb";
+    object_store = "filesystem";
+    schema = "v13";
+    index = {prefix = "index_"; period = "24h";};
+  }];
+};
+```
+
+Services with `idr.network.join = "logs"` can use the whole API at
+`http://127.0.0.1:3100`, including every tenant's logs. Send the tenant
+in the `X-Scope-OrgID` header. Give
+[Alloy](../alloy/README.md#a-collector-outside-the-mesh) a link from
+its own namespace. For alerts, set
+`idr.loki.settings.ruler.alertmanager_url` to a reachable Alertmanager.
 
 ### Settings
 

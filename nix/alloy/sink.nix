@@ -4,7 +4,7 @@
   top,
   lib,
 }: {
-  # The collector's mesh ID, which every machine's collector shares.
+  # The collector's mesh ID, null when the collector runs outside the mesh.
   meshId,
   collector,
   # The mesh ID of the collector's link to another cluster, by the cluster.
@@ -31,7 +31,7 @@
   # The service that connects to the backend: the collector, or its link to
   # the backend's cluster.
   peer =
-    if sink.cluster == null
+    if meshId == null || sink.cluster == null
     then meshId
     else linkId sink.cluster;
   ports = {
@@ -296,8 +296,12 @@ in {
       else null;
     direct = target.id == sink.id;
     gated = gatewayId != null && gatewayId == sink.id;
-    selected = sink.id != null && (direct || gated) && prefix != null && target.ipv6Prefix == prefix;
-    imported = "The service with mesh ID ${toString target.id} in mesh ${toString target.ipv6Prefix} imports idr.alloy.sinks.${name}.module of the collector ${meshId} on ${machine}";
+    selected = meshId != null && sink.id != null && (direct || gated) && prefix != null && target.ipv6Prefix == prefix;
+    imported = "The service with mesh ID ${toString target.id} in mesh ${toString target.ipv6Prefix} imports idr.alloy.sinks.${name}.module of the collector ${
+      if meshId == null
+      then collector
+      else meshId
+    } on ${machine}";
   in {
     _file = "idr.alloy.sinks.${name} of ${machine}";
     imports =
@@ -312,7 +316,9 @@ in {
           {
             assertion = selected;
             message =
-              if sink.url != null
+              if meshId == null
+              then "idr.alloy.sinks.${name}.module of ${machine} requires a collector on the mesh."
+              else if sink.url != null
               then "${imported}, whose backend is outside the mesh, at ${sink.url}: a sink with url has no module to import."
               else "${imported}, whose id is ${toString sink.id} in mesh ${toString prefix}.";
           }
