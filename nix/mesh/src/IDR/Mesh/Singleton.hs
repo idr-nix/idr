@@ -3,7 +3,7 @@
 -- Exclusive, time-bounded ownership of a workload's packet paths. All
 -- mutations run under netd's per-workload lock. systemd starts the service
 -- only after both the kernel permits and the marker exist.
-module IDR.Mesh.Singleton (grant, surrender, awaitStop, expire, monitor, withdraw) where
+module IDR.Mesh.Singleton (grant, surrender, awaitStop, expire, monitor, withdraw, marker) where
 
 import Control.Concurrent (threadDelay)
 import Control.Monad (forM_, unless, when)

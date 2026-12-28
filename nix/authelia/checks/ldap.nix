@@ -85,7 +85,7 @@ top: {lib, ...}: {
           ];
         };
         beta = {nodes, ...}: {
-          boot.kernelPackages = lib.mkDefault pkgs.linuxPackages_latest;
+          imports = [(common.machine "beta")];
           environment.systemPackages = [pkgs.openldap];
           system.services.directory = directory;
           system.services.auth = {
@@ -128,8 +128,12 @@ top: {lib, ...}: {
           def check_volume(owner, standby):
               owner.succeed("mountpoint -q ${mount}", "systemctl is-active --quiet ${attach}.service")
               standby.fail("mountpoint -q ${mount}")
-              standby.succeed("test $(systemctl show -P ActiveState ${attach}.service) = inactive")
+              # A start that a yield cut off ends failed. Neither state retries.
+              standby.wait_until_succeeds("systemctl show -P ActiveState ${attach}.service | grep -qxE 'inactive|failed'", timeout=30)
               wait_registered(standby, "${storage}")
+              # A standby's storage connection is not a workload that fails to run.
+              standby.succeed("idr-mesh status | jq -e '.workloads[\"${storage}\"] | .up and .active == null and .ready == null'")
+              owner.succeed("idr-mesh status | jq -e '.workloads[\"${storage}\"].active'")
 
           start_all()
           alpha.wait_for_unit("idr-etcd-rbac-main.service")

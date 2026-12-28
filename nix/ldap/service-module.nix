@@ -156,6 +156,14 @@ in {
         message = "LDAP service ${unit} needs idr.ldap.passwordVolume for user-managed passwords.";
       }
       {
+        assertion = !persistent || config.services.storage.systemd.services ? "ceph-${volume.client}-attach";
+        message = "LDAP service ${unit}: import the module of the Ceph client ${volume.client} in services.storage.";
+      }
+      {
+        assertion = !persistent || config.services.storage.idr.mesh.id != config.idr.mesh.id;
+        message = "LDAP service ${unit}: give services.storage the mesh ID of its Ceph client, which differs from the directory's.";
+      }
+      {
         assertion = lib.all (name: builtins.match "[a-zA-Z0-9_.-]+" name != null) (lib.attrNames cfg.clients);
         message = "idr.ldap.clients of service ${unit}: use letters, digits, dots, hyphens and underscores for reader names, which name the applications' secrets.";
       }

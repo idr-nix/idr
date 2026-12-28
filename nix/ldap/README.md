@@ -189,11 +189,12 @@ candidate. A candidate with an older declaration waits for the current
 deployment before it can serve. Only the elected machine mounts the image
 and serves LDAP. During takeover, new binds wait for the previous owner to
 release the image and the new owner to start. The new owner has 240
-seconds by default to become ready, allowing 180 seconds for RBD
-attachment. It yields to another candidate if the timeout expires. Clients
-should retry by name. Keep the volume configured even when the last
-user-managed password is removed. Back up the image and keep the team
-input and role secrets. Restoring an older image can restore older
+seconds to become ready, and a running owner as long to recover its
+readiness, before it yields to another candidate. Set
+`idr.mesh.singleton.healthTimeoutSeconds` on the directory to change
+that. Clients should retry by name. Keep the volume configured even when
+the last user-managed password is removed. Back up the image and keep the
+team input and role secrets. Restoring an older image can restore older
 passwords.
 
 To add or replace a candidate, enable the role with the same storage

@@ -37,7 +37,9 @@ import IDR.Mesh.PeerData (InstanceId, ServiceId, instanceIdText, serviceIdText)
 import IDR.Mesh.Peers (snapshotVersion)
 import IDR.Mesh.Probe (Target, unhealthyFile, unhealthyVersion)
 import IDR.Mesh.Sharing (identityDirectory, proposalsDirectory)
+import IDR.Mesh.Singleton qualified as Singleton
 import IDR.Mesh.UnitState (ServiceState (..), UnitState (..), serviceStates, unitRunning, unitStates)
+import System.Directory (doesFileExist)
 import System.FilePath ((<.>), (</>))
 import System.IO.Error (isDoesNotExistError)
 import UnliftIO.Async (pooledForConcurrentlyN)
@@ -78,6 +80,8 @@ data Workload = Workload
     -- no certificate.
     missingTrust :: Maybe [Text],
     -- Its unit runs, as systemd tells: not stopped, failed or restarting.
+    -- Absent, as `ready` is, while another service's election holds the unit
+    -- back on a standby.
     active :: Maybe Bool,
     invocation :: Maybe Text,
     -- Only for a workload that has readiness checks. A missing or expired
@@ -172,10 +176,11 @@ collect = do
   -- Read desired definitions before sampling invocations.
   profiles <- Map.traverseWithKey (\name service -> (,) service <$> readDesired name) services
   units <- unitStates (Map.keys services)
+  held <- Set.fromList . concat <$> mapM (uncurry (members services)) (Map.toList services)
   counters <- serviceStates (Map.keys services)
   -- Serialize libnftables' process-wide parser while other probes run.
   nft <- newMVar ()
-  states <- pooledForConcurrentlyN 8 (Map.mapWithKey (,) profiles) (uncurry (workload nft now units counters))
+  states <- pooledForConcurrentlyN 8 (Map.mapWithKey (,) profiles) (\(name, profile) -> workload nft now units counters (Set.member name held) name profile)
   addresses <- readSaved addressesVersion addressesFile
   unhealthy <- fromMaybe Set.empty <$> readSaved unhealthyVersion unhealthyFile
   pure
@@ -185,8 +190,17 @@ collect = do
         workloads = states
       }
 
-workload :: MVar () -> Integer -> Map String UnitState -> Map String ServiceState -> String -> (Inventory.Service, Maybe (Maybe Text)) -> IO Workload
-workload nft now units counters name (declared, rolling) = do
+-- The other workloads that a singleton starts and stops with itself, while
+-- this machine is not its owner.
+members :: Map String Inventory.Service -> String -> Inventory.Service -> IO [String]
+members services owner declared = case (Inventory.singleton declared, NS.parseService owner) of
+  (Just election, Right ns) -> do
+    elected <- doesFileExist (Singleton.marker ns)
+    pure [member | not elected, member <- Inventory.units election, member /= owner, Map.member member services]
+  _ -> pure []
+
+workload :: MVar () -> Integer -> Map String UnitState -> Map String ServiceState -> Bool -> String -> (Inventory.Service, Maybe (Maybe Text)) -> IO Workload
+workload nft now units counters waits name (declared, rolling) = do
   let unit = Map.lookup name units
       counter = Map.lookup name counters
   status <- readSaved Netd.statusVersion (Netd.statusFile name) :: IO (Maybe Netd.Status)
@@ -233,9 +247,9 @@ workload nft now units counters name (declared, rolling) = do
         deniedServices = snapshot >>= parseMaybe snapshotDenied,
         pendingProposals = proposals,
         missingTrust = Map.keys . Map.filter null <$> trusted,
-        active = unitRunning <$> unit,
+        active = if waits then Nothing else unitRunning <$> unit,
         invocation = unit >>= unitInvocation,
-        ready = readiness,
+        ready = if waits then Nothing else readiness,
         checks = Health.checks <$> health,
         roll = result,
         rollout = progress,
