@@ -30,11 +30,11 @@ data Cluster = Cluster
 
 -- What the unit that changes the cluster works with.
 data Control = Control
-  { -- The mesh's directory of the workload, where root proposes values.
+  { -- The mesh directory for proposals, or the local access record's directory.
     directory :: FilePath,
     -- The lease of the one member that changes the cluster, and the command
     -- that tells whether the service follows this member's declaration.
-    lease :: FilePath,
+    lease :: Maybe FilePath,
     check :: [String],
     metrics :: FilePath,
     accessKey :: Text,

@@ -13,7 +13,7 @@ in {
     description = "MongoDB connections supplied by the imported client modules.";
     type = types.attrsOf (types.submodule {
       options = {
-        host = read types.str "SRV seed name of the servers or routers.";
+        host = read types.str "SRV seed name of the servers or routers, or the local address.";
         database = read types.str "Application database.";
         user = read types.str "Active login.";
         password = read top.idr-lib.types.secret "Password file for the active login.";

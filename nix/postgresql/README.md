@@ -244,6 +244,38 @@ member with `etcdctl member remove <old-id>` against `shop-store`. Until
 then, quorum requires three votes out of four. Confirm the list shows only
 the three remaining voters before restarting or replacing another machine.
 
+### A standalone database outside the mesh
+
+In a private namespace PostgreSQL runs directly, without Patroni or etcd.
+Use a dedicated persistent directory and connect applications in the same
+namespace to `localhost` with a password:
+
+```nix
+# In the local role
+idr.network.namespaces.shop = {};
+system.services.shop-db = {
+  imports = [top.inputs.idr.modules.service.postgresql];
+  idr.network.join = "shop";
+  idr.dataDirs.default.path = "/persist/shop-db";
+  idr.postgresql = {
+    package = pkgs.postgresql_18;
+    roles.shop.password = {sopsFile = ./db.enc.json; key = "shop";};
+    databases.shop = {};
+    patroni.settings.postgresql.pg_hba = [
+      "host shop shop 127.0.0.1/32 scram-sha-256"
+      "host shop shop ::1/128 scram-sha-256"
+    ];
+  };
+};
+```
+
+For no TCP listener set `settings.listen_addresses = ""`. The service's
+own user has local administrative access through its socket, including
+with `idr-postgresql shop-db`. Keep the standalone database in
+`/persist/shop-db/data/standalone`. Move between standalone and clustered
+setups by dump and restore into a fresh directory. For a major upgrade
+stop this one service, run the same `upgrade` command and deploy again.
+
 ### Roles, databases and settings
 
 ```nix

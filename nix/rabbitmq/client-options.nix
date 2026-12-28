@@ -11,7 +11,7 @@ in {
         host = mkOption {
           type = types.str;
           readOnly = true;
-          description = "The broker's mesh name, which resolves to its members that take connections.";
+          description = "The broker's mesh name, which resolves to its ready members, or localhost for a client in the broker's own namespace.";
         };
         port = mkOption {
           type = types.nullOr types.port;

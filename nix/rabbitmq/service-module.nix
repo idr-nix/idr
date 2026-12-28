@@ -24,10 +24,19 @@ top: {
   runtime = "/run/${unit}";
   credentials = "/run/credentials/${unit}.service";
   secretType = top.idr-lib.types.secret;
-  clustered = cfg.cluster.enable;
+  clustered = cfg.cluster.enable && mesh.enable;
+  meshClients = lib.filterAttrs (_: client: client.meshId != null && client.psk != null) cfg.clients;
+  gateways =
+    if mesh.enable
+    then cfg.gateways
+    else {};
   nodeFile = "${runtime}/node.env";
   bootstrap = "rabbitmq-bootstrap";
   streamAddress = "$(<${runtime}/stream-host)";
+  prepareArgs =
+    if !mesh.enable
+    then " --local"
+    else lib.optionalString ((settings."stream.advertised_host" or null) == streamAddress) " --stream ${mesh.id}";
 
   settings = lib.filterAttrs (_: value: value != null) cfg.settings;
   # The ports of a kind of listener, as RabbitMQ takes them from the settings:
@@ -103,8 +112,12 @@ top: {
   # The boot-time import reads nothing, so that no declaration can stop a
   # node. Its presence keeps RabbitMQ from creating `guest` and `/`.
   emptyDefinitions = pkgs.writeText "rabbitmq-boot-definitions.json" "{}";
+  hosts =
+    if mesh.enable
+    then ''{hosts_file, "/run/idr-mesh/peers/${mesh.id}.hosts"}.''
+    else ''{host, {0,0,0,0,0,0,0,1}, ["localhost"]}.'';
   inetrc = pkgs.writeText "rabbitmq-inetrc" ''
-    {hosts_file, "/run/idr-mesh/peers/${mesh.id}.hosts"}.
+    ${hosts}
     {lookup, [file, native]}.
     {inet6, true}.
   '';
@@ -290,7 +303,7 @@ in {
     (top.idr-lib.blockSecretRotation "RabbitMQ on ${unit} needs client rotation to replace generated passwords. Clients using a manual login can still need its preceding value."
       (map (login: login.password) (logins fixed)))
     top.self.modules.service.preset
-    top.self.modules.service.mesh
+    (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
     top.self.modules.service.envoy-gateways
     # Only the clients' services set them; declared here too, so that the
@@ -352,11 +365,13 @@ in {
         freeformType = types.attrsOf json;
         options = {
           meshId = mkOption {
-            type = types.strMatching "[0-9a-f]{12}";
-            description = "The mesh ID of the service that connects as this client.";
+            type = types.nullOr (types.strMatching "[0-9a-f]{12}");
+            default = null;
+            description = "Mesh ID of the application. Omit it and psk for a local client in the broker's network namespace.";
           };
           psk = mkOption {
-            type = secretType;
+            type = types.nullOr secretType;
+            default = null;
             description = "WireGuard preshared key between the broker and the client's service.";
           };
           rotation = top.idr-lib.loginRotationOption;
@@ -412,11 +427,10 @@ in {
             type = types.deferredModule;
             readOnly = true;
             description = ''
-              Module for the client's service to import, with the mesh service
-              module: it peers the service with the broker, declares the
-              password as its secret and sets `idr.rabbitmq-client.<name>`.
-              The PSK and the password must then be secret sources, which the
-              service's machine reads.
+              Module for the client's service to import. It supplies the
+              password and sets `idr.rabbitmq-client.<name>`. With `meshId`
+              it also peers the services, and both the PSK and password
+              must have sources that the application's machine can read.
             '';
           };
         };
@@ -433,7 +447,9 @@ in {
           };
           broker = {
             inherit (mesh) id;
-            peer = mesh.peers.${client.meshId}.module;
+            inherit unit;
+            inherit (config.idr.network) namespace;
+            peer = mesh.peers.${client.meshId}.module or (throw "Enable the mesh on ${unit} and set idr.rabbitmq.clients.${name}.psk for this mesh client.");
             port = lib.head (amqpPorts ++ [null]);
             tlsPort = lib.head (tlsPorts ++ [null]);
           };
@@ -442,7 +458,7 @@ in {
       default = {};
       description = ''
         Services that connect to the broker, each with its own login.
-        The broker opens its AMQP and stream listeners to each one.
+        The broker opens its AMQP and stream listeners to each mesh client.
         Further attributes go into the user's definition as they are, such
         as `limits`. A client that leaves the configuration loses its user.
       '';
@@ -527,6 +543,18 @@ in {
   config = {
     assertions = [
       {
+        assertion = mesh.enable || !lib.elem config.idr.network.namespace ["root" "physical"];
+        message = "RabbitMQ service ${unit} needs a private network namespace. Set idr.mesh.id on a mesh machine or idr.network.join outside the mesh.";
+      }
+      {
+        assertion = lib.all (client: (client.meshId == null) == (client.psk == null)) (lib.attrValues cfg.clients);
+        message = "Set meshId and psk together for each mesh client of RabbitMQ service ${unit}.";
+      }
+      {
+        assertion = mesh.enable || (!cfg.cluster.enable && meshClients == {} && cfg.gateways == {});
+        message = "RabbitMQ service ${unit} requires the mesh for automatic clustering, mesh clients and Envoy gateways.";
+      }
+      {
         assertion = lib.all (param: param.name or null != "idr-declared") (cfg.definitions.global_parameters or []);
         message = "RabbitMQ global parameter idr-declared is reserved for definition ownership.";
       }
@@ -564,12 +592,12 @@ in {
         message = "idr.rabbitmq.gateways of service ${unit} lead to the management UI, which needs the plugin rabbitmq_management.";
       }
       {
-        assertion = lib.isAttrs mesh.instanceName;
+        assertion = !mesh.enable || lib.isAttrs mesh.instanceName;
         message = "RabbitMQ service ${unit} needs a generated mesh instance name so a new disk cannot reuse a previous member's identity.";
       }
       {
         assertion = !clustered || (mesh.peers.${mesh.id}.psk or null) != null;
-        message = "idr.rabbitmq.cluster of service ${unit}: the members of a cluster reach each other with idr.mesh.peers.${mesh.id}.psk.";
+        message = "idr.rabbitmq.cluster of service ${unit}: the members of a cluster reach each other with idr.mesh.peers.<id>.psk.";
       }
     ];
 
@@ -593,7 +621,11 @@ in {
       "quorum_queue.continuous_membership_reconciliation.target_group_size" = lib.mkDefault 3;
       # Stream replicas reach each other over the mesh, which has IPv6 only.
       "stream.replication.address_family" = lib.mkDefault "inet6";
-      "stream.advertised_host" = lib.mkIf streams (lib.mkDefault streamAddress);
+      "stream.advertised_host" = lib.mkIf streams (lib.mkDefault (
+        if mesh.enable
+        then streamAddress
+        else "localhost"
+      ));
     };
 
     idr.rabbitmq.definitions = {
@@ -667,9 +699,9 @@ in {
           };
         };
       })
-      cfg.gateways;
+      gateways;
 
-    idr.mesh = {
+    idr.mesh = lib.mkIf mesh.enable {
       instanceName = lib.mkDefault {generate = true;};
       # Reserve the founder before clustering so fresh members wait for the
       # broker holding the data even if they start before its deployment.
@@ -707,7 +739,7 @@ in {
             inbound = top.idr-lib.portRules clientPorts;
           };
         })
-        cfg.clients
+        meshClients
         # Gateways reach AMQP and the management plugin.
         ++ lib.mapAttrsToList (name: gateway: {
           ${config.idr.envoy.gateways.${name}.id}.inbound = {
@@ -721,7 +753,7 @@ in {
             };
           };
         })
-        cfg.gateways
+        gateways
         ++ [
           # EPMD, distribution and stream replication between the members,
           # and the distribution of RabbitMQ's programs, which other members
@@ -752,6 +784,7 @@ in {
         ]);
     };
 
+    idr.network.units = lib.optional (!mesh.enable) "definitions";
     idr.stateDirectories.default = "/var/lib/private/${unit}";
 
     idr.rabbitmq.previousCookie = lib.mkIf (clustered && top.idr-lib.rotatingPassword cfg.cookie) (lib.mkDefault {
@@ -828,7 +861,7 @@ in {
         SupplementaryGroups = [cookies.group declared.group];
         LoadCredential = lib.mapAttrsToList (key: secret: "${credentialOf key}:${secret.path}") settingSecrets;
         EnvironmentFile = "-${nodeFile}";
-        ExecStartPre = "${reload} prepare${lib.optionalString ((settings."stream.advertised_host" or null) == streamAddress) " --stream ${mesh.id}"}";
+        ExecStartPre = "${reload} prepare${prepareArgs}";
         ExecStop = "${reload} stop";
         ExecReload = "${reload} reload ${./rotate.erl}";
         LimitNOFILE = 65536;
@@ -844,6 +877,7 @@ in {
     # broker running.
     systemd.services.definitions = {
       description = "Declared definitions of RabbitMQ ${unit}";
+      wantedBy = lib.optional (!mesh.enable) "${unit}.service";
       after = ["${unit}.service" declared.restartTarget];
       wants = [declared.restartTarget];
       partOf = ["${unit}.service"];

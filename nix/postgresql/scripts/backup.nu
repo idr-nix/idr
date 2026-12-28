@@ -10,7 +10,9 @@ def main [file: path] {
   mut stanza: any = null
   loop {
     let member = open $file
-    let status = try { http get --max-time 5sec $"($member.api)/patroni" } catch { null }
+    let status = if $member.api == null { {role: "primary", timeline: 0} } else {
+      try { http get --max-time 5sec $"($member.api)/patroni" } catch { null }
+    }
     if $status.role? == "primary" {
       let before = try { info $member.major } catch {|error| print --stderr $error.msg; null }
       # After a major upgrade, the stanza takes the data's new version and

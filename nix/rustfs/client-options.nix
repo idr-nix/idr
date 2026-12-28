@@ -11,12 +11,12 @@ in {
         endpoint = mkOption {
           type = types.str;
           readOnly = true;
-          description = "URL of the S3 API on the mesh, which resolves to the members that serve.";
+          description = "URL of the local or mesh S3 API.";
         };
         host = mkOption {
           type = types.str;
           readOnly = true;
-          description = "The service's mesh name.";
+          description = "The service's mesh name or localhost in a shared namespace.";
         };
         port = mkOption {
           type = types.port;

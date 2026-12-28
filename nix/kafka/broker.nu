@@ -189,7 +189,7 @@ def initial-voter [cfg: record] {
 
 def prepare [base: record, template: path] {
   let cfg = if $base.controllers == null { $base } else { assign $base $template }
-  let address = own-address $cfg.ip
+  let address = if $cfg.meshId == null { "::1" } else { own-address $cfg.ip }
   render $cfg $template $cfg.configFile $cfg.state $address
   let directory_id = if $cfg.controllers == null { initial-voter $cfg }
   if $cfg.controllers != null and $cfg.initialize and not (formatted $cfg) {

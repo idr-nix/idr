@@ -84,6 +84,40 @@ give the VM the lost master's mesh name.
 Choose an odd number of masters, usually three or five. A majority must
 run for the cluster to work.
 
+### A single node outside the mesh
+
+Give the node its own private namespace. The master and tablet server
+listen on IPv6 loopback there. Some internal ports allow unauthenticated
+access, so share only YSQL with the application through a
+[socket proxy](../network/README.md#proxy-individual-sockets).
+
+```nix
+# In the role
+{
+  idr.network.namespaces = {
+    orders-db = {};
+    shop.links.orders-db.proxies.ysql = {
+      listen = "[::1]:5433";
+      target = "[::1]:5433";
+    };
+  };
+  system.services.orders-db = {
+    imports = [top.inputs.idr.modules.service.yugabytedb];
+    idr.network.join = "orders-db";
+    idr.dataDirs.default.path = "/persist/orders-db";
+    idr.yugabytedb.ysql = {
+      roles.shop.password = {sopsFile = ./shop.enc.json; key = "password";};
+      databases.shop = {};
+    };
+  };
+}
+```
+
+The application in `shop` connects to `::1` on port 5433 with the role
+and database `shop` and the password from the secret. The node runs one
+master and takes its own scheduled backups. The `clients` and `gateways`
+options use mesh addresses and require the mesh.
+
 ### Replica placement
 
 To spread replicas over three zones, give the role a `location` option.

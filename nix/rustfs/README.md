@@ -1,9 +1,9 @@
 ## RustFS
 
 Run [RustFS](https://docs.rustfs.com/), an S3-compatible object store, as a
-service on the [service mesh](../mesh/README.md): one member, or a cluster
-that grows by pools. Applications are its clients: mesh peers that reach the
-S3 API at `<id>.mesh`, each with access keys of its own. The module declares
+[single member](#a-single-member) or a cluster that grows by pools.
+Applications on the [mesh](../mesh/README.md) reach the S3 API at
+`<id>.mesh`, each with access keys of its own. The module declares
 buckets, policies and users from the configuration, and passes every other
 setting to RustFS as the environment variable that RustFS reads.
 
@@ -387,3 +387,39 @@ Without `cluster`, the service is one member with its own drives. It needs
 no `rpcSecret`, and it never becomes a cluster: to grow later, start as a
 cluster. Without `idr.dataDirs.default.path` it keeps its data locally and
 loses it on an impermanent root after reboot.
+
+To run outside the mesh, put the service and its local clients in one
+private namespace. Omit `idr.mesh.id` on the service and both `meshId`
+and `psk` on each client.
+
+```nix
+# In the storage role
+top: {config, ...}: let
+  secret = key: {sopsFile = ./storage.enc.json; inherit key;};
+in {
+  idr.network.namespaces.storage = {};
+  system.services.storage = {
+    imports = [top.inputs.idr.modules.service.rustfs];
+    idr.network.join = "storage";
+    idr.dataDirs.default.path = "/persist/storage";
+    idr.rustfs = {
+      accessKey = "admin";
+      secretKey = secret "root-secret-key";
+      buckets.reports = {};
+      clients.shop = {
+        keys.shop-2026 = secret "shop-secret-key";
+        policies = ["readonly"];
+      };
+    };
+  };
+  system.services.shop = {
+    imports = [config.system.services.storage.idr.rustfs.clients.shop.module];
+    idr.network.join = "storage";
+    # Application process and credentials as above.
+  };
+}
+```
+
+The client gets `http://localhost:9000`. Keep
+`/persist/storage/rustfs-applied.json` with the data. RustFS's controller
+uses this record to remove users and policies that leave the configuration.

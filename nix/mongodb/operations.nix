@@ -20,7 +20,7 @@
     settings = backup.settings;
   };
   # A router's logins are stored on the config servers, next to theirs.
-  monitor = "idr-monitor" + lib.optionalString (cfg.settings ? sharding.configDB) "-${config.idr.mesh.id}";
+  monitor = "idr-monitor" + lib.optionalString (config.idr.mesh.enable && cfg.settings ? sharding.configDB) "-${config.idr.mesh.id}";
   scheduled = backup.schedule != null;
   runtime = "mongodb/${unit}-backup";
   option = type: default: description: mkOption {inherit type default description;};
@@ -143,7 +143,8 @@ in {
     })
     # An arbiter stores no logins, so an exporter there could only report it down.
     (lib.mkIf (exporter.password != null && !arbiter) {
-      idr.mesh.units = ["exporter"];
+      idr.mesh.units = lib.optional config.idr.mesh.enable "exporter";
+      idr.network.units = lib.optional (!config.idr.mesh.enable) "exporter";
       idr.telemetry.metrics.mongodb = {
         format = "prometheus";
         tcp = {
@@ -156,6 +157,8 @@ in {
       idr.secrets-restarts-units.exporter = [exporter.password.restartTarget];
       systemd.services.exporter = {
         description = "MongoDB metrics of ${unit}";
+        wantedBy = lib.optional (!config.idr.mesh.enable) "${unit}.service";
+        partOf = lib.optional (!config.idr.mesh.enable) "${unit}.service";
         after = ["${unit}.service"];
         restartTriggers = [collectorsExist];
         serviceConfig = {

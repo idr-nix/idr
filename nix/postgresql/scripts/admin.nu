@@ -43,7 +43,7 @@ def unit-flags [service: string, member: record] {
     $"StateDirectory=($member.instance)"
     $"WorkingDirectory=/var/lib/($member.instance)"
     $"SupplementaryGroups=(do $shown SupplementaryGroups)"
-    $"NetworkNamespacePath=/run/idr-mesh-netns/($service)/namespace"
+    $"NetworkNamespacePath=(do $shown NetworkNamespacePath)"
     $"BindReadOnlyPaths=(do $shown BindReadOnlyPaths)"
     $"InaccessiblePaths=(do $shown InaccessiblePaths)"
     $"Environment=($environment)"
@@ -82,23 +82,28 @@ def upgrade [service: string, member: record, system: path] {
   if $found != $member.major or ($next.major | into int) <= ($found | into int) {
     error make {msg: $"($member.pgdata) holds PostgreSQL ($found), the running configuration has PostgreSQL ($member.major) and ($system) PostgreSQL ($next.major). Deploy the new package with --boot first."}
   }
-  # A stopped replica can share the leader’s timeline but is shut down in recovery.
-  # A stopped member stays listed until its key expires.
-  let running = as-member $service $member patronictl list --format json | from json | where State != "stopped"
-  if ($running | is-not-empty) {
-    error make {msg: $"Members of ($service) still run, or have not been gone for Patroni's ttl: ($running | get Member | str join ', '). Stop them first, or wait."}
+  if $member.pgdata != $next.pgdata {
+    error make {msg: "Keep the same PostgreSQL topology and directory during a major upgrade."}
   }
-  let history = as-member $service $member patronictl history --format json | from json
   let control_data = as-member $service $member $"($member.bin)/pg_controldata" -D $member.pgdata
     | lines
   if not ($control_data | any { $in =~ '^Database cluster state:\s+shut down$' }) {
     error make {msg: "Upgrade only a cleanly stopped primary."}
   }
-  let timeline = $control_data | parse "Latest checkpoint's TimeLineID:{timeline}" | get timeline.0 | str trim | into int
-  # A restore along an older timeline skips the IDs in use since, so an ID
-  # alone does not tell the leader's timeline from one that was left behind.
-  if (fork $member.pgdata $timeline) != ($history | select TL LSN | last) {
-    error make {msg: $"($member.pgdata) is on timeline ($timeline), which is not the cluster's latest: upgrade on the member that led last."}
+  # A stopped replica can share the leader’s timeline but is shut down in recovery.
+  # A stopped member stays listed until its key expires.
+  if $member.api != null {
+    let running = as-member $service $member patronictl list --format json | from json | where State != "stopped"
+    if ($running | is-not-empty) {
+      error make {msg: $"Members of ($service) still run, or have not been gone for Patroni's ttl: ($running | get Member | str join ', '). Stop them first, or wait."}
+    }
+    let history = as-member $service $member patronictl history --format json | from json
+    let timeline = $control_data | parse "Latest checkpoint's TimeLineID:{timeline}" | get timeline.0 | str trim | into int
+    # A restore along an older timeline skips the IDs in use since, so an ID
+    # alone does not tell the leader's timeline from one that was left behind.
+    if (fork $member.pgdata $timeline) != ($history | select TL LSN | last) {
+      error make {msg: $"($member.pgdata) is on timeline ($timeline), which is not the cluster's latest: upgrade on the member that led last."}
+    }
   }
   let previous = $"($member.pgdata)-($found)"
   if ($previous | path exists) {
@@ -117,6 +122,10 @@ def upgrade [service: string, member: record, system: path] {
     if ($"($control).old" | path exists) { as-member $service $member mv $"($control).old" $control }
     as-member $service $member mv $previous $member.pgdata
     error make {msg: $"The upgrade failed, and ($member.pgdata) holds the data of PostgreSQL ($found) again."}
+  }
+  if $member.api == null {
+    print $"($member.pgdata) holds PostgreSQL ($next.major), and ($previous) the data of PostgreSQL ($found). Deploy this machine again."
+    return
   }
   # Removal can succeed even if the client loses its connection. Never
   # roll back automatically after this point.

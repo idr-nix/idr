@@ -1,11 +1,24 @@
 # A restarted member keeps the cluster's old cookie until the coordinated
 # switch. Only a digest goes into the data directory and its snapshots.
-def "main prepare" [--stream: string] {
-  let identity = open /run/idr-mesh/host/instance.json
-  if $identity.version != 1 { error make {msg: "Unknown mesh instance name format."} }
-  $"RABBITMQ_NODENAME=rabbit@($identity.state)" | save --force ($env.HOME | path join node.env)
+def "main prepare" [--stream: string, --local] {
+  let name = if $local {
+    "localhost"
+  } else {
+    let identity = open /run/idr-mesh/host/instance.json
+    if $identity.version != 1 { error make {msg: "Unknown mesh instance name format."} }
+    $identity.state
+  }
+  # A changed node name makes RabbitMQ start with a fresh database.
+  let data = $env.RABBITMQ_MNESIA_BASE
+  if not ($data | path join $"rabbit@($name)" | path exists) {
+    let others = glob ($data | path join 'rabbit@*') --no-file | path basename
+    if ($others | any {|dir| $dir != $"rabbit@($name)-plugins-expand" }) {
+      error make {msg: $"RabbitMQ data in ($data) belongs to a different node. Keep its name and network mode."}
+    }
+  }
+  $"RABBITMQ_NODENAME=rabbit@($name)" | save --force ($env.HOME | path join node.env)
   if $stream != null {
-    $"($identity.state).($stream).mesh" | save --force $"($env.HOME)/stream-host"
+    $"($name).($stream).mesh" | save --force $"($env.HOME)/stream-host"
   }
   cookie | save --force $"($env.HOME)/.erlang.cookie"
 }

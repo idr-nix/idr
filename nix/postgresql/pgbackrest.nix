@@ -11,6 +11,7 @@ top: {
   inherit (lib) mkOption types;
   cfg = config.idr.postgresql;
   backup = cfg.pgbackrest;
+  mesh = config.idr.mesh.enable;
   shared = import ./shared.nix {inherit top lib config systemdPackage;};
   inherit (shared) pkgs instance state runtime pgdata;
   package =
@@ -39,7 +40,10 @@ top: {
   (shared.marked backup.settings)));
   environment = {
     PGBACKREST_CONFIG = conf.path;
-    PGBACKREST_STANZA = config.idr.mesh.id;
+    PGBACKREST_STANZA =
+      if mesh
+      then config.idr.mesh.id
+      else instance;
     PGBACKREST_PG1_PATH = pgdata;
     PGBACKREST_PG1_PORT = toString cfg.port;
     PGBACKREST_PG1_SOCKET_PATH = runtime;
@@ -95,7 +99,8 @@ in {
       '';
       description = ''
         pgbackrest.conf by section, `global`, `global:<command>` or the
-        stanza, which is the service's mesh ID. A `settingsSecret` takes a
+        stanza, which is the service's mesh ID or the standalone service's
+        local user name. A `settingsSecret` takes a
         secret of one line; a list repeats the option. The module sets the
         stanza, the data directory, the socket and its own paths. A
         repository in the file system, pgBackRest's default type, needs a
@@ -118,14 +123,17 @@ in {
     idr.secrets-used = shared.secretsIn backup.settings;
 
     idr.postgresql.patroni.settings = {
+      postgresql.parameters.archive_mode = lib.mkIf (!mesh) "on";
       postgresql.parameters.archive_command = "${pgbackrest} archive-push %p";
       # A replica that falls behind the primary's WAL catches up from the
       # archive.
-      postgresql.recovery_conf.restore_command = "${pgbackrest} archive-get %f \"%p\"";
+      postgresql.recovery_conf = lib.mkIf mesh {
+        restore_command = "${pgbackrest} archive-get %f \"%p\"";
+      };
       # A restore through Patroni's custom bootstrap, which passes the
       # method's other keys as `--key=value`; the command line takes
       # precedence over the environment, as for `stanza`.
-      bootstrap.pgbackrest = {
+      bootstrap.pgbackrest = lib.mkIf mesh {
         command = lib.mkDefault "${pgbackrest} restore";
         keep_existing_recovery_conf = lib.mkDefault true;
         no_params = lib.mkDefault true;
@@ -148,9 +156,13 @@ in {
       format = "prometheus";
       file = cfg.internal.backup.metrics;
     };
-    idr.mesh.units = ["backup"];
+    idr.mesh.units = lib.optional mesh "backup";
+    idr.network.units = lib.optional (!mesh) "backup";
     systemd.services.backup = {
       description = "pgBackRest backups of ${config.systemd.unitName}";
+      wantedBy = lib.optional (!mesh) "${config.systemd.unitName}.service";
+      partOf = lib.optional (!mesh) "${config.systemd.unitName}.service";
+      after = lib.optional (!mesh) "${config.systemd.unitName}.service";
       inherit environment;
       serviceConfig = {
         ExecStart = "${loop} ${shared.configFile}";

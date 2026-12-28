@@ -21,7 +21,11 @@ in rec {
     else "postgresql-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
   state = "/var/lib/${instance}";
   runtime = "/run/${instance}";
-  pgdata = "${state}/pgdata";
+  pgdata = "${state}/${
+    if config.idr.mesh.enable
+    then "pgdata"
+    else "standalone"
+  }";
   # What the scripts and the wrapper read.
   configFile = "/etc/system-services/${unit}/postgresql.json";
 

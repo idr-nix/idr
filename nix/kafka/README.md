@@ -203,3 +203,31 @@ journal.
 Omit `replicas` for a single broker and controller with replication factor
 and minimum in-sync replicas of one. Without `idr.dataDirs.default.path`, it keeps its
 data locally and loses it on an impermanent root after reboot.
+
+Outside the mesh, put the broker and trusted applications in one private
+[network namespace](../network/README.md). Every process there has full
+access over IPv6 loopback. The broker applies its declared topics locally.
+Per-service ACLs and `idr.kafkaClients` need mesh identities.
+
+```nix
+# In the role, alongside the orders application
+{
+  idr.network.namespaces.events = {};
+  system.services = {
+    kafka = {
+      imports = [top.inputs.idr.modules.service.kafka];
+      idr.network.join = "events";
+      idr.dataDirs.default.path = "/persist/kafka";
+      idr.kafka = {
+        clusterId = "kQMBc5tiRbisTBRjHmF4FQ";
+        topics.orders.partitions = 1;
+      };
+    };
+    orders = {
+      idr.network.join = "events";
+      systemd.service.environment.KAFKA_BOOTSTRAP =
+        config.system.services.kafka.idr.kafka.bootstrapServers;
+    };
+  };
+}
+```

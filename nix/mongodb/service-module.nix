@@ -9,7 +9,12 @@ top: {
   pkgs = top.inputs.nixpkgs.legacyPackages.${system};
   cfg = config.idr.mongodb;
   mesh = config.idr.mesh;
-  inherit (mesh) id;
+  id =
+    if mesh.enable
+    then mesh.id
+    else null;
+  namespace = config.idr.network.namespace;
+  peers = lib.filter (c: c.meshId != null && c.psk != null) (lib.attrValues cfg.clients);
   unit = config.systemd.unitName;
   dir = "mongodb/${unit}";
   runtime = "/run/${dir}";
@@ -128,7 +133,14 @@ top: {
   apply = pkgs.writers.writeNu "mongodb-apply" ''
     def main [] {
       while (^${lib.getExe' pkgs.netcat-openbsd "nc"} -z 127.0.0.1 ${toString port} | complete).exit_code != 0 { sleep 1sec }
-      exec ${shell} --quiet --norc "${local}" --file ${./apply.js}
+      let args = [--quiet --norc "${local}" --file "${./apply.js}"]
+      if ($env.IDR_MONGO_CHECK? | is-empty) {
+        loop {
+          ^${shell} ...$args
+          sleep 5min
+        }
+      }
+      exec ${shell} ...$args
     }
   '';
   common = {
@@ -149,7 +161,7 @@ in {
       (lib.mapAttrsToList (_: user: user.password) cfg.users
         ++ lib.concatMap (c: lib.optionals (!rotating c) (lib.attrValues c.passwords)) (lib.attrValues cfg.clients)))
     top.self.modules.service.preset
-    top.self.modules.service.mesh
+    (lib.modules.importApply ../mesh/service-module.nix top)
     (lib.modules.importApply ./gateways.nix top)
     (lib.modules.importApply ./operations.nix {inherit top arbiter;})
     (lib.modules.importApply ./client-options.nix top)
@@ -192,14 +204,8 @@ in {
       ...
     }: {
       options = {
-        meshId = mkOption {
-          type = types.strMatching "[a-f0-9]{12}";
-          description = "Application mesh ID.";
-        };
-        psk = mkOption {
-          type = secret;
-          description = "WireGuard PSK for the application.";
-        };
+        meshId = option (types.nullOr (types.strMatching "[a-f0-9]{12}")) null "Application mesh ID. Omit it and psk for an application in the same network namespace.";
+        psk = option (types.nullOr secret) null "WireGuard PSK for the application.";
         database = option types.str name "Application database.";
         password = mkOption {
           type = secret;
@@ -226,7 +232,7 @@ in {
         module = mkOption {
           type = types.deferredModule;
           readOnly = true;
-          description = "Import into the application to receive mesh access and MongoDB connection settings.";
+          description = "Import into the application to receive MongoDB connection settings and, with meshId and psk, mesh access.";
         };
       };
       config = {
@@ -235,15 +241,31 @@ in {
           then (login config).passwords
           else {${name} = config.password;} // config.otherPasswords;
         module = lib.modules.importApply ./client.nix {
-          inherit top name id replicaSet port tls;
+          inherit top name id namespace unit replicaSet port tls;
           client = config;
-          peer = mesh.peers.${config.meshId}.module;
+          peer = mesh.peers.${config.meshId}.module or (throw "Enable the mesh on ${unit} and set idr.mongodb.clients.${name}.psk for this mesh client.");
         };
       };
     }))) {} "Applications allowed to connect.";
   };
   config = {
     assertions = [
+      {
+        assertion = mesh.enable || !lib.elem namespace ["root" "physical"];
+        message = "MongoDB ${unit} needs a private network namespace for local administrator setup. Set idr.mesh.id or idr.network.join.";
+      }
+      {
+        assertion = mesh.enable || (!replicated && !router && cfg.gateways == {});
+        message = "MongoDB ${unit} needs the mesh for replica set membership, router coordination and team gateways.";
+      }
+      {
+        assertion = lib.all (c: (c.meshId == null) == (c.psk == null)) (lib.attrValues cfg.clients);
+        message = "Set meshId and psk together for MongoDB clients of ${unit}.";
+      }
+      {
+        assertion = mesh.enable || peers == [];
+        message = "Enable the mesh on MongoDB ${unit} to grant mesh clients access.";
+      }
       {
         assertion = lib.all (member: !(member ? _id || member ? host)) (lib.attrValues cfg.memberSettings);
         message = "MongoDB memberSettings uses persistent mesh names. Leave the numeric ID and host to the replica set.";
@@ -294,7 +316,7 @@ in {
       {
         net = {
           port = lib.mkDefault 27017;
-          bindIpAll = lib.mkDefault true;
+          bindIpAll = lib.mkIf mesh.enable (lib.mkDefault true);
           ipv6 = true;
         };
       }
@@ -303,7 +325,8 @@ in {
     idr.secrets-used = settings.secrets ++ keys.secrets ++ plan.secrets;
     idr.secrets-restarts = settings.restartTargets ++ keys.restartTargets;
     idr.secrets-restarts-units.apply = plan.restartTargets;
-    idr.mesh = {
+    idr.network.units = lib.optional (!mesh.enable) "apply";
+    idr.mesh = lib.mkIf mesh.enable {
       instanceName = lib.mkDefault {generate = true;};
       # MongoDB refuses to initiate a set on a member that cannot be elected.
       initialInstance = lib.mkIf (replicated && electable) "mongodb-founder";
@@ -338,7 +361,7 @@ in {
             };
           })
         ]
-        ++ lib.mapAttrsToList (_: c: {
+        ++ map (c: {
           ${c.meshId} = {
             inherit (c) psk;
             inbound.mongodb = {
@@ -347,7 +370,7 @@ in {
             };
           };
         })
-        cfg.clients);
+        peers);
     };
     process.argv =
       if router
@@ -380,10 +403,13 @@ in {
     };
     systemd.services.apply = {
       description = "Reconcile MongoDB ${unit}";
+      wantedBy = lib.optional (!mesh.enable) "${unit}.service";
+      after = lib.optional (!mesh.enable) "${unit}.service";
+      partOf = lib.optional (!mesh.enable) "${unit}.service";
       environment = {
         HOME = "${runtime}-apply";
         IDR_MONGO_PLAN = "${runtime}-apply/plan.json";
-        IDR_MONGO_CHECK = builtins.toJSON mesh.declarations.mongodb.check;
+        IDR_MONGO_CHECK = lib.mkIf mesh.enable (builtins.toJSON mesh.declarations.mongodb.check);
       };
       serviceConfig =
         common

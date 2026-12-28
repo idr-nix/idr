@@ -14,7 +14,7 @@ in {
   options.idr.valkey-client = mkOption {
     type = types.attrsOf (types.submodule {
       options = {
-        host = readOnly types.str "The Valkey service's mesh name, `<id>.mesh`, which resolves to its ready instances.";
+        host = readOnly types.str "The Valkey service's mesh name, `<id>.mesh`, which resolves to its ready instances, or `localhost` in the same network namespace.";
         port = readOnly (types.nullOr types.port) "The plaintext port; null when the service has none.";
         tlsPort = readOnly (types.nullOr types.port) "The TLS port, when the service has one.";
         sentinel = readOnly (types.nullOr (types.submodule {

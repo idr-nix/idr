@@ -7,6 +7,11 @@ top: {
   inherit (lib) mkDefault mkOption types;
   cfg = config.idr.kafka;
   mesh = config.idr.mesh;
+  meshId =
+    if mesh.enable
+    then mesh.id
+    else null;
+  applyAccess = mesh.enable || cfg.topics != {};
   pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
   unit = config.systemd.unitName or (baseNameOf (dirOf config.configData."server.properties".path));
   instance =
@@ -35,14 +40,16 @@ top: {
   plugin = pkgs.callPackage ./plugin {kafka = cfg.package;};
   jar = "${plugin}/share/java/idr-kafka.jar";
   java = lib.getExe' (cfg.package.jre or pkgs.jdk17_headless) "java";
-  owned = {
-    "controller.listener.names" = "CONTROLLER";
-    "inter.broker.listener.name" = "PLAINTEXT";
-    "listener.security.protocol.map" = "PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT";
-    # Each connection's principal is User:<mesh id> of the service it comes from.
-    "principal.builder.class" = "idr.kafka.MeshPrincipalBuilder";
-    "idr.mesh.prefix" = toString mesh.ipv6Prefix;
-  };
+  owned =
+    {
+      "controller.listener.names" = "CONTROLLER";
+      "inter.broker.listener.name" = "PLAINTEXT";
+      "listener.security.protocol.map" = "PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT";
+    }
+    // lib.optionalAttrs mesh.enable {
+      "principal.builder.class" = "idr.kafka.MeshPrincipalBuilder";
+      "idr.mesh.prefix" = toString mesh.ipv6Prefix;
+    };
   authorization = settings ? "authorizer.class.name";
   ownPrincipal = "User:${mesh.id}";
   superUsers = lib.toList (settings."super.users" or []);
@@ -97,7 +104,7 @@ top: {
   genesis = "kafka-genesis";
   meshState = mesh.sharedDirectory;
   bootstrap =
-    if cfg.replicas.enable && initialize
+    if mesh.enable && cfg.replicas.enable && initialize
     then {
       claim = "/run/idr-mesh/shared/${mesh.id}/${genesis}.json";
       proposal = "${meshState}/proposals/${genesis}.json";
@@ -114,19 +121,18 @@ top: {
     libserdes = null;
   });
   parameters = pkgs.writeText "${instance}.json" (builtins.toJSON {
-    inherit bootstrap configFile initialize ip nodeId state rebalance;
+    inherit bootstrap configFile initialize ip nodeId state rebalance meshId;
     controllers =
       if automatic
       then cfg.replicas.controllers
       else null;
-    meshId = mesh.id;
     controllerHost =
-      if cfg.replicas.enable && !automatic && lib.isString mesh.instanceName
+      if mesh.enable && cfg.replicas.enable && !automatic && lib.isString mesh.instanceName
       then "${mesh.instanceName}.${mesh.id}.mesh"
       else null;
     inherit (cfg) clusterId port controllerPort metricsPort;
     controllerDns =
-      if cfg.replicas.enable
+      if mesh.enable && cfg.replicas.enable
       then "${mesh.id}.mesh:${toString cfg.controllerPort}"
       else null;
     storage = lib.getExe' cfg.package "kafka-storage.sh";
@@ -143,9 +149,7 @@ top: {
       ''
     else template;
 
-  # The declared topics and ACL bindings, which the instances apply as the
-  # mesh declaration kafka-access, one of them at a time, by the lease of the
-  # same name.
+  # On the mesh only the holder of the kafka-access lease applies the declaration.
   brokers =
     if cfg.replicas.enable
     then lib.length ids
@@ -169,7 +173,8 @@ top: {
   strangers = lib.attrNames (lib.filterAttrs (_: acl: !lib.elem acl.principal principals) cfg.acls);
   declaration = pkgs.writeText "${instance}-access.json" (builtins.toJSON {
     version = 1;
-    inherit authorization rebalance;
+    authorization = mesh.enable && authorization;
+    inherit rebalance;
     topics =
       lib.mapAttrs (_: topic: {
         inherit (topic) partitions;
@@ -201,12 +206,15 @@ top: {
   accessParameters = pkgs.writeText "${instance}-access-parameters.json" (builtins.toJSON {
     declaration = checkedDeclaration;
     registry =
-      if rebalance
+      if mesh.enable && rebalance
       then bootstrap.claim
       else null;
     inherit (cfg) clusterId;
-    inherit (mesh.declarations.kafka-access) check;
-    lease = "/run/idr-mesh/leases/kafka-access.json";
+    check = lib.optionals mesh.enable mesh.declarations.kafka-access.check;
+    lease =
+      if mesh.enable
+      then "/run/idr-mesh/leases/kafka-access.json"
+      else null;
     metrics = accessMetrics;
     inherit (cfg) port;
   });
@@ -287,7 +295,7 @@ in {
   key = toString ./service-module.nix;
   imports = [
     top.self.modules.service.preset
-    top.self.modules.service.mesh
+    (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
   ];
@@ -321,9 +329,13 @@ in {
     bootstrapServers = mkOption {
       type = types.str;
       readOnly = true;
-      default = "${mesh.id}.mesh:${toString cfg.port}";
-      defaultText = lib.literalExpression ''"''${config.idr.mesh.id}.mesh:''${toString config.idr.kafka.port}"'';
-      description = "Bootstrap address for this Kafka service's mesh clients.";
+      default = "${
+        if mesh.enable
+        then "${mesh.id}.mesh"
+        else "[::1]"
+      }:${toString cfg.port}";
+      defaultText = lib.literalMD "The broker port at the service's mesh name or on IPv6 loopback outside the mesh.";
+      description = "Bootstrap address for this Kafka service's clients.";
     };
     settings = mkOption {
       type = types.submodule {freeformType = types.attrsOf (types.nullOr (types.either scalar (types.listOf scalar)));};
@@ -334,7 +346,7 @@ in {
         Kafka setting can read a secret reference or a SOPS secret source
         through Kafka's directory config provider. Changing a settings secret
         restarts the broker. IDR sets the listeners, KRaft identity and storage
-        paths, and the principal builder. `super.users`, a list, adds
+        paths. On the mesh IDR also sets the principal builder. `super.users`, a list, adds
         principals to the brokers' own.
       '';
     };
@@ -402,6 +414,14 @@ in {
   config = {
     assertions = [
       {
+        assertion = !lib.elem config.idr.network.namespace ["root" "physical"];
+        message = "Kafka service ${unit} needs a private network namespace. Set idr.mesh.id on a mesh machine or idr.network.join outside the mesh.";
+      }
+      {
+        assertion = mesh.enable || (!cfg.replicas.enable && cfg.clients == {} && cfg.acls == {});
+        message = "Enable idr.mesh for Kafka service ${unit} to use replicas, mesh clients or mesh ACLs.";
+      }
+      {
         assertion = version != null && (!cfg.replicas.enable || lib.versionAtLeast (builtins.elemAt version 1) "4.2");
         message = "idr.kafka of service ${unit} requires Kafka 4.x and Kafka 4.2 or later for replicas.";
       }
@@ -452,7 +472,7 @@ in {
         message = "idr.kafka.replicas of service ${unit} needs independent mesh instances.";
       }
       {
-        assertion = lib.all (id: id != mesh.id && builtins.match "[0-9a-f]{12}" id != null) (lib.attrNames cfg.clients);
+        assertion = lib.all (id: id != meshId && builtins.match "[0-9a-f]{12}" id != null) (lib.attrNames cfg.clients);
         message = "idr.kafka.clients of service ${unit} must be keyed by the mesh IDs of other services.";
       }
       {
@@ -472,15 +492,15 @@ in {
         message = "idr.kafka.topics of service ${unit} need more in-sync replicas than they have: ${lib.concatStringsSep ", " unsafeTopics}.";
       }
       {
-        assertion = strangers == [];
+        assertion = !mesh.enable || strangers == [];
         message = "idr.kafka.acls of service ${unit} name principals that are neither its clients nor the brokers: ${lib.concatStringsSep ", " strangers}.";
       }
       {
-        assertion = authorization -> lib.elem ownPrincipal superUsers;
+        assertion = (mesh.enable && authorization) -> lib.elem ownPrincipal superUsers;
         message = "idr.kafka.settings.\"super.users\" of service ${unit} must keep the brokers' own principal, ${ownPrincipal}.";
       }
       {
-        assertion = authorization || cfg.acls == {};
+        assertion = !mesh.enable || authorization || cfg.acls == {};
         message = "idr.kafka.acls of service ${unit} need the authorizer that settings.\"authorizer.class.name\" removes.";
       }
     ];
@@ -509,15 +529,18 @@ in {
           "share.coordinator.state.topic.replication.factor" = replicas;
           "share.coordinator.state.topic.min.isr" = minIsr;
           "controlled.shutdown.enable" = true;
+        }
+        // lib.optionalAttrs mesh.enable {
           "authorizer.class.name" = "org.apache.kafka.metadata.authorizer.StandardAuthorizer";
         })
-      // {"super.users" = [ownPrincipal];};
+      // lib.optionalAttrs mesh.enable {"super.users" = [ownPrincipal];};
 
     idr.secrets-used = secrets;
     idr.secrets-restarts = lib.unique (map (secret: secret.restartTarget) secrets);
 
-    idr.network.restartOnAddressChange = mkDefault true;
-    idr.mesh = {
+    idr.network.restartOnAddressChange = mkDefault mesh.enable;
+    idr.network.units = lib.optional (!mesh.enable && applyAccess) "access";
+    idr.mesh = lib.mkIf mesh.enable {
       instanceName = lib.mkIf cfg.replicas.enable (mkDefault (
         if automatic
         then {generate = true;}
@@ -539,7 +562,7 @@ in {
           })
           cfg.clients)
         // lib.optionalAttrs cfg.replicas.enable {
-          ${mesh.id} = {
+          ${meshId} = {
             inherit (cfg.replicas) psk;
             inbound = {
               broker = tcp cfg.port;
@@ -562,11 +585,11 @@ in {
         port = cfg.metricsPort;
       };
     };
-    idr.telemetry.metrics.access = {
+    idr.telemetry.metrics.access = lib.mkIf applyAccess {
       format = "prometheus";
       file = accessMetrics;
     };
-    idr.telemetry.alerts."idr-${instance}".rules = lib.mapAttrsRecursive (_: mkDefault) alerts;
+    idr.telemetry.alerts."idr-${instance}".rules = lib.mkIf applyAccess (lib.mapAttrsRecursive (_: mkDefault) alerts);
 
     configData."server.properties".source = verified;
     process.argv = [broker "start" parameters verified (lib.getExe' cfg.package "kafka-server-start.sh") runtime agent logging];
@@ -597,9 +620,11 @@ in {
     };
     # The storage tool and the broker load the principal builder.
     systemd.service.environment.CLASSPATH = jar;
-    systemd.services.access = {
+    systemd.services.access = lib.mkIf applyAccess {
       description = "Declared topics and ACLs of Kafka ${unit}";
       after = ["${unit}.service"];
+      wantedBy = lib.optional (!mesh.enable) "${unit}.service";
+      partOf = lib.optional (!mesh.enable) "${unit}.service";
       serviceConfig = {
         Type = "exec";
         MemoryDenyWriteExecute = false;

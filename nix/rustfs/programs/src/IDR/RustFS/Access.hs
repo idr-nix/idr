@@ -35,7 +35,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Vector qualified as V
-import IDR.Common.File (handOff, private, readOptionalFile)
+import IDR.Common.File (Durability (Durable), handOff, private, privateFile, readOptionalFile, write)
 import IDR.Common.Log (logLine)
 import IDR.Common.MeshValue (Proposal (..), Revision, Stored (..))
 import IDR.RustFS.Http
@@ -50,10 +50,10 @@ data Settings = Settings
     -- The declaration, and the users' secret keys by access key.
     file :: FilePath,
     keys :: FilePath,
-    -- The mesh's directory of the workload, where root proposes, and the
-    -- service's ID.
+    -- A mesh workload proposes a shared record. Otherwise the sole
+    -- writer keeps it beside the first drive.
     directory :: FilePath,
-    owner :: Text,
+    owner :: Maybe Text,
     rootKey :: ByteString
   }
 
@@ -153,15 +153,21 @@ prepare before items = Map.union (Map.fromList [(item.name, known item) | item <
       | item.present && Map.lookup item.name before == Just item.wanted = item.wanted
       | otherwise = ""
 
--- The proposal is conditional on the revision we read. Only the value
--- returned by the mesh proves that the next writer will see our intent.
-publish :: Settings -> FilePath -> Maybe Revision -> Applied -> IO (Maybe Revision)
-publish s stored revision desired = do
+data Journal = Local | Shared (Maybe Revision)
+
+-- Record the intent durably before changing permissions. On the mesh
+-- only a committed proposal proves that the next writer will see it.
+publish :: Settings -> FilePath -> Journal -> Applied -> IO (Maybe Journal)
+publish _ stored Local desired = do
+  target <- privateFile stored
+  write Durable (Just 0o600) target (BL.toStrict (encode desired))
+  pure (Just Local)
+publish s stored (Shared revision) desired = do
   let value = toJSON desired
       wait tries = do
         bytes <- readOptionalFile stored
         case bytes >>= decodeStrict' of
-          Just (Stored rev found) | Just rev /= revision -> pure (if found == value then Just rev else Nothing)
+          Just (Stored rev found) | Just rev /= revision -> pure (if found == value then Just (Shared (Just rev)) else Nothing)
           _ | tries > 0 -> threadDelay 200000 >> wait (tries - 1)
           _ -> pure Nothing
   stage <- private "/var/lib/idr-mesh/drafts"
@@ -184,15 +190,17 @@ apply s thorough = do
   now <- floor <$> getPOSIXTime
   let expired = Map.filter (\r -> r.expires <= now) declared.retiring
       wantedUsers = Map.difference declared.users expired
-      stored = s.directory </> "values" </> T.unpack s.owner </> "rustfs-applied.json"
+      parent = maybe s.directory (\owner -> s.directory </> "values" </> T.unpack owner) s.owner
+      stored = parent </> "rustfs-applied.json"
       entire = mark s.rootKey (raw : secrets : map TE.encodeUtf8 (Map.keys expired))
   saved <- readOptionalFile stored
-  (revision, applied) <- case saved of
-    Nothing -> pure (Nothing :: Maybe Revision, Applied "" Map.empty Map.empty Map.empty)
-    Just bytes -> do
+  (journal, applied) <- case (s.owner, saved) of
+    (_, Nothing) -> pure (maybe Local (const (Shared Nothing)) s.owner, Applied "" Map.empty Map.empty Map.empty)
+    (Nothing, Just bytes) -> (Local,) <$> either (fail . ((stored <> ": ") <>)) pure (eitherDecodeStrict' bytes)
+    (Just _, Just bytes) -> do
       found <- either (fail . ((stored <> ": ") <>)) pure (eitherDecodeStrict' bytes) :: IO Stored
       known <- either (fail . ((stored <> ": ") <>)) pure (parseEither parseJSON found.value)
-      pure (Just found.revision, known)
+      pure (Shared (Just found.revision), known)
   ask <- if applied.digest == entire && not thorough then pure False else s.api.mayWrite
   if applied.digest == entire && not thorough
     then pure (Just (Outcome True 0))
@@ -241,8 +249,8 @@ apply s thorough = do
                         result = Outcome (failed == 0) failed
                     if next == base then pure (Just result) else fmap (result <$) (publish s stored rev next)
               if pending == applied {digest = ""}
-                then run applied revision
-                else publish s stored revision pending >>= maybe (pure Nothing) (run pending . Just)
+                then run applied journal
+                else publish s stored journal pending >>= maybe (pure Nothing) (run pending)
             _ -> do
               let reason = either id (\(_, _, listing) -> refusal listing) ((,,) <$> havePolicies <*> haveUsers <*> bucketList)
               Nothing <$ s.say ("This member does not list the cluster's policies, users and buckets: " <> reason)

@@ -129,6 +129,52 @@ collection before concurrent upserts. Two requests that both try to
 create it can leave one reporting a collection creation error. Keep production
 workloads on a validated backend.
 
+### One instance outside the mesh
+
+Keep the database in a private namespace of its own. In particular,
+YugabyteDB trusts the extension's local SQL connections. Give applications
+only the MongoDB port through a [socket proxy](../network/README.md#proxy-individual-sockets).
+
+```nix
+# In the role
+{
+  idr.network.namespaces = {
+    history = {};
+    messages.links.history.proxies.documents = {
+      listen = "127.0.0.1:10260";
+      target = "127.0.0.1:10260";
+    };
+  };
+  system.services.messages.idr.network.join = "messages";
+  system.services.history = {
+    imports = [
+      top.inputs.idr.modules.service.postgresql
+      top.inputs.idr.modules.service.documentdb
+    ];
+    idr.network.join = "history";
+    idr.dataDirs.default = {path = "/p1/history"; requiredMount = true;};
+    idr.documentdb = {
+      backend = "postgresql";
+      users.messages = {
+        password = {sopsFile = ./messages.enc.json; key = "password";};
+        access = "readAnyDatabase";
+      };
+      gateway.settings.CertificateOptions = {
+        CertType = "PemFile";
+        FilePath = {sopsFile = ./gateway.enc.json; key = "cert";};
+        KeyFilePath = {sopsFile = ./gateway.enc.json; key = "key";};
+      };
+    };
+  };
+}
+```
+
+Connect to `mongodb://127.0.0.1:10260/messages?tls=true&authSource=admin&authMechanism=SCRAM-SHA-256&retryWrites=false`
+with the login and password. Use a certificate valid for `127.0.0.1` and
+trust its issuer in the application. The gateway watches the certificate
+and key. Without `CertificateOptions` it generates a self-signed certificate
+for `localhost` in its runtime directory on startup.
+
 ### Team access and recovery
 
 Use the [MongoDB ingress example](../mongodb/README.md#team-access)

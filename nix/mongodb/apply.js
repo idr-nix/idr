@@ -6,9 +6,12 @@ const mesh = path => {
   if (record.version !== 1) throw Error("Unsupported mesh record");
   return record;
 };
-const check = JSON.parse(process.env.IDR_MONGO_CHECK);
+const check = plan.id ? JSON.parse(process.env.IDR_MONGO_CHECK) : null;
 let generation;
 function current() {
+  // The local apply unit restarts on a changed plan or credential. Its
+  // invocation ID stays constant across recurring checks for drift.
+  if (!check) return process.env.INVOCATION_ID;
   if (plan.router) {
     const lease = mesh("leases/mongodb-apply");
     if (!lease.held || Date.now() >= lease.until * 1000) quit();
@@ -18,7 +21,7 @@ function current() {
   if (generation !== undefined && generation !== observed) quit();
   return observed;
 }
-const own = mesh("host/instance").state;
+const own = plan.replicaSet ? mesh("host/instance").state : null;
 const host = name => name + "." + plan.id + ".mesh:" + plan.port;
 // A member is registered before its machine proposes newer memberSettings,
 // which count on admission alone. Its health check fails only later.
@@ -65,10 +68,11 @@ try {
   } else {
     db.createUser({user: "idr", pwd: plan.adminPassword, roles: ["root"]});
   }
-  quit();
+  if (check) quit();
+  db.auth("idr", plan.adminPassword);
 }
 // Revocations must still run when a new member or shard is unreachable.
-const managed = "idr-" + plan.id;
+const managed = "idr-" + (plan.id ?? "local");
 const existing = new Map(db.getUsers().users.map(u => [u.user, u]));
 function expired(grant) {
   return grant.expires !== undefined && (Date.now() >= grant.expires * 1000 ||

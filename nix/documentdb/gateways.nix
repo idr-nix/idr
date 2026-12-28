@@ -42,7 +42,7 @@ in {
       };
     }));
   };
-  config = {
+  config = lib.mkIf config.idr.mesh.enable {
     idr.mesh.peers = lib.mkMerge (lib.mapAttrsToList (n: _: {
         ${(gateway n).id}.inbound = {
           documentdb = {

@@ -9,15 +9,19 @@ top: {
   inherit (lib) mkOption types;
   kafkaTypes = import ./types.nix {inherit lib;};
   client = config.idr.mesh;
+  clientId =
+    if client.enable
+    then client.id
+    else null;
   brokersModule = id: declared: {
     config,
     options,
     ...
   }: let
     target = config.idr.mesh;
-    path = "idr.kafkaClients.${id} of service ${toString client.id}";
+    path = "idr.kafkaClients.${id} of service ${toString clientId}";
     isKafka = options ? idr.kafka.topics;
-    selected = isKafka && target.id == id && client.ipv6Prefix != null && target.ipv6Prefix == client.ipv6Prefix;
+    selected = isKafka && client.enable && target.enable && target.id == id && client.ipv6Prefix != null && target.ipv6Prefix == client.ipv6Prefix;
   in {
     _file = path;
     config = lib.mkMerge [
@@ -25,7 +29,7 @@ top: {
         assertions = [
           {
             assertion = selected;
-            message = "The service with mesh ID ${toString target.id} in mesh ${toString target.ipv6Prefix} imports the module of ${path}, which is for the Kafka service ${id} in mesh ${toString client.ipv6Prefix}.";
+            message = "The service ${config.systemd.unitName} imports the module of ${path}, which is for the Kafka service ${id}. Both services must be on the same mesh.";
           }
           {
             assertion = !isKafka || config.idr.kafka.port == declared.port;
@@ -35,9 +39,9 @@ top: {
       }
       (lib.optionalAttrs isKafka (lib.mkIf selected {
         idr.kafka = {
-          clients.${client.id}.psk = declared.psk;
+          clients.${clientId}.psk = declared.psk;
           inherit (declared) topics;
-          acls = lib.mapAttrs' (label: lib.nameValuePair "${client.id}/${label}") declared.acls;
+          acls = lib.mapAttrs' (label: lib.nameValuePair "${clientId}/${label}") declared.acls;
         };
       }))
     ];
@@ -45,7 +49,7 @@ top: {
 in {
   _class = "service";
   key = toString ./client.nix;
-  imports = [top.self.modules.service.mesh];
+  imports = [(lib.modules.importApply ../mesh/service-module.nix top)];
 
   options.idr.kafkaClients = mkOption {
     type = types.attrsOf (types.submodule ({
@@ -92,5 +96,13 @@ in {
     description = "The Kafka services that this service uses, by the mesh ID of their brokers.";
   };
 
-  config.idr.mesh.peers = lib.mapAttrs (_: declared: {inherit (declared) psk;}) config.idr.kafkaClients;
+  config = {
+    assertions = [
+      {
+        assertion = config.idr.kafkaClients == {} || client.enable;
+        message = "idr.kafkaClients of service ${config.systemd.unitName} declares mesh peers. Enable idr.mesh or use the local broker's idr.kafka.bootstrapServers in the same private namespace.";
+      }
+    ];
+    idr.mesh.peers = lib.mapAttrs (_: declared: {inherit (declared) psk;}) config.idr.kafkaClients;
+  };
 }

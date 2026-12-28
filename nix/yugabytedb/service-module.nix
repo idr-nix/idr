@@ -232,7 +232,10 @@ top: {
     cfg.ysql.databases)
   );
   plan = pkgs.writeText "${name}-reconcile.json" (builtins.toJSON {
-    report = "/run/idr-mesh-readiness/${unit}/status.json";
+    report =
+      if mesh.enable
+      then "/run/idr-mesh-readiness/${unit}/status.json"
+      else null;
     script =
       if ysql
       then pkgs.writeText "${name}-reconcile.sql" script
@@ -242,6 +245,7 @@ top: {
     replicationFactor = toString cfg.settings.master.replication_factor;
   });
   backups = cfg.backup.schedule != null;
+  helpers = ["master" "reconcile"] ++ lib.optional collecting "metrics" ++ lib.optional backups "backup";
 
   tcp = port: {
     proto = "tcp";
@@ -256,7 +260,7 @@ in {
     (top.idr-lib.blockSecretRotation "YSQL on ${unit} accepts one password per role. Give clients a second role before changing their login."
       (lib.mapAttrsToList (_: role: role.password) passwordRoles))
     top.self.modules.service.preset
-    top.self.modules.service.mesh
+    (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
     top.self.modules.service.envoy-gateways
     # For the option reference: an application's service gets these options
@@ -285,7 +289,7 @@ in {
     masters = mkOption {
       type = types.ints.positive;
       example = 3;
-      description = "Number of masters the cluster selects at first start. Keep this count the same on every node and across deployments.";
+      description = "Number of masters the cluster selects at first start. Keep this count the same on every node and across deployments. Outside the mesh there is one master.";
     };
     quorumCheckTimeoutSeconds = mkOption {
       type = types.ints.positive;
@@ -487,7 +491,7 @@ in {
         type = types.nullOr types.str;
         default = null;
         example = "daily";
-        description = "When, as a systemd calendar event, the node that holds the service's lease `backup` dumps every database into `backups/` of its state directory. No backups when null.";
+        description = "When, as a systemd calendar event, the standalone node or the node that holds the service's mesh lease `backup` dumps every database into `backups/` of its state directory. No backups when null.";
       };
       keep = mkOption {
         type = types.ints.positive;
@@ -498,7 +502,7 @@ in {
   };
 
   config = {
-    idr.envoy.gateways =
+    idr.envoy.gateways = lib.mkIf mesh.enable (
       lib.mapAttrs (name: _: {
         ingress = {
           tlsListeners = lib.mkDefault ["postgresql"];
@@ -540,7 +544,8 @@ in {
           };
         };
       })
-      cfg.gateways;
+      cfg.gateways
+    );
 
     assertions =
       lib.concatLists (lib.mapAttrsToList (name: entry:
@@ -558,12 +563,28 @@ in {
       cfg.gateways)
       ++ [
         {
-          assertion = lib.isAttrs mesh.instanceName;
+          assertion = !mesh.enable || lib.isAttrs mesh.instanceName;
           message = "YugabyteDB service ${unit} needs a generated mesh instance name.";
         }
         {
-          assertion = lib.allUnique clientIds && !(lib.elem mesh.id clientIds);
+          assertion = !mesh.enable || (lib.allUnique clientIds && !(lib.elem mesh.id clientIds));
           message = "idr.yugabytedb.clients of ${unit}: each client has a mesh ID of its own, other than the cluster's.";
+        }
+        {
+          assertion = mesh.enable || (cfg.masters == 1 && lib.elem cfg.settings.master.replication_factor [1 "1"]);
+          message = "YugabyteDB service ${unit} outside the mesh needs one master and replication factor 1.";
+        }
+        {
+          assertion = mesh.enable || (cfg.clients == {} && cfg.gateways == {});
+          message = "YugabyteDB service ${unit} needs the mesh for clients and gateways. Outside the mesh, declare YSQL roles with passwords.";
+        }
+        {
+          assertion = mesh.enable || !lib.elem config.idr.network.namespace ["root" "physical"];
+          message = "Set idr.network.join of YugabyteDB service ${unit} to a private namespace. The internal listeners accept unauthenticated connections.";
+        }
+        {
+          assertion = mesh.enable || (config.idr.dataDirs.default.path or null) != null;
+          message = "Set idr.dataDirs.default.path of standalone YugabyteDB service ${unit} to persistent storage.";
         }
         {
           assertion = !(cfg.clients ? yugabyte || cfg.clients ? postgres || cfg.ysql.roles ? yugabyte || cfg.ysql.roles ? postgres);
@@ -594,6 +615,7 @@ in {
       })
       cfg.ysql.databases;
 
+    idr.yugabytedb.masters = lib.mkIf (!mesh.enable) (lib.mkDefault 1);
     idr.yugabytedb.ysql = lib.mkIf ysql {
       roles = lib.mapAttrs (_: _: {}) cfg.clients;
       databases = lib.mkMerge (lib.mapAttrsToList (client: declared: {
@@ -644,28 +666,30 @@ in {
           ysql_enable_auth = lib.mkDefault true;
           # Each client to its database and those that its role owns.
           ysql_hba_conf_csv = lib.mkBefore (
-            # People through gateways, by their rules.
-            lib.concatLists (lib.mapAttrsToList (name: entry: let
-              range = top.idr-lib.meshRange {
+            lib.optionals mesh.enable (
+              # People through gateways, by their rules.
+              lib.concatLists (lib.mapAttrsToList (name: entry: let
+                range = top.idr-lib.meshRange {
+                  inherit (mesh) ipv6Prefix;
+                  inherit (config.idr.envoy.gateways.${name}) id;
+                };
+              in
+                map (line: let
+                  parts = hbaRule line;
+                in "host ${lib.elemAt parts 0} ${range} ${lib.elemAt parts 1}")
+                entry.hba
+                # Nothing else from outside, which upstream's last line, for
+                # all addresses, would let in with a password.
+                ++ ["host all all ${range} reject"])
+              cfg.gateways)
+              ++ lib.mapAttrsToList (client: declared: let
+                owned = lib.attrNames (lib.filterAttrs (_: database: database.owner == client) cfg.ysql.databases);
+              in "host ${lib.concatMapStringsSep "," identifier (lib.unique ([declared.database] ++ owned))} ${identifier client} ${top.idr-lib.meshRange {
                 inherit (mesh) ipv6Prefix;
-                inherit (config.idr.envoy.gateways.${name}) id;
-              };
-            in
-              map (line: let
-                parts = hbaRule line;
-              in "host ${lib.elemAt parts 0} ${range} ${lib.elemAt parts 1}")
-              entry.hba
-              # Nothing else from outside, which upstream's last line, for
-              # all addresses, would let in with a password.
-              ++ ["host all all ${range} reject"])
-            cfg.gateways)
-            ++ lib.mapAttrsToList (client: declared: let
-              owned = lib.attrNames (lib.filterAttrs (_: database: database.owner == client) cfg.ysql.databases);
-            in "host ${lib.concatMapStringsSep "," identifier (lib.unique ([declared.database] ++ owned))} ${identifier client} ${top.idr-lib.meshRange {
-              inherit (mesh) ipv6Prefix;
-              id = declared.meshId;
-            }} trust")
-            cfg.clients
+                id = declared.meshId;
+              }} trust")
+              cfg.clients
+            )
             # Over the network, the password that initdb gave yugabyte.
             ++ ["host all yugabyte all reject"]
           );
@@ -673,23 +697,24 @@ in {
     };
 
     configData = {
-      "node.json".text = builtins.toJSON {
-        version = 1;
-        bin = "${cfg.package}/bin";
-        inherit runtime state;
-        meshId = mesh.id;
-        inherit unit endpoints;
-        count = cfg.masters;
-        metrics =
-          {
-            master = 7000;
-            tserver = cfg.settings.tserver.webserver_port or 9000;
-          }
-          // lib.optionalAttrs ysql {ysql = cfg.settings.tserver.pgsql_proxy_webserver_port or 13000;}
-          // lib.optionalAttrs ycql {ycql = cfg.settings.tserver.cql_proxy_webserver_port or 12000;};
-        directory = mesh.sharedDirectory;
-        prefix = lib.removeSuffix "::" (top.idr-lib.envoySourceRange mesh).address_prefix;
-      };
+      "node.json".text = builtins.toJSON ({
+          version = 1;
+          bin = "${cfg.package}/bin";
+          inherit runtime state unit endpoints;
+          count = cfg.masters;
+          metrics =
+            {
+              master = 7000;
+              tserver = cfg.settings.tserver.webserver_port or 9000;
+            }
+            // lib.optionalAttrs ysql {ysql = cfg.settings.tserver.pgsql_proxy_webserver_port or 13000;}
+            // lib.optionalAttrs ycql {ycql = cfg.settings.tserver.cql_proxy_webserver_port or 12000;};
+        }
+        // lib.optionalAttrs mesh.enable {
+          meshId = mesh.id;
+          directory = mesh.sharedDirectory;
+          prefix = lib.removeSuffix "::" (top.idr-lib.envoySourceRange mesh).address_prefix;
+        });
       "master.json".text = builtins.toJSON (daemon settings.master);
       "tserver.json".text = builtins.toJSON (daemon settings.tserver);
       "rules.json".text = builtins.toJSON (daemon rules);
@@ -745,8 +770,9 @@ in {
     idr.secrets-reloads = lib.unique (map (secret: secret.reloadTarget) ruleSecrets);
     idr.secrets-restarts-units.reconcile = lib.mapAttrsToList (_: role: role.password.restartTarget) passwordRoles;
 
-    idr.network.restartOnAddressChange = lib.mkDefault true;
-    idr.mesh = {
+    idr.network.restartOnAddressChange = lib.mkIf mesh.enable (lib.mkDefault true);
+    idr.network.units = lib.mkIf (!mesh.enable) helpers;
+    idr.mesh = lib.mkIf mesh.enable {
       instanceName = lib.mkDefault {generate = true;};
       # The tablet server validates every master name before it binds.
       # Keep the full list so a returning master can take the lead.
@@ -758,7 +784,7 @@ in {
       # A group of one or two cannot keep a majority through any restart.
       rolling.restartCheck = lib.mkIf (cfg.masters >= 3 && !lib.elem cfg.settings.master.replication_factor [1 2 "1" "2"]) (lib.mkDefault ["${restartCheck}"]);
       startupCheck = [node "started" files.node];
-      units = ["master" "reconcile"] ++ lib.optional collecting "metrics" ++ lib.optional backups "backup";
+      units = helpers;
       leases = lib.optional backups "backup";
       peers = lib.mkMerge (
         [
@@ -811,6 +837,7 @@ in {
     process.argv = [node "serve" endpoints files.tserver runtime rulesFlagfile discovery];
     systemd.service = {
       description = "YugabyteDB tablet server of ${unit}";
+      wants = lib.optionals (!mesh.enable) (map (helper: "${unit}-${helper}.service") helpers);
       # The flags' files keep their paths: what changes in them restarts the
       # node, as a change of the master's unit does through discovery.
       restartTriggers = [(restartDigest "tserver") (restartDigest "master")];
@@ -819,9 +846,12 @@ in {
         common
         // daemonService
         // {
-          Type = "notify";
+          Type =
+            if mesh.enable
+            then "notify"
+            else "exec";
           # The mesh's monitor reports the startup check.
-          NotifyAccess = "all";
+          NotifyAccess = lib.mkIf mesh.enable "all";
           ExecStartPre = [
             "${node} validate ${files.tserver}"
             writeRules
@@ -833,7 +863,7 @@ in {
             "+${systemctl} stop ${discovery}"
             "+${lib.getExe' pkgs.coreutils "rm"} -f ${endpoints} ${rulesFlagfile}"
           ];
-          ExecReload = ["+${node} restore ${files.node}" writeRules "${node} reload ${endpoints} ${rulesFlagfile}"];
+          ExecReload = lib.optional mesh.enable "+${node} restore ${files.node}" ++ [writeRules "${node} reload ${endpoints} ${rulesFlagfile}"];
           RuntimeDirectory = [name];
         };
     };
@@ -862,6 +892,7 @@ in {
         # must not wait while a master joins the others.
         master = {
           description = "YugabyteDB master of ${unit}";
+          unitConfig.StopWhenUnneeded = lib.mkIf (!mesh.enable) true;
           restartIfChanged = false;
           serviceConfig =
             master
@@ -873,6 +904,7 @@ in {
         # restart of the tablet server leaves it.
         reconcile = {
           description = "YSQL roles and databases and the placement of ${unit}";
+          unitConfig.StopWhenUnneeded = lib.mkIf (!mesh.enable) true;
           after = ["${unit}.service"];
           serviceConfig =
             common
@@ -891,6 +923,7 @@ in {
       // lib.optionalAttrs collecting {
         metrics = {
           description = "YugabyteDB metrics of ${unit}";
+          unitConfig.StopWhenUnneeded = lib.mkIf (!mesh.enable) true;
           after = ["${unit}.service"];
           serviceConfig = {
             User = "yb-metrics-${builtins.substring 0 16 (digest unit)}";
@@ -902,6 +935,7 @@ in {
       // lib.optionalAttrs backups {
         backup = {
           description = "Backup of the YSQL databases of ${unit}";
+          unitConfig.StopWhenUnneeded = lib.mkIf (!mesh.enable) true;
           after = ["${unit}.service"];
           serviceConfig =
             common

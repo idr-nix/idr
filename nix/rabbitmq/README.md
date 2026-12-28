@@ -1,29 +1,34 @@
 ## RabbitMQ
 
-Run [RabbitMQ](https://www.rabbitmq.com/docs) as a service on the
-[service mesh](../mesh/README.md): one broker, or a cluster of members that
-share one mesh ID. Applications are its clients: mesh peers that connect to
-`<id>.mesh` over AMQP, each as a user of its own. The module declares users,
+Run [RabbitMQ](https://www.rabbitmq.com/docs) as a cluster on the
+[service mesh](../mesh/README.md) or as a [single broker](#a-single-broker).
+Applications connect over AMQP, each as a user of its own. The module declares users,
 vhosts, permissions and topology from the configuration, and passes every
 other setting to RabbitMQ in its own format. The [Nix examples](checks/examples.nix)
 below also run in the module's checks.
 
-### A broker
+### A cluster
 
-The `rabbitmq` role runs one broker for the `orders` application. Its data
-lives on the `p1/rabbitmq` dataset. IDR [generates](../secrets/README.md#generate-a-sops-value)
-the Erlang cookie in its own SOPS file. Only the client's file, containing
-its PSK and password, goes to the application machines.
+Enable the same `rabbitmq` role on three VMs so one can stop while the
+others serve the `orders` application. Give each VM its own network address
+and disk with a `p1/rabbitmq` dataset. IDR [generates](../secrets/README.md#generate-a-sops-value)
+the shared Erlang cookie and the members' PSK in separate SOPS files.
+Only the client's file, containing its PSK and password, goes to the
+application machines.
 
 ```nix
 # nix/role/rabbitmq/nixos-module.nix
 top: {config, lib, pkgs, ...}: let
   inherit (lib.importJSON ./meta.json) id;
+  meshId = id;
   roleName = "rabbitmq-${id}";
   cfg = config.idr.roles.${roleName};
   ordersId = "bbbbbbbbbbbb"; # Mesh ID of the orders role.
   secret = key: {
-    sopsFile = if key == "cookie" then ./cookie.enc.json else ./orders.enc.json;
+    sopsFile =
+      if key == "cookie" then ./cookie.enc.json
+      else if key == "members-psk" then ./members.enc.json
+      else ./orders.enc.json;
     inherit key;
   } // (if lib.hasSuffix "-psk" key then {generate.wireguard.psk = true;}
         else {generate.random = {}; rotate = if key == "cookie" then {} else null;});
@@ -44,6 +49,7 @@ in {
       };
 
   {{#include checks/examples.nix:broker}}
+  {{#include checks/examples.nix:cluster}}
     };
   };
 }
@@ -114,26 +120,47 @@ accept connections. When a member stops or fails, the application reconnects
 and reaches another one. Use quorum queues and publisher confirms for
 messages that must outlive a member.
 
-### A cluster
+### A single broker
 
-Enable clustering in the broker role and give the members a PSK of their
-own. Run the same machine configuration on each VM.
-Each needs its own persistent disk and a distinct network address.
-Start with three members so that one can stop while the others serve.
+For a single broker on the mesh, omit `cluster.enable` and the members'
+PSK. Outside the mesh, put the broker and trusted applications in the
+same private [network namespace](../network/README.md#place-a-service).
+Omit the mesh ID or keep it with `idr.mesh.enable = false`. Omit
+`meshId` and `psk` on the client. Its imported module supplies
+`localhost` and its password.
 
 ```nix
-# In the broker role, alongside the broker's existing settings
-system.services.rabbitmq = let
-  meshId = id;
-  secret = key: {sopsFile = ./members.enc.json; inherit key; generate.wireguard.psk = true;};
-in {
-{{#include checks/examples.nix:cluster}}
+# In the role on a machine with /persist
+config = lib.mkIf cfg.enable {
+  idr.network.namespaces.local-queue = {};
+  system.services.rabbitmq = {
+    imports = [top.inputs.idr.modules.service.rabbitmq];
+    idr.network.join = "local-queue";
+    idr.dataDirs.default = {path = "/persist/rabbitmq"; requiredMount = "/persist";};
+    idr.rabbitmq = {
+      cookie = {sopsFile = ./cookie.enc.json; key = "cookie"; generate.random = {};};
+      clients.orders = {
+        password = {sopsFile = ./orders.enc.json; key = "orders-password"; generate.random = {}; rotate = null;};
+        permissions.orders.read = "^orders\\.";
+      };
+    };
+  };
+  system.services.orders = {
+    imports = [config.system.services.rabbitmq.idr.rabbitmq.clients.orders.module];
+    idr.network.join = "local-queue";
+    # The application process and AMQP credentials as above.
+  };
 };
 ```
 
+The local node is `rabbit@localhost`. Keep the same network mode with its
+data directory. RabbitMQ stores messages under the node name.
+
+### Cluster membership
+
 The mesh records the first broker's instance name in etcd as the
 [shared value](../mesh/README.md#shared-values) `rabbitmq-bootstrap`, even
-for a single broker. Keep that record for the life of the cluster.
+for a single broker on the mesh. Keep that record for the life of the cluster.
 Start the VMs together or separately. If an existing broker has no such
 record, deploy it first with clustering enabled and wait until it accepts
 connections before starting the other VMs.

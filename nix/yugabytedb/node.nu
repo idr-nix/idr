@@ -259,11 +259,13 @@ def has-data [daemon: record, kind: string] {
   data-directory $daemon | path join yb-data $kind instance | path exists
 }
 
-# Runs as root beside the tablet server's unit, which starts it. No daemon
-# uses a proposal until the mesh publishes the winning list.
-def "main discover" [node_file: path, output: path, master_file: path, tserver_file: path, runtime: path, digest: string, unit: string] {
-  let node = open $node_file
-  let master = open $master_file
+# No daemon uses a proposal until the mesh publishes the winning list.
+def resolve-node [node: record, master: record, tserver: record] {
+  if $node.meshId? == null {
+    return ($node | merge {
+      host: "[::1]", address: "::1", selected: true, others: [], masterAddresses: ["[::1]:7100"]
+    })
+  }
   let registered = $"/run/idr-mesh-agent/registered/($node.unit)"
   while not ($registered | path exists) { sleep 1sec }
   let id = (versioned $registered).state
@@ -271,7 +273,7 @@ def "main discover" [node_file: path, output: path, master_file: path, tserver_f
   let name = (versioned ($node.directory | path join host instance.json)).state
   let values = $node.directory | path join values
   let saved = saved-masters $node
-  let has_data = (has-data $master master) or (has-data (open $tserver_file) tserver)
+  let has_data = (has-data $master master) or (has-data $tserver tserver)
   mut record = recorded $values $node.meshId
   if $saved == null and $has_data and $record.value.masters? == null {
     print --stderr "Waiting for the mesh's yb-masters: this node has data, but no saved masters of its cluster."
@@ -288,7 +290,7 @@ def "main discover" [node_file: path, output: path, master_file: path, tserver_f
     error make {msg: "The stored yb-masters membership does not match the configured master count."}
   }
   let hostname = {|member| $"($member).($node.meshId).mesh" }
-  let resolved = $node | merge {
+  $node | merge {
     name: $name
     host: (do $hostname $name)
     address: $address
@@ -297,6 +299,12 @@ def "main discover" [node_file: path, output: path, master_file: path, tserver_f
     others: ($masters | where {|member| $member != $name })
     masterAddresses: ($masters | each {|member| $"(do $hostname $member):7100" })
   }
+}
+
+# Runs as root beside the tablet server's unit, which starts it.
+def "main discover" [node_file: path, output: path, master_file: path, tserver_file: path, runtime: path, digest: string, unit: string] {
+  let master = open $master_file
+  let resolved = resolve-node (open $node_file) $master (open $tserver_file)
   let restart = master-changed $resolved $master $runtime $digest
   # The tablet server starts once the output exists. The previous master
   # must not make the node look ready by then.
@@ -403,7 +411,7 @@ def prepare [node_file: path, kind: string, daemon_file: path, runtime: path, di
   let node = open $node_file
   # A restarted node can still resolve its name to the previous address
   # until the mesh DNS view reloads.
-  loop {
+  while $node.meshId? != null {
     let lookup = ^getent ahostsv6 $node.host | complete
     if $lookup.exit_code == 0 and ($lookup.stdout | split row " " | first) in (mesh-addresses) { break }
     sleep 1sec
@@ -431,7 +439,7 @@ def "main serve" [node_file: path, daemon_file: path, runtime: path, rules: path
     sleep 1sec
   }
   let node = open $node_file
-  if (saved-masters $node) == null {
+  if $node.meshId? != null and (saved-masters $node) == null {
     let file = $node.state | path join masters.json
     {version: 1, masters: $node.masters} | to json | save --force $"($file).new"
     # A power failure would leave an empty file, and the node could not start.
@@ -716,10 +724,10 @@ def "main reconcile" [node_file: path, plan_file: path] {
     | reduce --fold {} {|password, all| $all | insert $password.variable (flag-value {file: $password.file}) }
   # A member can be running before discovery has assigned the masters.
   # An ordinary change of a serving cluster still waits for reconciliation.
-  let serving = try { (open $plan.report).ready } catch { false }
+  let serving = $plan.report == null or (try { (open $plan.report).ready } catch { false })
   if not $serving { ^systemd-notify --ready }
   let node = await-node $node_file
-  let applied = if (first-start | path exists) and not (peers-serve $node) {
+  let applied = if $node.meshId? != null and (first-start | path exists) and not (peers-serve $node) {
     while (first-start | path exists) and not (leads $node) { sleep 1sec }
     not (first-start | path exists)
   } else { false }
@@ -762,7 +770,9 @@ def "main backup-triggered" [unit: string] {
 # YSQL answers. The mesh decides on the lease only after that, once the
 # node's readiness checks pass.
 def "main backup-due" [node_file: path] {
-  await-ysql (await-node $node_file)
+  let node = await-node $node_file
+  await-ysql $node
+  if $node.meshId? == null { return }
   mut held = holds-backup-lease
   for _ in 1..30 {
     if $held != null { break }

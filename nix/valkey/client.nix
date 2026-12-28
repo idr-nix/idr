@@ -1,5 +1,4 @@
-# An application's service as a client of a Valkey service: its mesh peer,
-# with the first password as a secret of its own, and where to connect.
+# A local or mesh client's endpoint and first password.
 {
   top,
   name,
@@ -10,36 +9,47 @@
   lib,
   ...
 }: let
+  local = client.meshId == null;
+  endpoint =
+    if local
+    then "local-${valkey.unit}"
+    else valkey.id;
   first = lib.head client.passwords;
-  carried = client.passwords != [] && first ? source;
+  carried = !local && client.passwords != [] && first ? source;
   password =
     if carried
     then config.idr.secrets."valkey-${name}"
+    else if local && client.passwords != []
+    then first
     else null;
 in {
   _class = "service";
-  key = "${toString ./client.nix}#${valkey.id}#${name}";
-  imports = [
-    (lib.modules.importApply ./client-options.nix top)
-    valkey.peerModule
-  ];
+  key = "${toString ./client.nix}#${endpoint}#${name}";
+  imports = [(lib.modules.importApply ./client-options.nix top)] ++ lib.optional (!local) valkey.peerModule;
 
   config = {
     assertions = [
       {
-        assertion = config.idr.mesh.id == client.meshId;
-        message = "idr.valkey.clients.${name}.module of Valkey service ${valkey.id} is for the service ${client.meshId}, not ${config.idr.mesh.id}.";
+        assertion = local || (config.idr.mesh.enable && config.idr.mesh.id == client.meshId);
+        message = "idr.valkey.clients.${name}.module of Valkey service ${endpoint} is for the service ${toString client.meshId} on the mesh.";
       }
       {
-        assertion = client.passwords == [] || carried;
-        message = "idr.valkey.clients.${name}.module of Valkey service ${valkey.id} needs a first password that carries its source, as the secrets of idr.secrets do: the application's machine provides it too.";
+        assertion = local || client.passwords == [] || carried;
+        message = "idr.valkey.clients.${name}.module of Valkey service ${endpoint} needs a first password that carries its source, as the secrets of idr.secrets do: the application's machine provides it too.";
+      }
+      {
+        assertion = !local || config.idr.network.namespace == valkey.namespace;
+        message = "The local Valkey client ${name} must share the server's network namespace. Set idr.network.join.";
       }
     ];
 
     idr.secrets = lib.mkIf carried {"valkey-${name}" = top.idr-lib.secretSourceOf first;};
 
     idr.valkey-client.${name} = {
-      host = "${valkey.id}.mesh";
+      host =
+        if local
+        then "localhost"
+        else "${valkey.id}.mesh";
       inherit (valkey) port tlsPort cluster;
       sentinel =
         if valkey.sentinelPort != null
@@ -52,7 +62,8 @@ in {
       inherit password;
     };
 
-    idr.secrets-restarts = lib.optional carried password.restartTarget;
-    systemd.service.serviceConfig.SupplementaryGroups = lib.optional carried password.group;
+    idr.secrets-used = lib.optional (local && password != null) password;
+    idr.secrets-restarts = lib.optional (password != null) password.restartTarget;
+    systemd.service.serviceConfig.SupplementaryGroups = lib.optional (password != null) password.group;
   };
 }

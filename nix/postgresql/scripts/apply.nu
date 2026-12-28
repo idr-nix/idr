@@ -10,11 +10,13 @@ def main [file: path] {
   mut objects_failing = false
   loop {
     let member = open $file
-    let status = try { http get --max-time 5sec $"($member.api)/patroni" } catch { null }
+    let status = if $member.api == null { {role: "primary"} } else {
+      try { http get --max-time 5sec $"($member.api)/patroni" } catch { null }
+    }
     if $status != null {
       if $status.role? == "primary" {
         let desired = {config: $member.dynamic, timeline: $status.timeline?}
-        if $dynamic != $desired {
+        if $member.api != null and $dynamic != $desired {
           $dynamic_failing = try {
             put-dynamic $member.api $member.dynamic
             false

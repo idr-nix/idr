@@ -109,7 +109,8 @@ control d = do
         when (Map.notMember line recent) (logLine line)
       shared = settings.directory </> "values" </> T.unpack d.meshId
       declaration = shared </> "rustfs-access.json"
-      entitled = do
+      entitled = maybe (pure True) authorized settings.lease
+      authorized lease = do
         checked <-
           readIORef follows >>= \case
             Just result -> pure result
@@ -123,9 +124,9 @@ control d = do
           Just expected -> do
             currentValue <- readOptionalFile declaration
             live <- fresh settings.directory
-            if live && currentValue == Just expected then leaseHeld settings.lease else pure False
+            if live && currentValue == Just expected then leaseHeld lease else pure False
       context = Context {declaration = d, api, directory = settings.directory, gaveUp, say}
-      access = Access.Settings {api, say, authority = own, file = settings.access, keys = credentials </> settings.keys, directory = settings.directory, owner = d.meshId, rootKey = secret}
+      access = Access.Settings {api, say, authority = own, file = settings.access, keys = credentials </> settings.keys, directory = settings.directory, owner = d.meshId <$ settings.lease, rootKey = secret}
       file = shared </> valueFile
       pools = case d.cluster of
         Nothing -> pure Nothing
@@ -170,7 +171,7 @@ control d = do
   forever $ do
     began <- getTime Monotonic
     writeIORef follows Nothing
-    held <- leaseHeld settings.lease
+    held <- maybe (pure True) leaseHeld settings.lease
     outcome <- trySync $ do
       found <- pools
       before <- readIORef sent

@@ -119,6 +119,39 @@ before another rotation. For manual keys, deploy both with the current
 key first, then reverse their order and deploy again before removing
 the old key.
 
+### Standalone
+
+Without a mesh ID, run one server and its trusted applications in a
+private [network namespace](../network/README.md). Omit the replica set
+and member keys. The client module supplies a loopback URL and the same
+login options as above.
+
+```nix
+# In a role on one machine
+idr.network.namespaces.archive = {};
+system.services.history = {
+  imports = [top.inputs.idr.modules.service.mongodb];
+  idr.network.join = "archive";
+  idr.dataDirs.default = {path = "/p1/history"; requiredMount = true;};
+  idr.mongodb = {
+    adminPassword = {sopsFile = ./members.enc.json; key = "admin";};
+    clients.messages = {
+      password = {sopsFile = ./messages.enc.json; key = "password";};
+      database = "history";
+      roles = [{role = "readWrite"; db = "history";}];
+    };
+  };
+};
+system.services.messages = {
+  imports = [config.system.services.history.idr.mongodb.clients.messages.module];
+  idr.network.join = "archive";
+  # Application settings as above
+};
+```
+
+To retain a configured ID outside the mesh, set `idr.mesh.enable = false;`.
+Replica sets, routers, PBM and team ingress use the mesh.
+
 ### Operations
 
 A member's unit is active once MongoDB answers locally, also before the

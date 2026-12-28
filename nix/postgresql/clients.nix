@@ -65,7 +65,7 @@ in {
     '';
   };
 
-  config = {
+  config = lib.mkIf config.idr.mesh.enable {
     assertions = [
       {
         assertion = lib.all (client: client.meshId != id) (lib.attrValues cfg.clients);

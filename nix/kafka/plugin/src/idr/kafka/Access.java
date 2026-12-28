@@ -55,12 +55,9 @@ import org.apache.kafka.storage.internals.log.LogConfig;
 
 /**
  * Applies the brokers' declared topics and ACL bindings, from a unit of each
- * broker's workload. It acts only while its broker's instance holds the mesh
- * lease, and only while the service follows this instance's declaration, which
- * the mesh's check tells. It checks both before each write.
- * It connects to its own broker, as the brokers' own principal,
- * a super user. Topics that are not declared stay as they are; the ACL
- * bindings are those declared and no others.
+ * broker's workload. On the mesh it checks both the lease and the
+ * declaration before each write and connects as the brokers' own principal.
+ * A local broker has no other writers and manages only topics.
  *
  * <p>run PARAMETERS keeps applying and writes its metrics; verify DECLARATION
  * checks a declaration with Kafka's own rules while the machine is built.
@@ -106,7 +103,7 @@ public final class Access {
     declaration = read(Path.of(parameters.get("declaration").asText()));
     check = new ArrayList<>();
     parameters.get("check").forEach(argument -> check.add(argument.asText()));
-    lease = Path.of(parameters.get("lease").asText());
+    lease = parameters.get("lease").isNull() ? null : Path.of(parameters.get("lease").asText());
     metrics = Path.of(parameters.get("metrics").asText());
     registry = parameters.path("registry").isTextual() ? Path.of(parameters.get("registry").asText()) : null;
     clusterId = parameters.path("clusterId").asText();
@@ -181,6 +178,7 @@ public final class Access {
   }
 
   private boolean holds() {
+    if (lease == null) return true;
     try {
       JsonNode written = JSON.readTree(lease.toFile());
       return written.path("version").asInt() == VERSION
@@ -193,6 +191,7 @@ public final class Access {
 
   // Null while the service follows this instance's declaration, else why not.
   private String followed() {
+    if (lease == null) return null;
     try {
       Process process = new ProcessBuilder(check).redirectError(ProcessBuilder.Redirect.INHERIT).start();
       String output;
@@ -221,7 +220,7 @@ public final class Access {
   private Admin admin() throws IOException {
     if (admin == null) {
       Properties properties = new Properties();
-      properties.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, "[" + meshAddress() + "]:" + port);
+      properties.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, "[" + (lease == null ? "::1" : meshAddress()) + "]:" + port);
       properties.put(AdminClientConfig.CLIENT_ID_CONFIG, "idr-kafka-access");
       properties.put(AdminClientConfig.REQUEST_TIMEOUT_MS_CONFIG, "10000");
       properties.put(AdminClientConfig.DEFAULT_API_TIMEOUT_MS_CONFIG, "20000");

@@ -50,7 +50,22 @@ top: {
     then "default"
     else "drive${number}";
 
-  clustered = cfg.cluster.members != null;
+  clustered = mesh.enable && cfg.cluster.members != null;
+  local = !mesh.enable;
+  storage = config.idr.dataDirs.default.path or null;
+  localState =
+    if storage != null
+    then storage
+    else "/var/lib/${instance}-control";
+  label =
+    if local
+    then "local-${instance}"
+    else mesh.id;
+  peers = lib.filterAttrs (_: client: client.meshId != null && client.psk != null) cfg.clients;
+  gateways =
+    if local
+    then {}
+    else cfg.gateways;
   pools = "rustfs-pools";
   # The declared state of the cluster, which the members apply one at a
   # time, by the lease of the same declaration.
@@ -103,7 +118,7 @@ top: {
     version = 1;
     inherit unit drivesDirectory runtime;
     server = lib.getExe cfg.package;
-    meshId = mesh.id;
+    meshId = label;
     inherit (cfg) port drives;
     hostDrives = map stateOf numbers;
     stateDirectories = map (number: "/var/lib/${instance}-${number}") numbers;
@@ -117,9 +132,15 @@ top: {
       }
       else null;
     control = {
-      directory = mesh.sharedDirectory;
-      lease = "/run/idr-mesh/leases/${lease}.json";
-      check = lib.init accessCheck ++ [loadedAccess];
+      directory =
+        if local
+        then localState
+        else mesh.sharedDirectory;
+      lease =
+        if local
+        then null
+        else "/run/idr-mesh/leases/${lease}.json";
+      check = lib.optionals mesh.enable (lib.init accessCheck ++ [loadedAccess]);
       metrics = controlMetrics;
       inherit (cfg) accessKey;
       inherit region;
@@ -260,15 +281,16 @@ top: {
     };
   };
   collecting = config.idr.telemetry.collecting or false;
-  own = "rustfs_cluster=${builtins.toJSON mesh.id}";
+  own = "rustfs_cluster=${builtins.toJSON label}";
+  members = "rustfs_cluster" + lib.optionalString local ", machine";
   alerts = {
     IdrRustfsWriteQuorumLost = {
-      expr = "min by (rustfs_cluster) (idr_rustfs_write_quorum{${own}}) == 0";
+      expr = "min by (${members}) (idr_rustfs_write_quorum{${own}}) == 0";
       for = "2m";
       annotations.summary = "A member of RustFS {{ $labels.rustfs_cluster }} cannot write to every set of drives: too many members or drives of a set are gone.";
     };
     IdrRustfsDrivesUnavailable = {
-      expr = "max by (rustfs_cluster) (idr_rustfs_unavailable_drives{${own}}) > 0";
+      expr = "max by (${members}) (idr_rustfs_unavailable_drives{${own}}) > 0";
       for = "15m";
       annotations.summary = "Members of RustFS {{ $labels.rustfs_cluster }} have not reached {{ $value }} of its drives for 15 minutes: a member is down, or a drive failed.";
     };
@@ -279,7 +301,7 @@ top: {
     };
     # New objects go to the pools with room.
     IdrRustfsPoolsFilling = {
-      expr = "min by (rustfs_cluster) (max by (rustfs_cluster, pool) (idr_rustfs_pool_used_ratio{${own}})) > 0.85";
+      expr = "min by (${members}) (max by (${members}, pool) (idr_rustfs_pool_used_ratio{${own}})) > 0.85";
       for = "30m";
       annotations.summary = "Every pool of RustFS {{ $labels.rustfs_cluster }} is more than 85% full: start the members of another pool.";
     };
@@ -304,12 +326,12 @@ top: {
       annotations.summary = "A place of RustFS {{ $labels.rustfs_cluster }} whose member was retired has been empty for 30 minutes: its drives are missing from their sets until a new member takes it.";
     };
     IdrRustfsAccessNotApplied = {
-      expr = "time() - max by (rustfs_cluster) (idr_rustfs_access_applied_time_seconds{${own}}) > 900";
+      expr = "time() - max by (${members}) (idr_rustfs_access_applied_time_seconds{${own}}) > 900";
       for = "5m";
       annotations.summary = "No member of RustFS {{ $labels.rustfs_cluster }} has found or made the declared buckets, policies and users in place for 15 minutes: steps fail, or the member that holds the lease has another declaration than the newest.";
     };
     IdrRustfsAccessRefused = {
-      expr = "max by (rustfs_cluster) (idr_rustfs_access_refused{${own}}) > 0";
+      expr = "max by (${members}) (idr_rustfs_access_refused{${own}}) > 0";
       for = "15m";
       annotations.summary = "RustFS {{ $labels.rustfs_cluster }} refuses declared buckets, policies or users; the journal of the control unit that holds the lease names them.";
     };
@@ -351,7 +373,7 @@ in {
       (lib.mapAttrsToList (_: user: user.secretKey) cfg.users
         ++ lib.concatMap (client: lib.attrValues client.keys) (lib.attrValues (removeAttrs cfg.clients (lib.attrNames rotations)))))
     top.self.modules.service.preset
-    top.self.modules.service.mesh
+    (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
     top.self.modules.service.envoy-gateways
     # Only the clients' services set them; declared here too, so that the
@@ -518,12 +540,14 @@ in {
       in {
         options = {
           meshId = mkOption {
-            type = types.strMatching "[0-9a-f]{12}";
-            description = "The mesh ID of the service that uses RustFS as this client.";
+            type = types.nullOr (types.strMatching "[0-9a-f]{12}");
+            default = null;
+            description = "The client's mesh ID. Omit it and psk for a client in the same private network namespace.";
           };
           psk = mkOption {
-            type = top.idr-lib.types.secret;
-            description = "WireGuard preshared key between the members and the client's service.";
+            type = types.nullOr top.idr-lib.types.secret;
+            default = null;
+            description = "WireGuard preshared key for a mesh client.";
           };
           keys = mkOption {
             type = types.attrsOf top.idr-lib.types.secret;
@@ -551,11 +575,10 @@ in {
             type = types.deferredModule;
             readOnly = true;
             description = ''
-              Module for the client's service to import, with the mesh
-              service module: it peers the service with the members, declares
-              the active key's secret key as its secret and sets
-              `idr.rustfs-client.<name>`. The PSK and the keys must then be
-              secret sources, which the service's machine reads.
+              Module for the client's service to import. Provides the
+              active key and `idr.rustfs-client.<name>`. For a mesh client
+              it also peers the service with the members. Its PSK and keys
+              must then have sources the service's machine can read.
             '';
           };
         };
@@ -568,6 +591,8 @@ in {
             secretKey = clientKeys.${name}.${activeKey name client} or (throw "RustFS client ${name} has no key ${activeKey name client}.");
           };
           server = {
+            inherit unit;
+            inherit (config.idr.network) namespace;
             inherit (mesh) id;
             peer = mesh.peers.${client.meshId}.module;
             inherit (cfg) port;
@@ -639,6 +664,18 @@ in {
 
   config = {
     assertions = [
+      {
+        assertion = !local || !lib.elem config.idr.network.namespace ["root" "physical"];
+        message = "RustFS ${unit} binds all interfaces. Set idr.network.join to a private namespace or enable the mesh.";
+      }
+      {
+        assertion = !local || (cfg.cluster.members == null && cfg.gateways == {} && peers == {});
+        message = "RustFS ${unit} needs the mesh for cluster pools, ingress gateways and clients with a mesh ID.";
+      }
+      {
+        assertion = lib.all (client: (client.meshId == null) == (client.psk == null)) (lib.attrValues cfg.clients);
+        message = "Set meshId and psk together for each RustFS mesh client of ${unit}.";
+      }
       {
         assertion = lib.versionAtLeast (lib.getVersion cfg.package) "1.1";
         message = "idr.rustfs of service ${unit} requires RustFS 1.1 or later.";
@@ -723,7 +760,7 @@ in {
         message = "idr.rustfs of service ${unit}: users or clients name policies that are neither declared nor RustFS's own: ${lib.concatStringsSep ", " unknownPolicies}.";
       }
       {
-        assertion = lib.all (id: id != mesh.id) (lib.mapAttrsToList (_: client: client.meshId) cfg.clients);
+        assertion = local || lib.all (client: client.meshId != mesh.id) (lib.attrValues peers);
         message = "idr.rustfs.clients of service ${unit} are other services than this one.";
       }
       {
@@ -756,12 +793,12 @@ in {
         RUSTFS_OBS_LOGS_EXPORT_ENABLED = false;
         RUSTFS_OBS_LOG_STDOUT_ENABLED = true;
       }
-      // lib.optionalAttrs (cfg.gateways != {}) {
+      // lib.optionalAttrs (gateways != {}) {
         RUSTFS_TRUSTED_PROXY_EXTRA_NETWORKS = lib.concatMapStringsSep "," (name:
           top.idr-lib.meshRange {
             inherit (mesh) ipv6Prefix;
             inherit (config.idr.envoy.gateways.${name}) id;
-          }) (lib.attrNames cfg.gateways);
+          }) (lib.attrNames gateways);
       }
       // lib.optionalAttrs clustered {
         # A member of a pool that joins waits for the cluster to take it up.
@@ -776,14 +813,15 @@ in {
     # The members take a new root key by turns. The unit that changes the
     # cluster asks all of them meanwhile, so it also has the key before.
     idr.secrets.previous-secret-key.previousOf = cfg.secretKey;
-    idr.secrets-used = secrets ++ userSecrets ++ lib.mapAttrsToList (_: client: client.psk) cfg.clients;
+    idr.secrets-used = secrets ++ userSecrets ++ lib.mapAttrsToList (_: client: client.psk) peers;
     idr.secrets-restarts = lib.unique (map (secret: secret.restartTarget) secrets);
     # A changed key of a user reaches RustFS through the API.
     idr.secrets-restarts-units.control =
       [userKeys.restartTarget cfg.secretKey.restartTarget previousKey.restartTarget]
       ++ lib.mapAttrsToList (_: login: login.previous.restartTarget) rotations;
 
-    idr.mesh = {
+    idr.network.units = lib.optional local "control";
+    idr.mesh = lib.mkIf mesh.enable {
       instanceName = lib.mkIf clustered (mkDefault {generate = true;});
       aliases = lib.mkIf clustered pools;
       shared = [applied];
@@ -803,14 +841,14 @@ in {
             inbound.s3 = tcp cfg.port;
           };
         })
-        cfg.clients
+        peers
         ++ lib.mapAttrsToList (name: gateway: {
           ${config.idr.envoy.gateways.${name}.id}.inbound = {
             s3 = lib.mkIf (gateway.s3 != []) (tcp cfg.port);
             console = lib.mkIf (gateway.console != []) (tcp cfg.console.port);
           };
         })
-        cfg.gateways
+        gateways
       );
       healthChecks.ready.http = {
         inherit (cfg) port;
@@ -828,7 +866,7 @@ in {
     };
 
     idr.telemetry = {
-      labels.rustfs_cluster = mesh.id;
+      labels.rustfs_cluster = label;
       metrics.control = {
         format = "prometheus";
         file = controlMetrics;
@@ -930,7 +968,7 @@ in {
           };
         };
       })
-      cfg.gateways;
+      gateways;
 
     configData."rustfs.json".text = builtins.toJSON declaration;
     # For idr-rustfs-cli.
@@ -938,7 +976,7 @@ in {
       version = 1;
       program = idr-rustfs;
       rc = lib.getExe pkgs.rustfs-cli;
-      meshDirectory = mesh.sharedDirectory;
+      meshDirectory = declaration.control.directory;
       inherit (cfg) accessKey port;
       secretKey = toString cfg.secretKey.path;
     };
@@ -982,23 +1020,28 @@ in {
       };
     };
 
-    # Root in the workload: it alone proposes values to the mesh, as the
-    # stage of a pool that joins.
+    # Root proposes values to the mesh, or writes the access record in
+    # the root-owned directory beside the first drive.
     idr.preset.units.control.enable = false;
     systemd.services.control = {
       description = "Changes to the RustFS cluster of ${unit}";
-      # It also reports a member that starts or waits, so it is ordered
-      # after what it reads, not after the member.
+      # On the mesh the controller also reports a member that is still starting.
       wants = ["idr-secrets-for-${unit}.target"];
-      after = ["idr-secrets-for-${unit}.target"];
+      wantedBy = lib.optional local "${unit}.service";
+      partOf = lib.optional local "${unit}.service";
+      after = ["idr-secrets-for-${unit}.target"] ++ lib.optional local "${unit}.service";
       restartTriggers = [config.configData."rustfs.json".text];
       serviceConfig = hardening.service {
-        DynamicUser = false;
+        DynamicUser = local && storage == null;
+        StateDirectory = lib.mkIf (local && storage == null) "${instance}-control";
         # Proposals are renamed from drafts into the workload's directory on
         # the same mount.
-        ReadWritePaths = ["/var/lib/idr-mesh"];
+        ReadWritePaths =
+          if local
+          then lib.optional (storage != null) storage
+          else ["/var/lib/idr-mesh"];
         # The machine may already advertise the next deployment's secrets.
-        ExecStartPre = lib.escapeShellArgs [(lib.head accessCheck) "seal" loadedAccess accessDeclaration "%d/access-keys"];
+        ExecStartPre = lib.mkIf mesh.enable (lib.escapeShellArgs [(lib.head accessCheck) "seal" loadedAccess accessDeclaration "%d/access-keys"]);
         ExecStart = "${idr-rustfs} control ${declarationPath}";
         RuntimeDirectory = "${instance}-control";
         LoadCredential =

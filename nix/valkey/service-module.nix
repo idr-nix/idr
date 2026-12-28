@@ -1,4 +1,4 @@
-# Valkey as a mesh workload: valkey-server in the main unit and, with
+# Valkey runs valkey-server in the main unit and, with
 # Sentinel, a Sentinel beside it as a further unit of the workload, on every
 # machine that runs the service, each with a Prometheus exporter; or, with a
 # cluster, the service's instances as the nodes of a Valkey Cluster.
@@ -26,11 +26,12 @@ top: {
   };
 
   unit = config.systemd.unitName;
-  id = config.idr.mesh.id;
-  sentinel = cfg.sentinel.enable;
+  mesh = config.idr.mesh;
+  inherit (mesh) id;
+  sentinel = mesh.enable && cfg.sentinel.enable;
   # A member that runs the Sentinel alone, as its main process.
   arbiter = sentinel && cfg.sentinel.arbiter;
-  cluster = cfg.cluster.enable;
+  cluster = mesh.enable && cfg.cluster.enable;
   automatic = cluster && cfg.cluster.replicasPerShard != null;
   rebalance = automatic && cfg.cluster.rebalance;
   placement = "valkey-shards";
@@ -81,6 +82,7 @@ top: {
   # with a password that is new at each start of that unit.
   exporterUnit = description: bound: target: listen: runtimeDirectory: {
     inherit description;
+    wantedBy = lib.optional (!mesh.enable) "${bound}.service";
     partOf = ["${bound}.service"];
     after = ["${bound}.service"];
     serviceConfig =
@@ -234,7 +236,7 @@ top: {
       users;
     # The members' user idr, and where they find each other.
     members = keys null;
-    peers = "/run/idr-mesh/peers/${id}.json";
+    peers = lib.optionalString mesh.enable "/run/idr-mesh/peers/${id}.json";
     sentinel =
       if sentinel
       then {
@@ -319,7 +321,7 @@ in {
       (lib.filter (s: !top.idr-lib.rotatingPassword s)
         (lib.concatMap (c: lib.take 1 c.passwords) (lib.attrValues users) ++ lib.optionals replicated (lib.take 1 cfg.memberPasswords))))
     top.self.modules.service.preset
-    top.self.modules.service.mesh
+    (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
     top.self.modules.service.envoy-gateways
     # For the option reference: an application's service gets these options
@@ -388,12 +390,14 @@ in {
       type = types.attrsOf (types.submodule ({name, ...}: {
         options = {
           meshId = mkOption {
-            type = types.strMatching "[0-9a-f]{12}";
+            type = types.nullOr (types.strMatching "[0-9a-f]{12}");
+            default = null;
             example = "a1a1a1a1a1a1";
-            description = "Mesh ID of the application's service. It becomes this service's peer, which reaches `port`, `tls-port` and, with Sentinel, the Sentinels.";
+            description = "Mesh ID of the application's service. It becomes this service's peer, which reaches `port`, `tls-port` and, with Sentinel, the Sentinels. Omit it and `psk` for a local application in the same network namespace.";
           };
           psk = mkOption {
-            type = secret;
+            type = types.nullOr secret;
+            default = null;
             description = "WireGuard preshared key between the application's service and this one, as a secret source: the application's machines read it too.";
           };
           passwords = mkOption {
@@ -422,10 +426,9 @@ in {
             type = types.deferredModule;
             readOnly = true;
             description = ''
-              Module for the application's service to import, with the mesh
-              service module, from any machine that runs this service: it
-              declares this service as the application's mesh peer with the
-              same PSK, provides the first password as the application's
+              Module for the application's service to import. With `meshId`
+              it declares this service as the application's mesh peer with
+              the same PSK. It provides the first password as the application's
               secret, which the main unit reads and restarts for, and sets
               `idr.valkey-client.${name}`.
             '';
@@ -435,8 +438,9 @@ in {
           inherit top name;
           client = cfg.clients.${name};
           valkey = {
-            inherit id;
-            peerModule = config.idr.mesh.peers.${cfg.clients.${name}.meshId}.module;
+            inherit id unit;
+            inherit (config.idr.network) namespace;
+            peerModule = mesh.peers.${cfg.clients.${name}.meshId}.module or (throw "Enable the mesh on ${unit} and set idr.valkey.clients.${name}.psk for this mesh client.");
             port =
               if port == 0
               then null
@@ -455,7 +459,7 @@ in {
       }));
       default = {};
       description = ''
-        Applications on the mesh that use the service, each as an ACL user
+        Applications that use the service, each as an ACL user
         named by its attribute. A client named `default` configures Valkey's
         default user, which otherwise cannot log in. `idr`, `idr-local` and
         `idr-metrics` are the module's own users.
@@ -480,7 +484,7 @@ in {
       default = {};
       example = lib.literalExpression ''{"urn:idr:group:analysts".rules = ["on" "~orders:*" "+@read"];}'';
       description = ''
-        Users that are not applications on the mesh: people who log in on
+        Users without a client module: people who log in on
         `tls-port` by a client certificate whose URI name is the user's
         name, as `tls-auth-clients-user URI` takes it, or programs with
         passwords.
@@ -673,6 +677,18 @@ in {
 
   config = {
     assertions = [
+      {
+        assertion = mesh.enable || !lib.elem config.idr.network.namespace ["root" "physical"];
+        message = "Valkey service ${unit} needs a private network namespace. Set idr.mesh.id or use idr.network.join outside the mesh.";
+      }
+      {
+        assertion = mesh.enable || (!cfg.sentinel.enable && !cfg.cluster.enable && cfg.gateways == {});
+        message = "Valkey service ${unit} needs the mesh for Sentinel, Cluster and Envoy gateways.";
+      }
+      {
+        assertion = lib.all (client: (client.meshId == null) == (client.psk == null) && (client.meshId == null || mesh.enable)) (lib.attrValues cfg.clients);
+        message = "Set meshId and psk together for mesh clients of Valkey service ${unit}. Outside the mesh, omit both.";
+      }
       {
         assertion = invalidNames == [];
         message = "idr.valkey of service ${unit}: directives are named in lower case, by a word or a module's `<module>.<word>`, in sentinel.settings also as `sentinel <word>`, not ${lib.concatStringsSep ", " invalidNames}.";
@@ -924,7 +940,8 @@ in {
     idr.preset.units = lib.mkIf automatic {placement.enable = false;};
     idr.network.restartOnAddressChange = lib.mkDefault replicated;
     idr.network.restartUnitsOnAddressChange = lib.optional (sentinel && !arbiter) "sentinel";
-    idr.mesh = {
+    idr.network.units = lib.optional (!mesh.enable && exporter) "exporter";
+    idr.mesh = lib.mkIf mesh.enable {
       shared = lib.optional automatic placement;
       leases = lib.optional rebalance "valkey-rebalance";
       acknowledgements.${placement} = lib.mkIf rebalance {
@@ -944,7 +961,7 @@ in {
             inbound = inbound clientPorts;
           };
         })
-        cfg.clients
+        (lib.filterAttrs (_: client: client.meshId != null) cfg.clients)
         # Replication, and the Sentinels or the cluster bus, which has no
         # password; the role gives the PSK.
         ++ lib.optional replicated {${id}.inbound = inbound ([port] ++ lib.optional sentinel sentinelPort ++ lib.optional cluster busPort);}
@@ -969,7 +986,7 @@ in {
 
     # People's TLS passes the ingress by its server name, to the member that
     # answers `ROLE` as the primary.
-    idr.envoy.gateways =
+    idr.envoy.gateways = lib.mkIf mesh.enable (
       lib.mapAttrs (_: names: {
         ingress.envoy.resources = {
           listeners = [
@@ -1051,6 +1068,7 @@ in {
           ];
         };
       })
-      cfg.gateways;
+      cfg.gateways
+    );
   };
 }
