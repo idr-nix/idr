@@ -196,9 +196,15 @@ def "main startup" [url: string] {
   error make {msg: "etcd exited during startup."}
 }
 
-# systemd takes the result of a finished controller from its main process.
+# Static controllers exit after setup. Signed controllers continue watching
+# for declarations, so their process lifetime does not signal readiness.
 def "main rbac-startup" [url: string] {
-  while (main-running) and (has-leader $url) != false { sleep 500ms }
+  let installed = $env.RUNTIME_DIRECTORY | path join reconciled
+  while (main-running) {
+    if ($installed | path exists) and (open --raw $installed) == $env.INVOCATION_ID { return }
+    if (has-leader $url) == false { return }
+    sleep 500ms
+  }
 }
 
 def "main run" [parameters: path, etcd: path] {

@@ -239,7 +239,13 @@ def main [settings: path, observer?: path] {
   print "Reconciled etcd users and roles."
   if $observer != null {
     # The local agent may not yet have started. Never depend on its request.
-    ^systemd-notify --ready
+    if $env.IDR_ETCD_AWAIT_QUORUM? != null {
+      # On a clustered member ExecStartPost also watches for missing quorum.
+      # The runtime directory survives restarts, so identify this run.
+      $env.INVOCATION_ID | save --raw --force ($env.RUNTIME_DIRECTORY | path join reconciled)
+    } else {
+      ^systemd-notify --ready
+    }
     exec $observer $settings
   }
 }

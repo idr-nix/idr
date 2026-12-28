@@ -60,7 +60,33 @@ top: {lib, ...}: {
         };
         beta = {
           imports = [(follower "beta")];
-          specialisation.move.configuration.imports = [etcdController];
+          specialisation.move.configuration = {config, ...}: let
+            authority = top.idr-lib.meshAuthority (top.idr-lib.secretFrom "signer" {
+              sopsFile = ../../mesh/checks/fixtures/access.enc.json;
+              generate.ssh.type = "ed25519";
+            });
+            grant = {
+              cluster = "main";
+              ipv6Prefix = "fdb4:cb46:0ef1";
+              machine = "bbbbbbbbbbbb";
+              user = "mesh-beta";
+            };
+          in {
+            imports = [etcdController];
+            idr.etcd.clusters.main.rbac = lib.mkMerge [
+              {mesh.authority = authority;}
+              (top.idr-lib.meshRbac "main" {
+                beta.config.idr.mesh = {
+                  enable = true;
+                  etcd.main.access = {
+                    inherit (grant) user;
+                    password = config.idr.secrets.application-password;
+                    signed = {inherit grant authority;};
+                  };
+                };
+              })
+            ];
+          };
           services.openssh.enable = true;
           users.users.root.openssh.authorizedKeys.keys = [keys.snakeOilEd25519PublicKey];
         };
@@ -156,6 +182,8 @@ top: {lib, ...}: {
             alpha.succeed("test -z \"$(ip netns exec physical ss -6Hltn 'sport = :1022')\"")
             beta.succeed("ss -6Hltn 'sport = :1022' | grep -F LISTEN")
             beta.wait_for_unit("idr-etcd-rbac-main.service")
+            beta.succeed("systemctl restart idr-etcd-rbac-main.service", timeout=timedelta(seconds=60))
+            assert beta.succeed("systemctl show -P SubState idr-etcd-rbac-main.service").strip() == "running"
             alpha.fail("test -e /etc/idr-etcd/retire-main")
 
         with subtest("retire a fenced voter through the new coordinator and rejoin on empty storage"):
