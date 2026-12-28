@@ -16,11 +16,11 @@ top: {
   modified = ''node_textfile_mtime_seconds{source="idr-connectivity"}'';
   dhtRules = lib.optionalAttrs config.idr.connectivity.dht.enable {
     IdrConnectivityDhtUnavailable = let
-      attempts = outcome: ''increase(${selected "operations_total" ''operation="dht_publish",outcome="${outcome}"''}[5m]) > 0'';
+      attempts = outcome: ''increase(${selected "operations_total" ''operation=~"dht_publish|dht_lookup",outcome="${outcome}"''}[5m]) > 0'';
     in {
-      expr = ''${attempts "failure"} unless on (machine) ${attempts "success"}'';
+      expr = ''${attempts "failure"} unless on (machine, operation) ${attempts "success"}'';
       for = "5m";
-      annotations.summary = "DHT publication on {{ $labels.machine }} keeps failing. Check bootstrap nodes and UDP connectivity.";
+      annotations.summary = "Connectivity {{ $labels.operation }} on {{ $labels.machine }} keeps failing. Check bootstrap nodes and UDP connectivity.";
     };
   };
   rules = {
@@ -36,6 +36,15 @@ top: {
     IdrConnectivityPathLost = {
       expr = "${own "longest_outage_seconds"} > 300";
       annotations.summary = "{{ $labels.machine }} has had no path to a machine that it needs for over five minutes. Compare failed attempts by reason.";
+    };
+    IdrConnectivitySlowRecovery = {
+      expr = let
+        recovery = metric: selected "path_wait_seconds_${metric}" ''kind="recovery"'';
+      in ''
+        histogram_quantile(0.95, rate(${recovery "bucket"}[15m])) > 30
+        and on (machine) increase(${recovery "count"}[15m]) >= 3
+      '';
+      annotations.summary = "Connectivity on {{ $labels.machine }} has had repeated outages with slow recovery. Run idr-connectivity diagnose and compare recovery actions.";
     };
     IdrConnectivityUnstable = {
       expr = "${own "unstable_peers"} > 0";

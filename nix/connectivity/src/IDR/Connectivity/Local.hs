@@ -21,9 +21,10 @@ where
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently_)
 import Control.Exception (bracket)
-import Control.Monad (forM, forever, unless)
+import Control.Monad (forM, forever, unless, when)
 import Data.Aeson
 import Data.Aeson.Types (parseEither)
+import Data.Binary.Get (getWord16host, getWord32host, getWord8, skip)
 import Data.Bits ((.&.))
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as C
@@ -33,7 +34,7 @@ import Data.IP
 import Data.List (isPrefixOf, isSuffixOf)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as M
-import Data.Maybe (catMaybes)
+import Data.Maybe (catMaybes, fromMaybe)
 import Data.Set qualified as S
 import Data.Text (Text)
 import Data.Time.Clock.POSIX (POSIXTime)
@@ -52,6 +53,8 @@ import System.Posix.Types (FileID)
 
 data LocalNetwork = LocalNetwork
   { assigned :: [(IP, Int)],
+    carriers :: Map Int (Maybe Int),
+    gateways :: S.Set (Bool, Int, Int, Maybe IP, Maybe IP),
     v4Range :: AddrRange IPv4,
     v6Range :: AddrRange IPv6
   }
@@ -77,7 +80,7 @@ onLink net dest = any same net.assigned
     same _ = False
 
 unknownNetwork :: Config -> LocalNetwork
-unknownNetwork cfg = LocalNetwork [] (read (cfg.ipv4Prefix ++ ".0.0/16")) (transport6 cfg)
+unknownNetwork cfg = LocalNetwork [] M.empty S.empty (read (cfg.ipv4Prefix ++ ".0.0/16")) (transport6 cfg)
 
 localNetwork :: Config -> IO LocalNetwork
 localNetwork cfg = NL.withRoute $ \sock -> do
@@ -86,20 +89,42 @@ localNetwork cfg = NL.withRoute $ \sock -> do
   links <- NL.linkRowsWithFlags sock $ \idx flags attrs -> do
     let name = NL.string 3 attrs
     kind <- maybe "" (NL.string 1) <$> NL.readAttr NL.attributes 18 attrs
-    pure (idx, flags .&. 0x41 == 0x41 && not (null name) && notInternal name && kind /= "wireguard")
+    -- IFLA_CARRIER_CHANGES catches a down/up pair coalesced into
+    -- one notification, even if the address and gateway are unchanged.
+    changes <- NL.number 35 attrs
+    pure (idx, flags .&. 0x41 == 0x41 && not (null name) && notInternal name && kind /= "wireguard", changes)
   addrs <- NL.addresses sock
-  let up = S.fromList [idx | (idx, True) <- links]
-      here =
-        [ (a.local, a.prefixLength)
+  let up = M.fromList [(idx, changes) | (idx, True, changes) <- links]
+      live =
+        [ a
         | a <- addrs,
-          S.member a.interface up,
+          M.member a.interface up,
           a.global,
           not a.tentative,
           not a.dadFailed,
           not a.deprecated,
           addressOK net a.local
         ]
-  pure net {assigned = here}
+      here = [(a.local, a.prefixLength) | a <- live]
+      carriers = M.restrictKeys up (S.fromList (map (.interface) live))
+  -- A router can change without renumbering us. Compare the preferred
+  -- default routes, ignoring lifetimes, MTU changes and standby routes.
+  gateways <- forM [False, True] $ \v6 ->
+    if any ((== v6) . isV6 . fst) here
+      then do
+        routes <- NL.routeTable sock (if v6 then NL.ipv6 else NL.ipv4) (const True)
+        let defaults =
+              [ (r.table, fromMaybe 0 r.metric, index, r.gateway, r.preferredSource)
+              | r <- routes,
+                r.unicast,
+                r.prefixLength == 0,
+                Just index <- [r.output],
+                M.member index up
+              ]
+            best = M.fromListWith min [(table, metric) | (table, metric, _, _, _) <- defaults]
+        pure [(v6, table, index, gw, src) | (table, metric, index, gw, src) <- defaults, M.lookup table best == Just metric]
+      else pure []
+  pure net {assigned = here, carriers = carriers, gateways = S.fromList (concat gateways)}
 
 discover :: Config -> LocalNetwork -> IO [Candidate]
 discover cfg net = do
@@ -198,8 +223,16 @@ watch :: (Bool -> IO ()) -> IO ()
 watch wake = concurrently_ routes files
   where
     routes = bracket (NL.subscribe 0 2147747281) close $ \sock -> forever $ do
-      _ <- recv sock 65536
-      wake True
+      packet <- recv sock 65536
+      when (fromMaybe True (NL.decode (relevant (B.length packet)) packet)) (wake True)
+    -- Ignore a single complete RTM_NEWROUTE or RTM_DELROUTE for
+    -- a more specific prefix. Rescan on batches or incomplete input.
+    relevant size = do
+      len <- fromIntegral <$> getWord32host
+      kind <- getWord16host
+      skip 11
+      bits <- getWord8
+      pure (size < 28 || size >= 65536 || size /= len || kind `notElem` [24, 25] || bits == 0)
     files = forever $ bracket N.initINotify N.killINotify $ \i -> do
       let install dir = do
             exists <- doesDirectoryExist dir

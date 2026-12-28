@@ -171,16 +171,18 @@ in {
 ```
 
 IDR tries each protocol's endpoints one at a time, lowest `priority` first,
-then by name. The default priority is 100. It stays with a working
+then by name on the first pass. The default priority is 100. It stays with a working
 endpoint. Each IDR server exports its ports and `caFile`. For TURN and
 NATS it also exports the `group`, `password` source and `retainFor`.
 
 STUN searches separately for IPv4 and IPv6. Set `tlsPort` to try DTLS
-if UDP fails. The first public mapping ends the search for that family,
-even if the peer cannot use it. When all replies give private addresses,
-IDR uses the first one. A public STUN server sees the machine's public
-address and port. It cannot introduce two machines. For that, use NATS,
-the DHT or an existing mesh connection to etcd.
+if UDP fails. IDR keeps the first public mapping, or the first private
+one if there is no public one. If a peer remains visible but punching
+fails, IDR can ask other STUN servers during the first two minutes of
+the outage and temporarily advertise a second public mapping alongside
+the first. A public STUN server sees
+the machine's public address and port. To introduce the machines, use
+NATS, the DHT or an existing mesh connection to etcd.
 
 Use the same order on both machines. Each keeps one NATS connection.
 Independent brokers can introduce the machines only if both connect to
@@ -189,6 +191,12 @@ when one machine might lose access to a broker on its own. Both machines
 also need a common TURN server for relayed traffic. If a peer remains
 visible through NATS, the DHT or the mesh but the relay path fails, IDR
 can try another server. It keeps a working relay while any peer uses it.
+
+Peers advertise which TURN server they reached. After a failed path,
+IDR can retry sooner and break a priority tie in favour of that server.
+It matches the realm and ports, so the local names can differ. Older
+peers work in either deployment order. Without an unambiguous match,
+IDR uses the ordinary retry order.
 
 For a TURN provider with a fixed login, set `username` in place of
 `group`. Set `realm` if it differs from the domain on the certificate.
@@ -252,6 +260,9 @@ same socket that carries the punched traffic. A TURN allocation is shared
 by peers that need the relay.
 If UDP fails, the machines can each use TURN over TLS over TCP. If all
 paths fail, IDR retries. An outage of the server leaves direct paths working.
+After a change of uplink, address or preferred default gateway, or on
+return from sleep, IDR refreshes discovery and briefly checks unanswered
+paths more often.
 
 WireGuard uses a stable transport address per family. By default IDR
 reserves `10.250.0.0/16` and `fd88:2ace:31fb::/48` in the uplink
@@ -409,6 +420,12 @@ the server holding the relay. When enabled, `dht` shows how many groups
 are searching, how many peer records are available to try, and the last
 successful publication and lookup in seconds since boot. Availability
 indicates that signed checks have passed.
+
+Run `idr-connectivity diagnose` for the order and results of server
+attempts, the last network change, path holds and retry times. It
+reads the daemon's snapshot without sending traffic. For scripts, use
+`idr-connectivity diagnose --json`. Times count seconds since boot.
+
 If `reconciliationFailed` is true, the last observation is stale.
 If `networkPending` is true, check `idr-network status`. Discovery and
 forwarding continue, but WireGuard endpoint and MTU updates can lag.
@@ -423,6 +440,7 @@ on a remote network, IDR keeps that fallback until a network change or
 prolonged silence. The timestamps in `recent` count seconds since boot. Check
 `journalctl -u idr-connectivity` for failures. With
 [telemetry](../telemetry/README.md) the `idr-connectivity` source reports
-path counts and changes, recovery time, traffic, queue delay and drops,
-CPU use and traces of changes. Alerts cover sustained outages, repeated
+path counts and changes, recovery time and actions, DHT results by
+address family, traffic, queue delay and drops, CPU use and traces of
+changes. Alerts cover sustained outages, repeated slow recoveries,
 switches, delays, resource use and lost measurements.

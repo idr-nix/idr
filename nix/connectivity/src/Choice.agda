@@ -26,6 +26,25 @@ no-downgrade (suc n) = refl
 no-flap false = refl
 no-flap true = refl
 
+-- A hint may guide a retry only after a failed path. Neither a silent
+-- peer nor one using a different server may evict a working lease.
+retryRelay : (working reachable elapsed : Bool) → Bool
+retryRelay false true elapsed = elapsed
+retryRelay _ _ _ = false
+{-# COMPILE GHC retryRelay as retryRelay #-}
+
+@0 keep-working : ∀ r d → retryRelay true r d ≡ false
+keep-working _ _ = refl
+
+@0 keep-when-silent : ∀ w d → retryRelay w false d ≡ false
+keep-when-silent false _ = refl
+keep-when-silent true _ = refl
+
+@0 wait-for-proof : ∀ w r → retryRelay w r false ≡ false
+wait-for-proof true _ = refl
+wait-for-proof false false = refl
+wait-for-proof false true = refl
+
 -- A DHT replica may replay a signed item forever. Its sequence number
 -- is also its publication time. Neither replay nor rollback may extend
 -- the lifetime of a previously accepted address.

@@ -27,10 +27,12 @@ import Data.Maybe (fromMaybe, isJust)
 import Data.Set (Set)
 import Data.Set qualified as S
 import Data.Text (Text)
+import Data.Text qualified as Text
 import IDR.Common.Log (trySync)
 import IDR.Connectivity.Check qualified as Check
 import IDR.Connectivity.Dht.Network qualified as Network
 import IDR.Connectivity.Dht.Record qualified as R
+import IDR.Connectivity.Diagnostics qualified as D
 import IDR.Connectivity.Local (unknownNetwork)
 import IDR.Connectivity.Telemetry qualified as T
 import IDR.Connectivity.Types
@@ -61,6 +63,7 @@ data Hint = Hint
 
 data State = State
   { config :: DhtConfig,
+    history :: D.History,
     expected :: Map Text Int,
     generation :: TVar (Int, Roots),
     interest :: TVar (Maybe Interest),
@@ -74,18 +77,20 @@ type Discovery = Maybe State
 data Report = Report
   { probes :: [(Text, Advert)],
     waiting :: [Advert],
-    status :: Value
+    explore :: [Advert],
+    status :: Value,
+    diagnostics :: [D.Entry]
   }
 
 roots :: DhtConfig -> Check.Credentials -> Roots
 roots cfg credentials = M.fromSet (Check.dhtSecrets credentials) (M.keysSet cfg.callers <> M.keysSet cfg.listeners)
 
-new :: Config -> Check.Credentials -> IO Discovery
-new cfg keys = traverse setup cfg.dht
+new :: Config -> Check.Credentials -> D.History -> IO Discovery
+new cfg keys history = traverse setup cfg.dht
   where
     setup config = do
       let expected = (1 <$ config.callers) <> M.map length config.listeners
-      State config expected <$> newTVarIO (0, roots config keys) <*> newTVarIO Nothing <*> newTVarIO M.empty <*> newTVarIO Nothing <*> newTVarIO Nothing
+      State config history expected <$> newTVarIO (0, roots config keys) <*> newTVarIO Nothing <*> newTVarIO M.empty <*> newTVarIO Nothing <*> newTVarIO Nothing
 
 reload :: Discovery -> Check.Credentials -> STM ()
 reload Nothing _ = pure ()
@@ -106,7 +111,7 @@ networkChanged (Just s) = do
 -- The engine never waits for DNS or a DHT traversal. Once all callers
 -- are accounted for, there is no periodic publication or lookup.
 reconcile :: Discovery -> Double -> Advert -> [IP] -> Map Text (Set Identity) -> STM Report
-reconcile Nothing _ _ _ _ = pure (Report [] [] Null)
+reconcile Nothing _ _ _ _ = pure (Report [] [] [] Null [])
 reconcile (Just s) now local ips ready = do
   previous <- readTVar s.interest
   hints <- readTVar s.hints
@@ -120,7 +125,9 @@ reconcile (Just s) now local ips ready = do
       pending = M.filterWithKey (\k@(name, _) h -> M.member name waiting && S.notMember k reached && now < h.expires) hints
       due = M.filter (\h -> now >= h.nextProbe) pending
       probes = [(name, h.advert) | ((name, _), h) <- M.toList due]
-      stalled = [h.advert | ((name, _), h) <- M.toList pending, now - max h.since (waiting M.! name) >= 5]
+      delayed = [(h.advert, max h.since (waiting M.! name)) | ((name, _), h) <- M.toList pending]
+      stalled = [ad | (ad, since) <- delayed, now - since >= 5]
+      alternatives = [ad | (ad, since) <- delayed, tryMapping now since]
       status =
         object
           [ "searching" .= M.size waiting,
@@ -130,7 +137,11 @@ reconcile (Just s) now local ips ready = do
           ]
   when (previous /= Just desired) (writeTVar s.interest (Just desired))
   when (not (M.null due)) $ writeTVar s.hints (M.map (\h -> h {nextProbe = now + 3}) due <> hints)
-  pure (Report probes stalled status)
+  let detail
+        | M.null waiting = "idle, no outstanding introductions"
+        | null ips = "waiting for an uplink"
+        | otherwise = Text.pack (show (M.size waiting)) <> " groups searching, " <> Text.pack (show (M.size pending)) <> " records to check"
+  pure (Report probes stalled alternatives status [D.note "DHT" detail])
 
 data Action = Publish | Lookup Remote
 
@@ -212,7 +223,9 @@ run cfg metrics (Just s) = forever $ do
               changed <-
                 if now >= at
                   then (/= Just work) <$> readTVarIO s.interest
-                  else isJust <$> timeout (ceiling (1e6 * (at - now))) (atomically waitChange)
+                  else
+                    D.waiting s.history ("DHT " <> D.family v6) "next scheduled job" at $
+                      isJust <$> timeout (ceiling (1e6 * (at - now))) (atomically waitChange)
               if changed
                 then restart
                 else do
@@ -226,6 +239,8 @@ run cfg metrics (Just s) = forever $ do
                       next = if publishing job then (move writes, reads') else (writes, move reads')
                   drain work (IM.insert i timer timers) failures (not (publishing job)) next
 
+data Progress = Updated | Confirming | Miss
+
 perform :: State -> Int -> Network.Client -> Interest -> Job -> Maybe Schedule -> Int -> IO (Schedule, Int)
 perform s epoch client work job prior outages = do
   let update = case job.action of Publish -> Just work.local; Lookup _ -> Nothing
@@ -234,42 +249,61 @@ perform s epoch client work job prior outages = do
   finished <- bootTime
   wall <- R.clock
   let result = either (const Network.Unavailable) id answer
-  fresh <- atomically $ do
+  progress <- atomically $ do
     (current, _) <- readTVar s.generation
     if epoch /= current
-      then pure False
+      then pure Miss
       else case (job.action, result) of
-        (Publish, Network.Stored) -> writeTVar s.published (Just finished) >> pure True
+        (Publish, Network.Stored) -> writeTVar s.published (Just finished) >> pure Updated
+        (Lookup _, Network.Invalid) -> writeTVar s.lookedUp (Just finished) >> pure Miss
         (Lookup remote, Network.Read found) -> do
           writeTVar s.lookedUp (Just finished)
           case found of
             Just (serial, ad) | ad.identity /= work.local.identity -> remember s remote finished wall serial ad
-            _ -> pure False
-        _ -> pure False
-  let misses = if fresh then 0 else min 4 (1 + maybe 0 (.misses) prior)
-      interval = if isJust update && fresh then 150 else 3 * 2 ^ misses
+            _ -> pure Miss
+        _ -> pure Miss
+  let misses = case progress of
+        Updated -> 0
+        Confirming -> 1
+        Miss -> min 4 (1 + maybe 0 (.misses) prior)
+      interval = if isJust update && misses == 0 then 150 else 3 * 2 ^ misses
   delay <- randomRIO (interval, interval * 1.25)
+  let (operation, label) = if isJust update then (T.DhtPublish, " publish") else (T.DhtLookup, " lookup")
+      (outcome, message) = case result of
+        Network.Stored -> (T.Published, "stored")
+        Network.Read (Just _) -> (T.Found, "verified record")
+        Network.Read Nothing -> (T.NoRecord, "no record")
+        Network.Invalid -> (T.InvalidRecord, "invalid or expired record")
+        Network.Refused -> (T.Rejected, "no node accepted the write")
+        Network.Unavailable -> (T.Offline, "no reachable storage nodes")
+  T.dhtResult client.metrics (if client.ipv6 then T.IPv6 else T.IPv4) operation outcome
+  D.observe s.history ("DHT " <> D.family client.ipv6 <> label) message Nothing
   failures <- case result of
     -- DNS and bootstrap failures are shared by all jobs on this family,
     -- including the very first lookups at boot.
     Network.Unavailable -> do
       let retryAfter = 3000000 * 2 ^ outages
-      threadDelay =<< randomRIO (div retryAfter 2, retryAfter)
+      pause <- randomRIO (div retryAfter 2, retryAfter)
+      D.waiting s.history ("DHT " <> D.family client.ipv6) "backing off" (finished + fromIntegral pause / 1e6) (threadDelay pause)
       pure (min 4 (outages + 1))
     _ -> pure 0
   pure (Schedule started (finished + delay) misses update, failures)
 
 -- An old replica or repeated copy cannot replace newer data or renew
 -- the deadline. The first observation starts the wait for a direct path.
-remember :: State -> Remote -> Double -> Integer -> Integer -> Advert -> STM Bool
+remember :: State -> Remote -> Double -> Integer -> Integer -> Advert -> STM Progress
 remember s remote now wall serial ad = do
   known <- readTVar s.hints
   let prior = M.lookup remote known
   case R.validFor wall (maybe 0 (.serial) prior) serial of
-    Nothing -> pure False
+    -- A newly discovered peer may be about to publish a different
+    -- mapping or TURN allocation. Do not back off past the next relay
+    -- retry just because two lookups saw the same signed record.
+    Nothing | Just h <- prior, serial == h.serial, now < h.expires, now - h.since < 45 -> pure Confirming
+    Nothing -> pure Miss
     Just ttl -> do
       let since = case prior of
             Just h | h.expires > now && h.advert.identity == ad.identity -> h.since
             _ -> now
       writeTVar s.hints (M.insert remote (Hint ad serial (now + ttl) since now) known)
-      pure True
+      pure Updated

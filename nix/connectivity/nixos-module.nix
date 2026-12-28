@@ -190,7 +190,7 @@ top: {
       // (
         if kind == "turn"
         then {
-          inherit (endpoint) tlsPort realm;
+          inherit (endpoint) tlsPort realm priority;
           usernames =
             if endpoint.group != null
             then map (suffix: "${endpoint.group}-${suffix}") ["a" "b"]

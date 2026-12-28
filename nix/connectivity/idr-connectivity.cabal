@@ -34,6 +34,7 @@ executable idr-connectivity
     IDR.Connectivity.Dht
     IDR.Connectivity.Dht.Network
     IDR.Connectivity.Dht.Record
+    IDR.Connectivity.Diagnostics
     IDR.Connectivity.Engine
     IDR.Connectivity.Forward
     IDR.Connectivity.Kernel

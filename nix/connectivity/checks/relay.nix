@@ -80,9 +80,9 @@ top: {lib, ...}: {
                 ip daddr != ${server} udp length > 12 @th,64,16 ${toString port} @th,96,32 0x04000000 counter name direct
                 ip daddr ${server} udp dport 3478 counter name relay_UDP
                 ip daddr ${server} udp dport 5349 counter name relay_DTLS
-                ip daddr ${server} udp sport 61009 udp dport 3479 counter name backup_stun
+                ip daddr ${server} udp dport 3479 ct original proto-src 61009 counter name backup_stun
                 ip daddr ${server} tcp dport 4223 counter name backup_nats
-                ip daddr ${server} udp sport != 61009 udp dport {3479, 5350} counter name backup_turn
+                ip daddr ${server} udp dport {3479, 5350} ct original proto-src != 61009 counter name backup_turn
                 ip daddr ${server} tcp dport 5350 counter name backup_TLS
               }
             '';
@@ -109,6 +109,7 @@ top: {lib, ...}: {
       # Boot the machines together, but count failover traffic only once
       # both servers are ready to accept the very first connection.
       systemd.services.idr-connectivity.environment.XDG_CONFIG_HOME = "/run/idr-connectivity";
+      systemd.services.idr-connectivity.environment.IDR_CONNECTIVITY_METRICS = "/run/idr-connectivity/metrics.prom";
       systemd.services.idr-connectivity.serviceConfig.ExecStartPre = guest.writers.writeNu "wait-for-servers" ''
         while not ("/run/servers-ready" | path exists) { sleep 200ms }
       '';
@@ -254,6 +255,9 @@ top: {lib, ...}: {
         def status(machine):
             return json.loads(machine.succeed("idr-connectivity status"))
 
+        def diagnose(machine):
+            return json.loads(machine.succeed("idr-connectivity diagnose --json"))["diagnostics"]
+
         def wait_path(transport, relays, timeout):
             """Both machines use the path, and hold a relay of one of the kinds."""
             def settled(_):
@@ -333,6 +337,42 @@ top: {lib, ...}: {
             server.succeed("systemctl stop connectivity.service")
             retry(lambda _: all(status(m)["natsServer"] == "backup" for m in ends), timeout_seconds=30)
             assert download() == {"direct"}
+
+        with subtest("a new gateway gives the primary STUN server a public but unusable mapping"):
+            # Both addresses stay assigned. Only the port seen by the
+            # second STUN server also accepts traffic from the peer.
+            links = [(alpha, east, 2), (beta, west, 3)]
+            for machine, gateway, lan in links:
+                public = f"203.0.113.{lan}"
+                gateway.succeed(
+                    f"ip addr add 192.168.{lan}.253/24 dev eth2",
+                    "nft add table ip split",
+                    "nft 'add chain ip split outgoing { type nat hook postrouting priority srcnat - 5; }'",
+                    f"nft add rule ip split outgoing oifname eth1 udp sport 61009 udp dport 3478 snat to {public}:4930{lan}",
+                    f"nft add rule ip split outgoing oifname eth1 udp sport 61009 snat to {public}:4920{lan}",
+                    "nft 'add chain ip split incoming { type filter hook prerouting priority -105; }'",
+                    f"nft add rule ip split incoming iifname eth1 ip saddr != ${server} udp dport {{ 61009, 4930{lan} }} drop",
+                    "${lib.getExe' guest.conntrack-tools "conntrack"} -D -p udp --orig-port-src 61009",
+                )
+            for machine, _, lan in links:
+                machine.succeed(f"ip -n physical route replace default via 192.168.{lan}.253 dev eth1")
+            for machine, _, lan in links:
+                machine.wait_until_succeeds(f"grep -F '4930{lan}' /run/idr-connectivity/advert.json", timeout=10)
+            for machine, _, lan in links:
+                machine.wait_until_succeeds(f"grep -F '4920{5-lan}' /run/idr-connectivity/paths.json", timeout=45)
+                assert status(machine)["stunServers"]["ipv4"] == "default"
+                assert any(d["detail"] == "GatewayChanged" for d in diagnose(machine))
+                machine.succeed("idr-connectivity diagnose | grep -F 'additional mapping from backup'")
+            wait_path("punched", [None], 20)
+            assert sent()["backup_stun"] > 0
+            assert download() == {"direct"}
+            for machine, gateway, lan in links:
+                gateway.succeed("nft delete table ip split",
+                                "${lib.getExe' guest.conntrack-tools "conntrack"} -D -p udp --orig-port-src 61009")
+                machine.succeed(f"ip -n physical route replace default via 192.168.{lan}.1 dev eth1")
+            for machine in ends:
+                machine.wait_until_succeeds("grep -F '61009' /run/idr-connectivity/paths.json", timeout=20)
+            wait_path("punched", [None], 20)
 
         with subtest("the backup STUN server discovers a new mapping over the same uplink"):
             # Only Beta loses its preferred STUN server. The new mapping

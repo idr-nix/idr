@@ -48,6 +48,7 @@ data StunServer = StunServer
 
 data TurnServer = TurnServer
   { name :: Text,
+    priority :: Int,
     domain :: String,
     usernames :: NonEmpty Text,
     realm :: Maybe Text,
@@ -189,15 +190,42 @@ data Kind = Local | Mapped | Relayed deriving (Eq, Ord, Show, Generic, FromJSON,
 
 data Candidate = Candidate {kind :: Kind, destination :: Contact} deriving (Eq, Ord, Show, Generic, FromJSON, ToJSON)
 
+-- A routing hint, never an address or a credential. The first byte
+-- versions the extension in both the DHT padding and broker replies.
+newtype RelayId = RelayId ByteString deriving (Eq, Ord, Show)
+
+relayIdFrom :: ByteString -> Maybe RelayId
+relayIdFrom bytes = do
+  guard (B.length bytes == 8 && B.head bytes == 1)
+  pure (RelayId bytes)
+
+instance ToJSON RelayId where
+  toJSON (RelayId bytes) = String (TE.decodeUtf8 (Hex.encode bytes))
+
+instance FromJSON RelayId where
+  parseJSON = withText "relay identifier" $ \s ->
+    maybe (fail "Invalid relay identifier") pure (either (const Nothing) relayIdFrom (Hex.decode (TE.encodeUtf8 s)))
+
+candidateLimit :: Int
+candidateLimit = 12
+
+-- One bounded pass of alternative STUN servers per new failure.
+mappingWindow :: Double
+mappingWindow = 120
+
+tryMapping :: Double -> Double -> Bool
+tryMapping now since = now - since >= 2 && now - since < mappingWindow
+
 data Advert = Advert
   { identity :: Identity,
     candidates :: [Candidate],
-    relayBudget :: Maybe Int
+    relayBudget :: Maybe Int,
+    relayId :: Maybe RelayId
   }
   deriving (Eq, Ord, Show, Generic)
 
 instance ToJSON Advert where
-  toJSON a = object ["version" .= (1 :: Int), "identity" .= a.identity, "candidates" .= a.candidates, "relayBudget" .= a.relayBudget]
+  toJSON a = object (["version" .= (1 :: Int), "identity" .= a.identity, "candidates" .= a.candidates, "relayBudget" .= a.relayBudget] ++ ["relayId" .= hint | Just hint <- [a.relayId]])
 
 versioned :: Object -> Parser ()
 versioned o = do
@@ -210,13 +238,14 @@ instance FromJSON Advert where
     ident <- o .: "identity"
     cs <- o .: "candidates"
     budget <- o .:? "relayBudget"
-    parseAdvert ident cs budget
+    hint <- o .:? "relayId"
+    parseAdvert ident cs budget hint
 
-parseAdvert :: Identity -> [Candidate] -> Maybe Int -> Parser Advert
-parseAdvert ident cs budget = do
-  unless (length cs <= 12 && all (usable . (.destination.address)) cs) (fail "Invalid machine candidates")
+parseAdvert :: Identity -> [Candidate] -> Maybe Int -> Maybe RelayId -> Parser Advert
+parseAdvert ident cs budget hint = do
+  unless (length cs <= candidateLimit && all (usable . (.destination.address)) cs) (fail "Invalid machine candidates")
   unless (all (\n -> n >= 1280 && n <= 65535) budget) (fail "Invalid relay packet budget")
-  pure (Advert ident cs budget)
+  pure (Advert ident cs budget (if any ((== Relayed) . (.kind)) cs then hint else Nothing))
 
 data Service = Service {transport :: Advert, port :: Word16, localPort :: Word16, present :: Bool} deriving (Eq, Ord, Show)
 

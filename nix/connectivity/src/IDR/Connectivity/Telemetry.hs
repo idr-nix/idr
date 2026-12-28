@@ -34,6 +34,10 @@ module IDR.Connectivity.Telemetry
     Probe (..),
     traffic,
     dhtTraffic,
+    DhtResult (..),
+    dhtResult,
+    RecoveryAction (..),
+    recovery,
     enqueued,
     dequeued,
     dispatched,
@@ -105,11 +109,11 @@ data Stage
 
 data Step = Stage Stage | Attempt Path
 
-data Trigger = Started | LinkChanged | AddressChanged | RouteChanged | PeerChanged | SettingsChanged | Timer
+data Trigger = Started | LinkChanged | AddressChanged | RouteChanged | PeerChanged | SettingsChanged | Timer | GatewayChanged | Resumed
   deriving (Show, Eq, Ord, Enum, Bounded, Ix)
 
 -- A timeout does not prove filtering, so no reason claims it.
-data Failure = TimedOut | Unreachable | Tls | Authentication | Quota | Internal
+data Failure = TimedOut | Unreachable | Tls | Authentication | Quota | Internal | Refused | InvalidResponse
   deriving (Show, Eq, Ord, Enum, Bounded, Ix)
 
 data Outcome = Succeeded | Failed Failure | Cancelled
@@ -119,6 +123,12 @@ data Attribute = Affected Int | Cause Trigger | From Path | To Path | Mtu Int | 
 data RelayMode = OverUdp | OverDtls | OverTls deriving (Show, Eq, Ord, Bounded, Enum, Ix)
 
 data Direction = Receive | Transmit
+  deriving (Show, Eq, Ord, Enum, Bounded, Ix)
+
+data RecoveryAction = MappingRefresh | AlternateCheck | AlternateMapping | RelayRetry | RelayMatch
+  deriving (Show, Eq, Ord, Enum, Bounded, Ix)
+
+data DhtResult = Published | Found | NoRecord | InvalidRecord | Rejected | Offline
   deriving (Show, Eq, Ord, Enum, Bounded, Ix)
 
 data Drop = QueueFull | Expired | NoPath | Oversized | SendFailed | Forbidden
@@ -146,6 +156,8 @@ data Live = Live
     bytes :: Table (Direction, Path),
     dhtPackets :: Table Direction,
     dhtBytes :: Table Direction,
+    dhtResults :: Table (Family, (Operation, DhtResult)),
+    recoveries :: Table RecoveryAction,
     drops :: Table Drop,
     probes :: Table (Path, Probe),
     notices :: Table Trigger,
@@ -184,6 +196,8 @@ newLive exporter = do
   bytes <- newTable
   dhtPackets <- newTable
   dhtBytes <- newTable
+  dhtResults <- newTable
+  recoveries <- newTable
   drops <- newTable
   probes <- newTable
   notices <- newTable
@@ -223,6 +237,12 @@ traffic t direction path count size = whenOn t $ \l -> add l.packets (direction,
 
 dhtTraffic :: Telemetry -> Direction -> Int -> IO ()
 dhtTraffic t direction size = whenOn t $ \l -> add l.dhtPackets direction 1 >> add l.dhtBytes direction size
+
+dhtResult :: Telemetry -> Family -> Operation -> DhtResult -> IO ()
+dhtResult t family operation' result = whenOn t $ \l -> add l.dhtResults (family, (operation', result)) 1
+
+recovery :: Telemetry -> RecoveryAction -> IO ()
+recovery t action = whenOn t $ \l -> add l.recoveries action 1
 
 enqueued :: Telemetry -> IO ()
 enqueued t = whenOn t $ \l -> add l.gauges Queued 1
@@ -482,6 +502,8 @@ render l = do
         table "counter" "traffic_bytes_total" "Bytes carried between machines." l.bytes,
         table "counter" "dht_packets_total" "UDP packets for DHT rendezvous." l.dhtPackets,
         table "counter" "dht_bytes_total" "UDP payload bytes for DHT rendezvous." l.dhtBytes,
+        table "counter" "dht_results_total" "DHT traversal results by address family." l.dhtResults,
+        table "counter" "recovery_actions_total" "Actions taken to recover machine paths." l.recoveries,
         table "counter" "probes_total" "Path probes by result." l.probes,
         table "counter" "path_switches_total" "Changes of a machine's path, also within a tier." l.switches,
         table "counter" "attempts_total" "Attempts to establish a TURN allocation." l.attempts,
@@ -576,6 +598,12 @@ instance Labels Switch where
   labels (Switch from to) = named "from" from ++ named "to" to
 
 instance Labels Direction where labels = named "direction"
+
+instance Labels Family where labels value = [("family", map toLower (show value))]
+
+instance Labels DhtResult where labels = named "result"
+
+instance Labels RecoveryAction where labels = named "action"
 
 instance Labels Drop where labels = named "reason"
 

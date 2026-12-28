@@ -13,6 +13,8 @@ module IDR.Connectivity.Check
     Role (..),
     roles,
     dhtSecrets,
+    relayId,
+    replyRelay,
     subject,
     Step (..),
     Message (..),
@@ -33,6 +35,7 @@ import Crypto.PubKey.Ed25519 qualified as Ed
 import Crypto.Random (getRandomBytes)
 import Data.Aeson (FromJSON (parseJSON), ToJSON (toJSON), decodeStrict', encode)
 import Data.ByteArray qualified as BA
+import Data.ByteArray.Encoding qualified as Encoding
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 import Data.ByteString.Base16 qualified as Hex
@@ -41,10 +44,11 @@ import Data.ByteString.Lazy qualified as L
 import Data.List (nub)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as M
-import Data.Maybe (isNothing)
+import Data.Maybe (fromMaybe, isNothing)
 import Data.Set (Set)
 import Data.Set qualified as S
 import Data.Text (Text)
+import Data.Text qualified as Text
 import Data.Text.Encoding qualified as T
 import GHC.Generics (Generic)
 import IDR.Common.File qualified as File
@@ -97,6 +101,14 @@ dhtSecrets :: Credentials -> Text -> [ByteString]
 dhtSecrets (Credentials _ _ groups) name =
   [authenticate key ("idr-connectivity/v1/dht/" <> T.encodeUtf8 name) | key <- M.findWithDefault [] name groups]
 
+-- Names and login groups are local to each client. The expected
+-- realm and ports also match when one client uses a DNS alias.
+relayId :: TurnServer -> RelayId
+relayId server =
+  let realm = Text.toLower (fromMaybe (Text.pack server.domain) server.realm)
+      label = L.toStrict (encode (realm, server.port, server.tlsPort))
+   in RelayId (B.cons 1 (B.take 7 (BA.convert (hash label :: Digest SHA256))))
+
 -- A subject is a mailbox, not a credential. It remains stable across
 -- rotations so the receiver need not change subscriptions before a peer.
 subject :: Credentials -> Either Text Identity -> ByteString
@@ -143,7 +155,7 @@ instance FromJSON Message where
   parseJSON v = do
     (action, name, target, (ident, entries, budget), challenge, response, shared, requireShared, blocked) <- parseJSON v
     destinations <- mapM (\(kind, ip, port) -> Candidate kind <$> parseContact ip port) entries
-    ad <- parseAdvert ident destinations budget
+    ad <- parseAdvert ident destinations budget Nothing
     pure (Message action name target ad challenge response shared requireShared blocked)
 
 -- A source port of zero is never a service datagram. Keep the version
@@ -192,9 +204,23 @@ verify credentials@(Credentials _ _ groups) known trusted packet msg =
 
 -- Stateless, address-bound challenges expire after two ten-second windows.
 -- No clock synchronization between machines is required.
-token :: Credentials -> Double -> ByteString -> Text
-token (Credentials _ salt _) time key =
-  T.decodeUtf8 (Hex.encode (B.take 16 (authenticate salt (C.pack (show (floor (time / 10) :: Integer)) <> "/" <> key))))
+-- A v1 peer echoes the 32 characters of an answer challenge verbatim.
+-- Base64 leaves room for the relay hint in broker answers while keeping
+-- the entire 16-byte authenticator. Other challenges keep their encoding.
+token :: Credentials -> Double -> ByteString -> Maybe RelayId -> Text
+token (Credentials _ salt _) time key hint =
+  let prefix = C.pack (show (floor (time / 10) :: Integer)) <> "/" <> key
+      proof body = B.take 16 (authenticate salt body)
+   in T.decodeUtf8 $ case hint of
+        Nothing -> Hex.encode (proof prefix)
+        Just (RelayId tag) -> Encoding.convertToBase Encoding.Base64 (tag <> proof (prefix <> tag))
 
-matches :: Credentials -> Double -> ByteString -> Text -> Bool
-matches creds now key answer = any (\t -> BA.constEq (T.encodeUtf8 answer) (T.encodeUtf8 (token creds t key))) [now, now - 10]
+replyRelay :: Text -> Maybe RelayId
+replyRelay challenge = do
+  guard (Text.isPrefixOf "A" challenge)
+  Right bytes <- pure (Encoding.convertFromBase Encoding.Base64 (T.encodeUtf8 challenge))
+  guard (B.length bytes == 24)
+  relayIdFrom (B.take 8 bytes)
+
+matches :: Credentials -> Double -> ByteString -> Maybe RelayId -> Text -> Bool
+matches creds now key hint answer = any (\t -> BA.constEq (T.encodeUtf8 answer) (T.encodeUtf8 (token creds t key hint))) [now, now - 10]

@@ -9,7 +9,7 @@ import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently_, race_)
 import Control.Concurrent.STM
-import Control.Monad (forM_, forever, unless, void, when)
+import Control.Monad (forM_, forever, guard, unless, void, when)
 import Data.Aeson (Value (..), decodeStrict', object, (.=))
 import Data.Aeson.KeyMap qualified as KM
 import Data.Containers.ListUtils (nubOrd)
@@ -20,12 +20,15 @@ import Data.Map.Strict qualified as M
 import Data.Maybe (fromMaybe, isJust)
 import Data.Set qualified as S
 import Data.Text (Text)
+import Data.Text qualified as Text
+import GHC.Clock (getMonotonicTime)
 import IDR.Common.File qualified as File
 import IDR.Common.Log (describe, logLine, trySync)
 import IDR.Common.State (encodeState, readSaved)
 import IDR.Connectivity.Check qualified as Check
 import IDR.Connectivity.Datagram qualified as Datagram
 import IDR.Connectivity.Dht qualified as Dht
+import IDR.Connectivity.Diagnostics qualified as D
 import IDR.Connectivity.Forward qualified as F
 import IDR.Connectivity.Kernel qualified as Kernel
 import IDR.Connectivity.Local
@@ -34,6 +37,7 @@ import IDR.Connectivity.Probe qualified as Probe
 import IDR.Connectivity.Server qualified as Server
 import IDR.Connectivity.Telemetry qualified as T
 import IDR.Connectivity.Types
+import MAlonzo.Code.Choice qualified as Policy
 import System.Posix.Signals (Handler (Catch), installHandler, sigHUP)
 import System.Random (randomRIO)
 import System.Timeout (timeout)
@@ -43,6 +47,7 @@ data World = World
     keys :: TVar Check.Credentials,
     socket :: Server.Transport,
     dht :: Dht.Discovery,
+    history :: D.History,
     forwarder :: F.Forwarder,
     metrics :: T.Telemetry,
     boot :: String,
@@ -69,6 +74,8 @@ data Loop = Loop
     nextAudit :: Double,
     refresh :: Double,
     nextSolicit :: Double,
+    sleepOffset :: Double,
+    uplink :: Maybe (Double, T.Trigger),
     rotation :: Rotation,
     appliedOnce :: Bool,
     renumber :: Map IP Identity,
@@ -76,7 +83,7 @@ data Loop = Loop
     retrying :: Bool
   }
 
-data Rotation = Rotation {revision :: Int, attempts :: Int, nextRotate :: Maybe Double}
+data Rotation = Rotation {revision :: Int, attempts :: Int, nextRotate :: Maybe (Double, Maybe Text)}
 
 -- A handover can still be holding old addresses, or it can be complete
 -- except for a final increase of the MTU on a less expensive path.
@@ -112,13 +119,14 @@ run cfg = T.withTelemetry $ \metrics -> do
   let (peers, renumber, conflict) = case restore of
         Just (prior, saved) | boot == prior -> P.restore cfg identity net started saved
         _ -> (M.empty, M.empty, Nothing)
-      initial = Loop peers net emptyInventory Nothing M.empty M.empty M.empty M.empty [] (Nothing, "") Nothing S.empty 0 0 0 0 0 (Rotation 0 0 Nothing) False renumber Nothing False
+      initial = Loop peers net emptyInventory Nothing M.empty M.empty M.empty M.empty [] (Nothing, "") Nothing S.empty 0 0 0 0 0 0 Nothing (Rotation 0 0 Nothing) False renumber Nothing False
   Server.withTransport cfg $ \socket -> F.withForwarder cfg.maxPeers socket local metrics $ \f -> do
     dirty <- newTVarIO (Just True)
     credentials <- newTVarIO keys
-    dht <- Dht.new cfg keys
+    history <- D.new
+    dht <- Dht.new cfg keys history
     lastConflict <- newIORef Nothing
-    let world = World cfg credentials socket dht f metrics boot started dirty lastConflict
+    let world = World cfg credentials socket dht history f metrics boot started dirty lastConflict
         wake changed = do
           T.notified metrics (if changed then T.RouteChanged else T.PeerChanged)
           atomically $ modifyTVar' dirty (Just . (changed ||) . fromMaybe False)
@@ -141,7 +149,7 @@ run cfg = T.withTelemetry $ \metrics -> do
         )
         Nothing
     race_
-      (concurrently_ (Server.serve cfg keys socket metrics (F.input f)) (Dht.run cfg metrics dht))
+      (concurrently_ (Server.serve cfg keys socket metrics history (F.input f)) (Dht.run cfg metrics dht))
       (concurrently_ watchChanges (loop world initial))
 
 loop :: World -> Loop -> IO ()
@@ -176,8 +184,12 @@ loop env old = do
 
 step :: World -> Loop -> Double -> Maybe Bool -> IO Loop
 step env old now event = do
+  -- CLOCK_BOOTTIME includes suspend, CLOCK_MONOTONIC does not.
+  awake <- getMonotonicTime
   let cfg = env.cfg
-      scan = event == Just True || now >= old.nextRead
+      offset = now - awake
+      resumed = old.appliedOnce && (offset - old.sleepOffset > 1 || now - old.nextTick > 10)
+      scan = resumed || event == Just True || now >= old.nextRead
       inspect = isJust event || scan
       metrics = env.metrics
       success = const T.Succeeded
@@ -188,9 +200,17 @@ step env old now event = do
         found <- T.stage span' T.Discover success (\_ -> inventory cfg n old.inventory)
         pure (n, found)
       else pure (old.net, old.inventory)
-  let resumed = old.appliedOnce && now - old.nextTick > 10
+  let change
+        | not old.appliedOnce = Nothing
+        | resumed = Just T.Resumed
+        | net.assigned /= old.net.assigned = Just T.AddressChanged
+        | net.carriers /= old.net.carriers = Just T.LinkChanged
+        | net.gateways /= old.net.gateways = Just T.GatewayChanged
+        | otherwise = Nothing
+      uplink = ((now,) <$> change) <|> old.uplink
   when scan (Server.localAddresses env.socket (map fst net.assigned))
-  when (old.appliedOnce && (resumed || net /= old.net)) $ do
+  forM_ change $ \reason -> do
+    T.notified metrics reason
     Server.networkChanged env.socket
     atomically (Dht.networkChanged env.dht)
   (mappings, relay, channels, broker) <- atomically (Server.state env.socket)
@@ -198,20 +218,18 @@ step env old now event = do
     T.rendezvous metrics (snd broker == "connected")
   keys <- readTVarIO env.keys
   let here = Check.localIdentity keys
-      mapped = concatMap snd (M.elems mappings)
+      mapped = concatMap (.primary) (M.elems mappings)
       offered = nubOrd (inv.candidates ++ mapped)
       useful candidate = candidate.kind /= Mapped || Candidate Local candidate.destination `notElem` offered
-      local = Advert here (filter useful offered ++ [Candidate Relayed r.allocated | Just r <- [relay]]) (relay >>= (.budget))
+      extra = [c | m <- M.elems mappings, Just (_, c, _) <- [m.alternative], c `notElem` offered, useful c]
+      required = filter useful offered ++ [Candidate Relayed r.allocated | Just r <- [relay]]
+      local = Advert here (take candidateLimit (required ++ extra)) (relay >>= (.budget)) (fmap (.identifier) relay)
       switched = old.lastRelay /= fmap (.lease) relay
-      movement = switched || resumed || old.advert /= Just local || inv.hosts /= old.inventory.hosts
+      movement = switched || isJust change || old.advert /= Just local || inv.hosts /= old.inventory.hosts
       retired = if scan then S.fromList (map fst old.net.assigned) S.\\ S.fromList (map fst net.assigned) else S.empty
-      round' = Probe.Round cfg keys net inv local env.socket (snd broker == "connected") metrics relay channels now old.sources retired
+      round' = Probe.Round cfg keys net inv local env.socket (snd broker == "connected") metrics relay channels now uplink old.sources retired
       (claimed, inventoryConflict) = if inspect then P.claims cfg here inv now old.known else (old.known, Nothing)
-      -- An earlier mapping is no proof on a new uplink. Keep forwarding
-      -- while we check again, including any replies in this very batch.
-      known
-        | old.appliedOnce && old.net /= net = M.map (\p -> p {P.observations = M.empty, P.quarantine = M.empty, P.remoteHold = M.empty, P.strikes = M.empty, P.attempted = Nothing}) claimed
-        | otherwise = claimed
+      known = if isJust change then M.map (P.moved now relay old.net net) claimed else claimed
       candidates = if switched && isJust relay then M.map (P.reallocated now) known else known
   when (old.advert /= Just local) (output "advert.json" local)
   batch <- atomically (F.takeChecks env.forwarder)
@@ -228,9 +246,9 @@ step env old now event = do
   -- per second even while the check queue remains busy.
   if now < old.nextTick && not (changedPeer || inspect || movement) && channels == old.channels
     then pure (old {known = heard})
-    else sweep env old round' heard inspect movement broker (M.map fst mappings)
+    else sweep env old {sleepOffset = offset, nextRead = if scan then now + 30 else old.nextRead} round' heard inspect movement broker mappings
 
-sweep :: World -> Loop -> Probe.Round -> P.Peers -> Bool -> Bool -> (Maybe Text, String) -> Map Bool Text -> IO Loop
+sweep :: World -> Loop -> Probe.Round -> P.Peers -> Bool -> Bool -> (Maybe Text, String) -> Map Bool Server.Mapping -> IO Loop
 sweep env old round' heard inspect movement broker stun = do
   let cfg = env.cfg
       metrics = env.metrics
@@ -282,7 +300,7 @@ sweep env old round' heard inspect movement broker stun = do
       then T.operation
         metrics
         T.Recheck
-        [ T.Cause (if movement then T.AddressChanged else T.PeerChanged),
+        [ T.Cause (case round'.uplink of Just (at, why) | at == now -> why; _ | movement -> T.AddressChanged; _ -> T.PeerChanged),
           T.Affected (if movement then M.size updated else S.size revised)
         ]
         success
@@ -313,7 +331,7 @@ sweep env old round' heard inspect movement broker stun = do
       -- A failed handover can leave a different generation on disk
       -- even if the next observation matches the last successful one.
       changed = old.retrying || (acknowledged && preparing old.awaiting) || not old.appliedOnce || old.applied /= routes || old.labels /= targets || not (S.null retired) || old.renumber /= renumber || not (M.null forgotten)
-  rotation <- requestRelay env round' old probed discovery.waiting
+  rotation <- requestRelay env round' old probed discovery
   awaiting <-
     if not changed
       then pure (if acknowledged then Nothing else old.awaiting)
@@ -358,9 +376,12 @@ sweep env old round' heard inspect movement broker stun = do
   forM_ (M.keys (M.difference old.statuses states)) $ \k -> T.setPeer metrics k Nothing
   forM_ (M.toList changes) $
     \(k, v) -> T.setPeer metrics k (Just v)
-  when (audit || changed || acknowledged || old.retrying || states /= old.statuses || broker /= old.lastBroker) $ do
+  wait <- if solicit then randomRIO (if now - env.started < 60 then (4, 6) else (20, 30)) else pure 0
+  let nextSolicit = if solicit then now + wait else old.nextSolicit
+  when (audit || changed || movement || acknowledged || old.retrying || states /= old.statuses || broker /= old.lastBroker) $ do
     stats <- F.measure env.forwarder now
     conflict <- readIORef env.lastConflict
+    observations <- D.snapshot env.history
     let mode r = case r.path of
           Direct c -> if onLink net c.address then "lan" else "direct"
           Punched _ -> "punched"
@@ -372,6 +393,19 @@ sweep env old round' heard inspect movement broker stun = do
               "overhead" .= r.overhead,
               "available" .= maybe False (P.ready now relay) (M.lookup k probed)
             ]
+        missing = M.keys (M.difference cfg.peers visible)
+        details =
+          [D.note "Paths" (Text.pack (show (length [() | T.Connected {} <- M.elems states])) <> " verified")]
+            ++ [D.note "Network" "waiting for the network manager" | isJust awaiting]
+            ++ [D.Entry "Network" (Text.pack (show why)) (Just at) Nothing | Just (at, why) <- [round'.uplink]]
+            ++ D.order cfg
+            ++ [D.note "NATS" (maybe "reconnecting" ("connected to " <>) (fst broker)) | not (null cfg.nats)]
+            ++ [D.note "TURN" (maybe "no allocation" (\s -> "using " <> s.name <> " over " <> Text.pack (show s.mode)) relay) | not (null cfg.turn)]
+            ++ [D.Entry "TURN retry" (maybe "peer check pending" ("peer advertises " <>) next) Nothing (Just at) | Just (at, next) <- [rotation.nextRotate]]
+            ++ discovery.diagnostics
+            ++ observations
+            ++ [D.Entry ("Peer " <> k) "no authenticated introduction" Nothing (Just nextSolicit) | k <- missing]
+            ++ concat [P.diagnostics now relay (name k) p | (k, p) <- M.toList probed, P.requested inv p]
     output
       "status.json"
       ( object
@@ -384,7 +418,8 @@ sweep env old round' heard inspect movement broker stun = do
             "rendezvous" .= snd broker,
             "natsServer" .= fst broker,
             "dht" .= discovery.status,
-            "stunServers" .= object ["ipv4" .= M.lookup False stun, "ipv6" .= M.lookup True stun],
+            "diagnostics" .= details,
+            "stunServers" .= object ["ipv4" .= fmap (.server) (M.lookup False stun), "ipv6" .= fmap (.server) (M.lookup True stun)],
             "turnServer" .= fmap (.name) relay,
             "relay" .= (show . (.mode) <$> relay),
             "unavailable" .= length (filter (== T.Unavailable) (M.elems states)),
@@ -393,7 +428,6 @@ sweep env old round' heard inspect movement broker stun = do
             "dropped" .= stats.dropped
           ]
       )
-  wait <- if solicit then randomRIO (if now - env.started < 60 then (4, 6) else (20, 30)) else pure 0
   pure
     ( Loop
         probed
@@ -409,10 +443,12 @@ sweep env old round' heard inspect movement broker stun = do
         (fmap (.lease) relay)
         channels
         (now + 1)
-        (if inspect then now + 30 else old.nextRead)
+        old.nextRead
         (if audit then now + 5 else old.nextAudit)
         (if refresh && audit then now + 120 else old.refresh)
-        (if solicit then now + wait else old.nextSolicit)
+        nextSolicit
+        old.sleepOffset
+        round'.uplink
         rotation
         True
         (if preparing awaiting then renumber else M.empty)
@@ -443,13 +479,14 @@ traffic env old = do
           pure (shared, True)
         Right pending -> pure (M.union shared pending, False)
 
-requestRelay :: World -> Probe.Round -> Loop -> P.Peers -> [Advert] -> IO Rotation
-requestRelay env r old peers pending = do
-  let via p = case p.current of Just (Relay lease _) -> Just lease; _ -> Nothing
+requestRelay :: World -> Probe.Round -> Loop -> P.Peers -> Dht.Report -> IO Rotation
+requestRelay env r old peers discovery = do
+  let pending = discovery.waiting
+      via p = case p.current of Just (Relay lease _) -> Just lease; _ -> Nothing
       using = isJust . via
       held = fmap (.lease) r.relay
-      failed p = maybe False (\since -> r.now - since >= 5) p.lost
-      targets = filter (\p -> (using p && P.ready r.now r.relay p) || (P.requested r.inventory p && (using p || failed p))) (M.elems peers)
+      retrying = filter (\p -> (using p && P.ready r.now r.relay p) || (P.requested r.inventory p && (using p || isJust p.lost))) (M.elems peers)
+      targets = filter (\p -> using p || maybe False (\since -> r.now - since >= 5) p.lost) retrying
       servers = length env.cfg.turn
       active = any (\p -> using p && P.ready r.now r.relay p) targets
       secure = any (any (\case Relay {} -> True; _ -> False) . M.keys . (.quarantine)) targets
@@ -459,32 +496,57 @@ requestRelay env r old peers pending = do
       -- Losing a peer is not evidence that the local lease has failed.
       -- Try the other carriers only when the peer still answers elsewhere,
       -- and keep a working lease if it serves even one other machine.
-      heard p =
-        maybe False (\at -> r.now - at < 25) p.lastExchange
-          || any advertising (M.findWithDefault [] p.advert.identity r.inventory.services)
-      advertising service = service.present && any ((== Relayed) . (.kind)) service.transport.candidates
+      -- The mesh may itself need this path to publish a new lease.
+      -- Prefer a recent round trip to its possibly older snapshot.
+      introductions p
+        | Just at <- p.lastExchange, r.now - at < 25 = [p.advert]
+        | otherwise = [s.transport | s <- take 1 (filter (.present) (M.findWithDefault [] p.advert.identity r.inventory.services))]
+      relaying = filter (any ((== Relayed) . (.kind)) . (.candidates)) (pending ++ concatMap introductions targets)
+      -- Give a different mapping time to work before TURN is due.
+      -- A steady relay or a long-absent peer must not keep republishing
+      -- transient mappings for every other peer on this machine.
+      recent = [ad | p <- retrying, Just since <- [p.lost], tryMapping r.now (max since (maybe since fst r.uplink)), ad <- introductions p]
+      stalled = S.fromList [isV6 c.address | ad <- discovery.explore ++ recent, Candidate kind c <- ad.candidates, kind == Mapped || (kind == Local && publicAddress r.net c.address)]
+      -- Only a single, unambiguous match in our own configuration may
+      -- influence a retry. Older peers and conflicting hints keep the
+      -- normal schedule. A hint never supplies an address to dial.
+      follow = do
+        local <- r.relay
+        hint : rest <- traverse (.relayId) relaying
+        guard (hint /= local.identifier && all (== hint) rest)
+        [match] <- pure [s.name | s <- env.cfg.turn, Check.relayId s == hint]
+        pure match
       prior = old.rotation
-      restart = not need || active || old.net /= r.net
-      checking = not (S.null remotes) && (any heard targets || secure || not (null pending))
+      checking = not (S.null remotes) && (not (null relaying) || secure)
       -- Peers on different servers must not keep trading places. Give
       -- one end time to try the other's server before the other moves.
       later = servers > 1 && any (\ad -> r.local.identity < ad.identity) (map (.advert) targets ++ pending)
       -- Only a previously proven channel can fail quickly. Its
       -- replacement still needs time to reach the other machine.
-      grace = if any (\p -> using p && via p == held) targets then 4 else 15
+      hintGrace = 5
+      grace
+        | any (\p -> using p && via p == held) targets = 4
+        | isJust follow = hintGrace
+        | otherwise = 15
       wait = grace * (if later then 2 else 1) * 2 ^ min 3 (pass prior.attempts)
       pass n = div n servers
+      elapsed = maybe False (\(due, target) -> target == follow && r.now >= due) prior.nextRotate
       rotation
-        | restart = Rotation prior.revision 0 Nothing
-        | held == Nothing || old.lastRelay /= held || (servers == 1 && prior.attempts >= 2) = prior {nextRotate = Nothing}
+        | not need || old.net /= r.net = Rotation prior.revision 0 Nothing
+        | held == Nothing || old.lastRelay /= held = prior {nextRotate = Nothing}
+        | Policy.retryRelay active checking elapsed = Rotation (prior.revision + 1) (prior.attempts + 1) Nothing
+        | active = Rotation prior.revision 0 Nothing
+        | servers == 1 && prior.attempts >= 2 = prior {nextRotate = Nothing}
         -- A peer briefly withdraws its address while changing carriers.
         -- Give its next address time to answer without restarting the
         -- entire wait each time it moves.
-        | not checking = prior {nextRotate = max (r.now + grace) <$> prior.nextRotate}
-        | Just due <- prior.nextRotate =
-            if r.now >= due then Rotation (prior.revision + 1) (prior.attempts + 1) Nothing else prior
-        | otherwise = prior {nextRotate = Just (r.now + wait)}
-  Server.requireRelay env.socket (if need then Just (Server.Demand remotes secure rotation.revision (pass rotation.attempts)) else Nothing)
+        | not checking = prior {nextRotate = (\(due, target) -> (max (r.now + min grace hintGrace) due, target)) <$> prior.nextRotate}
+        | Just (_, target) <- prior.nextRotate, target == follow = prior
+        | Just (due, _) <- prior.nextRotate = prior {nextRotate = Just (min (r.now + wait) (max (r.now + hintGrace) due), follow)}
+        | otherwise = prior {nextRotate = Just (r.now + wait, follow)}
+  when (not (null (drop 1 env.cfg.stun))) (Server.explore env.socket stalled)
+  when (rotation.revision /= prior.revision) $ T.recovery env.metrics (if isJust follow then T.RelayMatch else T.RelayRetry)
+  Server.requireRelay env.socket (if need then Just (Server.Demand remotes secure rotation.revision (pass rotation.attempts) follow) else Nothing)
   pure rotation
 
 apply :: World -> LocalNetwork -> Loop -> Map Identity Route -> S.Set IP -> IO (Maybe Pending)

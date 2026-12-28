@@ -95,17 +95,21 @@ open (Slot _ public cipher) (Item serial value signature) = do
 -- Keep the whole KRPC datagram under 1024 bytes, including twelve IPv6
 -- candidates, and do not disclose their number or families by length.
 payloadSize :: Int
-payloadSize = 1 + 32 + 2 + 1 + 12 * 20
+payloadSize = 1 + 32 + 2 + 1 + candidateLimit * 20
 
 encode :: Advert -> ByteString
-encode (Advert (Identity ident) candidates budget) =
+encode (Advert (Identity ident) candidates budget hint) =
   let bytes = L.toStrict $ runPut $ do
         putWord8 1
         putByteString ident
         putWord16be (maybe 0 fromIntegral budget)
         putWord8 (fromIntegral (length candidates))
         mapM_ putCandidate candidates
-   in bytes <> B.replicate (payloadSize - B.length bytes) 0
+      space = payloadSize - B.length bytes
+      -- Old readers ignore the padding. Never drop a candidate to
+      -- make room for a hint or change the signed item's length.
+      extra = case hint of Just (RelayId tag) | B.length tag <= space -> tag; _ -> B.empty
+   in bytes <> extra <> B.replicate (space - B.length extra) 0
   where
     putCandidate (Candidate kind (Contact ip port)) = do
       putWord8 (case kind of Local -> 0; Mapped -> 1; Relayed -> 2)
@@ -121,9 +125,10 @@ decode = do
   ident <- Identity <$> getByteString 32
   budget <- fromIntegral <$> getWord16be
   count <- fromIntegral <$> getWord8
-  when (count > 12) (fail "too many candidates")
+  when (count > candidateLimit) (fail "too many candidates")
   candidates <- replicateM count getCandidate
-  pure (parseMaybe (parseAdvert ident candidates) (if budget == 0 then Nothing else Just budget))
+  hint <- relayIdFrom . L.toStrict . L.take 8 <$> getRemainingLazyByteString
+  pure (parseMaybe (parseAdvert ident candidates (if budget == 0 then Nothing else Just budget)) hint)
   where
     getCandidate = do
       kind <-

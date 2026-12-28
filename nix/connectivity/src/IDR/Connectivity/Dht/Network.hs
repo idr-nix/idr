@@ -4,7 +4,7 @@
 -- Outbound-only Mainline DHT client (BEPs 5, 32, 43 and 44). A traversal
 -- keeps its socket through the put because tokens belong to the requester.
 -- It never answers queries or shares the machine's service socket.
-module IDR.Connectivity.Dht.Network (Client, new, onUplink, Result (..), exchange) where
+module IDR.Connectivity.Dht.Network (Client (metrics, ipv6), new, onUplink, Result (..), exchange) where
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (bracket)
@@ -72,7 +72,7 @@ onUplink client ad = case addresses Mapped ++ addresses Local of
           byte n = fromIntegral (crc `shiftR` n)
        in B.pack [byte 24, byte 16, (byte 8 .&. 248) .|. (B.index seed 2 .&. 7)]
 
-data Result = Unavailable | Refused | Stored | Read !(Maybe (Integer, Advert))
+data Result = Unavailable | Refused | Stored | Invalid | Read !(Maybe (Integer, Advert))
 
 exchange :: Client -> R.Slot -> Maybe Advert -> IO Result
 exchange client slot update =
@@ -115,6 +115,7 @@ exchange client slot update =
       let ordered = sortOn (Down . fst) [(n, fields) | (_, fields) <- replies, Just (BInteger n) <- [M.lookup "seq" fields]]
           latest = listToMaybe (mapMaybe (readItem slot time) ordered)
       case update of
+        Nothing | not (null ordered) && not (isJust latest) -> pure Invalid
         Nothing -> pure $! Read latest
         Just ad -> do
           let sequence' = maybe time (max time . (+ 1) . fst) latest

@@ -36,6 +36,7 @@ data Round = Round
     relay :: Maybe Server.RelayInfo,
     channels :: S.Set Contact,
     now :: Double,
+    uplink :: Maybe (Double, T.Trigger),
     sources :: Sources,
     retired :: S.Set IP
   }
@@ -82,7 +83,7 @@ send r local target message = do
 query :: Round -> Maybe Text -> Maybe Identity -> Maybe IP -> Server.Origin -> RequestPath -> Bool -> IO ()
 query r name ident local target mode blocked = do
   let shared = mode /= Native
-      challenge = Ck.token r.keys r.now ("query" <> scope name ident target shared blocked)
+      challenge = Ck.token r.keys r.now ("query" <> scope name ident target shared blocked) Nothing
   send r local target (Ck.Message Ck.Query name ident r.local challenge "" shared (mode == SharedOnly) blocked)
   forM_ (via target shared) $ \path -> T.probed r.metrics (pathMetric r path) T.Sent 1
 
@@ -122,30 +123,34 @@ consume r peers packets = do
               _ -> False
           answer step challenge = send r local reply (Ck.Message step msg.group (Just remote) r.local challenge msg.challenge msg.shared sharedOnly msg.blocked)
           receipt = "answer" <> C.pack (show (remote, sharedOnly)) <> context
+          localHint = case source of Server.Broker {} -> r.local.relayId; _ -> Nothing
           record = do
             let path = via source (msg.shared || sharedOnly)
             forM_ path $ \p -> T.probed r.metrics (pathMetric r p) T.Answered 1
             let unchanged = case M.lookup remote peers of
                   Just p ->
                     p.current == path
-                      && p.advert == msg.advert
+                      && p.advert {relayId = Nothing} == msg.advert
                       && all (`M.member` p.groups) msg.group
                       && P.ready r.now r.relay p
                   Nothing -> False
                 hold = if msg.step == Ck.Confirm then Just msg.blocked else Nothing
-                !proof = P.Proof msg.advert msg.group path sharedOnly hold local
+                advert = case (source, msg.step) of
+                  (Server.Broker {}, Ck.Answer) | any ((== Relayed) . (.kind)) msg.advert.candidates -> msg.advert {relayId = Ck.replyRelay msg.challenge}
+                  _ -> msg.advert
+                !proof = P.Proof advert msg.group path sharedOnly hold local
                 !urgent = changed || msg.blocked || not unchanged
             pure (proof : proofs, urgent)
       case msg.step of
         Ck.Query
           | Text.length msg.challenge == 32,
             Text.null msg.response ->
-              state <$ answer Ck.Answer (Ck.token r.keys r.now receipt)
+              state <$ answer Ck.Answer (Ck.token r.keys r.now receipt localHint)
         Ck.Answer
           | Text.length msg.challenge == 32,
-            Ck.matches r.keys r.now ("query" <> context) msg.response ->
+            Ck.matches r.keys r.now ("query" <> context) Nothing msg.response ->
               answer Ck.Confirm "" >> record
-        Ck.Confirm | Text.null msg.challenge, Ck.matches r.keys r.now receipt msg.response -> record
+        Ck.Confirm | Text.null msg.challenge, Ck.matches r.keys r.now receipt localHint msg.response -> record
         _ -> state <$ T.dropped r.metrics T.Forbidden 1
 
 -- Healthy peers need only one periodic check. An unanswered check
@@ -223,7 +228,12 @@ checkAll r changed revised solicit hints peers = do
                 | Just Direct {} <- p.current = if earlier then 6 else 9
                 | otherwise = if earlier then 10 else 14
               age = maybe interval (\o -> r.now - o.received) sample
-              urgent = changed || S.member ident revised || not active || null current
+              -- Retry quickly while either end of a moved link may
+              -- still be acquiring its route. A reply ends the burst.
+              recovering = case r.uplink of
+                Just (at, _) -> r.now - at < 5 && maybe True (\o -> o.received < at) sample
+                _ -> False
+              urgent = changed || recovering || S.member ident revised || not active || null current
               lost = age >= interval + 3
               due = urgent || age >= interval || isJust p.attempted || conflict p
               search = urgent || lost || r.now >= p.nextSearch
@@ -233,11 +243,11 @@ checkAll r changed revised solicit hints peers = do
               alternatives = [c | c <- allTargets, urgent || lost || (force c && search) || (better c && (search || followUp c))]
               targets = nubOrd ((if due then current else []) ++ alternatives)
           case p.current of
-            Just Punched {} | active && lost && not (null r.cfg.stun) -> Server.recheckMapping r.socket
+            Just Punched {} | active && (lost || isJust p.attempted) && not (null r.cfg.stun) -> Server.recheckMapping r.socket r.now
             _ -> pure ()
-          forM_ (take 12 (sortOn (P.preference r.net) targets)) $ \c ->
+          forM_ (take candidateLimit (sortOn (P.preference r.net) targets)) $ \c ->
             probe address (Just ident) p.quarantine c
-          when (broker && (changed || not active)) $
+          when (broker && (changed || recovering || lost || not active)) $
             query r address (Just ident) Nothing (Server.Broker (Ck.subject r.keys (Right ident))) Native False
           when search $ forM_ (M.toList p.groups) $ \(name, lastSeen) ->
             when (Just name /= address && r.now - lastSeen >= 60) $
@@ -246,6 +256,7 @@ checkAll r changed revised solicit hints peers = do
           jitter <- randomRIO (0.95, 1.05)
           let delay
                 | not active && not (P.requested r.inventory p) = 120
+                | recovering = 1
                 | Just since <- p.lost = min 15 (1 + (r.now - since) / 6)
                 | due = 3
                 | otherwise = max 0.35 (interval - age)

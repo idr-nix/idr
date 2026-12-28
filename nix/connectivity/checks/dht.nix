@@ -97,7 +97,9 @@
         data, sender = sock.recvfrom(2048)
         sock.sendto(data, sender)
   '';
-  participant = lan: host: group: {nodes, ...}: {
+  participant = lan: host: group: {nodes, ...}: let
+    relay = name: nodes.server.system.services.${name}.idr.connectivity.clients.${group}.endpoints.turn;
+  in {
     imports = [(behindNat lan host)];
     environment.systemPackages = [guest.socat];
     idr.connectivity = {
@@ -110,7 +112,24 @@
         domain = "192.168.3.1";
         priority = 10;
       };
-      turn.public = nodes.server.system.services.connectivity.idr.connectivity.clients.${group}.endpoints.turn;
+      # The caller can use only the backup. The listener must learn
+      # which equal-priority server to try through the encrypted record.
+      turn =
+        if host == 3
+        then {west = relay "backup";}
+        else
+          {
+            public = relay "connectivity" // {priority = 10;};
+          }
+          // lib.optionalAttrs (lan == 2) {
+            another =
+              relay "connectivity"
+              // {
+                port = 3491;
+                tlsPort = 5351;
+              };
+            shared = relay "backup";
+          };
       dht = {
         enable = true;
         bootstrap = {
@@ -134,7 +153,7 @@ in {
   defaults._module.args.inputs = top.inputs;
   nodes = {
     server = {config, ...}: {
-      imports = [(serverNode ["connectivity"])];
+      imports = [(serverNode ["connectivity" "backup"])];
       idr.network.physical.extraInputRules = "udp dport 6880-6883 accept";
       systemd.services.dht = config.idr.network.physical.units.service {
         serviceConfig.ExecStart = node;
@@ -199,7 +218,8 @@ in {
         return int(server.succeed("journalctl -u dht -o cat | grep -Ecx 'find_node|get|put'"))
 
     start_all()
-    server.wait_until_succeeds("""grep -F '"state":"current"' /run/idr-coturn-connectivity-turn/status.json""")
+    for service in ["connectivity", "backup"]:
+        server.wait_until_succeeds(f"""grep -F '"state":"current"' /run/idr-coturn-{service}-turn/status.json""")
     server.succeed("touch /run/corrupt", "systemctl start dht",
                    "head -c 32 /dev/urandom | base64 > /tmp/shared/old",
                    "head -c 32 /dev/urandom | base64 > /tmp/shared/new")
@@ -253,6 +273,12 @@ in {
         pid = alpha.succeed("systemctl show -P MainPID idr-connectivity")
         rotate(alpha, "old")
         retry(lambda _: reached(gamma, "relay"), timeout=timedelta(seconds=90))
+        assert status(gamma)["turnServer"] == "west"
+        assert status(alpha)["turnServer"] == "shared"
+        alpha.wait_until_succeeds("grep -F 'idr_connectivity_recovery_actions_total{action=\"relay_match\"}' /run/idr-connectivity/metrics.prom",
+                                  timeout=timedelta(seconds=20))
+        alpha.succeed("grep -F 'idr_connectivity_dht_results_total' /run/idr-connectivity/metrics.prom")
+        alpha.fail("idr-connectivity diagnose | grep -F 'TURN another '")
         echo(gamma)
         assert echo(beta) == first
         assert pid == alpha.succeed("systemctl show -P MainPID idr-connectivity")

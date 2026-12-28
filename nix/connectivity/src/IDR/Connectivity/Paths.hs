@@ -22,7 +22,9 @@ module IDR.Connectivity.Paths
     ready,
     requested,
     settled,
+    moved,
     reallocated,
+    diagnostics,
   )
 where
 
@@ -40,6 +42,7 @@ import Data.Set qualified as S
 import Data.Text (Text)
 import Data.Word (Word16)
 import GHC.Generics (Generic)
+import IDR.Connectivity.Diagnostics qualified as D
 import IDR.Connectivity.Local
 import IDR.Connectivity.Server (RelayInfo (..))
 import IDR.Connectivity.Types
@@ -202,11 +205,14 @@ confirm cfg self now proofs ps = (foldl' (learnProof now) admitted proofs, confl
 -- Refreshing a NAT binding can change its address. A proof for a new
 -- binding cannot be used as the second observation of an old one.
 learnProof :: Double -> Peers -> Proof -> Peers
-learnProof now ps (Proof ad group path requireShared remoteBlocked local) =
-  M.adjust learn ad.identity ps
+learnProof now ps (Proof offer group path requireShared remoteBlocked local) =
+  M.adjust learn offer.identity ps
   where
     learn before =
-      let direct ad' = filter ((== Local) . (.kind)) ad'.candidates
+      let -- The confirmation echoes our challenge and carries no hint
+          -- of its own. Keep the hint only for the same offer.
+          ad = if offer == before.advert {relayId = Nothing} then before.advert else offer
+          direct ad' = filter ((== Local) . (.kind)) ad'.candidates
           prior
             | now - before.lastHeard > 45 || (ad /= before.advert && direct ad /= direct before.advert) =
                 before {quarantine = M.filter (\case RetryAt {} -> True; _ -> False) before.quarantine}
@@ -233,23 +239,23 @@ learnProof now ps (Proof ad group path requireShared remoteBlocked local) =
                 _ -> p.remoteHold,
               groups = maybe p.groups (\k -> M.insert k now p.groups) group,
               observations = case path of
-                Nothing -> retained p
-                Just key -> M.alter (Just . observe) key (retained p),
+                Nothing -> retained ad p
+                Just key -> M.alter (Just . observe) key (retained ad p),
               next = if p.advert /= ad then now else p.next,
               nextSearch = if p.advert /= ad then now else p.nextSearch
             }
     -- Even a fresh round trip via the broker can retire an outdated
     -- observation. Forward on the old path until a replacement works.
-    retained p = M.filterWithKey (\k _ -> not (superseded k) && (p.advert == ad || not (listed k p.advert) || listed k ad)) p.observations
+    retained ad p = M.filterWithKey (\k _ -> not (superseded k) && (p.advert == ad || not (listed k p.advert) || listed k ad)) p.observations
     -- With endpoint-dependent NAT the actual source may have never
     -- appeared in either advertisement. A newly proven binding to this
     -- same machine replaces that implicit mapping immediately.
     superseded old@(Punched c)
       | Just (Punched replacement) <- path =
-          c /= replacement && isV6 c.address == isV6 replacement.address && not (listed old ad)
+          c /= replacement && isV6 c.address == isV6 replacement.address && not (listed old offer)
     superseded old@(Direct c)
       | Just (Direct replacement) <- path =
-          c /= replacement && isV6 c.address == isV6 replacement.address && not (listed old ad)
+          c /= replacement && isV6 c.address == isV6 replacement.address && not (listed old offer)
     superseded _ = False
     listed (Direct c) advert = Candidate Local c `elem` advert.candidates
     listed (Punched c) advert = any ((== c) . (.destination)) advert.candidates
@@ -305,6 +311,36 @@ settled sample = sample.received - sample.since >= 12
 
 requested :: Inventory -> Peer -> Bool
 requested inv p = not (M.null p.groups) || any (.present) (M.findWithDefault [] p.advert.identity inv.services)
+
+-- With the same addresses a live path can carry on while we check
+-- again. Clearing a hold must never promote an old alternative.
+moved :: Double -> Maybe RelayInfo -> LocalNetwork -> LocalNetwork -> Peer -> Peer
+moved now relay old net p =
+  let sameAddresses = old.assigned == net.assigned
+      keep = case p.current of
+        Just path | sameAddresses && ready now relay p -> M.restrictKeys p.observations (S.singleton path)
+        _ -> M.empty
+      fresh = p {observations = keep, attempted = Nothing, next = now}
+   in if sameAddresses && old.gateways == net.gateways
+        then fresh
+        else fresh {quarantine = M.empty, remoteHold = M.empty, strikes = M.empty}
+
+diagnostics :: Double -> Maybe RelayInfo -> Text -> Peer -> [D.Entry]
+diagnostics now relay name p = trouble ++ local ++ remote
+  where
+    label = "Peer " <> name
+    via (Direct c) = "direct " <> D.family (isV6 c.address)
+    via (Punched c) = "punched " <> D.family (isV6 c.address)
+    via Relay {} = "relay"
+    trouble
+      | Just (since, _) <- p.attempted = [D.Entry label "service traffic unanswered, checking the path" (Just since) (Just p.next)]
+      | ready now relay p = []
+      | otherwise = [D.Entry label (maybe "no verified path" (\path -> via path <> " awaiting confirmation") p.current) p.lost (Just p.next)]
+    local = [D.Entry label (via path <> " " <> message) Nothing retry | (path, hold) <- M.toList p.quarantine, let (message, retry) = explain hold]
+    remote = [D.Entry label (via path <> " held by peer") Nothing (Just until') | (path, until') <- M.toList p.remoteHold]
+    explain UntilChange = ("held until network change after repeated data loss", Nothing)
+    explain (RetryAt at) = ("held after unanswered traffic", Just at)
+    explain (Trial _ at _) = ("testing shared UDP after unanswered traffic", Just at)
 
 -- Proofs and traffic failures for a previous lease say nothing about
 -- the channels of a replacement lease, even at the same remote address.
