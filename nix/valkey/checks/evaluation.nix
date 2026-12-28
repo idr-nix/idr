@@ -86,14 +86,34 @@ top: {lib, ...}: {
           clients.shop = shop // {rules = ["on" "~orders:*" "+@all" "#${builtins.hashString "sha256" "x"}"];};
         };
       }).orders;
-    applicationMachine = machine {
-      shop = {
-        imports = [top.self.modules.service.mesh replicated.idr.valkey.clients.shop.module];
-        idr.mesh.id = shopId;
-        process.argv = ["/bin/shop"];
+    applicationMachine = settings:
+      machine {
+        shop = {
+          imports = [top.self.modules.service.mesh replicated.idr.valkey.clients.shop.module];
+          idr.mesh.id = shopId;
+          idr.valkey-client.shop = settings;
+          process.argv = ["/bin/shop"];
+        };
       };
-    };
-    application = applicationMachine.system.services.shop;
+    restarting = applicationMachine {};
+    reloading = applicationMachine {onChange = "reload";};
+    application = restarting.system.services.shop;
+    localApplication = password: let
+      services = evaluate {
+        orders = {
+          imports = [top.self.modules.service.valkey];
+          idr.network.join = "orders";
+          idr.valkey.clients.shop.passwords = [(secret password)];
+        };
+        shop = {
+          imports = [top.self.modules.service.mesh services.orders.idr.valkey.clients.shop.module];
+          idr.network.join = "orders";
+          idr.valkey-client.shop.onChange = "reload";
+          process.argv = ["/bin/shop"];
+        };
+      };
+    in
+      services.shop;
     automatic =
       (evaluate {
         orders = {
@@ -243,7 +263,16 @@ top: {lib, ...}: {
         && client.password.path == application.idr.secrets.valkey-shop.path
       ) "The client's options.";
       assert lib.assertMsg (application.idr.mesh.peers.${id}.psk ? source && application.idr.secrets.valkey-shop.source.exec == "printf %s one") "The application peers with the PSK's source, and provides the first password.";
-      assert lib.assertMsg (lib.elem application.idr.secrets.valkey-shop.restartTarget application.idr.secrets-restarts && lib.elem application.idr.secrets.valkey-shop.group applicationMachine.systemd.services.shop.serviceConfig.SupplementaryGroups) "The application's main unit reads the password and restarts for it.";
+      assert lib.assertMsg (lib.elem application.idr.secrets.valkey-shop.restartTarget application.idr.secrets-restarts && application.idr.secrets-reloads == null && lib.elem application.idr.secrets.valkey-shop.group restarting.systemd.services.shop.serviceConfig.SupplementaryGroups) "The application's main unit reads the password and restarts for it.";
+      assert lib.assertMsg (let
+        inherit (reloading.system.services.shop) idr;
+      in
+        idr.secrets-restarts == [] && idr.secrets-reloads == [idr.secrets.valkey-shop.reloadTarget] && lib.elem idr.secrets.valkey-shop.group reloading.systemd.services.shop.serviceConfig.SupplementaryGroups) "With onChange = reload, the main unit reads the password and reloads for it instead.";
+      assert lib.assertMsg (let
+        file = service: {inherit (service.idr.valkey-client.shop.password) path group reloadTarget;};
+        one = localApplication "one";
+      in
+        file one == file (localApplication "two") && one.idr.secrets-restarts == [] && failed one == []) "A local application that reloads keeps its file and group when another password comes first.";
       assert lib.assertMsg (failed standalone == [] && failed replicated == [] && failed clustered == [] && failed application == []) "Nothing refused: ${builtins.toJSON (failed standalone ++ failed replicated ++ failed clustered ++ failed application)}";
       # Refusals.
       assert lib.assertMsg (refuses

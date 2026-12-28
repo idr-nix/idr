@@ -429,8 +429,8 @@ in {
               Module for the application's service to import. With `meshId`
               it declares this service as the application's mesh peer with
               the same PSK. It provides the first password as the application's
-              secret, which the main unit reads and restarts for, and sets
-              `idr.valkey-client.${name}`.
+              secret, which the main unit reads and by default restarts for,
+              and sets `idr.valkey-client.${name}`.
             '';
           };
         };

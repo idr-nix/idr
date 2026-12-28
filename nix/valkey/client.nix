@@ -16,12 +16,21 @@
     else valkey.id;
   first = lib.head client.passwords;
   carried = !local && client.passwords != [] && first ? source;
+  reload = config.idr.valkey-client.${name}.onChange == "reload";
+  # Another local password can have another file and group. A running
+  # application needs the same ones when that password becomes the first.
+  steady = top.idr-lib.secretFrom "svc-${config.systemd.unitName}--valkey-${name}" {
+    secrets.PASSWORD = first;
+    template = "$PASSWORD";
+  };
   password =
     if carried
     then config.idr.secrets."valkey-${name}"
-    else if local && client.passwords != []
-    then first
-    else null;
+    else if !local || client.passwords == []
+    then null
+    else if reload
+    then steady
+    else first;
 in {
   _class = "service";
   key = "${toString ./client.nix}#${endpoint}#${name}";
@@ -63,7 +72,8 @@ in {
     };
 
     idr.secrets-used = lib.optional (local && password != null) password;
-    idr.secrets-restarts = lib.optional (password != null) password.restartTarget;
+    idr.secrets-restarts = lib.optional (!reload && password != null) password.restartTarget;
+    idr.secrets-reloads = lib.mkIf (reload && password != null) [password.reloadTarget];
     systemd.service.serviceConfig.SupplementaryGroups = lib.optional (password != null) password.group;
   };
 }

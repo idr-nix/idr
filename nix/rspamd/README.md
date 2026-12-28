@@ -161,6 +161,7 @@ system.services.scan = {config, ...}: let
   redis = config.idr.valkey-client.scan;
 in {
   imports = [store.idr.valkey.clients.scan.module];
+  idr.valkey-client.scan.onChange = "reload";
   idr.rspamd.local = {
     "redis.conf" = {
       servers = "${redis.host}:${toString redis.port}";
@@ -241,10 +242,11 @@ enabled, replicas restart in turn.
 
 Run `idr-rotate-keys --generated` for due PSKs and passwords, then deploy
 all affected machines. [Valkey](../valkey/README.md#users-and-passwords)
-accepts overlapping generated passwords. Its client module restarts each
-scanner when the password changes. For manual credentials, add the new
-password to the store first. Once all servers accept it, switch the
-scanners. Retire the old password after every scanner can use the new one.
+accepts overlapping generated passwords. With `onChange = "reload"` on its
+client, as above, each scanner reloads when the password changes. For
+manual credentials, add the new password to the store first. Once all
+servers accept it, switch the scanners. Retire the old password after every
+scanner can use the new one.
 
 With [monitoring](../../docs/monitoring.md) enabled, the collector
 scrapes `/metrics` from the controller over loopback. Keep the controller

@@ -80,7 +80,7 @@ then in `config.idr.valkey-client.<name>`.
 
 ```nix
 # nix/role/shop/nixos-module.nix
-top: {config, lib, ...}: let
+top: {config, lib, pkgs, ...}: let
   inherit (lib.importJSON ./meta.json) id;
   roleName = "shop-${id}";
   cfg = config.idr.roles.${roleName};
@@ -98,6 +98,8 @@ in {
       ];
       idr.mesh.id = id;
       # ... the shop's process
+      idr.valkey-client.shop.onChange = "reload";
+      systemd.service.serviceConfig.ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
       systemd.service.environment = {
         VALKEY_SENTINEL = "${valkey.host}:${toString valkey.sentinel.port}";
         VALKEY_PRIMARY_NAME = valkey.sentinel.primaryName;
@@ -111,11 +113,14 @@ in {
 
 Use a Sentinel-aware client that asks for the primary without a password
 or as its user. The module makes `orders` the shop's mesh peer with the
-same PSK, provides the first password on the shop's machines, lets the shop's
-main unit read it and restarts the unit when it changes. Other units read it
-with `valkey.password.group`. The client's name is the application's key in
-`idr.valkey-client`: an application that uses several Valkey services needs
-a different name in each, such as `shop-sessions`.
+same PSK, provides the first password on the shop's machines and lets the
+shop's main unit read it. Here the shop reads the file again on SIGHUP, and
+a new password reloads the unit. For a process that reads it only at
+startup, omit `onChange` and `ExecReload`: a new password then restarts the
+unit. Other units read it with `valkey.password.group`. The client's name is
+the application's key in `idr.valkey-client`: an application that uses
+several Valkey services needs a different name in each, such as
+`shop-sessions`.
 
 | `idr.valkey-client.<name>` | Value |
 |---|---|

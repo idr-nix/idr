@@ -26,6 +26,11 @@ in {
         cluster = readOnly types.bool "Whether the service is a Valkey Cluster, which the application reaches with a cluster client, from `host` and a port.";
         user = readOnly types.str "The user that the application logs in as.";
         password = readOnly (types.nullOr top.idr-lib.types.secret) "The user's first password, as a secret of the application's service, with `path` and `group`; null when the user has none.";
+        onChange = mkOption {
+          type = types.enum ["restart" "reload"];
+          default = "restart";
+          description = "How the main unit picks up a changed password. Reload requires an application that rereads the file at `password.path`.";
+        };
       };
     });
     default = {};
