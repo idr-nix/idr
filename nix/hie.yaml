@@ -34,6 +34,8 @@ cradle:
       component: "exe:idr-mesh-readiness"
     - path: "forgejo/programs"
       component: "exe:idr-forgejo"
+    - path: "weaviate/provision"
+      component: "exe:idr-weaviate-provision"
     - path: "nats/provision"
       component: "exe:idr-nats-provision"
     - path: "time/sources"

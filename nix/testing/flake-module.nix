@@ -40,6 +40,7 @@ in {
       ../rspamd/checks/service.nix
       ../temporal/checks/oidc.nix
       ../temporal/checks/service.nix
+      ../weaviate/checks/service.nix
     ]
     ++ lib.concatMap (directory: top.idr-lib.importModules directory top) [
       ../goose/checks

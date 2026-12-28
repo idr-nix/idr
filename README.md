@@ -170,6 +170,7 @@ and run `nix run "git+https://github.com/idr-nix/idr" -- idr-mk-project .`
 - [Kafka](./nix/kafka/README.md)
 - [step-ca](./nix/step-ca/README.md)
 - [Valkey](./nix/valkey/README.md)
+- [Weaviate](./nix/weaviate/README.md)
 - [Monitoring](./docs/monitoring.md)
   - [Telemetry](./nix/telemetry/README.md)
   - [Alloy collector](./nix/alloy/README.md)
