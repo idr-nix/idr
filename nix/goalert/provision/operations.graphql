@@ -1,0 +1,45 @@
+query Inventory(
+  $services: Boolean!, $serviceCursor: String!,
+  $policies: Boolean!, $policyCursor: String!, $steps: Boolean!, $pageSize: Int! = 8,
+  $rotations: Boolean!, $rotationCursor: String!,
+  $schedules: Boolean!, $scheduleCursor: String!
+) {
+  services(input: {first: 100, after: $serviceCursor}) @include(if: $services) {
+    nodes { id name description escalationPolicyID }
+    pageInfo { hasNextPage endCursor }
+  }
+  escalationPolicies(input: {first: $pageSize, after: $policyCursor}) @include(if: $policies) {
+    nodes {
+      id name description repeat
+      steps @include(if: $steps) { id delayMinutes multiAck actions { type args } }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+  rotations(input: {first: 100, after: $rotationCursor}) @include(if: $rotations) {
+    nodes { id name }
+    pageInfo { hasNextPage endCursor }
+  }
+  schedules(input: {first: 100, after: $scheduleCursor}) @include(if: $schedules) {
+    nodes { id name }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+
+mutation CreatePolicy($input: CreateEscalationPolicyInput!) {
+  createEscalationPolicy(input: $input) { id }
+}
+mutation UpdatePolicy($input: UpdateEscalationPolicyInput!) {
+  updateEscalationPolicy(input: $input)
+}
+mutation AddStep($input: CreateEscalationPolicyStepInput!) {
+  createEscalationPolicyStep(input: $input) { id }
+}
+mutation UpdateStep($input: UpdateEscalationPolicyStepInput!) {
+  updateEscalationPolicyStep(input: $input)
+}
+mutation CreateService($input: CreateServiceInput!) {
+  createService(input: $input) { id }
+}
+mutation UpdateService($input: UpdateServiceInput!) {
+  updateService(input: $input)
+}

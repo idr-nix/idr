@@ -1,0 +1,33 @@
+cabal-version: 3.0
+name:          idr-goalert-provision
+version:       0.1.0.0
+build-type:    Simple
+license:       MIT
+synopsis:      Reconcile GoAlert services and escalation policies
+
+executable idr-goalert-provision
+  default-language:   GHC2021
+  default-extensions:
+    DuplicateRecordFields
+    LambdaCase
+    OverloadedRecordDot
+    OverloadedStrings
+
+  ghc-options:        -Wall -Werror=incomplete-patterns -threaded
+  hs-source-dirs:     src
+  main-is:            Main.hs
+  other-modules:
+    Api
+    Policies
+
+  build-depends:
+    , aeson
+    , base
+    , bytestring
+    , containers
+    , filepath
+    , http-client
+    , http-types
+    , idr-common
+    , text
+    , time

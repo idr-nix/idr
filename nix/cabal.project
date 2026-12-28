@@ -39,4 +39,6 @@ packages:
   sonarqube/provision
   pdns/provision
   ntfy/relay
+  goalert/provision
   listmonk/provision
+  vaultwarden/client

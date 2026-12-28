@@ -24,6 +24,7 @@ in {
       ../etcd/admission/checks/admission.nix
       ../etcd/etcd-proxy/checks/etcd-proxy-service.nix
       ../gatus/checks/service.nix
+      ../goalert/checks/service.nix
       ../jellyfin/checks/service.nix
       ../listmonk/checks/service.nix
       ../livekit/checks/cluster.nix
@@ -46,6 +47,7 @@ in {
       ../sonarqube/checks/service.nix
       ../temporal/checks/oidc.nix
       ../temporal/checks/service.nix
+      ../vaultwarden/checks/service.nix
       ../weaviate/checks/service.nix
     ]
     ++ lib.concatMap (directory: top.idr-lib.importModules directory top) [
