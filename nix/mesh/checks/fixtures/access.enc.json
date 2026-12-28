@@ -1,0 +1,20 @@
+{
+  "signer_pub_unencrypted": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGu0YGKPsfGt4Vg4kRcVAdqpj5LvkPTMfrGjIsTvJzub",
+  "signer_next_pub_unencrypted": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE7VCQR8o++rwKNA5+ZvImynVSDGnoffemK6OWIKSC6L",
+  "signer_access_unencrypted": {
+    "version": 1,
+    "declarations": {
+      "aaaaaaaaaaaa": {
+        "version": 1,
+        "payload": "{\"version\":1,\"generation\":1,\"grant\":{\"cluster\":\"main\",\"ipv6Prefix\":\"fdb4:cb46:0ef1\",\"machine\":\"aaaaaaaaaaaa\",\"user\":\"mesh-alpha\",\"read\":[\"333333333333\"],\"write\":[\"222222222222\"]}}",
+        "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAga7RgYo+x8a3hWDiRFxUB2qmPku\n+Q9Mx+saMixO8nO5sAAAASaWRyLW1lc2gtYWNjZXNzLXYxAAAAAAAAAAZzaGE1MTIAAABT\nAAAAC3NzaC1lZDI1NTE5AAAAQDoQN0zukPd89gVbsbp/vCBvDQMkpxaTx8PB2BXRPKwvTa\ng0pA/qY9rlkuLS/V6mA67jfu/ppq8orP2aPKfsKww=\n-----END SSH SIGNATURE-----\n"
+      },
+      "bbbbbbbbbbbb": {
+        "version": 1,
+        "payload": "{\"version\":1,\"generation\":1,\"grant\":{\"cluster\":\"main\",\"ipv6Prefix\":\"fdb4:cb46:0ef1\",\"machine\":\"bbbbbbbbbbbb\",\"user\":\"mesh-beta\",\"read\":[\"222222222222\"],\"write\":[\"333333333333\"]}}",
+        "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAga7RgYo+x8a3hWDiRFxUB2qmPku\n+Q9Mx+saMixO8nO5sAAAASaWRyLW1lc2gtYWNjZXNzLXYxAAAAAAAAAAZzaGE1MTIAAABT\nAAAAC3NzaC1lZDI1NTE5AAAAQIvEkUHgn66MnXmq6vpxCdyLdN4qUg5BMbkdKY7yincM9x\nl26xu4kcfLHSgFEm/+I9+DtrOL1iSJgeSILjNoRgA=\n-----END SSH SIGNATURE-----\n"
+      }
+    },
+    "retired": {}
+  }
+}

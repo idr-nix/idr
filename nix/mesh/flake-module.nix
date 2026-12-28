@@ -1,5 +1,6 @@
 top: {lib, ...}: {
   imports = top.idr-lib.importApplyAll top [
+    ./checks/access.nix
     ./checks/connectivity.nix
     ./checks/cut-short.nix
     ./checks/isolation.nix

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import secrets
 import subprocess
+import tempfile
 
 file = Path("nix/machine/test-machine/config/generated.enc.json")
 calls = Path(".data/vendor-calls")
@@ -22,6 +23,23 @@ def rotate(*options, fail=False, **environment):
     )
     assert token not in result.stdout
     assert bool(result.returncode) == fail, result.stdout
+
+
+def check_access(document):
+    envelope = document["signer_access_unencrypted"]["declarations"]["111111111111"]
+    payload = json.loads(envelope["payload"])
+    assert payload["generation"] == 1
+    assert payload["grant"]["user"] == "mesh-test"
+    assert payload["grant"]["machine"] == "111111111111"
+    with tempfile.TemporaryDirectory() as tmp:
+        allowed, signature = Path(tmp) / "allowed", Path(tmp) / "signature"
+        allowed.write_text("operator " + document["signer_pub_unencrypted"] + "\n")
+        signature.write_text(envelope["signature"])
+        subprocess.run(
+            ["ssh-keygen", "-q", "-Y", "verify", "-f", allowed, "-I", "operator",
+             "-n", "idr-mesh-access-v1", "-s", signature],
+            input=envelope["payload"].encode(), check=True,
+        )
 
 
 def state():
@@ -58,6 +76,7 @@ def requests():
 
 
 generated = state()
+check_access(generated)
 assert "token" not in generated
 assert generated["password_previous"] == generated["password"]
 assert generated["password_previous_at_unencrypted"] == 0
@@ -105,6 +124,7 @@ subprocess.run(["sops", "rotate", "--in-place", file], check=True)
 assert json.loads(untouched)["token"] != json.loads(file.read_bytes())["token"]
 rotate(VENDOR_API_TOKEN=token)
 after = state()
+check_access(after)
 attempt, retried = requests()[2:]
 assert attempt == retried and retried[0] == "next"
 assert after["token_next"] == token + "-" + retried[1]
@@ -123,6 +143,7 @@ assert before["cache_pub_unencrypted"] in after["cache_trust_unencrypted"]
 
 rotate("--force", VENDOR_API_TOKEN=token)
 forced = state()
+check_access(forced)
 assert [slot for slot, _ in requests()[4:]] == ["current", "next"]
 encrypted = json.loads(file.read_bytes())
 for field in ("signer", "password", "token", "cache"):

@@ -30,6 +30,7 @@ executable idr-mesh
     MAlonzo.RTE
 
   other-modules:
+    IDR.Mesh.Access
     IDR.Mesh.Addresses
     IDR.Mesh.Agent
     IDR.Mesh.Apply

@@ -59,6 +59,37 @@
       select node (machine.config.idr.secrets-generators or []))
     machines);
 
+  # Access changes are signed once, in the checkout holding the authority.
+  # Only public declarations are exported to the enrolled machines.
+  enrolled = lib.concatMap (m: let
+    mesh = m.config.idr.mesh or {};
+  in
+    lib.optionals (mesh.enable or false)
+    (lib.concatMap (c: lib.optional (c.access ? signed) c.access.signed)
+      (lib.attrValues (mesh.etcd or {})))) (lib.attrValues machines);
+  groups = lib.groupBy (s: issuer s.authority) (lib.filter (s: local s.authority.file) enrolled);
+  grantsFor = name: let
+    grants = map (s: s.grant) groups.${name};
+    first = lib.head grants;
+  in
+    assert lib.assertMsg (lib.allUnique (map (g: g.machine) grants) && lib.allUnique (map (g: g.user) grants)) "Duplicate machine or etcd account for ${name}.";
+    assert lib.assertMsg (lib.all (g: g.cluster == first.cluster && g.ipv6Prefix == first.ipv6Prefix) grants) "Use a separate signing key for each mesh.";
+      lib.listToAttrs (map (g: lib.nameValuePair g.machine g) grants);
+  # The current key signs every change. Older controllers must already
+  # trust its successor and new controllers need the outgoing public key.
+  signing =
+    lib.mapAttrsToList (name: members: let
+      authority = (lib.head members).authority;
+    in {
+      file = relative authority.file;
+      inherit (authority) key;
+      node = null;
+      next = true;
+      public = true;
+      retainFor = 172800;
+    })
+    groups;
+
   # Follow derived inputs too. A blocked consumer may be on another host
   # or import just the SOPS source, without the owner's generation recipe.
   affected = reason: secret: let
@@ -100,6 +131,8 @@
     histories = lib.filter (r: r ? retainFor) group;
   in
     assert lib.assertMsg (owners != []) "Declare the generator for ${name} in the owning project before requesting its next value.";
+    assert lib.assertMsg (!(groups ? ${name}) || ((generate.ssh.type or null) == "ed25519" && lib.hasSuffix ".enc.json" file))
+    "Mesh authority ${name} needs a generated Ed25519 SSH key in a JSON SOPS file.";
     assert lib.assertMsg (lib.all (r: recipe r == recipe first) owners) "Conflicting generators or rotation policies for ${name}.";
     assert lib.assertMsg (key != "" && key != "sops" && !(lib.hasInfix "/" key) && !(lib.hasSuffix "_unencrypted" key)) "Choose a single private SOPS field for ${name}.";
     assert lib.assertMsg (lib.hasSuffix ".enc.json" file || lib.hasSuffix ".enc.yaml" file) "Use an .enc.json or .enc.yaml file for ${name}.";
@@ -107,16 +140,17 @@
     assert lib.assertMsg (!(generate ? ca) || lib.hasSuffix ".enc.json" file) "A certificate authority needs a JSON SOPS file for its public certificate: ${name}.";
     assert lib.assertMsg (!(generate ? acme) || (generate.acme.email != "" && generate.acme.domains != [])) "Set ACME email and domains for ${name}.";
       first
+      // lib.optionalAttrs (groups ? ${name}) {meshAccess = grantsFor name;}
       // {
         nodes = lib.unique (lib.filter (n: n != null) (map (g: g.node) group));
         next = lib.any (g: g.next) group || (generate ? nixSigningKey && first.rotate != null);
-        login = lib.any (g: g.login) group;
+        login = lib.any (g: g.login or false) group;
         retainFor = lib.foldl' lib.max 0 (map (g: g.retainFor) histories);
         retainPrivate = lib.any (g: !g.public) histories;
         blocked = lib.unique (lib.concatMap (field: map (b: b.reason) (blocks.${field} or [])) ([name] ++ outputs first));
       };
   job = d: "${d.file}#${d.key}";
-  rules = map (r: removeAttrs r ["node"]) (lib.mapAttrsToList combine (lib.groupBy job declared));
+  rules = map (r: removeAttrs r ["node"]) (lib.mapAttrsToList combine (lib.groupBy job (declared ++ signing)));
   # Reserve the next field even while unused. Its removal must never consume
   # another generator's current credential.
   outputs = r: let

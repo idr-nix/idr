@@ -41,8 +41,10 @@ local, so also set that user's `password` on the RBAC machines. Set
 `rotate = null` for a generated login password. The etcd user accepts one
 password at a time.
 
-On the RBAC machines, derive the etcd
-[users and roles](../etcd/README.md#users-and-roles):
+On the RBAC controller, derive the etcd [users and roles](../etcd/README.md#users-and-roles).
+By default a workload change requires deploying the controller with the
+new permissions. Use [signed access](#signed-access) to let enrolled
+machines update their own permissions during deployment.
 
 ```nix
 idr.etcd.clusters.main.rbac = lib.mkMerge [
@@ -117,6 +119,80 @@ Use `333333333333.mesh` to connect to the [ports the peer opens](#firewall)
 to this service. Mesh DNS records have a 5-second TTL. A workload uses at most
 4096 instances of each peer service; set `idr.mesh.peers.<id>.maxInstances` to
 change that.
+
+### Signed access
+
+An enrolled machine can add or retire workloads and change their peers
+without a deployment of the RBAC controller. A trusted operator signs the
+machine's complete list of service IDs. The controller grants read and
+write access to hosted services and read access to their peers. Disabled
+services keep their permissions until removed from the configuration.
+
+Use a separate signing key for each mesh. Declare it in the project that
+evaluates its machines. Here the controller is on `alpha`. Keep the
+[recipients](../../docs/mk-role.md#optional-secrets) of its dedicated SOPS
+file limited to the authorized operators and the controller machine.
+
+```nix
+# nix/machine/alpha/flake-module.nix
+top: {...}: {
+  idr.secrets.main-signing = {
+    sopsFile = ./config/mesh-signing.enc.json;
+    key = "signer";
+    generate.ssh.type = "ed25519";
+  };
+}
+```
+
+Add the authority to each machine's existing cluster settings. The
+identity defaults to `idr.preset.base.id`. On a machine without it, set
+`authorization.machine` to a unique stable ID of twelve lowercase hex digits.
+
+```nix
+# nix/machine/beta/config/mesh.nix
+top: {...}: {
+  idr.mesh.etcd.main.authorization.authority =
+    top.idr-lib.meshAuthority top.config.idr.secrets.main-signing;
+}
+```
+
+Configure the trusted authority independently on the controller. Retain
+the cluster's existing endpoint and password settings.
+
+```nix
+# nix/machine/alpha/config/etcd.nix
+top: {config, lib, ...}: {
+  idr.etcd.clusters.main.rbac = lib.mkMerge [
+    {
+      rootPassword = config.idr.secrets.etcd-root-password;
+      mesh.authority = top.idr-lib.meshAuthority top.config.idr.secrets.main-signing;
+    }
+    (top.idr-lib.meshRbac "main" top.inputs.self.nixosConfigurations)
+  ];
+}
+```
+
+Enter the development shell with signing access after changing the
+configuration. IDR writes the signatures to `signer_access_unencrypted`
+alongside the encrypted key. Commit the file with the configuration.
+CI can build a signed configuration without the signing key.
+
+Deploy the machines and controller in either order. An agent that
+switches first retries publication. A controller that switches first
+preserves the existing service grants until the first valid declaration.
+A new workload cannot register until both have upgraded. When startup
+depends on that registration, enroll with the existing workload set first.
+Once enrolled, deploy only the machines whose workloads or peers changed,
+in any order. Adding or removing a machine or changing its etcd login
+still requires a controller deployment.
+
+[Rotate the key](../../docs/key-rotation.md#generated-secrets) after
+deploying the prepared verification key on the controller. The new key
+signs all declarations. Deploy the controller and all enrolled machines
+within 24 hours of promotion, in any order. The previous key can verify
+requests for 48 hours. `--force` discards both former keys and can
+interrupt service until the new declarations and trust are deployed.
+See [checking access and limiting rollback](../../docs/mesh-operations.md#signed-access).
 
 ### Network placement for modular services
 

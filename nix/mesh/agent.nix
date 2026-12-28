@@ -77,7 +77,9 @@ in {
           ++ meshEtcd.targets
           ++ lib.optionals (!config.networking.useNetworkd) (map (interface: "network-addresses-${interface.name}.service") (lib.attrValues config.networking.interfaces));
         # A changed inventory reloads the agent, which reconciles its workloads.
-        reloadTriggers = [config.environment.etc."idr-mesh/services.json".source];
+        reloadTriggers =
+          [config.environment.etc."idr-mesh/services.json".source]
+          ++ lib.optional (config.environment.etc ? "idr-mesh/access.json") config.environment.etc."idr-mesh/access.json".source;
         unitConfig = {
           RequiresMountsFor = private;
           StartLimitIntervalSec = 0;

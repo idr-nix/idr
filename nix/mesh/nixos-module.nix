@@ -7,6 +7,7 @@ top: {
   inherit (lib) mkOption types;
   inherit (top.idr-lib) hardening;
   cfg = config.idr.mesh;
+  machineId = config.idr.preset.base.id or null;
   port = types.ints.between 1 65535;
   inherit (import ./paths.nix {inherit lib;}) identity shared;
   value = name: service: declaration: "${shared name service}/values/${service.id}/${declaration}.json";
@@ -175,6 +176,7 @@ in {
         }
       ];
     }
+    (importApply ./access.nix top)
     (importApply ./singleton.nix {inherit hardening setupExe meshServices;})
     (importApply ./health.nix {inherit hardening meshExe;})
     (importApply ./netd.nix {inherit hardening meshExe;})
@@ -267,6 +269,27 @@ in {
             example = lib.literalExpression ''{ sopsFile = ./mesh-etcd.enc.json; key = "password"; generate.password = {}; rotate = null; }'';
             description = "The etcd user's password. The RBAC machines also provide it from its source and become recipients of its SOPS file, so keep it in a file of its own; list RBAC machines of other projects in its recipientMachines. A reference stays local: also set the user's password on the RBAC machines.";
           };
+          authorization = mkOption {
+            type = types.nullOr (types.submodule {
+              options = {
+                authority = mkOption {
+                  type = top.idr-lib.types.meshAuthority;
+                  description = "Public signing authority returned by `idr-lib.meshAuthority` for this mesh.";
+                };
+                machine = mkOption {
+                  type = types.strMatching "[0-9a-f]{12}";
+                  default =
+                    if machineId != null
+                    then machineId
+                    else throw "Set idr.mesh.etcd.${name}.authorization.machine or idr.preset.base.id.";
+                  defaultText = lib.literalExpression "config.idr.preset.base.id";
+                  description = "Stable identity of this machine in the mesh. Use a different identity for each enrollment.";
+                };
+              };
+            });
+            default = null;
+            description = "Publish signed service permissions through this machine's own etcd user. Null leaves the workload list with the RBAC controller.";
+          };
           access = mkOption {
             type = types.raw;
             internal = true;
@@ -276,18 +299,35 @@ in {
               services = lib.filterAttrs (_: service: service.cluster == name) meshServices;
               write = lib.unique (lib.mapAttrsToList (_: service: service.id) services);
               peers = lib.concatMap (service: lib.attrNames service.peers) (lib.attrValues services);
-            in {
-              inherit (config) ipv6Prefix;
-              user = config.username;
-              # Other machines can provide a secret from its source, but not one
-              # that only names a file of this machine.
-              password =
-                if config.password ? source
-                then top.idr-lib.secretSourceOf config.password
-                else null;
-              inherit write;
-              read = lib.subtractLists write (lib.unique peers);
-            };
+              access = {
+                inherit (config) ipv6Prefix;
+                user = config.username;
+                inherit write;
+                read = lib.subtractLists write (lib.unique peers);
+              };
+            in
+              access
+              // {
+                # Other machines can provide a secret from its source, but not one
+                # that only names a file of this machine.
+                password =
+                  if config.password ? source
+                  then top.idr-lib.secretSourceOf config.password
+                  else null;
+              }
+              // lib.optionalAttrs (config.authorization != null) {
+                signed = {
+                  inherit (config.authorization) authority;
+                  grant =
+                    access
+                    // {
+                      cluster = name;
+                      inherit (config.authorization) machine;
+                      read = lib.sort builtins.lessThan access.read;
+                      write = lib.sort builtins.lessThan access.write;
+                    };
+                };
+              };
           };
         };
       }));

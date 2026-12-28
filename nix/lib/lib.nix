@@ -1951,11 +1951,37 @@ in
     };
 
     /**
+    Describe the public outputs of an operator's mesh signing key. Give this
+    to the enrolled machines and the RBAC controller. Neither needs the
+    secret file as a runtime credential.
+    */
+    meshAuthority = signer: let
+      owner = signer.generation or {};
+    in
+      assert lib.assertMsg ((owner.generate.ssh.type or null) == "ed25519" && owner.part == "private" && !owner.next && lib.hasSuffix ".enc.json" (toString owner.file))
+      "A mesh authority needs a generated Ed25519 SSH key in its own JSON SOPS file."; {inherit (owner) file key;};
+
+    types.meshAuthority = lib.types.submodule {
+      options = {
+        file = lib.mkOption {
+          type = lib.types.path;
+          description = "JSON SOPS file containing the public verification material.";
+        };
+        key = lib.mkOption {
+          type = lib.types.nonEmptyStr;
+          description = "Field name of the authority in its owning project.";
+        };
+      };
+    };
+
+    /**
     Derive etcd users and roles for the mesh agents of some machines in one of
     their `idr.mesh.etcd` clusters, for `idr.etcd.clusters.<name>.rbac`. Each
     machine that enables the mesh and declares that cluster gets its own user
-    and role named after the cluster's `username`: read and write on the
-    services it declares in the cluster, and read on their peers. The user's
+    and role named after the cluster's `username`. With signed authorization
+    the role starts with one request key. Otherwise its service permissions
+    are fixed at evaluation. Both modes grant read and write on hosted
+    services and read on their peers. The user's
     password is the cluster's `password` when that is a secret source: RBAC
     machines of the same project become recipients of its SOPS file, and
     those of other projects must be listed in its `recipientMachines`. When it

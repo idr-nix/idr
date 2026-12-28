@@ -131,7 +131,16 @@ def grant-permission [role: string, permission: record] {
   ectl role grant-permission ...$flags -- $role $permission.access ...$target | ignore
 }
 
-def main [settings: path] {
+# Only the signed controller owns these exact service ranges. Preserve
+# them across a static pass and during adoption by an existing machine.
+def mesh-permission [role: record, permission: record] {
+  if $role.meshAccess? == null or $permission.range_end != (prefix-end $permission.key) { return false }
+  let prefix = $"/idr/mesh/($role.meshAccess.ipv6Prefix)/services/"
+  let path = $permission.key | decode utf-8
+  ($path | str starts-with $prefix) and (($path | str substring ($prefix | str length)..) =~ '^[0-9a-f]{12}/$')
+}
+
+def main [settings: path, observer?: path] {
   let rbac = (open $settings)
   let root_password = (password root-password)
   # Validate all credentials before changing the cluster.
@@ -188,7 +197,7 @@ def main [settings: path] {
       | each {|permission| stored-permission $permission })
 
     for permission in $current {
-      if not ($desired | any {|candidate| same-range $candidate $permission }) {
+      if not (mesh-permission $role.value $permission) and not ($desired | any {|candidate| same-range $candidate $permission }) {
         revoke-permission $role.name $permission
       }
     }
@@ -228,4 +237,9 @@ def main [settings: path] {
     }
   }
   print "Reconciled etcd users and roles."
+  if $observer != null {
+    # The local agent may not yet have started. Never depend on its request.
+    ^systemd-notify --ready
+    exec $observer $settings
+  }
 }

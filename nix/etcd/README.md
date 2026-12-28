@@ -526,7 +526,10 @@ HTTPS port to the controller's sources until authentication is enabled.
 The controller enables authentication in a new cluster and applies user
 passwords, role assignments, and permissions on deployment or secret changes.
 It removes undeclared users and roles, except the built-in `root` account and
-role.
+role. With [signed mesh access](../mesh/README.md#signed-access), the
+same unit also watches for machine declarations. It updates enrolled
+roles as each declaration arrives. The controller does not need a new
+deployment for changes to an enrolled machine's workloads.
 
 A user's `password` can also be a
 [secret source](../secrets/README.md#secrets-in-module-options), such as a

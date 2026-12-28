@@ -59,9 +59,32 @@ top: {
           type = secret;
           description = "Root password, also used to bootstrap authentication in a new cluster.";
         };
+        mesh = {
+          authority = mkOption {
+            type = types.nullOr top.idr-lib.types.meshAuthority;
+            default = null;
+            description = "Public authority trusted by this controller for enrolled mesh users. Set it with `idr-lib.meshAuthority` independently of the clients.";
+          };
+          allowRollback = mkOption {
+            type = types.bool;
+            default = true;
+            description = "Accept earlier signed declarations above the stored floor. When disabled, acceptance raises the per-machine floor to the accepted generation.";
+          };
+          minimumGeneration = mkOption {
+            type = types.attrsOf types.ints.unsigned;
+            default = {};
+            description = "Minimum signed generation to accept, by enrolled etcd username. Raising a floor persists in this etcd cluster even if the option is later lowered.";
+          };
+        };
         roles = mkOption {
           default = {};
           type = types.attrsOf (types.submodule {
+            options.meshAccess = mkOption {
+              type = types.nullOr types.raw;
+              default = null;
+              internal = true;
+              description = "Identity enrolled by idr-lib.meshRbac for dynamic service permissions.";
+            };
             options.permissions = mkOption {
               default = [];
               type = types.listOf (types.submodule {

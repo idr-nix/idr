@@ -32,6 +32,7 @@ import Effectful.Concurrent.Async
 import Effectful.Concurrent.STM (atomically, newTVarIO, readTVarIO, registerDelay)
 import Effectful.Exception (bracket, trySync)
 import Effectful.Reader.Static (Reader, ask, asks, runReader)
+import IDR.Mesh.Access qualified as Access
 import IDR.Mesh.Addresses qualified as Addresses
 import IDR.Mesh.Common
   ( atomicWrite,
@@ -94,8 +95,13 @@ run config = withUnitQueries $ \query -> do
   inventoryNow <- Inventory.cachedReader
   registrar <- Instance.Registrar (healthPort config) query inventoryNow <$> Instance.readClusters (clustersFile config)
   signals <- Signals <$> STM.newTVarIO 0 <*> STM.newTVarIO True
-  -- systemd reloads the agent when the inventory changes.
-  void $ installHandler sigHUP (Catch (wake signals)) Nothing
+  reloads <- STM.newTVarIO 0
+  -- Only a deployment can change access. Workload status events also
+  -- wake the inventory supervisor, without touching the publisher.
+  let reload = STM.atomically $ do
+        modifyTVar' (changes signals) (+ 1)
+        modifyTVar' reloads (+ 1)
+  void $ installHandler sigHUP (Catch reload) Nothing
   -- Registrations of the previous run end with it.
   removePathForcibly Instance.registeredDirectory
   createDirectory Instance.registeredDirectory
@@ -118,6 +124,7 @@ run config = withUnitQueries $ \query -> do
     mapConcurrently_
       id
       ( [ followUnderlay (explicitAddresses config),
+          liftIO (Access.follow reloads (Instance.server <$> Instance.clusters registrar)),
           supervise,
           retireLoop
         ]

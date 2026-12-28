@@ -1,4 +1,5 @@
 use idr-common.nu [save-atomic]
+use idr-mesh-access.nu [mesh-access-plan sign-mesh-access]
 use idr-sops-stage.nu [current decode check-missing checked decrypt stage publish-candidate]
 
 export def rotation-metadata [secrets: record, field: string] {
@@ -168,6 +169,7 @@ def plans [file: string, rules: list, initialize: bool, force: bool, now: int, s
     if $previous != null and ($previous.version? != 1 or ($previous.id? | describe) != "string" or ($previous.next? | describe) != "bool") {
       error make {msg: $"Unknown generation metadata for ($file)#($key)"}
     }
+    let access = mesh-access-plan $rule $metadata ($previous.meshAccess? | default false)
     let counter = $previous.generation? | default 0
     if ($counter | describe) != "int" or $counter < 0 { error make {msg: $"Invalid generation for ($file)#($key)"} }
     # A password can have rotated before the service reserved login names.
@@ -205,29 +207,31 @@ def plans [file: string, rules: list, initialize: bool, force: bool, now: int, s
     let interval = $rule.rotate?.interval? | default ($saved.interval? | default ($env.IDR_ROTATION_DEFAULT_INTERVAL? | default "90day"))
     let age = $now - ($saved.modified_ts? | default $now | into int)
     let due = $age * 1sec >= ($interval | into duration)
-    let rotate = not $initialize and $rule.rotate != null and $key in $metadata and ($force or (not $enroll and $due and ($missing | is-empty)))
+    mut rotate = not $initialize and $rule.rotate != null and $key in $metadata and ($force or (not $enroll and $due and ($missing | is-empty)))
     if $rotate and $history.active {
       let message = $"Cannot rotate ($file)#($key) while the preceding generation is still in use"
       if $single { error make {msg: $message} }
       print --stderr $message
-      return null
+      if not ($access.changed? | default false) { return null }
+      $rotate = false
     }
     if $rotate and ($rule.blocked? | default [] | is-not-empty) {
       let message = $"Cannot rotate ($file)#($key): ($rule.blocked | str join ', ')"
       if $force or $single { error make {msg: $message} }
       print --stderr $message
-      return null
+      if not ($access.changed? | default false) { return null }
+      $rotate = false
     }
     let incomplete = $pair and ($"($key)_pub_unencrypted" not-in $metadata or ($rule.next and $"($pending)_pub_unencrypted" not-in $metadata))
     let refresh = $rotate or $enroll or ($missing | is-not-empty) or $saved == null
     let next = $rule.next or ($prepared and $initialize)
     let incompleteTrust = $nixKey and ($savedTrust == null or ($owned | any {|k| ($metadata | get -o $"($k)_pub_unencrypted") not-in $savedTrust}))
-    let change = $refresh or $incomplete or $incompleteTrust or ($prepared and not $next) or $history.refresh
+    let change = $refresh or $incomplete or $incompleteTrust or ($prepared and not $next) or $history.refresh or ($access.changed? | default false)
     # SSH host rotation can re-encrypt a SOPS file without issuing a
     # credential. Such a retry must reuse the provider operation.
     let generation = [($previous.id? | default "initial") $force]
     $rule | merge {
-      pending: $pending, owned: $owned, missing: $missing, change: $change
+      access: $access, pending: $pending, owned: $owned, missing: $missing, change: $change
       pair: $pair, scriptPublic: $scriptPublic, nixKey: $nixKey, trust: $trust, history: $history
       promote: $rotate, interval: $interval, generation: $generation, counter: $counter, next: $next, refresh: $refresh
     }
@@ -235,7 +239,8 @@ def plans [file: string, rules: list, initialize: bool, force: bool, now: int, s
   if ($fields | is-empty) or ($initialize and not ($fields | any {|f| $f.change})) { return null }
 
   let missing = $fields | get missing | flatten
-  check-missing $file $original $missing
+  let access = $fields | each {|f| if $f.access != null and $f.access.field not-in $metadata { $f.access.field } }
+  check-missing $file $original ($missing ++ $access)
   let data = if $original == null { {} } else { decrypt $file $initialize }
   if $data == null { return null }
   let changes = $fields | each {|f|
@@ -289,6 +294,10 @@ def candidate [plan: record, force: bool, now: int] {
     }) {
       error make {msg: $"Generator reused an old value for ($plan.file)#($key)"}
     }
+    if $f.access != null and ($f.access.changed or $f.promote) {
+      let access = sign-mesh-access $f.access $dir $current $f.promote
+      $updates = $updates | upsert $f.access.field $access
+    }
     $updates = $updates | merge (material $key $current)
     if $f.next {
       $updates = $updates | merge (material $pending $next)
@@ -324,6 +333,7 @@ def candidate [plan: record, force: bool, now: int] {
       version: 1, id: $id, next: $f.next, public: $f.pair, nixKey: $f.nixKey
       history: ($h.seconds > 0), retainFor: $h.seconds, retainPrivate: $h.private
     }
+    if $f.access != null { $stamp = $stamp | insert meshAccess true }
     if $f.generate.password? != null or $f.generate.random? != null {
       # Consumers with named login slots use the counter to choose the
       # active slot. Updating history alone must never switch logins.

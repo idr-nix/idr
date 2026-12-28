@@ -30,6 +30,19 @@ top: {config, ...}: let
   };
 in
   assert !(builtins.tryEval (top.idr-lib.secretFrom "unsupported" {nextOf = manual;}).path).success; {
+    idr.mesh = {
+      enable = true;
+      etcd.main = {
+        ipv6Prefix = "fd11:2222:3333";
+        endpoint = "http://127.0.0.1:2379";
+        username = "mesh-test";
+        password = s.installation;
+        authorization = {
+          machine = "111111111111";
+          authority = top.idr-lib.meshAuthority s.signer;
+        };
+      };
+    };
     idr.secrets = {
       signer = {
         inherit sopsFile;
