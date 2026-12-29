@@ -64,6 +64,7 @@ top: {lib, ...}: {
         };
       };
       client = nodes.alpha.system.services.shop.idr.valkey-client.shop;
+      proxy = nodes.alpha.system.services.cashier.idr.valkey-client.shop.primaryProxy;
     in {
       imports = [(lib.modules.importApply ./fixture.nix {inherit top;})];
       name = "valkey-standalone";
@@ -113,6 +114,27 @@ top: {lib, ...}: {
               }
             ];
           };
+          system.services.cashier = {config, ...}: let
+            local = config.idr.valkey-client.shop.primaryProxy;
+          in {
+            imports = [top.self.modules.service.mesh nodes.beta.system.services.orders.idr.valkey.clients.shop.module];
+            idr.mesh.id = shopId;
+            idr.valkey-client.shop.primaryProxy = {
+              enable = true;
+              localPassword = value "local-login";
+            };
+            process.argv = [
+              (lib.getExe pkgs.python3)
+              (toString (pkgs.writeText "cashier.py" (builtins.readFile ./cashier.py)))
+              local.socketPath
+              local.localPassword.path
+            ];
+            systemd.service.serviceConfig = {
+              DynamicUser = true;
+              RuntimeDirectory = "cashier";
+            };
+          };
+          specialisation.rotated.configuration.system.services.cashier.idr.secrets.valkey-shop = lib.mkForce new;
           # The shop's deployment with the new password.
           specialisation.rotated.configuration.system.services.shop.idr.secrets.valkey-shop = lib.mkForce new;
         };
@@ -188,6 +210,10 @@ top: {lib, ...}: {
             beta.fail("grep -r shop-password-old $(nix-store -qR $(readlink -f /etc/system-services/orders/valkey.json))")
 
         with subtest("a new password, narrower rules and a setting apply by reload"):
+            alpha.wait_for_file("/run/cashier/ready")
+            cashier = pid(alpha, "cashier")
+            client_socket = "${proxy.socketPath}"
+            assert "WRONGPASS" in alpha.succeed(in_app(alpha, f"valkey-cli -s {client_socket} PING", "cashier"))
             server = pid(beta, "orders")
             switch(beta, "both")
             alpha.succeed(shop("GET orders:1", "shop-password-old") + " | grep -x first")
@@ -201,6 +227,12 @@ top: {lib, ...}: {
             switch(beta, "narrowed")
             alpha.succeed(shop("GET orders:1", "shop-password-old") + " 2>&1 | grep WRONGPASS")
             alpha.succeed(shop("DEL orders:1") + " | grep NOPERM")
+            # The old password no longer works, so this fresh login proves the
+            # proxy picked up the new one. EXEC uses the pre-rotation connection.
+            alpha.wait_until_succeeds(in_app(alpha, f"valkey-cli -s {client_socket} --no-auth-warning -a local-login GET orders:1", "cashier") + " | grep -x first", timeout=30)
+            alpha.succeed("touch /run/cashier/finish")
+            alpha.wait_for_file("/run/cashier/committed", timeout=20)
+            assert pid(alpha, "cashier") == cashier
             assert admin(beta, "CONFIG GET maxmemory").splitlines()[1] == str(96 * 1024 * 1024)
             assert pid(beta, "orders") == server, "The server restarted for passwords, rules or a setting."
 

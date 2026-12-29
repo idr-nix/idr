@@ -63,6 +63,10 @@ top: {lib, ...}: {
             system.services.shop = {
               imports = [top.self.modules.service.mesh nodes.alpha.system.services.orders.idr.valkey.clients.shop.module application];
               idr.mesh.id = shopId;
+              idr.valkey-client.shop.primaryProxy = {
+                enable = true;
+                port = 6379;
+              };
             };
             environment.systemPackages = [python];
           };
@@ -79,6 +83,11 @@ top: {lib, ...}: {
           inherit (client.sentinel) port primaryName;
           password = client.password.path;
         }}')
+
+        def proxied_write(expected):
+            for listener in ["-s ${client.primaryProxy.socketPath}", "-h 127.0.0.1", "-h ::1"]:
+                beta.wait_until_succeeds(in_app(beta, f"valkey-cli {listener} SET proxied {expected}") + " | grep -x OK", timeout=30)
+            assert admin(members[expected], "GET proxied") == expected
 
         def address(machine):
             return machine.succeed("jq -r .state /srv/orders/instance-name.json").strip() + ".${dbId}.mesh"
@@ -166,6 +175,7 @@ top: {lib, ...}: {
                 machine.wait_until_succeeds("idr-valkey-cli orders --sentinel --raw SENTINEL PRIMARY valkey | grep -A1 -x num-other-sentinels | tail -n 1 | grep -x 2", timeout=60)
                 exported(machine)
             beta.wait_for_unit("shop.service")
+            proxied_write("alpha")
 
         with subtest("the exporter follows a Sentinel that restarts by itself"):
             crashed = beta.succeed("systemctl show orders-sentinel -P InvocationID").strip()
@@ -182,6 +192,7 @@ top: {lib, ...}: {
             wait_ready(alpha)
             assert info(alpha, "role") == "slave"
             kept(members[new], written("handover:"))
+            proxied_write(new)
             exported(alpha)
 
         with subtest("the primary's machine is lost and comes back as a replica"):
@@ -200,6 +211,7 @@ top: {lib, ...}: {
             down.add(lost)
             new = wait_primary(other_than=lost)
             keys = written("crash:")
+            proxied_write(new)
             assert int(admin(members[new], "EXISTS " + keys[-1])) == 1, "No write reached the new primary."
             down.remove(lost)
             members[lost].start()
@@ -234,6 +246,9 @@ top: {lib, ...}: {
             received = machine.succeed("sha256sum /srv/orders/data/dump.rdb.received")
 
         with subtest("a restart during the first copy keeps the empty replica out of failovers"):
+            # The snapshot is renamed before startup finishes. Let systemd arm
+            # the drain hook for this invocation before requesting another stop.
+            machine.wait_for_unit("idr-mesh-drain@orders.service", timeout=30)
             machine.succeed("systemctl restart orders.service")
             machine.wait_until_succeeds("idr-valkey-cli orders --raw INFO replication | grep -q master_link_status:down", timeout=60)
             assert admin(machine, "DBSIZE") == "0"

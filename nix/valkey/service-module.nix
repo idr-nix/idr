@@ -449,6 +449,8 @@ in {
               if tlsPort == 0
               then null
               else tlsPort;
+            inherit (cfg.sentinel) voters;
+            inherit (cfg.sentinel.monitor) quorum;
             sentinelPort =
               if sentinel
               then sentinelPort

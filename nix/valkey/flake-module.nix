@@ -20,6 +20,7 @@ top: {lib, ...}: {
       };
       packages = {
         idr-valkey = pkgs.callPackage ./programs {};
+        idr-valkey-proxy = pkgs.callPackage ./proxy {};
         idr-valkey-cli = pkgs.callPackage ./admin.nix {valkey = top.self.packages.${system}.valkey;};
       };
     };

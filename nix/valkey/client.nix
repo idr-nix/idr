@@ -16,7 +16,9 @@
     else valkey.id;
   first = lib.head client.passwords;
   carried = !local && client.passwords != [] && first ? source;
-  reload = config.idr.valkey-client.${name}.onChange == "reload";
+  own = config.idr.valkey-client.${name};
+  reload = own.onChange == "reload";
+  proxied = own.primaryProxy.enable;
   # Another local password can have another file and group. A running
   # application needs the same ones when that password becomes the first.
   steady = top.idr-lib.secretFrom "svc-${config.systemd.unitName}--valkey-${name}" {
@@ -28,13 +30,22 @@
     then config.idr.secrets."valkey-${name}"
     else if !local || client.passwords == []
     then null
-    else if reload
+    else if reload || proxied
     then steady
     else first;
+  consumed =
+    if proxied
+    then own.primaryProxy.localPassword
+    else password;
 in {
   _class = "service";
   key = "${toString ./client.nix}#${endpoint}#${name}";
-  imports = [(lib.modules.importApply ./client-options.nix top)] ++ lib.optional (!local) valkey.peerModule;
+  imports =
+    [
+      (lib.modules.importApply ./client-options.nix top)
+      (lib.modules.importApply ./primary-proxy.nix {inherit top name valkey;})
+    ]
+    ++ lib.optional (!local) valkey.peerModule;
 
   config = {
     assertions = [
@@ -72,8 +83,8 @@ in {
     };
 
     idr.secrets-used = lib.optional (local && password != null) password;
-    idr.secrets-restarts = lib.optional (!reload && password != null) password.restartTarget;
-    idr.secrets-reloads = lib.mkIf (reload && password != null) [password.reloadTarget];
-    systemd.service.serviceConfig.SupplementaryGroups = lib.optional (password != null) password.group;
+    idr.secrets-restarts = lib.optional (!reload && consumed != null) consumed.restartTarget;
+    idr.secrets-reloads = lib.mkIf (reload && consumed != null) [consumed.reloadTarget];
+    systemd.service.serviceConfig.SupplementaryGroups = lib.optional (consumed != null) consumed.group;
   };
 }

@@ -32,6 +32,7 @@ packages:
   coturn/supervisor
   oidc-tokens/login
   valkey/programs
+  valkey/proxy
   rustfs/programs
   forgejo/programs
   weaviate/provision

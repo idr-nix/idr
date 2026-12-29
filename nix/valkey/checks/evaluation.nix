@@ -98,6 +98,9 @@ top: {lib, ...}: {
     restarting = applicationMachine {};
     reloading = applicationMachine {onChange = "reload";};
     application = restarting.system.services.shop;
+    proxiedMachine = applicationMachine {primaryProxy.enable = true;};
+    proxied = proxiedMachine.system.services.shop;
+    proxy = proxied.idr.valkey-client.shop.primaryProxy;
     localApplication = password: let
       services = evaluate {
         orders = {
@@ -247,6 +250,8 @@ top: {lib, ...}: {
         (triggers changed).restartTriggers == (triggers {}).restartTriggers && (triggers changed).reloadTriggers != (triggers {}).reloadTriggers) "A live value reloads.";
       assert lib.assertMsg (lib.all (settings: (triggers settings).restartTriggers != (triggers {}).restartTriggers) [{databases = 4;} {"json.max-document-size" = 2048;} {maxmemory = "1gb";} {tls-port = 6381;}]) "Directives that Valkey reads at its start, and a directive added, restart.";
       assert lib.assertMsg (standalone.idr.secrets-restarts == ["ca-restart.target"] && lib.all (target: lib.elem target standalone.idr.secrets-reloads) ["cert-reload.target" "upstream-reload.target"]) "A secret's content in a live directive and a certificate reload; a secret's other file restarts.";
+      assert lib.assertMsg (!client.primaryProxy.enable && proxy.port == null && proxy.localPassword == null && lib.hasSuffix "/valkey.sock" proxy.socketPath) "The proxy is opt-in and defaults to a Unix socket without local authentication.";
+      assert lib.assertMsg (!(lib.elem proxied.idr.secrets.valkey-shop.group proxiedMachine.systemd.services.shop.serviceConfig.SupplementaryGroups) && !(lib.elem proxied.idr.secrets.valkey-shop.restartTarget proxied.idr.secrets-restarts)) "Only the proxy uses the upstream login, without restarting the application on rotation.";
       # The application gets its peer, its password and where to connect.
       assert lib.assertMsg (
         client.host

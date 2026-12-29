@@ -131,6 +131,55 @@ several Valkey services needs a different name in each, such as
 | `user` | The client's name |
 | `password` | The first password as a secret, with `path` and `group`, or `null` |
 
+### Local primary proxy
+
+For an application that takes one endpoint, enable a primary proxy in its
+client module. This works with a single Valkey server or with Sentinel.
+It needs the server's plaintext port and permission to run `ROLE`. The
+[mesh](../mesh/README.md) encrypts connections between machines. Valkey
+Cluster clients follow redirects and use the client module directly.
+
+```nix
+# In the application's role, orders is the database service as above.
+system.services.shop = {config, ...}: let
+  client = config.idr.valkey-client.shop;
+in {
+  imports = [orders.idr.valkey.clients.shop.module];
+  idr.mesh.id = id;
+  idr.valkey-client.shop.primaryProxy.enable = true;
+  systemd.service.environment.REDIS_SOCKET_PATH = client.primaryProxy.socketPath;
+  # ... the shop's process
+};
+```
+
+Each instance gets a Unix socket in a private directory shared with its
+proxy. For TCP, also set `primaryProxy.port = 6379;` and connect to
+`127.0.0.1:6379` or `[::1]:6379`. Only use TCP in a private network
+namespace. Everyone in that namespace can reach its loopback listeners.
+Give each proxy there a different port.
+
+The proxy logs in upstream as the client. Leave the application's username
+and password unset. If it needs a password, set `primaryProxy.localPassword`
+to an [IDR secret](../secrets/README.md). Give the application that
+password, with the user `default` or no user name. Its first command must
+then be `AUTH` or `HELLO` with `AUTH`. The local login is independent of
+the server's. The application's `onChange` policy applies to that local
+password. For direct access leave the proxy disabled.
+
+With Sentinel the proxy asks the ready Sentinels for the primary and
+requires a majority of voters and the configured quorum. It verifies the
+server's role before forwarding traffic. Each connection has its own
+upstream socket. `primaryProxy.maxConnections` defaults to 256 across the
+listeners. On loss of agreement or a primary change, applications must
+reconnect and renew subscriptions. The proxy never replays commands.
+Messages published during a gap in a subscription can be lost.
+
+Rotate the upstream password with the [overlap](#users-and-passwords)
+below. The proxy picks up a new password after verifying it on the
+primary. Existing sessions keep their login. The application and proxy
+stay running. Removing an old password is different from disconnecting
+the sessions that used it.
+
 ### A single server
 
 On the mesh omit `sentinel`, `memberPasswords` and the members' PSK.
