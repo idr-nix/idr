@@ -221,6 +221,17 @@ in {
     idr.ceph-client.${name} = {
       inherit (cluster) meshId;
       inherit settings;
+      # Pass the selected source through the gateway declaration without
+      # making the gateway machine a recipient of any user's S3 key.
+      rgwKey = lib.mkIf (lib.hasPrefix "client.rgw." client.entity) (grant: let
+        bucket = cluster.rgw.buckets.${grant.bucket} or null;
+        # RGW resolves a bare bucket name in the caller's tenant. The
+        # cluster uses the owner's tenant (bucketSpec in IDR.Ceph.Apply.Plan).
+        tenant = uid: builtins.match "([^$]+)[$].*" uid;
+      in
+        if bucket != null && tenant bucket.owner == tenant grant.user
+        then cluster.rgw.users.${grant.user}.keys.${grant.accessKey} or null
+        else null);
       conf = "/run/${runtime}/ceph.conf";
       inherit (client) entity;
       inherit keyring;

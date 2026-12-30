@@ -20,20 +20,21 @@ system.services.ceph.idr.ceph.cluster.rgw = {
 };
 ```
 
-Add Mimir as a peer of the RADOS gateway's service.
+On the RADOS gateway, give Mimir an S3 client. Include every replica's
+machine among the recipients of both the S3 key and the mesh PSK.
 
 ```nix
 # nix/role/gateway/nixos-module.nix, in the RADOS gateway role's config
-system.services.s3 = {config, ...}: {
-  idr.mesh.peers.cccccccccccc = {
-    psk = {sopsFile = ./mimir-peer.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    inbound.rgw = {proto = "tcp"; inherit (config.idr.ceph-rgw) port;};
-  };
+system.services.s3.idr.ceph-rgw.clients.mimir = {
+  meshId = "cccccccccccc";
+  psk = {sopsFile = ./mimir-peer.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  user = "mimir";
+  accessKey = "MIMIRMETRICS000001";
+  bucket = "mimir-blocks";
 };
 ```
 
-In the metrics role, import the RADOS gateway's peer module and use the S3
-key source that Ceph declares. `gateway.id` gives Mimir its
+In the metrics role, import the S3 client module. `gateway.id` gives Mimir its
 [gateway for the collectors](#settings-and-access).
 
 ```nix
@@ -43,23 +44,21 @@ top: {config, lib, ...}: let
   cfg = config.idr.roles.${roleName};
   machines = top.self.nixosConfigurations;
   s3 = machines.gateway-a.config.system.services.s3;
-  rgw = machines.storage-a.config.system.services.ceph.idr.ceph.cluster.rgw;
-  meshId = "cccccccccccc";
   mimirGatewayId = "cccccccccccd";
-  accessKey = "MIMIRMETRICS000001";
 in {
   key = toString ./nixos-module.nix;
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the metrics store role";
 
   config = lib.mkIf cfg.enable {
-    system.services.mimir = {
+    system.services.mimir = {config, ...}: let
+      storage = config.idr.ceph-rgw-client.mimir;
+    in {
       imports =
         [
           top.inputs.idr.modules.service.mimir
-          s3.idr.mesh.peers.${meshId}.module
+          s3.idr.ceph-rgw.clients.mimir.module
         ]
         ++ top.idr-lib.alloy.sinkModules {service = "alloy"; sink = "metrics"; id = mimirGatewayId;} machines;
-      idr.mesh.id = meshId;
       idr.dataDirs.default = {
         path = "/p1/mimir";
         requiredMount = true;
@@ -74,13 +73,13 @@ in {
           common.storage = {
             backend = "s3";
             s3 = {
-              endpoint = "${s3.idr.mesh.id}.mesh:${toString s3.idr.ceph-rgw.port}";
-              insecure = true;
-              access_key_id = accessKey;
-              secret_access_key = rgw.users.mimir.keys.${accessKey};
+              endpoint = storage.address;
+              insecure = !storage.tls;
+              access_key_id = storage.accessKey;
+              secret_access_key = storage.secretKey;
             };
           };
-          blocks_storage.s3.bucket_name = "mimir-blocks";
+          blocks_storage.s3.bucket_name = storage.bucket;
           limits.compactor_blocks_retention_period = "90d";
         };
       };
@@ -219,7 +218,8 @@ nsenter --net=/run/idr-mesh-netns/mimir/namespace \
 To rotate a Ceph S3 key:
 
 1. Deploy a second access key for the same user.
-2. Deploy the replicas with that key.
+2. Once Ceph accepts it, set `idr.ceph-rgw.clients.mimir.accessKey` on
+   the gateway and deploy the replicas.
 3. Remove the old key after all replicas use the new one.
 
 `systemctl status mimir.service` and its journal show the instance's

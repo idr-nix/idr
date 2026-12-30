@@ -52,6 +52,12 @@ in {
           readOnly = true;
           description = "The secret with the entity's keyring.";
         };
+        rgwKey = mkOption {
+          type = types.functionTo (types.nullOr top.idr-lib.types.secretSource);
+          internal = true;
+          readOnly = true;
+          description = "The S3 key source for a gateway client, or null if the user lacks that key or the bucket is undeclared in the user's tenant.";
+        };
         rbd = {
           deviceAllow = mkOption {
             type = types.listOf types.str;
@@ -174,5 +180,37 @@ in {
     });
     default = {};
     description = "The Ceph clusters that the service uses, by the names of its clients in them.";
+  };
+
+  options.idr.ceph-rgw-client = mkOption {
+    default = {};
+    description = "S3 connections supplied by imported RADOS gateway client modules.";
+    type = types.attrsOf (types.submodule ({config, ...}: let
+      output = type: description:
+        mkOption {
+          inherit type description;
+          readOnly = true;
+        };
+    in {
+      options = {
+        host = output types.str "The mesh DNS name of the gateway.";
+        port = output types.port "The gateway's S3 port.";
+        tls = output types.bool "Whether the gateway's selected frontend uses TLS.";
+        address = output types.str "The S3 host and port without the scheme.";
+        endpoint = output types.str "The S3 URL including the scheme and port.";
+        bucket = output types.str "The selected bucket's name.";
+        accessKey = output types.str "The S3 access key ID.";
+        secretKey = output top.idr-lib.types.secret "The selected S3 secret key on this application's machine.";
+        onChange = mkOption {
+          type = types.enum ["restart" "reload" "none"];
+          default = "restart";
+          description = "How the application picks up a changed secret key. Use reload if it rereads the file on reload, or none if it reads it at each use.";
+        };
+      };
+      config = {
+        address = "${config.host}:${toString config.port}";
+        endpoint = "http${lib.optionalString config.tls "s"}://${config.address}";
+      };
+    }));
   };
 }

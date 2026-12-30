@@ -91,11 +91,19 @@
     storage = common.cluster {
       idr.ceph = {
         inherit settings;
+        cluster.rgw = {
+          endpoint = "http://b2b2b2b2b2b2.mesh";
+          users."acme$writer".keys.AKIAWRITER = common.key "tenant-one";
+          users."acme$reader".keys.AKIAEXAMPLE = common.key "s3-secret" // {generate.random = {};};
+          users."other$reader".keys.AKIAOTHER = common.key "tenant-two";
+          buckets.orders.owner = "acme$writer";
+        };
         clients.rgw = {
           entity = "client.rgw.a";
           meshId = "b2b2b2b2b2b2";
           psk = common.key "client-psk";
           key = common.key "rgw-a";
+          caps.mon = "allow rw";
         };
       };
     };
@@ -276,6 +284,53 @@ in
     }
     {global.rgw_frontends = "\"beast ssl_endpoint=[::]:443\"";}
   ];
+  assert let
+    grant = {
+      meshId = "f6f6f6f6f6f6";
+      psk = common.key "client-psk";
+      bucket = "orders";
+      user = "acme$reader";
+      accessKey = "AKIAEXAMPLE";
+    };
+    gatewayService = clients:
+      (gateway {
+        settings.global.rgw_frontends = "beast ssl_port=8443";
+        overrides.idr.ceph-rgw.clients = clients;
+      }).system.services.rgw;
+    server = gatewayService {reader = grant;};
+    application = machine {
+      reader = {
+        imports = [top.self.modules.service.mesh server.idr.ceph-rgw.clients.reader.module];
+        process.argv = ["/bin/reader"];
+      };
+    };
+    reader = application.system.services.reader;
+    s3 = reader.idr.ceph-rgw-client.reader;
+    rejected = change: lib.any (lib.hasInfix "clients.reader") (failed (gatewayService {reader = grant // change;}));
+  in
+    !((gatewayService {}).idr.mesh.peers ? ${grant.meshId})
+    && failed server == []
+    && map (block: block.secret.rotationKey.key) server.idr.secrets-rotation-blocked == ["s3-secret"]
+    && server.idr.mesh.peers.${grant.meshId}.inbound.rgw.port == 8443
+    && reader.idr.mesh.id == grant.meshId
+    && reader.idr.mesh.peers.b2b2b2b2b2b2.psk.source.key == "client-psk"
+    && s3.endpoint == "https://b2b2b2b2b2b2.mesh:8443"
+    && s3.bucket == grant.bucket
+    && s3.accessKey == grant.accessKey
+    && s3.secretKey.source.key == "s3-secret"
+    && lib.hasInfix "svc-reader--" (toString s3.secretKey.path)
+    && lib.elem s3.secretKey.group application.systemd.services.reader.serviceConfig.SupplementaryGroups
+    && lib.elem s3.secretKey.restartTarget reader.idr.secrets-restarts
+    && lib.all (secret: secret.source.key or null != "s3-secret") server.idr.secrets-used
+    && lib.all rejected [
+      {bucket = "missing";}
+      {user = "other";}
+      {accessKey = "UNKNOWN";}
+      {
+        user = "other$reader";
+        accessKey = "AKIAOTHER";
+      }
+    ];
   assert consumer.idr.mesh.instanceName == null;
   assert (appWith perInstance).idr.mesh.instanceName.generate;
   assert let

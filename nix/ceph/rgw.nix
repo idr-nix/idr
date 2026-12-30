@@ -32,10 +32,47 @@ top: {
       zone = section.rgw_zone;
     }
     else null;
+  frontend = let
+    # Ceph takes an option from the first of these sections that sets it.
+    frontends = lib.findFirst (value: value != null) "beast" (map (section: client.settings.${section}.rgw_frontends or null) [client.entity "client" "global"]);
+    # Quotes around the value are ceph.conf's own.
+    words = lib.filter lib.isString (builtins.split "[ ,\"']+" (common.render frontends));
+    # The ports of `<prefix>port=` and of `<prefix>endpoint=`, whose port
+    # is the given one unless it names one.
+    portsOf = prefix: implied:
+      lib.concatMap (word: let
+        plain = builtins.match "${prefix}port=([0-9]+)" word;
+        endpoint = builtins.match "${prefix}endpoint=([[][0-9a-fA-F:.]*[]]|[^:]*)(:([0-9]+))?" word;
+      in
+        if plain != null
+        then plain
+        else if endpoint != null
+        then [
+          (
+            if lib.elemAt endpoint 2 == null
+            then implied
+            else lib.elemAt endpoint 2
+          )
+        ]
+        else [])
+      words;
+    plain = portsOf "" "80";
+    secure = portsOf "ssl_" "443";
+  in {
+    port = lib.toInt (lib.head (plain ++ secure ++ ["7480"]));
+    tls = plain == [] && secure != [];
+  };
 in {
   _class = "service";
   key = toString ./rgw.nix;
-  imports = [top.self.modules.service.preset (lib.modules.importApply ./client-options.nix top)];
+  imports = [
+    top.self.modules.service.preset
+    (lib.modules.importApply ./client-options.nix top)
+    (lib.modules.importApply ./rgw-clients.nix {
+      inherit top;
+      inherit (frontend) tls;
+    })
+  ];
 
   options.idr.ceph-rgw = {
     client = mkOption {
@@ -66,36 +103,7 @@ in {
 
     configData."rgw".text = "${client.entity}\n";
 
-    idr.ceph-rgw.port = let
-      # Ceph takes an option from the first of these sections that sets it.
-      frontends = lib.findFirst (value: value != null) "beast" (map (section: client.settings.${section}.rgw_frontends or null) [client.entity "client" "global"]);
-      # Quotes around the value are ceph.conf's own.
-      words = lib.filter lib.isString (builtins.split "[ ,\"']+" (common.render frontends));
-      # The ports of `<prefix>port=` and of `<prefix>endpoint=`, whose port
-      # is the given one unless it names one.
-      portsOf = prefix: implied:
-        lib.concatMap (word: let
-          plain = builtins.match "${prefix}port=([0-9]+)" word;
-          endpoint = builtins.match "${prefix}endpoint=([[][0-9a-fA-F:.]*[]]|[^:]*)(:([0-9]+))?" word;
-        in
-          if plain != null
-          then plain
-          else if endpoint != null
-          then [
-            (
-              if lib.elemAt endpoint 2 == null
-              then implied
-              else lib.elemAt endpoint 2
-            )
-          ]
-          else [])
-        words;
-      # The first plain port, else the first TLS one, else Ceph's default.
-      ports = portsOf "" "80" ++ portsOf "ssl_" "443";
-    in
-      if ports == []
-      then 7480
-      else lib.toInt (lib.head ports);
+    idr.ceph-rgw.port = frontend.port;
 
     idr.mesh.peers.${client.meshId} = {
       dependency = lib.mkDefault true;

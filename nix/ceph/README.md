@@ -975,8 +975,12 @@ By default, the gateway treats the Ceph cluster as a
 [deployment dependency](../mesh/README.md#health-checks-and-rolling-restarts).
 The unit can be active while it waits for monitors or OSDs. The mesh
 sends traffic once the gateway listens on its configured port.
-In the gateway's `idr.mesh.peers`, list the TCP port in `inbound` for
-each service that uses S3.
+For an S3 application, select a declared user, key and
+[bucket](#gateway-accounts-roles-and-buckets) in `idr.ceph-rgw.clients`.
+Choose the owner or another user in the same tenant with access to the bucket.
+The gateway grants the application's mesh ID access to its S3 port.
+The application gets all the permissions of that user. Choosing a bucket
+does not restrict the key to it or change any bucket policy.
 
 ```nix
 # nix/role/gateway/nixos-module.nix
@@ -987,17 +991,20 @@ in {
   # ... generated role declarations
 
   config = lib.mkIf cfg.enable {
-    system.services.s3 = {config, ...}: {
+    system.services.s3 = {
       imports = [
         top.inputs.idr.modules.service.ceph-rgw
         top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph.clients.rgw-a.module
       ];
       idr.mesh.id = "b2b2b2b2b2b2";
-      idr.mesh.peers."a1a1a1a1a1a1" = {
-        psk = {sopsFile = ./app-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-        inbound.rgw = {proto = "tcp"; inherit (config.idr.ceph-rgw) port;};
-      };
       idr.ceph-rgw.client = "rgw-a";
+      idr.ceph-rgw.clients.app = {
+        meshId = "a1a1a1a1a1a1";
+        psk = {sopsFile = ./app-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+        user = "acme$example";
+        accessKey = "AKIAEXAMPLE000000001";
+        bucket = "published";
+      };
     };
   };
 }
@@ -1008,10 +1015,47 @@ in {
 idr.roles."gateway-<id>".enable = true;
 ```
 
-On the application service (`a1a1a1a1a1a1`), declare the gateway as a
-peer with the same PSK. Its S3 URL is `http://b2b2b2b2b2b2.mesh`. See
-the mesh's [firewall](../mesh/README.md#firewall). For public access, route
-requests through an [Envoy ingress](../envoy/README.md#gateways).
+Import the client in the application. Include its machines among the
+recipients of the S3 key and the peer PSK. The gateway needs the PSK
+alone. This application reads the key from `$CREDENTIALS_DIRECTORY/s3-key`.
+
+```nix
+# nix/role/app/nixos-module.nix, in the role's config
+system.services.app = {config, ...}: let
+  s3 = config.idr.ceph-rgw-client.app;
+in {
+  imports = [
+    top.inputs.idr.modules.service.preset
+    top.inputs.idr.modules.service.mesh
+    top.self.nixosConfigurations.gateway-a.config.system.services.s3.idr.ceph-rgw.clients.app.module
+  ];
+  # ... application's process
+  systemd.service = {
+    environment = {
+      AWS_ENDPOINT_URL = s3.endpoint;
+      AWS_ACCESS_KEY_ID = s3.accessKey;
+      APP_BUCKET = s3.bucket;
+    };
+    serviceConfig.LoadCredential = "s3-key:${s3.secretKey.path}";
+  };
+};
+```
+
+Use `s3.address` for a host and port without the URL scheme. The gateway
+selects the first plain port, or the first TLS port if it serves only
+HTTPS. The client restarts on a changed secret key. For an application
+reading `s3.secretKey.path` directly, set `idr.ceph-rgw-client.app.onChange`
+to `"reload"` if it rereads the file on reload, or `"none"` if it reads
+the file at each use.
+
+Set `rotate = null` on generated S3 keys used by clients.
+To rotate a key while serving requests, first deploy a second key on the
+same user. Once the gateway accepts it, change the client's `accessKey`
+and deploy the applications. Retire the old key from the user once every
+replica reads its objects with the new key.
+
+For public access, route requests through an
+[Envoy ingress](../envoy/README.md#gateways).
 
 ### Gateway accounts, roles and buckets
 
@@ -1114,6 +1158,12 @@ Give both clusters the same `cluster.rgw.realm` and `zonegroup.name`.
 Give each its own `zone.name` and list its gateways' URLs in `zone.endpoints`.
 Declare users, accounts, roles, buckets and `zonegroup.settings` only on
 the master zone's cluster. The other zone syncs them from the master.
+
+Use `idr.ceph-rgw.clients` on gateways in the master zone. For a secondary
+zone, peer the application with its gateway explicitly. On the gateway,
+list its TCP port in `idr.mesh.peers.<applicationId>.inbound`.
+Give the application its key from the master cluster's
+`cluster.rgw.users.<uid>.keys.<accessKey>`.
 
 On the master, declare a user with `system = true`. Use that user's S3
 access key and secret as `zone.system_key` in both clusters.

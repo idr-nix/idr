@@ -38,18 +38,23 @@ system.services.ceph.idr.ceph.cluster.rgw = {
 };
 ```
 
-The replicas and the backend each reach the RADOS gateway with their own
-mesh ID.
+The replicas and the backend share Tempo's S3 settings, including the
+client's secret key. Give the backend its own mesh peer on the gateway.
 
 ```nix
 # nix/role/gateway/nixos-module.nix, in the role's config
 system.services.s3 = {config, ...}: {
-  # ... the RADOS gateway's imports and client
-  idr.mesh.id = "b2b2b2b2b2b2";
-  idr.mesh.peers = lib.genAttrs ["7e3900000001" "7e3900000002"] (_: {
-    psk = {sopsFile = ./tempo-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  idr.ceph-rgw.clients.tempo = {
+    meshId = "7e3900000001";
+    psk = {sopsFile = ./tempo-psk.enc.json; key = "replicas"; generate.wireguard.psk = true;};
+    user = "tempo";
+    accessKey = "AKIAEXAMPLE000000002";
+    bucket = "tempo-traces";
+  };
+  idr.mesh.peers."7e3900000002" = {
+    psk = {sopsFile = ./tempo-psk.enc.json; key = "backend"; generate.wireguard.psk = true;};
     inbound.rgw = {proto = "tcp"; inherit (config.idr.ceph-rgw) port;};
-  });
+  };
 };
 ```
 
@@ -61,8 +66,8 @@ declares for them. It grants the replicas and the backend what each needs.
 imports = [top.self.nixosConfigurations.traces-a.config.system.services.tempo.idr.tempo.replicas.kafka.module];
 ```
 
-The traces role takes the S3 key and the RADOS gateway's PSK from those
-declarations. It declares the brokers in `replicas.kafka`, which also sets
+The traces role imports the S3 client and the backend's mesh peer.
+It declares the brokers in `replicas.kafka`, which also sets
 `ingest.kafka.address`. The SOPS files include the replicas among their
 recipients, and the file of the Kafka PSK also the brokers. Each collector
 declares a sink named `traces` with the mesh ID of Tempo's gateway. Grafana
@@ -73,31 +78,27 @@ declares the data source `traces`.
 top: {config, lib, ...}: let
   roleName = "traces-${(lib.importJSON ./meta.json).id}";
   cfg = config.idr.roles.${roleName};
-  tempoId = "7e3900000001";
+  s3 = top.self.nixosConfigurations.gateway-a.config.system.services.s3.idr;
+  tempoId = s3.ceph-rgw.clients.tempo.meshId;
   backendId = "7e3900000002";
   tempoGatewayId = "7e3900000011";
-  accessKey = "AKIAEXAMPLE000000002";
-  ceph = top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph;
-  s3 = top.self.nixosConfigurations.gateway-a.config.system.services.s3.idr;
-  # What the replicas and the backend each need, by their mesh ID.
-  storageClient = id: {
-    idr.mesh.peers.${s3.mesh.id}.psk = s3.mesh.peers.${id}.psk;
-  };
 in {
   key = toString ./nixos-module.nix;
   options.idr.roles.${roleName}.enable = lib.mkEnableOption "the trace store role";
 
   config = lib.mkIf cfg.enable {
-    system.services.tempo = {
+    system.services.tempo = {config, ...}: let
+      storage = config.idr.ceph-rgw-client.tempo;
+    in {
       imports =
         [
           top.inputs.idr.modules.service.tempo
-          (storageClient tempoId)
+          s3.ceph-rgw.clients.tempo.module
           top.self.nixosConfigurations.grafana-1.config.system.services.grafana.idr.grafana.datasources.traces.module
         ]
         ++ top.idr-lib.alloy.sinkModules {service = "alloy"; sink = "traces"; id = tempoGatewayId;} top.self.nixosConfigurations;
       idr.mesh.id = tempoId;
-      services.backend = storageClient backendId;
+      services.backend.imports = [s3.mesh.peers.${backendId}.module];
       idr.tempo = {
         gateway.id = tempoGatewayId;
         replicas = {
@@ -113,13 +114,13 @@ in {
           storage.trace = {
             backend = "s3";
             s3 = {
-              endpoint = "${s3.mesh.id}.mesh:${toString s3.ceph-rgw.port}";
-              bucket = "tempo-traces";
+              endpoint = storage.address;
+              inherit (storage) bucket;
               region = "us-east-1";
-              insecure = true;
+              insecure = !storage.tls;
               forcepathstyle = true;
-              access_key = accessKey;
-              secret_key = ceph.cluster.rgw.users.tempo.keys.${accessKey};
+              access_key = storage.accessKey;
+              secret_key = storage.secretKey;
             };
           };
           backend_worker.compaction.block_retention = "168h";

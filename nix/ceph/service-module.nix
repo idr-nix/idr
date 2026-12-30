@@ -1851,6 +1851,7 @@ in {
           cluster = {
             inherit meshId fsid;
             inherit (cfg) mons package;
+            inherit (cfg.cluster) rgw;
             settings = let
               # Ceph reads the white space in an option's name as an underscore.
               declared = lib.mapAttrs (_: lib.mapAttrs' (name: lib.nameValuePair (lib.concatStringsSep "_" (lib.filter (part: part != "") (lib.splitString " " name))))) (lib.filterAttrs (section: _: lib.elem section ["global" "client" cfg.clients.${name}.entity]) cfg.settings);

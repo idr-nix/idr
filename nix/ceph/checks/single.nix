@@ -8,6 +8,7 @@ top: {lib, ...}: {
     gateway = "b2b2b2b2b2b2";
     consumer = "f6f6f6f6f6f6";
     accessKey = "AKIAIDRCEPHTEST00001";
+    replacement = "AKIAIDRCEPHTEST00002";
     single = rule: {
       application.rgw = {};
       properties = {
@@ -67,7 +68,7 @@ top: {lib, ...}: {
                   ];
                 };
                 endpoint = "http://${gateway}.mesh";
-                users.reports.keys.${accessKey} = common.key "s3-secret";
+                users.reports.keys.${replacement} = common.key "client-other";
                 buckets.orders.owner = "reports";
               };
             };
@@ -104,16 +105,20 @@ top: {lib, ...}: {
           memorySize = lib.mkOverride 40 5120;
           emptyDiskImages = lib.mkForce [2048 2048 2048];
         };
-        system.services.ceph = common.service (declaration {}) local;
+        # Both keys work until the application has switched.
+        system.services.ceph = common.service (declaration {idr.ceph.cluster.rgw.users.reports.keys.${accessKey} = common.key "s3-secret";}) local;
         system.services.s3 = {
           imports = [top.self.modules.service.ceph-rgw config.system.services.ceph.idr.ceph.clients.rgw-a.module common.manual];
           idr.mesh.id = gateway;
-          idr.mesh.peers.${consumer} = {
+          idr.ceph-rgw.clients.orders = {
+            meshId = consumer;
             psk = common.key "client-psk";
-            inbound.http = {
-              proto = "tcp";
-              port = 80;
-            };
+            bucket = "orders";
+            user = "reports";
+            accessKey =
+              if config.specialisation == {}
+              then replacement
+              else accessKey;
           };
           idr.ceph-rgw.client = "rgw-a";
         };
@@ -122,26 +127,44 @@ top: {lib, ...}: {
       };
 
       # A service that uses S3.
-      nodes.beta = {
-        environment.systemPackages = [
-          (pkgs.writeShellScriptBin "s3" ''
-            secret=$(cat /run/secrets/s3-secret)
-            exec nsenter --target "$(systemctl show shopper.service --property=MainPID --value)" --mount --net -- \
-              curl --noproxy '*' --silent --show-error --fail-with-body --max-time 20 \
-                --aws-sigv4 aws:amz:default:s3 --user "${accessKey}:$secret" "''${@:2}" "http://${gateway}.mesh$1"
-          '')
-        ];
-        idr.secrets.s3-secret = common.key "s3-secret";
-        system.services.shopper = {
-          imports = [top.self.modules.service.mesh common.manual];
-          idr.mesh.id = consumer;
-          idr.mesh.peers.${gateway}.psk = common.key "client-psk";
+      nodes.beta = {nodes, ...}: let
+        shopper = host: {config, ...}: let
+          s3 = config.idr.ceph-rgw-client.orders;
+        in {
+          imports = [top.self.modules.service.mesh common.manual host.system.services.s3.idr.ceph-rgw.clients.orders.module];
           process.argv = [(lib.getExe' pkgs.coreutils "sleep") "infinity"];
-          systemd.service.serviceConfig.DynamicUser = true;
+          systemd.service.serviceConfig = {
+            DynamicUser = true;
+            RuntimeDirectory = "shopper";
+            ExecReload = config.systemd.lib.escapeSystemdExecArgs [
+              (lib.getExe pkgs.curl)
+              "--noproxy"
+              "*"
+              "--silent"
+              "--show-error"
+              "--fail"
+              "--max-time"
+              "20"
+              "--aws-sigv4"
+              "aws:amz:default:s3"
+              "--variable"
+              "key@${s3.secretKey.path}"
+              "--expand-user"
+              "${s3.accessKey}:{{key:trim}}"
+              "--output"
+              "/run/shopper/body"
+              "${s3.endpoint}/${s3.bucket}/first"
+            ];
+          };
         };
+      in {
+        system.services.shopper = shopper nodes.alpha;
+        specialisation.changed.configuration.system.services.shopper = lib.mkForce (shopper nodes.alpha.specialisation.changed.configuration);
       };
 
-      testScript =
+      testScript = {nodes, ...}: let
+        key = nodes.beta.system.services.shopper.idr.ceph-rgw-client.orders.secretKey.path;
+      in
         common.tools
         + ''
           import json
@@ -164,8 +187,17 @@ top: {lib, ...}: {
           started(alpha, "s3", 600)
           started(beta, "shopper")
 
+          beta.succeed("install -m 0400 ${key} /run/first-key")
+          first = (
+              "nsenter --target $(systemctl show shopper.service --property=MainPID --value) --mount --net -- "
+              "curl --noproxy '*' --silent --show-error --max-time 20 --aws-sigv4 aws:amz:default:s3 "
+              "--variable key@/run/first-key --expand-user '${accessKey}:{{key:trim}}' http://${gateway}.mesh/orders/first"
+          )
+          fetch = "systemctl reload shopper && grep -x beta /run/shopper/body"
+
           with subtest("objects are on the slow devices, and their index is on the fast one"):
-              beta.wait_until_succeeds("s3 /orders/first -T /etc/hostname", timeout=600)
+              beta.wait_until_succeeds(first + " --fail -T /etc/hostname", timeout=600)
+              beta.succeed(fetch)
               settled()
               alpha.succeed(f"{rados} --pool s3.data ls | grep _first$")
               marker = alpha.succeed(gateway + "bucket stats --bucket orders | jq -r .id").strip()
@@ -200,6 +232,12 @@ top: {lib, ...}: {
               alpha.succeed("systemctl kill --signal=CONT ceph-osd-0")
               alpha.succeed("timeout 20 idr-ceph ceph rados --pool moving ls", admin + "osd unset nodown")
 
+          with subtest("the application reads the object with its new key before the old one retires"):
+              beta.succeed("/run/booted-system/specialisation/changed/bin/switch-to-configuration test")
+              beta.succeed("test -s ${key}")
+              beta.fail("cmp -s /run/first-key ${key}")
+              beta.wait_until_succeeds(fetch, timeout=60)
+
           with subtest("a changed setting restarts every OSD, and their only copies are served again"):
               alpha.fail(admin + "osd ok-to-stop 0")
               before = invocations()
@@ -207,7 +245,8 @@ top: {lib, ...}: {
               retry(lambda _: all(now != then for now, then in zip(invocations(), before)), timeout_seconds=240)
               for osd in range(3):
                   alpha.wait_until_succeeds(f"idr-ceph ceph ceph config show osd.{osd} osd_op_history_size | grep -x 30", timeout=60)
-              beta.wait_until_succeeds("s3 /orders/first | grep beta", timeout=60)
+              beta.wait_until_succeeds(first + " -o /dev/null -w '%{http_code}' | grep -x 403", timeout=120)
+              beta.wait_until_succeeds(fetch, timeout=60)
         '';
     };
   };
