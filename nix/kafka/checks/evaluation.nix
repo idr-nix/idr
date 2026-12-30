@@ -61,6 +61,37 @@ top: {lib, ...}: {
       reloadTarget = "rack-reload.target";
     };
     single = machine "single" [(broker {})];
+    local = machine "local" [
+      {
+        idr.network.namespaces.events = {};
+        system.services.lag = {
+          imports = [top.self.modules.service.kminion];
+          idr.network.join = "events";
+          idr.kminion.settings = {
+            kafka = {
+              brokers = ["broker.example.test:9093"];
+              sasl = {
+                enabled = true;
+                username = "lag";
+                password = rack;
+              };
+              tls = {
+                enabled = true;
+                certFilepath = "/run/test-cert";
+                keyFilepath = rack // {path = "/run/test-key";};
+              };
+            };
+            exporter = {
+              host = "::1";
+              port = 9181;
+              namespace = "orders";
+            };
+          };
+        };
+      }
+    ];
+    lag = local.system.services.lag;
+    lagUnit = local.systemd.services.lag;
     auto = machine "auto" [
       (broker {
         idr.dataDirs.default.path = "/persist/kafka";
@@ -168,6 +199,13 @@ top: {lib, ...}: {
           };
         };
       })
+      {
+        system.services.lag = {
+          imports = [top.self.modules.service.kminion];
+          idr.network.placement = "root";
+          idr.kminion.settings.kafka.sasl.password = "plaintext";
+        };
+      }
     ];
     # The client reaches another port; its module is imported elsewhere too.
     mismatch = machine "mismatch" [
@@ -197,6 +235,17 @@ top: {lib, ...}: {
     };
   in {
     checks.kafka-evaluation = assert failed single == [];
+    assert failed local == [];
+    assert lag.idr.telemetry.metrics.kminion.tcp.address == "::1";
+    assert lag.idr.telemetry.metrics.kminion.tcp.port == 9181;
+    assert lib.hasInfix "orders_exporter_up" lag.idr.telemetry.alerts.idr-kminion.rules.IdrKMinionIncomplete.expr;
+    assert lagUnit.serviceConfig.DynamicUser;
+    assert lib.any (lib.hasSuffix ":/run/test-key") lagUnit.serviceConfig.LoadCredential;
+    assert lib.any (lib.hasSuffix ":/run/test-secrets/rack") lagUnit.serviceConfig.LoadCredential;
+    assert lag.idr.secrets-restarts == [rack.restartTarget];
+    assert refuses wrong "Give KMinion lag a mesh ID";
+    assert refuses wrong "settings.kafka.brokers";
+    assert refuses wrong "Use runtime secrets for KMinion";
     assert failed alpha == [];
     assert failed auto == [];
     assert (mesh auto).instanceName.generate;
@@ -245,7 +294,10 @@ top: {lib, ...}: {
     assert refuses wrong "neither its clients nor the brokers: stranger";
     assert refuses mismatch "reaches the brokers on port 9092, but their idr.kafka.port is 19092";
     assert refuses mismatch "which is for the Kafka service ${kafkaId}";
-      pkgs.runCommand "kafka-evaluation" {nativeBuildInputs = [pkgs.jq];} ''
+      pkgs.runCommand "kafka-evaluation" {
+        nativeBuildInputs = [pkgs.jq];
+        checked = lagUnit.restartTriggers;
+      } ''
         jq -e '.controllers == 3 and .initialize' ${parameters auto}
         grep -Fx 'controller.listener.names = CONTROLLER' ${properties auto}
         grep -Fx 'node.id = 0' ${properties single}

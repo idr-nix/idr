@@ -4,6 +4,7 @@ top: {lib, ...}: {
     clusterId = "kQMBc5tiRbisTBRjHmF4FQ";
     check = name: {meshFixture, ...}: let
       strangerId = "4b61666b6103";
+      clients = ["app" "stranger"] ++ lib.optional (name == "kafka-replicas") "metrics";
       kcat = lib.getExe (pkgs.kcat.override {
         avro-c = null;
         libserdes = null;
@@ -33,7 +34,7 @@ top: {lib, ...}: {
             else nodes.gamma;
           broker = {
             # The modules of the clients, which declare the topic and grants.
-            imports = [top.self.modules.service.kafka] ++ map (client: clientHost.system.services.${client}.idr.kafkaClients.${kafkaId}.module) ["app" "stranger"];
+            imports = [top.self.modules.service.kafka] ++ map (client: clientHost.system.services.${client}.idr.kafkaClients.${kafkaId}.module) clients;
             idr.mesh.id = kafkaId;
             idr.kafka = {
               inherit clusterId;
@@ -98,6 +99,29 @@ top: {lib, ...}: {
                         patternType = "PREFIXED";
                       };
                       operations = ["READ"];
+                    };
+                  };
+                };
+              };
+              metrics = lib.mkIf (name == "kafka-replicas") {
+                imports = [top.self.modules.service.kminion];
+                idr.mesh.id = "4b61666b6104";
+                idr.kafkaClients.${kafkaId} = {
+                  psk.exec = "printf %s ${meshFixture.psk}";
+                  acls = {
+                    topic = {
+                      resource = {
+                        type = "TOPIC";
+                        name = "roundtrip";
+                      };
+                      operations = ["DESCRIBE" "DESCRIBE_CONFIGS"];
+                    };
+                    group = {
+                      resource = {
+                        type = "GROUP";
+                        name = "console-consumer-lag";
+                      };
+                      operations = ["DESCRIBE"];
                     };
                   };
                 };
@@ -349,6 +373,21 @@ top: {lib, ...}: {
                   machine.fail("journalctl -u kafka-access | grep -F 'update min.cleanable.dirty.ratio'")
               holder().wait_until_succeeds(f"grep -Eqx 'idr_kafka_access_applied_time_seconds [1-9][0-9]*' {metrics}", timeout=30)
 
+          group = inside(f"timeout 20 ${kcat} -b {bootstrap} -q -c 1 -X auto.offset.reset=earliest -G console-consumer-lag roundtrip")
+          scrape = inside("curl -fsS --max-time 8 http://127.0.0.1:8080/metrics", "metrics")
+
+          def lag_is(expected):
+              rc, body = gamma.execute(scrape)
+              metric = 'kminion_kafka_consumer_group_topic_lag{group_id="console-consumer-lag",topic_name="roundtrip"}'
+              return (rc == 0 and 'kminion_exporter_up{version="${pkgs.kminion.version}"} 1' in body.splitlines()
+                      and f"{metric} {expected}" in body.splitlines()
+                      and "kminion_kafka_consumer_group_topic_partition_lag{" not in body)
+
+          with subtest("KMinion sees the group's committed offset with read-only grants"):
+              gamma.succeed("systemd-analyze security --no-pager --threshold=15 metrics.service")
+              assert gamma.succeed(group).strip() == "before-stop"
+              retry(lambda _: lag_is(0), timeout_seconds=30)
+
           with subtest("a stopped bootstrap broker leaves a quorum and rejoins on empty storage"):
               # The voters keep alpha's old directory until it rejoins with a new one.
               voter = {}
@@ -382,6 +421,11 @@ top: {lib, ...}: {
 
               together(rejoined, lambda: consume(brokers["alpha"], messages))
               assert node_id(alpha) == ids["alpha"]
+
+          with subtest("KMinion sees one message of lag and the group catching up"):
+              retry(lambda _: lag_is(1), timeout_seconds=30)
+              assert gamma.succeed(group).strip() == "while-stopped"
+              retry(lambda _: lag_is(0), timeout_seconds=30)
 
           with subtest("a topic with more partitions than declared stays as it is, and its metric tells"):
               gamma.succeed(kafka("topics", bootstrap, "--alter", "--topic", "roundtrip", "--partitions", "2",

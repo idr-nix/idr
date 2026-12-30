@@ -103,6 +103,7 @@
 - [Temporal](./nix/temporal/README.md)
 - [YugabyteDB](./nix/yugabytedb/README.md)
 - [Kafka](./nix/kafka/README.md)
+- [KMinion](./nix/kminion/README.md)
 - [step-ca](./nix/step-ca/README.md)
 - [Valkey](./nix/valkey/README.md)
 - [Weaviate](./nix/weaviate/README.md)

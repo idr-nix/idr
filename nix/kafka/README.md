@@ -192,8 +192,8 @@ encrypts the connections. The controller listener is open only to the brokers.
 
 The JMX Exporter serves Kafka's broker, replication and controller metrics on
 the workload's loopback. The machine's
-[telemetry collector](../telemetry/README.md) reads them. Kafka logs to the
-journal.
+[telemetry collector](../telemetry/README.md) reads them. For consumer group
+lag and alerts, run [KMinion](../kminion/README.md). Kafka logs to the journal.
 
 Omit `replicas` for a single broker and controller with replication factor
 and minimum in-sync replicas of one. Without `idr.dataDirs.default.path`, it keeps its
