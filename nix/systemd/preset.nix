@@ -123,7 +123,8 @@ top: {
   placement = lib.concatMap (unit: let
     definition = config.systemd.services.${unit};
   in
-    lib.optional (definition.enable && (definition.reloadIfChanged || !definition.restartIfChanged)) {
+    # A template has no cgroup of its own. Each new instance gets the current slice.
+    lib.optional (!lib.hasSuffix "@" unit && definition.enable && (definition.reloadIfChanged || !definition.restartIfChanged)) {
       name = "${unit}.service";
       slice = definition.serviceConfig.Slice or "system.slice";
     }) (lib.attrNames definitions);
