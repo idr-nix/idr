@@ -134,6 +134,10 @@ def expose(slots):
 
 
 with subtest("The host registers both drivers with a worker in its own user namespace"):
+    # A newly enrolled kubelet refuses a nonempty root on its first start.
+    wait(f"test -s {runtime}")
+    run(inner + "test ! -e /var/lib/kubelet/plugins_registry")
+    run(inner + "test ! -e /var/lib/kubelet/plugins")
     run(f"systemctl start --no-block {isolated}-kubelet")
     wait(ctl + f"get csinode {node(isolated)} -o json | jq -e '.spec.drivers | length == 2'")
     certify(isolated, f"{restricted}isolation=userNamespace")

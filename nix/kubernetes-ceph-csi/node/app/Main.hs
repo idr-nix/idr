@@ -134,17 +134,17 @@ serve settings = do
   _ <- installHandler sigTERM (Catch (void (tryPutMVar stopping ()))) Nothing
   service <- start settings
   said <- newIORef Nothing
-  let wait e = do
+  let report e = do
         let reason = describe e
         before <- readIORef said
         when (before /= Just reason) $ writeIORef said (Just reason) >> logLine ("Waiting for the worker: " ++ reason)
-        paused service
-  readMVar stopping `race_` forever (trySync (currentWorker settings) >>= either wait (\worker -> writeIORef said Nothing >> generation service worker))
+      wait e = report e >> paused service
+      generation worker = do
+        result <- trySync (worksFor settings service worker `race_` superseded service worker)
+        either (\e -> report e >> threadDelay 2000000) (const (writeIORef said Nothing)) result
+  readMVar stopping `race_` forever (trySync (currentWorker settings) >>= either wait generation)
   where
     paused service = trySync (awaitChange service (either (const True) (const False) <$> trySync (currentWorker settings))) >>= either (const (threadDelay 2000000)) pure
-    generation service worker = do
-      result <- trySync (worksFor settings service worker `race_` superseded service worker)
-      either (\e -> logLine (describe e) >> threadDelay 2000000) pure result
     same worker = either (const False) (\found -> found.generation == worker.generation) <$> trySync (currentWorker settings)
     superseded service worker = do
       awaitChange service (same worker)
@@ -155,16 +155,18 @@ worksFor :: Settings -> Service -> Worker -> IO ()
 worksFor settings service worker = do
   let registration = settings.driver <> "-reg.sock"
       endpoint = T.intercalate "/" [worker.kubelet, "plugins", settings.driver, "csi.sock"]
+      root = T.unpack worker.kubelet
+  -- Kubelet creates both parents after checking that a new worker starts
+  -- with an empty root. Registering even one driver earlier blocks that check.
   withMounts worker $ \namespace ->
-    withWorkerDirectory namespace (T.unpack worker.kubelet) $ \kubelet -> do
-      uid <- owner worker
-      ensureDirectory kubelet "plugins" uid $ \plugins ->
-        ensureDirectory plugins settings.driver uid $ \plugin ->
-          ensureDirectory kubelet "plugins_registry" uid $ \registry -> do
-            node <- mkGrpcServer quiet (fromMethods (identity service settings) <> fromMethods (nodeMethods service settings))
-            register <- mkGrpcServer quiet (fromMethods (registrar settings endpoint))
-            logLine ("Serving " ++ T.unpack settings.driver ++ " for " ++ T.unpack worker.node ++ " in " ++ T.unpack worker.generation)
-            listen settings.state plugin uid "csi.sock" node (sweep `race_` (newIORef M.empty >>= reporting) `race_` (newIORef [] >>= checking) `race_` (answering Nothing >> listen settings.state registry uid registration register (forever (threadDelay 60000000 >> answering Nothing))))
+    withWorkerDirectory namespace (root </> "plugins_registry") $ \registry ->
+      withWorkerDirectory namespace (root </> "plugins") $ \plugins -> do
+        uid <- owner worker
+        ensureDirectory plugins settings.driver uid $ \plugin -> do
+          node <- mkGrpcServer quiet (fromMethods (identity service settings) <> fromMethods (nodeMethods service settings))
+          register <- mkGrpcServer quiet (fromMethods (registrar settings endpoint))
+          logLine ("Serving " ++ T.unpack settings.driver ++ " for " ++ T.unpack worker.node ++ " in " ++ T.unpack worker.generation)
+          listen settings.state plugin uid "csi.sock" node (sweep `race_` (newIORef M.empty >>= reporting) `race_` (newIORef [] >>= checking) `race_` (answering Nothing >> listen settings.state registry uid registration register (forever (threadDelay 60000000 >> answering Nothing))))
   where
     -- Kubelet calls the driver while it registers it. Without a driver there
     -- are no requests whose failures could raise an alert.
