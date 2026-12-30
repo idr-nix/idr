@@ -191,6 +191,29 @@ top: {lib, ...}: {
             virtualisation.memorySize = lib.mkForce 2048;
             networking.firewall.filterForward = true;
             specialisation.first.configuration.system.services.grafana.idr.grafana.settings.log.level = "error";
+            # OAuth disables the password sign-in the replicas exercise.
+            idr.network.namespaces.charts = {};
+            system.services.charts = {config, ...}: {
+              imports = [top.self.modules.service.grafana];
+              idr.network.join = "charts";
+              idr.secrets.key.template = "public-test-charts-key";
+              idr.secrets.client.template = "public-test-charts-client";
+              idr.grafana.settings = {
+                security.secret_key = config.idr.secrets.key;
+                server.root_url = "https://${domain}/";
+                "auth.generic_oauth" = {
+                  enabled = true;
+                  client_id = "charts";
+                  client_secret = config.idr.secrets.client;
+                  auth_url = "https://auth.example.test/api/oidc/authorization";
+                };
+              };
+            };
+            specialisation.first.configuration.system.services.charts.idr.grafana.settings = {
+              server.root_url = lib.mkForce "https://${domain}/charts";
+              server.serve_from_sub_path = true;
+              "auth.generic_oauth".client_id = lib.mkForce "charts-next";
+            };
             system.services.postgres = {
               imports = [top.self.modules.service.mesh];
               idr.mesh = {
@@ -227,18 +250,35 @@ top: {lib, ...}: {
         }
       ];
 
-      testScript =
+      testScript = {nodes, ...}: let
+        client = machine: let
+          grafana = machine.system.services.charts.idr.grafana.settings;
+        in
+          builtins.toJSON {
+            inherit (grafana."auth.generic_oauth") client_id;
+            redirect_uris = ["${lib.removeSuffix "/" grafana.server.root_url}/login/generic_oauth"];
+          };
+      in
         meshFixture.script
         + ''
           import re
           import shlex
           from datetime import timedelta
+          from urllib.parse import parse_qs, urlsplit
 
-          def http(path, *args, port=3000):
+          def http(path, *args, port=3000, prefix="${path}"):
               return shlex.join([
                   "curl", "--noproxy", "*", "--fail", "--silent", "--show-error", "--max-time", "4",
-                  "--header", "Host: ${domain}", *args, f"http://127.0.0.1:{port}${path}{path}",
+                  "--header", "Host: ${domain}", *args, f"http://127.0.0.1:{port}{prefix}{path}",
               ])
+
+          def check_oauth(prefix, client):
+              alpha.wait_for_unit("charts.service")
+              cmd = http("/login/generic_oauth", "--output", "/dev/null", "--write-out", "%{redirect_url}", prefix=prefix)
+              redirect = alpha.succeed(inside(cmd, "charts"))
+              query = parse_qs(urlsplit(redirect).query)
+              assert query.get("client_id") == [client["client_id"]], redirect
+              assert query.get("redirect_uri") == client["redirect_uris"], redirect
 
           def local(machine, path, *args):
               return machine.succeed(inside(http(path, *args), "grafana"))
@@ -329,9 +369,11 @@ top: {lib, ...}: {
               alpha.wait_for_unit("idr-etcd-rbac-main.service")
               for unit in ("grafana.service", "grafana-provision.service", "multi-user.target"):
                   alpha.wait_until_succeeds(f"systemctl is-active {unit}", timeout=120)
+              check_oauth("", ${client nodes.alpha})
               first = invocation(alpha)
               alpha.succeed("/run/booted-system/specialisation/first/bin/switch-to-configuration test", timeout=120)
               assert invocation(alpha) != first
+              check_oauth("/charts", ${client nodes.alpha.specialisation.first.configuration})
               healthy_endpoints(1)
               gossip_members(alpha, 1)
 

@@ -137,8 +137,7 @@ To share the host with other applications, set `idr.grafana.virtualHost` to
 the virtual host that the ingress role declares for the host's domains.
 Grafana's routes come before the host's own routes. Applications on one host
 share the browser's origin, so a script of any of them acts in Grafana as the
-signed-in user. Authelia's client then has the redirect URI
-`https://example.com/grafana/login/generic_oauth`.
+signed-in user.
 
 ```nix
 # nix/role/grafana/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
@@ -402,21 +401,25 @@ with `lib.mkMerge`.
 
 ### Sign-in with Authelia
 
-Authelia, in the `auth` role, knows Grafana as an
-[OpenID Connect client](../authelia/README.md#openid-connect-and-agentgateway),
-with the digest of the client secret that Grafana holds:
+The `auth` role registers Grafana as an
+[OpenID Connect client](../authelia/README.md#openid-connect-and-agentgateway).
+It reads the client ID and public URL from one replica. The redirect URI
+keeps any path in `server.root_url`. Grafana holds the client secret and
+Authelia holds its digest and sets the sign-in policy.
 
 ```nix
 # nix/role/auth/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.auth = {config, ...}: {
+system.services.auth = {config, lib, ...}: let
+  grafana = top.self.nixosConfigurations.grafana-1.config.system.services.grafana.idr.grafana.settings;
+in {
   # ...
   idr.secrets.grafana-client-digest = {sopsFile = ./authelia.enc.json; key = "grafana_digest";};
   idr.authelia.settings.identity_providers.oidc.clients = [{
-    client_id = "grafana";
+    inherit (grafana."auth.generic_oauth") client_id;
     client_name = "Grafana";
     client_secret = config.idr.secrets.grafana-client-digest;
     authorization_policy = "one_factor";
-    redirect_uris = ["https://grafana.example.com/login/generic_oauth"];
+    redirect_uris = ["${lib.removeSuffix "/" grafana.server.root_url}/login/generic_oauth"];
     scopes = ["openid" "profile" "email" "groups"];
     require_pkce = true;
     pkce_challenge_method = "S256";
@@ -424,6 +427,10 @@ system.services.auth = {config, ...}: {
   }];
 };
 ```
+
+Before changing `server.root_url`, register both redirect URIs explicitly
+on every Authelia replica. Return to the derived URI above once all
+Grafana replicas use the new URL.
 
 Grafana creates a user at the first sign-in, with the role that
 `role_attribute_path` gives from the user's groups. It refuses a user to whom
@@ -445,9 +452,12 @@ single instance or on the replica holding the lease.
   - Secrets saved through the UI or the API, such as a data source made by
     hand or a contact point, become unreadable. Enter them again.
 - To replace the OIDC client secret:
-  1. Add a second client with the new secret's digest to Authelia.
-  2. Deploy Grafana's new `client_id` and `client_secret`.
-  3. Remove the old client.
+  1. Give the old client its current ID explicitly in Authelia. Add a second
+     client with a new ID and the new secret's digest.
+  2. Once all Authelia replicas accept both clients, deploy Grafana's new
+     `client_id` and `client_secret` together.
+  3. Verify sign-in on every Grafana replica, then remove the old client and
+     take the new client's ID from Grafana as above.
 
   Grafana binds OAuth state to the client secret. A sign-in that crosses
   replicas with different client secrets needs a new attempt.
