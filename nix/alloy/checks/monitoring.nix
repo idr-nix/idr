@@ -390,6 +390,9 @@ top: {lib, ...}: {
         services = config.system.services;
       in {
         imports = [top.self.modules.nixos.telemetry];
+        # Forwarding every etcd connection to the emulated serial port can
+        # stall this VM during boot. Keep the full journal.
+        services.journald.settings.Journal.MaxLevelConsole = lib.mkForce "warning";
         virtualisation = {
           memorySize = lib.mkForce 4096;
           cores = lib.mkForce 4;
@@ -550,6 +553,12 @@ top: {lib, ...}: {
 
           def metrics(query):
               return grafana(proxy("metrics", "/api/v1/query?query=" + urllib.parse.quote(query)))["data"]["result"]
+
+          # Envoy and Beyla can report the same request at different times.
+          def trace_batches(trace, sdk):
+              found = alpha.succeed(inside(curl + "-u admin:public-test-admin -H 'Accept: application/json' " + f"'http://127.0.0.1:3000{proxy('traces', '/api/traces/' + trace)}'", "grafana"))
+              tag = {"key": "telemetry.sdk.name", "value": {"stringValue": sdk}}
+              return [batch for batch in json.loads(found)["batches"] if tag in batch["resource"]["attributes"]]
 
           def streams(datasource, selector):
               return grafana(proxy(datasource, "/loki/api/v1/series?match[]=" + urllib.parse.quote(selector)))["data"]
@@ -733,9 +742,7 @@ top: {lib, ...}: {
               # The traceparent that Envoy passed on: of the trace, with its own span.
               forwarded = [line.split(":", 1)[1].strip() for line in answer.splitlines() if line.lower().startswith("x-traceparent:")]
               assert len(forwarded) == 1 and forwarded[0].startswith(f"00-{trace}-"), answer
-              found = eventually("Envoy's span", lambda: alpha.succeed(inside(curl + "-u admin:public-test-admin -H 'Accept: application/json' " + f"'http://127.0.0.1:3000{proxy('traces', '/api/traces/' + trace)}'", "grafana")))
-              # Envoy's own, as Beyla may trace the request too.
-              batches = [batch for batch in json.loads(found)["batches"] if {"key": "telemetry.sdk.name", "value": {"stringValue": "envoy"}} in batch["resource"]["attributes"]]
+              batches = eventually("Envoy's span", lambda: trace_batches(trace, "envoy"))
               attributes = {a["key"]: list(a["value"].values())[0] for batch in batches for a in batch["resource"]["attributes"]}
               assert attributes["source"] == "front" and attributes["machine"] == "beta" and attributes["service.name"] == "front", attributes
               # Span IDs in hexadecimal, or in base64 as OTLP's JSON has bytes.
@@ -753,10 +760,7 @@ top: {lib, ...}: {
               measured = int(beta.succeed("date +%s"))
               trace = "2a3b2a3b2a3b2a3b2a3b2a3b2a3b2a3b"
               beta.succeed(inside(curl + f"--output /dev/null -H 'traceparent: 00-{trace}-2222222222222222-01' http://127.0.0.1:8000/", "front"))
-              def beyla_batches(trace):
-                  found = alpha.succeed(inside(curl + "-u admin:public-test-admin -H 'Accept: application/json' " + f"'http://127.0.0.1:3000{proxy('traces', '/api/traces/' + trace)}'", "grafana"))
-                  return [batch for batch in json.loads(found)["batches"] if {"key": "telemetry.sdk.name", "value": {"stringValue": "beyla"}} in batch["resource"]["attributes"]]
-              batches = eventually("Beyla's spans", lambda: beyla_batches(trace))
+              batches = eventually("Beyla's spans", lambda: trace_batches(trace, "beyla"))
               attributes = {a["key"]: list(a["value"].values())[0] for batch in batches for a in batch["resource"]["attributes"]}
               assert attributes["source"] == "front" and attributes["machine"] == "beta" and attributes["service.instance.id"] == f"beta:{envoy_pid}" and attributes["host.name"] == "beta", attributes
               # Its span of the request has the request's parent.
