@@ -466,16 +466,21 @@ a runtime secret reference. Enable the desired flows under
 
 With `identity_providers.oidc`, Authelia is an OpenID Connect provider at its
 `authelia_url`. Here agentgateway's UI signs its users in at Authelia, which
-admits only the group `admins` for that client.
+admits only the group `admins` for that client. The client's
+`authorization_policy` decides who may sign in. The `access_control` rules
+do not apply.
+
+Declare the credential in the gateway role below. Authelia takes the
+matching digest from one gateway's configuration. Only the gateway
+machines need to decrypt the client secret.
 
 ```nix
 # nix/role/auth/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.auth = {config, ...}: {
+system.services.auth = {config, ...}: let
+  gateway = top.self.nixosConfigurations.gateway1.config.system.services.gateway;
+in {
   # ...
-  idr.secrets = {
-    oidc-jwk = {sopsFile = ./authelia.enc.json; key = "oidc_jwk";};
-    agentgateway-client-digest = {sopsFile = ./authelia.enc.json; key = "agentgateway_digest";};
-  };
+  idr.secrets.oidc-jwk = {sopsFile = ./authelia.enc.json; key = "oidc_jwk";};
   idr.authelia = {
     secrets."identity_providers.oidc.hmac_secret" = {sopsFile = ./authelia.enc.json; key = "oidc_hmac"; generate.password.length = 64; rotate = null;};
     settings.identity_providers.oidc = {
@@ -487,7 +492,7 @@ system.services.auth = {config, ...}: {
       clients = [{
         client_id = "agentgateway";
         client_name = "agentgateway";
-        client_secret = config.idr.secrets.agentgateway-client-digest;
+        client_secret = gateway.idr.authelia-client.agentgateway.digest;
         authorization_policy = "operators";
         redirect_uris = ["https://gateway.example.com/oauth/callback"];
         scopes = ["openid" "profile" "email" "groups"];
@@ -501,28 +506,22 @@ system.services.auth = {config, ...}: {
 };
 ```
 
-Authelia keeps the client secret's digest; agentgateway gets the secret
-itself, which the [command](#secrets) printed with it. A client's
-`authorization_policy` decides who may sign in to it; `access_control` rules
-do not apply.
-
-agentgateway reaches the issuer by its public name through the ingress: its
-entry for the ingress maps the name, the ingress lets it reach port 443, and
-its workload trusts the ingress's certificate as the system does.
+agentgateway reaches the issuer by its public name through the ingress.
+Its entry for the ingress maps the name and the gateway machine trusts
+the ingress's certificate.
 
 ```nix
 # nix/role/llm-gateway/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
 system.services.gateway = {config, ...}: {
   imports = [
     top.inputs.idr.modules.service.agentgateway-server
+    top.inputs.idr.modules.service.authelia-client
     top.inputs.idr.modules.service.envoy-gateways
   ];
   # ... mesh ID, and idr.envoy.gateways.public.ingress serving the UI at gateway.example.com
   idr.mesh.peers.${config.idr.envoy.gateways.public.id}.names = ["auth.example.com"];
-  idr.secrets = {
-    oidc-cookie = {sopsFile = ./gateway.enc.json; key = "cookie"; generate.random.bytes = 32; rotate = null;};
-    oidc-client = {sopsFile = ./gateway.enc.json; key = "agentgateway_client";};
-  };
+  idr.authelia-client.agentgateway.secret.sopsFile = ./oidc.enc.json;
+  idr.secrets.oidc-cookie = {sopsFile = ./gateway.enc.json; key = "cookie"; generate.random.bytes = 32; rotate = null;};
   idr.agentgateway-server = {
     oidcCookieSecret = config.idr.secrets.oidc-cookie;
     gateways.ui.port = 8081;
@@ -531,7 +530,7 @@ system.services.gateway = {config, ...}: {
       policies.oidc = {
         issuer = "https://auth.example.com";
         clientId = "agentgateway";
-        clientSecret = config.idr.secrets.oidc-client;
+        clientSecret = config.idr.authelia-client.agentgateway.secret;
         redirectURI = "https://gateway.example.com/oauth/callback";
         scopes = ["profile" "email" "groups"];
       };
@@ -540,11 +539,35 @@ system.services.gateway = {config, ...}: {
 };
 ```
 
+The module uses [`generate.script`](../secrets/README.md#run-a-generator-in-ci)
+with `rotate = null`. The SOPS field `secret.key` defaults to the
+declaration name. Run this once from the project root in a trusted
+development shell or CI before deploying.
+
+```sh
+idr-rotate-keys --only 'nix/role/llm-gateway/oidc.enc.json#agentgateway'
+```
+
+Commit the resulting JSON file. The secret is encrypted. The digest is
+public metadata in the repository and the Nix store. Use
+`client_secret_basic` or `client_secret_post` with a digest. To keep both
+values encrypted, use the [manual command](#secrets) and supply separate
+SOPS references for the application's `clientSecret` and Authelia's
+`client_secret`, each in its own role.
+
 In the ingress role, add
 `idr.mesh.peers."<gateway mesh id>".inbound.https = {proto = "tcp"; port = 443;};`
 to `system.services.ingress`. agentgateway fetches the issuer's discovery
 document and keys when it loads the policy, so Authelia and the ingress must
 answer then.
+
+To rotate the credential, declare and generate a second pair under a new
+name. Add a new client ID with the same callback and the new digest to
+every Authelia replica. Once all replicas accept both clients, switch
+the gateway's `clientId` and `clientSecret` together. Verify sign-in on
+every gateway before removing the old registration and credential.
+If the gateway switches clients between the start of a sign-in and the
+browser's return, the user will need to start that sign-in again.
 
 ### State and backups
 

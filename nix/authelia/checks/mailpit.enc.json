@@ -1,0 +1,27 @@
+{
+	"mailpit": "ENC[AES256_GCM,data:O3ZS6GJO4bhmLMfy5pMfJPKKWsOaR4P2sS5shmCmj+8HZ6ElQWlw52cfoMoo0G+22VL8vfHsmBJw6gewxZEJCnXO1xYC/U7o,iv:t+a3LayZB+vWU2KwuSmeiwZlBzqgL4OKEGncaKKF4EY=,tag:iwSE0uRKnQx0n+TmCYvAlg==,type:str]",
+	"mailpit@_unencrypted": "interval=90day modified_ts=1798590672",
+	"mailpit_generation_unencrypted": {
+		"version": 1,
+		"id": "e2941e49-86e2-4550-b3bb-b3666f84a208",
+		"next": false,
+		"public": true,
+		"nixKey": false,
+		"history": false,
+		"retainFor": 0,
+		"retainPrivate": false
+	},
+	"mailpit_pub_unencrypted": "$pbkdf2-sha512$310000$NUr1yx4CoxjFjG6m2lK2.w$pK9a/jnoZKfkG5A8FhbEV/y9vIK8IRwf90MQrjNqdORHpumVP2kPaToEuQnq7uxEsAUgwfhtRJ1VbXJSz8iRUw",
+	"sops": {
+		"age": [
+			{
+				"enc": "-----BEGIN AGE ENCRYPTED FILE-----\nYWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBzTlZTT3NNYVZHNUd0SjdK\nTnJCOFdzU1lOald3VVV0eXZvTjBmN1ExKzFvCnlBQzRydTNwZkNvU085eVBFVWlH\nWnF5SWVub0ZVSG1wVWVZVm53RjRLRlEKLS0tIEdkeDFpMys4d2MyODhQMnJuU0Q0\nOHhoTHU0QTV4TGZkeERyalQySjBYb3cKyLn9IQMqxO29X2Sb3toIzUOUPjnYeb6I\nkvZvRpLUifFExlRnN2WAgA4Io77dNPcifnxsucpysAhIGwg3lEE+cw==\n-----END AGE ENCRYPTED FILE-----\n",
+				"recipient": "age14d3809cnn99cdr77jfqxwgnf93s9fl7ukg9dgswrwhgq5ntmya4qc9gj0w"
+			}
+		],
+		"lastmodified": "2026-12-30T00:31:15Z",
+		"mac": "ENC[AES256_GCM,data:E4etBbCH1omv1FytFghDyzb7mJrTQPkh7Ort9PQh/gVYRhRWN9G8nriHEQULz9vY0kBdZB5veo745R0OqCkneAOvOBNWbLB3vRvixVuhJ2NjhPDTrMWxRZEydaP2UPvnyX8CM35tqc9eKDK+BF0YzzPT3p0bURQdj53aU5YYDJk=,iv:/YoDhzAi4Bx7mma2pzXsh/KtUt9OnqFYl7KFMamrAwk=,tag:gSbL72tzoVI4GejKLnwj/g==,type:str]",
+		"unencrypted_suffix": "_unencrypted",
+		"version": "3.13.3"
+	}
+}

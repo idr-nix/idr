@@ -14,4 +14,5 @@ top: {lib, ...}: {
   };
 
   flake.modules.service.authelia = lib.modules.importApply ./service-module.nix top;
+  flake.modules.service.authelia-client = lib.modules.importApply ./client.nix top;
 }

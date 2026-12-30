@@ -54,7 +54,8 @@ top: {lib, ...}: {
       .config;
     authelia = lib.getExe pkgs.authelia;
     # Synthetic values of each kind of secret, made while building.
-    dummies = pkgs.runCommand "authelia-dummy-secrets" {nativeBuildInputs = [pkgs.openssl];} ''
+    generate = pkgs.writers.writeNu "authelia-client-credential" (import ../credential.nix).generate;
+    dummies = pkgs.runCommand "authelia-dummy-secrets" {nativeBuildInputs = [pkgs.openssl pkgs.authelia];} ''
       mkdir "$out"
       for name in storage-key oidc-hmac session-secret; do
         printf 'synthetic-%s-0123456789abcdefghijklmnop\n' "$name" > "$out/$name"
@@ -63,8 +64,8 @@ top: {lib, ...}: {
         printf 'synthetic-%s\n' "$name" > "$out/$name"
       done
       openssl genrsa -out "$out/oidc-jwk" 2048 2> /dev/null
-      ${authelia} crypto hash generate pbkdf2 --variant sha512 --password synthetic-client-secret \
-        | sed -n 's/^Digest: //p' > "$out/agentgateway-client-digest"
+      publicOut="$out/agentgateway-client-digest" out="$TMPDIR/client-secret" ${generate}
+      test "$(wc -c < "$TMPDIR/client-secret")" = 72
       # The users file that the machine writes from the examples' users.
       cat > "$out/svc-auth--authelia-users" <<EOF
       users:

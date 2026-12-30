@@ -13,6 +13,9 @@ top: {lib, ...}: {
     }: let
       inherit (autheliaFixture) fixtures file psk ingressId autheliaId hosts;
       gatewayId = "666666666666";
+      credentials = ./mailpit.enc.json;
+      mailpit = nodes.alpha.system.services.ingress.idr.authelia-client.mailpit;
+      readsCredentials = node: lib.any (entry: entry.reader && entry.file == credentials) node.idr.secrets-sops-files;
     in {
       imports = [(lib.modules.importApply ./fixture.nix {inherit top;})];
       name = "authelia-oidc";
@@ -20,12 +23,14 @@ top: {lib, ...}: {
       nodes = {
         alpha = {nodes, ...}: {
           system.services.ingress = autheliaFixture.ingressWithGlobalAuthz [
+            top.self.modules.service.authelia-client
             nodes.beta.system.services.auth.idr.envoy.gateways.public.module
             nodes.beta.system.services.inbox.idr.envoy.gateways.public.module
             autheliaFixture.wildcardSni
             nodes.beta.system.services.gateway.idr.envoy.gateways.public.module
-            # The gateway reaches the portal through the ingress.
             {
+              idr.authelia-client.mailpit.secret.sopsFile = credentials;
+              # The gateway reaches the portal through the ingress.
               idr.mesh.peers.${gatewayId}.inbound.https = {
                 proto = "tcp";
                 port = 443;
@@ -112,7 +117,7 @@ top: {lib, ...}: {
               issuer = "https://auth.example.test";
               caBundle = "${fixtures}/ca.pem";
               clientId = "mailpit";
-              clientSecret = file "tester-client-secret";
+              clientSecret = mailpit.secret;
               cookieSecret = file "agentgateway-cookie";
               readGroups = ["staff"];
               writeGroups = ["admins"];
@@ -136,7 +141,7 @@ top: {lib, ...}: {
             idr.authelia.settings.identity_providers.oidc.clients = [
               {
                 client_id = "mailpit";
-                client_secret = config.idr.secrets.tester-client-digest;
+                client_secret = mailpit.digest;
                 authorization_policy = "one_factor";
                 claims_policy = "mailpit";
                 redirect_uris = ["https://mail.example.test/oauth/callback"];
@@ -269,7 +274,7 @@ top: {lib, ...}: {
         };
       };
 
-      testScript =
+      testScript = assert lib.assertMsg (readsCredentials nodes.alpha && !(readsCredentials nodes.beta)) "Only the ingress should read Mailpit's OIDC client secret.";
         meshFixture.script
         + autheliaFixture.script
         + ''
