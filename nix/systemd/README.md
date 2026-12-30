@@ -93,6 +93,11 @@ to omit the preset or `idr.preset.units.backup.enable = false` to exempt
 one helper, including its automatic slice placement. Nested modular
 services choose their own preset.
 
+Inside a modular service, `config.systemd.unit` gives the evaluated main
+unit, including machine overrides. To share a setting with a child, use
+`inherit (config.systemd.unit.serviceConfig) UMask;` in the child's
+`systemd.service.serviceConfig` from the parent scope.
+
 ## Service slices
 
 The preset groups `orders.service` and `orders-backup.service` in

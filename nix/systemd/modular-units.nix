@@ -7,6 +7,7 @@
   ...
 }: let
   inherit (lib) mkOption types;
+  systemdServices = config.systemd.services;
   dash = top.idr-lib.serviceUnitName;
   kinds = {
     timers = "timer";
@@ -61,6 +62,13 @@
           readOnly = true;
           internal = true;
           description = "The name of the service's own systemd unit, without `.service`.";
+        };
+        unit = mkOption {
+          type = types.raw;
+          readOnly = true;
+          internal = true;
+          default = systemdServices.${unit};
+          description = "The service's main unit as evaluated in the machine's `systemd.services`.";
         };
         reloadsFor = mkOption {
           type = types.listOf types.str;

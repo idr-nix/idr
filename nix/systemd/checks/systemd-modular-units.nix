@@ -58,11 +58,15 @@ top: {lib, ...}: {
           ++ [
             {
               idr.systemd.preset.enable = true;
-              system.services.parent = {
+              systemd.services.parent.serviceConfig.UMask = "0027";
+              system.services.parent = {config, ...}: {
                 process.argv = ["/bin/true"];
                 idr.preset.enable = false;
                 services.child.process.argv = ["/bin/true"];
-                services.child.systemd.service.serviceConfig.Type = "oneshot";
+                services.child.systemd.service.serviceConfig = {
+                  inherit (config.systemd.unit.serviceConfig) UMask;
+                  Type = "oneshot";
+                };
               };
             }
           ];
@@ -73,6 +77,7 @@ top: {lib, ...}: {
     assert !(defaults.parent.serviceConfig ? SystemCallFilter);
     assert defaults.parent-child.serviceConfig.SystemCallFilter == filter;
     assert defaults.parent-child.serviceConfig.DynamicUser;
+    assert defaults.parent-child.serviceConfig.UMask == "0027";
     assert defaults.parent.serviceConfig.Restart == "always";
     assert defaults.parent-child.serviceConfig.Restart == "no";
     assert has "dependency cycle involving a";
