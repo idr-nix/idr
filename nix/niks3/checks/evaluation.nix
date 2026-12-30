@@ -169,6 +169,47 @@ top: {lib, ...}: {
     gc = both.systemd.services.shared-gc;
     noGC = invalid {gc.enable = false;};
     credentials = "/run/credentials/shared.service";
+
+    # A cache on the mesh and one outside it, on a machine with a collector.
+    monitored = module:
+      machine [
+        (lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})
+        {
+          idr.network.namespaces.cache = {};
+          system.services = {
+            shared.imports = [shared module];
+            personal.imports = [
+              (personal
+                // {
+                  idr = {
+                    inherit (personal.idr) niks3;
+                    network.join = "cache";
+                    telemetry.alerts.idr-niks3.rules.IdrNiks3UploadsSkipped.enable = true;
+                  };
+                })
+              module
+            ];
+          };
+        }
+      ];
+    tested = monitored ./alert-tests.nix;
+    # The groups as the rulers get them, with their enabled rules.
+    alertGroups = config: source:
+      lib.filterAttrs (name: _: lib.hasPrefix "idr-niks3" name)
+      config.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.${source}.alerts;
+    alertNames = group: map (rule: rule.alert) group.group.rules;
+    # promtool passes a rule that no test names.
+    untested = lib.concatMap (source:
+      lib.concatLists (lib.mapAttrsToList (name: group: let
+        tests = lib.concatMap (test: test.alert_rule_test) tested.system.services.${source}.idr.telemetry.alerts.${name}.tests;
+        expects = fires: alert: lib.any (test: test.alertname == alert && (test.exp_alerts != []) == fires) tests;
+      in
+        map (alert: "${source}.${name}.${alert}") (lib.filter (alert: !(expects true alert && expects false alert)) (alertNames group)))
+      (lib.filterAttrs (_: group: group.language == "promql") (alertGroups tested source)))) ["shared" "personal"];
+    alertVerification = language:
+      lib.findFirst (check: check.name == "idr-telemetry-alerts-${language}")
+      (throw "A machine that collects must check the ${language} alerts of niks3.")
+      tested.system.checks;
     upload = name: (uploader {}).systemd.services."idr-niks3-upload-${name}";
   in {
     checks.niks3-evaluation = assert !(absent.systemd.services ? shared);
@@ -285,6 +326,26 @@ top: {lib, ...}: {
     assert !(lib.hasInfix "--drain-timeout=" (upload "everything").serviceConfig.ExecStart);
     assert lib.hasInfix "--auth-token-path=/run/secrets/" (upload "everything").serviceConfig.ExecStart;
     assert failure (uploader {idr.niks3-upload.targets.releases.settings.server-url = lib.mkForce null;}) "settings needs server-url";
-      pkgs.runCommand "niks3-evaluation" {} "touch $out";
+    # Without a collector there are no alerts and no labels for them.
+    assert lib.all (service:
+      !lib.any (lib.hasPrefix "idr-niks3") (lib.attrNames service.idr.telemetry.alerts)
+      && !lib.any (lib.hasPrefix "idr_niks3") (lib.attrNames service.idr.telemetry.labels)) [both.system.services.shared both.system.services.personal];
+    assert !failure tested "idr.niks3";
+    assert lib.attrNames (alertGroups tested "shared") == ["idr-niks3" "idr-niks3-gc-111111111111" "idr-niks3-logs" "idr-niks3-uploads-111111111111"];
+    assert lib.attrNames (alertGroups tested "personal") == ["idr-niks3" "idr-niks3-gc" "idr-niks3-logs" "idr-niks3-uploads"];
+    assert !lib.elem "IdrNiks3UploadsSkipped" (alertNames (alertGroups tested "shared").idr-niks3);
+    assert lib.assertMsg (untested == []) "These alerts need a test that fires and one that does not. ${lib.concatStringsSep ", " untested}";
+    # Without a daily collection only its own group goes, and the others stay
+    # as they are on machines that have it.
+    assert lib.all (gc: let
+      config = monitored {idr.niks3 = {inherit gc;};};
+    in
+      alertGroups config "shared"
+      == removeAttrs (alertGroups tested "shared") ["idr-niks3-gc-111111111111"]
+      && alertGroups config "personal" == removeAttrs (alertGroups tested "personal") ["idr-niks3-gc"]
+      && !(config.system.services.personal.idr.telemetry.labels ? idr_niks3_gc)) [{enable = false;} {schedule = "weekly";}];
+      pkgs.runCommand "niks3-evaluation" {
+        alerts = map alertVerification ["promql" "logql"];
+      } "touch $out";
   };
 }

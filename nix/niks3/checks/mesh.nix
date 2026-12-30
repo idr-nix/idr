@@ -380,6 +380,14 @@ top: {lib, ...}: {
               return path
 
           store_path = build(1)
+          # The path can be readable shortly before its commit is counted.
+          scrape = inside(f"curl --silent --fail http://{metrics}/metrics", "telemetry-collector")
+          committed = r'^niks3_http_requests_total\{method="POST",route="POST /api/(pushes|pending_closures)/\{id\}/complete",status="204"\} [1-9]'
+          alpha.wait_until_succeeds(f"{scrape} | grep -E {quote(committed)}", timeout=30)
+          samples = dict(line.rsplit(" ", 1) for line in alpha.succeed(scrape).splitlines() if line.startswith("niks3_"))
+          for name in ("niks3_commit_duration_seconds_count", "niks3_commit_objects_total", "niks3_db_connections_max"):
+              assert float(samples[name]) > 0, name
+          assert {"niks3_db_connections_in_use", "niks3_pending_closures"} <= samples.keys()
           start_cache("cache-standby")
           alpha.succeed("systemctl stop cache.service")
           promoted = build(2)
@@ -564,24 +572,31 @@ top: {lib, ...}: {
           with subtest("only the lease holder collects, and another replica takes over"):
               lease = "jq -e '.held and .until > now' /run/idr-mesh/leases/gc.json"
 
-              def gc_runs(name):
+              def gc_state(name):
+                  """The successful runs and the time of the last one."""
                   text = alpha.succeed(inside("curl -gfsS http://[::1]:5751/metrics", name))
-                  found = re.search(r'^niks3_gc_runs_total\{result="succeeded"\} (\d+)$', text, re.MULTILINE)
-                  return int(found.group(1)) if found else 0
+                  runs = re.search(r'^niks3_gc_runs_total\{result="succeeded"\} (\d+)$', text, re.MULTILINE)
+                  last = re.search(r"^niks3_gc_last_run_timestamp_seconds (\S+)$", text, re.MULTILINE)
+                  assert last is not None
+                  return int(runs.group(1)) if runs else 0, float(last.group(1))
+
+              def collected(name, before):
+                  runs, last = gc_state(name)
+                  assert runs == before[0] + 1 and last > before[1], (before, runs, last)
 
               holder, other = "cache", "cache-standby"
               alpha.wait_until_succeeds(inside(lease, holder) + " || " + inside(lease, other), timeout=30)
               if alpha.execute(inside(lease, holder))[0] != 0:
                   holder, other = other, holder
-              before = gc_runs(holder), gc_runs(other)
+              before = gc_state(holder), gc_state(other)
               alpha.succeed("systemctl start cache-gc.service cache-standby-gc.service")
-              assert gc_runs(holder) == before[0] + 1
-              assert gc_runs(other) == before[1]
+              collected(holder, before[0])
+              assert gc_state(other) == before[1]
 
               alpha.succeed(f"systemctl stop {holder}.service")
               alpha.wait_until_succeeds(inside(lease, other), timeout=30)
               alpha.succeed(f"systemctl start {other}-gc.service")
-              assert gc_runs(other) == before[1] + 1
+              collected(other, before[1])
               beta.wait_until_succeeds(read_entry(store_path), timeout=30)
         '';
     });

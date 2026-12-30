@@ -122,12 +122,65 @@ endpoints answer 404, and so does `/api/cache-stats`, where niks3 shows the
 cache's statistics without a token, unless `idr.niks3.ingress.publishStats`
 is set.
 
+### Monitoring
+
 The [telemetry collector](../telemetry/README.md) scrapes `/metrics` on the
 server's port inside its namespace. With `settings.tls-cert`, it uses HTTPS
 and verifies the certificate against the host of `settings.server-url`.
 For another DNS name or a private CA, set `serverName` or `caFile` under
 `idr.telemetry.metrics.niks3.tcp.tls`. Upload workers share the journal
 source `idr-niks3-upload`.
+
+With [deployment-managed rules](../mimir/README.md#rules-and-alerts),
+Mimir checks each server and names the machine and service in the alert.
+The wait starts when the condition holds over the rolling window.
+
+| Alert | Default condition | Window | Wait |
+|---|---|---|---|
+| `IdrNiks3RequestsFailing` | At least five errors on a route and over 5% of its responses are errors | 10 min | 15 min |
+| `IdrNiks3RequestsSlow` | Over 10% of requests to an interactive API route take longer than five seconds, with at least 20 requests | 15 min | 15 min |
+| `IdrNiks3DatabasePoolExhausted` | All PostgreSQL connections in the pool are in use | Latest sample | 10 min |
+| `IdrNiks3CommitsSlow` | Successful push commits average over 30 seconds, with at least three commits | 30 min | 10 min |
+| `IdrNiks3GarbageCollectionFailed` | The server reports a new failed run | 1 hour | None |
+| `IdrNiks3GarbageCollectionSlow` | Completed runs took over two hours on average | 1 hour | None |
+
+Request errors include 5xx responses and S3 throttling (429). Probes,
+scrapes and other 4xx responses such as cache misses do not count.
+The latency rule excludes downloads and the scheduler's long-lived
+connection. A failed GC count already present on the first scrape
+does not trigger an alert.
+
+Route all replicas' metrics to the same Mimir tenant. IDR labels their
+telemetry with `idr_niks3_cache`, the cache's mesh ID. Two alerts cover
+the whole cache, or each standalone server separately.
+
+- `IdrNiks3UploadsStuck` fires when at least ten more uploads are pending
+  than an hour ago and no replica has committed a push in the last hour.
+  Both conditions must hold for two hours. One burst of abandoned uploads
+  does not trigger it.
+- `IdrNiks3GarbageCollectionOverdue` fires after roughly 36 hours of
+  monitoring without a successful run on any replica. It applies to the
+  `daily` schedule with up to six hours of randomized delay. A new cache
+  gets the same grace period before its first run. The wait starts over
+  if every replica stops reporting for more than five minutes.
+
+With [Loki rules](../loki/README.md#rules-and-alerts),
+`IdrNiks3InventoryRefreshFailing` warns when the number of inventory
+refresh failures in the last ten minutes stays at five or more for
+five minutes. The object and pending upload counts can then be out of date.
+
+Leave `idr_niks3_cache`, `idr_niks3_gc`, `le`, `exported_result`,
+`exported_route` and `exported_status` available when choosing telemetry labels.
+
+Clients can deliberately skip paths above the size limit. For an
+informational alert when this happens in the last hour, enable the rule
+in the cache role.
+
+```nix
+system.services.cache.idr.telemetry.alerts.idr-niks3.rules = {
+  IdrNiks3UploadsSkipped.enable = true;
+};
+```
 
 ### Who may read and write
 

@@ -61,6 +61,7 @@ in {
     (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
     (lib.modules.importApply ./ingress.nix top)
+    (lib.modules.importApply ./alerts.nix top)
     (top.idr-lib.blockSecretRotation "Publish a new named signing key to the readers of ${unit} before switching the cache to it."
       (lib.filter (s: top.idr-lib.isSecret s && !native s) (lib.toList (cfg.settings.sign-key-path or []))))
     (top.idr-lib.blockSecretRotation "The niks3 server ${unit} accepts one administrative API token. Coordinate its replacement with the callers."
