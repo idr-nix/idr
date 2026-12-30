@@ -129,7 +129,7 @@ top: {lib, ...}: {
         };
         beta = {
           idr.network.physical.enable = true;
-          imports = [top.self.modules.nixos.ipsec top.self.modules.nixos.telemetry];
+          imports = [top.self.modules.nixos.ipsec (lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})];
           idr.ipsec.daemon.settings.charon-systemd.journal.ike = 2;
           networking.interfaces.eth1.ipv6.addresses = [
             {
@@ -147,6 +147,70 @@ top: {lib, ...}: {
                 id = site.gatewayId;
                 peers = lib.genAttrs ([site.workId] ++ lib.optional (name == "site4") sites.site6.workId) (_: {psk = peerSource;});
               };
+              idr.telemetry.alerts.idr-ipsec.tests = lib.optional (name == "site6") (let
+                state = machine: active: expected: up: let
+                  own = ''machine="${machine}", source="site6", endpoint="files"'';
+                in [
+                  {
+                    series = ''idr_mesh_workload_active{machine="${machine}", source="idr-mesh", service="${site.gatewayId}", workload="site6"}'';
+                    values = "${active}x10";
+                  }
+                  {
+                    series = ''node_textfile_mtime_seconds{${own}, file="ipsec.prom"}'';
+                    values =
+                      if machine == "stale" || machine == "standby"
+                      then "0x10"
+                      else "0+60x10";
+                  }
+                  {
+                    series = ''idr_ipsec_tunnel_expected{${own}}'';
+                    values = "${expected}x10";
+                  }
+                  {
+                    series = ''idr_ipsec_tunnel_up{${own}}'';
+                    values = "${up}x10";
+                  }
+                ];
+              in {
+                interval = "1m";
+                input_series =
+                  state "down" "1" "1" "0"
+                  ++ state "stale" "1" "1" "0"
+                  ++ state "standby" "0" "1" "0"
+                  ++ state "idle" "1" "0" "0"
+                  ++ state "ready" "1" "1" "1";
+                alert_rule_test = [
+                  {
+                    eval_time = "5m";
+                    alertname = "IdrIpsecMetricsStale";
+                    exp_alerts = [
+                      {
+                        exp_labels = {
+                          machine = "stale";
+                          source = "idr-mesh";
+                          service = site.gatewayId;
+                          workload = "site6";
+                        };
+                        exp_annotations.summary = "Active IPsec gateway site6 on stale has no recent tunnel observations.";
+                      }
+                    ];
+                  }
+                  {
+                    eval_time = "5m";
+                    alertname = "IdrIpsecTunnelDown";
+                    exp_alerts = [
+                      {
+                        exp_labels = {
+                          machine = "down";
+                          source = "site6";
+                          endpoint = "files";
+                        };
+                        exp_annotations.summary = "IPsec gateway site6 on down has no installed tunnel.";
+                      }
+                    ];
+                  }
+                ];
+              });
               idr.ipsec = {
                 localAddress = site.gatewayOuter;
                 remoteAddresses = [site.customerOuter];
@@ -217,6 +281,7 @@ top: {lib, ...}: {
         meshFixture.script
         + ''
           sites = json.loads('${builtins.toJSON sites}')
+          metric_files = json.loads('${builtins.toJSON (lib.mapAttrs (name: _: nodes.beta.system.services.${name}.idr.telemetry.metrics.ipsec.file) sites)}')
           traffic = "${traffic}"
           second_site_addresses = json.loads('${builtins.toJSON secondSiteAddresses}')
           tcpdump = "${lib.getExe guestPkgs.tcpdump}"

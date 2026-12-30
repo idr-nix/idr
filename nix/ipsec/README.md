@@ -199,3 +199,20 @@ A [telemetry collector](../telemetry/README.md) receives the journal of
 charon, the IKE daemon of all gateways on the machine, as the source
 `idr-ipsec`, and that of `idr-ipsec-vpn-<service>.service` as the source of
 the gateway service.
+
+For each gateway, `idr_ipsec_tunnel_up` is 1 while a CHILD_SA is installed
+or rekeying. An initiator that shares another site's IKE association
+samples its child every ten seconds when checking whether to reconnect.
+`idr_ipsec_tunnel_expected` is 0 for a responder or an association resting
+after inactivity. Alerts cover a missing expected tunnel, repeated
+initiations, stale observations and a busy controller on the active
+gateway. A standby needs no tunnel. Adding or removing the collector
+restarts the gateway's VPN helper.
+
+Use the service's name as `source` to graph the sampled traffic. The
+byte and packet counters continue across rekeys and reset when the
+controller restarts. This query shows received bytes per second.
+
+```promql
+rate(idr_ipsec_received_bytes_total{source="customer-vpn"}[5m])
+```

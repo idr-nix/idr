@@ -124,8 +124,10 @@ in {
   key = toString ./gateway.nix;
   imports = [
     top.self.modules.service.preset
+    top.self.modules.service.telemetry
     top.self.modules.service.mesh
     routing
+    ./telemetry.nix
     (top.idr-lib.blockSecretRotation "The IKE PSK of ${config.systemd.unitName} must be coordinated with the customer gateway." [cfg.authentication.psk])
   ];
 

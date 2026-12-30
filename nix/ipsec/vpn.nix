@@ -16,7 +16,12 @@ top: {
     else "nftables.service";
   collect = name: service:
     lib.optionalAttrs (service.idr.ipsec.enable or false) {
-      ${name} = service.idr.ipsec // {mesh = service.idr.mesh;};
+      ${name} =
+        service.idr.ipsec
+        // {
+          mesh = service.idr.mesh;
+          metrics = service.idr.telemetry.metrics.ipsec.file or null;
+        };
     }
     // lib.concatMapAttrs (child: collect (lib.concatStringsSep "-" (lib.filter (part: part != "") [name child]))) service.services;
   sites = lib.concatMapAttrs collect config.system.services;
@@ -108,7 +113,7 @@ top: {
   siteUnit = name: site: let
     profile = pkgs.writeText "idr-ipsec-${name}.json" (builtins.toJSON {
       inherit name;
-      inherit (site) localAddress remoteAddresses localId remoteId localSubnets remoteSubnets credentials ikeProposals espProposals ikeRekeyTime childRekeyTime dpdDelay initiate forceEncapsulation;
+      inherit (site) metrics localAddress remoteAddresses localId remoteId localSubnets remoteSubnets credentials ikeProposals espProposals ikeRekeyTime childRekeyTime dpdDelay initiate forceEncapsulation;
       ifId = interfaceId name;
       connectionSettings = vici site.swanctl.connection;
       childSettings = vici site.swanctl.child;
@@ -133,7 +138,7 @@ top: {
       };
       serviceConfig = hardening.network {
         Type = "exec";
-        RuntimeDirectory = "idr-ipsec/${name}";
+        RuntimeDirectory = ["idr-ipsec/${name}"] ++ lib.optional (site.metrics != null) (lib.removePrefix "/run/" (dirOf site.metrics));
         RuntimeDirectoryMode = "0700";
         ExecStart = "${controller} run ${profile}";
         ExecReload = "${controller} reload ${profile}";

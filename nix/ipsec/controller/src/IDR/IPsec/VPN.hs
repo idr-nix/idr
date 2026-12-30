@@ -21,6 +21,7 @@ import Data.X509 (decodeSignedCertificate)
 import IDR.Common.File (Durability (Atomic), listIfPresent, optionalFile, privateFile, readOptionalFile, readRegularFile, removeIfExists, touch, write)
 import IDR.Common.Process (callChild, filterBytes)
 import IDR.IPsec.Identity qualified as Identity
+import IDR.IPsec.Metrics qualified as Metrics
 import IDR.IPsec.Network
 import IDR.IPsec.Vici qualified as Vici
 import System.Directory (doesDirectoryExist, doesPathExist, getSymbolicLinkTarget)
@@ -48,6 +49,7 @@ instance FromJSON Setting where
 
 data Site = Site
   { siteName :: String,
+    metrics :: Maybe FilePath,
     interfaceId :: String,
     localAddress :: Maybe Text,
     remoteAddresses :: [Text],
@@ -71,6 +73,7 @@ instance FromJSON Site where
   parseJSON = withObject "IPsec site" $ \o ->
     Site
       <$> o .: "name"
+      <*> o .: "metrics"
       <*> o .: "ifId"
       <*> o .: "localAddress"
       <*> o .: "remoteAddresses"
@@ -334,43 +337,62 @@ runSite site = do
     clearKernel site
     gatewayLink site False
     load site ike
-    watch ike 0
+    Metrics.withReporter (metrics site) $ \begin -> watch begin ike 0
   where
     ready = siteFile site "ready"
     name = connectionName site
+    children sas =
+      [ child
+      | sa <- sas,
+        (_, Vici.Section child) <- Vici.entries "child-sas" sa,
+        Vici.atom "name" child == Just name
+      ]
     -- Charon keeps a rekeyed child for late packets.
-    carried sa =
+    carried cs =
       [ state
-      | (_, Vici.Section child) <- Vici.entries "child-sas" sa,
-        Vici.atom "name" child == Just name,
+      | child <- cs,
         Just state <- [Vici.atom "state" child],
         state `notElem` ["DELETING", "DELETED"]
       ]
+    -- An IKEv2 responder selects a child from the association's own
+    -- connection. A certificate initiator can reuse another site's IKE.
+    canShare = case credentials site of
+      PSK _ -> False
+      Certificate {} -> initiate site
     idle sa =
       Vici.atom "state" sa == Just "ESTABLISHED"
         && all (\queue -> null (Vici.values queue sa)) ["tasks-queued", "tasks-active", "tasks-passive"]
     closesUnused = or [BC.any (`elem` ['1' .. '9']) time | Just (Setting (Vici.Atom time)) <- [M.lookup "inactivity" (childSettings site)]]
-    watch :: Vici.Connection -> Int -> IO ()
-    watch ike !cooldown = do
+    watch :: IO (Metrics.Sample -> IO ()) -> Vici.Connection -> Int -> IO ()
+    watch begin ike !cooldown = do
+      report <- begin
       sas <- associations site ike
-      let children = concatMap carried sas
-          vacant = null children && all idle sas
+      let local = children sas
+          states = carried local
+          vacant = null states && all idle sas
           -- With an inactivity timeout, a tunnel opens only with its
           -- association: charon does not say why the child is gone.
           resting = closesUnused && vacant && not (null sas)
           attempt = initiate site && cooldown == 0 && vacant && not resting
-      if "INSTALLED" `elem` children || resting then touch ready else removeIfExists ready
-      when attempt $ do
-        -- Sites with the same IKE settings share one association, under the
-        -- name of one of them.
-        everywhere <- concat <$> listSAs ike [field "child" name]
-        when (null (concat [carried sa | (_, Vici.Section sa) <- everywhere])) $ do
-          -- With charon's reuse_ikesa off, each attempt opens another association.
-          when (length sas > 1) $ terminate site ike (null . Vici.entries "child-sas")
-          command ike "initiate" [field "ike" name, field "child" name, field "timeout" "-1"]
-            `catch` \(err :: Vici.Rejected) -> hPutStrLn stderr (displayException err)
+      if "INSTALLED" `elem` states || resting then touch ready else removeIfExists ready
+      -- The child filter still returns every IKE. Reuse the initiation
+      -- check and keep the previous sample between checks of a shared IKE.
+      observed <-
+        if attempt
+          then do
+            events <- listSAs ike [field "child" name]
+            pure (children [sa | event <- events, (_, Vici.Section sa) <- event])
+          else pure local
+      let complete = attempt || not canShare || resting || not (null local)
+          opening = attempt && null (carried observed)
+      when opening $ do
+        -- With charon's reuse_ikesa off, each attempt opens another association.
+        when (length sas > 1) $ terminate site ike (null . Vici.entries "child-sas")
+        command ike "initiate" [field "ike" name, field "child" name, field "timeout" "-1"]
+          `catch` \(err :: Vici.Rejected) -> hPutStrLn stderr (displayException err)
+      report (Metrics.Sample (initiate site && not resting) opening (if complete then Just observed else Nothing))
       threadDelay 1000000
-      watch ike (if attempt then 9 else max 0 (cooldown - 1))
+      watch begin ike (if attempt then 9 else max 0 (cooldown - 1))
 
 run :: String -> FilePath -> IO ()
 run "identities" profile = Identity.validate profile

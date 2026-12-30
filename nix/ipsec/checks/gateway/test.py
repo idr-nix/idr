@@ -1,5 +1,6 @@
 import ipaddress
 import shlex
+from datetime import timedelta
 
 
 def route_command(command, workload):
@@ -22,9 +23,21 @@ def expect_sender(machine, command, address, workload=None):
     assert ipaddress.ip_address(output.strip()) == ipaddress.ip_address(address), output
 
 
+def tunnel_metrics(name):
+    data = beta.wait_until_succeeds(f"cat {metric_files[name]}", timeout=15)
+    assert old_psk not in data
+    for site in sites.values():
+        assert all(site[field] not in data for field in ("customerIdIke", "gatewayIdIke", "customerOuter", "gatewayOuter"))
+    fields = (line.split() for line in data.splitlines() if line.startswith("idr_ipsec_"))
+    values = {key: float(value) for key, value in fields}
+    assert values["idr_ipsec_tunnel_expected"] == (name == "site6")
+    return values
+
+
 def initiate_site4():
     customer.wait_until_succeeds("swanctl --initiate --timeout 8 --child site4", timeout=90)
     beta.wait_until_succeeds("test -f /run/idr-ipsec/site4/ready")
+    retry(lambda _: tunnel_metrics("site4")["idr_ipsec_tunnel_up"] == 1, timeout=timedelta(seconds=15))
 
 
 def capture(machine, unit, interface, workload=None):
@@ -44,9 +57,12 @@ with subtest("the gateway retries after the customer refuses the connection"):
     customer.succeed("echo 'connections {}' >/run/empty.conf", "swanctl --load-conns --file /run/empty.conf")
     beta.succeed("systemctl start " + " ".join(f"{name}.service" for name in sites))
     beta.wait_until_succeeds("journalctl -b -u idr-ipsec-charon -o cat | grep -F 'received NO_PROPOSAL_CHOSEN'", timeout=30)
+    retry(lambda _: tunnel_metrics("site6")["idr_ipsec_initiations_total"] > 0, timeout=timedelta(seconds=15))
+    assert tunnel_metrics("site6")["idr_ipsec_tunnel_up"] == 0
     customer.succeed("swanctl --load-conns")
     beta.wait_until_succeeds("test -f /run/idr-ipsec/site6/ready", timeout=30)
     assert beta.succeed("systemctl show idr-ipsec-vpn-site6 -p NRestarts --value").strip() == "0"
+    print(beta.succeed("systemd-analyze security --no-pager idr-ipsec-vpn-site6.service").splitlines()[-1])
 
 alpha.succeed("systemctl start " + " ".join(f"{site['work']}.service" for site in sites.values()))
 for name, site in sites.items():
@@ -112,6 +128,8 @@ with subtest("both directions enforce the declared port and workload identity"):
     customer.fail(f"journalctl -b -u ipsec-test-traffic -o cat | grep -Fx {wrong}")
 
 with subtest("a fresh CHILD_SA carries traffic after rekeying"):
+    beta.wait_until_succeeds("grep -qx 'idr_ipsec_tunnel_up 1' /run/idr-telemetry/files/site4/ipsec.prom", timeout=20)
+    counters = [f"idr_ipsec_{direction}_{unit}_total" for direction in ("received", "sent") for unit in ("bytes", "packets")]
     for name, site in sites.items():
         def inbound_spi():
             output = customer.succeed(f"swanctl --list-sas --ike {name}")
@@ -119,9 +137,17 @@ with subtest("a fresh CHILD_SA carries traffic after rekeying"):
 
         before = inbound_spi()
         assert len(before) == 1, before
+        baseline = tunnel_metrics(name)
+        assert baseline["idr_ipsec_tunnel_up"] == 1 and all(baseline[key] > 0 for key in counters)
         customer.succeed(f"swanctl --rekey --child {name}")
         retry(lambda _: bool(set(inbound_spi()) - set(before)), timeout_seconds=30)
         expect_sender(alpha, exchange(site["customer"][0]), site["workload"][0], site["work"])
+
+        def advanced(_):
+            current = tunnel_metrics(name)
+            return current["idr_ipsec_tunnel_up"] == 1 and all(current[key] > baseline[key] for key in counters)
+
+        retry(advanced, timeout=timedelta(seconds=20))
 
 with subtest("loss of one tunnel leaves its protected networks unreachable through public egress"):
     site = sites["site4"]
@@ -129,6 +155,8 @@ with subtest("loss of one tunnel leaves its protected networks unreachable throu
     expect_sender(alpha, exchange(site["customerOuter"]), "192.168.1.1", site["work"])
     customer.succeed("swanctl --terminate --ike site4 --timeout 10")
     beta.wait_until_fails("test -f /run/idr-ipsec/site4/ready")
+    retry(lambda _: tunnel_metrics("site4")["idr_ipsec_tunnel_up"] == 0, timeout=timedelta(seconds=15))
+    assert tunnel_metrics("site6")["idr_ipsec_tunnel_up"] == 1
     for remote_ip in site["customer"]:
         alpha.fail(route_command(exchange(remote_ip), "work4"))
     expect_sender(alpha, exchange(sites["site6"]["customer"][1]), sites["site6"]["workload"][1], "work6")

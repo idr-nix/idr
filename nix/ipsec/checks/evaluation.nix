@@ -94,6 +94,7 @@ top: {lib, ...}: {
     checks.ipsec-evaluation = assert lib.assertMsg (failures good.gateway == [] && failures client == []) "Native IPsec gateway and generated attachment should evaluate: ${builtins.toJSON (failures good.gateway ++ failures client)}";
     assert lib.assertMsg (client.idr.mesh.id == workloadId && client.idr.ipsecAttachment.addresses == ["10.20.30.1" "fd42::2"] && lib.attrNames client.idr.ipsecRouting.attachments == [gatewayId secondId] && client.idr.ipsecRouting.attachments.${gatewayId}.remoteCidrs == base.remoteSubnets) "Workload received incorrect IPsec addresses or routes";
     assert lib.assertMsg (good.gateway.idr.ipsec.credentials == {psk = key.path;} && client.idr.secrets == {}) "IKE credentials must resolve on the gateway machine only";
+    assert lib.assertMsg (!(good.gateway.idr.telemetry.metrics ? ipsec)) "A gateway without a collector must not request a metrics file";
     assert lib.assertMsg (
       failures dualStack.gateway
       == []

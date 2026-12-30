@@ -30,6 +30,7 @@ executable idr-ipsec-controller
 
   other-modules:
     IDR.IPsec.Identity
+    IDR.IPsec.Metrics
     IDR.IPsec.Network
     IDR.IPsec.Policy
     IDR.IPsec.Routing
