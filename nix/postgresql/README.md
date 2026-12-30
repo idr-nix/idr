@@ -631,12 +631,10 @@ The [telemetry collector](../telemetry/README.md) scrapes Patroni's
 `/metrics` every ten seconds through the local gateway. The apply and
 backup loops write their own metrics to `metrics.prom` and `backup.prom`
 in the member's state directory. All use the member's source, for
-example `source="shop-db"`. Alert when, for several minutes:
-
-- `(sum(patroni_primary) or vector(0)) != 1` over a cluster's members: it has
-  no primary.
-- `idr_postgresql_apply_failing == 1`: the dynamic configuration, roles or
-  databases are not applied; see the journal of `shop-db-apply`.
+example `source="shop-db"`. The `idr-postgresql` alerts cover failures
+applying the configuration, roles or databases. On the mesh they also
+report a cluster without exactly one primary and replicas that stay
+more than 256 MiB behind. For backups, consider alerts when
 - `idr_postgresql_archive_failing == 1` or `idr_postgresql_backup_failing == 1`:
   see the journal of `shop-db` or `shop-db-backup`.
 - `time() - idr_postgresql_backup_end_seconds{type="full"}` exceeds

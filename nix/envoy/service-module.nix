@@ -985,6 +985,15 @@ top: {
   # configuration data has its name, unless a service on the way has the
   # empty name.
   unit = config.systemd.unitName or (baseNameOf (dirOf config.configData."envoy.json".path));
+  httpRequests = ''source=${builtins.toJSON unit},endpoint="beyla"'';
+  httpAlerts.IdrEnvoyServerErrors = {
+    expr = ''
+      sum by (machine, source) (increase(http_server_request_duration_seconds_count{${httpRequests},http_response_status_code=~"5.."}[5m]))
+      / clamp_min(sum by (machine, source) (increase(http_server_request_duration_seconds_count{${httpRequests}}[5m])), 100) > 0.05
+    '';
+    for = "10m";
+    annotations.summary = "Envoy {{ $labels.source }} on {{ $labels.machine }} is returning sustained HTTP 5xx responses.";
+  };
   # The configuration as one store path, so that an operation reads one
   # generation even while a deployment switches to another.
   stored = lib.mapAttrs (name: pkgs.writeText (baseNameOf name)) files;
@@ -1772,6 +1781,9 @@ in {
             ExecStart = "${lib.getExe' systemdPackage "systemctl"} --no-block --job-mode=fail reload ${unit}.service";
           };
         };
+      };
+      idr.telemetry.alerts = lib.mkIf config.idr.telemetry.beyla.enable {
+        idr-envoy.rules = lib.mapAttrsRecursive (_: lib.mkDefault) httpAlerts;
       };
       idr.telemetry.metrics.envoy = {
         format = "prometheus";

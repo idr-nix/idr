@@ -921,6 +921,7 @@ top: {lib, ...}: {
       pkgs.runCommand "telemetry-evaluation" {
         # The machine's groups pass their tools and their tests.
         verified = verifications collecting;
+        serviceAlerts = import ./service-alerts.nix {inherit top lib machine verification;};
         # Its dashboards refer to their inputs.
         dashboards = lib.findFirst (check: check.name == "idr-telemetry-dashboards") null collecting.system.checks;
       } ''

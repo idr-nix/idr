@@ -1221,7 +1221,11 @@ with the service, as in `envoy_server_live{service="ingress"} 1`.
 With an admin TCP listener on an IP address or `localhost`, the collector
 scrapes `/stats/prometheus` every 15 seconds. The telemetry proxy allows
 only that request on the admin port. Select the service with
-`source="ingress"` for either transport.
+`source="ingress"` for either transport. With
+[Beyla](../alloy/README.md#ebpf-instrumentation) enabled on Envoy,
+`IdrEnvoyServerErrors` detects sustained HTTP 5xx responses. The rule
+requires more than five errors and more than 5% of requests to fail in
+a five-minute window, for ten minutes.
 
 Envoy can also send a span for each request that an HTTP connection manager
 serves. Declare the traces on the service, add a cluster to the collector, and

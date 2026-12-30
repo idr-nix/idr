@@ -1493,7 +1493,9 @@ Enable `prometheus` in `idr.ceph.cluster.mgr.modules`. The active manager
 serves metrics over HTTP on port 9283 by default. The cluster service
 opens this port to its own instances. A
 [telemetry collector](../telemetry/README.md) on each machine with a manager
-reads them.
+reads them. The `idr-ceph` alerts cover missing manager metrics, health
+warnings and errors, down OSDs and high raw capacity use. The checks
+combine the managers' reports so a standby can return an empty scrape.
 
 Declare `cluster.auth."client.crash".key` to collect crash reports. Each
 storage machine posts its daemons' reports to the cluster. List them with

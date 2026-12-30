@@ -711,6 +711,36 @@ top: {
       port = managerPort "mgr/prometheus/server_port" 9283;
     }
     else null;
+  managerAlerts = let
+    own = ''source=${builtins.toJSON unit},endpoint="mgr"'';
+  in {
+    IdrCephMetricsMissing = {
+      expr = ''absent_over_time(ceph_health_status{${own}}[10m])'';
+      annotations.summary = "No Ceph manager for ${unit} has reported cluster health for ten minutes.";
+    };
+    IdrCephHealthWarning = {
+      expr = ''max by (source) (ceph_health_status{${own}}) == 1'';
+      for = "15m";
+      annotations.summary = "Ceph ${unit} reports HEALTH_WARN.";
+    };
+    IdrCephHealthError = {
+      expr = ''max by (source) (ceph_health_status{${own}}) == 2'';
+      for = "2m";
+      labels.severity = "page";
+      annotations.summary = "Ceph ${unit} reports HEALTH_ERR. Check the monitors, placement groups and OSDs.";
+    };
+    IdrCephOsdDown = {
+      expr = ''max by (source, ceph_daemon) (ceph_osd_up{${own}}) == 0'';
+      for = "5m";
+      labels.severity = "page";
+      annotations.summary = "Ceph {{ $labels.ceph_daemon }} is down in ${unit}.";
+    };
+    IdrCephSpaceLow = {
+      expr = ''max by (source) (ceph_cluster_total_used_raw_bytes{${own}} / (ceph_cluster_total_bytes{${own}} > 0)) > 0.75'';
+      for = "15m";
+      annotations.summary = "Ceph ${unit} is using {{ $value | humanizePercentage }} of raw capacity.";
+    };
+  };
   daemonUnit = daemon: let
     keyrings =
       if autoControl && daemon.kind == "mgr"
@@ -2134,11 +2164,12 @@ in {
       units = map (daemon: daemon.unit) local ++ lib.optional hasMons "apply" ++ lib.optional crash "crash" ++ map (site: "peer-${site}") (lib.attrNames cfg.peers);
     };
 
-    idr.telemetry.metrics = lib.mkIf (managerMetrics != null) {
-      mgr = {
+    idr.telemetry = lib.mkIf (managerMetrics != null) {
+      metrics.mgr = {
         format = "prometheus";
         tcp = managerMetrics;
       };
+      alerts.idr-ceph.rules = lib.mapAttrsRecursive (_: lib.mkDefault) managerAlerts;
     };
 
     idr.secrets =

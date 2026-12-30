@@ -32,6 +32,22 @@ top: {
   # Silences and the notification log.
   state = "/var/lib/${instance}";
   http = "http://127.0.0.1:${toString cfg.port}";
+  own = ''source=${builtins.toJSON unit},endpoint="alertmanager"'';
+  alerts =
+    {
+      IdrAlertmanagerDeliveryFailed = {
+        expr = ''sum by (source, integration) (increase(alertmanager_notifications_failed_total{${own}}[10m])) > 0'';
+        labels.severity = "page";
+        annotations.summary = "Alertmanager ${unit} failed to send notifications via {{ $labels.integration }}.";
+      };
+    }
+    // lib.optionalAttrs (replicas && cfg.replicas.minimumMembers != null) {
+      IdrAlertmanagerClusterSplit = {
+        expr = ''min by (source) (alertmanager_cluster_members{${own}}) < ${toString cfg.replicas.minimumMembers}'';
+        for = "10m";
+        annotations.summary = "A replica of Alertmanager ${unit} sees only {{ $value }} members. Check gossip and peer connectivity.";
+      };
+    };
 
   inherit
     (top.idr-lib.types.jsonMergedBy {
@@ -106,6 +122,11 @@ in {
     };
     replicas = {
       enable = lib.mkEnableOption "clustering Alertmanager replicas on the mesh";
+      minimumMembers = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = null;
+        description = "Alert if any replica sees fewer than this many gossip members, including itself. Null leaves the minimum unset.";
+      };
       psk = mkOption {
         type = types.nullOr top.idr-lib.types.secret;
         default = null;
@@ -242,6 +263,7 @@ in {
       };
     };
 
+    idr.telemetry.alerts.idr-alertmanager.rules = lib.mapAttrsRecursive (_: lib.mkDefault) alerts;
     idr.telemetry.metrics.alertmanager = {
       format = "prometheus";
       tcp.port = cfg.port;

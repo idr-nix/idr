@@ -233,18 +233,42 @@ top: {
   # Only the lease holder applies the declaration. Replicas on one machine
   # have different telemetry source names.
   own = "kafka_cluster=${builtins.toJSON cfg.clusterId}";
-  alerts = {
-    IdrKafkaDeclarationNotApplied = {
-      expr = "time() - max by (kafka_cluster) (idr_kafka_access_applied_time_seconds{${own}}) > 900";
-      for = "5m";
-      annotations.summary = "No broker of Kafka {{ $labels.kafka_cluster }} has applied the declared topics and ACLs for 15 minutes: steps fail, or the broker that holds the lease has another declaration than the newest.";
+  jmx = ''${own},endpoint="kafka"'';
+  alerts =
+    {
+      IdrKafkaDeclarationNotApplied = {
+        expr = "time() - max by (kafka_cluster) (idr_kafka_access_applied_time_seconds{${own}}) > 900";
+        for = "5m";
+        annotations.summary = "No broker of Kafka {{ $labels.kafka_cluster }} has applied the declared topics and ACLs for 15 minutes: steps fail, or the broker that holds the lease has another declaration than the newest.";
+      };
+      IdrKafkaTopicRefused = {
+        expr = "max by (kafka_cluster, topic) (idr_kafka_access_topic_refused{${own}}) > 0";
+        for = "5m";
+        annotations.summary = "Kafka {{ $labels.kafka_cluster }} keeps the topic {{ $labels.topic }} as it is: it has more partitions than declared, or another replication factor.";
+      };
+    }
+    // lib.optionalAttrs cfg.replicas.enable {
+      IdrKafkaUnderReplicated = {
+        expr = ''max by (kafka_cluster) (kafka_server_replicamanager_value{${jmx},name="UnderReplicatedPartitions"}) > 0'';
+        for = "5m";
+        annotations.summary = "Kafka ${cfg.clusterId} has under-replicated partitions.";
+      };
+      IdrKafkaPartitionsOffline = {
+        expr = ''max by (kafka_cluster) (kafka_controller_kafkacontroller_value{${jmx},name="OfflinePartitionsCount"}) > 0'';
+        for = "2m";
+        labels.severity = "page";
+        annotations.summary = "Kafka ${cfg.clusterId} has offline partitions. Check the partition leaders and broker health.";
+      };
+      IdrKafkaLeaderMissing = {
+        expr = ''(sum(kafka_server_raft_state{${jmx},state="leader"}) or vector(0)) != 1'';
+        for = "3m";
+        labels = {
+          kafka_cluster = cfg.clusterId;
+          severity = "page";
+        };
+        annotations.summary = "Kafka ${cfg.clusterId} reports {{ $value }} KRaft leaders.";
+      };
     };
-    IdrKafkaTopicRefused = {
-      expr = "max by (kafka_cluster, topic) (idr_kafka_access_topic_refused{${own}}) > 0";
-      for = "5m";
-      annotations.summary = "Kafka {{ $labels.kafka_cluster }} keeps the topic {{ $labels.topic }} as it is: it has more partitions than declared, or another replication factor.";
-    };
-  };
 
   exporter = pkgs.prometheus-jmx-javaagent;
   metricsConfig = pkgs.writeText "${instance}-jmx.json" (builtins.toJSON {

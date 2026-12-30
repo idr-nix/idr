@@ -30,11 +30,7 @@ system.services.lag = {
       };
     };
   };
-  idr.telemetry.alerts.orders.rules.OrdersBehind = {
-    expr = ''kminion_kafka_consumer_group_topic_lag{source="lag",endpoint="kminion",group_id="orders-worker",topic_name="orders"} > 1000'';
-    for = "10m";
-    annotations.summary = "The orders workers have more than 1000 messages pending.";
-  };
+  idr.kminion.maxConsumerLag = 1000;
 };
 
 # In the broker role, alongside the other client imports
@@ -45,9 +41,11 @@ system.services.kafka.imports = [
 
 Deploy both roles together. KMinion gets the bootstrap address from the
 Kafka client declaration and retries the initial connection while brokers
-start. A group needs to commit offsets before its lag appears. Choose
-the [alert](../telemetry/README.md#alerts) threshold and duration for the
-consumer's usual throughput. The default alerts cover the exporter itself.
+start. A group needs to commit offsets before its lag appears. Set
+`maxConsumerLag` to alert when a group trails a topic by more than that
+many messages for ten minutes. It applies to all exported group and topic
+pairs. Leave it unset for exporter health alerts alone, or declare
+[separate thresholds](../telemetry/README.md#alerts) for individual groups.
 
 The collector scrapes `127.0.0.1:8080/metrics` in the service's namespace.
 By default KMinion sums lag across partitions for each group and topic.

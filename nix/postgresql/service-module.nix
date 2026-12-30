@@ -53,6 +53,35 @@ top: {
   apply = pkgs.writers.writeNu "idr-postgresql-apply" (builtins.readFile ./scripts/apply.nu);
   roleNames = lib.attrNames cfg.roles;
   metrics = "${state}/metrics.prom";
+  patroni = ''endpoint="patroni",scope=${builtins.toJSON id}'';
+  alerts =
+    {
+      IdrPostgresqlApplyFailed = {
+        expr = ''idr_postgresql_apply_failing{source=${builtins.toJSON unit},endpoint="files"} == 1'';
+        for = "10m";
+        annotations.summary = "PostgreSQL ${unit} on {{ $labels.machine }} cannot apply its configuration, roles or databases.";
+      };
+    }
+    // lib.optionalAttrs mesh {
+      IdrPostgresqlPrimaryMissing = {
+        expr = ''(sum(patroni_primary{${patroni}}) or vector(0)) != 1'';
+        for = "2m";
+        labels = {
+          scope = id;
+          severity = "page";
+        };
+        annotations.summary = "PostgreSQL cluster ${id} reports {{ $value }} primaries.";
+      };
+      IdrPostgresqlReplicationBehind = {
+        expr = ''
+          scalar(max(patroni_xlog_location{${patroni}} and patroni_primary{${patroni}} == 1)) -
+          patroni_xlog_replayed_location{${patroni}} > 256 * 1024 * 1024
+          and patroni_replica{${patroni}} == 1
+        '';
+        for = "10m";
+        annotations.summary = "PostgreSQL {{ $labels.source }} on {{ $labels.machine }} is more than 256 MiB behind the primary.";
+      };
+    };
 in {
   _class = "service";
   key = toString ./service-module.nix;
@@ -485,6 +514,7 @@ in {
       units = ["apply"];
     };
 
+    idr.telemetry.alerts.idr-postgresql.rules = lib.mapAttrsRecursive (_: lib.mkDefault) alerts;
     idr.telemetry.metrics = {
       patroni = lib.mkIf mesh {
         format = "prometheus";

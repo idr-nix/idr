@@ -54,6 +54,7 @@ in {
       idr.alertmanager = {
         replicas = {
           enable = true;
+          minimumMembers = 3;
           psk = {sopsFile = ./alerting-psk.enc.json; key = "replicas"; generate.wireguard.psk = true;};
         };
         settings = {
@@ -323,6 +324,9 @@ refresh, resend delay and rule evaluation.
 Alertmanager logs to the journal. Its metrics, at `/metrics` on its port,
 are declared as the [telemetry](../telemetry/README.md) endpoint
 `alertmanager`. The telemetry proxy allows only that scrape.
+The `idr-alertmanager` rules report failed notifications by integration.
+Set `replicas.minimumMembers` to alert when a replica sees fewer gossip
+members for ten minutes, counting itself.
 The mesh uses `/-/ready` to publish ready replicas in DNS. During
 a rolling restart, a draining replica continues to serve clients that already
 have its address, as

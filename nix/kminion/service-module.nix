@@ -90,25 +90,35 @@ top: {
 
   own = ''source=${builtins.toJSON unit},endpoint="kminion"'';
   namespace = settings.exporter.namespace or "kminion";
-  up = lib.optionalString (namespace != "") "${namespace}_" + "exporter_up";
+  prefix = lib.optionalString (namespace != "") "${namespace}_";
+  up = "${prefix}exporter_up";
+  lag = "${prefix}kafka_consumer_group_topic_lag";
   service = "KMinion {{ $labels.source }} on {{ $labels.machine }}";
-  alerts = {
-    IdrKMinionIncomplete = {
-      expr = ''up{${own}} == 1 unless on (machine, source) ({__name__=${builtins.toJSON up},${own}} == 1)'';
-      for = "3m";
-      annotations.summary = "${service} answers HTTP but cannot collect all enabled Kafka metrics.";
+  alerts =
+    {
+      IdrKMinionIncomplete = {
+        expr = ''up{${own}} == 1 unless on (machine, source) ({__name__=${builtins.toJSON up},${own}} == 1)'';
+        for = "3m";
+        annotations.summary = "${service} answers HTTP but cannot collect all enabled Kafka metrics.";
+      };
+      IdrKMinionSlow = {
+        expr = "scrape_duration_seconds{${own}} > 8";
+        for = "5m";
+        annotations.summary = "Scraping ${service} takes over eight seconds.";
+      };
+      IdrKMinionCpuBusy = {
+        expr = "rate(process_cpu_seconds_total{${own}}[5m]) > 0.9";
+        for = "10m";
+        annotations.summary = "${service} uses over 90% of a CPU.";
+      };
+    }
+    // lib.optionalAttrs (kminion.maxConsumerLag != null) {
+      IdrKMinionConsumerBehind = {
+        expr = ''{__name__=${builtins.toJSON lag},${own}} > ${toString kminion.maxConsumerLag}'';
+        for = "10m";
+        annotations.summary = "${service} reports consumer group {{ $labels.group_id }} is {{ $value }} messages behind on {{ $labels.topic_name }}.";
+      };
     };
-    IdrKMinionSlow = {
-      expr = "scrape_duration_seconds{${own}} > 8";
-      for = "5m";
-      annotations.summary = "Scraping ${service} takes over eight seconds.";
-    };
-    IdrKMinionCpuBusy = {
-      expr = "rate(process_cpu_seconds_total{${own}}[5m]) > 0.9";
-      for = "10m";
-      annotations.summary = "${service} uses over 90% of a CPU.";
-    };
-  };
 in {
   _class = "service";
   key = toString ./service-module.nix;
@@ -116,6 +126,11 @@ in {
 
   options.idr.kminion = {
     package = lib.mkPackageOption pkgs "kminion" {};
+    maxConsumerLag = mkOption {
+      type = types.nullOr types.ints.unsigned;
+      default = null;
+      description = "Alert above this many messages of lag per consumer group and topic. Null leaves lag alerting to the application.";
+    };
     settings = mkOption {
       type = types.lazyAttrsOf json;
       default = {};
