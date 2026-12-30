@@ -18,6 +18,34 @@ top: {lib, ...}: {
         pkgs,
         ...
       }: {
+        system.services.worker = let
+          report = pkgs.writers.writeNu "report-environment" ''
+            def main [phase: string] {
+              let token = $env.API_TOKEN | hash sha256
+              [$token $env.ENDPOINT $env.WORKERS $env.DEBUG] | str join (char nl) | save -f ($env.RUNTIME_DIRECTORY | path join $phase)
+              if $phase == "started" { exec ${pkgs.coreutils}/bin/sleep infinity }
+            }
+          '';
+          worker = name: {
+            idr.systemd.environment = {
+              API_TOKEN = config.idr.secrets.api-token;
+              ENDPOINT = "https://example.com/a%20b/${name}";
+              WORKERS = 2;
+              DEBUG = false;
+            };
+            process.argv = [report "started"];
+            systemd.service.serviceConfig = {
+              DynamicUser = true;
+              RuntimeDirectory = name;
+              ExecReload = "${report} reloaded";
+            };
+          };
+        in
+          lib.mkMerge [
+            (worker "worker")
+            {services.child = lib.mkMerge [(worker "worker-child") {idr.systemd.reloadOnEnvironmentChange = true;}];}
+          ];
+
         idr.secrets.quoted.exec = "printf '%s\\n\\n' ${lib.escapeShellArg quoted}";
         idr.systemd.services.my-app.environment = {
           API_URL = "https://example.com";
@@ -57,6 +85,14 @@ top: {lib, ...}: {
                 "printf %s \"$value\" | sha256sum'"
             ).split()[0]
 
+        def check_report(unit, phase, digest):
+            report = f"/run/{unit}/{phase}"
+            machine.wait_until_succeeds(f"test -s {report}")
+            assert machine.succeed(f"cat {report}").splitlines() == [
+                digest, f"https://example.com/a%20b/{unit}", "2", "false",
+            ]
+            assert "API_TOKEN=" not in machine.succeed(f"systemctl show {unit} -p Environment --value")
+
         with subtest("provide typed settings and trim trailing newlines from the secret"):
             assert machine.succeed("cat /run/my-app/settings").splitlines() == [
                 "https://example.com", "4", "false",
@@ -67,6 +103,12 @@ top: {lib, ...}: {
             assert "API_TOKEN=" not in environment
             original_pid = machine.succeed("systemctl show my-app -p MainPID --value").strip()
             assert original_pid != "0"
+
+        with subtest("modular services keep their own environment, including nested services"):
+            check_report("worker", "started", original_hash)
+            check_report("worker-child", "started", original_hash)
+            worker_pid = machine.succeed("systemctl show worker -P MainPID")
+            child_pid = machine.succeed("systemctl show worker-child -P MainPID")
 
         with subtest("preserve quotes, escapes, expansions and inner newlines of a secret"):
             quoted_hash = machine.succeed("cat /run/my-app/quoted.sha256").split()[0]
@@ -92,6 +134,12 @@ top: {lib, ...}: {
             )
             updated_pid = machine.succeed("systemctl show my-app -p MainPID --value").strip()
             assert updated_pid != "0" and updated_pid != original_pid
+
+        with subtest("the parent restarts for the secret and the child reloads"):
+            check_report("worker", "started", updated_hash)
+            assert machine.succeed("systemctl show worker -P MainPID") != worker_pid
+            check_report("worker-child", "reloaded", updated_hash)
+            assert machine.succeed("systemctl show worker-child -P MainPID") == child_pid
 
         with subtest("a failed generation cannot start the service with its previous environment"):
             machine.succeed("systemctl stop my-app idr-secrets", "rm /run/secrets/api-token")

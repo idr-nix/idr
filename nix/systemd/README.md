@@ -13,6 +13,20 @@ idr.systemd.services.my-app.environment = {
 };
 ```
 
+Inside a modular service, set `idr.systemd.environment` on the service
+itself. It applies to that instance's main unit. A nested service has its
+own environment. For example, this worker uses a secret from its machine.
+
+```nix
+{config, ...}: {
+  system.services.worker.idr.systemd.environment = {
+    API_URL = "https://example.com";
+    API_TOKEN = config.idr.secrets.api-token;
+    WORKERS = 4;
+  };
+}
+```
+
 Plain values go into the unit's `Environment`. Secret values are written at runtime
 to a generated `EnvironmentFile`, with trailing newlines removed, so they don't
 appear in the Nix store. Booleans become `true` or `false`.
@@ -27,6 +41,9 @@ the command applies the new values itself.
 ```nix
 idr.systemd.services.my-app.reloadOnEnvironmentChange = true;
 ```
+
+For a modular service, set `idr.systemd.reloadOnEnvironmentChange` inside the
+service with its reload command.
 
 The module is imported into [NixOS containers](../preset/README.md#nixos-containers)
 with the other IDR modules.

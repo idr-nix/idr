@@ -4,10 +4,42 @@ top: {
   lib,
   ...
 }: let
+  environmentOptions = {
+    reloadOnEnvironmentChange = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Reload the service when an environment secret changes. Enable this
+        only if the reload command applies the new values to the service.
+        The running process keeps its original environment.
+      '';
+    };
+    environment = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.oneOf [
+        top.idr-lib.types.secret
+        lib.types.str
+        lib.types.number
+        lib.types.bool
+      ]);
+      default = {};
+      description = ''
+        Environment variables of the service. Secret references are read at
+        runtime with trailing newlines removed. Booleans become "true" or
+        "false", and numbers become strings.
+      '';
+      example = lib.literalExpression ''
+        {
+          API_URL = "https://example.com";
+          API_TOKEN = config.idr.secrets.api-token;
+          WORKERS = 4;
+          DEBUG = false;
+        }
+      '';
+    };
+  };
   services = config.idr.systemd.services;
   envSecret = name: config.idr.secrets."${name}-env";
   ready = "/run/idr-systemd-environments-ready";
-  # Those that restart for a secret and that a deployment would only reload.
   reloaded = lib.attrNames (lib.filterAttrs (name: service:
     !service.reloadOnEnvironmentChange
     && lib.any top.idr-lib.isSecret (lib.attrValues service.environment)
@@ -17,10 +49,12 @@ in {
   key = toString ./nixos-module.nix;
 
   imports =
-    [top.self.modules.nixos.secrets]
+    [
+      top.self.modules.nixos.secrets
+      (lib.modules.importApply ./modular-units.nix {inherit top environmentOptions;})
+    ]
     ++ top.idr-lib.importApplyAll top [
       ./providers.nix
-      ./modular-units.nix
       ./preset.nix
       ./data-directories.nix
       ./shared-mounts.nix
@@ -29,41 +63,7 @@ in {
   options.idr.systemd.services = lib.mkOption {
     default = {};
     description = "Environment variables for systemd services, including values read from secrets.";
-    type = lib.types.attrsOf (lib.types.submodule {
-      options = {
-        reloadOnEnvironmentChange = lib.mkOption {
-          type = lib.types.bool;
-          default = false;
-          description = ''
-            Reload the service when an environment secret changes. Enable this
-            only if the reload command applies the new values to the service.
-            The running process keeps its original environment.
-          '';
-        };
-        environment = lib.mkOption {
-          type = lib.types.attrsOf (lib.types.oneOf [
-            top.idr-lib.types.secret
-            lib.types.str
-            lib.types.number
-            lib.types.bool
-          ]);
-          default = {};
-          description = ''
-            Environment variables of the service. Secret references are read at
-            runtime with trailing newlines removed; booleans become "true" or
-            "false", and numbers become strings.
-          '';
-          example = lib.literalExpression ''
-            {
-              API_URL = "https://example.com";
-              API_TOKEN = config.idr.secrets.api-token;
-              WORKERS = 4;
-              DEBUG = false;
-            }
-          '';
-        };
-      };
-    });
+    type = lib.types.attrsOf (lib.types.submodule {options = environmentOptions;});
   };
 
   config = lib.mkIf (services != {}) {

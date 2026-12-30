@@ -1,8 +1,7 @@
-# Timer and path units for modular services, alongside the services and sockets
-# that nixpkgs provides: `systemd.timers.<name>` and `systemd.paths.<name>` of a
-# service become the units `<service>-<name>`, and those of a sub-service also
-# carry its name. A service also learns the name of its own unit.
-top: {
+{
+  top,
+  environmentOptions,
+}: {
   config,
   lib,
   ...
@@ -13,11 +12,28 @@ top: {
     timers = "timer";
     paths = "path";
   };
-  # As nixpkgs names a service's units: by its path of names, without empty
-  # ones.
-  unitsModule = prefix: {name, ...}: let
+  unitsModule = prefix: {
+    name,
+    config,
+    options,
+    ...
+  }: let
     unit = dash prefix name;
   in {
+    options.idr.systemd =
+      environmentOptions
+      // {
+        hasEnvironment = mkOption {
+          type = types.bool;
+          internal = true;
+          readOnly = true;
+          # The merged values may themselves depend on the machine's list of secrets.
+          default = lib.any (attrs: attrs != {}) options.idr.systemd.environment.definitions;
+          description = "Whether this service declares environment variables for its main unit.";
+        };
+      };
+    config.idr.secrets-used = lib.filter top.idr-lib.isSecret (lib.attrValues config.idr.systemd.environment);
+
     # nixpkgs defaults the main service to Restart=always, which systemd
     # rejects for oneshots. Leave explicit restart policies in control.
     config.systemd.service = {options, ...}: let
@@ -77,6 +93,19 @@ in {
       modules = [(unitsModule "")];
     });
   };
+
+  config.idr.systemd.services = lib.mkMerge (top.idr-lib.concatMapServices (name: service:
+    lib.optional service.idr.systemd.hasEnvironment {
+      ${name} = {
+        environment = lib.mapAttrs (_: value:
+          if lib.isString value
+          then lib.replaceStrings ["%"] ["%%"] value
+          else value)
+        service.idr.systemd.environment;
+        reloadOnEnvironmentChange = lib.mkDefault service.idr.systemd.reloadOnEnvironmentChange;
+      };
+    })
+  config.system.services);
 
   config.systemd =
     lib.mapAttrs (kind: _: lib.concatMapAttrs (units kind) config.system.services) kinds
