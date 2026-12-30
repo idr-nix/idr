@@ -6,6 +6,7 @@
   pkgs,
 }: let
   inherit (lib) mkOption types;
+  address = scheme: types.nullOr (types.strMatching "${scheme}://[^/?#@[:space:]]+(/[^?#[:space:]]*)?");
 in {
   package = mkOption {
     type = types.package;
@@ -47,6 +48,36 @@ in {
       For a manual key use its Nix key name as the attribute and put the
       part after the colon of `nix key generate-secret` in the secret.
     '';
+  };
+  client = {
+    url = mkOption {
+      type = address "https?";
+      readOnly = true;
+      description = "API address from `settings.server-url`, or null when it is unset.";
+    };
+    cacheUrl = mkOption {
+      type = address "(https?|s3)";
+      readOnly = true;
+      description = "Address for Nix substitutions, from `settings.cache-url`. With a read proxy it falls back to the API address. Null when neither is available.";
+    };
+    publicKeys = mkOption {
+      type = types.listOf (types.strMatching "[^:[:space:]]+:[a-zA-Z0-9+/]{43}=");
+      default = [];
+      apply = keys: let
+        unique = lib.unique keys;
+      in
+        assert lib.assertMsg (lib.allUnique (map (key: lib.head (lib.splitString ":" key)) unique)) "Give different Nix signing keys distinct names in idr.niks3.client.publicKeys."; unique;
+      description = ''
+        Public signing keys for readers and builders. Each generated Nix
+        signer includes its current, prepared and retained keys. Add public
+        keys for manual signers here, in Nix's `name:base64` format.
+      '';
+    };
+  };
+  reader = mkOption {
+    type = types.attrsOf (types.listOf types.str);
+    readOnly = true;
+    description = "Additive `nix.settings` for a reader of this cache. Supply credentials on the reader itself.";
   };
   settings = mkOption {
     inherit (flags) type;

@@ -20,13 +20,10 @@ top: {lib, ...}: {
       adminToken = "public-fixture-cache-admin-token-for-the-mesh-test";
       # libpq's password file escapes `:` and `\`.
       dbPassword = "public-fixture:database\\password";
-      signingKey = pkgs.runCommand "niks3-test-key" {nativeBuildInputs = [pkgs.nix];} ''
-        mkdir -p "$out"
-        nix --extra-experimental-features nix-command key generate-secret --key-name niks3-mesh-test-1 > "$out/secret"
-        nix --extra-experimental-features nix-command key convert-secret-to-public < "$out/secret" > "$out/public"
-        cut -d: -f2- "$out/secret" | tr -d '\n' > "$out/key"
-      '';
-      member = {
+      signingFile = ./fixtures/signing.enc.json;
+      readsSigners = node: lib.any (entry: entry.reader && entry.file == signingFile) node.idr.secrets-sops-files;
+      cache = nodes.alpha.system.services.cache.idr.niks3;
+      member = key: {
         imports = [top.self.modules.service.niks3];
         idr.mesh = {
           id = cacheId;
@@ -50,7 +47,11 @@ top: {lib, ...}: {
         idr.niks3 = {
           ingress.gateways = ["public"];
           databasePassword = meshFixture.secret "database-password";
-          signingKeys.niks3-mesh-test-1 = meshFixture.secret "signing-key";
+          signingKeys.cache = {
+            sopsFile = signingFile;
+            inherit key;
+            generate.nixSigningKey.name = "niks3-mesh-test";
+          };
           settings = {
             server-url = cacheURL;
             cache-url = cacheURL;
@@ -127,7 +128,6 @@ top: {lib, ...}: {
         systemd.tmpfiles.rules = [
           "C /run/mesh-test-secrets/database-password 0400 root root - ${pkgs.writeText "database-password" dbPassword}"
           "C /run/mesh-test-secrets/storage-key 0400 root root - ${pkgs.writeText "storage-key" storageKey}"
-          "C /run/mesh-test-secrets/signing-key 0400 root root - ${signingKey}/key"
           "C /run/mesh-test-secrets/issuer-ca 0400 root root - ${fixtures}/ca.pem"
         ];
         system.services.ingress = autheliaFixture.ingress [
@@ -179,8 +179,9 @@ top: {lib, ...}: {
             };
           };
         };
-        system.services.cache = member;
-        system.services.cache-standby = member;
+        # Adjacent generations during a rolling deployment.
+        system.services.cache = member "before";
+        system.services.cache-standby = member "after";
         # A workload with a token of its own, which it reads once, when it
         # starts, and asks the cache for what a writer may see. It reaches
         # both through the ingress.
@@ -224,6 +225,7 @@ top: {lib, ...}: {
         imports = with top.self.modules.nixos; [niks3-upload oidc-tokens];
         networking.extraHosts = "${hosts.alpha} auth.example.test";
         environment.systemPackages = [pkgs.niks3 (pkgs.callPackage ../../oidc-tokens/login {})];
+        nix.settings = cache.reader;
         # The machine uploads as a client of its own at the issuer.
         idr.oidc-tokens.builder = {
           issuer = "https://auth.example.test";
@@ -242,7 +244,7 @@ top: {lib, ...}: {
         idr.niks3-upload.targets.fixture = {
           derivationPattern = "-niks3-test-closure[.]drv$";
           settings = {
-            server-url = cacheURL;
+            server-url = cache.client.url;
             auth-token-path = config.idr.oidc-tokens.builder.files.token;
           };
         };
@@ -303,7 +305,7 @@ top: {lib, ...}: {
         };
       };
 
-      testScript =
+      testScript = assert readsSigners nodes.alpha && !(readsSigners nodes.beta);
         meshFixture.script
         + autheliaFixture.script
         + ''
@@ -329,10 +331,12 @@ top: {lib, ...}: {
           # The server starts without the issuer: it asks for the keys when a
           # token arrives.
           beta.succeed("systemctl stop auth.service")
-          for name in ("cache", "cache-standby"):
+          def start_cache(name):
               alpha.succeed(f"systemctl start --no-block {name}.service")
               alpha.wait_until_succeeds(f"systemctl is-active --quiet {name}.service", timeout=90)
               wait_registered(alpha, name)
+
+          start_cache("cache")
           beta.succeed("systemctl start auth.service")
           portal_ready(protected=False)
 
@@ -360,15 +364,26 @@ top: {lib, ...}: {
           beta.succeed("printf 'mesh binary cache fixture\\n' > /tmp/result")
           dependency = beta.succeed("nix store add-file /tmp/result").strip()
           expression = (
-              "builtins.derivation { name = \"niks3-test-closure\"; system = builtins.currentSystem; "
+              "{ generation }: builtins.derivation { inherit generation; name = \"niks3-test-closure\"; system = builtins.currentSystem; "
               "builder = builtins.storePath \"${pkgs.bash}\" + \"/bin/bash\"; dependency = builtins.storePath "
               + json.dumps(dependency)
               + "; args = [ \"-c\" \"printf '%s\\\\n' \\\"$dependency\\\" > \\\"$out\\\"\" ]; }"
           )
-          store_path = beta.succeed("nix-build --option substitute false --no-out-link --expr " + quote(expression)).strip()
-          narinfo = "/" + store_path.split("/")[-1].split("-", 1)[0] + ".narinfo"
-          read_entry = "curl --silent --fail --header 'Authorization: Bearer ${adminToken}' ${cacheURL}" + narinfo
-          beta.wait_until_succeeds(read_entry, timeout=60)
+
+          def read_entry(path):
+              narinfo = "/" + path.split("/")[-1].split("-", 1)[0] + ".narinfo"
+              return "curl --silent --fail --header 'Authorization: Bearer ${adminToken}' ${cacheURL}" + narinfo
+
+          def build(generation):
+              path = beta.succeed(f"nix-build --option substitute false --argstr generation {generation} --no-out-link --expr " + quote(expression)).strip()
+              beta.wait_until_succeeds(read_entry(path) + f" | grep '^Sig: niks3-mesh-test-{generation}:'", timeout=60)
+              return path
+
+          store_path = build(1)
+          start_cache("cache-standby")
+          alpha.succeed("systemctl stop cache.service")
+          promoted = build(2)
+          start_cache("cache")
 
           # A workload gets a token of its own from the issuer, which it
           # reaches over the mesh, and starts once the token is there: once,
@@ -510,14 +525,15 @@ top: {lib, ...}: {
           assert status("/nix-cache-info", "--netrc-file", "/run/cache-login/pasted") == "200"
           beta.succeed("systemctl stop port-holder.service")
 
-          # Nix reads the cache with the login in its netrc file and accepts
-          # what the cache's key signed.
+          # The reader still runs its pre-rotation configuration.
+          beta.succeed("nix config show substituters | grep -F '${cacheURL}'")
           copy = (
-              "nix --option netrc-file /run/cache-login/netrc "
-              "--option trusted-public-keys \"$(cat ${signingKey}/public)\" copy "
-              "--to 'local?root=/tmp/cache-test-store' --from ${cacheURL} "
+              "nix --option netrc-file /run/cache-login/netrc copy "
+              "--to 'local?root=/tmp/cache-test-store' --from ${cache.client.cacheUrl} "
           )
-          beta.succeed(copy + store_path)
+          paths = store_path + " " + promoted
+          beta.succeed(copy + paths)
+          beta.succeed("nix store verify --store 'local?root=/tmp/cache-test-store' --sigs-needed 1 " + paths)
           beta.succeed("test \"$(cat /tmp/cache-test-store" + store_path + ")\" = " + quote(dependency))
           beta.succeed("cat /tmp/cache-test-store" + dependency + " | grep 'mesh binary cache fixture'")
 
@@ -566,7 +582,7 @@ top: {lib, ...}: {
               alpha.wait_until_succeeds(inside(lease, other), timeout=30)
               alpha.succeed(f"systemctl start {other}-gc.service")
               assert gc_runs(other) == before[1] + 1
-              beta.wait_until_succeeds(read_entry, timeout=30)
+              beta.wait_until_succeeds(read_entry(store_path), timeout=30)
         '';
     });
   };

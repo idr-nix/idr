@@ -25,6 +25,9 @@ top: {lib, ...}: {
       format = "json";
       inherit key;
     };
+    signingFile = ./fixtures/signing.enc.json;
+    trust = (lib.importJSON signingFile).after_trust_unencrypted;
+    manual = "shared.example.test-2:RkClDwvfixdOwourBI4UD9hudE3xfU5EBQcMFUVuRV8=";
     shared = {
       imports = [top.self.modules.service.niks3];
       idr.mesh.id = "111111111111";
@@ -59,6 +62,7 @@ top: {lib, ...}: {
           ];
         };
         signingKeys."shared.example.test-2" = secret "next-signer";
+        client.publicKeys = [manual];
         gc.settings.older-than = "168h";
       };
     };
@@ -85,6 +89,17 @@ top: {lib, ...}: {
       }).config;
     absent = machine [];
     both = machine [{system.services = {inherit shared personal;};}];
+    external = machine [
+      {
+        system.services.personal = {
+          imports = [personal];
+          idr.niks3.settings = {
+            sign-program = "/run/sign";
+            sign-public-key = [manual];
+          };
+        };
+      }
+    ];
     secure = machine [
       {
         system.services.personal.imports = [
@@ -93,9 +108,30 @@ top: {lib, ...}: {
             idr.niks3.settings = {
               tls-cert = secret "cert";
               server-url = "https://cache.example.test:5752";
+              cache-url = "https://read.example.test/public";
+              sign-key-path = {
+                sopsFile = signingFile;
+                key = "after";
+                generate.nixSigningKey.name = "niks3-mesh-test";
+              };
             };
           }
         ];
+      }
+    ];
+    builder = machine [
+      {
+        imports = [top.self.modules.nixos.nix-grpc-store];
+        system.services.store = {
+          imports = [top.self.modules.service.nix-grpc-store];
+          idr.mesh.id = "555555555555";
+          idr.nix-grpc-store.niks3 =
+            secure.system.services.personal.idr.niks3.client
+            // {
+              tokenFile = secret "publisher";
+              cacheCredentials.password = secret "reader";
+            };
+        };
       }
     ];
     invalid = overrides: machine [{system.services.shared.imports = [shared {idr.niks3 = overrides;}];}];
@@ -142,6 +178,23 @@ top: {lib, ...}: {
     assert both.system.services.personal.idr.telemetry.metrics.niks3.tcp.port == 5752;
     assert both.system.services.personal.idr.telemetry.metrics.niks3.tcp.tls == null;
     assert secure.system.services.personal.idr.telemetry.metrics.niks3.tcp.tls.serverName == "cache.example.test";
+    assert both.system.services.personal.idr.niks3.client.cacheUrl == null;
+    assert external.system.services.personal.idr.niks3.client.publicKeys == [manual];
+    assert both.system.services.shared.idr.niks3.reader
+    == {
+      extra-substituters = ["https://shared.example.test"];
+      extra-trusted-public-keys = [manual];
+    };
+    assert secure.system.services.personal.idr.niks3.client
+    == {
+      url = "https://cache.example.test:5752";
+      cacheUrl = "https://read.example.test/public";
+      publicKeys = trust;
+    };
+    assert builder.nix.settings.extra-substituters == ["https://read.example.test/public"];
+    assert builder.nix.settings.extra-trusted-public-keys == trust;
+    assert builder.nix.settings.netrc-file == builder.system.services.store.idr.secrets.niks3-netrc.path;
+    assert !(lib.any (entry: entry.reader && entry.file == signingFile) builder.idr.secrets-sops-files);
     assert lib.hasSuffix "/bin/niks3-server" (lib.head args);
     assert builtins.elem "--http-addr=[::]:5751" args;
     assert builtins.elem "--s3-access-key=test-access-key" args;

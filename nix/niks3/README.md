@@ -84,7 +84,10 @@ its successor in `signing.enc.json`. Give only the cache machines and
 signing operators access to this file. Deploy the [reader configuration](#read-the-cache)
 before the first rotation. To keep a manually supplied signing key, use
 `signingKeys."cache.example.com-1"` and store just the base64 part of the
-private key in its secret.
+private key in its secret. List the corresponding public key in
+`idr.niks3.client.publicKeys`, with its name as printed by
+`nix key convert-secret-to-public`. With `settings.sign-program`, the
+reader already gets `settings.sign-public-key`.
 
 Keep the PSKs in separate files so the peer machines receive only
 their own PSKs. The cache machines use `cache.enc.json` for the following.
@@ -159,8 +162,8 @@ which of the two is meant.
 
 ### Read the cache
 
-Read the public keys from the cache's declaration. The reader does not
-need to decrypt the signing file.
+Use `reader` to add the cache and its public keys to Nix. The reader needs
+no access to the signing secrets.
 
 ```nix
 # nix/role/workstation/nixos-module.nix
@@ -170,15 +173,19 @@ top: {lib, config, ...}: let
 in {
   # ... role options
   config = lib.mkIf config.idr.roles."workstation-${id}".enable {
-    nix.settings = {
-      extra-substituters = ["https://cache.example.com"];
-      extra-trusted-public-keys = cache.idr.niks3.signingKeys.cache.publicKeys;
+    nix.settings = cache.idr.niks3.reader // {
       # For a cache that asks its readers for a token.
       netrc-file = "/home/alice/.config/nix/netrc";
     };
   };
 }
 ```
+
+`idr.niks3.client` gives [farm nodes](../nix-grpc-store/README.md#build-farm)
+the API address `url` from `server-url`, the substitution address `cacheUrl`
+from `cache-url` and the signing keys `publicKeys`. With the read proxy
+enabled, `cacheUrl` defaults to `url`. Use public URLs without credentials
+or query strings. Each client provides its own credentials.
 
 With [`idr-rotate-keys --generated`](../../docs/key-rotation.md#generated-secrets)
 the prepared key becomes current. Deploy the cache and its readers in
@@ -330,6 +337,7 @@ not wait for the uploads.
 top: {config, lib, ...}: let
   roleName = "builder-${(lib.importJSON ./meta.json).id}";
   cfg = config.idr.roles.${roleName};
+  cache = top.self.nixosConfigurations.cache-1.config.system.services.cache;
 in {
   key = toString ./nixos-module.nix;
   imports = with top.inputs.idr.modules.nixos; [niks3-upload oidc-tokens];
@@ -346,7 +354,7 @@ in {
     idr.niks3-upload.targets.cache = {
       derivationPattern = "-project-[^/]+[.]drv$";
       settings = {
-        server-url = "https://cache.example.com";
+        server-url = cache.idr.niks3.client.url;
         auth-token-path = config.idr.oidc-tokens.builder.files.token;
       };
     };

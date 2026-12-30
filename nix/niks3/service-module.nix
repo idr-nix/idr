@@ -92,6 +92,23 @@ in {
       oidc-config = lib.mkIf oidc.enabled "${oidc.file}";
       sign-key-path = lib.mkIf (cfg.signingKeys != {}) (lib.mapAttrsToList signingKey cfg.signingKeys);
     };
+    idr.niks3.client = {
+      url = serverUrl;
+      cacheUrl =
+        if given "cache-url"
+        then cfg.settings.cache-url
+        else if readProxy
+        then cfg.client.url
+        else null;
+      # sign-key-path includes signingKeys as well as directly supplied keys.
+      publicKeys =
+        lib.concatMap (key: lib.optionals (native key) key.publicKeys) (lib.toList (cfg.settings.sign-key-path or []))
+        ++ lib.optional (given "sign-program" && given "sign-public-key") (lib.last (lib.toList cfg.settings.sign-public-key));
+    };
+    idr.niks3.reader = assert lib.assertMsg (cfg.client.cacheUrl != null) "idr.niks3 (${unit}): set settings.cache-url or serve the read proxy at settings.server-url before using reader."; {
+      extra-substituters = [cfg.client.cacheUrl];
+      extra-trusted-public-keys = cfg.client.publicKeys;
+    };
     idr.niks3.gc.settings = {
       server-url = lib.mkDefault "${
         if given "tls-cert"

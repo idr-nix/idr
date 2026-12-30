@@ -327,7 +327,9 @@ and kept across reboots. Leave `workerName` unset in a shared role.
 ```nix
 # nix/role/farm-node/nixos-module.nix, with the oidc-tokens module of top.inputs.idr.modules.nixos among its imports
 config = lib.mkIf cfg.enable {
-  system.services.farm-node = {config, ...}: {
+  system.services.farm-node = {config, ...}: let
+    cache = top.self.nixosConfigurations.cache-1.config.system.services.cache;
+  in {
     imports = with top.inputs.idr.modules.service; [nix-grpc-store oidc-tokens];
     idr.mesh.id = "f1f1f1f1f1f1";
     # The node's token for niks3's API: scheduling and publication.
@@ -350,7 +352,7 @@ config = lib.mkIf cfg.enable {
         id = "e2e2e2e2e2e2";
         psk = {sopsFile = ./egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         # Where niks3 sends uploads.
-        egress.hosts = ["s3.example.com:443"];
+        egress.hosts = ["objects.example.com:443"];
       };
     };
     idr.nix-grpc-store = {
@@ -368,10 +370,7 @@ config = lib.mkIf cfg.enable {
           {bound_claims.client_id = ["ci-*"]; scopes = ["write"];}
         ];
       };
-      niks3 = {
-        url = "https://niks3.example.com";
-        cacheUrl = "https://cache.example.com";
-        publicKeys = ["cache.example.com-1:..."];
+      niks3 = cache.idr.niks3.client // {
         tokenFile = config.idr.oidc-tokens.niks3.files.token;
         # For reading a private cache.
         cacheCredentials.password = {sopsFile = ./niks3.enc.json; key = "cache-password";};
@@ -429,6 +428,11 @@ to keep it private. Its mesh `clients` retain access. Builders use
 `tunnel.port` to receive builds and `tunnel.nodesPort` to reach the scheduler.
 Both ports use `tunnel.sources`. Set either source list to
 `top.idr-lib.allNetworks` to allow all IPv4 and IPv6 addresses.
+
+The [cache declaration](../niks3/README.md#read-the-cache) supplies both
+addresses and the public keys, including the prepared and earlier keys.
+Each node supplies its own credentials. For an external cache, set `url`,
+`cacheUrl` and `publicKeys` directly under `niks3`.
 
 The farm reports a build as done after the cache takes its outputs. A rule
 of the cache's
