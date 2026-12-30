@@ -10,7 +10,7 @@
       # Give Go the entire package list once. A separate go test per directory
       # scans and links the same dependency graph hundreds of times.
       checkPhase = pkgs.lib.replaceStrings ["$(getGoDirs test)"] [''"$(getGoDirs test)"''] old.checkPhase;
-      patches = old.patches ++ [./credentials.patch ./login-sources.patch ./manage-email.patch];
+      patches = old.patches ++ [./credentials.patch ./login-sources.patch ./manage-email.patch ./read-primary.patch];
     });
 in
   forgejo

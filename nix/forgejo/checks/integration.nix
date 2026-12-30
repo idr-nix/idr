@@ -91,7 +91,42 @@ top: {lib, ...}: {
             password = config.idr.secrets.bot;
           };
           organizations.acme = {
-            repositories.site.settings.private = true;
+            repositories.site = {
+              settings.private = true;
+              branchProtections = {
+                nightly = {
+                  enable_push = true;
+                  enable_push_whitelist = !removed;
+                  push_whitelist_deploy_keys = lib.mkIf (!removed) true;
+                  push_whitelist_usernames = ["IDR-ADMIN" "idr-admin"];
+                  push_whitelist_teams = ["owners" "OWNERS"];
+                  merge_whitelist_usernames = ["IDR-ADMIN"];
+                  merge_whitelist_teams = ["owners"];
+                  approvals_whitelist_username = ["IDR-ADMIN"];
+                  approvals_whitelist_teams = ["owners"];
+                  status_check_contexts =
+                    if removed
+                    then ["CI"]
+                    else ["ci"];
+                };
+                "release/*" = {
+                  enable_push = removed;
+                  enable_push_whitelist = lib.mkIf removed true;
+                  push_whitelist_teams = ["owners"];
+                  apply_to_admins = true;
+                  required_approvals =
+                    if removed
+                    then 2
+                    else 1;
+                  enable_status_check = true;
+                  status_check_contexts = ["ci"];
+                };
+                staging =
+                  if removed
+                  then null
+                  else {};
+              };
+            };
             repositories.extra.settings.private = true;
             teams.writers = {
               members.groups = ["staff"];
@@ -332,6 +367,24 @@ top: {lib, ...}: {
               read = "GIT_SSH_COMMAND='ssh -i /tmp/key -o StrictHostKeyChecking=accept-new' git ls-remote ssh://git@git.example.test:2223/acme/site.git refs/heads/main"
               before = beta.succeed(read)
               assert "refs/heads/main" in before
+          protections = "repos/acme/site/branch_protections"
+          def rules():
+              return {r["rule_name"]: r for r in json.loads(api(protections))}
+          def patch_rule(name, **fields):
+              api(protections + "/" + urllib.parse.quote(name, safe=""),
+                  "-X PATCH -H 'Content-Type: application/json' -d '" + json.dumps(fields) + "'")
+          push_release = f'AUTH="{auth}" git -C /tmp/site --config-env=http.extraHeader=AUTH push https://git.example.test/acme/site.git HEAD:refs/heads/release/v1 2>&1'
+          with subtest("a branch pattern blocks direct pushes before the first release"):
+              initial = rules()
+              assert initial["nightly"]["push_whitelist_teams"] == ["Owners"]
+              assert initial["nightly"]["push_whitelist_usernames"] == ["idr-admin"]
+              assert initial["nightly"]["status_check_contexts"] == ["ci"]
+              assert "staging" in initial
+              rule = initial["release/*"]
+              assert rule["apply_to_admins"] and rule["required_approvals"] == 1
+              assert rule["enable_status_check"] and rule["status_check_contexts"] == ["ci"]
+              assert "Not allowed to push to protected branch release/v1" in beta.fail(push_release)
+              api(protections, "-H 'Content-Type: application/json' -d '" + json.dumps({"rule_name":"manual"}) + "'")
           with subtest("matching login and email do not authorize account adoption"):
               account = {"username":"temporary", "email":"temporary@example.test", "password":"Fixture-only-932!"}
               original = json.loads(api("admin/users", "-H 'Content-Type: application/json' -d '" + json.dumps(account) + "'"))
@@ -358,7 +411,15 @@ top: {lib, ...}: {
               beta.wait_until_succeeds(read,timeout=45)
               assert not json.loads(api("users/bob"))["prohibit_login"]
               assert len(json.loads(api(f"teams/{team}/repos"))) == 2
+              assert not rules()["release/*"]["enable_push"]
               publish()
+
+              with subtest("disabling the whitelist cannot silently disable deploy keys"):
+                  beta.wait_until_succeeds("journalctl -u forge | grep -q 'would clear push_whitelist_deploy_keys'", timeout=60)
+                  unchanged = rules()
+                  assert unchanged["nightly"]["enable_push_whitelist"] and unchanged["nightly"]["push_whitelist_deploy_keys"]
+                  assert "staging" in unchanged
+                  patch_rule("nightly", enable_push=True, enable_push_whitelist=False, push_whitelist_deploy_keys=False)
 
               beta.wait_until_succeeds(applied,timeout=60)
               assert json.loads(api("users/bob"))["prohibit_login"]
@@ -383,6 +444,12 @@ top: {lib, ...}: {
               assert json.loads(api("users/builder"))["prohibit_login"]
               assert json.loads(api("repos/acme/extra"))["name"] == "extra"
               assert beta.wait_until_succeeds(read,timeout=60) == before
+          with subtest("deployment updates one rule, withdraws another and preserves an operator's rule"):
+              updated = rules()
+              assert "staging" not in updated and "manual" in updated
+              assert updated["nightly"]["status_check_contexts"] == ["CI"]
+              assert updated["release/*"]["required_approvals"] == 2
+              beta.succeed(push_release)
           with subtest("removing admin-group stops promoting new members of the same group"):
               sign_in("carol")
               assert json.loads(api(f"teams/{team}/members/carol"))["login"] == "carol"
@@ -390,6 +457,11 @@ top: {lib, ...}: {
           with subtest("only suspensions imposed by the module are lifted on return"):
               api("admin/users/renamed/rename", "-H 'Content-Type: application/json' -d '" + json.dumps({"new_username":"retiring"}) + "'")
               beta.succeed("/run/booted-system/bin/switch-to-configuration test")
+              with subtest("disabling pushes cannot silently discard the whitelist on rollback"):
+                  beta.wait_until_succeeds("journalctl -u forge | grep -q 'would clear enable_push_whitelist'", timeout=60)
+                  rule = rules()["release/*"]
+                  assert rule["enable_push"] and rule["enable_push_whitelist"] and rule["required_approvals"] == 2
+                  patch_rule("release/*", enable_push=False, enable_push_whitelist=False)
               beta.wait_until_succeeds(applied,timeout=60)
               for name in ["retiring", "bob"]:
                   returned = json.loads(api("users/" + name))
@@ -397,6 +469,9 @@ top: {lib, ...}: {
               assert json.loads(api(maintainers))["includes_all_repositories"]
               assert {r["name"] for r in json.loads(api(maintainers + "/repos"))} == {"site", "extra"}
               assert json.loads(api("users/builder"))["prohibit_login"]
+              restored = rules()
+              assert "staging" in restored and "manual" in restored
+              assert not restored["release/*"]["enable_push"]
         '';
     });
   };

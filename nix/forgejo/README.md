@@ -180,6 +180,86 @@ shared declaration. After a failed application check the service
 journal and the metrics `idr_forgejo_apply_failing` and
 `idr_forgejo_apply_last_success_seconds`. Failures retry while Git runs.
 
+### Actions secrets and variables
+
+Give a repository the credentials its trusted workflows need. This
+example uses the [SonarQube scanner grant](../sonarqube/README.md#scan-from-any-ci-system)
+of the `runner` service on `ci1`. Store just the project analysis token
+in the [SOPS file](../secrets/README.md#read-a-sops-secret), without a
+trailing newline.
+
+```nix
+# In the forge role
+system.services.forge.idr.forgejo.organizations.acme.repositories.site = let
+  runner = top.self.nixosConfigurations.ci1.config.system.services.runner;
+in {
+  settings.has_actions = true;
+  actions = {
+    secrets.SONAR_TOKEN = {sopsFile = ./site.enc.json; key = "sonar";};
+    variables.SONAR_HOST_URL = runner.idr.sonarqube-scanner.checkout.url;
+  };
+};
+```
+
+In the scanner step's `env`, set `SONAR_TOKEN` to
+`${{ secrets.SONAR_TOKEN }}` and `SONAR_HOST_URL` to
+`${{ vars.SONAR_HOST_URL }}`. Variables are plain text. IDR reads
+[Actions secrets](https://forgejo.org/docs/v17.0/user/actions/basic-concepts/#secrets)
+from runtime files and Forgejo stores them encrypted.
+
+Use the same `actions` settings under `users.build.repositories.tools`
+for a personal repository or under `organizations.acme` for every
+repository in the organization. Names are case-insensitive. A repository
+value takes precedence over an organization value of the same kind and
+name. Removing the override makes the inherited value available again.
+
+Declaring an existing name puts it under IDR's control. To delete it,
+remove the name and deploy with Actions enabled and its repository or
+organization still declared. IDR leaves names it never managed alone.
+
+To rotate the token, issue a second one, change the SOPS value and deploy
+all Forgejo candidates. Verify a new scan and wait for jobs using the
+old token to finish before revoking it.
+
+### Branch protection
+
+Create `main` and run the pull request workflow once before requiring
+its checks. Copy the full status name from the pull request. This rule
+blocks direct pushes and requires one approval and a passing `test` job
+from the `CI` workflow. The merge requirements also apply to repository
+administrators.
+
+```nix
+# In the forge role
+system.services.forge.idr.forgejo.organizations.acme.repositories.site.branchProtections.main = {
+  enable_push = false;
+  enable_push_whitelist = false;
+  push_whitelist_deploy_keys = false;
+  unprotected_file_patterns = "";
+  apply_to_admins = true;
+  required_approvals = 1;
+  enable_status_check = true;
+  status_check_contexts = ["CI / test (pull_request)"];
+};
+```
+
+Use `branchProtections` under `users.build.repositories.tools` for a
+personal repository. Each key supplies Forgejo's `rule_name`, a
+[branch name or pattern](https://forgejo.org/docs/v17.0/user/repository/protection/#protected-branches)
+such as `"release/**"`. An exact name takes precedence. Otherwise
+Forgejo applies the first matching pattern.
+
+IDR updates only the declared REST fields of existing rules. Manage the
+three push switches together. Forgejo clears both whitelist switches
+when you disable pushes and clears deploy key access when you disable
+the whitelist. IDR refuses to clear an enabled switch you omitted.
+User and team lists ignore case and duplicates. Status names are
+case-sensitive.
+
+IDR leaves omitted rules in place. To remove the rule, replace the example's
+assignment with `branchProtections.main = null;` on the repository.
+Remove that line once all Forgejo candidates have deployed the change.
+
 ### Git over HTTPS and SSH
 
 With Forgejo's built-in git-credential-oauth application enabled, use

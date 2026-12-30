@@ -24,6 +24,7 @@ top: {lib, ...}: {
       When admin auth accepts credential files for OAuth and LDAP, use those flags and remove credentials.patch.
       When update-oauth applies skip-local-2fa and an update that clears a source's SSH key attribute revokes the keys it brought in, remove login-sources.patch.
       When Forgejo can prevent external accounts from changing email addresses in the web UI, activation and REST API, switch to that setting and remove manage-email.patch.
+      When Forgejo can direct API reads including lookups during writes to the primary, switch the provisioner to that feature and remove read-primary.patch and its request header.
       Remove the package override and its updater once no patches or overrides remain.
     '';
     lastReviewedAt = 1797206400;

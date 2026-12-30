@@ -43,7 +43,10 @@ top: {lib, ...}: {
               settings.email = "builder@example.test";
               password = config.idr.secrets."initial-${name}";
             };
-            organizations.acme.repositories.site.settings.private = true;
+            organizations.acme.repositories.site = {
+              settings.private = true;
+              actions.variables.CHANNEL = "stable";
+            };
           };
         };
       };
@@ -60,6 +63,7 @@ top: {lib, ...}: {
       });
       testScript =
         meshFixture.script
+        + postgresqlFixture.script
         + ''
           start_all()
           alpha.wait_for_unit("orders-store.service")
@@ -83,6 +87,27 @@ top: {lib, ...}: {
           git(owner, f"-C /var/tmp/forgejo-ha-site push {url} main")
           head = git(owner, f"ls-remote {url} refs/heads/main")
           assert "refs/heads/main" in head
+          with subtest("a lagging replica still matches the declared variable"):
+              owner.wait_until_succeeds(client("forge") + " -p 5433 -c 'SELECT pg_is_in_recovery()' | grep -Fx t", timeout=60)
+              # Discard any reader connections opened before a standby was available.
+              owner.succeed("systemctl restart forge")
+              owner.wait_until_succeeds(ready, timeout=60)
+              def channel(args=""):
+                  request = f"curl -fsS -H @- {args} http://127.0.0.1:3000/api/v1/repos/acme/site/actions/variables/CHANNEL"
+                  return owner.succeed('echo "Authorization: token $(cat /srv/forgejo-forge/data/admin.token)" | ' + inside(request, "forge"))
+              primary = "-H 'X-Forgejo-Read-Primary: true'"
+              standby = beta if leads(alpha) else alpha
+              startup = query(standby, "SELECT pid FROM pg_stat_activity WHERE backend_type = 'startup'")
+              standby.succeed(f"kill -STOP {startup}")
+              try:
+                  channel("""-X PUT --json '{"value":"drift"}'""")
+                  assert json.loads(channel())["data"] == "stable"
+                  assert json.loads(channel(primary))["data"] == "drift"
+                  owner.succeed("systemctl restart forge")
+                  owner.wait_until_succeeds(ready, timeout=60)
+                  assert json.loads(channel(primary))["data"] == "stable"
+              finally:
+                  standby.succeed(f"kill -CONT {startup}")
           owner.crash()
           other.wait_until_succeeds(ready,timeout=110)
           assert hostkey(other) == key

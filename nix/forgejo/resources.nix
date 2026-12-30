@@ -13,7 +13,30 @@
     create = opt (types.attrsOf (pkgs.formats.json {}).type) {} "Forgejo REST fields sent only on creation.";
     settings = opt (types.attrsOf (pkgs.formats.json {}).type) {} "Forgejo REST fields managed on every deployment.";
   };
-  repositories = opt (types.attrsOf (types.submodule {options = resource;})) {} "Repositories by name under this owner.";
+  actions = opt (types.submodule {
+    options = {
+      secrets = opt (types.attrsOf top.idr-lib.types.secret) {} "Runtime secrets for Actions workflows, by name. Removing a managed name deletes the secret.";
+      variables = opt (types.attrsOf types.nonEmptyStr) {} "Plain text Actions variables by name. Removing a managed name deletes the variable.";
+    };
+  }) {} "Secrets and variables for workflows. A repository entry overrides an organization entry of the same kind and name.";
+  branchProtections = opt (types.attrsOf (types.nullOr (types.attrsOf (types.oneOf [types.bool types.str types.ints.unsigned (types.listOf types.str)])))) {} ''
+    Branch protection REST fields by exact branch name or glob. The key supplies
+    rule_name. Only declared fields are managed. Set a rule to null to delete
+    it explicitly. Omitted rules remain in Forgejo.
+  '';
+  repositories = opt (types.attrsOf (types.submodule {options = resource // {inherit actions branchProtections;};})) {} "Repositories by name under this owner.";
+  hasActions = scope: scope.actions.secrets != {} || scope.actions.variables != {};
+  organizations = lib.attrValues cfg.organizations;
+  owners = organizations ++ lib.attrValues cfg.users;
+  repos = lib.concatMap (owner: lib.attrValues owner.repositories) owners;
+  hasProtections = lib.any (repo: repo.branchProtections != {}) repos;
+  scopes = lib.filter hasActions (organizations ++ repos);
+  validNames = variables: attrs: let
+    keys = map lib.toUpper (lib.attrNames attrs);
+  in
+    lib.allUnique keys
+    && !(variables && lib.elem "CI" keys)
+    && lib.all (key: builtins.match "[A-Z_][A-Z0-9_]*" key != null && builtins.match "(FORGEJO|GITEA|GITHUB)_.*" key == null) keys;
   members = description:
     opt (types.submodule {
       options = {
@@ -104,7 +127,15 @@
       files = lib.mapAttrs' (key: v: lib.nameValuePair "IDR_${lib.toUpper (lib.replaceStrings ["-"] ["_"] key)}_FILE" (credential v)) (lib.filterAttrs (_: top.idr-lib.isSecret) settings);
     })
     cfg.authSources;
-  profile = r: {inherit (r) settings create;};
+  profile = r:
+    {inherit (r) settings create;}
+    // lib.optionalAttrs (r.branchProtections or {} != {}) {inherit (r) branchProtections;}
+    // lib.optionalAttrs (r ? actions && hasActions r) {
+      actions = {
+        secrets = lib.mapAttrs' (k: s: lib.nameValuePair (lib.toUpper k) (credential s)) r.actions.secrets;
+        variables = lib.mapAttrs' (k: v: lib.nameValuePair (lib.toUpper k) v) r.actions.variables;
+      };
+    };
   # Write is the highest level that Forgejo knows for a single unit, but it
   # takes a map with no level except admin for the administration of whole
   # repositories. An empty map would keep the levels that the team has.
@@ -129,6 +160,8 @@
     && (u.create ? email || u.settings ? email)
     && lib.all (attrs: lib.intersectLists ["password" "source_id" "login_name" "username"] (lib.attrNames attrs) == []) [u.create u.settings];
 in {
+  inherit hasProtections;
+  actionSecrets = lib.concatMap (scope: lib.attrValues scope.actions.secrets) scopes;
   options = {
     oidcSource = opt (types.nullOr types.str) null "OIDC source for team membership and subjects. Defaults to the sole OpenID Connect source.";
     authSources = opt (types.attrsOf (types.submodule {
@@ -154,7 +187,7 @@ in {
       options =
         resource
         // {
-          inherit repositories;
+          inherit repositories actions;
           owners = members "Members of the Owners team.";
           teams = opt (types.attrsOf (types.submodule {
             options =
@@ -168,6 +201,31 @@ in {
     })) {} "Organizations by name.";
   };
   assertions = [
+    {
+      assertion = lib.all (repo:
+        lib.all (name: let
+          rule = repo.branchProtections.${name};
+        in
+          !lib.elem name ["" "." ".."]
+          && (rule == null || !(rule ? branch_name || rule ? rule_name))) (lib.attrNames repo.branchProtections))
+      repos;
+      message = "Use each Forgejo branch protection's name or pattern as its attribute name. Omit branch_name and rule_name.";
+    }
+    {
+      assertion = lib.all (scope: validNames false scope.actions.secrets && validNames true scope.actions.variables) scopes;
+      message = "Give Forgejo Actions secrets and variables distinct case-insensitive names within each kind and scope. Use letters, digits and underscores without a leading digit or the prefixes FORGEJO_, GITEA_ and GITHUB_. CI cannot be a variable name.";
+    }
+    {
+      assertion =
+        (scopes == [] && !hasProtections)
+        || (lib.allUnique (map lib.toLower (lib.attrNames cfg.organizations ++ lib.attrNames cfg.users))
+          && lib.all (o: lib.allUnique (map lib.toLower (lib.attrNames o.repositories))) owners);
+      message = "Declare each Forgejo owner and repository under one spelling of its case-insensitive name when managing Actions or branch protections.";
+    }
+    {
+      assertion = scopes == [] || (!lib.elem (cfg.settings.actions.ENABLED or true) [false "false"] && lib.all (r: !hasActions r || (r.settings.has_actions or true) != false) repos);
+      message = "Enable Actions in Forgejo and in each repository with Actions secrets or variables.";
+    }
     {
       assertion = lib.all (s: !(s.settings ? id || s.settings ? name)) (lib.attrValues cfg.authSources);
       message = "Forgejo identifies authentication sources by their attribute names. Leave id and name out of CLI settings.";
@@ -201,7 +259,8 @@ in {
       else population;
     users =
       lib.mapAttrs (_: u: {
-        inherit (u) repositories subject existingId;
+        inherit (u) subject existingId;
+        repositories = lib.mapAttrs (_: profile) u.repositories;
         profile = profile u;
         password =
           if u.password == null
@@ -212,7 +271,7 @@ in {
     organizations =
       lib.mapAttrs (_: o: {
         profile = profile o;
-        inherit (o) repositories;
+        repositories = lib.mapAttrs (_: profile) o.repositories;
         teams = lib.mapAttrs (_: t: {
           profile = {
             create = unitLevels t.create;

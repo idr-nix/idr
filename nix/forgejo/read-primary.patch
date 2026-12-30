@@ -1,0 +1,50 @@
+--- a/models/db/context.go
++++ b/models/db/context.go
+@@ -26,6 +26,7 @@
+ // enginedContextKey is a context key. It is used with context.Value() to get the current Engined for the context
+ var (
+ 	enginedContextKey         = &contextKey{"engined"}
++	primaryContextKey         = &contextKey{"primary"}
+ 	_                 Engined = &Context{}
+ )
+ 
+@@ -73,11 +74,19 @@
+ 	Engine() Engine
+ }
+ 
++// WithPrimary keeps reads consistent with writes from earlier requests.
++func WithPrimary(ctx context.Context) context.Context {
++	return context.WithValue(ctx, primaryContextKey, true)
++}
++
+ // GetEngine will get a db Engine from this context or return an Engine restricted to this context
+ func GetEngine(ctx context.Context) Engine {
+ 	if e := getEngine(ctx); e != nil {
+ 		return e
+ 	}
++	if ctx.Value(primaryContextKey) != nil {
++		return x.Context(ctx)
++	}
+ 	return DefaultContext.(Engined).Engine().Context(ctx)
+ }
+ 
+--- a/services/context/api.go
++++ b/services/context/api.go
+@@ -13,6 +13,7 @@
+ 	"strings"
+ 
+ 	auth_model "forgejo.org/models/auth"
++	"forgejo.org/models/db"
+ 	issues_model "forgejo.org/models/issues"
+ 	org_model "forgejo.org/models/organization"
+ 	"forgejo.org/models/perm"
+@@ -212,6 +213,9 @@
+ 
+ func (ctx *APIContext) SetAuthentication(authentication auth.AuthenticationResult) {
+ 	ctx.authentication = authentication
++	if setting.Database.HostReplica != "" && ctx.IsSigned() && ctx.Doer().IsAdmin && ctx.Req.Header.Get("X-Forgejo-Read-Primary") == "true" {
++		ctx.originCtx = db.WithPrimary(ctx.originCtx)
++	}
+ }
+ 
+ func (ctx *APIContext) User() *user_model.User {

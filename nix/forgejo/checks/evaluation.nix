@@ -41,6 +41,19 @@ top: {lib, ...}: {
         idr.forgejo.egress.gateway = "outbound";
         idr.forgejo.egress.webhookGateway = "outbound";
         idr.forgejo.settings.webhook.ALLOWED_HOST_LIST = "codeberg.org";
+        idr.forgejo.users.builder = {
+          existingId = 42;
+          settings.email = "builder@example.test";
+          repositories.tools.actions = {
+            variables.channel = "release";
+            secrets.publish = {
+              path = "/run/publish-token";
+              group = "root";
+              restartTarget = "publish.target";
+              reloadTarget = "publish-reload.target";
+            };
+          };
+        };
       };
       forge = {
         imports = [service];
@@ -64,6 +77,10 @@ top: {lib, ...}: {
             };
           };
           organizations.example.owners.groups = ["developers"];
+          organizations.example.repositories.shop.branchProtections = {
+            "release/**".required_approvals = 1;
+            obsolete = null;
+          };
         };
         idr.envoy.gateways.public = {
           id = "cccccccccccc";
@@ -87,7 +104,15 @@ top: {lib, ...}: {
         imports = [service];
         idr.mesh.id = "aaaaaaaaaaaa";
         idr.forgejo.users.invalid = {};
+        idr.forgejo.users.invalid.repositories.shop.branchProtections.main.rule_name = "other";
         idr.forgejo.egress.gateway = "missing";
+        idr.forgejo.organizations.test.repositories.tools = {
+          settings.has_actions = false;
+          actions.variables = {
+            Source = "first";
+            SOURCE = "second";
+          };
+        };
       };
     };
   in {
@@ -99,11 +124,16 @@ top: {lib, ...}: {
     assert proxied.webhook.ALLOWED_HOST_LIST == "codeberg.org";
     assert units.second.environment.NO_PROXY == "localhost,127.0.0.1,::1,.mesh,auth.example.com,.example.org";
     assert lib.any (s: lib.hasSuffix ":/run/test-secret" s) units.forge.serviceConfig.LoadCredential;
+    assert lib.elem "publish.target" machine.system.services.second.idr.secrets-restarts;
+    assert lib.any (s: lib.hasSuffix ":/run/publish-token" s) units.second.serviceConfig.LoadCredential;
+    assert lib.all (text: lib.any (a: !a.assertion && lib.hasInfix text a.message) invalid.assertions)
+    ["case-insensitive names" "Enable Actions in Forgejo"];
     assert lib.any (a: !a.assertion && lib.hasInfix "Forgejo users" a.message) invalid.assertions;
     assert lib.any (a: !a.assertion && lib.hasInfix "Forgejo egress" a.message) invalid.assertions;
     assert host.domains == ["git.example.test:8443"];
     assert lib.elem "x-login" host.request_headers_to_remove;
     assert (lib.last host.routes).match.prefix == "/forge/";
+    assert lib.any (a: !a.assertion && lib.hasInfix "branch protection" a.message) invalid.assertions;
       pkgs.runCommand "forgejo-evaluation" {launch = machine.system.services.forge.process.argv;} ''
         test -x "$launch"
         touch "$out"

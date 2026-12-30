@@ -32,6 +32,7 @@ executable idr-forgejo
     MAlonzo.RTE
 
   other-modules:
+    BranchProtection
     MAlonzo.Code.Access
     MAlonzo.Code.Agda.Builtin.Bool
     MAlonzo.Code.Agda.Builtin.Equality

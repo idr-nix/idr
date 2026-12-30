@@ -1,5 +1,6 @@
 module Main (main) where
 
+import BranchProtection qualified
 import Control.Concurrent
 import Control.Exception
 import Control.Monad
@@ -8,14 +9,14 @@ import Data.Aeson.KeyMap qualified as K
 import Data.ByteString.Char8 qualified as B
 import Data.ByteString.Lazy qualified as L
 import Data.IORef
-import Data.List (find, intercalate, stripPrefix, union)
+import Data.List (find, intercalate, isPrefixOf, stripPrefix, union)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as M
 import Data.Maybe
 import Data.Set qualified as S
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.Encoding (encodeUtf8)
+import Data.Text.Encoding (decodeUtf8', encodeUtf8)
 import Data.Text.IO qualified as T
 import Data.Time.Clock.POSIX
 import GHC.Generics (Generic)
@@ -34,7 +35,9 @@ type Named = Map String
 
 data Source = Source {kind :: String, flags :: [String], files :: Named String} deriving (Generic, FromJSON)
 
-data Resource = Resource {create :: Object, settings :: Object} deriving (Generic, FromJSON)
+data Actions = Actions {secrets :: Named FilePath, variables :: Named Text} deriving (Generic, FromJSON)
+
+data Resource = Resource {create :: Object, settings :: Object, actions :: Maybe Actions, branchProtections :: Maybe (Named (Maybe Object))} deriving (Generic, FromJSON)
 
 data User = User {profile :: Resource, password :: Maybe FilePath, existingId :: Maybe Int, subject :: Maybe Text, repositories :: Named Resource} deriving (Generic, FromJSON)
 
@@ -48,13 +51,16 @@ data Identity = Identity {uid :: Int, source :: Int, subject :: Text} deriving (
 
 data Grants = Grants {teamId :: Int, members :: [Int], repositories :: [Int], awaiting :: Maybe [String]} deriving (Generic, Eq, FromJSON, ToJSON)
 
+data ActionNames = ActionNames {parent :: Integer, secrets :: S.Set String, variables :: S.Set String} deriving (Generic, Eq, FromJSON, ToJSON)
+
 data Record = Record
   { version :: Int,
     appliedAt :: Integer,
     accounts :: Named Identity,
     pending :: Named (Int, Text),
     grants :: Named Grants,
-    offboarded :: Maybe (S.Set Int)
+    offboarded :: Maybe (S.Set Int),
+    actionNames :: Maybe (Named ActionNames)
   }
   deriving (Generic, Eq, FromJSON, ToJSON)
 
@@ -84,6 +90,11 @@ current rt = case rt.gate of
 guardWrite :: Runtime -> IO ()
 guardWrite rt = current rt >>= flip unless (fail "declaration is not current")
 
+saveOwnership :: Api -> Record -> IO ()
+saveOwnership api record = do
+  atomic "ownership.json" (encode record)
+  writeIORef api.ownership record
+
 -- A later resource can fail and the next deployment can omit this one.
 -- Keep both sets of IDs until withdrawal succeeds, without advancing the
 -- time of the last complete application.
@@ -93,8 +104,7 @@ remember api change = do
   let after = change before
   when (after /= before) $ do
     guardWrite api.runtime
-    atomic "ownership.json" (encode after)
-    writeIORef api.ownership after
+    saveOwnership api after
 
 cli :: Runtime -> Named String -> [String] -> IO String
 cli rt files args = do
@@ -137,14 +147,22 @@ segment :: String -> String
 segment = B.unpack . urlEncode False . encodeUtf8 . T.pack
 
 request :: Api -> B.ByteString -> String -> Object -> IO (Maybe Value)
-request api verb path body = do
+request api verb path body = send api verb path body (pure ()) >>= checked verb path
+
+send :: Api -> B.ByteString -> String -> Object -> IO () -> IO (Int, Value)
+send api verb path body beforeSend = do
   req <- parseRequest (api.plan.base ++ path)
   when (verb /= "GET") $ guardWrite api.runtime
-  result <- httpLbs req {method = verb, redirectCount = 0, requestHeaders = [("Authorization", "token " <> api.token), ("Content-Type", "application/json")], requestBody = RequestBodyLBS (if K.null body then "" else encode body)} api.manager
-  case statusCode (responseStatus result) of
-    404 | verb == "GET" -> pure Nothing
-    n | n >= 200 && n < 300 -> pure $ Just $ fromMaybe Null (decode $ responseBody result)
-    n -> fail (B.unpack verb ++ " " ++ path ++ " returned " ++ show n)
+  beforeSend
+  let headers = [("Authorization", "token " <> api.token), ("Content-Type", "application/json"), ("X-Forgejo-Read-Primary", "true")]
+  result <- httpLbs req {method = verb, redirectCount = 0, requestHeaders = headers, requestBody = RequestBodyLBS (if K.null body then "" else encode body)} api.manager
+  pure (statusCode (responseStatus result), fromMaybe Null (decode $ responseBody result))
+
+checked :: B.ByteString -> String -> (Int, Value) -> IO (Maybe Value)
+checked verb path (code, value)
+  | code == 404 && verb == "GET" = pure Nothing
+  | code >= 200 && code < 300 = pure (Just value)
+  | otherwise = fail (B.unpack verb ++ " " ++ path ++ " returned " ++ show code)
 
 as :: (FromJSON a) => Value -> IO a
 as v = case fromJSON v of
@@ -176,11 +194,106 @@ ensure api path collection name resource = do
   unless (K.null resource.settings) $ write api "PATCH" path resource.settings
   get api path >>= maybe (fail "waiting for replication") pure
 
+repoPath :: String -> String -> String
+repoPath owner name = "/repos/" ++ segment owner ++ "/" ++ segment name
+
 repos :: Api -> Bool -> String -> Named Resource -> IO (Named Int)
 repos api org owner = M.traverseWithKey $ \name r -> do
   let target = (if org then "/orgs/" else "/admin/users/") ++ segment owner ++ "/repos"
-  repo <- ensure api ("/repos/" ++ segment owner ++ "/" ++ segment name) target (K.fromList [("name", toJSON name)]) r
+  repo <- ensure api (repoPath owner name) target (K.fromList [("name", toJSON name)]) r
   field "id" repo
+
+repositoryPaths :: Plan -> [(String, Resource)]
+repositoryPaths plan =
+  [ (repoPath owner name, repo)
+  | (owner, declared) <- M.toList (M.map (.repositories) plan.organizations) ++ M.toList (M.map (.repositories) plan.users),
+    (name, repo) <- M.toList declared
+  ]
+
+-- Forgejo exposes no immutable ID for a secret or variable. An owned name
+-- belongs to the specific organization or repository we wrote it into.
+syncActions :: Api -> Record -> IO (Maybe (Named ActionNames))
+syncActions api old = do
+  let known = fromMaybe M.empty old.actionNames
+      organizations = [("/orgs/" ++ segment name, org.profile) | (name, org) <- M.toList api.plan.organizations]
+      scopes = organizations ++ repositoryPaths api.plan
+  managed <- forM scopes $ \(path, resource) -> do
+    let key = T.unpack (T.toLower (T.pack path))
+        previous = M.lookup key known
+        incoming = fromMaybe (Actions M.empty M.empty) resource.actions
+        parentId = do
+          owner <- get api path >>= maybe (fail ("missing Actions owner " ++ path)) pure
+          when ("/repos/" `isPrefixOf` path && K.lookup "has_actions" owner /= Just (Bool True)) $
+            fail ("enable Actions at " ++ path ++ " before managing secrets or variables")
+          field "id" owner
+        collection kind = path ++ "/actions/" ++ kind
+        target kind name = collection kind ++ "/" ++ segment name
+        readSecret name file = do
+          raw <- credential file >>= B.readFile
+          case decodeUtf8' raw of
+            Right value | not (T.null value) -> pure value
+            _ -> fail ("Actions secret " ++ name ++ " at " ++ path ++ " needs nonempty UTF-8 text")
+    if isNothing previous && isNothing resource.actions
+      then pure Nothing
+      else do
+        ident <- parentId
+        let before = fromMaybe (ActionNames ident S.empty S.empty) previous
+            after = ActionNames ident (M.keysSet incoming.secrets) (M.keysSet incoming.variables)
+            -- A rollback after a failed request must not delete a later
+            -- name the operator still owns. Adopt matches at final commit.
+            claim secrets variables = remember api $ \r ->
+              let records = fromMaybe M.empty r.actionNames
+                  names = M.findWithDefault before key records
+                  updated = ActionNames ident (names.secrets <> secrets) (names.variables <> variables)
+               in r {actionNames = Just (M.insert key updated records)}
+            install :: B.ByteString -> String -> Object -> IO () -> IO ()
+            install verb endpoint body adopt = do
+              prior <- readIORef api.ownership
+              reply@(code, _) <- send api verb endpoint body adopt
+              -- Only this process writes the receipt. Undo its tentative
+              -- claim even if a newer declaration arrived during the call.
+              -- A lost response or server error may follow a committed write.
+              when (code `elem` [400, 401, 403, 404, 409, 422]) $ do
+                claimed <- readIORef api.ownership
+                when (claimed /= prior) $ saveOwnership api prior
+              void $ checked verb endpoint reply
+            retire kind owned wanted = do
+              let omitted = owned S.\\ wanted
+              replies <- forM (S.toList omitted) $ \name -> do
+                observed <- parentId
+                fresh <- current api.runtime
+                unless (withdraw fresh (S.member name owned) (S.member name wanted) True before.parent observed) $
+                  fail ("stale Actions removal at " ++ path)
+                let endpoint = target kind name
+                result <- send api "DELETE" endpoint K.empty (pure ())
+                case result of
+                  (404, _) -> pure Nothing
+                  reply -> checked "DELETE" endpoint reply
+              -- A retry can find a name already gone. A 404 for the
+              -- whole collection instead must leave ownership intact.
+              when (any isNothing replies) $ do
+                present <- S.fromList <$> (pages api (collection kind) >>= mapM (field "name"))
+                unless (S.disjoint omitted present) $ fail ("failed Actions removal at " ++ path)
+        unless (before.parent == ident) $ fail ("Actions owner changed at " ++ path)
+        values <- M.traverseWithKey readSecret incoming.secrets
+        -- Secrets cannot be read back. PUT creates or replaces the value.
+        forM_ (M.toList values) $ \(name, value) -> do
+          install "PUT" (target "secrets" name) (K.singleton "data" (String value)) $
+            unless (S.member name before.secrets) $
+              claim (S.singleton name) S.empty
+        unless (M.null incoming.variables) $ do
+          existing <- M.fromList <$> (pages api (collection "variables") >>= mapM (\row -> (,) <$> field "name" row <*> field "data" row))
+          forM_ (M.toList incoming.variables) $ \(name, value) -> do
+            let actual = M.lookup name existing
+            unless (actual == Just (T.replace "\r\n" "\n" value)) $
+              install (if isNothing actual then "POST" else "PUT") (target "variables" name) (K.singleton "value" (String value)) $
+                unless (S.member name before.variables) $
+                  claim S.empty (S.singleton name)
+        retire "variables" before.variables after.variables
+        retire "secrets" before.secrets after.secrets
+        pure ((key, after) <$ resource.actions)
+  let retained = M.fromList (catMaybes managed)
+  pure (if M.null retained then Nothing else Just retained)
 
 identity :: Object -> IO Identity
 identity u = Identity <$> field "id" u <*> field "source_id" u <*> field "login_name" u
@@ -392,9 +505,12 @@ apply api provider old = do
             \r -> r {offboarded = Just (S.insert actual.uid (fromMaybe S.empty r.offboarded))}
         check <- get api path
         unless ((check >>= K.lookup "prohibit_login") == Just (Bool True)) $ fail "waiting for offboarding"
+  -- Withdraw stale access before publishing workflow credentials.
+  forM_ (repositoryPaths plan) $ \(path, r) -> forM_ r.branchProtections (BranchProtection.apply (request api) segment path)
+  actionNames <- syncActions api old
   stamp <- floor <$> getPOSIXTime
   record <- readIORef api.ownership
-  pure record {appliedAt = stamp, pending = pending, grants = grants}
+  pure record {appliedAt = stamp, pending = pending, grants = grants, actionNames = actionNames}
 
 attempt :: IO a -> IO (Maybe a)
 attempt action = catch (Just <$> action) $ \(e :: SomeException) -> do
@@ -418,7 +534,7 @@ main = do
       retry action = attempt action >>= maybe (threadDelay 5000000 >> retry action) pure
   let readState = do
         stored <- doesFileExist "ownership.json"
-        old <- if stored then load "ownership.json" else pure (Record 1 0 M.empty M.empty M.empty Nothing)
+        old <- if stored then load "ownership.json" else pure (Record 1 0 M.empty M.empty M.empty Nothing Nothing)
         unless (old.version == 1) $ fail "unknown ownership record"
         pure old
   previous <- attempt readState

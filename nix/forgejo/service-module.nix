@@ -76,7 +76,7 @@ top: {
   hasSSH = settings.server.START_SSH_SERVER;
   entries = lib.concatLists (lib.mapAttrsToList (section: attrs: lib.mapAttrsToList (key: value: {inherit section key value;}) attrs) settings);
   auth = lib.concatMap (s: lib.attrValues s.settings) (lib.attrValues cfg.authSources);
-  secrets = lib.filter isSecret (map (e: e.value) entries ++ auth ++ map (u: u.password) (lib.attrValues cfg.users));
+  secrets = lib.filter isSecret (map (e: e.value) entries ++ auth ++ map (u: u.password) (lib.attrValues cfg.users)) ++ resources.actionSecrets;
   # Candidates have different unit and secret paths. Number credentials
   # in declaration order so both the plan and the sealed inputs agree.
   pathKey = s: builtins.hashString "sha256" (toString s.path);
@@ -90,7 +90,25 @@ top: {
     credential = keyOf;
     base = "${local}api/v1";
   };
-  plan = pkgs.writers.writeJSON "forgejo.json" resources.plan;
+  # Forgejo silently ignores unknown fields. A mistyped push restriction
+  # could open a branch before the provisioner's readback reports the error.
+  plan =
+    if resources.hasProtections && cfg.package ? data
+    then
+      pkgs.writeTextFile {
+        name = "forgejo.json";
+        text = builtins.toJSON resources.plan;
+        checkPhase = ''
+          ${lib.getExe pkgs.buildPackages.jq} -e --slurpfile api ${cfg.package.data}/templates/swagger/v1_json.tmpl '
+            $api[0].definitions.EditBranchProtectionOption.properties as $fields |
+            all((.users[], .organizations[]) | .repositories[] | .branchProtections[]? | select(. != null) | to_entries[];
+              ($fields[.key].type // error("Unknown Forgejo branch protection field: " + .key)) as $expected |
+              if $expected == (.value | if type == "number" then "integer" else type end)
+              then true else error("Expected " + $expected + " for Forgejo branch protection field " + .key) end)
+          ' "$out" >/dev/null
+        '';
+      }
+    else pkgs.writers.writeJSON "forgejo.json" resources.plan;
   native = [
     "security.SECRET_KEY"
     "security.INTERNAL_TOKEN"
@@ -181,7 +199,13 @@ in {
   options.idr.forgejo =
     resources.options
     // {
-      package = opt types.package top.self.packages.${system}.forgejo "Forgejo 17 with credential-file support for authentication sources, updates that withdraw a source's removed 2FA bypass and SSH keys, and the manage_email feature restriction.";
+      package = opt types.package top.self.packages.${system}.forgejo ''
+        Forgejo 17 with credential-file support for authentication sources,
+        updates that withdraw a source's removed 2FA bypass and SSH keys,
+        and the manage_email feature restriction. With database replicas,
+        the administrator API must honor X-Forgejo-Read-Primary for
+        provisioning requests.
+      '';
       settings = opt (types.attrsOf (types.attrsOf (types.oneOf [top.idr-lib.types.settingsSecret types.str types.int types.bool types.float]))) {} "Native app.ini sections, with DEFAULT for global keys and runtime secrets in place of values.";
       ingress.gateways = names "Envoy gateways serving the HTTPS root URL.";
       ssh.gateways = names "Envoy gateways with TCP listeners on server.SSH_PORT.";
