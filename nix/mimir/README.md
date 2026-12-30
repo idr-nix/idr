@@ -200,7 +200,8 @@ tenant's newest sample.
 Every replica loads the same rules and the ruler ring assigns each group to
 one replica. Sources' rules arrive through the collectors in the tenant of
 each sink that receives their metrics. Add your own groups under a namespace
-of your choice.
+of your choice. In addition to [Alloy's default filesystem alerts](../alloy/README.md#alerts),
+this example pages when `/p1/mimir` is nearly full.
 
 ```nix
 # nix/role/metrics/nixos-module.nix, in the role's config
@@ -211,7 +212,7 @@ system.services.mimir = {
   };
   idr.mimir.rules.anonymous.operations.disks.rules = [{
     alert = "DiskAlmostFull";
-    expr = "node_filesystem_avail_bytes / node_filesystem_size_bytes < 0.05";
+    expr = ''node_filesystem_avail_bytes{mountpoint="/p1/mimir"} / node_filesystem_size_bytes < 0.05'';
     for = "15m";
     labels.severity = "page";
   }];

@@ -81,6 +81,12 @@ in {
   _class = "service";
 
   options.idr.mimir = {
+    readsRules = mkOption {
+      type = types.bool;
+      readOnly = true;
+      internal = true;
+      description = "Whether this ruler reads the rule files deployed by IDR.";
+    };
     rules = mkOption {
       type = types.attrsOf (types.attrsOf (types.attrsOf group));
       default = {};
@@ -161,6 +167,7 @@ in {
       }
     ];
 
+    idr.mimir.readsRules = readsRules;
     configData.rules.source = rulesDirectory;
 
     idr.mimir.settings = lib.mkIf (ruler.enable && cfg.alertmanager != null) {limits.ruler_alertmanager_client_config.alertmanager_url = lib.mkDefault "dns+http://${cfg.alertmanager.id}.mesh:${toString cfg.alertmanager.port}";};

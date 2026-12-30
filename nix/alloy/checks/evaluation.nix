@@ -373,7 +373,191 @@ top: {lib, ...}: {
         component_id = "otelcol.exporter.otlphttp.k_logs";
         error_type = "InvalidArgument";
       };
+      pool = state: {
+        source = "host";
+        endpoint = "node";
+        machine = "m1";
+        state = "CA";
+        exported_state = state;
+        zpool = "storage";
+        exported_zpool = "p1";
+      };
+      disk = {
+        source = "host";
+        endpoint = "node";
+        machine = "m1";
+        fstype = "tmpfs";
+        exported_fstype = "ext4";
+        mountpoint = "data";
+        exported_mountpoint = "/data";
+      };
+      node = {inherit (disk) source endpoint machine;};
+      filesystem = labels: readonly: [
+        (series "node_filesystem_readonly" labels "${readonly}x16")
+        (series "node_filesystem_size_bytes" labels "100x16")
+        (series "node_filesystem_avail_bytes" labels "14x15 15")
+        (series "node_filesystem_files" labels "100x16")
+        (series "node_filesystem_files_free" labels "4x15 5")
+      ];
+      capacityAlert = alertname: summary:
+        map (minute: {
+          inherit alertname;
+          eval_time = "${toString minute}m";
+          exp_alerts = lib.optional (minute == 15) {
+            exp_labels = disk;
+            exp_annotations = {inherit summary;};
+          };
+        }) [14 15 16];
+      # The percentage that the alert reports by minute, null while it does
+      # not fire.
+      pressureAlert = alertname: resource:
+        lib.mapAttrsToList (minute: percentage: {
+          inherit alertname;
+          eval_time = "${minute}m";
+          exp_alerts = lib.optional (percentage != null) {
+            exp_labels = node;
+            exp_annotations.summary = "${resource} pressure stalled all active tasks on m1 for ${percentage} of the time.";
+          };
+        });
+      nodeCollector = collector: node // {inherit collector;};
+      # Beside a host label that is itself the name of a required collector.
+      relabelledCollector = exported_collector: nodeCollector "cpu" // {inherit exported_collector;};
+      failingCollectors = map nodeCollector ["cpu" "meminfo" "filesystem" "vmstat"] ++ [(relabelledCollector "meminfo")];
     in {
+      idr.telemetry.sources.host.alerts.idr-collectors.tests = [
+        {
+          interval = "1m";
+          # Failures from 5m to 16m. Then a machine whose collector recovers
+          # in between, one that stops reporting, collectors that a machine
+          # may lack, and series of the same name from elsewhere.
+          input_series =
+            map (labels: series "node_scrape_collector_success" labels "1x4 0x11 1x4") failingCollectors
+            ++ [
+              (series "node_scrape_collector_success" (nodeCollector "cpu" // {machine = "m2";}) "1x4 0x5 1 0x9")
+              (series "node_scrape_collector_success" (nodeCollector "cpu" // {machine = "m3";}) "0x5 stale _x15")
+            ]
+            ++ map (labels: series "node_scrape_collector_success" labels "0x21") [
+              (nodeCollector "nvme")
+              (relabelledCollector "nvme")
+              (nodeCollector "cpu" // {source = "shop";})
+              (nodeCollector "cpu" // {endpoint = "files";})
+            ];
+          alert_rule_test = map (minute: {
+            alertname = "IdrHostCollectorFailed";
+            eval_time = "${toString minute}m";
+            exp_alerts = lib.optionals (lib.elem minute [15 16]) (map (labels: {
+                exp_labels = labels;
+                exp_annotations.summary = "The ${labels.exported_collector or labels.collector} collector of node metrics on m1 keeps failing.";
+              })
+              failingCollectors);
+          }) [14 15 16 17];
+        }
+      ];
+      idr.telemetry.sources.host.alerts.idr-filesystem.tests = [
+        {
+          interval = "1m";
+          input_series =
+            filesystem disk "0"
+            ++ filesystem (disk // {exported_mountpoint = "/archive";}) "1"
+            ++ filesystem (disk
+              // {
+                fstype = "ext4";
+                exported_fstype = "tmpfs";
+              }) "0"
+            ++ filesystem (node
+              // {
+                fstype = "ramfs";
+                mountpoint = "/tmp";
+              }) "0";
+          alert_rule_test =
+            capacityAlert "IdrFilesystemSpaceLow" "/data on m1 has 14% of its space available."
+            ++ capacityAlert "IdrFilesystemInodesLow" "/data on m1 has 4% of its inodes available.";
+        }
+      ];
+      idr.telemetry.sources.host.alerts.idr-memory.tests = [
+        {
+          interval = "1m";
+          # A kill at 11m, then a reboot at 32m that resets the counter, and
+          # a service's counter of the same name.
+          input_series = [
+            (series "node_vmstat_oom_kill" node "3x10 4x20 0x10")
+            (series "node_vmstat_oom_kill" (node // {source = "shop";}) "0+1x40")
+          ];
+          alert_rule_test = map (minute: {
+            alertname = "IdrHostOomKill";
+            eval_time = "${toString minute}m";
+            exp_alerts = lib.optional (lib.elem minute [11 19]) {
+              exp_labels = node;
+              exp_annotations.summary = "The kernel on m1 killed a process to free memory.";
+            };
+          }) [10 11 19 21 35];
+        }
+        {
+          interval = "1m";
+          # Stalls for half of the time from 5m to 17m, which the range holds
+          # until 20m. Then a machine that stalls too briefly, one at exactly
+          # the threshold, and a service's counter of the same name.
+          input_series = [
+            (series "node_pressure_memory_stalled_seconds_total" node "100x5 130+30x11 460x10")
+            (series "node_pressure_memory_stalled_seconds_total" (node // {machine = "m2";}) "100x5 130+30x5 280x16")
+            (series "node_pressure_memory_stalled_seconds_total" (node // {machine = "m3";}) "100+6x28")
+            (series "node_pressure_memory_stalled_seconds_total" (node // {source = "shop";}) "100+30x28")
+          ];
+          alert_rule_test = pressureAlert "IdrHostMemoryPressure" "Memory" {
+            "15" = null;
+            "16" = "50%";
+            "20" = "12.5%";
+            "21" = null;
+          };
+        }
+      ];
+      idr.telemetry.sources.host.alerts.idr-io.tests = [
+        {
+          interval = "1m";
+          # Stalls for half of the time from 5m to 25m, which exceeds the
+          # threshold from 7m to 27m. Then a machine that stalls too briefly,
+          # one at exactly the threshold, and a service's counter of the same
+          # name.
+          input_series = [
+            (series "node_pressure_io_stalled_seconds_total" node "100x5 130+30x19 700x10")
+            (series "node_pressure_io_stalled_seconds_total" (node // {machine = "m2";}) "100x5 130+30x13 520x16")
+            (series "node_pressure_io_stalled_seconds_total" (node // {machine = "m3";}) "100+12x36")
+            (series "node_pressure_io_stalled_seconds_total" (node // {source = "shop";}) "100+30x36")
+          ];
+          alert_rule_test = pressureAlert "IdrHostIoPressure" "I/O" {
+            "21" = null;
+            "22" = "50%";
+            "27" = "25%";
+            "28" = null;
+          };
+        }
+      ];
+      idr.telemetry.sources.host.alerts.idr-zfs.tests = [
+        {
+          interval = "1m";
+          input_series = [
+            (series "node_zfs_zpool_state" (pool "online") "1 0 1")
+            (series "node_zfs_zpool_state" (pool "degraded") "0 1 0")
+          ];
+          alert_rule_test = [
+            {
+              eval_time = "1m";
+              alertname = "IdrZfsPoolUnhealthy";
+              exp_alerts = [
+                {
+                  exp_labels = pool "degraded";
+                  exp_annotations.summary = "ZFS pool p1 on m1 is degraded.";
+                }
+              ];
+            }
+            {
+              eval_time = "2m";
+              alertname = "IdrZfsPoolUnhealthy";
+              exp_alerts = [];
+            }
+          ];
+        }
+      ];
       system.services.alloy.idr.telemetry.alerts.idr-alloy.tests = [
         {
           interval = "1m";
@@ -534,7 +718,11 @@ top: {lib, ...}: {
       };
     };
 
-    collecting = machine "alloy-test" [collector sources backends impermanence dropRest token ownTests linked];
+    zfs = {
+      boot.supportedFilesystems = ["zfs"];
+      networking.hostId = "abc12345";
+    };
+    collecting = machine "alloy-test" [collector sources backends impermanence dropRest token ownTests linked zfs];
     service = collecting.system.services.alloy;
     inherit (service.idr.alloy) components;
     inherit (service.idr.telemetry.collector) inventory;
@@ -913,13 +1101,19 @@ top: {lib, ...}: {
     unprofiled = machine "alloy-test" [
       collector
       sources
+      zfs
       {
+        # Leave host metrics unrouted. The pool alert must not require them.
         system.services.alloy.idr.alloy.routes = lib.mkForce [
           {
+            except = ["host"];
             signals = ["logs" "metrics" "traces"];
             to = ["loki-alpha" "metrics" "traces"];
           }
-          {to = [];}
+          {
+            except = ["host"];
+            to = [];
+          }
         ];
       }
     ];
@@ -1870,7 +2064,13 @@ top: {lib, ...}: {
     in
       lib.attrNames ruler.system.services.tsdb.idr.mimir.rules
       == ["anonymous"]
-      && lib.attrNames tenant == ["alloy" "idr-mesh" "shop"]
+      && lib.attrNames tenant == ["alloy" "host" "idr-mesh" "shop"]
+      && map (rule: rule.alert) tenant.host.idr-collectors.rules == ["IdrHostCollectorFailed"]
+      && map (rule: rule.alert) tenant.host.idr-filesystem.rules == ["IdrFilesystemInodesLow" "IdrFilesystemSpaceLow"]
+      && map (rule: rule.alert) tenant.host.idr-io.rules == ["IdrHostIoPressure"]
+      && map (rule: rule.alert) tenant.host.idr-memory.rules == ["IdrHostMemoryPressure" "IdrHostOomKill"]
+      && map (rule: rule.alert) tenant.host.idr-zfs.rules == ["IdrZfsPoolUnhealthy"]
+      && !(replica.system.services.alloy.idr.telemetry.collector.inventory.sources.host.alerts ? idr-zfs)
       && tenant.shop
       == {
         availability = {

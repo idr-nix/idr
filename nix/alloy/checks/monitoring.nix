@@ -106,6 +106,9 @@ top: {lib, ...}: {
         options.idr.preset.base.enable = lib.mkOption {default = true;};
         config.containers.probe.config = {};
         config.virtualisation.memorySize = lib.mkForce 2048;
+        config.virtualisation.emptyDiskImages = [128 128 16];
+        config.networking.hostId = "33333333";
+        config.boot.supportedFilesystems = ["zfs"];
         config.system.services = {
           alloy = {
             imports = [top.self.modules.service.alloy];
@@ -419,6 +422,10 @@ top: {lib, ...}: {
             imports = [top.self.modules.service.mimir collector.metrics.module grafana.metrics.module];
             idr.mesh.id = ids.mimir;
             idr.mimir.gateway.id = ids.mimir-gateway;
+            # Observe both failure and recovery within the check, even with
+            # a minute between Alloy's scrapes.
+            idr.mimir.settings.ruler.evaluation_interval = "10s";
+            idr.mimir.settings.limits.ruler_evaluation_delay_duration = "5s";
             idr.mimir.alertmanager = {
               id = ids.alertmanager;
               psk = key;
@@ -537,6 +544,13 @@ top: {lib, ...}: {
           def proxy(datasource, path):
               return f"/api/datasources/proxy/uid/{datasource}{path}"
 
+          def alerts(name):
+              result = alpha.succeed(inside(curl + "http://127.0.0.1:9093/api/v2/alerts", "alertmanager"))
+              return [alert for alert in json.loads(result) if alert["labels"]["alertname"] == name]
+
+          def metrics(query):
+              return grafana(proxy("metrics", "/api/v1/query?query=" + urllib.parse.quote(query)))["data"]["result"]
+
           def streams(datasource, selector):
               return grafana(proxy(datasource, "/loki/api/v1/series?match[]=" + urllib.parse.quote(selector)))["data"]
 
@@ -581,6 +595,20 @@ top: {lib, ...}: {
               beta.succeed(f"sh -c 'echo $$ > /sys/fs/cgroup$(systemctl show -P ControlGroup {unit}.service)/cgroup.procs && (echo {text}; sleep 2) | systemd-cat -t check'")
 
           setup_mesh()
+          # Leave the mirror degraded and the filesystem low on space and
+          # inodes while the other checks run.
+          beta.succeed(
+              "zpool create testpool mirror /dev/vdb /dev/vdc",
+              "echo intact > /testpool/probe",
+              "zpool offline testpool /dev/vdc",
+              "mkfs.ext4 -N 128 /dev/vdd",
+              "mount --mkdir /dev/vdd /capacity",
+          )
+          available, inodes = map(int, beta.succeed("df -B1 --output=avail,iavail /capacity | tail -1").split())
+          beta.succeed(
+              f"fallocate -l {available * 9 // 10} /capacity/blocks",
+              f"touch $(seq -f /capacity/file%g {inodes - 2})",
+          )
           for unit in ["loki", "mimir", "tempo", "pyroscope", "alertmanager", "grafana", "loki-gateway", "mimir-gateway", "tempo-gateway", "pyroscope-gateway"]:
               alpha.wait_for_unit(f"{unit}.service", timeout=180)
           beta.wait_for_unit("alloy.service", timeout=180)
@@ -681,13 +709,10 @@ top: {lib, ...}: {
               assert len(pushed) == 1 and pushed[0]["service_name"] == "workload-1", pushed
 
           with subtest("pulled metrics reach Mimir with the collector's identity"):
-              def up():
-                  result = grafana(proxy("metrics", "/api/v1/query?query=" + urllib.parse.quote('check_requests_total{source="workload-1"}')))["data"]["result"]
-                  return result
-              series = eventually("the pulled metric", up)
+              series = eventually("the pulled metric", lambda: metrics('check_requests_total{source="workload-1"}'))
               labels = series[0]["metric"]
               assert labels["machine"] == "beta" and labels["job"] == "workload-1" and labels["endpoint"] == "app", labels
-              eventually("node metrics", lambda: grafana(proxy("metrics", "/api/v1/query?query=" + urllib.parse.quote('node_load1{source="host"}')))["data"]["result"])
+              eventually("node metrics", lambda: metrics('node_load1{source="host"}'))
 
           with subtest("pushed traces reach Tempo, found by ID"):
               trace = "5b8efff798038103d269b633813fc60c"
@@ -763,8 +788,20 @@ top: {lib, ...}: {
               alpha.fail(inside(curl + "-u admin:public-test-admin http://127.0.0.1:3000/api/dashboards/uid/workload-1-beyla", "grafana"))
 
           with subtest("a workload's alert reaches the Alertmanager through Mimir's ruler"):
-              alerts = lambda: alpha.succeed(inside(curl + "http://127.0.0.1:9093/api/v2/alerts", "alertmanager"))
-              eventually("the alert", lambda: "MonitoringCheckFiring" in alerts(), timeout=180)
+              eventually("the alert", lambda: alerts("MonitoringCheckFiring"), timeout=180)
+
+          with subtest("a degraded ZFS mirror raises an alert while the data stays readable"):
+              alert, = eventually("the pool alert", lambda: alerts("IdrZfsPoolUnhealthy"))
+              pool = tuple(alert["labels"][key] for key in ("machine", "zpool", "state"))
+              assert pool == ("beta", "testpool", "degraded"), alert
+              assert all(value in alert["annotations"]["summary"] for value in pool), alert
+              beta.succeed("grep -x intact /testpool/probe", "zpool online testpool /dev/vdc")
+
+          with subtest("low space and inodes put both filesystem alerts into pending"):
+              filesystem = 'machine="beta",mountpoint="/capacity",device="/dev/vdd",fstype="ext4"'
+              for name in ["IdrFilesystemSpaceLow", "IdrFilesystemInodesLow"]:
+                  eventually(name, lambda: metrics(f'ALERTS{{{filesystem},alertname="{name}",alertstate="pending"}}'))
+              beta.succeed("rm /capacity/blocks /capacity/file*")
 
           with subtest("the collector reaches only the gateways' pushes, to the tenant of each port"):
               now = time.time_ns()
@@ -824,8 +861,6 @@ top: {lib, ...}: {
               eventually("the line from the outage", lambda: lines("logs-alpha", '{source="workload-2"} |= "during-outage"'), timeout=150)
 
           with subtest("Beyla's metrics of a source's process reach Mimir as the source's"):
-              def metrics(query):
-                  return grafana(proxy("metrics", "/api/v1/query?query=" + urllib.parse.quote(query)))["data"]["result"]
               # Scraped after Beyla measured the impostor's requests.
               series = eventually("Beyla's metrics", lambda: metrics(f'timestamp(http_server_request_duration_seconds_count{{source="front", endpoint="beyla", server_port="8000"}}) > {measured}'), timeout=150)
               labels = metrics('http_server_request_duration_seconds_count{source="front", endpoint="beyla", server_port="8000"}')[0]["metric"]
@@ -841,10 +876,17 @@ top: {lib, ...}: {
               eventually("Beyla's restart counter", lambda: metrics('node_systemd_service_restart_total{source="alloy",endpoint="beyla-systemd",machine="beta",name="alloy-beyla.service"} == 0'))
               eventually("Beyla's healthy scrape", lambda: metrics(f'up{{{selector}}} == 1'))
               beta.succeed("systemctl stop alloy-beyla.service")
-              # The rule deliberately waits five minutes before notifying. It is
-              # pending within three: Alloy scrapes and the ruler evaluates once a
-              # minute, and the ruler queries the data of a minute ago.
+              # The rule deliberately waits five minutes before notifying.
               eventually("the pending Beyla alert", lambda: metrics(f'ALERTS{{{selector},alertname="IdrAlloyTargetDown",alertstate="pending"}}'), timeout=200)
+
+          with subtest("restoring the mirror clears the pool alert"):
+              eventually("the healthy pool", lambda: metrics('node_zfs_zpool_state{machine="beta",zpool="testpool",state="online"} == 1'))
+              eventually("the pool alert to clear", lambda: not alerts("IdrZfsPoolUnhealthy"))
+
+          with subtest("freeing space and inodes clears both filesystem alerts"):
+              eventually("the freed space", lambda: metrics(f'node_filesystem_avail_bytes{{{filesystem}}} > {available // 2}'))
+              eventually("the freed inodes", lambda: metrics(f'node_filesystem_files_free{{{filesystem}}} == {inodes}'))
+              eventually("the filesystem alerts to clear", lambda: not metrics(f'ALERTS{{{filesystem}}}'))
         '';
     });
   };

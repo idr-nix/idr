@@ -47,10 +47,20 @@
     // lib.optionalAttrs (sink.kind == "loki") {labels = lokiLabels name;};
   # Each machine sets the groups of its sources, which the ruler merges
   # group by group: replicas of a source declare theirs alike.
-  rules = let
+  rules = readsRules: let
     groups = alertsTo name;
+    # Node metrics alone need no file-backed ruler. Preserve Mimir's
+    # conflict check for customizations and other declared rules.
+    defaults = import ./host-alerts.nix;
+    onlyDefaults =
+      lib.attrNames groups
+      == ["host"]
+      && lib.all (group:
+        !(group ? interval)
+        && lib.all (rule: removeAttrs rule ["alert"] == (defaults.${group.name}.${rule.alert} or null)) group.rules)
+      (lib.attrValues groups.host);
   in
-    lib.optionalAttrs (groups != {}) {${sink.tenant} = groups;};
+    lib.optionalAttrs (groups != {} && (readsRules || !onlyDefaults)) {${sink.tenant} = groups;};
   heartbeat = lib.optionalAttrs (sink.kind == "mimir" && sink.id != null && lib.elem "metrics" ((receivedBy name).${collector} or [])) {
     ${sink.tenant}.${collector}."idr-alloy-heartbeat-${machine}".rules = [
       {
@@ -347,7 +357,7 @@ in {
         idr.${sink.kind}.collectors.${meshId} = collected // {ports = lib.optional direct sink.port;};
       }))
       (lib.optionalAttrs (options ? idr.${sink.kind}.rules) (lib.mkIf selected {
-        idr.${sink.kind}.rules = lib.mkMerge [rules heartbeat];
+        idr.${sink.kind}.rules = lib.mkMerge [(rules (config.idr.${sink.kind}.readsRules or true)) heartbeat];
       }))
     ];
   };

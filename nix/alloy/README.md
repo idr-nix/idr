@@ -564,6 +564,43 @@ A mesh Mimir sink that receives the collector's own metrics also declares
 `IdrAlloyCollectorMissing` for that machine. The ruler fires it after about
 ten minutes without the collector's self-scrape samples.
 
+With [deployment-managed rules](../mimir/README.md#rules-and-alerts),
+each mesh Mimir sink that receives `host` metrics gets these alerts.
+
+- `IdrHostCollectorFailed` names the machine and collector when `cpu`,
+  `meminfo`, `filesystem` or `vmstat` reports failure for 10 minutes.
+  Alloy can still answer scrapes while one collector fails.
+- `IdrFilesystemSpaceLow` fires when less than 15% of a filesystem's space
+  remains available to ordinary users for 15 minutes.
+- `IdrFilesystemInodesLow` fires when less than 5% of its inodes remain
+  free for 15 minutes. Both alerts name the machine and mount point and
+  skip read-only mounts, tmpfs and ramfs.
+- `IdrHostMemoryPressure` and `IdrHostIoPressure` use Linux pressure
+  stall information (PSI). They measure the share of time all active
+  tasks stall at once, averaged over five minutes. The memory alert fires
+  above 10% for 10 minutes and the I/O alert above 20% for 15 minutes.
+  A lone backup job on an otherwise idle machine can trigger the I/O alert.
+- `IdrHostOomKill` names the machine when the kernel's out-of-memory
+  kill counter increases in the last 10 minutes. Check `journalctl -k`
+  there to identify the process and see whether a cgroup reached its
+  memory limit.
+- On machines with ZFS enabled, `IdrZfsPoolUnhealthy` names the machine,
+  imported pool and reported state, such as `degraded`.
+
+Leave `exported_collector`, `exported_fstype`, `exported_mountpoint`,
+`exported_state` and `exported_zpool` available for Alloy when choosing
+machine or host labels.
+To [adjust the rules](../telemetry/README.md#alerts) on all receiving sinks,
+apply the same changes to every contributing collector in the monitoring role.
+
+```nix
+# In the monitoring role
+idr.telemetry.sources.host.alerts = {
+  idr-filesystem.rules.IdrFilesystemSpaceLow.for = "30m";
+  idr-zfs.rules.IdrZfsPoolUnhealthy.enable = false;
+};
+```
+
 ### Dashboards
 
 The [dashboards](../telemetry/README.md#dashboards) of a source follow its

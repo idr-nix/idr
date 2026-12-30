@@ -21,6 +21,12 @@ top: {
     lib.optional ((service.idr or {}) ? alloy) {inherit unit service;}
     ++ lib.concatLists (lib.mapAttrsToList (collectors unit) service.services);
   found = lib.concatLists (lib.mapAttrsToList (collectors "") config.system.services);
+  # An enabled host alert would itself require a route for host metrics.
+  # Follow the routes operators already use.
+  hostMetrics = lib.any (collector:
+    lib.any (sink: sink.kind == "mimir" && sink.id != null && lib.elem "metrics" (sink.received.host or []))
+    (lib.attrValues collector.service.idr.alloy.sinks))
+  found;
   # Without a data directory, the state stays where the collector keeps it.
   persisted = map (collector: collector.service.idr.stateDirectories.default) (lib.filter (collector: (collector.service.idr.dataDirs.default.path or null) == null && (collector.service.idr.stateDirectories.default or null) != null) found);
   storage = config.services.journald.settings.Journal.Storage or null;
@@ -49,6 +55,14 @@ in {
   };
 
   config = lib.mkMerge [
+    (lib.optionalAttrs (options ? idr.telemetry.sources) {
+      idr.telemetry.sources.host.alerts = lib.mapAttrs (group: rules: {
+        rules = lib.mapAttrs (_: rule:
+          lib.mapAttrsRecursive (_: lib.mkDefault) rule
+          // {enable = lib.mkDefault (config.idr.telemetry.collecting && hostMetrics && (group != "idr-zfs" || config.boot.zfs.enabled));})
+        rules;
+      }) (import ./host-alerts.nix);
+    })
     (lib.optionalAttrs (options.environment ? persistence) {
       environment.persistence = lib.mkIf ((config.idr.preset.impermanence.enable or false) && persisted != []) {
         ${config.idr.preset.impermanence.persistDir or "/persist"}.directories =

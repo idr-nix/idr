@@ -66,6 +66,33 @@ top: {lib, ...}: {
       };
     };
     edge = machine "edge" [(collector "1h")];
+    # Node metrics alone also work with an independently managed ruler.
+    hostOnly = rules:
+      machine "storage" [
+        (collector "1h")
+        {
+          boot.supportedFilesystems = ["zfs"];
+          networking.hostId = "abc12345";
+          idr.telemetry.sources.host.alerts.idr-filesystem = {inherit rules;};
+          system.services.alloy.idr.alloy.routes = lib.mkForce [
+            {
+              from = ["host"];
+              to = ["metrics"];
+            }
+            {to = [];}
+          ];
+        }
+      ];
+    hostRuler = rules: storage:
+      machine "metrics" [
+        mimirService
+        {
+          system.services.metrics = {
+            imports = [(hostOnly rules).system.services.alloy.idr.alloy.sinks.metrics.module];
+            idr.mimir.settings.ruler_storage = storage;
+          };
+        }
+      ];
     # Mimir's machine runs a collector too, which sends Mimir's own metrics,
     # and Mimir imports the sink modules of both machines.
     withCollectors = edge: modules:
@@ -319,6 +346,11 @@ top: {lib, ...}: {
     assert refuses (machine "metrics" [mimirService {system.services.metrics.idr.mimir.rules.".."."a/b".x.rules = [];}]) "idr.mimir.rules of service metrics has tenants or namespaces that cannot be the names of its directories and files: .., ...a/b.";
     assert refuses (bucketed []) ''idr.mimir.rules of service metrics has rules that Mimir would not read. They are in /etc/system-services/metrics/rules, which Mimir reads only with ruler_storage.backend = "local" and ruler_storage.local.directory = "/etc/system-services/metrics/rules" in idr.mimir.settings.'';
     assert failed (bucketed [{system.services.metrics.idr.mimir.rules = lib.mkForce {};}]) == [];
+    assert lib.all (c: failed c == [] && (service c).idr.mimir.rules == {}) [
+      (hostRuler {} {backend = "s3";})
+      (hostRuler {IdrFilesystemInodesLow.enable = false;} {local.directory = "/custom-rules";})
+    ];
+    assert refuses (hostRuler {IdrFilesystemSpaceLow.for = "20m";} {backend = "s3";}) "has rules that Mimir would not read";
     # The Alertmanager: Mimir reaches it, and its service lets Mimir in.
     assert failed alerting == [];
     assert (service alerting).idr.mimir.settings.limits.ruler_alertmanager_client_config.alertmanager_url == "dns+http://${alertmanagerId}.mesh:9093";
