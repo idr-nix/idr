@@ -750,6 +750,64 @@ in {
           interval = "15s";
         };
       };
+      # A ruler takes a group of one name only if every machine with the
+      # service declares it alike. Machines may differ in roles and cache, so
+      # each group has the rules of one condition.
+      idr.telemetry.alerts = lib.mkIf (metricsAddress != null) (let
+        own = ''source=${builtins.toJSON unit},endpoint="nix-grpc-store"'';
+        # The daemon's label is exported_<label> if the operator's telemetry
+        # labels have one of its name. `query` takes the name and a selector.
+        either = label: matcher: query:
+          lib.concatStringsSep " or " [
+            (query label ''exported_${label}="",${label}${matcher}'')
+            (query "exported_${label}" ''exported_${label}${matcher}'')
+          ];
+        group = rules: {rules = lib.mapAttrsRecursive (_: lib.mkDefault) rules;};
+      in {
+        idr-nix-grpc-store-builder = lib.mkIf builder (group {
+          IdrNixGrpcBuilderUnavailable = {
+            # Without `stopping`, which a builder reports while it drains.
+            expr = either "reason" ''=~"low_disk|local_daemon"'' (_: selector: "nix_grpc_unavailable{${own},${selector}} > 0");
+            for = "5m";
+            annotations.summary = "Builder {{ $labels.source }} on {{ $labels.machine }} takes no builds ({{ or $labels.exported_reason $labels.reason }}).";
+          };
+        });
+        # Only a builder with a cache publishes.
+        idr-nix-grpc-store-cache = lib.mkIf (builder && cfg.niks3 != null) (group {
+          IdrNixGrpcPublishFailed = {
+            # The counter appears with its first failure, which increase() does
+            # not count: successful scrapes before it then lack the counter. One
+            # that was there when monitoring began, or before an outage, tells
+            # of no new failure. The offset waits for all samples of a scrape,
+            # which can reach the ruler apart. `label` is the daemon's own; `up`
+            # has the counter's other labels.
+            expr = either "kind" ''="publish_failed"'' (label: selector: let
+              counter = "nix_grpc_events_total{${own},${selector}}";
+            in ''
+              increase(${counter}[15m]) > 0
+              or (
+                ${counter} > 0
+                and count_over_time(${counter}[15m] offset 1m)
+                  < ignoring (${label}) group_left ()
+                  sum_over_time(up{${own},${label}=""}[15m] offset 1m)
+              )
+            '');
+            annotations.summary = "Builder {{ $labels.source }} on {{ $labels.machine }} failed to publish outputs to the cache in the last 15 minutes.";
+          };
+        });
+        idr-nix-grpc-store-scheduler = lib.mkIf scheduler (group {
+          IdrNixGrpcBuildUnplaceable = {
+            # A scheduler that lost the lead can keep reporting its last builds.
+            expr = ''
+              (${either "kind" ''="unplaceable"'' (_: selector: "nix_grpc_sched_system{${own},${selector}} > 0")})
+              and on (machine, source, endpoint)
+              (${either "kind" ''="leader"'' (_: selector: "nix_grpc_sched{${own},${selector}} == 1")})
+            '';
+            for = "1m";
+            annotations.summary = "Scheduler {{ $labels.source }} on {{ $labels.machine }} has builds that no builder can take, for system {{ or $labels.exported_system $labels.system }} with {{ with or $labels.exported_features $labels.features }}features {{ . }}{{ else }}no extra features{{ end }}.";
+          };
+        });
+      });
     }
   ];
 }

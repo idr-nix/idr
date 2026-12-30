@@ -1,9 +1,10 @@
 # What only evaluation tells: the refusal of combinations that would not do
 # what they say, what a farm's nodes give their balancer, and what the
 # machines of the other checks do not show of the generated configuration,
-# such as whom the balancer verifies and whose names it refuses. One step
-# builds: Envoy validates the balancer's configuration, with stand-ins for
-# the files that the mesh gives it on the machine.
+# such as whom the balancer verifies and whose names it refuses. Two steps
+# build: Envoy validates the balancer's configuration, with stand-ins for
+# the files that the mesh gives it on the machine, and promtool tests the
+# daemon's alerts.
 top: {lib, ...}: {
   perSystem = {
     pkgs,
@@ -96,14 +97,226 @@ top: {lib, ...}: {
         extra
       ];
 
+    storeLabels = {
+      source = "store";
+      endpoint = "nix-grpc-store";
+      machine = "m1";
+    };
+    storeSeries = metric: extra: values: {
+      series = "${metric}{${lib.concatStringsSep ", " (lib.mapAttrsToList (name: value: "${name}=${builtins.toJSON value}") (storeLabels // extra))}}";
+      inherit values;
+    };
+    unavailableTest = let
+      series = storeSeries "nix_grpc_unavailable";
+      lowDisk = {reason = "low_disk";};
+      # Beside a label `reason` of the operator's.
+      localDaemon = {
+        reason = "maintenance";
+        exported_reason = "local_daemon";
+      };
+    in {
+      interval = "1m";
+      # Unavailable from 1m to 7m. Then drains, a builder that recovers in
+      # between, and series of the same name from elsewhere.
+      input_series = [
+        (series lowDisk "0 1x6 0x3")
+        (series localDaemon "0 1x6 0x3")
+        (series {reason = "stopping";} "1x10")
+        (series (lowDisk // {exported_reason = "stopping";}) "1x10")
+        (series (lowDisk // {machine = "m2";}) "0 1x3 0 1x4")
+        (series (lowDisk // {source = "other";}) "1x10")
+        (series (lowDisk // {endpoint = "other";}) "1x10")
+      ];
+      alert_rule_test = map (minute: {
+        alertname = "IdrNixGrpcBuilderUnavailable";
+        eval_time = "${toString minute}m";
+        exp_alerts = lib.optionals (lib.elem minute [6 7]) (map (extra: {
+          exp_labels = storeLabels // extra;
+          exp_annotations.summary = "Builder store on m1 takes no builds (${extra.exported_reason or extra.reason}).";
+        }) [lowDisk localDaemon]);
+      }) [5 6 7 8 10];
+    };
+    publishFailedTest = let
+      series = storeSeries "nix_grpc_events_total";
+      up = storeSeries "up";
+      failed = {kind = "publish_failed";};
+      # Beside a label `kind` of the operator's.
+      relabelled = {
+        kind = "ci";
+        exported_kind = "publish_failed";
+      };
+      twice = [failed relabelled];
+      restarted = failed // {machine = "m4";};
+    in {
+      interval = "1m";
+      input_series = [
+        # A first failure at 20m and a second at 45m.
+        (up {} "1x65")
+        (series failed "_x20 1x24 2x20")
+        (up {kind = "ci";} "1x65")
+        (series relabelled "_x20 1x24 2x20")
+        # Failures from before monitoring began.
+        (up {machine = "m2";} "1x65")
+        (series (failed // {machine = "m2";}) "3x65")
+        # The same, with failed scrapes at 25m and 26m.
+        (up {machine = "m3";} "1x24 0x1 1x38")
+        (series (failed // {machine = "m3";}) "3x24 stale _x1 3x38")
+        # A daemon that restarts at 25m and fails again at 35m, which brings
+        # the counter to its earlier value.
+        (up {machine = "m4";} "1x24 0 1x39")
+        (series restarted "1x24 stale _x9 1x30")
+        # Earlier failures of a source whose labels change at 25m.
+        (up {
+          machine = "m5";
+          team = "a";
+        } "1x24 stale")
+        (series (failed
+          // {
+            machine = "m5";
+            team = "a";
+          }) "3x24 stale")
+        (up {
+          machine = "m5";
+          team = "b";
+        } "_x25 1x40")
+        (series (failed
+          // {
+            machine = "m5";
+            team = "b";
+          }) "_x25 3x40")
+        # Other events, and series of the same name from elsewhere.
+        (series {kind = "other";} "0+1x65")
+        (series (failed // {exported_kind = "other";}) "0+1x65")
+        (series (failed // {source = "other";}) "0+1x65")
+        (series (failed // {endpoint = "other";}) "0+1x65")
+      ];
+      alert_rule_test =
+        lib.mapAttrsToList (eval_time: firing: {
+          alertname = "IdrNixGrpcPublishFailed";
+          inherit eval_time;
+          exp_alerts =
+            map (extra: {
+              exp_labels = storeLabels // extra;
+              exp_annotations.summary = "Builder store on ${extra.machine or "m1"} failed to publish outputs to the cache in the last 15 minutes.";
+            })
+            firing;
+        }) {
+          "19m" = [];
+          "21m" = twice;
+          "28m" = twice;
+          "34m" = twice;
+          "36m" = [restarted];
+          "41m" = [restarted];
+          "45m" = twice ++ [restarted];
+          "57m" = twice;
+          "61m" = [];
+        };
+    };
+    unplaceableTest = let
+      leader = extra: storeSeries "nix_grpc_sched" ({kind = "leader";} // extra);
+      builds = extra: storeSeries "nix_grpc_sched_system" ({kind = "unplaceable";} // extra);
+      basic = {system = "x86_64-linux";};
+      featured = basic // {features = "kvm";};
+      # Beside labels of the operator's with the names of the daemon's.
+      operator = {
+        machine = "m3";
+        kind = "ci";
+        system = "production";
+        features = "beta";
+      };
+      relabelled =
+        operator
+        // {
+          exported_kind = "unplaceable";
+          exported_system = "aarch64-linux";
+          exported_features = "big-parallel";
+        };
+    in {
+      interval = "1m";
+      input_series = [
+        # Leads until 5m, and keeps its last values.
+        (leader {} "1x5 0x4")
+        (builds basic "0 2x9")
+        (builds featured "0 1x9")
+        # Placed within the minute, and builds that only wait for a free builder.
+        (builds {system = "riscv64-linux";} "0 1 0x8")
+        (builds (basic // {kind = "queued";}) "5x10")
+        # A follower, beside leaders of another service and endpoint.
+        (leader {machine = "m2";} "0x10")
+        (leader {
+          machine = "m2";
+          source = "other";
+        } "1x10")
+        (leader {
+          machine = "m2";
+          endpoint = "other";
+        } "1x10")
+        (builds (basic // {machine = "m2";}) "2x10")
+        (leader (operator // {exported_kind = "leader";}) "1x10")
+        (builds relabelled "0 1x9")
+        (builds (relabelled
+          // {
+            kind = "unplaceable";
+            exported_kind = "queued";
+          }) "5x10")
+      ];
+      alert_rule_test =
+        lib.mapAttrsToList (eval_time: firing: {
+          alertname = "IdrNixGrpcBuildUnplaceable";
+          inherit eval_time;
+          exp_alerts =
+            map ({
+              labels,
+              wanted,
+            }: {
+              exp_labels = storeLabels // {kind = "unplaceable";} // labels;
+              exp_annotations.summary = "Scheduler store on ${labels.machine or "m1"} has builds that no builder can take, for system ${wanted}.";
+            })
+            firing;
+        }) (let
+          stillLed = [
+            {
+              labels = relabelled;
+              wanted = "aarch64-linux with features big-parallel";
+            }
+          ];
+          all =
+            [
+              {
+                labels = basic;
+                wanted = "x86_64-linux with no extra features";
+              }
+              {
+                labels = featured;
+                wanted = "x86_64-linux with features kvm";
+              }
+            ]
+            ++ stillLed;
+        in {
+          "1m" = [];
+          "2m" = all;
+          "5m" = all;
+          "6m" = stillLed;
+        });
+    };
+
     # A standalone store that listens on IPv4 alone, and a client whose
-    # build machine has two systems.
+    # build machine has two systems. Its collector has the alerts tested.
     standalone = machine [
+      (lib.modules.importApply ../../telemetry/checks/collector.nix {
+        inherit top;
+        meshId = "7e1e00000001";
+      })
       {
         system.services.store = store [
           {
             idr.mesh.id = "111111111111";
             idr.mesh.tls.caSecret = secret "ca";
+            idr.telemetry.alerts = {
+              idr-nix-grpc-store-builder.tests = [unavailableTest];
+              idr-nix-grpc-store-cache.tests = [publishFailedTest];
+              idr-nix-grpc-store-scheduler.tests = [unplaceableTest];
+            };
             idr.network.links.physical.publish.grpc = {
               proto = "tcp";
               sources = top.idr-lib.allNetworks;
@@ -112,6 +325,7 @@ top: {lib, ...}: {
             idr.nix-grpc-store = {
               listen = "0.0.0.0:50051";
               metricsListen = "[::]:9464";
+              niks3.url = "https://niks3.example.test";
               tls.mesh.enable = true;
               tls.clientCaFile = clientCa;
               accessRules = {
@@ -193,6 +407,7 @@ top: {lib, ...}: {
                     else "333333333333";
                   idr.nix-grpc-store = {
                     networkTrust = true;
+                    metricsListen = "[::]:9464";
                     inherit maxJobs;
                   };
                 }
@@ -254,12 +469,13 @@ top: {lib, ...}: {
         };
       }
     ];
-    worker = machine [{system.services.worker = memberOf "bbbbbbbbbbbb" ["builder"] {};}];
+    worker = machine [{system.services.worker = memberOf "bbbbbbbbbbbb" ["builder"] {idr.nix-grpc-store.metricsListen = "[::]:9464";};}];
     # A scheduler alone, of a service of its own, of another farm on the
     # same gateway.
     scheduler = machine [
       {
         system.services.sched = memberOf "dddddddddddd" ["scheduler"] {
+          idr.nix-grpc-store.metricsListen = "[::]:9464";
           idr.nix-grpc-store.farm = {
             name = "other";
             members = lib.mkForce [];
@@ -1064,6 +1280,20 @@ top: {lib, ...}: {
         endpoint = standalone.system.services.store.idr.telemetry.metrics.nix-grpc-store;
       in
         endpoint.format == "prometheus" && endpoint.tcp.address == "::1" && endpoint.tcp.port == 9464 && endpoint.file == null)
+      (lib.assertMsg (let
+        rules = service:
+          lib.mapAttrs (_: group: lib.attrNames group.rules)
+          (lib.filterAttrs (name: _: lib.hasPrefix "idr-nix-grpc-store" name) service.idr.telemetry.alerts);
+        builderGroup.idr-nix-grpc-store-builder = ["IdrNixGrpcBuilderUnavailable"];
+        cacheGroup.idr-nix-grpc-store-cache = ["IdrNixGrpcPublishFailed"];
+        schedulerGroup.idr-nix-grpc-store-scheduler = ["IdrNixGrpcBuildUnplaceable"];
+      in
+        rules standalone.system.services.store
+        == builderGroup // cacheGroup // schedulerGroup
+        && rules sharing.system.services.first == builderGroup // schedulerGroup
+        && rules worker.system.services.worker == builderGroup // cacheGroup
+        && rules scheduler.system.services.sched == schedulerGroup
+        && rules combined.system.services.node == {}) "alerts: with metrics, each role declares a group of its own, a builder with a cache another, and without metrics there is none")
       (lib.assertMsg (failing standalone == []) "standalone: ${builtins.toJSON (failing standalone)}")
       (lib.assertMsg (let
         reader = machine (cacheReader {cacheUrl = "https://cache.example.test";});
@@ -1514,6 +1744,8 @@ top: {lib, ...}: {
       [50443 50071]) "gateway: mesh clients reach both published and private listeners")
     ];
 
+    alertVerification = lib.findFirst (check: check.name == "idr-telemetry-alerts-promql") null standalone.system.checks;
+
     # Envoy reads the balancer's configuration as the machine gives it,
     # with stand-ins for the mesh's certificate and bundle and the secrets.
     envoyValidation =
@@ -1548,6 +1780,7 @@ top: {lib, ...}: {
       checks.nix-grpc-store-evaluation = assert lib.all lib.id (expectations ++ refusals);
         pkgs.runCommand "nix-grpc-store-evaluation" {} ''
           test -e ${envoyValidation}
+          test -e ${alertVerification}
           touch $out
         '';
     };

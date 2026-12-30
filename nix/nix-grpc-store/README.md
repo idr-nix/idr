@@ -577,24 +577,35 @@ existing configurations. The `worker` label on `nix_grpc_build_info` is
 the persistent mesh instance name, or the host name outside the mesh,
 unless you set `workerName`.
 
+With [deployment-managed rules](../mimir/README.md#rules-and-alerts),
+these alerts name the service and machine.
+
+- `IdrNixGrpcBuilderUnavailable` fires when `nix_grpc_unavailable` reports
+  low disk space (`low_disk`) or an unresponsive Nix daemon (`local_daemon`)
+  for five minutes. A planned drain (`stopping`) does not trigger it.
+- `IdrNixGrpcPublishFailed` fires when a builder reports a new failure
+  to publish outputs to niks3 in the last 15 minutes. Failures already
+  present on the first scrape do not count. When niks3 exhausts its
+  retries, the client sees a failure even though the local build succeeded.
+- `IdrNixGrpcBuildUnplaceable` fires after the active scheduler spends
+  a minute with builds that no builder can take. It lists the requested
+  system and features. A busy builder still counts as a match.
+
+Leave `features` available for the scheduler so a build that needs no
+extra features cannot pick up a label of your own. Leave `exported_kind`,
+`exported_reason`, `exported_system` and `exported_features` for Alloy.
+
 A node that loses the lead can report old `nix_grpc_sched` values until
 its clients and builders leave. nix-grpc-store's
 [farm dashboard](https://github.com/Mic92/nix-grpc-store/blob/v1.0.0/deploy/helm/nix-grpc-farm/files/farm.json)
 takes the `max` of `queued` over the nodes. It reads `workers` and
 `clients` only from the node whose `nix_grpc_sched{kind="leader"}` is 1.
 
-The metrics name no farm. When Prometheus scrapes a farm's nodes, give them
-a label of the farm's own, such as `farm`, and aggregate by it. Alert when
-one of these conditions is true for several minutes:
+The metrics name no farm. To detect a farm without an active scheduler,
+give its nodes a common label such as `farm`. For the farm `ci`, alert when
+the following expression holds for several minutes.
 
-- `nix_grpc_unavailable{reason!="stopping"} > 0`: a builder takes no builds,
-  because of low disk space (`low_disk`) or because a nix-daemon does not
-  answer (`local_daemon`). A builder reports `stopping` while it drains, as
-  in every rolling restart.
-- `max by (farm) (nix_grpc_sched{kind="leader"}) == 0 or absent(nix_grpc_sched{kind="leader", farm="ci"})`:
-  no scheduler of a farm is active, or no nix-grpc-daemon of the farm `ci`
-  reports.
-- `increase(nix_grpc_events_total{kind="publish_failed"}[15m]) > 0`: the
-  cache did not take outputs.
-- `nix_grpc_sched_system{kind="unplaceable"} > 0`: there are builds that no
-  builder can take.
+```promql
+max by (farm) (nix_grpc_sched{kind="leader", farm="ci"}) == 0
+or absent(nix_grpc_sched{kind="leader", farm="ci"})
+```
