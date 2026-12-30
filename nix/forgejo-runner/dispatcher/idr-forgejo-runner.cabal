@@ -1,0 +1,65 @@
+cabal-version:      3.0
+name:               idr-forgejo-runner
+version:            0.1.0.0
+build-type:         Custom
+license:            MIT
+synopsis:           Dispatch Forgejo Actions attempts to foreground executors
+extra-source-files: src/Admission.agda
+
+custom-setup
+  setup-depends:
+    , base
+    , idr-agda-setup
+
+executable idr-forgejo-runner
+  default-language:   GHC2021
+  default-extensions:
+    DeriveAnyClass
+    LambdaCase
+    OverloadedRecordDot
+    OverloadedStrings
+
+  ghc-options:        -Wall -Werror=incomplete-patterns -threaded
+  hs-source-dirs:     src
+  main-is:            Main.hs
+  autogen-modules:
+    MAlonzo.Code.Admission
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Builtin.Nat
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.RTE
+
+  other-modules:
+    Api
+    MAlonzo.Code.Admission
+    MAlonzo.Code.Agda.Builtin.Bool
+    MAlonzo.Code.Agda.Builtin.Equality
+    MAlonzo.Code.Agda.Builtin.Nat
+    MAlonzo.Code.Agda.Primitive
+    MAlonzo.RTE
+    Webhook
+    Worker
+
+  build-depends:
+    , aeson
+    , async
+    , base
+    , bytestring
+    , containers
+    , crypton
+    , directory
+    , filepath
+    , http-client
+    , http-client-tls
+    , http-types
+    , idr-common
+    , network
+    , process
+    , ram
+    , stm
+    , text
+    , time
+    , unix
+    , wai
+    , warp

@@ -65,6 +65,7 @@ the two domains with TLS, normalize paths, merge slashes and reject or
 redirect escaped slashes. Allow the forge's mesh ID to reach port 443 there
 for discovery and code exchange. Without a gateway or peer grant the
 service is private. Health and metrics stay off the public routes.
+To run Actions workflows, deploy [Forgejo Runner](../forgejo-runner/README.md).
 
 Add a confidential client to the portal and store its password digest
 there. Use the same subject, login and mail attributes across deployments.

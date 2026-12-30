@@ -254,6 +254,12 @@ for `checkout`. Give trusted jobs the runner's `SONAR_HOST_URL` and pass
 `SONAR_HOST_URL` to a private scanner endpoint that strips identity
 headers and passes the token through.
 
+With Forgejo, declare both values in the repository's
+[Actions secrets and variables](../forgejo/README.md#actions-secrets-and-variables).
+To share one URL across all local [Forgejo Runner](../forgejo-runner/README.md)
+jobs, set `idr.forgejo-runner.settings.runner.envs.SONAR_HOST_URL`
+instead of the repository variable.
+
 Commit `sonar-project.properties` at the repository root.
 
 ```properties

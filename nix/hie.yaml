@@ -76,6 +76,8 @@ cradle:
       component: "exe:idr-valkey"
     - path: "forgejo/programs"
       component: "exe:idr-forgejo"
+    - path: "forgejo-runner/dispatcher"
+      component: "exe:idr-forgejo-runner"
     - path: "weaviate/provision"
       component: "exe:idr-weaviate-provision"
     - path: "nats/provision"

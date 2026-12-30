@@ -36,6 +36,7 @@ packages:
   valkey/proxy
   rustfs/programs
   forgejo/programs
+  forgejo-runner/dispatcher
   weaviate/provision
   nats/provision
   sonarqube/provision

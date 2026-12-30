@@ -5,6 +5,17 @@ top: {lib, ...}: {
     ...
   }: let
     service = {imports = [top.self.modules.service.forgejo];};
+    runner = {
+      imports = [top.self.modules.service.forgejo-runner];
+      idr.mesh.id = "555555555555";
+      idr.forgejo-runner = {
+        url = "https://git.example.test/forge/";
+        workerUrl = "https://build.example.test/";
+        token.exec = "printf runner-api";
+        scope.repository = "acme/site";
+        settings.runner.labels.linux.backend = "host";
+      };
+    };
     evaluate = services:
       (top.inputs.nixpkgs.lib.nixosSystem {
         inherit system;
@@ -26,6 +37,7 @@ top: {lib, ...}: {
         ];
       }).config;
     machine = evaluate {
+      builds = runner;
       second = {
         imports = [service];
         idr.mesh.id = "bbbbbbbbbbbb";
@@ -89,6 +101,7 @@ top: {lib, ...}: {
       };
     };
     units = machine.systemd.services;
+    job = units."builds-job@".serviceConfig;
     proxied = machine.system.services.second.idr.forgejo.settings;
     ingress =
       (evaluate {
@@ -100,6 +113,14 @@ top: {lib, ...}: {
     hosts = lib.concatMap (table: table.virtual_hosts) ingress.idr.envoy.resources.routes;
     host = lib.findFirst (v: v.name == "forgejo-aaaaaaaaaaaa") null hosts;
     invalid = evaluate {
+      builds = {
+        imports = [runner];
+        idr.forgejo-runner = {
+          scope.global = true;
+          settings.server.connections = {};
+          settings.cache.secret = "plaintext";
+        };
+      };
       forge = {
         imports = [service];
         idr.mesh.id = "aaaaaaaaaaaa";
@@ -130,6 +151,13 @@ top: {lib, ...}: {
     ["case-insensitive names" "Enable Actions in Forgejo"];
     assert lib.any (a: !a.assertion && lib.hasInfix "Forgejo users" a.message) invalid.assertions;
     assert lib.any (a: !a.assertion && lib.hasInfix "Forgejo egress" a.message) invalid.assertions;
+    assert lib.all (message: lib.any (a: !a.assertion && lib.hasInfix message a.message) invalid.assertions)
+    ["Forgejo Runner scope" "settings.server.connections" "Runner cache secret"];
+    assert lib.all (a: a.assertion) machine.system.services.builds.assertions;
+    assert job.DynamicUser && units.builds.serviceConfig.DynamicUser;
+    assert job.NetworkNamespacePath == units.builds.serviceConfig.NetworkNamespacePath;
+    assert !(job ? LoadCredential);
+    assert lib.any (lib.hasPrefix "token:") units.builds.serviceConfig.LoadCredential;
     assert host.domains == ["git.example.test:8443"];
     assert lib.elem "x-login" host.request_headers_to_remove;
     assert (lib.last host.routes).match.prefix == "/forge/";

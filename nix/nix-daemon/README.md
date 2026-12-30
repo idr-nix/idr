@@ -37,10 +37,13 @@ in {
         };
       };
     };
-    # Add these settings to an existing runner and user.
-    system.services.ci-runner.systemd.service = {
-      serviceConfig.SupplementaryGroups = [builds.group];
-      environment.NIX_REMOTE = builds.store;
+    # Add these settings to an existing local Forgejo runner and user.
+    system.services.ci-runner = {options, ...}: {
+      idr.forgejo-runner = {
+        packages = options.idr.forgejo-runner.packages.default ++ [config.nix.package];
+        settings.runner.envs.NIX_REMOTE = builds.store;
+      };
+      systemd.services."job@".serviceConfig.SupplementaryGroups = [builds.group];
     };
     users.users.alice.extraGroups = [builds.group];
   };
@@ -57,7 +60,9 @@ does not inherit the machine's builders, build hooks or signing keys.
 Set its own in `settings`. Use files that its user can read.
 
 Add clients to `group`. They select the service's `store` with `NIX_REMOTE`
-or `--store`.
+or `--store`. For the [Forgejo runner](../forgejo-runner/README.md), the
+local job gets socket access. With a remote executor the Nix CLI travels
+with the runner. Configure the store and its access where the worker runs.
 
 Any client can use fixed-output builds to reach the service's mesh peers
 and egress. These builds can request proxy variables when you set
