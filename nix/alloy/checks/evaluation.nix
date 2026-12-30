@@ -305,6 +305,8 @@ top: {lib, ...}: {
           };
           # One instance of the template, which a source of its own claims.
           admin-session.units = ["sshd@admin.service"];
+          # The rule reads its own alert's series, which carry this label.
+          host.alerts.idr-filesystem.rules.IdrFilesystemStatsUnavailable.labels.severity = "page";
         };
       };
     };
@@ -473,6 +475,33 @@ top: {lib, ...}: {
             capacityAlert "IdrFilesystemSpaceLow" "/data on m1 has 14% of its space available."
             ++ capacityAlert "IdrFilesystemInodesLow" "/data on m1 has 4% of its inodes available.";
         }
+        (let
+          mount = disk // {device = "/dev/sda1";};
+          errors = labels: series "node_filesystem_device_error" (mount // labels);
+        in {
+          interval = "1m";
+          # Failures from 5m to 58m, with no samples from 40m to 43m, when the
+          # last success is out of range. Then a mount and a machine that were
+          # never readable, a machine that fails too briefly, one that stops
+          # reporting, and series of the same name from elsewhere.
+          input_series = [
+            (errors {} "0x4 1x34 stale _x3 1x14 0x1")
+            (errors {exported_mountpoint = "/private";} "1x60")
+            (errors {machine = "m2";} "1x60")
+            (errors {machine = "m3";} "0x4 1x8 0x46")
+            (errors {machine = "m4";} "0x4 1x5 stale _x49")
+            (errors {source = "shop";} "0x4 1x55")
+            (errors {endpoint = "files";} "0x4 1x55")
+          ];
+          alert_rule_test = map (minute: {
+            alertname = "IdrFilesystemStatsUnavailable";
+            eval_time = "${toString minute}m";
+            exp_alerts = lib.optional (lib.elem minute [15 39 54 58]) {
+              exp_labels = mount // {severity = "page";};
+              exp_annotations.summary = "Alloy can no longer read the filesystem statistics of /data on m1.";
+            };
+          }) [14 15 39 40 53 54 58 59];
+        })
       ];
       idr.telemetry.sources.host.alerts.idr-memory.tests = [
         {
@@ -2076,7 +2105,7 @@ top: {lib, ...}: {
       == ["anonymous"]
       && lib.attrNames tenant == ["alloy" "host" "idr-mesh" "shop"]
       && map (rule: rule.alert) tenant.host.idr-collectors.rules == ["IdrHostCollectorFailed"]
-      && map (rule: rule.alert) tenant.host.idr-filesystem.rules == ["IdrFilesystemInodesLow" "IdrFilesystemSpaceLow"]
+      && map (rule: rule.alert) tenant.host.idr-filesystem.rules == ["IdrFilesystemInodesLow" "IdrFilesystemSpaceLow" "IdrFilesystemStatsUnavailable"]
       && map (rule: rule.alert) tenant.host.idr-io.rules == ["IdrHostIoPressure"]
       && map (rule: rule.alert) tenant.host.idr-memory.rules == ["IdrHostMemoryPressure" "IdrHostOomKill"]
       && map (rule: rule.alert) tenant.host.idr-zfs.rules == ["IdrZfsPoolUnhealthy"]

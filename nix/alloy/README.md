@@ -575,6 +575,11 @@ each mesh Mimir sink that receives `host` metrics gets these alerts.
 - `IdrFilesystemInodesLow` fires when less than 5% of its inodes remain
   free for 15 minutes. Both alerts name the machine and mount point and
   skip read-only mounts, tmpfs and ramfs.
+- `IdrFilesystemStatsUnavailable` names the machine and mount point after
+  10 minutes of errors reading filesystem statistics. It skips mounts that
+  Alloy could never read. To follow long outages, Mimir looks back 30
+  minutes for either a successful read or a pending or firing alert for
+  the same mount.
 - `IdrHostMemoryPressure` and `IdrHostIoPressure` use Linux pressure
   stall information (PSI). They measure the share of time all active
   tasks stall at once, averaged over five minutes. The memory alert fires
@@ -587,9 +592,9 @@ each mesh Mimir sink that receives `host` metrics gets these alerts.
 - On machines with ZFS enabled, `IdrZfsPoolUnhealthy` names the machine,
   imported pool and reported state, such as `degraded`.
 
-Leave `exported_collector`, `exported_fstype`, `exported_mountpoint`,
-`exported_state` and `exported_zpool` available for Alloy when choosing
-machine or host labels.
+Leave `exported_collector`, `exported_device`, `exported_fstype`,
+`exported_mountpoint`, `exported_state` and `exported_zpool` available
+for Alloy when choosing machine or host labels.
 To [adjust the rules](../telemetry/README.md#alerts) on all receiving sinks,
 apply the same changes to every contributing collector in the monitoring role.
 

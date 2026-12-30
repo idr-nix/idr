@@ -32,6 +32,21 @@ in {
   idr-filesystem = {
     IdrFilesystemSpaceLow = capacity "avail_bytes" "size_bytes" "0.15" "space";
     IdrFilesystemInodesLow = capacity "files_free" "files" "0.05" "inodes";
+    IdrFilesystemStatsUnavailable = {
+      # Alloy may never have had access to a mount, so only one that it read
+      # before counts. The alert's own series remembers that once the last
+      # success leaves the range. Naming the labels to match keeps labels that
+      # an operator adds to the alert out of the comparison.
+      expr = ''
+        node_filesystem_device_error{${host}} == 1
+        and on (machine, device, exported_device, fstype, exported_fstype, mountpoint, exported_mountpoint) (
+          min_over_time(node_filesystem_device_error{${host}}[30m]) == 0
+          or count_over_time(ALERTS{alertname="IdrFilesystemStatsUnavailable"}[30m])
+        )
+      '';
+      for = "600s";
+      annotations.summary = "Alloy can no longer read the filesystem statistics of {{ or $labels.exported_mountpoint $labels.mountpoint }} on {{ $labels.machine }}.";
+    };
   };
   idr-io.IdrHostIoPressure = pressure "io" "0.20" "900s" "I/O";
   idr-memory = {
