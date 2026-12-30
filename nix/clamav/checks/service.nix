@@ -57,11 +57,11 @@ top: {lib, ...}: {
           "withdrawn.ndb" = local "basalt";
         };
       };
-      mirror = {
-        id = "ac0000000013";
-        port = 8080;
-        directory = "/srv/mirror";
+      testFeed = {
+        ExtraDatabase = "test";
+        ExcludeDatabase = ["main" "daily" "bytecode"];
       };
+      mirror = nodes.beta.system.services.mirror.idr;
       replica = nodes.alpha.system.services.scanner.idr;
       offMesh = nodes.beta.system.services.local-scanner.idr.clamav;
       endpoint = nodes.alpha.system.services.mail.idr.clamav-client.mail;
@@ -100,11 +100,10 @@ top: {lib, ...}: {
       name = "clamav";
 
       defaults.system.services.scanner = {
-        imports = [scanner];
+        imports = [scanner mirror.clamav-mirror.clients.scanner.module];
         idr.mesh = {
           id = "ac0000000011";
           rolling.enable = true;
-          peers.${mirror.id}.psk = meshFixture.secret "psk";
         };
         idr.dataDirs.default.path = "/srv/scanner";
         idr.clamav = {
@@ -114,11 +113,7 @@ top: {lib, ...}: {
           };
           feed = {
             seed = release "1";
-            settings = {
-              PrivateMirror = "http://${mirror.id}.mesh:${toString mirror.port}";
-              ExtraDatabase = "test";
-              ExcludeDatabase = ["main" "daily" "bytecode"];
-            };
+            settings = testFeed;
           };
         };
       };
@@ -138,7 +133,10 @@ top: {lib, ...}: {
       };
 
       nodes.beta = {
-        imports = [top.self.modules.nixos.private-groups];
+        imports = [
+          top.self.modules.nixos.private-groups
+          (lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})
+        ];
         idr.privateGroups = [
           {
             name = socketGroup;
@@ -150,20 +148,33 @@ top: {lib, ...}: {
           idr.dataDirs.default.path = "/srv/local-scanner";
           idr.clamav.settings.LocalSocketGroup = socketGroup;
         };
-        systemd.tmpfiles.rules = ["d ${mirror.directory} 0755 root root -"];
-        system.services.mirror = {
-          idr.mesh = {
-            inherit (mirror) id;
-            peers.ac0000000011 = {
-              psk = meshFixture.secret "psk";
-              inbound.http = {
-                proto = "tcp";
-                inherit (mirror) port;
-              };
-            };
-          };
-          process.argv = [(lib.getExe linux.busybox) "httpd" "-f" "-p" "[::]:${toString mirror.port}" "-h" mirror.directory];
+        systemd.tmpfiles.rules = [
+          "d /srv/upstream 0755 root root -"
+          "C /srv/upstream/test.cvd 0644 root root - ${release "1"}/test.cvd"
+        ];
+        system.services.upstream = {
+          idr.network.join = "mirror";
+          process.argv = [(lib.getExe linux.busybox) "httpd" "-f" "-p" "127.0.0.1:8081" "-h" "/srv/upstream"];
           systemd.service.serviceConfig.DynamicUser = true;
+        };
+        system.services.mirror = {
+          imports = [top.self.modules.service.clamav-mirror];
+          idr.mesh.id = "ac0000000013";
+          idr.dataDirs.default.path = "/srv/cache";
+          idr.clamav-mirror = {
+            port = 8080;
+            seed = release "1";
+            clients.scanner = {
+              meshId = "ac0000000011";
+              psk.exec = "printf %s ${lib.escapeShellArg meshFixture.psk}";
+            };
+            settings =
+              testFeed
+              // {
+                PrivateMirror = "http://127.0.0.1:8081";
+                MaxAttempts = 1;
+              };
+          };
         };
       };
 
@@ -233,11 +244,51 @@ top: {lib, ...}: {
             retry(lambda _: scan(alpha, socket_path) == "cobalt sobig", timeout=timedelta(seconds=90))
             assert alpha.succeed(process) == before
 
-        with subtest("FreshClam updates the signatures in the running clamd"):
-            alpha.succeed("systemctl is-active scanner-freshclam.timer")
+        mirror_url = "${replica.clamav.feed.settings.PrivateMirror}"
+        fetch = "curl --noproxy '*' -sS --connect-timeout 2 --max-time 5 "
+        published = inside(fetch + f"-f {mirror_url}/test.cvd", "scanner")
+        cld = inside(fetch + f"-f {mirror_url}/test.cld", "scanner")
+        mirror_db = "${mirror.stateDirectories.default}/db"
+        mirror_metrics = "${mirror.telemetry.metrics.mirror.file}"
+        refresh = "systemctl start mirror-freshclam.service"
+
+        with subtest("the private mirror serves whole databases and header ranges to scanners"):
             beta.wait_for_unit("mirror.service")
             wait_registered(beta, "mirror")
-            beta.succeed("cp ${release "6"}/test.cvd ${mirror.directory}")
+            beta.wait_for_unit("upstream.service")
+            beta.succeed("systemctl is-active mirror-freshclam.timer")
+            scores = beta.succeed("systemd-analyze security --no-pager --threshold=15 mirror.service mirror-databases.service mirror-freshclam.service")
+            print([line for line in scores.splitlines() if "exposure level" in line])
+            seeded = published + " | cmp - ${release "1"}/test.cvd"
+            alpha.wait_until_succeeds(seeded, timeout=30)
+            status = fetch + "-o /dev/null -w '%{http_code} %{size_download}' "
+            assert alpha.succeed(inside(status + f"-r 0-511 {mirror_url}/test.cvd", "scanner")).strip() == "206 512"
+            alpha.fail(inside(fetch + f"-f {mirror_url}/test.cvd -o /dev/null", "app"))
+
+        with subtest("FreshClam refuses a truncated update and the mirror keeps serving the seed"):
+            beta.succeed("head -c -1 ${release "5"}/test.cvd > /srv/upstream/test.cvd")
+            beta.fail(refresh)
+            beta.succeed(f"grep -Fx 'idr_clamav_mirror_update_failed 1' {mirror_metrics}")
+            alpha.succeed(seeded)
+            for name in ["freshclam.dat", "freshclam-success", "databases.json"]:
+                assert alpha.succeed(inside(status + f"{mirror_url}/{name}", "scanner")).split()[0] == "404"
+
+        with subtest("FreshClam updates the signatures in the running clamd"):
+            alpha.succeed("systemctl is-active scanner-freshclam.timer")
+            beta.succeed("cp ${release "6"}/test.cvd /srv/upstream/test.cvd", refresh)
+            beta.succeed(f"grep -Fx 'idr_clamav_mirror_update_failed 0' {mirror_metrics}",
+                         f"""grep -Fx 'idr_clamav_mirror_database_version{{database="test"}} 6' {mirror_metrics}""")
+            updated = published + " | cmp - ${release "6"}/test.cvd"
+            alpha.succeed(updated)
+
+            # As after an interrupted seed installation, the older CLD is still
+            # published beside the newer CVD. Both formats use the same header.
+            beta.succeed(f"cp ${release "5"}/test.cvd {mirror_db}/test.cld")
+            alpha.succeed(cld + " | cmp - ${release "5"}/test.cvd")
+            beta.succeed("systemctl restart mirror-databases.service")
+            assert alpha.succeed(inside(status + f"{mirror_url}/test.cld", "scanner")).split()[0] == "404"
+            # Only the mirror's persisted copy can supply version 6 after reboot.
+            beta.succeed("rm /srv/upstream/test.cvd")
             for machine, found in [(alpha, "cobalt klez sobig"), (beta, "amber basalt klez sobig")]:
                 running = machine.succeed(process)
                 machine.succeed(update)
@@ -264,6 +315,7 @@ top: {lib, ...}: {
         with subtest("a rebooted replica scans and serves the client again"):
             beta.shutdown()
             beta.start()
+            alpha.wait_until_succeeds(updated, timeout=120)
             # The older seed leaves the update in place.
             retry(lambda _: scan(beta, socket_path) == "amber basalt klez sobig", timeout=timedelta(seconds=120))
             retry(
@@ -271,6 +323,13 @@ top: {lib, ...}: {
                 == {"amber basalt klez sobig", "cobalt klez sobig"},
                 timeout=timedelta(seconds=120),
             )
+
+        with subtest("recovery keeps a newer CLD"):
+            beta.succeed(f"mv {mirror_db}/test.cvd {mirror_db}/test.cld",
+                         f"cp ${release "5"}/test.cvd {mirror_db}/test.cvd",
+                         "systemctl restart mirror-databases.service")
+            alpha.succeed(cld + " | cmp - ${release "6"}/test.cvd")
+            assert alpha.succeed(inside(status + f"{mirror_url}/test.cvd", "scanner")).split()[0] == "404"
       '';
     });
   };

@@ -74,10 +74,11 @@ or newer databases. For local signatures, set
 Use a distinct filename per database. Removing an entry removes that
 file on deployment. These files and the seed enter the Nix store.
 
-To check for updates between deployments, serve whole databases from a
-[private mirror](https://docs.clamav.net/appendix/CvdPrivateMirror.html).
-The scanner reaches it through an existing [Envoy egress](../envoy/README.md#gateways)
-with uplink DNS and a route to TCP port 443.
+To check for updates between deployments, import a client of a
+[ClamAV signature mirror](../clamav-mirror/README.md#connect-the-scanners)
+on the mesh. To reach an external [private mirror](https://docs.clamav.net/appendix/CvdPrivateMirror.html)
+instead, use an existing [Envoy egress](../envoy/README.md#gateways) with
+uplink DNS and a route to TCP port 443.
 
 ```nix
 # In the antivirus role, alongside feed.seed

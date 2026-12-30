@@ -76,7 +76,7 @@ in {
     top.self.modules.service.preset
     top.self.modules.service.telemetry
     (lib.modules.importApply ../mesh/service-module.nix top)
-    (lib.modules.importApply ./feed.nix top)
+    (lib.modules.importApply ./feed.nix {inherit top;})
     (lib.modules.importApply ./clients.nix top)
     (lib.modules.importApply ./telemetry.nix top)
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})

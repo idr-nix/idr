@@ -18,6 +18,16 @@ def installed-version [files: list] {
   | math max
 }
 
+# The installer or FreshClam can stop after publishing one format but before
+# removing the other. FreshClam prefers CLD on a mirror and CVD locally.
+def stale-database [directory: path, name: string] {
+  let db = $name | path parse
+  if $db.extension not-in [cld cvd] { return false }
+  let extension = if $db.extension == "cld" { "cvd" } else { "cld" }
+  let other = $"($directory)/($db.stem).($extension)"
+  ($other | path exists) and (cvd-version $other) > (cvd-version $"($directory)/($name)")
+}
+
 def is-signature-of [stem: string, name: string] {
   ($name | str starts-with $"($stem)-") and ($name | str ends-with ".sign")
 }
@@ -118,7 +128,7 @@ def main [plan_file: path] {
     | where {|name|
       ($name in $withdrawn) or ($refreshed | any {|stem|
         ($name == $"($stem).cld") or (is-signature-of $stem $name)
-      })
+      }) or ($plan.publish and (stale-database $plan.directory $name))
     }
 
   if ($staged | is-not-empty) {

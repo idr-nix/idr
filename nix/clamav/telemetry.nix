@@ -179,34 +179,38 @@ in {
   _class = "service";
   key = toString ./telemetry.nix;
   config = lib.mkIf telemetry.collecting {
-    # Runs once clamd is notified, and may fail without failing the update.
-    systemd.services.freshclam = lib.mkIf updates {serviceConfig.ExecStopPost = lib.mkAfter ["-${record}"];};
     idr.mesh.units = lib.optional mesh.enable "metrics";
     idr.network.units = lib.optional (!mesh.enable) "metrics";
-    systemd.services.metrics = {
-      description = "Collect ClamAV metrics for ${unit}";
-      wantedBy = lib.optional (!mesh.enable) "${unit}.service";
-      after = ["${unit}.service"];
-      partOf = ["${unit}.service"];
-      environment =
-        {CLAMD_SOCKET = cfg.socket;}
-        // lib.optionalAttrs updates {FEED_STATE = "/var/lib/${cfg.instance}";};
-      serviceConfig =
-        {
-          # The same dynamic user as clamd, whose socket may admit only its owner.
-          DynamicUser = true;
-          User = cfg.instance;
-          RuntimeDirectory = runtime;
-          RestrictAddressFamilies = ["AF_UNIX"];
-          ExecStart = read;
-          Restart = "on-failure";
-          RestartSec = 5;
-        }
-        // lib.optionalAttrs updates {
-          StateDirectory = "${cfg.instance}::ro";
-          StateDirectoryMode = "0700";
+    systemd.services = lib.mkMerge [
+      # An offline scanner has no freshclam unit. Collect after clamd is notified.
+      (lib.mkIf updates {freshclam.serviceConfig.ExecStopPost = lib.mkAfter ["-${record}"];})
+      {
+        metrics = {
+          description = "Collect ClamAV metrics for ${unit}";
+          wantedBy = lib.optional (!mesh.enable) "${unit}.service";
+          after = ["${unit}.service"];
+          partOf = ["${unit}.service"];
+          environment =
+            {CLAMD_SOCKET = cfg.socket;}
+            // lib.optionalAttrs updates {FEED_STATE = "/var/lib/${cfg.instance}";};
+          serviceConfig =
+            {
+              # The same dynamic user as clamd, whose socket may admit only its owner.
+              DynamicUser = true;
+              User = cfg.instance;
+              RuntimeDirectory = runtime;
+              RestrictAddressFamilies = ["AF_UNIX"];
+              ExecStart = read;
+              Restart = "on-failure";
+              RestartSec = 5;
+            }
+            // lib.optionalAttrs updates {
+              StateDirectory = "${cfg.instance}::ro";
+              StateDirectoryMode = "0700";
+            };
         };
-    };
+      }
+    ];
     idr.telemetry = {
       metrics.clamav = {
         format = "prometheus";

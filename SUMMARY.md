@@ -89,6 +89,7 @@
 - [MTA-STS policies](./nix/mta-sts/README.md)
 - [Rspamd](./nix/rspamd/README.md)
 - [ClamAV](./nix/clamav/README.md)
+- [ClamAV signature mirror](./nix/clamav-mirror/README.md)
 - [listmonk](./nix/listmonk/README.md)
 - [ntfy notifications](./nix/ntfy/README.md)
 - [Ceph](./nix/ceph/README.md)
