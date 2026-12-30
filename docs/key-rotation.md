@@ -57,6 +57,9 @@ to one of these modules, it arranges the overlap.
   during rolling restarts. [Coturn](../nix/coturn/README.md) and
   [GlitchTip](../nix/glitchtip/README.md) add the lifetime of issued
   credentials to the rollout window.
+- [imgproxy](../nix/imgproxy/README.md#rotate-signing-pairs) uses one
+  hex-encoded `generate.random` secret of 64 bytes for a signing key
+  and salt. It retains the previous pair for the URL lifetime plus 48 hours.
 
 [MongoDB](../nix/mongodb/README.md), [RabbitMQ](../nix/rabbitmq/README.md)
 and [RustFS](../nix/rustfs/README.md) clients can opt into `rotation` with

@@ -91,6 +91,7 @@
 - [ntfy notifications](./nix/ntfy/README.md)
 - [Ceph](./nix/ceph/README.md)
 - [RustFS](./nix/rustfs/README.md)
+- [imgproxy](./nix/imgproxy/README.md)
 - [nix-grpc-store](./nix/nix-grpc-store/README.md)
 - [Forgejo](./nix/forgejo/README.md)
 - [SonarQube Community Build](./nix/sonarqube/README.md)
