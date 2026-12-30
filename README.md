@@ -132,6 +132,7 @@ and run `nix run "git+https://github.com/idr-nix/idr" -- idr-mk-project .`
 - [Nginx](./nix/nginx/README.md)
 - [Network namespaces](./nix/network/README.md)
 - [PowerDNS Authoritative Server](./nix/pdns/README.md)
+- [ACME DNS challenges](./nix/acme-dns/README.md)
 - [PowerDNS Recursor](./nix/pdns-recursor/README.md)
 - [dnsdist](./nix/dnsdist/README.md)
 - [Time synchronization](./nix/time/README.md)

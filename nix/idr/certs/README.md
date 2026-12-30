@@ -32,6 +32,8 @@ in {
 [Lego](https://go-acme.github.io/lego/) options. `envRename` maps the
 provider's variable names to variables in the calling environment.
 Supply `CLOUDFLARE_PROJECT_TOKEN` to the updater in this example.
+To grant updates for a single challenge name, delegate its CNAME to
+[acme-dns](../../acme-dns/README.md#register-a-name-and-issue-a-certificate).
 For HTTP-01, set `legoFlags = ["--http" "--http.webroot" "/srv/acme"];`.
 Give the updater write access to the webroot and let the HTTP server
 traverse it.
