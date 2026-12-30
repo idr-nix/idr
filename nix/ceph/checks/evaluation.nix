@@ -84,7 +84,10 @@
       };
     };
   perInstance = {idr.ceph-client.app.rbd.maps."rbd/tenant/disk".perInstanceSize = "1G";};
-  gateway = settings: let
+  gateway = {
+    settings ? {},
+    overrides ? {},
+  }: let
     storage = common.cluster {
       idr.ceph = {
         inherit settings;
@@ -99,7 +102,12 @@
   in
     machine {
       rgw = {
-        imports = [top.self.modules.service.mesh top.self.modules.service.ceph-rgw (machine {ceph = common.service storage common.daemons.alpha;}).system.services.ceph.idr.ceph.clients.rgw.module];
+        imports = [
+          top.self.modules.service.mesh
+          top.self.modules.service.ceph-rgw
+          (machine {ceph = common.service storage common.daemons.alpha;}).system.services.ceph.idr.ceph.clients.rgw.module
+          overrides
+        ];
         idr.mesh.id = "b2b2b2b2b2b2";
         idr.ceph-rgw.client = "rgw";
       };
@@ -253,9 +261,13 @@ in
     default = gateway {};
     directory = unit: default.systemd.services.${unit}.serviceConfig.RuntimeDirectory;
   in
-    default.system.services.rgw.idr.ceph-rgw.port == 80 && directory "rgw" != directory "rgw-ceph-rgw";
+    default.system.services.rgw.idr.ceph-rgw.port
+    == 80
+    && default.system.services.rgw.idr.mesh.peers.${common.meshId}.dependency
+    && directory "rgw" != directory "rgw-ceph-rgw";
+  assert !(gateway {overrides.idr.mesh.peers.${common.meshId}.dependency = false;}).system.services.rgw.idr.mesh.peers.${common.meshId}.dependency;
   assert lib.all (settings: let
-    served = (gateway settings).system.services.rgw;
+    served = (gateway {inherit settings;}).system.services.rgw;
   in
     served.idr.ceph-rgw.port == 443 && !(lib.hasInfix "endpoint=[::]:80" served.configData."ceph-rgw.conf".text)) [
     {

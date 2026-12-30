@@ -97,10 +97,13 @@ in {
       then 7480
       else lib.toInt (lib.head ports);
 
-    # The monitors' machines make the declared buckets through the gateway.
-    idr.mesh.peers.${client.meshId}.inbound.rgw = {
-      proto = "tcp";
-      inherit (cfg) port;
+    idr.mesh.peers.${client.meshId} = {
+      dependency = lib.mkDefault true;
+      # The monitors' machines make the declared buckets through the gateway.
+      inbound.rgw = {
+        proto = "tcp";
+        inherit (cfg) port;
+      };
     };
 
     # The gateway starts once the cluster serves it.

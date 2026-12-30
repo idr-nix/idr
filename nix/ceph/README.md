@@ -971,6 +971,8 @@ For a second zone in another cluster, see
 In the gateway role, import the gateway and client modules into a separate
 mesh service. Set `idr.ceph-rgw.client` to the name used in `idr.ceph.clients`.
 The gateway opens its port to the cluster service for declared buckets.
+By default, the gateway treats the Ceph cluster as a
+[deployment dependency](../mesh/README.md#health-checks-and-rolling-restarts).
 The unit can be active while it waits for monitors or OSDs. The mesh
 sends traffic once the gateway listens on its configured port.
 In the gateway's `idr.mesh.peers`, list the TCP port in `inbound` for
