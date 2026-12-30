@@ -5,6 +5,21 @@ top: {lib, ...}: {
     ...
   }: let
     service = {imports = [top.self.modules.service.forgejo];};
+    cache =
+      (evaluate {
+        cache = {
+          imports = [top.self.modules.service.forgejo-runner-cache];
+          idr.mesh.id = "666666666666";
+          idr.forgejo-runner-cache = {
+            port = 8181;
+            secret.exec = "printf cache-secret";
+            clients.builds = {
+              meshId = runner.idr.mesh.id;
+              psk.exec = "printf psk";
+            };
+          };
+        };
+      }).system.services.cache;
     runner = {
       imports = [top.self.modules.service.forgejo-runner];
       idr.mesh.id = "555555555555";
@@ -37,7 +52,17 @@ top: {lib, ...}: {
         ];
       }).config;
     machine = evaluate {
-      builds = runner;
+      builds = {config, ...}: let
+        client = config.idr.forgejo-runner-cache-client.builds;
+      in {
+        imports = [runner cache.idr.forgejo-runner-cache.clients.builds.module];
+        idr.forgejo-runner.settings.cache = {
+          enabled = true;
+          host = "127.0.0.1";
+          external_server = client.url;
+          inherit (client) secret;
+        };
+      };
       second = {
         imports = [service];
         idr.mesh.id = "bbbbbbbbbbbb";
@@ -101,6 +126,7 @@ top: {lib, ...}: {
       };
     };
     units = machine.systemd.services;
+    cacheSettings = machine.system.services.builds.idr.forgejo-runner.settings.cache;
     job = units."builds-job@".serviceConfig;
     proxied = machine.system.services.second.idr.forgejo.settings;
     ingress =
@@ -154,6 +180,11 @@ top: {lib, ...}: {
     assert lib.all (message: lib.any (a: !a.assertion && lib.hasInfix message a.message) invalid.assertions)
     ["Forgejo Runner scope" "settings.server.connections" "Runner cache secret"];
     assert lib.all (a: a.assertion) machine.system.services.builds.assertions;
+    assert lib.all (a: a.assertion) cache.assertions;
+    assert cache.idr.mesh.peers.${runner.idr.mesh.id}.inbound.cache.port == 8181;
+    assert cacheSettings.external_server == "http://666666666666.mesh:8181/";
+    assert cacheSettings.secret.path != cache.idr.forgejo-runner-cache.secret.path;
+    assert lib.elem cacheSettings.secret.restartTarget machine.system.services.builds.idr.secrets-restarts;
     assert job.DynamicUser && units.builds.serviceConfig.DynamicUser;
     assert job.NetworkNamespacePath == units.builds.serviceConfig.NetworkNamespacePath;
     assert !(job ? LoadCredential);

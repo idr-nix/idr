@@ -18,8 +18,24 @@ top: {lib, ...}: {
           MINIO_SECRET_ACCESS_KEY = config.idr.secrets.storage;
           SERVE_DIRECT = false;
         };
+        cache = label: port: {
+          imports = [top.self.modules.service.forgejo-runner-cache];
+          idr.network.join = "ci";
+          idr.forgejo-runner-cache = {
+            inherit port;
+            secret.exec = "head -c36 /proc/sys/kernel/random/uuid";
+            clients.${label} = {};
+          };
+        };
+        grant = label: config.system.services."${label}-cache".idr.forgejo-runner-cache.clients.${label}.module;
         runner = label: {
-          imports = [top.self.modules.service.forgejo-runner];
+          config,
+          options,
+          ...
+        }: let
+          client = config.idr.forgejo-runner-cache-client.${label};
+        in {
+          imports = [top.self.modules.service.forgejo-runner (grant label)];
           idr.network.join = "ci";
           systemd.service.unitConfig.ConditionPathExists = "/run/runner-token";
           idr.forgejo-runner = {
@@ -31,7 +47,14 @@ top: {lib, ...}: {
               restartTarget = "runner-token-restart.target";
               reloadTarget = "runner-token-reload.target";
             };
+            packages = options.idr.forgejo-runner.packages.default ++ [pkgs.jq];
             settings.runner.labels = ["${label}:host" "shared:host"];
+            settings.cache = {
+              enabled = true;
+              host = "127.0.0.1";
+              external_server = client.url;
+              inherit (client) secret;
+            };
             pollInterval = 1;
           };
         };
@@ -126,10 +149,12 @@ top: {lib, ...}: {
             idr.nix-daemon.root = "/srv/builds";
             idr.nix-daemon.settings.substituters = [];
           };
-          direct = {options, ...}: {
+          small-cache = cache "small" 9701;
+          large-cache = cache "large" 9702;
+          direct = {
             imports = [(runner "small")];
             idr.forgejo-runner = {
-              packages = options.idr.forgejo-runner.packages.default ++ [config.nix.package pkgs.jq pkgs.zip];
+              packages = [config.nix.package pkgs.zip];
               settings.runner.envs.NIX_REMOTE = builds.store;
             };
             systemd.services."job@".serviceConfig.SupplementaryGroups = [builds.group];
@@ -153,6 +178,7 @@ top: {lib, ...}: {
       };
       testScript = {nodes, ...}: let
         s3 = nodes.machine.system.services.forge.idr.forgejo.settings."actions.artifacts";
+        caches = lib.genAttrs ["small" "large"] (label: nodes.machine.system.services."${label}-cache".idr.forgejo-runner-cache);
       in ''
         import json, shlex, textwrap
         import xml.etree.ElementTree as ET
@@ -277,7 +303,7 @@ top: {lib, ...}: {
             retry(lambda _: events() == 1, timeout_seconds=30)
             active = "systemctl list-units --no-legend --plain 'batch-job@*.service'"
             worker = machine.succeed(active).split()[0]
-            scores = machine.succeed(f"systemd-analyze security --no-pager --threshold=15 batch.service {worker}")
+            scores = machine.succeed(f"systemd-analyze security --no-pager --threshold=15 batch.service {worker} small-cache.service large-cache.service")
             print([line for line in scores.splitlines() if "exposure level" in line])
             [registration] = api("runners")
             assert registration["ephemeral"]
@@ -360,6 +386,30 @@ top: {lib, ...}: {
             finish(later, "success")
             retry(lambda _: not api("runners"), timeout_seconds=15)
             retry(lambda _: not machine.succeed(active).strip(), timeout_seconds=15)
+
+        with subtest("Replacement workers restore their own pool's cache after both servers restart"):
+            machine.fail("cmp -s ${caches.small.secret.path} ${caches.large.secret.path}")
+            saved = {}
+            for label, port in ${builtins.toJSON (lib.mapAttrs (_: cache: cache.port) caches)}.items():
+                assert not machine.succeed(f"ss -Hltn 'sport = :{port}'")
+                saved[label] = push(label, r"""
+                    cache="''${ACTIONS_CACHE_URL}_apis/artifactcache"
+                    test "$(curl -fsS -o /dev/null -w '%{http_code}' "$cache/cache?keys=build&version=v1")" = 204
+                    id=$(curl -fsS --json '{"key":"build","version":"v1"}' "$cache/caches" | jq -er .cacheId)
+                    size=''${#GITHUB_RUN_ID}
+                    curl -fsS -X PATCH -H "Content-Range: bytes 0-$((size-1))/*" --data-binary "$GITHUB_RUN_ID" "$cache/caches/$id"
+                    curl -fsS --json "{\"size\":$size}" "$cache/caches/$id"
+                """)
+                finish(saved[label], "success")
+            retry(lambda _: not api("runners"), timeout_seconds=15)
+            retry(lambda _: not machine.succeed("systemctl list-units --no-legend --plain '*-job@*.service'").strip(), timeout_seconds=15)
+            machine.succeed("systemctl restart small-cache large-cache")
+            for label, run in saved.items():
+                finish(push(label, f"""
+                    archive=$(curl -fsS "''${{ACTIONS_CACHE_URL}}_apis/artifactcache/cache?keys=build&version=v1" | jq -er .archiveLocation)
+                    test "$(curl -fsS "$archive")" = "{run}"
+                """), "success")
+            machine.fail("journalctl -b -o cat | grep -F -f ${caches.small.secret.path} -f ${caches.large.secret.path} >/dev/null")
 
         with subtest("Rotate Actions credentials and withdraw repository overrides"):
             api("variables/MANUAL", "POST", {"value": "untouched"})

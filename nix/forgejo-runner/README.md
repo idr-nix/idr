@@ -82,7 +82,9 @@ jobs:
 Use [Forgejo Runner settings](https://forgejo.org/docs/v17.0/admin/actions/configuration/)
 in `settings`. Set `packages` to replace the tools on the runner's
 `PATH` and `package` to use a compatible runner build. The dispatcher
-supplies the server connection. The runner cache is off by default.
+supplies the server connection. Caching is off by default. To reuse
+dependencies across jobs, connect the pool to a
+[Forgejo Runner cache](../forgejo-runner-cache/README.md).
 The job can read every [secret](../secrets/README.md#secrets-in-module-options)
 in its settings. Use Actions secrets for credentials specific to a
 repository. Only the dispatcher receives the API token.

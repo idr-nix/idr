@@ -98,6 +98,7 @@
 - [nix-grpc-store](./nix/nix-grpc-store/README.md)
 - [Forgejo](./nix/forgejo/README.md)
 - [Forgejo Runner](./nix/forgejo-runner/README.md)
+- [Forgejo Runner cache](./nix/forgejo-runner-cache/README.md)
 - [Renovate](./nix/renovate/README.md)
 - [SonarQube Community Build](./nix/sonarqube/README.md)
 - [MongoDB](./nix/mongodb/README.md)
