@@ -105,6 +105,10 @@ RBAC configuration after migrating. Replace the old endpoint list with
 `idr.postgresql.etcd.meshId` and the mesh peer declaration above. Move any
 required authentication and TLS settings to `patroni.settings.etcd3`.
 
+PostgreSQL marks the etcd peer as a [mesh dependency](../mesh/README.md#health-checks-and-rolling-restarts)
+by default. When the store is unavailable, the switch queues the database
+start or restart without waiting for Patroni to become ready.
+
 Changing the endpoint does not transfer Patroni's state. Stop all database
 members before moving the state under
 `/idr/postgresql/<mesh IPv6 prefix>/<PostgreSQL mesh ID>/` and keep them

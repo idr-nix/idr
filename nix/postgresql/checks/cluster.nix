@@ -126,7 +126,7 @@ top: {lib, ...}: {
         };
       };
 
-      testScript = ''
+      testScript = assert nodes.alpha.system.services.orders.idr.mesh.peers.${storeId}.dependency; ''
         ${meshFixture.script}
         ${postgresqlFixture.script}
 

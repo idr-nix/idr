@@ -73,10 +73,10 @@ in {
       def patroni(machine, path="/cluster"):
           return json.loads(machine.succeed(inside(f"curl --silent --fail --max-time 3 'http://[::1]:${toString (import ../api-port.nix)}{path}'", "orders")))
 
-      # Patroni's API is not up yet while a started member waits for etcd.
+      # /patroni can report primary before bootstrap has acquired the leader lock.
       def leads(machine):
           try:
-              return patroni(machine, "/patroni")["role"] == "primary"
+              return patroni(machine, "/primary")["role"] == "primary"
           except Exception:
               return False
 

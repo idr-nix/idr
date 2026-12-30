@@ -258,7 +258,7 @@ in {
             message = "PostgreSQL and Patroni of service ${unit} cannot both listen on port ${toString apiPort}.";
           }
           {
-            assertion = cfg.etcd.meshId != id && config.idr.mesh.peers ? ${cfg.etcd.meshId};
+            assertion = cfg.etcd.meshId != id;
             message = "PostgreSQL service ${unit} needs a separate etcd service as a mesh peer.";
           }
           {
@@ -452,6 +452,7 @@ in {
     idr.network.units = lib.optional (!mesh) "apply";
     idr.mesh = lib.mkIf mesh {
       instanceName = lib.mkDefault {generate = true;};
+      peers.${cfg.etcd.meshId}.dependency = lib.mkDefault true;
       # Replication, rewinds and Patroni's API among the members, with the
       # PSK that the role gives them.
       peers.${id} = {
