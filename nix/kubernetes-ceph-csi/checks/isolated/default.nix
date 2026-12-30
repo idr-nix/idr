@@ -109,6 +109,10 @@ in {
       metricsFile = "/run/${ids}/metrics.prom";
     };
   };
+  # The test machine also runs the storage cluster. A worker alone has no
+  # mount.ceph in the system profile to help its driver.
+  systemd.services."${name}-csi-cephfs-driver".serviceConfig.InaccessiblePaths = ["/run/current-system/sw/bin"];
+
   system.services.${name} = {
     options.idr.kubernetes-node = lib.genAttrs ["isolation" "runtimeFile" "namespacesUnit" "transport"] (_:
       lib.mkOption {

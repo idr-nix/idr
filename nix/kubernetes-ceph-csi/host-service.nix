@@ -197,11 +197,14 @@ in {
               ReadWritePaths = lib.optionals rbd ["/sys/bus/rbd" "/sys/devices/rbd"];
               # The driver's fixed paths.
               BindPaths = ["${run}/csi:/csi"];
-              BindReadOnlyPaths = [
-                "${hostNode}/ceph:/etc/ceph"
-                "${hostNode}/config:/etc/ceph-csi-config"
-                "${hostNode}/kms:/etc/ceph-csi-encryption-kms-config"
-              ];
+              # libmount searches fixed helper paths, independently of PATH.
+              BindReadOnlyPaths =
+                [
+                  "${hostNode}/ceph:/etc/ceph"
+                  "${hostNode}/config:/etc/ceph-csi-config"
+                  "${hostNode}/kms:/etc/ceph-csi-encryption-kms-config"
+                ]
+                ++ lib.optional (!rbd) "${package.ceph}/bin/mount.ceph:/sbin/mount.ceph";
               TemporaryFileSystem = ["/tmp/csi/keys:mode=0700"];
               PrivateTmp = true;
             };
