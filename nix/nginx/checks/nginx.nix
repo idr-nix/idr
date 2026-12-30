@@ -37,6 +37,10 @@ top: {lib, ...}: {
           ordinary = {config, ...}: {
             imports = [nginx];
             idr.secrets.tls = certificate "first";
+            idr.nginx.exporter = {
+              enable = true;
+              port = 9114;
+            };
             idr.nginx.settings.http.server.files = {
               listen = {
                 plain = "127.0.0.1:80";
@@ -55,6 +59,7 @@ top: {lib, ...}: {
           joined = {
             imports = [config.system.services.app.idr.nginx.gateways.local.module];
             idr.network.join = "app";
+            idr.nginx.exporter.enable = true;
             idr.nginx.settings.http.server.shared.listen = "127.0.0.1:80";
           };
           web = {
@@ -76,6 +81,7 @@ top: {lib, ...}: {
               listen = "[::]:80";
               location."/".return = 404;
             };
+            idr.nginx.exporter.enable = true;
           };
         };
         specialisation = {
@@ -151,6 +157,13 @@ top: {lib, ...}: {
           def workers(pid):
               return alpha.succeed(f"cat /proc/{pid}/task/{pid}/children").split()
 
+          metrics = inside(curl + "http://127.0.0.1:9113/metrics", "web")
+
+          def requests():
+              sample = alpha.succeed(metrics).splitlines()
+              assert "nginx_up 1" in sample
+              return int(next(line.split()[1] for line in sample if line.startswith("nginx_http_requests_total ")))
+
           def subject():
               return alpha.succeed(
                   "openssl s_client -connect 127.0.0.1:8443 -servername vault.example.test </dev/null 2>/dev/null"
@@ -170,6 +183,23 @@ top: {lib, ...}: {
               web_pid = master("web")
               ordinary_pid = master("ordinary")
               assert len({web_pid, ordinary_pid, master("joined")}) == 3
+
+          with subtest("each exporter uses its own private status socket"):
+              alpha.wait_until_succeeds(curl + "http://127.0.0.1:9114/metrics | grep -Fx 'nginx_up 1'")
+              alpha.wait_until_succeeds(metrics + " | grep -Fx 'nginx_up 1'")
+              alpha.wait_until_succeeds(inside(curl + "http://127.0.0.1:9113/metrics") + " | grep -Fx 'nginx_up 1'")
+              scores = alpha.succeed("systemd-analyze security --no-pager --threshold=15 ordinary-exporter.service web-exporter.service joined-exporter.service")
+              print([line for line in scores.splitlines() if "exposure level" in line])
+              exporter_pid = master("web-exporter")
+              listener = alpha.succeed(inside("ss -Hnlt 'sport = :9113'", "web"))
+              assert [line.split()[3] for line in listener.splitlines()] == ["127.0.0.1:9113"], listener
+              alpha.succeed("runuser -u nobody -- " + local)
+              alpha.fail("runuser -u nobody -- " + curl + "--unix-socket /run/idr-nginx-web/status/nginx.sock http://localhost/stub_status")
+              alpha.fail(get("/stub_status"), get("/metrics"), inside(curl + "http://${web}.mesh:9113/metrics"))
+              before_requests = requests()
+              expect("/offer", "first")
+              # Nginx counts the exporter scrape itself as one request.
+              assert requests() >= before_requests + 2
 
           with subtest("only the declared direction and port of each peer are reachable"):
               lookup = inside("getent ahostsv6 ${orders}.mesh", "web")
@@ -198,12 +228,14 @@ top: {lib, ...}: {
               assert master("web") == web_pid and workers(web_pid) == before
 
           with subtest("a deployment overrides one application route and removes another"):
+              before_requests = requests()
               alpha.succeed(switch("routes"), timeout=120)
               expect("/offer", "second")
               assert alpha.succeed(inside(f"curl --noproxy '*' -s -o /dev/null -w '%{{http_code}}' {front}/gone")).strip() == "404"
               expect("/orders/", new)
               expect("/beta/", "beta")
               assert master("web") == web_pid and workers(web_pid) != before
+              assert master("web-exporter") == exporter_pid and requests() >= before_requests + 2
 
           with subtest("a certificate-only deployment reloads the existing master"):
               assert subject() == "subject=CN=first"

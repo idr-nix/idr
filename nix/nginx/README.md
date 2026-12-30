@@ -166,6 +166,32 @@ mesh ID under `http.upstream.<name>.server`. Nginx uses a shared `zone` and the
 the backend addresses. The explicit `inbound` in the example lets the
 application connect back to Nginx. Leave it out for one-way access.
 
+### Monitoring HTTP traffic
+
+Enable the [Prometheus exporter](https://github.com/nginx/nginx-prometheus-exporter)
+on each Nginx service to monitor. Choose different ports for exporters
+sharing a network namespace.
+
+```nix
+# In the web role
+system.services.web.idr.nginx.exporter = {
+  enable = true;
+  port = 9113;
+};
+```
+
+The exporter reads [stub_status](https://nginx.org/en/docs/http/ngx_http_stub_status_module.html)
+over a private Unix socket and serves `/metrics` on `127.0.0.1` in the
+service's namespace. Leave `http.server.idr-status` to the module. A
+custom Nginx build needs the stub status and auth request modules.
+Enabling or disabling the exporter changes the Nginx unit and restarts
+it. Changing only the metrics port restarts the exporter.
+
+The [collector](../telemetry/README.md) reads the `nginx` endpoint.
+`nginx_http_requests_total` counts requests across the instance, including
+the exporter's own status requests. Alerts cover failed status reads,
+connections accepted but left unhandled, and slow or costly scrapes.
+
 ### Files, modules and deployments
 
 Use a [runtime secret](../secrets/README.md#secrets-in-module-options) for a

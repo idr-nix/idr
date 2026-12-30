@@ -51,7 +51,11 @@ top: {
 in {
   _class = "service";
   key = toString ./service-module.nix;
-  imports = [top.self.modules.service.preset];
+  imports = [
+    top.self.modules.service.preset
+    top.self.modules.service.telemetry
+    (lib.modules.importApply ./exporter.nix {inherit pkgs runtime;})
+  ];
 
   options.idr.nginx = {
     package = lib.mkPackageOption pkgs "nginx" {};

@@ -192,6 +192,15 @@ top: {lib, ...}: {
     system = machine prefix {
       inherit merged;
       empty = web {};
+      monitored = {
+        imports = [nginx];
+        idr.nginx.exporter.enable = true;
+      };
+      exposed = {
+        imports = [nginx];
+        idr.nginx.exporter.enable = true;
+        idr.nginx.settings.http.server.idr-status.listen.extra = 9000;
+      };
       addressed = web {http.server.site.listen = "[2001:db8::1]:8081";};
       socket = web {http.server.site.listen = "unix:/run/idr-nginx-socket/http.sock";};
       root = {
@@ -301,6 +310,10 @@ top: {lib, ...}: {
     assert lib.all invalid (lib.attrValues malformed);
     assert lib.any (a: lib.hasInfix "listen" a.message && lib.hasInfix "site" a.message) (failed services.implicit);
     assert !services.empty.idr.mesh.enable && services.empty.idr.network.resolver == null && !(lib.hasInfix "listen " (text services.empty));
+    assert !(system.systemd.services ? empty-exporter) && services.empty.idr.telemetry.metrics == {};
+    assert failed services.monitored == [] && lib.hasInfix "listen unix:/run/idr-nginx-monitored/status/nginx.sock;" (text services.monitored);
+    assert services.monitored.idr.telemetry.metrics.nginx.tcp.unit == "exporter" && services.monitored.idr.telemetry.metrics.nginx.tcp.port == 9113;
+    assert lib.any (a: lib.hasInfix "idr-status" a.message) (failed services.exposed);
     assert lib.all (svc: failed svc != [] && svc.idr.mesh.peers == {} && text svc == text services.empty) [services.wrong other];
     assert failed gateway == [] && failed app == [];
     assert app.idr.secrets-recipients
@@ -320,6 +333,7 @@ top: {lib, ...}: {
     assert gateway.idr.secrets-reloads == [secret.reloadTarget] && system.systemd.services.gateway.serviceConfig.SupplementaryGroups == [secret.group];
       pkgsLinux.linkFarm "nginx-evaluation" {
         empty = file services.empty;
+        monitored = file services.monitored;
         addressed = file services.addressed;
         socket = file services.socket;
         gateway = file gateway;
