@@ -159,7 +159,7 @@ top: {lib, ...}: {
         };
       };
 
-      nodes.beta = {
+      nodes.beta = {config, ...}: {
         idr.network.namespaces.local-notify = {};
         system.services.local-notify = {config, ...}: {
           imports = [top.self.modules.service.ntfy];
@@ -171,23 +171,63 @@ top: {lib, ...}: {
             format = "json";
             generate.password.length = 29;
           };
-          idr.ntfy.users.writer = {
-            access.backups = "read-write";
-            tokens.app = config.idr.secrets.writer;
+          idr.ntfy = {
+            settings.base-url = "https://notify.example.test";
+            webPush = {
+              email = "ops@example.test";
+              key.sopsFile = ./fixtures/webpush.enc.json;
+            };
+            users.writer = {
+              access.backups = "read-write";
+              access."true" = "write-only";
+              tokens.app = config.idr.secrets.writer;
+            };
+            users.reader = {
+              access."true" = "read-only";
+              tokens.inbox = value (token "r");
+            };
+            clients.alerts = {
+              user = "writer";
+              token = "app";
+            };
           };
         };
+        system.services.alerts = let
+          notify = config.system.services.local-notify;
+        in
+          {config, ...}: {
+            imports = [top.self.modules.service.alertmanager notify.idr.ntfy.clients.alerts.module];
+            idr.network.join = "local-notify";
+            idr.ntfy-client.alerts.onChange = "none";
+            idr.alertmanager.settings = {
+              route = {
+                receiver = "ntfy";
+                group_by = ["alertname"];
+                group_wait = "1s";
+                group_interval = "3s";
+              };
+              receivers = [
+                {
+                  name = "ntfy";
+                  # An unquoted topic would become a boolean in the webhook.
+                  webhook_configs = [(config.idr.ntfy-client.alerts.alertmanagerWebhook "true")];
+                }
+              ];
+            };
+          };
         specialisation.promote.configuration.system.services.local-notify.idr.secrets.writer.sopsFile =
           lib.mkForce ./fixtures/promoted.enc.json;
       };
 
       testScript = ''
         ${meshFixture.script}
+        import shlex
 
         metrics = "/run/ntfy-relay-notify/metrics.prom"
         history = "/json?poll=1"
         reader = "${token "r"}"
 
-        def call(key, body=None, *, denied=None, service="chats"):
+        def call(key, body=None, *, denied=None, service="chats", topic="backups"):
             address = "${publisher.host}:${toString publisher.port}" if service == "chats" else "[::1]:8080"
             command = "curl -gsS --connect-timeout 2 --max-time 5"
             if key:
@@ -198,8 +238,27 @@ top: {lib, ...}: {
                 command += " -o /dev/null -w '%{http_code}'"
             else:
                 command += " --fail"
-            command += f" http://{address}/backups" + ("" if body else history)
+            command += f" http://{address}/{topic}" + ("" if body else history)
             return inside(command, service) + (f" | grep -qx {denied}" if denied else "")
+
+        def notify(name, status, summaries):
+            times = {"endsAt": beta.succeed("date -u +%Y-%m-%dT%H:%M:%S.%NZ").strip()} if status == "resolved" else {}
+            alerts = [{"labels": {"alertname": name, "machine": host}, "annotations": {"summary": summary}, **times}
+                      for host, summary in summaries.items()]
+            beta.succeed(inside("curl -fsS http://127.0.0.1:9093/api/v2/alerts --json " + shlex.quote(json.dumps(alerts)), "alerts"))
+            title = f"{status.upper()} {name} ({len(summaries)})"
+            inbox = call(reader, service="local-notify", topic="true")
+            [notification] = json.loads(beta.wait_until_succeeds(
+                inbox + f""" | jq -aecs --arg title '{title}' '[.[] | select(.title == $title)] | select(length > 0)'""",
+                timeout=20,
+            ))
+            return notification["message"]
+
+        def grouped(name, status):
+            summaries = {"alpha": 'disk "a": full #1\n{{ .Status }}', "beta": "disk b: full"}
+            message = notify(name, status, summaries)
+            lines = [f"{status} {host}: {summary}" for host, summary in summaries.items()]
+            assert message in ("\n".join(lines), "\n".join(reversed(lines))), message
 
         def delivered(text, expected=3):
             alpha.wait_until_succeeds(
@@ -261,6 +320,12 @@ top: {lib, ...}: {
             accepted = {d["tx"] for d in deliveries if d["name"] == "matrix" and d["text"] == "second" and d["status"] == 200}
             assert len(retried) == 1 and retried == accepted, deliveries
 
+        def check_web_push():
+            settings = json.loads(beta.succeed(inside("curl -gfsS http://[::1]:8080/v1/config", "local-notify")))
+            assert settings["enable_web_push"] and settings["web_push_public_key"] == "${local.idr.ntfy.webPush.key.publicKey}"
+            assert "web_push_private_key" not in settings
+            beta.succeed("test -s /srv/local-notify/data/webpush.db")
+
         with subtest("the private SQLite server accepts the prepared token and keeps the old one through promotion"):
             beta.wait_for_unit("local-notify.service")
             beta.fail("test -e /run/idr-mesh-agent/registered/local-notify")
@@ -268,11 +333,33 @@ top: {lib, ...}: {
             next_token = "tk_" + beta.succeed("cat ${prepared.path}").strip()
             assert current != next_token
             beta.wait_until_succeeds(call(next_token, service="local-notify"), timeout=30)
+            check_web_push()
+
+        with subtest("Alertmanager groups firing and resolved alerts on a private ntfy topic"):
+            beta.wait_for_unit("alerts.service")
+            scores = beta.succeed("systemd-analyze security --no-pager --threshold=15 alerts.service local-notify.service")
+            print([line for line in scores.splitlines() if "exposure level" in line])
+            invocation = "systemctl show -P InvocationID alerts.service"
+            original = beta.succeed(invocation)
+            beta.succeed(call(None, service="local-notify", topic="true", denied=403),
+                         call(current, service="local-notify", topic="true", denied=403),
+                         call(current, "forbidden", service="local-notify", topic="other", denied=403),
+                         call(reader, "forbidden", service="local-notify", topic="true", denied=403))
+            grouped("DiskFull", "firing")
+            grouped("DiskFull", "resolved")
+
+        with subtest("Alertmanager leaves room for Web Push after JSON escaping"):
+            summary = "🔥&" * 500
+            message = notify("LongSummary", "firing", {"alpha": summary})
+            assert message == ("firing alpha: " + summary)[:450] + "…", message
+
+        with subtest("promotion keeps cached messages and both credentials"):
             beta.succeed(call(current, "stored", service="local-notify"))
             beta.succeed("/run/booted-system/specialisation/promote/bin/switch-to-configuration test", timeout=90)
             assert next_token == "tk_" + beta.succeed("cat ${local.idr.secrets.writer.path}").strip()
             beta.wait_until_succeeds(call(next_token, service="local-notify") + " | grep -F stored", timeout=45)
             beta.succeed(call(current, service="local-notify"))
+            check_web_push()
 
         with subtest("expiry drops the retired token without another deployment"):
             beta.wait_for_unit("idr-secrets-expire.service")
@@ -280,6 +367,8 @@ top: {lib, ...}: {
             beta.succeed(f"date -s @{deadline // 10**9 + 2}")
             beta.wait_until_succeeds(call(current, denied=401, service="local-notify"), timeout=45)
             beta.succeed(call(next_token, "active", service="local-notify"))
+            grouped("AfterPromotion", "firing")
+            assert beta.succeed(invocation) == original
       '';
     });
   };

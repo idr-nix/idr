@@ -125,6 +125,7 @@ in {
     top.self.modules.service.telemetry
     (lib.modules.importApply ./http.nix top)
     (lib.modules.importApply ./storage.nix top)
+    (lib.modules.importApply ./web-push.nix top)
     (lib.modules.importApply ./users.nix top)
     (lib.modules.importApply ./relay.nix top)
     (lib.modules.importApply ./telemetry.nix top)

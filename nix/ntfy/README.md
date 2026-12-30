@@ -110,6 +110,9 @@ monitor, to supply this header.
 
 ### Publish and subscribe
 
+ntfy reserves topic names such as `app` and `metrics`. Check
+`disallowed_topics` at `/v1/config` before choosing a name.
+
 Import the client from any machine running `notify`. This monitor reads
 the token file on each request. For a program that reads it only on
 reload, set `onChange = "reload";`. The default is to restart.
@@ -141,15 +144,44 @@ curl --fail --variable "token@$NTFY_TOKEN_FILE" \
   --data 'db-2 missed its latest backup.' "$NTFY_URL"
 ```
 
+For [Alertmanager](../alertmanager/README.md#send-warnings-to-ntfy), use
+the client's `alertmanagerWebhook` to publish grouped alerts and resolutions.
+
 On [Android or iOS](https://docs.ntfy.sh/subscribe/phone/), add a
 subscription to `backups` on the custom server `https://notify.example.com`.
 In a [browser](https://docs.ntfy.sh/subscribe/web/), open
 `https://notify.example.com/backups` and allow notifications. Sign in as
 `alice` using her password on this server. Public topics need no account.
-ntfy has no native OIDC sign-in. For [background web push](https://docs.ntfy.sh/config/#web-push),
-run `ntfy webpush keys` once. Set `web-push-public-key`, `web-push-private-key`
-(a secret) and `web-push-email-address` under `settings` on all candidates.
-Grant the egress access to the browsers' push services.
+ntfy has no native OIDC sign-in.
+
+### Background delivery
+
+For [Web Push](https://docs.ntfy.sh/config/#web-push), give all candidates
+the same key pair and HTTPS `base-url`. Add the push providers used by
+your browsers to the [egress grant below](#telegram-teams-and-matrix).
+
+```nix
+# In the notify role, alongside the server settings above
+system.services.notify = {
+  idr.ntfy.webPush = {
+    email = "ops@example.com";
+    key.sopsFile = ./webpush.enc.json;
+  };
+  idr.envoy.gateways.outbound.egress.hosts = ["fcm.googleapis.com:443"];
+};
+```
+
+Run the [generator](../secrets/README.md#run-a-generator-in-ci) once with
+`idr-rotate-keys --only 'nix/role/notify/webpush.enc.json#vapid'`, adjusting
+the path to the role. Commit the file before deploying. IDR uses
+`ntfy webpush keys` and keeps the pair through ordinary key rotations.
+Back up this file and the subscriptions in PostgreSQL or, for a local
+server, `webpush.db` in the service's data directory. Replacing the key
+requires browsers to subscribe again.
+
+For an existing pair, omit `webPush` and supply `web-push-public-key`,
+`web-push-private-key` (a secret) and `web-push-email-address` under
+`settings`. In the web app enable background notifications in **Settings**.
 
 For [instant iOS delivery](https://docs.ntfy.sh/config/#ios-instant-notifications),
 set `settings.upstream-base-url = "https://ntfy.sh";` and add

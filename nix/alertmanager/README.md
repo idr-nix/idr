@@ -141,6 +141,69 @@ replicas crash, changes since their last snapshots can be lost. Without
 [Service data directories](../systemd/README.md#data-directories-of-modular-services)
 explains.
 
+### Send warnings to ntfy
+
+Add a private `alerts` topic to the [ntfy role](../ntfy/README.md#two-candidates-one-active-server).
+Give Alertmanager its own publishing token. Alice can
+[subscribe](../ntfy/README.md#publish-and-subscribe) with her existing login.
+
+```nix
+# In the notify role
+system.services.notify.idr.ntfy = {
+  users.alice.access.alerts = "read-only";
+  users.alertmanager = {
+    access.alerts = "write-only";
+    tokens.publish = {
+      sopsFile = ./alerts.enc.json;
+      key = "token";
+      generate.password.length = 29;
+    };
+  };
+  clients.alerts = {
+    meshId = "a1e100000001";
+    psk = {sopsFile = ./alerts.enc.json; key = "psk"; generate.wireguard.psk = true;};
+    user = "alertmanager";
+    token = "publish";
+  };
+};
+```
+
+Add a route to the [alerting role](#three-replicas). Keep `alertname` in
+`group_by` for the notification title. Pages still go to the pager and
+alerts matching neither route go to the chat.
+
+```nix
+# In the alerting role
+system.services.alertmanager = {config, ...}: let
+  notify = top.self.nixosConfigurations.notify1.config.system.services.notify;
+  client = config.idr.ntfy-client.alerts;
+in {
+  imports = [notify.idr.ntfy.clients.alerts.module];
+  idr.ntfy-client.alerts.onChange = "none";
+  idr.alertmanager.settings = {
+    route.routes = lib.mkAfter [{
+      matchers = [''severity="warning"''];
+      receiver = "ntfy";
+    }];
+    receivers = [{
+      name = "ntfy";
+      webhook_configs = [(client.alertmanagerWebhook "alerts")];
+    }];
+  };
+};
+```
+
+`alertmanagerWebhook` takes a topic name and returns a native webhook
+configuration. Subscribers receive the group's status, alert name and
+count, with up to 960 characters of machine names and summaries. To omit
+resolution notifications, use
+`[((client.alertmanagerWebhook "alerts") // {send_resolved = false;})]`
+for `webhook_configs`.
+
+Alertmanager reads the token file on each request. Follow
+[ntfy's rotation procedure](../ntfy/README.md#operation) and deploy all
+replicas within 48 hours of promotion.
+
 ### Single instance
 
 For a single instance on the mesh, enable the role on one machine and omit
