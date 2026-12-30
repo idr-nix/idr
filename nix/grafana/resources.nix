@@ -204,6 +204,7 @@
   disabled = value: lib.elem value [false 0 "0" "f" "F" "false" "False" "FALSE"];
   spec = {
     manager = root.uid;
+    inherit (cfg.provisioning) primaryOrganization organizations;
     newLayouts = !disabled (cfg.settings.feature_toggles.dashboardNewLayouts or true);
     datasources = lib.attrValues datasourceInfo;
     folders = map (folder:
@@ -243,6 +244,17 @@ in {
 
   options = {
     provisioning = {
+      primaryOrganization = mkOption {
+        type = types.nullOr types.nonEmptyStr;
+        default = null;
+        description = "Name for organization 1, where IDR provisions dashboards. Null keeps its existing name.";
+      };
+      organizations = mkOption {
+        type = types.listOf types.nonEmptyStr;
+        default = [];
+        apply = lib.unique;
+        description = "Additional Grafana organizations to create by name. Removing a name leaves the organization and its data intact.";
+      };
       folder = {
         uid = mkOption {
           type = types.str;

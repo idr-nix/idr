@@ -85,6 +85,8 @@ instance FromJSON Dashboard where
 
 data Bundle = Bundle
   { manager :: Text,
+    primaryOrganization :: Maybe Text,
+    organizations :: Set Text,
     folders :: [Folder],
     dashboards :: [Dashboard],
     templates :: [Value],
@@ -102,6 +104,8 @@ instance FromJSON Bundle where
     unless (version == (1 :: Int)) (fail "a bundle of another version")
     Bundle
       <$> o .: "manager"
+      <*> o .:? "primaryOrganization"
+      <*> o .:? "organizations" .!= Set.empty
       <*> o .:? "folders" .!= []
       <*> o .:? "dashboards" .!= []
       <*> o .:? "templates" .!= []
@@ -693,6 +697,28 @@ holdsLease settings' = case leasePath settings' of
           && toRational now < toRational expiry
       _ -> False
 
+syncOrganizations :: Context -> IO ()
+syncOrganizations context = do
+  let desired = bundle context
+      client = api context
+      body name = Just (object ["name" .= name])
+      list page = do
+        response <- expect client "GET" ("/api/orgs?perpage=100&page=" <> showText page) Nothing
+        case response of
+          Array orgs -> do
+            names <- traverse (maybe (fail "Missing organization name") pure . textField "name") (Vector.toList orgs)
+            rest <- if Vector.length orgs < 100 then pure [] else list (page + 1)
+            pure (names ++ rest)
+          _ -> fail "Expected a list of Grafana organizations"
+  forM_ (primaryOrganization desired) $ \name -> do
+    current <- expect client "GET" "/api/orgs/1" Nothing
+    unless (textField "name" current == Just name) $
+      () <$ expect client "PUT" "/api/orgs/1" (body name)
+  unless (Set.null (organizations desired)) $ do
+    present <- Set.fromList <$> list (0 :: Int)
+    forM_ (organizations desired `Set.difference` present) $ \name ->
+      expect client "POST" "/api/orgs" (body name)
+
 pass :: Settings -> Api -> Bundle -> Bool -> IO Outcome
 pass settings' api' bundle' refresh = do
   standing' <- standing settings'
@@ -721,6 +747,7 @@ pass settings' api' bundle' refresh = do
                 refreshSecrets = refresh,
                 settings = settings'
               }
+      syncOrganizations context
       forM_ (folders bundle') $ \f -> do
         current <- sync context (folderResource f)
         when current (syncPermissions context f)

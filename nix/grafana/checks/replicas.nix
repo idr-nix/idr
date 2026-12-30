@@ -84,6 +84,10 @@ top: {lib, ...}: {
             admin.template = "public-test-grafana-password";
           };
           idr.grafana = {
+            provisioning = {
+              primaryOrganization = "Operations";
+              organizations = ["Support"];
+            };
             replicas = {
               enable = true;
               inherit psk;
@@ -149,6 +153,7 @@ top: {lib, ...}: {
         # days, a correlation and the settings of an app that Grafana always
         # enables gone, and a folder and a template added.
         specialisation.updated.configuration.system.services.grafana.idr.grafana = {
+          provisioning.organizations = lib.mkForce ["Engineering"];
           settings.log.level = "warn";
           folders.extra.title = "Extra";
           folders.ops.permissions = [
@@ -395,6 +400,10 @@ top: {lib, ...}: {
 
           with subtest("the replicas apply the declared resources through the API"):
               provisioned(gamma, cookie, base)
+              def organizations():
+                  return {org["name"]: org["id"] for org in json.loads(local(beta, "/api/orgs", "--cookie", cookie))}
+              orgs = organizations()
+              assert orgs["Operations"] == 1 and orgs["Support"] != 1, orgs
               for machine in members.values():
                   machine.wait_until_succeeds("grep -Fx 'idr_grafana_provision_current 1' /run/grafana-grafana/provision.prom", timeout=90)
               writer = "grep -q '^idr_grafana_provision_last_success_timestamp_seconds ' /run/grafana-grafana/provision.prom"
@@ -469,6 +478,8 @@ top: {lib, ...}: {
                   uid = f"rollout-{name}"
                   assert json.loads(local(machine, f"/api/folders/{uid}", "--cookie", cookie))["uid"] == uid
               provisioned(beta, cookie, updated)
+              revised = organizations()
+              assert revised["Support"] == orgs["Support"] and "Engineering" in revised, revised
               assert grants("ops") == {("Viewer", 0, 0, "Edit")}
               post("/api/dashboards/db", {"dashboard": {"uid": "handmade", "title": "Hand made", "panels": []}, "folderUid": "extra"})
 
@@ -477,6 +488,7 @@ top: {lib, ...}: {
               # beta receives last.
               beta.succeed("/run/booted-system/bin/switch-to-configuration test", timeout=300)
               provisioned(alpha, cookie, base)
+              assert organizations() == revised
               assert provision_metric(beta, "current") == "1"
               assert not grants("ops")
               inherited = json.loads(local(beta, "/api/folders/ops", "--user", "viewer:viewer-pass"))

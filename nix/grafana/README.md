@@ -399,6 +399,22 @@ evaluation. Read that tenant, or leave the dashboard out with
 `exclude = ["<source>/<name>"]`. Add dashboards of the role's own beside them
 with `lib.mkMerge`.
 
+### Organizations
+
+Set the name of organization 1, where IDR provisions the dashboards, and
+create other organizations for separate teams. Map sign-ins by organization
+name in the authentication settings.
+
+```nix
+system.services.grafana.idr.grafana.provisioning = {
+  primaryOrganization = "Operations";
+  organizations = ["Support" "Engineering"];
+};
+```
+
+Omit `primaryOrganization` to keep the current name. Removing a name from
+`organizations` leaves that organization, its members and data in place.
+
 ### Sign-in with Authelia
 
 The `auth` role registers Grafana as an

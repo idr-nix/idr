@@ -106,17 +106,23 @@ top: {
     };
     # The provisioner signs in with a token that it signs with a key of
     # each start of Grafana.
-    "auth.jwt" = {
-      enabled = true;
-      header_name = provisionerHeader;
-      jwk_set_file = "${runtime}/provision/jwks.json";
-      username_claim = "sub";
-      auto_sign_up = true;
-      role_attribute_path = "role";
-      role_attribute_strict = true;
-      allow_assign_grafana_admin = true;
-      expect_claims = builtins.toJSON {iss = "idr-grafana-provision";};
-    };
+    "auth.jwt" =
+      {
+        enabled = true;
+        header_name = provisionerHeader;
+        jwk_set_file = "${runtime}/provision/jwks.json";
+        username_claim = "sub";
+        auto_sign_up = true;
+        role_attribute_path = "role";
+        role_attribute_strict = true;
+        allow_assign_grafana_admin = true;
+        expect_claims = builtins.toJSON {iss = "idr-grafana-provision";};
+      }
+      // lib.optionalAttrs (cfg.provisioning.organizations != []) {
+        # Grafana makes the creator the first admin. JWT role sync must not remove the last admin.
+        org_attribute_path = "[sub]";
+        org_mapping = "idr-provisioner:*:Admin";
+      };
   };
   ownedSet = lib.concatLists (lib.mapAttrsToList (section: keys: map (key: "${section}.${key}") (lib.attrNames (lib.filterAttrs (key: _: (cfg.settings.${section}.${key} or null) != null) keys))) owned);
   setting = section: key: cfg.settings.${section}.${key} or null;
