@@ -204,6 +204,55 @@ Alertmanager reads the token file on each request. Follow
 [ntfy's rotation procedure](../ntfy/README.md#operation) and deploy all
 replicas within 48 hours of promotion.
 
+### Send email through KumoMTA
+
+Give the [alerting role](#three-replicas) one sender address on the
+[mail gateway](../kumomta/README.md#a-gateway-and-its-clients). All
+Alertmanager replicas share the same mesh ID.
+
+```nix
+# In system.services.mail.idr.kumomta, alongside clients.billing
+clients.alerts = {
+  meshId = "a1e100000001";
+  psk = {sopsFile = ./alerts-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  senders = ["alerts@example.com"];
+};
+```
+
+Add the following entry to `system.services.alertmanager.imports` in the
+[three-replica example](#three-replicas). The pager route still matches
+first. Other alerts with `team="ops"` send email when they fire and when
+they resolve. Unmatched alerts still go to the chat.
+
+```nix
+({config, lib, ...}: let
+  grant = (services "mail-1").mail.idr.kumomta.clients.alerts;
+  smtp = config.idr.kumomta-client.alerts;
+in {
+  imports = [grant.module];
+  idr.alertmanager.settings = {
+    route.routes = lib.mkAfter [{
+      matchers = [''team="ops"''];
+      receiver = "ops-mail";
+    }];
+    receivers = [{
+      name = "ops-mail";
+      email_configs = [{
+        smarthost = "${smtp.host}:${toString smtp.port}";
+        from = lib.head grant.senders;
+        to = "ops@example.com";
+        require_tls = false;
+        send_resolved = true;
+      }];
+    }];
+  };
+})
+```
+
+The [gateway's mesh listener](../kumomta/README.md#applications) offers
+no STARTTLS. The mesh encrypts this hop and identifies the sender, so
+Alertmanager needs no SMTP password. KumoMTA handles onward delivery.
+
 ### Single instance
 
 For a single instance on the mesh, enable the role on one machine and omit

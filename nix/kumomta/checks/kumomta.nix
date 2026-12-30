@@ -1,4 +1,4 @@
-# The guide's gateway with two applications: submission over the mesh, the
+# The guide's gateway with its applications: submission over the mesh, the
 # sender check, DKIM, direct and provider delivery, mail that an application
 # receives, a log hook, a local scrape, a reload, and the gateway's
 # files.
@@ -8,6 +8,7 @@ top: {lib, ...}: {
     gatewayId = "eeeeeeeeeeee";
     billingId = "aaaaaaaaaaaa";
     shopId = "bbbbbbbbbbbb";
+    alertsId = "a1e100000001";
     monitorId = "cccccccccccc";
     python = pkgsLinux.python3.withPackages (p: [p.aiosmtpd p.dkimpy p.dnspython]);
     sink = "${python}/bin/python3 ${./sink.py}";
@@ -179,6 +180,11 @@ top: {lib, ...}: {
                     inherit psk;
                     senders = ["shop.example" "*"];
                   };
+                  alerts = {
+                    meshId = alertsId;
+                    inherit psk;
+                    senders = ["alerts@example.com"];
+                  };
                 };
                 dkimKeys.${dkimDomain} = {
                   s1 = signingKey pairs.static // {sign = true;};
@@ -261,6 +267,34 @@ top: {lib, ...}: {
               idr.mesh.id = shopId;
               process.argv = [(lib.getExe' pkgsLinux.coreutils "sleep") "infinity"];
             };
+            alertmanager = {config, ...}: let
+              client = config.idr.kumomta-client.alerts;
+            in {
+              imports = [top.self.modules.service.alertmanager mail.alerts.module application];
+              idr.mesh.id = alertsId;
+              idr.alertmanager.settings = {
+                route = {
+                  receiver = "ops-mail";
+                  group_by = ["alertname"];
+                  group_wait = "1s";
+                  group_interval = "3s";
+                };
+                receivers = [
+                  {
+                    name = "ops-mail";
+                    email_configs = [
+                      {
+                        smarthost = "${client.host}:${toString client.port}";
+                        require_tls = false;
+                        from = lib.head mail.alerts.senders;
+                        to = "ops@example.com";
+                        send_resolved = true;
+                      }
+                    ];
+                  }
+                ];
+              };
+            };
           };
           specialisation.local.configuration.system.services.mail.idr.kumomta.capture.mode = lib.mkForce "local";
           specialisation.reload.configuration.system.services.inbox.idr.mailpit.retention = {
@@ -318,7 +352,7 @@ top: {lib, ...}: {
           for unit in ["mx", "provider", "dnsmasq", "authority"]:
               alpha.wait_for_unit(f"{unit}.service")
           beta.succeed("test ! -e /data/mail/data/spool")
-          services = ["mail", "billing", "shop"]
+          services = ["mail", "billing", "shop", "alertmanager"]
           for service in services:
               beta.succeed(f"systemctl start --no-block {service}.service")
           for service in services:
@@ -465,6 +499,19 @@ top: {lib, ...}: {
               beta.wait_until_succeeds("grep -l skip_hosts /var/lib/private/billing-events/*.json", timeout=60)
               beta.succeed("idr-kumomta mail queue-summary | grep held.example")
               alpha.fail("grep -l pending@held.example /var/lib/mx/*.json")
+
+          with subtest("Alertmanager sends firing and resolved mail through the gateway"):
+              alert = {"labels": {"alertname": "DiskFull", "team": "ops"}}
+              for status in ["FIRING", "RESOLVED"]:
+                  if status == "RESOLVED":
+                      alert["endsAt"] = beta.succeed("date -u +%Y-%m-%dT%H:%M:%S.%NZ").strip()
+                  beta.succeed(inside(f"curl -fsS http://127.0.0.1:9093/api/v2/alerts --json '{json.dumps([alert])}'", "alertmanager"))
+                  beta.wait_until_succeeds(
+                      inbox() + f""" | jq -e 'any(.messages[];
+                        .From.Address == "alerts@example.com" and .To[0].Address == "ops@example.com" and
+                        (.Subject | startswith("[{status}") and contains("DiskFull")))'""",
+                      timeout=30,
+                  )
         '';
     });
   };
