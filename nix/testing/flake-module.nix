@@ -46,6 +46,7 @@ in {
       ../ntfy/checks/service.nix
       ../pdns/checks/service.nix
       ../pdns-recursor/checks/service.nix
+      ../renovate/checks/service.nix
       ../rspamd/checks/service.nix
       ../sonarqube/checks/oidc.nix
       ../sonarqube/checks/service.nix
