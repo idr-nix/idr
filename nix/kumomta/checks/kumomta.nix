@@ -9,10 +9,17 @@ top: {lib, ...}: {
     billingId = "aaaaaaaaaaaa";
     shopId = "bbbbbbbbbbbb";
     monitorId = "cccccccccccc";
-    python = pkgsLinux.python3.withPackages (p: [p.aiosmtpd p.dkimpy]);
+    python = pkgsLinux.python3.withPackages (p: [p.aiosmtpd p.dkimpy p.dnspython]);
     sink = "${python}/bin/python3 ${./sink.py}";
+    # PowerDNS needs the public halves during evaluation, before any build.
+    pairs = import "${top.inputs.nixpkgs}/nixos/tests/tinc/snakeoil-keys.nix";
+    dkimDomain = "Example.COM";
+    signingKey = pair: {
+      privateKey.exec = "cat ${pkgsLinux.writeText "dkim.pem" pair.rsaPrivate}";
+      publicKey = lib.concatStrings (lib.filter (line: !lib.hasPrefix "-----" line) (lib.splitString "\n" pair.rsaPublic));
+    };
     # The provider's certificate, from an authority that the gateway's machine
-    # trusts, a self-signed one of billing's server, and the DKIM key.
+    # trusts, and a self-signed one of billing's server.
     keys = pkgsLinux.runCommand "kumomta-check-keys" {nativeBuildInputs = [pkgsLinux.openssl];} ''
       mkdir $out
       openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout ca.key -out $out/ca.pem -days 36500 -subj /CN=test-ca
@@ -20,19 +27,18 @@ top: {lib, ...}: {
       printf 'subjectAltName=DNS:smtp.provider.example\n' > ext
       openssl x509 -req -in provider.csr -CA $out/ca.pem -CAkey ca.key -CAcreateserial -out $out/provider.pem -days 36500 -extfile ext
       openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout $out/billing.key -out $out/billing.pem -days 36500 -subj /CN=billing
-      openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out $out/dkim.pem
-      openssl rsa -in $out/dkim.pem -pubout -outform DER | base64 -w0 > $out/dkim.pub
       chmod 0644 $out/*
     '';
-    # Verifies the DKIM signature of a stored message with the public key.
     verify = pkgsLinux.writeText "verify.py" ''
-      import dkim, json, sys
+      import dkim, dns.resolver, json, sys
       record = json.load(open(sys.argv[1]))
-      key = open(sys.argv[2]).read().strip()
-      def dns(name, timeout=5):
-          assert name == b"s1._domainkey.example.com.", name
-          return b"v=DKIM1; k=rsa; p=" + key.encode()
-      sys.exit(0 if dkim.verify(record["data"].encode(), dnsfunc=dns) else 1)
+      resolver = dns.resolver.Resolver(configure=False)
+      resolver.nameservers = ["127.0.0.1"]
+      def lookup(name, timeout=5):
+          assert name == f"{sys.argv[2]}._domainkey.example.com.".encode(), name
+          answer, = resolver.resolve(name.decode(), "TXT", lifetime=timeout)
+          return b"".join(answer.strings)
+      assert dkim.verify(record["data"].encode(), dnsfunc=lookup)
     '';
     # Stores the records that it gets, one file each.
     events = pkgsLinux.writeText "events.py" ''
@@ -80,6 +86,16 @@ top: {lib, ...}: {
         alpha = {
           networking.firewall.trustedInterfaces = ["eth1"];
           environment.systemPackages = [python];
+          idr.network.namespaces.authority = {};
+          system.services.authority = {
+            imports = [top.self.modules.service.pdns];
+            idr.network.join = "authority";
+            idr.dataDirs.default.path = "/data/authority";
+            idr.pdns.provision.zones."example.com." = {
+              nameservers = ["ns1.example.net."];
+              imports = lib.attrValues nodes.beta.system.services.mail.idr.dns.records;
+            };
+          };
           services.dnsmasq = {
             enable = true;
             resolveLocalQueries = false;
@@ -140,13 +156,7 @@ top: {lib, ...}: {
                   destinations = top.idr-lib.allNetworks;
                 };
               };
-              idr.secrets = {
-                dkim = {
-                  exec = "cat ${keys}/dkim.pem";
-                  secrets = {};
-                };
-                provider = secret "provider-password";
-              };
+              idr.secrets.provider = secret "provider-password";
               idr.kumomta = {
                 hostname = "mx.example.com";
                 capture = {
@@ -170,9 +180,9 @@ top: {lib, ...}: {
                     senders = ["shop.example" "*"];
                   };
                 };
-                dkim.domain."example.com" = {
-                  selector = "s1";
-                  filename = config.idr.secrets.dkim;
+                dkimKeys.${dkimDomain} = {
+                  s1 = signingKey pairs.static // {sign = true;};
+                  s2 = signingKey pairs.dynamic1;
                 };
                 queues.queue = {
                   default.retry_interval = "5s";
@@ -259,6 +269,10 @@ top: {lib, ...}: {
           };
           # A sender and a queue setting more, applied by a reload.
           specialisation.reload.configuration.system.services.mail.idr.kumomta = {
+            dkimKeys.${dkimDomain} = {
+              s1.sign = lib.mkForce false;
+              s2.sign = true;
+            };
             clients.billing.senders = ["extra.example"];
             queues.queue.default.max_age = "2 days";
           };
@@ -296,9 +310,12 @@ top: {lib, ...}: {
                   workload,
               ))
 
+          def verify_mail(recipient, selector):
+              return inside(f"python3 ${verify} $(grep -l {recipient}@customer.example /var/lib/mx/*.json) {selector}", "authority")
+
           start_all()
           alpha.wait_for_unit("idr-etcd-rbac-main.service")
-          for unit in ["mx", "provider", "dnsmasq"]:
+          for unit in ["mx", "provider", "dnsmasq", "authority"]:
               alpha.wait_for_unit(f"{unit}.service")
           beta.succeed("test ! -e /data/mail/data/spool")
           services = ["mail", "billing", "shop"]
@@ -320,7 +337,7 @@ top: {lib, ...}: {
               status, out = submit("billing", "invoices@example.com", "someone@customer.example")
               assert status == 0, out
               wait_stored(alpha, "/var/lib/mx", lambda r: r["to"] == ["someone@customer.example"], "billing's mail")
-              alpha.succeed("python3 ${verify} $(grep -l someone@customer.example /var/lib/mx/*.json) ${keys}/dkim.pub")
+              alpha.wait_until_succeeds(verify_mail("someone", "s1"), timeout=60)
 
           with subtest("the gateway refuses senders that a client may not use, signs none that only * allows, and refuses relaying"):
               status, out = submit("billing", "invoices@example.com", "x@customer.example", author="x@shop.example")
@@ -433,6 +450,10 @@ top: {lib, ...}: {
               beta.succeed("systemctl start mail-logs.service")
               beta.fail(f"test -e {logs}/old")
               beta.succeed(f"test -e {logs}/open")
+
+          with subtest("the reloaded gateway uses the new selector while old signatures still verify"):
+              wait_stored(alpha, "/var/lib/mx", lambda r: r["to"] == ["logs@customer.example"], "mail after rotation")
+              alpha.succeed(verify_mail("logs", "s2"), verify_mail("someone", "s1"))
 
           with subtest("local mode holds earlier mail for a still reachable smart host"):
               alpha.succeed("systemctl stop mx")

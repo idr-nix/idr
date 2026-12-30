@@ -61,9 +61,10 @@ in {
           psk = {sopsFile = ./billing-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
           senders = ["example.com"];
         };
-        dkim.domain."example.com" = {
-          selector = "s1";
-          filename = {sopsFile = ./dkim.enc.json; key = "example.com-s1";};
+        dkimKeys."example.com".s1 = {
+          generate = true;
+          privateKey.sopsFile = ./dkim.enc.json;
+          sign = true;
         };
       };
     };
@@ -83,11 +84,22 @@ which a client deployed with a new sender before the gateway retries. Mail
 with a null envelope sender passes when its From does. The client's name is
 its tenant in KumoMTA's queues and logs.
 
-The gateway signs the mail of its clients whose From domain has an entry under
-`dkim.domain`, with an RSA key in PEM format, or an Ed25519 key with
-`algo = "ed25519"`. Keep the PSK in a SOPS file of its own, as the client's
-machine reads it too; list machines of other projects in its
-`recipientMachines`.
+Keep the PSK in a SOPS file of its own, as the client's machine reads it
+too. List machines of other projects in its `recipientMachines`. Give only
+the gateways access to the private DKIM keys.
+
+For the first deployment, omit `sign` until the selector's
+[DNS record](#dns-records) is visible. Set `sign = true` on one selector
+and deploy before sending client mail from that domain. Use a lowercase
+domain in the client's `From` header. KumoMTA looks up the domain
+case-sensitively in the lowercase signing map.
+
+The example generates a 2048-bit RSA key. For Ed25519 set `algo = "ed25519"`.
+To supply an existing pair,
+omit `generate`, give `privateKey` the PEM secret and set `publicKey` to
+the base64 value of the DNS record's `p=` field. To manage signing and
+DNS independently, use KumoMTA's `dkim.domain` with `selector` and a
+`filename` secret.
 
 The gateway uses the `smtp` route for delivery on port 25 and the `mta-sts`
 route for policies on port 443. Its spool and logs live on
@@ -663,6 +675,32 @@ A received domain's MX records name the gateway machines.
 Publish an [MTA-STS policy](../mta-sts/README.md) to tell supporting
 senders which MX names to accept and when to require verified STARTTLS.
 
+Before deploying each generated `dkimKeys` selector, run the
+[generator](../secrets/README.md#run-a-generator-in-ci) in the owning
+checkout. This command prepares `s1` for the mail role above.
+
+```sh
+idr-rotate-keys --only 'nix/role/mail/dkim.enc.json#s1._domainkey.example.com'
+```
+
+Commit the encrypted JSON file. The SOPS field defaults to the record
+name without the trailing dot. Use `privateKey.key` to choose another.
+The [PowerDNS role](../pdns/README.md#record-ownership) can import the
+public TXT records from any gateway. This gateway offers records only
+for `example.com.`. For several zones select the entries belonging to
+each zone by name, such as `mail.idr.dns.records."s1._domainkey.example.com"`.
+
+```nix
+# In the DNS role
+system.services.dns.idr.pdns.provision.zones."example.com.".imports = let
+  mail = top.self.nixosConfigurations.mail-1.config.system.services.mail;
+in lib.attrValues mail.idr.dns.records;
+```
+
+Set `ttl` on a selector to change its initial TTL from 300 seconds.
+Before signing, verify the TXT answer on every authoritative server
+and allow cached negative answers to expire.
+
 ### Operation
 
 The role installs `idr-kumomta`, which runs KumoMTA's
@@ -678,9 +716,26 @@ kumod writes its logs as zstd-compressed JSON lines, a file per segment, in
 the `logs` directory of its data, as `/p1/mail/data/logs`; read them with
 `zstdcat`.
 
-To rotate a DKIM key, publish the new selector's record, deploy the new
-`selector` and `filename`, and remove the old record a few days after the
-queues have emptied. Renewed certificates and changed passwords apply with
+Rotate a DKIM key with a fresh selector.
+
+1. Add `s2` alongside `s1`, leaving `sign` on `s1`. Generate the new
+   pair and deploy. Wait for [DNS publication](#dns-records).
+2. Move `sign = true` to `s2` in one deployment. Check that mail from
+   every gateway verifies with `s2`. Switching between prepared keys
+   reloads kumod. Adding or removing secret groups can restart it.
+3. Keep both records until a few days after the queues have emptied.
+   Remove `s1` from `dkimKeys`. PowerDNS imports are additive, so retire
+   the old TXT set explicitly in that deployment if you own the whole set.
+
+   ```nix
+   # In the DNS role
+   system.services.dns.idr.pdns.provision.zones."example.com.".rrsets."s1._domainkey.example.com.".TXT.mode = "retire";
+   ```
+
+   Remove the retirement declaration once every authority has dropped
+   the record.
+
+Renewed certificates and changed passwords apply with
 the deployment, without a restart. A client's PSK rotates as
 [a peer's](../../docs/mesh-operations.md#rotate-a-psk) does. The gateway and
 its clients deploy in any order: until the gateway follows, a new client

@@ -87,8 +87,13 @@ top: {
   };
   # A client module declares the gateway as its peer with this.
   peerModule = id: config.idr.mesh.peers.${id}.module;
+  # Put all selectors first to keep group membership stable on a switch.
+  # Comparing a prepared secret with its signing reference would force its
+  # public key while building the plan that generates it.
+  dkimKeys = map (key: key.privateKey) (lib.concatMap lib.attrValues (lib.attrValues cfg.dkimKeys));
   secrets =
-    (top.idr-lib.secretSettings {
+    dkimKeys
+    ++ (top.idr-lib.secretSettings {
       inherit pkgs;
       name = "kumomta";
       settings = datasets;
@@ -283,6 +288,7 @@ in {
   imports = [
     top.self.modules.service.preset
     (lib.modules.importApply ../mesh/service-module.nix top)
+    (lib.modules.importApply ./dkim.nix top)
     top.self.modules.service.telemetry
     clientOptions
     (top.idr-lib.blockSecretRotation "KumoMTA on ${unit} needs a matching Twilio SID and secret. Issue them together with generate.public."
