@@ -333,7 +333,11 @@ in {
         description = "Rotate generated keys when due. Set null to keep the initial key, even on a forced sweep.";
       };
       generation = mkOption {
-        type = types.nullOr types.raw;
+        type = types.nullOr (lib.mkOptionType {
+          name = "secretGeneration";
+          check = lib.isAttrs;
+          merge = lib.mergeEqualOption;
+        });
         default = null;
         internal = true;
         description = "What an option of type secretSource resolved generate and rotate to.";

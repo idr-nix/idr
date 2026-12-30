@@ -722,7 +722,15 @@ top: {lib, ...}: {
       boot.supportedFilesystems = ["zfs"];
       networking.hostId = "abc12345";
     };
-    collecting = machine "alloy-test" [collector sources backends impermanence dropRest token ownTests linked zfs];
+    generated = {
+      sops.age.keyFile = "/run/keys/test.age";
+      system.services.alloy.idr.alloy.sinks.metrics.psk = lib.mkForce {
+        sopsFile = builtins.toFile "metrics.enc.json" "{}";
+        key = "psk";
+        generate.wireguard.psk = true;
+      };
+    };
+    collecting = machine "alloy-test" [collector generated sources backends impermanence dropRest token ownTests linked zfs];
     service = collecting.system.services.alloy;
     inherit (service.idr.alloy) components;
     inherit (service.idr.telemetry.collector) inventory;
@@ -786,12 +794,14 @@ top: {lib, ...}: {
     # the groups of both.
     replica = machine "alloy-replica" [
       collector
+      generated
       sources
       dropRest
       {system.services.shop.idr.telemetry.alerts.latency.rules.ShopSlow.expr = "shop_latency_seconds > 1";}
     ];
     ruler = machine "ruler" [
       {
+        sops.age.keyFile = "/run/keys/test.age";
         system.services.tsdb = {
           imports =
             [top.self.modules.service.mesh (rules "mimir")]
@@ -2117,6 +2127,10 @@ top: {lib, ...}: {
       ]
       && lib.all (rule: rule.alert == "IdrAlloyTargetDown" || lib.hasInfix ''{source="alloy"'' rule.expr) tenant.alloy.idr-alloy.rules;
     assert failed ruler == [];
+    assert let
+      shared = ruler.system.services.tsdb.idr.mesh.peers.${alloyId}.psk;
+    in
+      shared.generation.generate.wireguard.psk && shared.source.rotationKey.key == "psk";
     # Mistakes.
     assert refuses elsewhere "The service with mesh ID 666666666666 in mesh fd00:1234:5678 imports idr.alloy.sinks.loki-alpha.module of the collector ${alloyId} on alloy-test, whose id is ${ids.loki-alpha}";
     assert refuses elsewhere "The service with mesh ID ${shopIds.logs} in mesh fd00:1234:5678 imports idr.alloy.sinks.shop-logs.module of the collector ${alloyId} on alloy-test, whose id is ${shopIds.logs} in mesh ${shopPrefix}.";

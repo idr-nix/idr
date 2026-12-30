@@ -19,7 +19,11 @@ top @ {lib, ...}: let
     lib.types.submodule ({name, ...}: let
       fields = {
         rotationKey = lib.mkOption {
-          type = lib.types.nullOr lib.types.raw;
+          type = lib.types.nullOr (lib.mkOptionType {
+            name = "rotationKey";
+            check = lib.isAttrs;
+            merge = lib.mergeEqualOption;
+          });
           default = null;
           internal = true;
           description = "Owner file and field carrying the rotation reset identifier.";
