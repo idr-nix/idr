@@ -273,6 +273,20 @@ top: {
     else if metrics.host == "localhost"
     then "127.0.0.1"
     else top.idr-lib.listenerAddress metrics.host;
+  # The farm whose leadership this scheduler's metrics tell, null without
+  # one. Its members may name the gateway differently, but share its mesh ID.
+  monitoredFarm =
+    if metricsAddress != null && scheduler && cfg.farm != null
+    then "${gatewayId}:${cfg.farm.name}"
+    else null;
+  # The daemon's label is exported_<label> if the operator's telemetry
+  # labels have one of its name. `query` takes the name and a selector.
+  either = label: matcher: query:
+    lib.concatStringsSep " or " [
+      (query label ''exported_${label}="",${label}${matcher}'')
+      (query "exported_${label}" ''exported_${label}${matcher}'')
+    ];
+  alertGroup = rules: {rules = lib.mapAttrsRecursive (_: lib.mkDefault) rules;};
   endpoints = {
     probe = local listening;
     scrape = lib.mapNullable local metrics;
@@ -755,16 +769,8 @@ in {
       # each group has the rules of one condition.
       idr.telemetry.alerts = lib.mkIf (metricsAddress != null) (let
         own = ''source=${builtins.toJSON unit},endpoint="nix-grpc-store"'';
-        # The daemon's label is exported_<label> if the operator's telemetry
-        # labels have one of its name. `query` takes the name and a selector.
-        either = label: matcher: query:
-          lib.concatStringsSep " or " [
-            (query label ''exported_${label}="",${label}${matcher}'')
-            (query "exported_${label}" ''exported_${label}${matcher}'')
-          ];
-        group = rules: {rules = lib.mapAttrsRecursive (_: lib.mkDefault) rules;};
       in {
-        idr-nix-grpc-store-builder = lib.mkIf builder (group {
+        idr-nix-grpc-store-builder = lib.mkIf builder (alertGroup {
           IdrNixGrpcBuilderUnavailable = {
             # Without `stopping`, which a builder reports while it drains.
             expr = either "reason" ''=~"low_disk|local_daemon"'' (_: selector: "nix_grpc_unavailable{${own},${selector}} > 0");
@@ -773,7 +779,7 @@ in {
           };
         });
         # Only a builder with a cache publishes.
-        idr-nix-grpc-store-cache = lib.mkIf (builder && cfg.niks3 != null) (group {
+        idr-nix-grpc-store-cache = lib.mkIf (builder && cfg.niks3 != null) (alertGroup {
           IdrNixGrpcPublishFailed = {
             # The counter appears with its first failure, which increase() does
             # not count: successful scrapes before it then lack the counter. One
@@ -795,7 +801,7 @@ in {
             annotations.summary = "Builder {{ $labels.source }} on {{ $labels.machine }} failed to publish outputs to the cache in the last 15 minutes.";
           };
         });
-        idr-nix-grpc-store-scheduler = lib.mkIf scheduler (group {
+        idr-nix-grpc-store-scheduler = lib.mkIf scheduler (alertGroup {
           IdrNixGrpcBuildUnplaceable = {
             # A scheduler that lost the lead can keep reporting its last builds.
             expr = ''
@@ -809,5 +815,25 @@ in {
         });
       });
     }
+    (lib.mkIf (monitoredFarm != null) {
+      idr.telemetry = {
+        labels.idr_nix_grpc_farm = monitoredFarm;
+        # Services of one name can be schedulers of different farms, so the
+        # group has the farm's name.
+        alerts."idr-nix-grpc-store-farm-${gatewayId}-${cfg.farm.name}" = alertGroup {
+          IdrNixGrpcFarmSchedulerMissing = {
+            # Any service of the farm can lead, so no source is selected. Every
+            # scheduler's service declares this same alert, with the same
+            # labels, which Alertmanager takes for one. The range bounds how
+            # long the last sample of a collector that died counts: without a
+            # staleness marker, an instant selector returns it for 5 minutes.
+            expr = "absent(${either "kind" ''="leader"'' (_: selector: ''last_over_time(nix_grpc_sched{endpoint="nix-grpc-store",idr_nix_grpc_farm=${builtins.toJSON monitoredFarm},${selector}}[1m]) == 1'')})";
+            for = "5m";
+            labels.idr_nix_grpc_farm = monitoredFarm;
+            annotations.summary = "Nix farm ${cfg.farm.name} on gateway ${gatewayId} has no active scheduler.";
+          };
+        };
+      };
+    })
   ];
 }

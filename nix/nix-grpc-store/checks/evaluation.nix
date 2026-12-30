@@ -300,13 +300,56 @@ top: {lib, ...}: {
         });
     };
 
+    schedulerMissingTest = let
+      farm = {idr_nix_grpc_farm = "cccccccccccc:other";};
+      leader = extra: storeSeries "nix_grpc_sched" (farm // {kind = "leader";} // extra);
+    in {
+      interval = "1m";
+      input_series =
+        [
+          # Two services of the farm, the second beside a label `kind` of the
+          # operator's. The lead passes to it from 10m to 14m. Nobody leads
+          # from 21m to 34m, first with zeros and then without metrics, and
+          # from 37m to 46m, first without metrics and then with zeros. The
+          # second's last lead ends without a staleness marker, as when its
+          # collector dies.
+          (leader {source = "first";} "1x9 0x14 stale _x18 0x1 1x4")
+          (leader {
+            source = "second";
+            machine = "m2";
+            kind = "ci";
+            exported_kind = "leader";
+          } "0x13 1x6 0x3 stale _x8 1x2")
+        ]
+        # What must not stand in for the farm's leader.
+        ++ map (extra: leader extra "1x50") [
+          {idr_nix_grpc_farm = "dddddddddddd:other";}
+          {idr_nix_grpc_farm = "cccccccccccc:main";}
+          {idr_nix_grpc_farm = "";}
+          {endpoint = "other";}
+          {kind = "queued";}
+          {exported_kind = "queued";}
+        ];
+      alert_rule_test = map (minute: {
+        alertname = "IdrNixGrpcFarmSchedulerMissing";
+        eval_time = "${toString minute}m";
+        exp_alerts = lib.optional (lib.elem minute [26 33 42 45]) {
+          exp_labels = farm;
+          exp_annotations.summary = "Nix farm other on gateway cccccccccccc has no active scheduler.";
+        };
+      }) [13 15 25 26 33 34 41 42 45 46];
+    };
+
+    # Has the alerts of its machine tested.
+    collector = lib.modules.importApply ../../telemetry/checks/collector.nix {
+      inherit top;
+      meshId = "7e1e00000001";
+    };
+
     # A standalone store that listens on IPv4 alone, and a client whose
-    # build machine has two systems. Its collector has the alerts tested.
+    # build machine has two systems.
     standalone = machine [
-      (lib.modules.importApply ../../telemetry/checks/collector.nix {
-        inherit top;
-        meshId = "7e1e00000001";
-      })
+      collector
       {
         system.services.store = store [
           {
@@ -473,8 +516,10 @@ top: {lib, ...}: {
     # A scheduler alone, of a service of its own, of another farm on the
     # same gateway.
     scheduler = machine [
+      collector
       {
         system.services.sched = memberOf "dddddddddddd" ["scheduler"] {
+          idr.telemetry.alerts.idr-nix-grpc-store-farm-cccccccccccc-other.tests = [schedulerMissingTest];
           idr.nix-grpc-store.metricsListen = "[::]:9464";
           idr.nix-grpc-store.farm = {
             name = "other";
@@ -1287,13 +1332,21 @@ top: {lib, ...}: {
         builderGroup.idr-nix-grpc-store-builder = ["IdrNixGrpcBuilderUnavailable"];
         cacheGroup.idr-nix-grpc-store-cache = ["IdrNixGrpcPublishFailed"];
         schedulerGroup.idr-nix-grpc-store-scheduler = ["IdrNixGrpcBuildUnplaceable"];
+        farmGroup.idr-nix-grpc-store-farm-cccccccccccc-other = ["IdrNixGrpcFarmSchedulerMissing"];
       in
         rules standalone.system.services.store
         == builderGroup // cacheGroup // schedulerGroup
         && rules sharing.system.services.first == builderGroup // schedulerGroup
         && rules worker.system.services.worker == builderGroup // cacheGroup
-        && rules scheduler.system.services.sched == schedulerGroup
-        && rules combined.system.services.node == {}) "alerts: with metrics, each role declares a group of its own, a builder with a cache another, and without metrics there is none")
+        && rules scheduler.system.services.sched == schedulerGroup // farmGroup
+        && rules combined.system.services.node == {}) "alerts: with metrics, each role declares a group of its own, a builder with a cache and a farm's scheduler another, and without metrics there is none")
+      (lib.assertMsg (scheduler.system.services.sched.idr.telemetry.labels
+        == {idr_nix_grpc_farm = "cccccccccccc:other";}
+        && lib.all (service: service.idr.telemetry.labels == {}) [
+          standalone.system.services.store
+          worker.system.services.worker
+          combined.system.services.node
+        ]) "telemetry: only a farm's scheduler with metrics has the farm's label")
       (lib.assertMsg (failing standalone == []) "standalone: ${builtins.toJSON (failing standalone)}")
       (lib.assertMsg (let
         reader = machine (cacheReader {cacheUrl = "https://cache.example.test";});
@@ -1744,7 +1797,7 @@ top: {lib, ...}: {
       [50443 50071]) "gateway: mesh clients reach both published and private listeners")
     ];
 
-    alertVerification = lib.findFirst (check: check.name == "idr-telemetry-alerts-promql") null standalone.system.checks;
+    alertVerifications = map (config: lib.findFirst (check: check.name == "idr-telemetry-alerts-promql") null config.system.checks) [standalone scheduler];
 
     # Envoy reads the balancer's configuration as the machine gives it,
     # with stand-ins for the mesh's certificate and bundle and the secrets.
@@ -1780,7 +1833,7 @@ top: {lib, ...}: {
       checks.nix-grpc-store-evaluation = assert lib.all lib.id (expectations ++ refusals);
         pkgs.runCommand "nix-grpc-store-evaluation" {} ''
           test -e ${envoyValidation}
-          test -e ${alertVerification}
+          ${lib.concatMapStringsSep "\n" (check: "test -e ${check}") alertVerifications}
           touch $out
         '';
     };

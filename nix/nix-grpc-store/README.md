@@ -356,6 +356,7 @@ config = lib.mkIf cfg.enable {
       };
     };
     idr.nix-grpc-store = {
+      metricsListen = "127.0.0.1:9464";
       farm = {
         gateway = "public";
         name = "ci";
@@ -578,7 +579,7 @@ the persistent mesh instance name, or the host name outside the mesh,
 unless you set `workerName`.
 
 With [deployment-managed rules](../mimir/README.md#rules-and-alerts),
-these alerts name the service and machine.
+these three alerts name the service and machine.
 
 - `IdrNixGrpcBuilderUnavailable` fires when `nix_grpc_unavailable` reports
   low disk space (`low_disk`) or an unresponsive Nix daemon (`local_daemon`)
@@ -601,11 +602,13 @@ its clients and builders leave. nix-grpc-store's
 takes the `max` of `queued` over the nodes. It reads `workers` and
 `clients` only from the node whose `nix_grpc_sched{kind="leader"}` is 1.
 
-The metrics name no farm. To detect a farm without an active scheduler,
-give its nodes a common label such as `farm`. For the farm `ci`, alert when
-the following expression holds for several minutes.
+Set `metricsListen` on every scheduler candidate as in the
+[build farm](#build-farm) example and route their metrics to the same
+Mimir tenant. IDR labels each monitored scheduler's telemetry with the
+gateway's mesh ID and the farm name, `idr_nix_grpc_farm="e1e1e1e1e1e1:ci"`
+in the example. Farms with the same name on different gateways stay separate.
 
-```promql
-max by (farm) (nix_grpc_sched{kind="leader", farm="ci"}) == 0
-or absent(nix_grpc_sched{kind="leader", farm="ci"})
-```
+`IdrNixGrpcFarmSchedulerMissing` names the farm and gateway after five
+minutes without a reported leader. A handover within that time stays
+quiet. If a collector stops reporting, its last reading counts for up to
+one minute before the five-minute wait begins.
