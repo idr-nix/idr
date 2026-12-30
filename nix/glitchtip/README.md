@@ -21,10 +21,33 @@ system.services.errors-db.idr.postgresql = {
 };
 ```
 
-Give the application its own bucket and key on a
-[Ceph RADOS gateway](../ceph/README.md#gateway-accounts-roles-and-buckets).
-Here the gateway serves HTTP on mesh port 80. Its peer entry admits the
-application on that port with the same PSK.
+For shared uploads, give GlitchTip its own S3 user and bucket. In the Ceph
+role, use the URL of the [RADOS gateway](../ceph/README.md#rados-gateways).
+
+```nix
+# In the Ceph role
+system.services.ceph.idr.ceph.cluster.rgw = {
+  endpoint = "http://b2b2b2b2b2b2.mesh";
+  users.errors.keys.GLITCHTIP00000000001 = {sopsFile = ./errors-s3.enc.json; key = "secret"; generate.password.length = 40; rotate = null;};
+  buckets.errors.owner = "errors";
+};
+```
+
+Declare the client on the gateway. Include every GlitchTip replica's
+machine among the recipients of the S3 key and the gateway peer PSK.
+
+```nix
+# In the RADOS gateway role
+system.services.gateway.idr.ceph-rgw.clients.errors = {
+  meshId = "aaaaaaaaaaaa";
+  psk = {sopsFile = ./errors-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  user = "errors";
+  accessKey = "GLITCHTIP00000000001";
+  bucket = "errors";
+};
+```
+
+Import both client modules in the application role.
 
 ```nix
 # nix/role/errors/nixos-module.nix
@@ -37,11 +60,13 @@ in {
   key = toString ./nixos-module.nix;
   options.idr.roles.${role}.enable = lib.mkEnableOption "GlitchTip";
   config = lib.mkIf config.idr.roles.${role}.enable {
-    system.services.errors = {config, ...}: {
+    system.services.errors = {config, ...}: let
+      s3 = config.idr.ceph-rgw-client.errors;
+    in {
       imports = [
         top.inputs.idr.modules.service.glitchtip
         db.idr.postgresql.clients.errors.module
-        storage.idr.mesh.peers."aaaaaaaaaaaa".module
+        storage.idr.ceph-rgw.clients.errors.module
       ];
       idr.mesh.id = "aaaaaaaaaaaa";
       idr.mesh.peers."bbbbbbbbbbbb".names = ["auth.example.com"];
@@ -56,10 +81,10 @@ in {
           GLITCHTIP_DOMAIN = "https://errors.example.com";
           DATABASE_URL = config.idr.postgresql-client.errors.url;
           SECRET_KEY = secret "signing" // {generate.password.length = 64;};
-          AWS_S3_ENDPOINT_URL = "http://${storage.idr.mesh.id}.mesh";
-          AWS_STORAGE_BUCKET_NAME = "errors";
-          AWS_ACCESS_KEY_ID = "AKIAEXAMPLE000000001";
-          AWS_SECRET_ACCESS_KEY = secret "storage";
+          AWS_S3_ENDPOINT_URL = s3.endpoint;
+          AWS_STORAGE_BUCKET_NAME = s3.bucket;
+          AWS_ACCESS_KEY_ID = s3.accessKey;
+          AWS_SECRET_ACCESS_KEY = s3.secretKey;
           ENABLE_OBSERVABILITY_API = true;
         };
         secretKeyFallbacks = [];
@@ -119,8 +144,13 @@ system.services.ingress = {
 };
 ```
 
+For another S3 provider, omit the Ceph client import and supply the same
+AWS settings directly, with a [secret](../secrets/README.md#secrets-in-module-options)
+for `AWS_SECRET_ACCESS_KEY`. Reach an external endpoint through an
+[egress](../envoy/README.md#gateways).
+
 For one instance, use the same role on one machine. To store uploads locally,
-omit the AWS settings and storage peer and map the
+omit the AWS settings and Ceph client import and map the
 [data directory](../systemd/README.md#data-directories-of-modular-services).
 
 ```nix
@@ -291,9 +321,13 @@ For staged changes, finish each deployment before starting the next.
   Once every replica accepts it, swap it with `settings.SECRET_KEY`.
   Keep the old fallback until sessions and tokens signed before the
   last switch have expired.
-- Add a second DSN or storage key. Verify the new DSN by sending an event
-  or the storage key by reading and writing an object. Switch consumers.
+- Add a second DSN and verify it by sending an event. Switch consumers.
   Remove the old key after every consumer has switched.
+- Add a second S3 key for the same user. Once the store accepts it,
+  switch GlitchTip to the new key and deploy all replicas. For Ceph,
+  set `idr.ceph-rgw.clients.errors.accessKey` on the gateway to make the
+  switch. Retire the old key once every replica can read and write
+  uploads with the new key.
 - Register a second OIDC client with the same callback and authorization
   policy. Once all issuer replicas accept it, switch the application's
   client ID and secret together. Verify a fresh login before retiring
