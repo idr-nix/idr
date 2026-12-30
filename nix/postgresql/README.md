@@ -69,6 +69,7 @@ in {
       idr.postgresql = {
         package = pkgs.postgresql_18;
         etcd.meshId = storeId;
+        exporter = {enable = true; port = 9187;};
         clients.shop = {
           meshId = shopId;
           psk = {sopsFile = ./shop.enc.json; key = "psk"; generate.wireguard.psk = true;};
@@ -150,7 +151,10 @@ in {
         fallbackToPrimary = true;
       };
       # Optional: a pool of connections
-      idr.postgresql-client.shop.pgbouncer.enable = true;
+      idr.postgresql-client.shop.pgbouncer = {
+        enable = true;
+        exporter.enable = true;
+      };
       process.argv = [(lib.getExe pkgs.shop)];
       systemd.service = {
         serviceConfig.DynamicUser = true;
@@ -190,6 +194,16 @@ transaction; `pgbouncer.settings` takes its
 `pgbouncer.pool_mode = "session"`. `port` stays Envoy's, for what needs a
 session of its own, such as migrations that take advisory locks. PgBouncer
 closes sessions that are still open ten seconds after it is told to stop.
+
+With `pgbouncer.exporter.enable`, the [telemetry collector](../telemetry/README.md)
+reads each pool's waiting client count and oldest wait from
+`127.0.0.1:9127/metrics` in the application's namespace. Use
+`pgbouncer.exporter.port` to give each pool a separate port. The exporter
+uses a dedicated read-only PgBouncer console login. Leave PgBouncer
+authentication to IDR. Switching the exporter on or off replaces the pool
+and restarts the application. A change to only the exporter's port restarts
+the exporter alone. Alerts cover sustained waits, failed
+statistics collection and slow or CPU-intensive scrapes.
 
 With [rolling restarts](../mesh/README.md#health-checks-and-rolling-restarts),
 a deployment that changes Envoy or PgBouncer restarts the application by
@@ -601,10 +615,22 @@ It works while the member is stopped too.
 # idr-postgresql shop-db pgbackrest info
 ```
 
+Enable the [PostgreSQL exporter](https://github.com/prometheus-community/postgres_exporter)
+on all members in the database role, or on a standalone service. Enabling
+or disabling it restarts the members by turns to change the set of local
+sockets. The exporter connects through peer authentication as a dedicated
+`pg_monitor` role with `CONNECT` on `postgres` and serves metrics on loopback.
+If you set `unix_socket_permissions`, keep the socket writable by the
+exporter's separate user. Each server sharing a namespace needs its own
+exporter port. Metrics omit query text.
+With [monitoring](../../docs/monitoring.md), the `exporter` endpoint
+includes alerts for connection pressure, deadlocks and slow or failed
+scrapes.
+
 The [telemetry collector](../telemetry/README.md) scrapes Patroni's
 `/metrics` every ten seconds through the local gateway. The apply and
 backup loops write their own metrics to `metrics.prom` and `backup.prom`
-in the member's state directory. All three use the member's source, for
+in the member's state directory. All use the member's source, for
 example `source="shop-db"`. Alert when, for several minutes:
 
 - `(sum(patroni_primary) or vector(0)) != 1` over a cluster's members: it has

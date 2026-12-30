@@ -22,6 +22,7 @@
   pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
   own = config.idr.postgresql-client.${name};
   bouncer = own.pgbouncer;
+  monitor = bouncer.exporter.enable;
   suffix =
     if builtins.match "[A-Za-z0-9_-]{1,40}" name != null
     then name
@@ -42,9 +43,30 @@
     if bouncer.enable
     then bouncer.settings.pgbouncer.listen_port
     else own.port;
-  # PgBouncer admits the client's role alone, as the cluster does; only the
-  # workload reaches its loopback addresses.
-  users = pkgs.writeText "pgbouncer-${service.id}-${suffix}-users" "\"${lib.replaceStrings ["\""] ["\"\""] name}\" \"\"\n";
+  statsUser = "idr_stats_${top.idr-lib.shortHash 12 name}";
+  users =
+    pkgs.writeText "pgbouncer-${service.id}-${suffix}-users"
+    ("\"${lib.replaceStrings ["\""] ["\"\""] name}\" \"\"\n" + lib.optionalString monitor "\"${statsUser}\" \"\"\n");
+  # stats_users restricts console commands only. A database with a forced
+  # user would otherwise accept the exporter login for queries, too.
+  hba = pkgs.writeText "pgbouncer-${suffix}.hba" ''
+    host pgbouncer ${statsUser} 127.0.0.1/32 trust
+    host pgbouncer ${statsUser} ::1/128 trust
+    host all ${statsUser} all reject
+    local all ${statsUser} reject
+    host all all all trust
+    local all all trust
+  '';
+  ini = bouncer.settings.pgbouncer;
+  settings =
+    bouncer.settings
+    // lib.optionalAttrs monitor {
+      pgbouncer =
+        ini
+        // {
+          stats_users = lib.concatStringsSep "," (lib.filter (s: s != "") [(ini.stats_users or "") statsUser]);
+        };
+    };
   primary = import ./primary.nix service;
   envoy = top.self.packages.${pkgs.stdenv.hostPlatform.system}.envoy;
   systemctl = lib.getExe' systemdPackage "systemctl";
@@ -104,7 +126,9 @@
   });
   proxyCommand = "${lib.getExe envoy} --disable-hot-restart --concurrency 1 -c ${proxy}";
   # The settings that PgBouncer's source marks CF_NO_RELOAD.
-  startOnly = builtins.toJSON (lib.intersectAttrs (lib.genAttrs [
+  # A reload can keep an old auth_file user eligible for trust logins.
+  # Replace the pool when its dedicated stats login appears or disappears.
+  startOnly = builtins.toJSON ((lib.intersectAttrs (lib.genAttrs [
       "disable_pqexec"
       "job_name"
       "listen_addr"
@@ -121,7 +145,8 @@
       "unix_socket_mode"
       "user"
     ] (_: null))
-    bouncer.settings.pgbouncer);
+    ini)
+  // lib.optionalAttrs monitor {inherit statsUser;});
   # The application's start replaces a helper of another definition. Until
   # then, as while it waits for its turn, it needs the running one. With
   # PartOf, a helper would restart also when the turn is refused.
@@ -168,13 +193,21 @@
 in {
   _class = "service";
   key = "${toString ./client.nix}#${service.prefix}#${service.id}#${name}";
-  imports = [service.peer ./client-options.nix];
+  imports = [
+    service.peer
+    ./client-options.nix
+    (lib.modules.importApply ./pgbouncer-exporter.nix {inherit top name bouncerUnit statsUser;})
+  ];
 
   config = {
     assertions = [
       {
         assertion = config.idr.mesh.id == client.meshId && config.idr.mesh.ipv6Prefix == service.prefix;
         message = "The module of idr.postgresql.clients.${name} is for the service ${client.meshId} in the cluster's mesh cluster.";
+      }
+      {
+        assertion = !monitor || (bouncer.enable && ini.auth_type == "hba" && ini.auth_file == toString users && ini.auth_hba_file == toString hba && !lib.elem statsUser (map lib.trim (lib.splitString "," (ini.admin_users or ""))));
+        message = "Enable PgBouncer for ${name} and leave its auth_type, auth_file and auth_hba_file to IDR. The exporter needs a dedicated statistics user outside admin_users.";
       }
     ];
 
@@ -192,17 +225,21 @@ in {
         PGUSER = name;
       };
       pgbouncer.settings = {
-        pgbouncer = lib.mapAttrs (_: lib.mkDefault) {
-          listen_addr = "127.0.0.1,::1";
-          listen_port = 6432;
-          auth_type = "trust";
-          auth_file = "${users}";
-          pool_mode = "transaction";
-          # After a failed login, as during a failover, new clients fail
-          # until PgBouncer tries again; Envoy has the new primary within
-          # seconds.
-          server_login_retry = 1;
-        };
+        pgbouncer = lib.mapAttrs (_: lib.mkDefault) ({
+            listen_addr = "127.0.0.1,::1";
+            listen_port = 6432;
+            auth_type =
+              if monitor
+              then "hba"
+              else "trust";
+            auth_file = "${users}";
+            pool_mode = "transaction";
+            # After a failed login, as during a failover, new clients fail
+            # until PgBouncer tries again; Envoy has the new primary within
+            # seconds.
+            server_login_retry = 1;
+          }
+          // lib.optionalAttrs monitor {auth_hba_file = "${hba}";});
         databases."*" = lib.mkDefault "host=127.0.0.1 port=${toString own.port}";
       };
     };
@@ -256,7 +293,7 @@ in {
       })
     ];
     configData = lib.mkIf bouncer.enable {
-      ${bouncerFile}.text = lib.generators.toINI {} bouncer.settings;
+      ${bouncerFile}.text = lib.generators.toINI {} settings;
     };
   };
 }

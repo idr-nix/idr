@@ -15,9 +15,10 @@ in {
       assertion = lib.allUnique (lib.concatLists (lib.mapAttrsToList (_: client:
         [client.port]
         ++ lib.optional client.replicas.enable client.replicas.port
-        ++ lib.optional client.pgbouncer.enable (client.pgbouncer.settings.pgbouncer.listen_port or 6432))
+        ++ lib.optional client.pgbouncer.enable (lib.toIntBase10 (toString (client.pgbouncer.settings.pgbouncer.listen_port or 6432)))
+        ++ lib.optional client.pgbouncer.exporter.enable client.pgbouncer.exporter.port)
       config.idr.postgresql-client));
-      message = "idr.postgresql-client of service ${config.systemd.unitName}: give each cluster's Envoy and PgBouncer a port of its own.";
+      message = "idr.postgresql-client of service ${config.systemd.unitName}: give each cluster's Envoy, PgBouncer and exporter a port of its own.";
     }
   ];
 
@@ -58,6 +59,14 @@ in {
         };
         pgbouncer = {
           enable = lib.mkEnableOption "PgBouncer in the service's workload, in front of Envoy, which `url` and `environment` then lead to";
+          exporter = {
+            enable = lib.mkEnableOption "Prometheus metrics from this PgBouncer's read-only statistics console";
+            port = mkOption {
+              type = types.ints.between 1 65535;
+              default = 9127;
+              description = "HTTP port of the PgBouncer exporter on the application's loopback interface.";
+            };
+          };
           settings = mkOption {
             type = types.attrsOf (types.attrsOf (types.oneOf [types.int types.str]));
             default = {};

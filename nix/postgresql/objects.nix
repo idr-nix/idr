@@ -10,7 +10,7 @@ top: {
   inherit (lib) mkOption types;
   cfg = config.idr.postgresql;
   shared = import ./shared.nix {inherit top lib config systemdPackage;};
-  inherit (shared) pkgs instance identifier literal;
+  inherit (shared) pkgs instance identifier literal exporterRole;
   clauseValue = types.oneOf [types.bool types.int types.str];
   passwordVariable = name: "IDR_PASSWORD_${builtins.substring 0 16 (builtins.hashString "sha256" name)}";
   withPassword = lib.filterAttrs (_: role: role.password != null) cfg.roles;
@@ -78,7 +78,16 @@ top: {
         memberOf = [];
       }) ["read" "write"])
   (lib.attrNames withAccess));
-  roles = cfg.roles // accessRoles;
+  roles =
+    cfg.roles
+    // accessRoles
+    // lib.optionalAttrs cfg.exporter.enable {
+      ${exporterRole} = {
+        password = null;
+        options.LOGIN = true;
+        memberOf = ["pg_monitor"];
+      };
+    };
   accessSql = name: database: let
     read = accessRole name "read";
     write = accessRole name "write";
@@ -124,7 +133,7 @@ top: {
           inherit member;
         })
         role.memberOf)
-      cfg.roles)
+      roles)
       ++ lib.concatLists (lib.mapAttrsToList (name: database:
         lib.mapAttrsToList (member: level: {
           role = accessRole name level;
@@ -172,6 +181,17 @@ top: {
       \gexec
     ''
     + lib.concatStrings (lib.mapAttrsToList alterRole roles)
+    + lib.optionalString cfg.exporter.enable ''
+      -- Check the direct grant. A database's SQL may revoke PUBLIC's
+      -- CONNECT after this transaction.
+      SELECT format('GRANT CONNECT ON DATABASE postgres TO %I', ${literal exporterRole})
+      WHERE NOT EXISTS (
+        SELECT FROM pg_database AS d, aclexplode(d.datacl) AS a
+        WHERE d.datname = 'postgres' AND a.grantee = ${literal exporterRole}::regrole
+          AND a.privilege_type = 'CONNECT'
+      )
+      \gexec
+    ''
     + ''
       SELECT format('GRANT %I TO %I', m.role, m.member)
       FROM ${set} 'memberships') AS m (role text, member text)
@@ -199,10 +219,12 @@ top: {
           WHERE d.role = g.rolname AND d.member = m.rolname
         )
       \gexec
-      SELECT format('ALTER ROLE %I NOLOGIN PASSWORD NULL', r.rolname)
-      FROM pg_roles AS r
-      WHERE r.oid IN (SELECT role_id FROM idr_postgresql.roles)
-        AND r.rolname NOT IN (SELECT name FROM ${set} 'roles') AS d (name text))
+      SELECT format('ALTER ROLE %I NOLOGIN PASSWORD NULL', r.rolname),
+        CASE WHEN r.rolname = ${literal exporterRole} AND 'pg_monitor' = ANY(t.memberships)
+          THEN format('REVOKE CONNECT ON DATABASE postgres FROM %I', r.rolname)
+        END
+      FROM pg_roles AS r JOIN idr_postgresql.roles AS t ON t.role_id = r.oid
+      WHERE r.rolname NOT IN (SELECT name FROM ${set} 'roles') AS d (name text))
       \gexec
       DELETE FROM idr_postgresql.roles WHERE role_id NOT IN (
         SELECT to_regrole(quote_ident(name)) FROM ${set} 'roles') AS d (name text)

@@ -72,6 +72,7 @@ in {
     (lib.modules.importApply ./clients.nix top)
     (lib.modules.importApply ./pgbackrest.nix top)
     (lib.modules.importApply ./gateways.nix top)
+    (lib.modules.importApply ./exporter.nix top)
     # For the option reference; the clients' module imports it.
     ./client-options.nix
   ];
@@ -286,7 +287,8 @@ in {
       {
         # The service's user is postgres over the socket.
         postgresql = {
-          parameters.unix_socket_directories = runtime;
+          # Patroni uses the first directory for its own connections.
+          parameters.unix_socket_directories = runtime + lib.optionalString cfg.exporter.enable ",${shared.exporterSocket}";
           pg_hba = lib.mkBefore (["local all postgres peer map=idr"]
             ++ lib.optionals mesh [
               "local replication replicator peer map=idr"

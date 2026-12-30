@@ -21,6 +21,13 @@ in rec {
     else "postgresql-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
   state = "/var/lib/${instance}";
   runtime = "/run/${instance}";
+  # Replicas share the login even when their systemd units have different names.
+  exporterRole = "idr_monitor_${
+    if config.idr.mesh.enable
+    then config.idr.mesh.id
+    else top.idr-lib.shortHash 12 unit
+  }";
+  exporterSocket = "${runtime}/private/exporter";
   pgdata = "${state}/${
     if config.idr.mesh.enable
     then "pgdata"

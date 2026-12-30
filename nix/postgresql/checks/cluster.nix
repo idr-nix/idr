@@ -27,6 +27,7 @@ top: {lib, ...}: {
           system.services.orders = {
             imports = [orders];
             idr.postgresql = {
+              exporter.enable = true;
               # After the standby changes address, its old TCP connection
               # holds the replication slot until the sender times out.
               settings.wal_sender_timeout = "15s";
@@ -40,11 +41,13 @@ top: {lib, ...}: {
                 inherit psk;
               };
               roles.billing.memberOf = ["pg_read_all_data"];
-              databases = lib.mkIf (!config.test.shopRemoved) {
-                shop = {
-                  extensions = ["pgcrypto"];
-                  sql = "CREATE SCHEMA IF NOT EXISTS billing AUTHORIZATION billing;";
-                };
+              databases.postgres.sql = ''
+                GRANT CONNECT ON DATABASE postgres TO rewind;
+                REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;
+              '';
+              databases.shop = lib.mkIf (!config.test.shopRemoved) {
+                extensions = ["pgcrypto"];
+                sql = "CREATE SCHEMA IF NOT EXISTS billing AUTHORIZATION billing;";
               };
             };
             # A peer that reaches the port, but is no client.
@@ -56,7 +59,7 @@ top: {lib, ...}: {
               };
             };
           };
-          system.services.billing = {
+          system.services.billing = {config, ...}: {
             imports = [top.self.modules.service.mesh nodes.alpha.system.services.orders.idr.postgresql.clients.billing.module client];
             idr.mesh = {
               id = billingId;
@@ -65,7 +68,10 @@ top: {lib, ...}: {
             };
             idr.postgresql-client.billing.pgbouncer = {
               enable = true;
+              exporter.enable = true;
               settings.pgbouncer.stats_users = "billing";
+              # Saturate a pool of its own without blocking the health check.
+              settings.databases.queued = "host=127.0.0.1 port=${toString config.idr.postgresql-client.billing.port} dbname=billing pool_size=1";
             };
           };
           specialisation = let
@@ -99,6 +105,7 @@ top: {lib, ...}: {
             removed.configuration = {
               imports = [upgrade];
               test.shopRemoved = true;
+              system.services.orders.idr.postgresql.exporter.enable = lib.mkForce false;
             };
           };
         };
@@ -184,6 +191,8 @@ top: {lib, ...}: {
             # Patroni already leads during its first bootstrap, which it does
             # not resume after losing etcd.
             alpha.wait_until_succeeds("jq -e .ready /run/idr-mesh-readiness/orders/status.json", timeout=180)
+            # Wait for the primary to revoke public access before testing the exporter.
+            alpha.wait_until_succeeds("""idr-postgresql orders -XAtq -c "SELECT has_database_privilege('pg_monitor', 'postgres', 'CONNECT')" | grep -Fx f""", timeout=60)
             alpha.succeed("systemctl stop orders-store.service")
             beta.start()
             deployed_while_waiting(beta)
@@ -208,6 +217,8 @@ top: {lib, ...}: {
             address = "${nodes.alpha.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.orders.metrics.patroni.address}"
             return inside(f"curl -fsS http://{address}/metrics | grep -q '{pattern}'", "telemetry-collector")
 
+        exporter = inside("curl -fsS --max-time 10 http://${nodes.alpha.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.orders.metrics.exporter.address}/metrics", "telemetry-collector")
+
         with subtest("the members form one cluster in etcd"):
             names = {machine: json.loads(machine.succeed("cat /var/lib/idr-mesh-names/orders.json"))["state"] for machine in members.values()}
             by_name = {name: machine for machine, name in names.items()}
@@ -222,22 +233,66 @@ top: {lib, ...}: {
                 machine.wait_until_succeeds(scrape("^patroni_primary"), timeout=60)
                 machine.wait_until_succeeds("grep -q '^idr_postgresql_apply_failing 0' /run/idr-telemetry/files/orders/postgresql.prom", timeout=60)
 
+        with subtest("each exporter monitors its local member without a password or superuser rights"):
+            for machine in members.values():
+                # Open a fresh connection after the revocation, even if the collector already scraped.
+                machine.succeed("systemctl restart orders-exporter")
+                machine.wait_until_succeeds(f"{exporter} > /tmp/orders.prom && grep -Fx 'pg_up 1' /tmp/orders.prom", timeout=60)
+                machine.succeed("grep -Fx 'pg_exporter_last_scrape_error 0' /tmp/orders.prom")
+                machine.fail("grep -F 'query=\"' /tmp/orders.prom")
+                assert machine.succeed("systemctl show orders-exporter -P DynamicUser").strip() == "yes"
+                security = machine.succeed("systemd-analyze security --no-pager --threshold=15 orders-exporter.service")
+                print(security.splitlines()[-1])
+                assert query(machine, "SELECT pg_has_role(r.oid, 'pg_monitor', 'MEMBER'), r.rolsuper, "
+                             "r.rolpassword IS NULL, a.client_addr IS NULL FROM pg_stat_activity a "
+                             "JOIN pg_authid r ON r.oid = a.usesysid WHERE a.application_name = 'idr-postgres-exporter' LIMIT 1") == "t|f|t|t"
+            monitor = query(alpha, "SELECT usename FROM pg_stat_activity WHERE application_name = 'idr-postgres-exporter' LIMIT 1")
+
         with subtest("clients connect by their mesh identity, and nothing else does"):
             for service in ("shop", "billing"):
                 alpha.succeed(f"systemctl start {service}.service")
             alpha.wait_until_succeeds(client("shop", "CREATE TABLE entries (id int PRIMARY KEY)"), timeout=90)
+            primary = leader()
+            commits = exporter + """ | awk '/^pg_stat_database_xact_commit[{].*datname="shop"/ {print $2}'"""
+            previous = float(primary.succeed(commits))
             alpha.succeed(client("shop", "INSERT INTO entries VALUES (0)"))
+            retry(lambda _: float(primary.succeed(commits)) > previous, timeout_seconds=15)
             assert alpha.succeed(client("shop", "SELECT current_user, current_database(), count(*) FROM entries")).strip() == "shop|shop|1"
             alpha.wait_until_succeeds(client("billing", "CREATE TABLE invoices (id int)"), timeout=60)
             assert alpha.succeed(client("billing", "SELECT current_user, current_database()")).strip() == "billing|billing"
             beta.succeed("systemctl start other.service")
             refused = inside("env PGHOST=${dbId}.mesh PGUSER=shop PGDATABASE=shop PGCONNECT_TIMEOUT=5 psql -XAtq -c 'SELECT 1' 2>&1", "other")
             beta.wait_until_succeeds(f"({refused} || true) | grep 'no pg_hba.conf entry'", timeout=60)
-            primary = leader()
             assert query(primary, "SELECT extname FROM pg_extension WHERE extname = 'pgcrypto'", database="shop") == "pgcrypto"
             assert query(primary, "SELECT nspowner::regrole FROM pg_namespace WHERE nspname = 'billing'", database="shop") == "billing"
             assert query(primary, "SELECT pg_has_role('billing', 'pg_read_all_data', 'MEMBER')") == "t"
             assert query(primary, "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'shop'") == "shop"
+
+        pool_exporter = inside("curl -fsS --max-time 5 http://${nodes.alpha.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.billing.metrics.pgbouncer-billing.address}/metrics", "telemetry-collector")
+        with subtest("the application's exporter sees its PgBouncer queue grow and clear"):
+            alpha.wait_until_succeeds(pool_exporter + " | grep -Fx 'pgbouncer_up 1'", timeout=30)
+            security = alpha.succeed("systemd-analyze security --no-pager --threshold=15 billing-exporter-pgbouncer-billing.service")
+            print(security.splitlines()[-1])
+            stats = client("billing") + " -U idr_stats_${top.idr-lib.shortHash 12 "billing"}"
+            alpha.succeed(stats + " -d pgbouncer -c 'SHOW STATS'")
+            alpha.fail(stats + " -d pgbouncer -c RELOAD", stats + " -d billing -c 'SELECT 1'")
+            queued = client("billing") + " -d queued -c "
+            sleeper = " FROM pg_stat_activity WHERE datname='billing' AND state='active' AND query='SELECT pg_sleep(60)'"
+            alpha.succeed(f"({queued}'SELECT pg_sleep(60)' >/dev/null 2>&1 &)")
+            retry(lambda _: query(primary, "SELECT count(*)" + sleeper) == "1", timeout_seconds=15)
+            def wait_count(waiting):
+                maxwait = "[1-9][0-9]*" if waiting else "0"
+                return f"{pool_exporter} >/tmp/pool.prom && " + " && ".join(
+                    f"""grep -E '^pgbouncer_pools_client_{metric}[{{].*database="queued".*[}}] {value}$' /tmp/pool.prom"""
+                    for metric, value in [("waiting_connections", waiting), ("maxwait_seconds", maxwait)]
+                )
+            try:
+                alpha.succeed(f"({queued}'SELECT 42' >/tmp/waited 2>&1 &)")
+                alpha.wait_until_succeeds(wait_count(1), timeout=15)
+            finally:
+                query(primary, "SELECT pg_cancel_backend(pid)" + sleeper)
+            alpha.wait_until_succeeds("grep -Fx 42 /tmp/waited", timeout=15)
+            alpha.wait_until_succeeds(wait_count(0), timeout=15)
 
         with subtest("a client's Envoy soon repeats a failed first check of the primary"):
             nft = "ip netns exec idr-mesh-shop nft"
@@ -323,6 +378,7 @@ top: {lib, ...}: {
             for machine in members.values():
                 machine.succeed("systemctl show billing -P Environment | grep -w PGPORT=6433")
                 machine.succeed(client("billing", "SELECT 1"))
+                machine.wait_until_succeeds(pool_exporter + " | grep -Fx 'pgbouncer_up 1'", timeout=30)
                 for unit in ("billing-postgresql-billing", "billing-pgbouncer-billing"):
                     replica, helper = restarted(machine, "billing"), restarted(machine, unit)
                     assert replica[0] < helper[0] < helper[1] < replica[1], (replica, helper)
@@ -334,12 +390,14 @@ top: {lib, ...}: {
             # becomes a moment after the switchover.
             wait_settled()
             assert leader() == beta
+            alpha.wait_until_succeeds(exporter + " | grep -Fx 'pg_replication_is_replica 1'", timeout=30)
             count = int(alpha.succeed("wc -l < /tmp/acknowledged"))
             alpha.wait_until_succeeds(f"test $(wc -l < /tmp/acknowledged) -gt {count + 5}", timeout=60)
             reader("t")
             beta.crash()
             with alpha.nested("waiting for alpha to lead"):
                 retry(lambda _: patroni(alpha, "/patroni")["role"] == "primary", 90)
+            alpha.wait_until_succeeds(exporter + " | grep -Fx 'pg_replication_is_replica 0'", timeout=30)
             count = int(alpha.succeed("wc -l < /tmp/acknowledged"))
             alpha.wait_until_succeeds(f"test $(wc -l < /tmp/acknowledged) -gt {count + 5}", timeout=60)
             alpha.wait_until_succeeds(client("billing", "INSERT INTO invoices VALUES (1)"), timeout=60)
@@ -361,6 +419,7 @@ top: {lib, ...}: {
             wait_ready()
             reader("t")
             assert leader() == alpha
+            beta.wait_until_succeeds(exporter + " | grep -Fx 'pg_replication_is_replica 1'", timeout=30)
             assert set(by_name) == {m["name"] for m in view()}
 
         with subtest("the running standby advertises its replacement address under the same name"):
@@ -374,9 +433,11 @@ top: {lib, ...}: {
             assert leader() == alpha
             assert query(beta, "SELECT pg_is_in_recovery()") == "t"
 
-        with subtest("a removed client loses its login, and its database stays"):
+        with subtest("the removed client and exporter lose access, and the client's database stays"):
             switch("removed")
             alpha.wait_until_succeeds("test \"$(idr-postgresql orders -XAtq -c \"SELECT rolcanlogin FROM pg_roles WHERE rolname = 'shop'\")\" = f", timeout=60)
+            assert query(alpha, "SELECT rolcanlogin, pg_has_role(oid, 'pg_monitor', 'MEMBER'), "
+                         f"has_database_privilege(oid, 'postgres', 'CONNECT') FROM pg_roles WHERE rolname = '{monitor}'") == "f|f|f"
             alpha.fail(client("shop", "SELECT 1"))
             assert query(alpha, "SELECT count(*) FROM pg_database WHERE datname = 'shop'") == "1"
       '';
