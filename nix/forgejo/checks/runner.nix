@@ -8,6 +8,16 @@ top: {lib, ...}: {
         ...
       }: let
         builds = config.system.services.builds.idr.nix-daemon;
+        storage = {
+          STORAGE_TYPE = "minio";
+          MINIO_ENDPOINT = "127.0.0.1:9000";
+          MINIO_USE_SSL = false;
+          MINIO_BUCKET = "actions";
+          MINIO_BUCKET_LOOKUP = "path";
+          MINIO_ACCESS_KEY_ID = "forgejo";
+          MINIO_SECRET_ACCESS_KEY = config.idr.secrets.storage;
+          SERVE_DIRECT = false;
+        };
         runner = label: {
           imports = [top.self.modules.service.forgejo-runner];
           idr.network.join = "ci";
@@ -56,14 +66,39 @@ top: {lib, ...}: {
         imports = with top.self.modules.nixos; [sops secrets systemd mesh nix-daemon];
         _module.args.inputs = top.inputs;
         virtualisation.memorySize = 2048;
-        environment.systemPackages = [pkgs.git];
+        environment.systemPackages = [pkgs.git pkgs.unzip];
         nix.settings.experimental-features = ["nix-command"];
         idr.network.namespaces.ci = {};
         idr.network.namespaces.builds = {};
+        idr.secrets.storage.exec = "head -c36 /proc/sys/kernel/random/uuid";
         system.services = {
+          objects = {
+            idr.network.join = "ci";
+            idr.secrets-used = [config.idr.secrets.storage];
+            idr.secrets-restarts = [config.idr.secrets.storage.restartTarget];
+            process.argv = [(lib.getExe pkgs.rustfs) "--address" storage.MINIO_ENDPOINT "/var/lib/objects"];
+            systemd.service = {
+              environment = {
+                RUSTFS_ACCESS_KEY = storage.MINIO_ACCESS_KEY_ID;
+                RUSTFS_SECRET_KEY_FILE = "/run/credentials/objects.service/key";
+                RUSTFS_CONSOLE_ENABLE = "false";
+                RUSTFS_OBS_LOG_DIRECTORY = "/var/lib/objects/logs";
+              };
+              serviceConfig = {
+                DynamicUser = true;
+                StateDirectory = "objects";
+                LoadCredential = ["key:${config.idr.secrets.storage.path}"];
+              };
+            };
+          };
           forge = {config, ...}: {
             imports = [top.self.modules.service.forgejo];
             idr.network.join = "ci";
+            systemd.service.after = ["objects.service"];
+            idr.forgejo.settings = {
+              "storage.actions_log" = storage;
+              "actions.artifacts" = storage;
+            };
             idr.secrets.organization.exec = "head -c36 /proc/sys/kernel/random/uuid";
             idr.secrets.repository.exec = "head -c36 /proc/sys/kernel/random/uuid";
             idr.forgejo.organizations.acme = {
@@ -94,7 +129,7 @@ top: {lib, ...}: {
           direct = {options, ...}: {
             imports = [(runner "small")];
             idr.forgejo-runner = {
-              packages = options.idr.forgejo-runner.packages.default ++ [config.nix.package];
+              packages = options.idr.forgejo-runner.packages.default ++ [config.nix.package pkgs.jq pkgs.zip];
               settings.runner.envs.NIX_REMOTE = builds.store;
             };
             systemd.services."job@".serviceConfig.SupplementaryGroups = [builds.group];
@@ -116,8 +151,11 @@ top: {lib, ...}: {
           };
         };
       };
-      testScript = ''
-        import json, shlex
+      testScript = {nodes, ...}: let
+        s3 = nodes.machine.system.services.forge.idr.forgejo.settings."actions.artifacts";
+      in ''
+        import json, shlex, textwrap
+        import xml.etree.ElementTree as ET
 
         machine.start()
         machine.succeed("systemctl start idr-service-slices.service")
@@ -131,9 +169,12 @@ top: {lib, ...}: {
         auth = "Authorization: token $(cat /run/runner-token)"
         url = "http://127.0.0.1:3000"
 
-        def api(path, method="GET", data=None):
+        def api(path, method="GET", data=None, archive=False):
             body = "" if data is None else " --json " + shlex.quote(json.dumps(data))
-            result = machine.succeed(f'echo "{auth}" | {inside} curl -fsS -X {method} -H @-{body} {url}/api/v1/repos/acme/site/actions/{path}')
+            request = f'echo "{auth}" | {inside} curl -fsS -X {method} -H @-{body} {url}/api/v1/repos/acme/site/actions/{path}'
+            if archive:
+                return machine.succeed(f"{request} -o /tmp/archive.zip && unzip -p /tmp/archive.zip")
+            result = machine.succeed(request)
             return json.loads(result) if result else None
 
         def push(label, last="true"):
@@ -151,12 +192,13 @@ top: {lib, ...}: {
                   set -eu
                   test "$(id -u)" != 0
                   test ! -r /run/runner-token
+                  test ! -r ${s3.MINIO_SECRET_ACCESS_KEY.path}
                   test ! -r /run/credentials/batch.service/token
                   test ! -r /run/credentials/direct.service/token
                   test ! -e "$HOME/previous"
                   echo mark > "$HOME/previous"
                   node -e 'process.exit(0)'
-                  {last}
+        {textwrap.indent(textwrap.dedent(last), "          ")}
         """
             machine.succeed(f"printf %s {shlex.quote(workflow)} > /tmp/site/.forgejo/workflows/ci.yml",
                             "git -C /tmp/site add .",
@@ -187,6 +229,36 @@ top: {lib, ...}: {
             machine.succeed("journalctl --sync")
             machine.fail(f"journalctl -b -o cat -u forge -u 'direct-job@*.service' | grep -F -f {secret}organization -f {secret}repository >/dev/null")
             return publish
+
+        with subtest("Forgejo serves the completed log and artifact from private S3 after a restart"):
+            # Use the v4 protocol directly so the worker needs no external action.
+            run = push("small", """
+                echo "report-$GITHUB_RUN_ID" > report.txt
+                zip -q report.zip report.txt
+                service="$GITHUB_SERVER_URL/twirp/github.actions.results.api.v1.ArtifactService"
+                header="Authorization: Bearer $ACTIONS_RUNTIME_TOKEN"
+                artifact=$(jq -cn --arg run "$GITHUB_RUN_ID" '{name:"report", workflowRunBackendId:$run}')
+                upload=$(curl -fsS -H "$header" --json "$artifact" "$service/CreateArtifact" | jq -er .signedUploadUrl)
+                curl -fsS -T report.zip "$upload&comp=block&blockid=one"
+                curl -fsS -X PUT -d '<BlockList><Latest>one</Latest></BlockList>' "$upload&comp=blocklist"
+                curl -fsS -H "$header" --json "$artifact" "$service/FinalizeArtifact"
+                echo "uploaded-$GITHUB_RUN_ID"
+            """)
+            finish(run, "success")
+            retry(lambda _: not api("runners"), timeout_seconds=15)
+            retry(lambda _: not machine.succeed("systemctl list-units --no-legend --plain 'direct-job@*.service'").strip(), timeout_seconds=15)
+            bucket = "http://${s3.MINIO_ENDPOINT}/${s3.MINIO_BUCKET}"
+            credentials = "${s3.MINIO_ACCESS_KEY_ID}:$(cat ${s3.MINIO_SECRET_ACCESS_KEY.path})"
+            listing = machine.succeed(f'{inside} curl -fsS --aws-sigv4 aws:amz:us-east-1:s3 --user "{credentials}" {bucket}')
+            keys = [key.text or "" for key in ET.fromstring(listing).findall(".//{*}Key")]
+            assert sorted(key.split("/")[0] for key in keys) == ["actions_artifacts", "actions_log"]
+            for key in keys:
+                assert machine.succeed(f"{inside} curl -sS -o /dev/null -w '%{{http_code}}' {bucket}/{key}") == "403"
+            machine.succeed("systemctl restart forge")
+            machine.wait_until_succeeds(applied, timeout=60)
+            [artifact] = api(f"runs/{run}/artifacts")
+            assert api(f"artifacts/{artifact['id']}/zip", archive=True).strip() == f"report-{run}"
+            assert f"uploaded-{run}" in api(f"runs/{run}/logs", archive=True)
 
         with subtest("The local job builds in its own store and the dispatcher lacks its socket group"):
             gid = machine.succeed("stat -c %g /run/nix-daemons/builds/socket").strip()

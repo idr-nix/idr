@@ -222,6 +222,77 @@ To rotate the token, issue a second one, change the SOPS value and deploy
 all Forgejo candidates. Verify a new scan and wait for jobs using the
 old token to finish before revoking it.
 
+### Store Actions artifacts and logs in S3
+
+Give Forgejo a private bucket on a [Ceph RADOS gateway](../ceph/README.md#rados-gateways).
+Runners upload artifacts and send logs to Forgejo as usual. Only Forgejo
+needs the S3 credentials to serve downloads.
+
+```nix
+# In the Ceph role
+system.services.ceph.idr.ceph.cluster.rgw = {
+  endpoint = "http://b2b2b2b2b2b2.mesh";
+  users.forge.keys.FORGEJOACTIONS000001 = {sopsFile = ./forge-s3.enc.json; key = "secret"; generate.password.length = 40; rotate = null;};
+  buckets.forgejo-actions.owner = "forge";
+};
+
+# In the gateway role, using the mesh ID of the forge
+system.services.gateway.idr.ceph-rgw.clients.ci = {
+  meshId = "f0f0f0f0f0f0";
+  psk = {sopsFile = ./forge-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  user = "forge";
+  accessKey = "FORGEJOACTIONS000001";
+  bucket = "forgejo-actions";
+};
+```
+
+Include each Forgejo candidate among the recipients of the key and PSK.
+Add this entry to `system.services.forge.imports` in the forge role.
+
+```nix
+({config, ...}: let
+  gateway = top.self.nixosConfigurations.storage-1.config.system.services.gateway;
+  s3 = config.idr.ceph-rgw-client.ci;
+  storage = {
+    STORAGE_TYPE = "minio";
+    MINIO_ENDPOINT = s3.address;
+    MINIO_USE_SSL = s3.tls;
+    MINIO_BUCKET_LOOKUP = "path";
+    MINIO_BUCKET = s3.bucket;
+    MINIO_ACCESS_KEY_ID = s3.accessKey;
+    MINIO_SECRET_ACCESS_KEY = s3.secretKey;
+    SERVE_DIRECT = false;
+  };
+in {
+  imports = [gateway.idr.ceph-rgw.clients.ci.module];
+  idr.forgejo.settings = {
+    "storage.actions_log" = storage;
+    "actions.artifacts" = storage;
+  };
+})
+```
+
+[Forgejo](https://forgejo.org/docs/v17.0/admin/setup/storage/) calls its
+S3 driver `minio`. This example assumes no separate `storage.minio`
+section, which would take precedence for the connection settings.
+`SERVE_DIRECT = false` keeps downloads on Forgejo's own URL.
+
+Changing these settings does not move existing files. To switch from
+the default local storage, keep the old settings for the first two steps.
+
+1. Provision the bucket. Verify that the client copying the data can
+   read the backed-up Actions directories and write to the bucket
+   independently of Forgejo. With HA, draining the active candidate
+   detaches its RBD image and withdraws its mesh access.
+2. Pause dispatch, let jobs and uploads finish, then stop writes and
+   takeover for a [consistent backup](#takeover-and-maintenance).
+   From the backup of `server.APP_DATA_PATH`, copy `actions_log/` and
+   `actions_artifacts/` to the same prefixes in the bucket, preserving
+   relative paths and file contents.
+3. Deploy the settings on all candidates. Open an old log and download
+   an old artifact before resuming jobs. Verify a new run too before
+   removing the local copies and retiring the migration client's access.
+
 ### Branch protection
 
 Create `main` and run the pull request workflow once before requiring
