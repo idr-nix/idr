@@ -1082,11 +1082,12 @@ records the winning instance's name in the [shared value](#shared-values)
 Set `idr.mesh.singleton.enable = true` on each candidate. Use the same
 cluster, service ID and peers on every machine. The elected machine holds
 an etcd lease and starts the main service, its `idr.mesh.units` and
-`idr.network.units`, and any
-services that [join its namespace](#network-placement-for-modular-services). Peers
-use one IPv6 address ending in `ffff:ffff`. On takeover they learn the new
-owner's endpoint and WireGuard key. Nix modules can read the address from
-`idr.mesh.singleton.address`.
+`idr.network.units`, and any services that
+[join its namespace](#network-placement-for-modular-services). Instances of
+templates such as `job@` in `idr.network.units` start on demand and stop
+with the owner. Peers use one IPv6 address ending in `ffff:ffff`. On
+takeover they learn the new owner's endpoint and WireGuard key. Nix modules
+can read the address from `idr.mesh.singleton.address`.
 
 Set `idr.mesh.etcd.<cluster>.leaseTTLSeconds` to at least 10. The owner
 requests the smaller of that value and 15 seconds. A standby needs an

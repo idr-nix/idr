@@ -20,7 +20,8 @@ in {
       lib.nameValuePair (target name) {
         description = "Active mesh instance of ${name}";
         requires = ["idr-mesh-netns@${name}.service"];
-        wants = map (unit: "${unit}.service") service.singleton.units ++ ["idr-mesh-fence@${name}.service"];
+        # A template's instances start on demand but stop with the target.
+        wants = map (unit: "${unit}.service") (lib.filter (unit: !lib.hasSuffix "@" unit) service.singleton.units) ++ ["idr-mesh-fence@${name}.service"];
         unitConfig.ConditionPathExists = marker name;
       })
     services;

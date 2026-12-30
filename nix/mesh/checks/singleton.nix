@@ -60,6 +60,25 @@ top: {lib, ...}: {
             };
             process.argv = [(lib.getExe' pkgs.pkgsLinux.coreutils "sleep") "infinity"];
           };
+          system.services.joined = {
+            idr.network.join = "owner";
+            idr.network.units = ["job@"];
+            process.argv = [(lib.getExe' pkgs.pkgsLinux.coreutils "sleep") "infinity"];
+            systemd.service.requires = ["joined-job.socket"];
+            systemd.sockets.job = {
+              partOf = ["joined.service"];
+              socketConfig = {
+                ListenStream = "/run/joined-job.sock";
+                Accept = true;
+              };
+            };
+            systemd.services."job@".serviceConfig = {
+              StandardInput = "socket";
+              Restart = "no";
+              ExecStart = "${lib.getExe' pkgs.pkgsLinux.coreutils "sleep"} infinity";
+              ExecStop = "${lib.getExe' pkgs.pkgsLinux.coreutils "cat"} /run/finish-job-stop";
+            };
+          };
           specialisation.rules.configuration.system.services.owner.idr.mesh.firewall.input = "tcp dport 9100 accept";
           systemd.tmpfiles.rules = ["f /run/ready-for-election 0644 root root -"];
           systemd.services.host-resource.serviceConfig = {
@@ -128,6 +147,23 @@ top: {lib, ...}: {
                 alpha.succeed("touch /run/finish-host-stop")
                 retry(lambda _: lease() != held, timeout_seconds=5)
                 alpha.succeed("test \"$(systemctl show -p ActiveState --value host-resource)\" = inactive")
+
+            with subtest("a socket-activated instance in a joined service also holds the lease"):
+                alpha.succeed("rm /run/releasing-host-resource", "touch /run/ready-for-election")
+                held = owner()
+                alpha.wait_for_unit("joined-job.socket")
+                jobs = "systemctl show 'joined-job@*.service' -P "
+                assert not alpha.succeed(jobs + "MainPID").strip()
+                alpha.succeed("mkfifo /run/finish-job-stop", "${lib.getExe pkgs.pkgsLinux.socat} -u /dev/null UNIX-CONNECT:/run/joined-job.sock")
+                alpha.wait_until_succeeds(jobs + "ActiveState | grep -Fx active")
+                pid = alpha.succeed(jobs + "MainPID").strip()
+                alpha.succeed(f"test /proc/{pid}/ns/net -ef /run/idr-mesh-netns/owner/namespace")
+                yielding()
+                alpha.wait_until_succeeds("systemctl show host-resource -P ActiveState | grep -Fx inactive")
+                assert alpha.succeed(jobs + "ActiveState").strip() == "deactivating"
+                assert lease() == held, "released the lease while the job stop was pending"
+                alpha.succeed(": > /run/finish-job-stop")
+                retry(lambda _: lease() != held, timeout_seconds=5)
 
             with subtest("a failed stop leaves the previous lease to expire"):
                 alpha.succeed("rm /run/releasing-host-resource", "touch /run/ready-for-election /run/fail-host-stop")

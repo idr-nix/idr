@@ -9,6 +9,7 @@ import Control.Concurrent (threadDelay)
 import Control.Monad (forM_, unless, when)
 import Data.Aeson (FromJSON (parseJSON), ToJSON)
 import Data.ByteString.Char8 qualified as BS
+import Data.List (isSuffixOf, partition)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text qualified as T
 import Data.Time.Clock.POSIX (getPOSIXTime, utcTimeToPOSIXSeconds)
@@ -106,11 +107,20 @@ install ns onHost end = do
 -- All processes from an earlier activation must have exited before a new
 -- registration on this host can reconnect to a shared state store.
 allStates :: [String] -> [String] -> IO Bool
-allStates _ [] = pure True
 allStates acceptable units = do
-  (status, output, _) <- tryChild "systemctl" (["show", "--property=ActiveState", "--value", "--"] ++ map (++ ".service") units) ""
-  let states = words output
-  pure (status `elem` [ExitSuccess, ExitFailure 4] && length states == length units && all (`elem` acceptable) states)
+  -- A template can have zero or more loaded instances. Query them separately
+  -- so their states cannot mask a missing result for a named unit.
+  let (templates, named) = partition ("@" `isSuffixOf`) units
+  idle <- check named $ \status states -> status `elem` [ExitSuccess, ExitFailure 4] && length states == length named
+  if idle
+    then check (map (++ "*") templates) (\status _ -> status == ExitSuccess)
+    else pure False
+  where
+    check [] _ = pure True
+    check names complete = do
+      (status, output, _) <- tryChild "systemctl" (["show", "--property=ActiveState", "--value", "--"] ++ map (++ ".service") names) ""
+      let states = words output
+      pure (complete status states && all (`elem` acceptable) states)
 
 stopped :: [String] -> IO Bool
 stopped = allStates ["inactive", "failed"]

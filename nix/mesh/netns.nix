@@ -131,7 +131,7 @@ in {
             bindsTo = [netns];
             after = [netns];
             partOf = [netns];
-            before = map (unit: "${unit}.service") (units name);
+            before = map (unit: "${unit}.service") (lib.filter (unit: !lib.hasSuffix "@" unit) (units name));
             # Leave the placeholder in place across package updates.
             unitConfig = {
               StopWhenUnneeded = true;
