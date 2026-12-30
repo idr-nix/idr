@@ -176,9 +176,9 @@ top: {
   validGossipPort = gossipPort != null && gossipPort > 0 && gossipPort <= 65535 && gossipPort != cfg.port;
   gossipPeers = "${meshId}.mesh:${toString gossipPort}";
   needsMeshAddress =
-    gossip
+    mesh.enable
     && lib.any (address: lib.isString address && lib.hasInfix meshAddress address)
-    [gossipAddress (setting "unified_alerting" "ha_advertise_address")];
+    ([(setting "rendering" "callback_url")] ++ lib.optionals gossip [gossipAddress (setting "unified_alerting" "ha_advertise_address")]);
   withMeshAddress = pkgs.writers.writeNu "grafana-mesh-address" ''
     def --wrapped main [grafana: path, ...args: string] {
       let addresses = ^${lib.getExe' pkgs.iproute2 "ip"} -json -6 address show dev idr-mesh
@@ -188,7 +188,7 @@ top: {
       | where {|address| $address.scope == "global" and $address.prefixlen == 128}
       | get local
       if ($addresses | length) != 1 {
-        error make --unspanned {msg: "Grafana alerting requires one IPv6 mesh address on idr-mesh."}
+        error make --unspanned {msg: "Grafana requires one IPv6 mesh address on idr-mesh."}
       }
       $env.IDR_GRAFANA_MESH_ADDRESS = ($addresses | first)
       exec $grafana ...$args
@@ -256,7 +256,7 @@ top: {
   # would be in the store. Grafana's expansions `${VAR}`, `$__env{}` and
   # `$__file{}` read the value on the machine.
   storedSecret = key: value:
-    builtins.match ".*([Pp]assword|[Ss]ecret|[Ss]ecret_?[Kk]ey)" key
+    builtins.match ".*([Pp]assword|[Ss]ecret|[Ss]ecret_?[Kk]ey)|renderer_token" key
     != null
     && !(lib.elem value [null ""])
     && !(isSecret value)
@@ -495,8 +495,9 @@ top: {
   # Grafana has no command that checks its configuration: the build starts
   # it, as the unit does, with stand-ins for the credentials.
   verify = pkgs.writers.writeNu "grafana-verify" (builtins.readFile ./verify.nu);
+  verifyEnv = lib.optionalAttrs needsMeshAddress {IDR_GRAFANA_MESH_ADDRESS = "::1";};
   verifyArguments = "${lib.optionalString (lib.elem (setting "remote_cache" "type") ["redis" "memcached"]) "--external-cache "}${grafana} ${home} ${iniFile} ${datasourcesFile} ${credentials} ${provision} ${lib.escapeShellArgs (map credentialOf secrets ++ map provisionCredential apiSecrets)}";
-  verified = pkgs.runCommand "grafana-${instance}.ini" {} ''
+  verified = pkgs.runCommand "grafana-${instance}.ini" verifyEnv ''
     HOME=$PWD ${verify} ${verifyArguments}
     cp ${iniFile} $out
   '';
@@ -506,7 +507,7 @@ top: {
   checkedBundle =
     if pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform
     then
-      pkgs.runCommand "grafana-${instance}-bundle.json" {} ''
+      pkgs.runCommand "grafana-${instance}-bundle.json" verifyEnv ''
         HOME=$PWD ${verify} --bundle ${resources.bundle} ${verifyArguments}
         cp ${resources.bundle} $out
       ''
@@ -536,6 +537,14 @@ in {
   };
 
   options.idr.grafana = {
+    renderCallback = mkOption {
+      type = types.str;
+      readOnly = true;
+      internal = true;
+      default = "http://[${meshAddress}]:${toString cfg.port}${servedPath}/";
+      defaultText = lib.literalMD "The Grafana instance's mesh address, port and serving path";
+      description = "Callback URL for an image renderer on the mesh, directed to the replica that signed the render request.";
+    };
     package = mkOption {
       type = types.package;
       default = pkgs.grafana;
@@ -814,6 +823,8 @@ in {
         RuntimeDirectory = instance;
         RuntimeDirectoryMode = "0700";
         WorkingDirectory = state;
+        # A failed request to the renderer can include the entire render JWT.
+        LogFilterPatterns = lib.mkIf (setting "rendering" "server_url" != null) "~renderKey=";
         LoadCredential = map (secret: "${credentialOf secret}:${toString secret.path}") secrets;
         ExecStartPre =
           ["${provision} start ${runtime}"]

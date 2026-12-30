@@ -782,6 +782,7 @@ top: {lib, ...}: {
     assert lib.assertMsg (refusesBackend "imports the idr.grafana.datasources.loki.module" {logs = backend "loki" ids.mimir {};}) "Another service importing the module must fail evaluation.";
     # Mistakes that evaluation refuses.
     assert lib.assertMsg (refuses "must be a secret reference" {idr.grafana.settings.security.secret_key = lib.mkForce "plain";}) "A secret_key as text must fail evaluation.";
+    assert lib.assertMsg (refuses "give settings.rendering.renderer_token as secret references" {idr.grafana.settings.rendering.renderer_token = "plain";}) "The renderer token also signs render sessions.";
     assert lib.assertMsg (refuses "give settings.database.password, secureJsonData.basicAuthPassword of data source loki as secret references" {
       idr.grafana.settings.database.password = "x";
       idr.grafana.datasources.loki.settings.secureJsonData.basicAuthPassword = "x";

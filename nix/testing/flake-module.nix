@@ -27,6 +27,7 @@ in {
       ../etcd/admission/checks/admission.nix
       ../etcd/etcd-proxy/checks/etcd-proxy-service.nix
       ../gatus/checks/service.nix
+      ../grafana-image-renderer/checks/service.nix
       ../imgproxy/checks/service.nix
       ../goalert/checks/service.nix
       ../jellyfin/checks/service.nix

@@ -125,6 +125,7 @@
   - [GlitchTip](./nix/glitchtip/README.md)
   - [Gatus](./nix/gatus/README.md)
   - [Grafana](./nix/grafana/README.md)
+  - [Grafana Image Renderer](./nix/grafana-image-renderer/README.md)
   - [Alertmanager](./nix/alertmanager/README.md)
   - [GoAlert](./nix/goalert/README.md)
 

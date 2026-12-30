@@ -5,6 +5,8 @@ Run [Grafana](https://grafana.com/oss/grafana/) on the
 Grafana can read the machines' telemetry from [Loki](../loki/README.md),
 [Mimir](../mimir/README.md), [Tempo](../tempo/README.md) and
 [Pyroscope](../pyroscope/README.md).
+To export panels as PNGs, connect a
+[Grafana Image Renderer](../grafana-image-renderer/README.md).
 
 Import `modules.service.grafana` into a modular service. Write Grafana's own
 configuration, `grafana.ini`, under `idr.grafana.settings`, by section and

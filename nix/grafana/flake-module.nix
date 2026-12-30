@@ -25,4 +25,13 @@ top: {lib, ...}: {
     lastReviewedAt = 1796881088; # 2026-12-10 UTC
     reviewIntervalSec = 182 * 24 * 60 * 60;
   };
+  idr.reminders.grafana-render-key = {
+    description = ''
+      When Grafana omits renderKey from transport errors, remove
+      LogFilterPatterns in nix/grafana/service-module.nix and verify
+      grafana-image-renderer including the stopped renderer.
+    '';
+    lastReviewedAt = 1798588800;
+    reviewIntervalSec = 90 * 24 * 60 * 60;
+  };
 }
