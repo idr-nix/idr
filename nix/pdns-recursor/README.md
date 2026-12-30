@@ -131,7 +131,10 @@ in {
 };
 ```
 
-To serve a LAN, grant the same client subnet in PowerDNS and on
+For encrypted DNS on a LAN, put [dnsdist](../dnsdist/README.md) in
+front of the recursor and publish the gateway's TLS and HTTPS listeners.
+
+To serve plain DNS on a LAN, grant the same client subnet in PowerDNS and on
 both [published ports](../network/README.md#publish-ports). Keep
 loopback for local callers. Setting `incoming.allow_from` yourself
 replaces the default ACL, including any mesh client prefixes.

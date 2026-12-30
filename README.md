@@ -133,6 +133,7 @@ and run `nix run "git+https://github.com/idr-nix/idr" -- idr-mk-project .`
 - [Network namespaces](./nix/network/README.md)
 - [PowerDNS Authoritative Server](./nix/pdns/README.md)
 - [PowerDNS Recursor](./nix/pdns-recursor/README.md)
+- [dnsdist](./nix/dnsdist/README.md)
 - [Time synchronization](./nix/time/README.md)
 - [PCI device assignments](./nix/pci/README.md)
 - [Kubernetes on IDR](./docs/kubernetes.md)

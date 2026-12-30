@@ -5,10 +5,13 @@ top: {lib, ...}: {
       nodes,
       ...
     }: let
-      inherit (pkgs.pkgsLinux) pdns pdns-recursor;
+      inherit (pkgs.pkgsLinux) openssl pdns pdns-recursor;
       id = "d05000000002";
+      gatewayId = "d05000000003";
       psk.exec = "printf %s ${meshFixture.psk}";
       client = nodes.alpha.system.services.app.idr.pdns-recursor-client.checkout;
+      certificates = ../../envoy/checks/fixtures;
+      dig = lib.getExe' pkgs.pkgsLinux.dig "dig";
       # Each authority signs its own copy of the zone with a fresh key in the VM.
       directory = n:
         pkgs.writeTextDir "pdns.conf" ''
@@ -76,6 +79,10 @@ top: {lib, ...}: {
               meshId = meshFixture.instances.alpha.id;
               inherit psk;
             };
+            clients.edge = {
+              meshId = gatewayId;
+              inherit psk;
+            };
             settings.recursor = {
               hint_file = "no";
               forward_zones = forward config.idr.network.addresses.authority.ipv6 5301;
@@ -91,10 +98,63 @@ top: {lib, ...}: {
             idr.pdns-recursor-client.checkout.forward = ["corp.test"];
           };
           source2 = source "2";
+          # Start with only beta, then finish with only alpha.
+          resolver.systemd.service.wantedBy = lib.mkOverride 900 [];
+          gateway = {config, ...}: let
+            sources = ["192.168.1.2/32"];
+            bind = protocol: port: {
+              inherit protocol;
+              listen_address = "0.0.0.0:${toString port}";
+              tls.certificates = [
+                {
+                  certificate = config.idr.secrets.tls;
+                  key = config.idr.secrets.tls;
+                }
+              ];
+            };
+          in {
+            imports = [
+              top.self.modules.service.dnsdist
+              nodes.beta.system.services.resolver.idr.pdns-recursor.clients.edge.module
+            ];
+            idr.secrets.tls = {
+              sopsFile = certificates + "/vault-first.enc.json";
+              key = "tls-vault_cert_pem";
+            };
+            idr.network.links.physical.publish = {
+              dot = {
+                inherit sources;
+                proto = "tcp";
+                port = 853;
+                targetPort = 8853;
+              };
+              doh = {
+                inherit sources;
+                proto = "tcp";
+                port = 443;
+                targetPort = 8443;
+              };
+            };
+            idr.pdns-recursor-client.edge.forward = ["."];
+            idr.dnsdist.settings = {
+              acl = sources;
+              binds = [(bind "DoT" 8853) (bind "DoH" 8443)];
+              backends = [
+                {
+                  protocol = "Do53";
+                  address = "${config.idr.pdns-recursor-client.edge.listen}:53";
+                  health_checks.qname = "ns.corp.test.";
+                }
+              ];
+            };
+          };
         };
         specialisation.updated.configuration.system.services.resolver.idr.pdns-recursor.settings.recursor.forward_zones =
           lib.mkForce (forward config.idr.network.addresses.authority.ipv6 5302);
+        specialisation.updated.configuration.system.services.gateway.idr.secrets.tls.sopsFile =
+          lib.mkForce (certificates + "/vault-rotated.enc.json");
       };
+      nodes.beta.environment.systemPackages = [openssl];
       nodes.beta.system.services = {
         app.idr.mesh.peers.${id} = {inherit psk;};
         local-cache = {
@@ -120,21 +180,50 @@ top: {lib, ...}: {
 
         def query(host, tcp=False, service="app", name="api", port=${toString client.port}):
             server = f"@{host} -p {port}" if host else ""
-            return inside(f"${lib.getExe' pkgs.pkgsLinux.dig "dig"} +time=2 +tries=1 +dnssec +noall +comments +answer "
+            return inside(f"${dig} +time=2 +tries=1 +dnssec +noall +comments +answer "
                           f"{'+tcp' if tcp else '+notcp'} {server} {name}.corp.test. A", service)
+
+        def encrypted(transport, name="api", source="192.168.1.2"):
+            return (f"${dig} -b {source} @192.168.1.1 +{transport} +time=2 +tries=1 +dnssec +noall +comments +answer "
+                    f"+tls-hostname=vault.example.test +tls-ca=${certificates}/ca.pem {name}.corp.test. A")
+
+        def subject(port, cn):
+            return (f"openssl s_client -connect 192.168.1.1:{port} -servername vault.example.test "
+                    f"</dev/null 2>/dev/null | openssl x509 -noout -subject | grep -Fx 'subject=CN={cn}'")
 
         def answer(machine, command, ip):
             machine.wait_until_succeeds(command + f" | grep -F '{ip}'", timeout=45)
             reply = machine.succeed(command)
             assert "status: NOERROR" in reply and " ad;" in reply and ip in reply, reply
 
-        with subtest("two ready resolvers validate answers over UDP and TCP"):
+        transports = ["tls", "https=/dns-query"]
+        invocation = "systemctl show gateway.service -P InvocationID"
+        with subtest("the DNS gateway answers over TLS and HTTPS from an authorized LAN address"):
             setup_mesh()
+            beta.wait_for_unit("source1.service")
+            beta.wait_for_unit("resolver.service")
+            trust(beta, "${directory "1"}")
+            alpha.wait_for_unit("gateway.service")
+            alpha.fail("systemctl is-active resolver.service")
+            gateway = alpha.succeed(invocation).strip()
+            beta.succeed("ip address add 192.168.1.99/24 dev eth1")
+            for transport in transports:
+                answer(beta, encrypted(transport), "192.0.2.1")
+                beta.fail(encrypted(transport, source="192.168.1.99"))
+            for port in (853, 443):
+                beta.succeed(subject(port, "first"))
+            alpha.succeed(inside("curl -fsS http://127.0.0.1:8083/metrics", "gateway") +
+                          " | grep -E '^dnsdist_queries [1-9]'")
+            alpha.succeed("grep -E '^CapBnd:[[:space:]]+0+$' /proc/$(systemctl show gateway.service -P MainPID)/status")
+            scores = alpha.succeed("systemd-analyze security --no-pager --threshold=15 gateway.service gateway-recursor.service")
+            print([line for line in scores.splitlines() if "exposure level" in line])
+
+        with subtest("two ready resolvers validate answers over UDP and TCP"):
+            alpha.succeed("systemctl start resolver.service")
+            alpha.wait_for_unit("source1.service")
+            trust(alpha, "${directory "1"}")
             addresses = []
             for machine in members.values():
-                machine.wait_for_unit("source1.service")
-                machine.wait_for_unit("resolver.service")
-                trust(machine, "${directory "1"}")
                 link = json.loads(machine.succeed(inside("ip -j -6 addr show dev idr-mesh", "resolver")))
                 address = link[0]["addr_info"][0]["local"]
                 addresses.append(address)
@@ -163,15 +252,22 @@ top: {lib, ...}: {
                           " | grep -E '^pdns_recursor_packetcache_hits [1-9]'")
 
         with subtest("forward zone reload invalidates the cache and checks the new signer"):
-            invocation = "systemctl show resolver.service -P InvocationID"
-            before = alpha.succeed(invocation).strip()
+            resolver = "systemctl show resolver.service -P InvocationID"
+            before = alpha.succeed(resolver).strip()
             alpha.succeed("/run/booted-system/specialisation/updated/bin/switch-to-configuration test", timeout=90)
-            assert before and alpha.succeed(invocation).strip() == before
+            assert before and alpha.succeed(resolver).strip() == before
             alpha.wait_until_succeeds(query(addresses[0]) + " | grep 'status: SERVFAIL'", timeout=30)
             trust(alpha, "${directory "2"}")
             answer(alpha, query(addresses[0]), "192.0.2.2")
             beta.succeed("systemctl stop resolver.service")
             alpha.wait_until_succeeds(query("", name="fresh") + " | grep -F '192.0.2.2'", timeout=60)
+
+        with subtest("the same gateway serves the renewed certificate and follows the replacement resolver"):
+            for port in (853, 443):
+                beta.wait_until_succeeds(subject(port, "rotated"), timeout=30)
+            for transport in transports:
+                answer(beta, encrypted(transport, name="fresh"), "192.0.2.2")
+            assert gateway and alpha.succeed(invocation).strip() == gateway
       '';
     });
   };
