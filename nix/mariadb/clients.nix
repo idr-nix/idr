@@ -147,6 +147,7 @@ in {
           server = {
             inherit unit namespace;
             inherit (cfg) port;
+            galera = cfg.galera.enable;
             inherit (mesh) id;
             peer = mesh.peers.${config.meshId}.module or (throw "Enable the mesh on ${unit} and set idr.mariadb.clients.${name}.psk for this mesh client.");
           };

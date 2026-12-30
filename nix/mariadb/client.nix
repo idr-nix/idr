@@ -51,7 +51,7 @@ in {
         if local
         then "127.0.0.1"
         else "${server.id}.mesh";
-      inherit (server) port;
+      inherit (server) port galera;
       user = client.activeUser;
       inherit password;
       passwordFile = toString password.path;

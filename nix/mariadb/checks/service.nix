@@ -8,6 +8,7 @@ top: {lib, ...}: {
       secret = value: {exec = "printf %s ${lib.escapeShellArg value}";};
       psk = secret meshFixture.psk;
       shopId = "ad0000000002";
+      migrationId = "ad0000000003";
       privileges = ["CREATE" "INSERT" "SELECT"];
       services = nodes.alpha.system.services;
       prepared = services.ledger.idr.mariadb.clients.editor.logins.editor-b.password;
@@ -37,6 +38,12 @@ top: {lib, ...}: {
             password = secret "public-test-shop";
             databases.shop_orders = {inherit privileges;};
           };
+          clients.schema = {
+            meshId = migrationId;
+            inherit psk;
+            password = secret "public-test-schema";
+            databases.shop_orders.privileges = privileges ++ ["UPDATE"];
+          };
         };
       };
       nodes.alpha = machine: {
@@ -44,6 +51,20 @@ top: {lib, ...}: {
         # alpha also runs etcd and the private database.
         virtualisation.memorySize = lib.mkForce 2048;
         idr.network.namespaces.ledger = {};
+        system.services.schema = {
+          imports = [
+            top.self.modules.service.goose
+            machine.config.system.services.orders.idr.mariadb.clients.schema.module
+          ];
+          idr.mesh.id = migrationId;
+          idr.goose.migrationsDirs = [
+            (pkgs.writeTextDir "001_items.sql" ''
+              -- +goose Up
+              CREATE TABLE items (id INT PRIMARY KEY);
+              INSERT INTO items VALUES (@@session.wsrep_sync_wait);
+            '')
+          ];
+        };
         system.services.shop = {config, ...}: {
           imports = [machine.config.system.services.orders.idr.mariadb.clients.shop.module];
           idr.mesh.id = shopId;
@@ -57,6 +78,7 @@ top: {lib, ...}: {
           imports = [top.self.modules.service.mariadb];
           idr.network.join = "ledger";
           idr.dataDirs.default.path = "/srv/ledger";
+          idr.mariadb.port = 3307;
           idr.secrets.editor = {
             sopsFile = ../../testing/fixtures/runtime-secrets/generated.enc.json;
             format = "json";
@@ -66,8 +88,22 @@ top: {lib, ...}: {
           idr.mariadb.clients.editor = {
             rotation.names = ["editor" "editor-b" "editor-c"];
             password = config.idr.secrets.editor;
-            databases.ledger = {inherit privileges;};
+            databases.ledger.privileges = privileges ++ ["UPDATE"];
           };
+        };
+        system.services.migrate = {
+          imports = [
+            top.self.modules.service.goose
+            machine.config.system.services.ledger.idr.mariadb.clients.editor.module
+          ];
+          idr.network.join = "ledger";
+          idr.goose.migrationsDirs = [
+            (pkgs.writeTextDir "001_items.sql" ''
+              -- +goose Up
+              CREATE TABLE items (id INT PRIMARY KEY);
+              INSERT INTO items SELECT 1 FROM goose_lock WHERE locked AND SUBSTRING_INDEX(CURRENT_USER(), '@', 1) = 'editor';
+            '')
+          ];
         };
         system.services.editor = {config, ...}: let
           load = "${pkgs.pkgsLinux.coreutils}/bin/cp --remove-destination ${config.idr.mariadb-client.editor.credentials.path} /run/editor/login";
@@ -87,8 +123,19 @@ top: {lib, ...}: {
         # MariaDB 11.4 cannot run past January 2038, and clients refuse its
         # generated certificate after ten years. This copy of the shared
         # promoted fixture expires in 2035, before both.
-        specialisation.rotated.configuration.system.services.ledger.idr.secrets.editor.sopsFile =
-          lib.mkForce ./fixtures/promoted.enc.json;
+        specialisation.rotated.configuration.system.services = {
+          ledger.idr.secrets.editor.sopsFile = lib.mkForce ./fixtures/promoted.enc.json;
+          migrate = {
+            # Hold the new migration until MariaDB refuses the outgoing login.
+            systemd.service.unitConfig.ConditionPathExists = "/run/advance-schema";
+            idr.goose.migrationsDirs = [
+              (pkgs.writeTextDir "002_more.sql" ''
+                -- +goose Up
+                INSERT INTO items SELECT 5 FROM goose_lock WHERE locked AND SUBSTRING_INDEX(CURRENT_USER(), '@', 1) = 'editor-b';
+              '')
+            ];
+          };
+        };
       };
 
       testScript = ''
@@ -114,10 +161,6 @@ top: {lib, ...}: {
                 f"--host={endpoint['host']} --port={endpoint['port']} -Ne {shlex.quote(statement)}",
                 app,
             )
-
-        def create(app, login):
-            statement = f"CREATE TABLE IF NOT EXISTS {tables[app]} (id INT PRIMARY KEY)"
-            alpha.wait_until_succeeds(query(app, login, statement), timeout=60)
 
         # A retry after a lost reply finds its row already written.
         def add(app, login, number):
@@ -156,8 +199,8 @@ top: {lib, ...}: {
             alpha.wait_for_unit("shop.service")
             save_login("shop", "shop", inside("cat /run/credentials/shop.service/password", "shop"))
             save_login("wrong", "shop", "echo public-test-wrong")
-            create("shop", "shop")
-            add("shop", "shop", 1)
+            alpha.wait_for_unit("schema.service")
+            alpha.wait_until_succeeds(query("shop", "shop", rows("shop")) + " | grep -Fx 1", timeout=60)
             denied("shop", "wrong")
             denied("shop", "shop", "DELETE FROM shop_orders.items", 1142)
             # An unescaped underscore in the grant would match this name too.
@@ -181,6 +224,7 @@ top: {lib, ...}: {
             beta.crash()
             wait_synced(alpha, 2)
             wait_synced(gamma, 2)
+            alpha.succeed("systemctl restart schema")
             add("shop", "shop", 3)
             beta.start()
             for machine in members.values():
@@ -193,8 +237,10 @@ top: {lib, ...}: {
             alpha.wait_for_unit("editor.service")
             loaded = inside("cat /run/editor/login", "editor")
             save_login("initial", "editor", loaded + " | jq -r .password")
-            create("editor", "initial")
-            add("editor", "initial", 1)
+            alpha.wait_for_unit("migrate.service")
+            assert alpha.succeed(query("editor", "initial", rows("editor"))).strip() == "1"
+            security = alpha.succeed("systemd-analyze security --no-pager --threshold=15 migrate.service")
+            print(security.splitlines()[-1])
             alpha.fail("test -e /run/idr-mesh-agent/registered/ledger")
             outside = f"{client} --no-defaults --protocol=tcp --connect-timeout=4 --host=192.168.1.1 --port={endpoints['editor']['port']} -e 'SELECT 1' 2>&1"
             # Without a route to alpha, the refusal would prove nothing.
@@ -226,6 +272,10 @@ top: {lib, ...}: {
             denied("editor", "mixed")
             assert alpha.succeed(query("editor", "promoted", rows("editor"))).strip() == "1,2,3,4"
             assert alpha.succeed(invocation) == before
+
+        with subtest("Goose continues the same history with the promoted login"):
+            alpha.succeed("touch /run/advance-schema", "systemctl start migrate")
+            assert alpha.succeed(query("editor", "promoted", rows("editor"))).strip() == "1,2,3,4,5"
       '';
     });
   };

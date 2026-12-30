@@ -86,6 +86,52 @@ system.services.shop-db.idr.postgresql = {
 the same way. Use the service's `idr.yugabytedb` for `db`. Set
 `ysql.databases.shop.owner` to `"shop_migrate"`.
 
+### Use MariaDB
+
+Give Goose a separate login in the [MariaDB role](../mariadb/README.md#database-role).
+Grant `CREATE`, `SELECT`, `INSERT` and `UPDATE` for the history and lock
+tables, plus the privileges the migrations need.
+
+```nix
+# In the orders role
+system.services.orders.idr.mariadb.clients.shop_migrate = {
+  meshId = "cccccccccccc";
+  psk = {sopsFile = ./migrate.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  password = {sopsFile = ./migrate.enc.json; key = "password"; generate.password = {};};
+  rotation.names = ["shop_migrate" "shop_migrate_b" "shop_migrate_c"];
+  databases.orders.privileges = ["CREATE" "SELECT" "INSERT" "UPDATE" "ALTER"];
+};
+```
+
+If an existing login needs a new privilege such as `ALTER`, deploy the
+grant first. Verify it with `SHOW GRANTS` in a fresh session as the
+migrator on each member. Then deploy the migration. Goose can connect
+before the grant takes effect and stops if the migration fails.
+
+Use this `migrate` in the shop role. Goose selects the `mysql` driver,
+connects to the client's host and port and reads the active login's
+password at startup. [Promoting a login](../mariadb/README.md#rotate-a-login)
+restarts Goose. Omit `database` when the client has just one database.
+
+```nix
+  db = top.self.nixosConfigurations.db1.config.system.services.orders.idr.mariadb;
+  migrate = {
+    imports = [
+      top.inputs.idr.modules.service.goose
+      db.clients.shop_migrate.module
+    ];
+    idr.goose = {
+      database = "orders";
+      migrationsDirs = ["${shop}/share/db/migrations"];
+    };
+  };
+```
+
+On Galera, Goose sets [`wsrep_sync_wait=1`](../mariadb/README.md#applications)
+so a new connection sees the migration history after failover. To override
+the imported connection, set `driver`, `dbString` and any `password` yourself.
+Include `wsrep_sync_wait=1` in a custom Galera connection string.
+
 ### Write SQL migrations
 
 From the shop's source directory, create one file per change with the
@@ -118,7 +164,8 @@ late.
 
 With `-- +goose NO TRANSACTION`, make the migration safe to repeat after
 a partial failure. Do the same if the database commits schema changes
-separately, as YugabyteDB does by default.
+separately, as [MariaDB](https://mariadb.com/docs/server/reference/sql-statements/transactions/sql-statements-that-cause-an-implicit-commit)
+and YugabyteDB do by default.
 
 ### Start an application after migrations
 
@@ -192,11 +239,15 @@ Goose runs at boot and when its migration inputs change. Include
 [activation timeout](../../docs/deployment.md#connection-settings-and-timeouts).
 
 PostgreSQL and YSQL use a session lock. If you supply `dbString`, connect
-directly or through a session pool. MySQL uses Goose's lock table.
+directly or through a session pool. MySQL and MariaDB share one lock
+in `goose_lock` per database, even across different history tables.
 
 With locking, several migrators can start together. Each checks for
 pending migrations after it acquires the lock. Set
 `migrationLockTimeoutSeconds` above the longest expected migration.
+On Galera, run one migrator for the cluster. The lock lease can expire
+while a [schema change blocks writes](https://mariadb.com/docs/galera-cluster/galera-management/general-operations/performing-schema-upgrades-in-galera-cluster)
+on all members.
 With other drivers or with `migrationLock = false`, run one migrator at a
 time per database.
 

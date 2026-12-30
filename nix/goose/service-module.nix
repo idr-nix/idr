@@ -8,10 +8,19 @@ top: {
   inherit (systemdPackage.stdenv.hostPlatform) system;
   pkgs = top.inputs.nixpkgs.legacyPackages.${system};
   cfg = config.idr.goose;
-  clients =
+  postgresClients =
     lib.attrValues (config.idr.postgresql-client or {})
     ++ lib.attrValues (config.idr.yugabytedb-client or {});
+  mariaClients = lib.attrValues (config.idr.mariadb-client or {});
   fromClient = cfg.dbString == null;
+  maria =
+    if fromClient && postgresClients == [] && lib.length mariaClients == 1
+    then lib.head mariaClients
+    else null;
+  password =
+    if maria != null
+    then maria.password
+    else cfg.password;
   secret = top.idr-lib.isSecret cfg.dbString;
   inlinePassword =
     lib.isString cfg.dbString
@@ -82,7 +91,11 @@ in {
     };
     driver = mkOption {
       type = types.nonEmptyStr;
-      default = "postgres";
+      default =
+        if maria != null
+        then "mysql"
+        else "postgres";
+      defaultText = lib.literalMD "`mysql` for a connection supplied by a MariaDB client, otherwise `postgres`.";
       example = "mssql";
       description = "Goose driver name, as in GOOSE_DRIVER.";
     };
@@ -92,8 +105,17 @@ in {
       description = ''
         The connection string for the driver (`GOOSE_DBSTRING`). Supply a
         public string or a runtime secret. With `null`, Goose uses one
-        imported PostgreSQL or YugabyteDB client.
+        imported PostgreSQL, YugabyteDB or MariaDB client.
       '';
+    };
+    database = mkOption {
+      type = types.nullOr types.nonEmptyStr;
+      default =
+        if maria != null && lib.length maria.databases == 1
+        then lib.head maria.databases
+        else null;
+      defaultText = lib.literalMD "The imported MariaDB client's only database, otherwise `null`.";
+      description = "Which of the imported MariaDB client's databases to migrate.";
     };
     password = mkOption {
       type = types.nullOr top.idr-lib.types.secret;
@@ -149,8 +171,26 @@ in {
   config = {
     assertions = [
       {
-        assertion = !fromClient || (postgres && lib.length clients == 1);
-        message = "Set idr.goose.dbString or import exactly one database client (PostgreSQL or YugabyteDB) in ${config.systemd.unitName}.";
+        assertion =
+          !fromClient
+          || (postgres && lib.length postgresClients == 1 && mariaClients == [])
+          || (cfg.driver == "mysql" && maria != null);
+        message = "Set idr.goose.dbString or import exactly one database client matching the driver (PostgreSQL, YugabyteDB or MariaDB) in ${config.systemd.unitName}.";
+      }
+      {
+        assertion =
+          if maria != null
+          then lib.elem cfg.database maria.databases
+          else cfg.database == null;
+        message = "Use idr.goose.database only with an imported MariaDB connection. Select one of its declared databases when the client has several.";
+      }
+      {
+        assertion = maria == null || !lib.hasInfix ":" maria.user;
+        message = "The MySQL driver cannot represent a colon in the MariaDB login for Goose.";
+      }
+      {
+        assertion = maria == null || maria.onChange == "restart";
+        message = "Keep the MariaDB client's onChange = \"restart\" for Goose, which reads credentials at startup.";
       }
       {
         assertion = cfg.password == null || (lib.isString cfg.dbString && builtins.match "([^:/?#]+://)?[^:@/?#]+@.*" cfg.dbString != null);
@@ -190,7 +230,7 @@ in {
         "-connect-timeout=${toString cfg.connectTimeoutSeconds}s"
         "-lock-timeout=${toString lockTimeout}"
       ]
-      ++ lib.optional (cfg.password != null) "-password"
+      ++ lib.optional (password != null) "-password"
       ++ lib.optional cfg.allowMissing "-allow-missing";
     systemd.service = {
       # Run with the start jobs. Restarting before multi-user.target can
@@ -201,12 +241,16 @@ in {
         GOOSE_MIGRATION_DIR = "${migrations}";
         GOOSE_TABLE = escape cfg.migrationsTable;
         GOOSE_DBSTRING = lib.mkIf (!secret && !inlinePassword) (
-          if fromClient
-          then "sslmode=disable"
-          else escape cfg.dbString
+          if !fromClient
+          then escape cfg.dbString
+          else if maria != null && cfg.database != null
+          then
+            escape "${maria.user}@tcp(${maria.host}:${toString maria.port})/${lib.escapeURL cfg.database}"
+            + lib.optionalString maria.galera "?wsrep_sync_wait=1"
+          else "sslmode=disable"
         );
         # Keep the imported libpq environment but bypass transaction pooling.
-        PGPORT = lib.mkIf (fromClient && lib.length clients == 1) (toString (lib.head clients).port);
+        PGPORT = lib.mkIf (fromClient && lib.length postgresClients == 1) (toString (lib.head postgresClients).port);
       };
       serviceConfig = {
         Type = "oneshot";
@@ -225,7 +269,7 @@ in {
         DynamicUser = true;
         LoadCredential =
           lib.optional secret "dbstring:${cfg.dbString.path}"
-          ++ lib.optional (cfg.password != null) "password:${cfg.password.path}";
+          ++ lib.optional (password != null) "password:${password.path}";
       };
     };
   };

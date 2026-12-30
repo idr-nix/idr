@@ -15,6 +15,7 @@ in {
       options = {
         host = read types.str "Mesh name of the ready servers, or the local address.";
         port = read types.port "MariaDB port.";
+        galera = read types.bool "Whether the server belongs to a Galera cluster.";
         user = read types.str "Active login.";
         password = read top.idr-lib.types.secret "Password of the active login, for settings that take a secret.";
         passwordFile = read types.str "Runtime path of the password file for the active login.";

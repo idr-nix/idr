@@ -73,7 +73,38 @@ top: {lib, ...}: {
           hash = migration "starrocks" "shop:a#b@c@tcp(db:3306)/shop";
         };
         public = "shop@tcp(db:3306)/shop@west";
-        examples.system.services = invalid // {valid = migration "mysql" public;};
+        maria = settings: {
+          imports = [migrator cases.system.services.store.idr.mariadb.clients.schema.module];
+          idr.network.join = "store";
+          idr.goose = settings;
+        };
+        examples = {
+          idr.network.namespaces.store = {};
+          system.services =
+            invalid
+            // {
+              valid = migration "mysql" public;
+              store = {
+                imports = [top.self.modules.service.mariadb];
+                idr.network.join = "store";
+                idr.dataDirs.default.path = "/srv/store";
+                idr.mariadb.clients.schema = {
+                  inherit password;
+                  databases = {
+                    shop = {};
+                    "shop?west" = {};
+                  };
+                };
+              };
+              ambiguous = maria {};
+              unknown = maria {database = "other";};
+              selected = maria {database = "shop?west";};
+              explicit = maria {
+                driver = "mysql";
+                dbString = public;
+              };
+            };
+        };
         cases = (extendModules {modules = [examples];}).config;
         refused = name:
           lib.any (a: !a.assertion && lib.hasInfix "Keep passwords" a.message) cases.system.services.${name}.assertions
@@ -86,6 +117,15 @@ top: {lib, ...}: {
               && lib.all (a: a.assertion) cases.system.services.valid.assertions
               && cases.systemd.services.valid.environment.GOOSE_DBSTRING == public;
             message = "Goose must reject inline MySQL passwords and allow @ in a database name.";
+          }
+          {
+            assertion =
+              lib.all (name: lib.any (a: !a.assertion && lib.hasInfix "idr.goose.database" a.message) cases.system.services.${name}.assertions) ["ambiguous" "unknown"]
+              && lib.all (name: lib.all (a: a.assertion) cases.system.services.${name}.assertions) ["selected" "explicit"]
+              && cases.systemd.services.selected.environment.GOOSE_DBSTRING == "schema@tcp(127.0.0.1:3306)/shop%%3Fwest"
+              && cases.systemd.services.explicit.environment.GOOSE_DBSTRING == public
+              && !(lib.elem "-password" cases.system.services.explicit.process.argv);
+            message = "Goose must select a declared MariaDB database or respect an explicit connection and its own credentials.";
           }
         ];
         system.services.orders = {

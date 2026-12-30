@@ -54,7 +54,8 @@ relying on redundancy.
 IDR creates each database named under `clients`. Set its `characterSet`
 and `collation` under `databases` at creation, or declare it there without
 granting any access. The shop can read and change rows in `orders`. Use a
-separate login for schema changes. Create InnoDB tables with primary keys
+separate login for [schema changes with Goose](../goose/README.md#use-mariadb).
+Create InnoDB tables with primary keys
 for [replication](https://mariadb.com/docs/galera-cluster/reference/mariadb-galera-cluster-known-limitations).
 
 One member applies database, login and grant declarations after
@@ -67,11 +68,12 @@ remain. Check `journalctl -u orders-provision` on the members for errors.
 ### Applications
 
 Import the client module from any machine running the role. Here the shop
-reads a JSON file containing `user` and `password` on startup and on SIGHUP.
+reads a JSON file containing `user` and `password` on startup and on SIGHUP,
+and runs `DB_INIT_SQL` on each new connection when set.
 
 ```nix
 # In the shop role
-system.services.shop = {config, ...}: let
+system.services.shop = {config, lib, ...}: let
   orders = top.self.nixosConfigurations.db1.config.system.services.orders;
   db = config.idr.mariadb-client.shop;
 in {
@@ -84,6 +86,7 @@ in {
       DB_HOST = db.host;
       DB_PORT = toString db.port;
       DB_NAME = "orders";
+      DB_INIT_SQL = lib.mkIf db.galera "SET SESSION wsrep_sync_wait = 1";
       DB_CREDENTIALS_FILE = db.credentials.path;
     };
     serviceConfig.ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
@@ -102,7 +105,10 @@ member leaves. Any ready member can accept writes. On a
 [transaction conflict](https://mariadb.com/docs/galera-cluster/galera-architecture/certification-based-replication),
 retry the whole transaction, including when error 1213 comes from
 `COMMIT`. If the connection drops during commit, check the outcome
-before retrying. To read a previous write from a different member, set
+before retrying.
+
+`db.galera` is true for a Galera cluster. To read a previous write
+from a different member, set
 [`wsrep_sync_wait`](https://mariadb.com/docs/galera-cluster/reference/galera-cluster-system-variables#wsrep_sync_wait)
 to `1` on the reading session. Reads then wait for that member to catch up.
 
