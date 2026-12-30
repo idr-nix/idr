@@ -83,26 +83,32 @@ external provider through an egress.
 
 ### Checks offered by applications
 
-An application can export a check for any monitor to import. This worker
-serves its health check on port 8081. The [peer grant](../mesh/README.md#firewall)
-allows probes from `status`. Importing the check alone grants no access.
+An application can offer a [mesh health check](../mesh/README.md#health-checks-and-rolling-restarts)
+to Gatus. This worker serves the same path on loopback and on its mesh
+interface. The [peer grant](../mesh/README.md#firewall) allows probes from
+`status`. Importing the check alone grants no access.
 
 ```nix
 # In the worker role
-system.services.worker = {
+system.services.worker = {config, ...}: {
   # ... the worker process
   imports = [top.inputs.idr.modules.service.gatus-endpoints];
   idr.mesh.id = workerId;
+  idr.mesh.healthChecks.ready.http = {
+    port = 8081;
+    path = "/health";
+  };
   idr.mesh.peers.${statusId} = {
     psk = {sopsFile = ./status-worker.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    inbound.health = {proto = "tcp"; port = 8081;};
+    inbound.health = {proto = "tcp"; inherit (config.idr.mesh.healthChecks.ready.http) port;};
   };
-  idr.gatus-endpoints.queue.settings = {
-    name = "Queue";
-    group = "Store";
-    url = "http://${workerId}.mesh:8081/health";
-    interval = "1m";
-    conditions = ["[STATUS] == 200"];
+  idr.gatus-endpoints.queue = {
+    healthCheck = "ready";
+    settings = {
+      name = "Queue";
+      group = "Store";
+      interval = "1m";
+    };
   };
 };
 
@@ -115,8 +121,18 @@ in [
 ];
 ```
 
-Import the check from one replica. The URL reaches a ready instance of
-the worker. If the check takes a generated secret, declare it in the
+Import the check from one replica. Gatus probes `<workerId>.mesh` and
+measures the service through a ready instance. A loopback-only listener
+cannot serve this probe. For HTTPS, the certificate must cover the name
+Gatus uses.
+
+`healthCheck` reuses the port and timeout for HTTP, TCP or overall gRPC
+health. HTTP also reuses the path, TLS and expected status, without
+following redirects. Set the Gatus interval separately. Extra
+`settings.conditions` join the generated conditions. For an independent
+check, omit `healthCheck` and set `settings.url` and `settings.conditions`.
+
+If the check takes a generated secret, declare it in the
 worker's `idr.secrets` and reference it from the check. Use a separate SOPS
 file readable by the monitor's machines.
 

@@ -5,8 +5,40 @@ top: {
   systemdPackage,
   ...
 }: let
-  inherit (lib) mkOption types;
+  inherit (lib) mkDefault mkOption types;
   inherit (top) idr-lib;
+  mesh = config.idr.mesh or {};
+  fromCheck = name: let
+    check = mesh.healthChecks.${name} or (throw "No idr.mesh.healthChecks.${name} for this Gatus endpoint.");
+    inherit (check) http tcp grpc;
+    target = probe: "${mesh.id}.mesh:${toString probe.port}";
+    endpoint =
+      if http != null
+      then {
+        url = mkDefault "http${lib.optionalString http.tls "s"}://${target http}${http.path}";
+        conditions = ["[STATUS] == ${toString http.status}"];
+      }
+      else if tcp != null
+      then {
+        url = mkDefault "tcp://${target tcp}";
+        conditions = ["[CONNECTED] == true"];
+      }
+      else if grpc != null && grpc.service == ""
+      then {
+        url = mkDefault "grpc://${target grpc}";
+        conditions = ["[CONNECTED] == true" "[BODY].status == SERVING"];
+      }
+      else throw "Gatus can reuse idr.mesh.healthChecks.${name} only for HTTP, TCP or gRPC with an empty service name. Supply native endpoint settings instead.";
+  in
+    assert lib.assertMsg (mesh.enable or false) "A Gatus endpoint using healthCheck needs an enabled mesh service.";
+      endpoint
+      // {
+        client =
+          {
+            timeout = mkDefault "${toString check.timeoutSeconds}s";
+          }
+          // lib.optionalAttrs (http != null) {ignore-redirect = mkDefault true;};
+      };
   inherit
     (idr-lib.types.jsonMergedBy {
       key = _: null;
@@ -35,6 +67,15 @@ in {
       ...
     }: {
       options = {
+        healthCheck = mkOption {
+          type = types.nullOr types.nonEmptyStr;
+          default = null;
+          description = ''
+            Name of an HTTP, TCP or overall gRPC check in this service's
+            idr.mesh.healthChecks. Probe the service's mesh name instead of
+            the instance's local host. Use a listener reachable by the monitor.
+          '';
+        };
         settings = mkOption {
           type = types.lazyAttrsOf json;
           description = "One Gatus endpoint, with its attribute name as the default display name.";
@@ -46,7 +87,9 @@ in {
         };
       };
       config = {
-        settings.name = lib.mkDefault name;
+        settings =
+          {name = mkDefault name;}
+          // lib.optionalAttrs (config.healthCheck != null) (fromCheck config.healthCheck);
         module.idr.gatus.settings.endpoints = [(idr-lib.mapSettingsSecrets source config.settings)];
       };
     }));

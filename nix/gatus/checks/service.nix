@@ -8,13 +8,16 @@ top: {lib, ...}: {
     }: let
       id = "6a7000000001";
       passwordId = "6a7000000002";
-      appId = meshFixture.instances.alpha.id;
       inherit (postgresqlFixture) psk;
-      probe = {
+      cadence = {
         group = "api";
         interval = "1s";
-        conditions = ["[STATUS] == 200"];
       };
+      probe =
+        cadence
+        // {
+          conditions = ["[STATUS] == 200"];
+        };
       selfCheck =
         probe
         // {
@@ -32,6 +35,7 @@ top: {lib, ...}: {
             top.self.modules.service.gatus
             nodes.alpha.system.services.orders.idr.postgresql.clients.monitor.module
             nodes.alpha.system.services.app.idr.gatus-endpoints.checkout.module
+            nodes.alpha.system.services.app.idr.gatus-endpoints.listener.module
             nodes.alpha.system.services.app.idr.mesh.peers.${id}.module
           ];
           idr.mesh = {
@@ -62,12 +66,22 @@ top: {lib, ...}: {
         app = {
           imports = [top.self.modules.service.gatus-endpoints];
           idr.mesh.peers.${id}.psk = psk;
-          idr.gatus-endpoints.checkout.settings =
-            probe
-            // {
-              name = "Checkout";
-              url = "http://${appId}.mesh:8080/";
+          idr.mesh.healthChecks = {
+            missing.http = {
+              port = 8080;
+              path = "/missing";
+              status = 404;
             };
+            listening.tcp.port = 8080;
+          };
+          idr.gatus-endpoints.checkout = {
+            healthCheck = "missing";
+            settings = cadence // {name = "Checkout";};
+          };
+          idr.gatus-endpoints.listener = {
+            healthCheck = "listening";
+            settings = cadence;
+          };
         };
         monitor.idr.gatus.settings.endpoints = [selfCheck];
       };
@@ -126,6 +140,10 @@ top: {lib, ...}: {
             alpha.wait_for_unit("idr-etcd-rbac-main.service")
             alpha.succeed("systemctl start app.service")
             alpha.wait_until_succeeds(checkout + healthy, timeout=120)
+            assert json.loads(alpha.succeed(checkout))["results"][-1]["status"] == 404
+            alpha.wait_until_succeeds(history("listener") + healthy, timeout=30)
+            scores = alpha.succeed("systemd-analyze security --no-pager --threshold=15 monitor.service")
+            print([line for line in scores.splitlines() if "exposure level" in line])
             alpha.wait_until_succeeds(history("self") + healthy, timeout=30)
             address = alpha.wait_until_succeeds(inside("getent ahostsv6 ${id}.mesh"), timeout=60).split()[0]
             alpha.fail(request(address))
@@ -145,6 +163,7 @@ top: {lib, ...}: {
         with subtest("the application outage is visible in the API and telemetry"):
             alpha.succeed("systemctl stop app.service")
             alpha.wait_until_succeeds(checkout + """ | jq -e '.events[-1].type == "UNHEALTHY"'""", timeout=45)
+            alpha.wait_until_succeeds(history("listener") + """ | jq -e '.results[-1].success == false'""", timeout=30)
             outage = json.loads(alpha.succeed(checkout))["events"][-1]
             alpha.wait_until_succeeds(metrics + """ | grep '^gatus_results_endpoint_success{.*key="api_checkout".*} 0$'""", timeout=30)
             previous = json.loads(alpha.succeed(history("self")))["results"][-1]
@@ -166,6 +185,7 @@ top: {lib, ...}: {
             query(alpha, "ALTER ROLE probe PASSWORD 'second:key'")
             beta.succeed("/run/booted-system/specialisation/paused/bin/switch-to-configuration test", timeout=90)
             beta.wait_until_succeeds(checkout + healthy, timeout=60)
+            beta.wait_until_succeeds(history("listener") + healthy, timeout=30)
             events = json.loads(beta.succeed(checkout))["events"]
             assert outage in events and events[-1]["type"] == "HEALTHY", events
             assert previous in json.loads(beta.succeed(history("self")))["results"]
