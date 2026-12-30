@@ -8,6 +8,9 @@ top: {lib, ...}: {
     }: let
       id = "d05000000001";
       apiKey = "public-test-pdns-key";
+      fixtures = import ../../authelia/checks/fixtures.nix {pkgs = pkgs.pkgsLinux;};
+      typed = suffix: {"@type" = "type.googleapis.com/envoy.extensions.${suffix}";};
+      policy = config: config.system.services.app.idr.mta-sts."example.test";
       rrsets = changed:
         {
           "api.example.test.".A = {
@@ -79,9 +82,74 @@ top: {lib, ...}: {
       defaults = {config, ...}: let
         primary = config.idr.network.addresses.authority.ipv6;
         secondary = config.idr.network.addresses.replica.ipv6;
+        sts = policy config;
       in {
         imports = [(lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})];
         idr.network.namespaces.replica = {};
+        system.services.app = {
+          imports = [top.self.modules.service.mta-sts];
+          idr.mta-sts."example.test".mx = ["mx.example.test" "*.backup.test"];
+        };
+        system.services.ingress = {config, ...}: {
+          imports = [top.self.modules.service.envoy];
+          idr.network.join = "replica";
+          idr.secrets.tls.exec = "cat ${fixtures}/wildcard.pem";
+          idr.envoy.resources = {
+            routes = [
+              {
+                name = "https";
+                virtual_hosts = [sts.virtualHost];
+              }
+            ];
+            secrets = [
+              {
+                name = "wildcard";
+                tls_certificate = {
+                  certificate_chain = config.idr.secrets.tls;
+                  private_key = config.idr.secrets.tls;
+                };
+              }
+            ];
+            listeners = [
+              {
+                name = "https";
+                address.socket_address = {
+                  address = "::1";
+                  port_value = 443;
+                };
+                filter_chains = [
+                  {
+                    transport_socket = {
+                      name = "envoy.transport_sockets.tls";
+                      typed_config =
+                        typed "transport_sockets.tls.v3.DownstreamTlsContext"
+                        // {
+                          common_tls_context.tls_certificate_sds_secret_configs = [{name = "wildcard";}];
+                        };
+                    };
+                    filters = [
+                      {
+                        name = "envoy.filters.network.http_connection_manager";
+                        typed_config =
+                          typed "filters.network.http_connection_manager.v3.HttpConnectionManager"
+                          // {
+                            stat_prefix = "https";
+                            rds.route_config_name = "https";
+                            http_filters = [
+                              {
+                                name = "envoy.filters.http.router";
+                                typed_config = typed "filters.http.router.v3.Router";
+                              }
+                            ];
+                          };
+                      }
+                    ];
+                  }
+                ];
+              }
+            ];
+          };
+        };
         system.services.authority = {config, ...}: {
           imports = [
             top.self.modules.service.pdns
@@ -110,7 +178,7 @@ top: {lib, ...}: {
               zones."example.test." = {
                 nameservers = ["ns1.example.net." "ns2.example.net."];
                 imports = lib.attrValues nodes.alpha.system.services.app.idr.dns.records;
-                rrsets = rrsets false;
+                rrsets = rrsets false // sts.rrsets;
               };
             };
           };
@@ -135,12 +203,17 @@ top: {lib, ...}: {
             };
           };
         };
-        specialisation.updated.configuration.system.services.authority.idr.pdns.provision.zones."example.test.".rrsets =
-          lib.mkForce (rrsets true);
+        specialisation.updated.configuration = {config, ...}: {
+          system.services.app.idr.mta-sts."example.test".mode = "enforce";
+          system.services.authority.idr.pdns.provision.zones."example.test.".rrsets =
+            lib.mkForce (rrsets true // (policy config).rrsets);
+        };
       };
 
       testScript = ''
         ${meshFixture.script}
+        import base64
+        import re
         import shlex
 
         lease_file = "/run/idr-mesh/leases/pdns-provision.json"
@@ -164,9 +237,22 @@ top: {lib, ...}: {
         def serial(machine):
             return json.loads(machine.succeed(api()))["serial"]
 
+        def check_policy(machine, mode):
+            fetch = ("curl --silent --show-error --noproxy '*' --max-time 5 --cacert ${fixtures}/ca.pem "
+                     "--resolve mta-sts.example.test:443:[::1] --write-out '%{http_code} %{content_type}' "
+                     "https://mta-sts.example.test/.well-known/mta-sts.txt")
+            machine.wait_for_unit("ingress.service")
+            body = base64.b64decode(machine.succeed(inside(fetch + " | base64 -w0", "replica")))
+            assert body == (f"version: STSv1\r\nmode: {mode}\r\nmx: *.backup.test\r\n"
+                            "mx: mx.example.test\r\nmax_age: 86400\r\n200 text/plain").encode(), body
+            txt = machine.succeed(dig("_mta-sts", "TXT")).strip()
+            assert re.fullmatch(r'"v=STSv1; id=[a-zA-Z0-9]{1,32}"', txt), txt
+            return txt
+
         with subtest("both servers initialize PostgreSQL concurrently and serve the same zone"):
             start_all()
             alpha.wait_for_unit("idr-etcd-rbac-main.service")
+            alpha.wait_until_succeeds("jq -e .ready /run/idr-mesh-readiness/orders/status.json", timeout=120)
             for machine in members.values():
                 machine.wait_for_unit("replica.service")
                 answer(machine, "192.0.2.1")
@@ -199,11 +285,13 @@ top: {lib, ...}: {
             assert survivor.succeed(dig("external")).strip() == "192.0.2.99"
 
         with subtest("a deployment changes the address and TTL, retaining omitted records on return"):
+            previous = check_policy(survivor, "testing")
             original = serial(survivor)
             invocation = "systemctl show authority -P InvocationID"
             before = survivor.succeed(invocation)
             survivor.succeed("/run/booted-system/specialisation/updated/bin/switch-to-configuration test", timeout=90)
             answer(survivor, "192.0.2.2")
+            assert check_policy(survivor, "enforce") != previous
             assert survivor.succeed(invocation) == before
             records = json.loads(survivor.succeed(api()))["rrsets"]
             current = next(r for r in records if r["name"] == "api.example.test." and r["type"] == "A")

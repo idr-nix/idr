@@ -660,6 +660,8 @@ publish:
 - a DMARC policy, as `_dmarc.example.com`.
 
 A received domain's MX records name the gateway machines.
+Publish an [MTA-STS policy](../mta-sts/README.md) to tell supporting
+senders which MX names to accept and when to require verified STARTTLS.
 
 ### Operation
 
