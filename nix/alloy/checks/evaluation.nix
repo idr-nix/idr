@@ -759,6 +759,26 @@ top: {lib, ...}: {
         generate.wireguard.psk = true;
       };
     };
+    # Alloy discovers the sources of its journal while finding its own secrets.
+    certified = machine "alloy-certificates" [
+      collector
+      sources
+      backends
+      dropRest
+      top.self.modules.nixos.certificates
+      {
+        system.services.shop = {config, ...}: {
+          imports = [top.self.modules.service.certificates];
+          idr.certificates.test = {
+            id = "ca0000000001";
+            psk = psk "ca";
+            rootCertificate = ../../etcd/checks/fixtures/ca.pem;
+            issue.client.client.commonName = "shop";
+          };
+          idr.secrets-used = [config.idr.certificates.test.issue.client.certKey];
+        };
+      }
+    ];
     collecting = machine "alloy-test" [collector generated sources backends impermanence dropRest token ownTests linked zfs];
     service = collecting.system.services.alloy;
     inherit (service.idr.alloy) components;
@@ -1209,7 +1229,9 @@ top: {lib, ...}: {
       && !(config.environment.etc ? "system-services/alloy/ebpf.alloy")
       && !(config.system.services.alloy.idr.alloy.components."pyroscope.receive_http" or {} ? ebpf);
   in {
-    checks.alloy-evaluation = assert lib.assertMsg (failed collecting == []) (lib.concatStringsSep "\n" (failed collecting));
+    checks.alloy-evaluation = assert lib.elem "shop-first-certificate.service" certified.system.services.alloy.idr.telemetry.collector.inventory.sources.shop.units;
+    assert builtins.deepSeq certified.system.services.alloy.idr.secrets-used true;
+    assert lib.assertMsg (failed collecting == []) (lib.concatStringsSep "\n" (failed collecting));
     # Dashboards reach a Grafana by the routes: each input gets the data
     # sources that read the tenants that receive its signal of its source.
     assert collecting.system.services.alloy.idr.alloy.sinks.loki-beta.received.workload-1 == ["logs"] && !(collecting.system.services.alloy.idr.alloy.sinks.loki-alpha.received ? shop);

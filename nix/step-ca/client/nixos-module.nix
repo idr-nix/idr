@@ -16,14 +16,21 @@ top: {
   # The units that write the certificates that each service uses. A service in
   # the network of another one can use that one's.
   writers = lib.listToAttrs (lib.concatMap (it: map (file: lib.nameValuePair file "${parts.unit it.owner}.service") (lib.attrValues it.files)) certificates);
-  readers = lib.listToAttrs (top.idr-lib.concatMapServices (unit: service: let
-    paths = lib.unique (lib.filter (path: writers ? ${path}) (map (secret: toString secret.path) service.idr.secrets-used));
-  in
-    lib.optional (paths != []) (lib.nameValuePair unit {
-      inherit paths;
-      after = lib.unique (map (path: writers.${path}) paths);
-    }))
-  config.system.services);
+  consumers = lib.listToAttrs (top.idr-lib.concatMapServices (unit: service: let
+      paths = lib.unique (lib.filter (path: writers ? ${path}) (map (secret: toString secret.path) service.idr.secrets-used));
+    in [
+      (lib.nameValuePair unit {
+        collector = service.idr.telemetry.collector.enable or false;
+        inherit paths;
+        after = lib.unique (map (path: writers.${path}) paths);
+      })
+    ])
+    config.system.services);
+  reads = _: consumer: consumer.paths != [];
+  readers = lib.filterAttrs reads consumers;
+  # A collector builds its own configuration, including its secrets, from
+  # this list. Reserve its possible helper name without evaluating its inputs.
+  monitored = lib.filterAttrs (unit: consumer: consumer.collector || reads unit consumer) consumers;
   # A caller that starts a job itself may need its result. In particular,
   # systemctl start --wait would count a skipped run as a success.
   automatic = unit: lib.elem "multi-user.target" config.systemd.services.${unit}.wantedBy;
@@ -46,7 +53,7 @@ in {
     (lib.optionalAttrs (options ? idr.telemetry) {
       idr.telemetry.helperUnits = lib.mkMerge [
         (lib.mapAttrs (_: lib.concatMap (it: ["${it.renewed}.path" "${it.renewed}.service"])) (lib.groupBy (it: it.owner) certificates))
-        (lib.mapAttrs (unit: _: ["${pending unit}.service"]) readers)
+        (lib.mapAttrs (unit: _: ["${pending unit}.service"]) monitored)
       ];
     })
     # A workload starts with the certificate that it has.
