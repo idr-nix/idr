@@ -1,8 +1,13 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: {
-    checks.mimir-replicas = pkgs.testers.runNixOSTest ({meshFixture, ...}: let
+    checks.mimir-replicas = pkgs.testers.runNixOSTest ({
+      meshFixture,
+      nodes,
+      ...
+    }: let
       mimirId = "cccccccccccc";
       s3Id = "5e5e00000001";
+      cache = nodes.alpha.system.services.cache.idr;
       appId = meshFixture.instances.alpha.id;
       psk = meshFixture.secret "psk";
       bucket = "mimir-blocks";
@@ -19,10 +24,14 @@ top: {lib, ...}: {
         (lib.genAttrs ["alpha" "beta" "gamma"] (_: {
           imports = [top.self.modules.nixos.telemetry];
           system.services.mimir = {config, ...}: {
-            imports = [top.self.modules.service.mimir];
+            imports = [
+              top.self.modules.service.mimir
+              cache.memcached.clients.mimir.module
+            ];
             systemd.service.wantedBy = lib.mkOverride 900 [];
             idr.mesh = {
               id = mimirId;
+              peers.${cache.mesh.id}.dependency = true;
               peers.${s3Id} = {inherit psk;};
               peers.${appId} = {
                 inherit psk;
@@ -37,6 +46,13 @@ top: {lib, ...}: {
               replicas = {
                 enable = true;
                 inherit psk;
+              };
+              settings.frontend = {
+                cache_results = true;
+                results_cache = {
+                  backend = "memcached";
+                  memcached.addresses = "dns+${config.idr.memcached-client.mimir.address}";
+                };
               };
               settings.blocks_storage = {
                 backend = "s3";
@@ -65,6 +81,18 @@ top: {lib, ...}: {
         {
           alpha = {
             system.services.app.idr.mesh.peers.${mimirId} = {inherit psk;};
+            system.services.cache = {
+              imports = [top.self.modules.service.memcached];
+              idr.mesh.id = "ca0000000001";
+              idr.memcached = {
+                memoryMiB = 32;
+                metrics.enable = true;
+                clients.mimir = {
+                  meshId = mimirId;
+                  psk.exec = "printf %s ${lib.escapeShellArg meshFixture.psk}";
+                };
+              };
+            };
             system.services.s3 = lib.modules.importApply ../../testing/s3.nix {
               inherit top psk;
               meshId = s3Id;
@@ -87,8 +115,8 @@ top: {lib, ...}: {
           curl = "curl --globoff --noproxy '*' --fail --silent --show-error --connect-timeout 2 --max-time 5 "
           tenant = "X-Scope-OrgID: anonymous"
 
-          def push(service, address, metric, value):
-              point = {"timeUnixNano": str(time.time_ns()), "asDouble": value}
+          def push(service, address, metric, value, timestamp_ns=None):
+              point = {"timeUnixNano": str(timestamp_ns or time.time_ns()), "asDouble": value}
               gauge = {"name": metric, "gauge": {"dataPoints": [point]}}
               payload = {"resourceMetrics": [{"scopeMetrics": [{"metrics": [gauge]}]}]}
               return inside(
@@ -127,6 +155,10 @@ top: {lib, ...}: {
           setup_mesh()
           alpha.wait_for_unit("s3.service", timeout=timedelta(seconds=40))
           wait_registered(alpha, "s3")
+          wait_registered(alpha, "cache")
+          alpha.wait_for_unit("cache-exporter.service")
+          scores = alpha.succeed("systemd-analyze security --no-pager --threshold=15 cache.service cache-exporter.service")
+          print([line for line in scores.splitlines() if "exposure level" in line])
 
           with subtest("cold-start three replicas into one ring"):
               for machine in members.values():
@@ -139,6 +171,36 @@ top: {lib, ...}: {
               assert len(all_addresses) == 3
               retry(lambda _: ready_addresses() == all_addresses, timeout=timedelta(seconds=15))
               beta.fail(inside(curl + f"'http://[{addresses['alpha']}]:8080/ready'", "mimir"))
+
+          with subtest("replicas share cached range results and keep serving while the cache is down"):
+              # Mimir skips the last ten minutes and ranges not aligned to the query step.
+              start = (int(time.time()) // 60 - 15) * 60
+              alpha.succeed(push("mimir", local, "cache_probe", 73, start * 10**9))
+              history = inside(
+                  curl + f"-H '{tenant}' '{local}/prometheus/api/v1/query_range?query=cache_probe&start={start}&end={start+60}&step=60'",
+                  "mimir",
+              ) + """ | jq -e '.data.result[0].values | map(.[1]) == ["73", "73"]'"""
+              metrics = inside(curl + "http://127.0.0.1:9150/metrics", "cache")
+
+              def cache_count(command):
+                  return metrics + f""" | grep -F 'memcached_commands_total{{command="{command}",status="hit"}} '"""
+
+              def used(machine, command):
+                  machine.succeed(history)
+                  return int(alpha.succeed(cache_count(command)).split()[-1]) > 0
+
+              def warm_cache():
+                  alpha.wait_until_succeeds(cache_count("get") + " | grep -q ' 0$'", timeout=15)
+                  retry(lambda _: used(beta, "set"), timeout_seconds=45)
+                  retry(lambda _: used(gamma, "get"), timeout_seconds=45)
+
+              previous = invocation(beta)
+              warm_cache()
+              alpha.succeed("systemctl stop cache.service")
+              beta.succeed(history)
+              alpha.succeed("systemctl start cache.service")
+              warm_cache()
+              assert invocation(beta) == previous
 
           with subtest("read samples from another replica and evaluate a rule"):
               alpha.succeed(push("mimir", local, "replica_probe", 42))

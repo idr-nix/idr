@@ -160,6 +160,58 @@ Loki's ingester ring after the heartbeat timeout. It can rejoin with its
 original state. To manage removal manually on Loki's `/ring` page, set
 `idr.loki.settings.ingester.autoforget_unhealthy = false`.
 
+### Share cached chunks and query results
+
+To reduce repeated reads from S3, give the replicas two
+[Memcached](../memcached/README.md) services. Separate memory budgets
+keep large chunks from evicting query results. This example uses
+[Loki's recommended item sizes](https://github.com/grafana/loki/blob/v3.7.10/docs/sources/operations/caching.md#steps).
+
+```nix
+# In the cache role on cache-a
+system.services = let
+  cache = id: key: memoryMiB: itemSize: {
+    imports = [top.inputs.idr.modules.service.memcached];
+    idr.mesh.id = id;
+    idr.memcached = {
+      inherit memoryMiB;
+      extraArgs = ["-I" itemSize];
+      clients.${key} = {
+        meshId = "10c100000001";
+        psk = {sopsFile = ./loki-cache.enc.json; inherit key; generate.wireguard.psk = true;};
+      };
+    };
+  };
+in {
+  loki-chunks = cache "10c100000021" "chunks" 4096 "2m";
+  loki-results = cache "10c100000022" "results" 1024 "5m";
+};
+```
+
+Add the client modules and settings to the logs role on every replica.
+With `dns+`, Loki refreshes each cache's server list from mesh DNS.
+The TSDB index needs no Memcached service.
+
+```nix
+# In the logs role
+system.services.loki = {config, ...}: let
+  caches = top.self.nixosConfigurations.cache-a.config.system.services;
+  clients = config.idr.memcached-client;
+in {
+  imports = [
+    caches.loki-chunks.idr.memcached.clients.chunks.module
+    caches.loki-results.idr.memcached.clients.results.module
+  ];
+  idr.loki.settings = {
+    chunk_store_config.chunk_cache_config.memcached_client.addresses = "dns+${clients.chunks.address}";
+    query_range = {
+      cache_results = true;
+      results_cache.cache.memcached_client.addresses = "dns+${clients.results.address}";
+    };
+  };
+};
+```
+
 ### A single instance outside the mesh
 
 Use a [private namespace](../network/README.md#place-a-service) for Loki

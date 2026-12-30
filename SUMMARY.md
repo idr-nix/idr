@@ -107,6 +107,7 @@
 - [KMinion](./nix/kminion/README.md)
 - [step-ca](./nix/step-ca/README.md)
 - [Valkey](./nix/valkey/README.md)
+- [Memcached](./nix/memcached/README.md)
 - [Weaviate](./nix/weaviate/README.md)
 - [Monitoring](./docs/monitoring.md)
   - [Telemetry](./nix/telemetry/README.md)

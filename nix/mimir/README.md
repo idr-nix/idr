@@ -104,6 +104,52 @@ collector. Each sink module grants that collector access, and brings its
 buffer and its alert rules. It also makes the Mimir role evaluate that
 collector's machine.
 
+### Cache repeated queries
+
+For dashboards that repeatedly query the same time ranges, give all
+replicas a shared [Memcached](../memcached/README.md) service.
+
+```nix
+# In the cache role on cache-1
+system.services.mimir-results = {
+  imports = [top.inputs.idr.modules.service.memcached];
+  idr.mesh.id = "ca0000000001";
+  idr.memcached = {
+    memoryMiB = 512;
+    clients.mimir = {
+      meshId = "cccccccccccc";
+      psk = {sopsFile = ./mimir-cache.enc.json; key = "psk"; generate.wireguard.psk = true;};
+    };
+  };
+};
+
+# In the metrics role, alongside the settings above
+system.services.mimir = {config, ...}: let
+  cache = top.self.nixosConfigurations.cache-1.config.system.services.mimir-results;
+in {
+  imports = [cache.idr.memcached.clients.mimir.module];
+  idr.mesh.peers.${cache.idr.mesh.id}.dependency = true;
+  idr.mimir.settings.frontend = {
+    cache_results = true;
+    results_cache = {
+      backend = "memcached";
+      memcached.addresses = "dns+${config.idr.memcached-client.mimir.address}";
+    };
+  };
+};
+```
+
+The [query frontend](https://grafana.com/docs/mimir/latest/references/architecture/components/query-frontend/#caching)
+leaves the latest ten minutes uncached by default. With `dns+`, Mimir
+discovers the ready cache servers and distributes keys among them. A
+running replica can still answer queries during a cache outage. At
+startup it needs to resolve at least one cache server.
+
+To reduce S3 requests for [block metadata](https://grafana.com/docs/mimir/latest/references/architecture/components/store-gateway/#metadata-cache),
+use a separate Memcached service and client grant. Set
+`idr.mimir.settings.blocks_storage.bucket_store.metadata_cache` like
+`results_cache` above, with that client's address.
+
 ### Single instance
 
 Omit `replicas` and the object storage settings for one instance with

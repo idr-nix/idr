@@ -173,11 +173,58 @@ The data source's module opens the tenant's port on the
 [query gateway](../grafana/README.md#data-sources) to Grafana. Ordinarily
 the first tenant uses port 3200.
 
+### Cache block lookups
+
+To reduce S3 reads during searches and trace ID lookups, cache Parquet
+footers and Bloom filters in [Memcached](../memcached/README.md). This
+example runs a cache on each replica's machine. The replicas and the
+backend share the cache settings and need separate mesh grants.
+
+```nix
+# In the traces role
+config = lib.mkIf cfg.enable (lib.mkMerge [
+  {
+    # ... the existing traces role configuration
+  }
+  {
+    system.services.trace-cache = {
+      imports = [top.inputs.idr.modules.service.memcached];
+      idr.mesh.id = "7e3900000021";
+      idr.memcached = {
+        memoryMiB = 512;
+        clients.tempo = {
+          meshId = tempoId;
+          psk = {sopsFile = ./cache.enc.json; key = "tempo"; generate.wireguard.psk = true;};
+        };
+        clients.backend = {
+          meshId = backendId;
+          psk = {sopsFile = ./cache.enc.json; key = "backend"; generate.wireguard.psk = true;};
+        };
+      };
+    };
+    system.services.tempo = let
+      clients = config.system.services.trace-cache.idr.memcached.clients;
+    in {config, ...}: {
+      imports = [clients.tempo.module];
+      services.backend.imports = [clients.backend.module];
+      idr.tempo.settings.cache.caches = [{
+        roles = ["bloom" "parquet-footer"];
+        memcached.addresses = "dns+${config.idr.memcached-client.tempo.address}";
+      }];
+    };
+  }
+]);
+```
+
+With `dns+`, Tempo refreshes the list of ready cache instances every
+minute and distributes keys among them. Check hits and misses by role
+in `tempodb_cache_requests_total`.
+
 ### A single instance
 
 For a local evaluation, enable the role on one machine. Omit `replicas`, the
-Kafka client, and the S3 peer and settings. Tempo then runs as one process
-and keeps its blocks in its state directory. Set
+Kafka client, the S3 peer and settings, and the optional cache. Tempo then
+runs as one process and keeps its blocks in its state directory. Set
 [`idr.dataDirs.default.path`](../systemd/README.md#data-directories-of-modular-services).
 Without it, the default machine loses the traces at every boot. Instances that
 shared the service ID would each keep only the traces that reached them.

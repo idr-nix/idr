@@ -176,6 +176,25 @@ system.services.grafana = {
 
 An HTTPS proxy in `charts` can reach Grafana at `http://127.0.0.1:3000`.
 
+To move [temporary authentication data](https://grafana.com/docs/grafana/v13.3/setup-grafana/configure-grafana/#remote_cache)
+out of SQLite, give Grafana a dedicated [Memcached](../memcached/README.md)
+in the same private namespace. Sessions stay in SQLite. For query caches,
+configure the data stores.
+
+```nix
+# In the Grafana role, alongside the single instance above
+system.services.grafana-cache = {
+  imports = [top.inputs.idr.modules.service.memcached];
+  idr.network.join = "charts";
+  idr.memcached.memoryMiB = 64;
+};
+system.services.grafana.idr.grafana.settings.remote_cache = {
+  type = "memcached";
+  connstr = "127.0.0.1:${toString config.system.services.grafana-cache.idr.memcached.port}";
+  encryption = true;
+};
+```
+
 ### Settings
 
 idr sets `server.http_port` from `idr.grafana.port`. It also sets the paths of

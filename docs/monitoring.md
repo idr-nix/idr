@@ -52,6 +52,11 @@ replicas on three machines:
 
 - Loki, Mimir, Tempo and Pyroscope keep their data in object storage, such as
   a [Ceph RADOS gateway](../nix/ceph/README.md#rados-gateways).
+- To reduce repeated reads from object storage, give
+  [Loki](../nix/loki/README.md#share-cached-chunks-and-query-results),
+  [Mimir](../nix/mimir/README.md#cache-repeated-queries) and
+  [Tempo](../nix/tempo/README.md#cache-block-lookups) separate
+  [Memcached](../nix/memcached/README.md) services.
 - Grafana's replicas share a database.
 - Tempo's replicas take spans through [Kafka](../nix/kafka/README.md).
 
