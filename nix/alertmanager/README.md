@@ -91,7 +91,8 @@ Import `alertmanager.idr.envoy.gateways.outbound.module` on the
 [route](../network/README.md#route-traffic) to both hosts on TCP port 443 and a
 [DNS upstream](../network/README.md#resolve-names).
 
-The rulers and Grafana each have a PSK for Alertmanager.
+The rulers connect directly to Alertmanager. Grafana connects through a
+query gateway with its own mesh ID.
 
 ```nix
 # nix/role/metrics/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
@@ -118,15 +119,17 @@ system.services.grafana = {
   idr.grafana.datasources.alerts = {
     kind = "alertmanager";
     id = "a1e100000001";
+    queryGateway = "a1e100000002";
     psk = {sopsFile = ./alerting-psk.enc.json; key = "grafana"; generate.wireguard.psk = true;};
+    password = {sopsFile = ./alerting-psk.enc.json; key = "password"; generate.password.length = 64;};
   };
 };
 ```
 
-The imported modules give Mimir, Loki and Grafana API access with their own
-PSKs. Replicas use TCP and UDP 9094 for gossip. API peers can read and post
-alerts and create and expire silences. Routes distinguish tenants only by
-alert labels. Run one Alertmanager cluster per trust domain.
+The [Grafana data source](../grafana/README.md#data-sources) can read alerts
+and manage silences through the gateway. Only direct API peers can submit
+alerts. Replicas use TCP and UDP 9094 for gossip. Alertmanager has no tenant
+isolation. Run one cluster per trust domain.
 
 The rulers send each alert to every replica. Gossip shares silences and the
 notification log, so a healthy cluster sends each notification once. More

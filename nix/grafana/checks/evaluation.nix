@@ -363,15 +363,25 @@ top: {lib, ...}: {
       };
     };
     # A backend that imports the module of a data source.
-    backend = kind: id: extra: {
+    backendOf = datasources: kind: id: extra: {
       imports = [
-        machine.system.services.grafana.idr.grafana.datasources.${kind}.module
-        {options.idr.${kind}.port = lib.mkOption {default = 3100;};}
+        datasources.${kind}.module
+        {
+          options.idr.${kind} = {
+            port = lib.mkOption {default = 3100;};
+            # A store's settings, which its query gateway reads.
+            settings = lib.mkOption {
+              type = lib.types.attrsOf lib.types.anything;
+              default = {};
+            };
+          };
+        }
         extra
       ];
       idr.mesh.id = id;
       process.argv = ["/run/current-system/sw/bin/sleep" "infinity"];
     };
+    backend = backendOf machine.system.services.grafana.idr.grafana.datasources;
 
     machine = machineWith {grafana = grafana {};};
     service = machine.system.services.grafana;
@@ -398,6 +408,69 @@ top: {lib, ...}: {
       grafana = grafana {};
       logs = backend "loki" ids.loki {};
     };
+    # Grafana with the stores of its logs and alerts, which import the
+    # modules of their data sources and of those that `more` names.
+    storesWith = extra: more: let
+      result = machineWith {
+        grafana = grafana extra;
+        logs = backendOf datasources "loki" ids.loki {imports = map (name: datasources.${name}.module) more;};
+        alerts = {
+          imports = [top.self.modules.service.alertmanager datasources.alertmanager.module];
+          idr.mesh.id = ids.alertmanager;
+        };
+      };
+      inherit (result.system.services.grafana.idr.grafana) datasources;
+    in
+      result;
+    # Every data source behind a query gateway that asks for its password,
+    # as several organizations need them.
+    queryIds = lib.mapAttrs (_: id: "${builtins.substring 0 11 id}0") ids;
+    guarded = {
+      idr.grafana = {
+        provisioning.organizations = ["second"];
+        datasources =
+          lib.mapAttrs (kind: queryGateway: {
+            inherit queryGateway;
+            tenant = lib.mkForce "main";
+            password = source "query-password-${kind}";
+            settings.jsonData.timeout = 30;
+          })
+          queryIds;
+      };
+    };
+    # Another data source of the logs, as the first one but for its password.
+    second = extra: {
+      imports = [guarded];
+      idr.grafana.datasources.logs-second =
+        {
+          kind = "loki";
+          id = ids.loki;
+          inherit psk;
+          tenant = "main";
+        }
+        // extra;
+    };
+    guardedMachine = storesWith guarded [];
+    guardedServices = guardedMachine.system.services;
+    guardedGrafana = guardedServices.grafana;
+    guardedEntry = uid: lib.head (lib.filter (datasource: datasource.uid == uid) guardedGrafana.idr.grafana.provision.datasources.datasources);
+    logsGateway = guardedServices.logs.services.query-gateway;
+    alertsGateway = guardedServices.alerts.services.query-gateway;
+    # A gateway that asks for no password, as one organization can use it.
+    open =
+      (storesWith {
+          idr.grafana.datasources.loki = {
+            queryGateway = queryIds.loki;
+            tenant = lib.mkForce "main";
+          };
+        }
+        []).system.services;
+    basicAuth = "envoy.filters.http.basic_auth";
+    router = "envoy.filters.http.router";
+    tableOf = gateway: name: lib.head (lib.filter (table: table.name == name) gateway.idr.envoy.resources.routes);
+    filtersOf = gateway: name: (lib.head (lib.head (lib.head (lib.filter (listener: listener.name == name) gateway.idr.envoy.resources.listeners)).filter_chains).filters).typed_config.http_filters;
+    allowedBy = table: lib.sort lib.lessThan (map (route: "${(lib.head route.match.headers).string_match.exact} ${route.match.path or route.match.safe_regex.regex}") (lib.head table.virtual_hosts).routes);
+    refusesStore = text: extra: more: lib.any (lib.hasInfix text) (failed (storesWith extra more).system.services.logs);
     # The ingress, with the route table that Grafana's module adds to.
     gatewayFor = service: extra:
       (machineWith {
@@ -780,6 +853,111 @@ top: {lib, ...}: {
       ]) "A backend that imports a data source's module must open its port to Grafana.";
     assert lib.assertMsg (refusesBackend "idr.loki.port of the service bbbbbbbbbbbb that imports its module is 3101" {logs = backend "loki" ids.loki {idr.loki.port = 3101;};}) "A backend on another port must fail evaluation.";
     assert lib.assertMsg (refusesBackend "imports the idr.grafana.datasources.loki.module" {logs = backend "loki" ids.mimir {};}) "Another service importing the module must fail evaluation.";
+    # Query gateways that ask for the data sources' passwords.
+    assert lib.assertMsg (lib.concatMap failed [guardedGrafana guardedServices.logs logsGateway guardedServices.alerts alertsGateway] == []) "Data sources with passwords and their gateways must evaluate: ${lib.concatStringsSep "; " (lib.concatMap failed [guardedGrafana guardedServices.logs logsGateway guardedServices.alerts alertsGateway])}";
+    assert lib.assertMsg ((guardedEntry "loki").url
+      == "http://${queryIds.loki}.mesh:3100"
+      && (guardedEntry "alertmanager").url == "http://${queryIds.alertmanager}.mesh:9093"
+      && lib.all (kind: let
+        entry = guardedEntry kind;
+      in
+        entry.basicAuth
+        && entry.jsonData.timeout == 30
+        && entry.basicAuthUser.path == "/run/idr-secrets/grafana-datasource-${kind}-user"
+        && entry.basicAuthUser.source.secrets.PASSWORD.path == entry.secureJsonData.basicAuthPassword.path
+        && entry.secureJsonData.basicAuthPassword.path == guardedGrafana.idr.grafana.datasources.${kind}.password.path) (lib.attrNames ids)
+      && lib.length guardedGrafana.idr.secrets-used == 14) "A data source with a password must send it to its gateway, under the user name derived from it, and take its other settings.";
+    assert lib.assertMsg (lib.all (id: guardedGrafana.idr.mesh.peers ? ${id}) (lib.attrValues queryIds) && !(lib.any (id: guardedGrafana.idr.mesh.peers ? ${id}) (lib.attrValues ids))) "Grafana must peer with the gateways alone.";
+    assert lib.assertMsg (
+      let
+        table = tableOf logsGateway "query-3100";
+        filters = filtersOf logsGateway "query-3100";
+        users = logsGateway.idr.secrets.users-3100;
+      in
+        map (filter: filter.name) filters
+        == [basicAuth router]
+        && (lib.head filters).typed_config.users.path == users.path
+        && lib.attrNames users.source.secrets == ["PASSWORD_0"]
+        && lib.elem users.path (map (secret: secret.path) logsGateway.idr.secrets-used)
+        && table.request_headers_to_remove == ["authorization"]
+        && (lib.head table.request_headers_to_add).header.value == "main"
+        && lib.all (route: (lib.last route.match.headers).string_match.exact == "main") (lib.head table.virtual_hosts).routes
+        && logsGateway.idr.mesh.peers.${grafanaId}.activeInbound
+        == [
+          {
+            proto = "tcp";
+            port = 3100;
+          }
+        ]
+        && !(guardedServices.logs.idr.mesh.peers ? ${grafanaId})
+    ) "A gateway must ask for the password, keep it from the store, and keep the tenant's check.";
+    assert lib.assertMsg (
+      let
+        table = tableOf alertsGateway "query-9093";
+      in
+        allowedBy table
+        == [
+          "DELETE /api/v2/silence/[0-9a-f-]+"
+          "GET /api/v2/alerts"
+          "GET /api/v2/alerts/groups"
+          "GET /api/v2/receivers"
+          "GET /api/v2/silence/[0-9a-f-]+"
+          "GET /api/v2/silences"
+          "GET /api/v2/status"
+          "POST /api/v2/silences"
+        ]
+        && lib.all (route: lib.length route.match.headers == 1) (lib.head table.virtual_hosts).routes
+        && !(table ? request_headers_to_add)
+        && table.request_headers_to_remove == ["x-scope-orgid" "authorization"]
+        && map (filter: filter.name) (filtersOf alertsGateway "query-9093") == [basicAuth router]
+        && guardedServices.alerts.idr.alertmanager.queryGateway.id == queryIds.alertmanager
+        && !(guardedServices.alerts.idr.mesh.peers ? ${grafanaId})
+    ) "Alertmanager's gateway must pass what the data source reads and silences, without a tenant.";
+    assert lib.assertMsg (
+      let
+        gateway = open.logs.services.query-gateway;
+        table = tableOf gateway "query-3100";
+      in
+        lib.concatMap failed [open.grafana open.logs gateway]
+        == []
+        && map (filter: filter.name) (filtersOf gateway "query-3100") == [router]
+        && !(table ? request_headers_to_remove)
+        && !(gateway.idr.secrets ? users-3100)
+        && !(open.grafana.idr.grafana.datasources.loki.settings ? basicAuth)
+    ) "For one organization, a gateway without a password must ask for none.";
+    assert lib.assertMsg (refuses "a queryGateway and a password" {idr.grafana.provisioning.organizations = ["second"];}
+      && refuses "Give the data sources loki of" {
+        imports = [guarded];
+        idr.grafana.datasources.loki.password = lib.mkForce null;
+      }) "Several organizations must fail evaluation unless every data source's gateway asks for a password.";
+    assert lib.assertMsg (lib.all (extra: refuses "the passwords of the data sources loki are for their query gateways alone" {imports = [guarded extra];}) [
+      {idr.grafana.datasources.loki.settings.url = "http://elsewhere.example:3100";}
+      {idr.grafana.datasources.loki.settings.orgId = 2;}
+      {idr.grafana.datasources.loki.settings.editable = true;}
+      {idr.grafana.datasources.loki.settings.access = "direct";}
+      {idr.grafana.datasources.loki.settings.uid = lib.mkForce "elsewhere";}
+      {idr.grafana.datasources.loki.settings.type = lib.mkForce "prometheus";}
+      {idr.grafana.datasources.loki.settings.basicAuthUser = lib.mkForce "admin";}
+      {
+        idr.grafana.provision.datasources.datasources = [
+          {
+            uid = "loki";
+            basicAuth = lib.mkForce false;
+          }
+        ];
+      }
+      ({config, ...}: {
+        idr.grafana.provision.datasources.datasources = [
+          {
+            uid = "loki";
+            secureJsonData.basicAuthPassword = lib.mkForce config.idr.secrets.basic-auth;
+          }
+        ];
+      })
+    ]) "The entry of a data source with a password must keep its address, organization, plugin and authentication.";
+    assert lib.assertMsg (refuses "A password requires a gateway" {idr.grafana.datasources.loki.password = source "query-password";}) "Grafana must reject a password without a gateway even when the backend is on another machine.";
+    assert lib.assertMsg (refusesStore "for a password, or none" (second {queryGateway = queryIds.loki;}) ["logs-second"]) "A port of data sources with and without a password must fail evaluation.";
+    assert lib.assertMsg (refusesStore "must reach idr.loki only through its query gateway" (second {}) ["logs-second"]) "A direct data source beside a gateway must fail evaluation.";
     # Mistakes that evaluation refuses.
     assert lib.assertMsg (refuses "must be a secret reference" {idr.grafana.settings.security.secret_key = lib.mkForce "plain";}) "A secret_key as text must fail evaluation.";
     assert lib.assertMsg (refuses "give settings.rendering.renderer_token as secret references" {idr.grafana.settings.rendering.renderer_token = "plain";}) "The renderer token also signs render sessions.";

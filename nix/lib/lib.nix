@@ -702,6 +702,30 @@ in
         })
       ];
 
+    # Separate user names let Envoy accept overlapping generations at once.
+    passwordUser = pkgs: password: {
+      secrets.PASSWORD = password;
+      exec = pkgs.writers.writeNu "idr-password-user" ''
+        $"idr-($env.PASSWORD | str trim --right --char "\n" | hash sha256 | str substring 0..15)"
+      '';
+    };
+
+    passwordUsers = pkgs: identity: passwords: let
+      accepted = index: password:
+        if password.rotationKey.password or false
+        then idr-lib.passwordOverlap (idr-lib.secretFrom "${identity}-${toString index}" password)
+        else [password];
+      values = lib.concatLists (lib.imap0 accepted passwords);
+    in {
+      secrets = lib.listToAttrs (lib.imap0 (index: password: lib.nameValuePair "PASSWORD_${toString index}" password) values);
+      exec = pkgs.writers.writeNu "idr-password-users" ''
+        $env | transpose name value | where name =~ '^PASSWORD_[0-9]+$' | each {|entry|
+          let password = $entry.value | str trim --right --char "\n"
+          $"idr-($password | hash sha256 | str substring 0..15):{SHA}($password | ^${lib.getExe' pkgs.coreutils "sha1sum"} | split row " " | first | decode hex | encode base64)"
+        } | uniq | str join "\n"
+      '';
+    };
+
     # A reloading client needs to read both parts from a single generation.
     loginCredentials = pkgs: identity: user: password:
       idr-lib.secretFrom identity {

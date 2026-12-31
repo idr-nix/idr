@@ -1,5 +1,7 @@
 {lib}: {
   routesByPort,
+  # basic_auth's users file of each port that asks for a password.
+  usersByPort,
   backendId,
   backendPort,
   websocket,
@@ -30,12 +32,17 @@ in {
                   merge_slashes = true;
                   path_with_escaped_slashes_action = "REJECT_REQUEST";
                   upgrade_configs = lib.optional websocket {upgrade_type = "websocket";};
-                  http_filters = [
-                    {
-                      name = "envoy.filters.http.router";
-                      typed_config = typed "extensions.filters.http.router.v3.Router";
+                  http_filters =
+                    lib.optional (usersByPort ? ${port}) {
+                      name = "envoy.filters.http.basic_auth";
+                      typed_config = typed "extensions.filters.http.basic_auth.v3.BasicAuth" // {users = usersByPort.${port};};
                     }
-                  ];
+                    ++ [
+                      {
+                        name = "envoy.filters.http.router";
+                        typed_config = typed "extensions.filters.http.router.v3.Router";
+                      }
+                    ];
                 };
             }
           ];

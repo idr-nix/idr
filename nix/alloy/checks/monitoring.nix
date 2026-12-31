@@ -15,6 +15,7 @@ top: {lib, ...}: {
       nodePkgs = config.node.pkgs;
       busybox = lib.getExe nodePkgs.busybox;
       key = {exec = "printf %s ${meshFixture.psk}";};
+      password = uid: {template = "public-test-${uid}";};
       ids = {
         alloy = "a11000000001";
         workload-1 = "100000000001";
@@ -35,9 +36,10 @@ top: {lib, ...}: {
         mimir-query-gateway = "300000000022";
         tempo-query-gateway = "300000000023";
         pyroscope-query-gateway = "300000000024";
+        alertmanager-query-gateway = "300000000025";
       };
       collector = config.nodes.beta.system.services.alloy.idr.alloy.sinks;
-      grafana = config.nodes.alpha.system.services.grafana.idr.grafana.datasources;
+      betaPassword = config.nodes.alpha.system.services.grafana.idr.secrets.logs-beta;
       # A workload of the mesh that serves a page; workload-1 also serves
       # metrics, pushes with OTLP and declares an alert that always fires.
       workload = name: extra:
@@ -388,8 +390,11 @@ top: {lib, ...}: {
         ...
       }: let
         services = config.system.services;
+        grafana = services.grafana.idr.grafana.datasources;
       in {
         imports = [top.self.modules.nixos.telemetry];
+        specialisation.promoted.configuration.system.services.grafana.idr.secrets.logs-beta.sopsFile =
+          ../../testing/fixtures/runtime-secrets/promoted.enc.json;
         # Forwarding every etcd connection to the emulated serial port can
         # stall this VM during boot. Keep the full journal.
         services.journald.settings.Journal.MaxLevelConsole = lib.mkForce "warning";
@@ -458,8 +463,15 @@ top: {lib, ...}: {
             idr.secrets = {
               secret-key.exec = "printf %s public-test-secret-key";
               admin.exec = "printf %s public-test-admin";
+              logs-beta = {
+                sopsFile = lib.mkDefault ../../testing/fixtures/runtime-secrets/generated.enc.json;
+                format = "json";
+                key = "password";
+                generate.password = {};
+              };
             };
             idr.grafana = {
+              provisioning.organizations = ["Support"];
               inherit
                 (top.idr-lib.alloy.dashboards {
                   service = "alloy";
@@ -484,6 +496,7 @@ top: {lib, ...}: {
                   id = ids.loki;
                   queryGateway = ids.loki-query-gateway;
                   psk = key;
+                  password = password "logs-alpha";
                   tenant = "alpha";
                 };
                 logs-beta = {
@@ -491,6 +504,7 @@ top: {lib, ...}: {
                   id = ids.loki;
                   queryGateway = ids.loki-query-gateway;
                   psk = key;
+                  password = config.idr.secrets.logs-beta;
                   tenant = "beta";
                   port = 3102;
                 };
@@ -499,23 +513,28 @@ top: {lib, ...}: {
                   id = ids.mimir;
                   queryGateway = ids.mimir-query-gateway;
                   psk = key;
+                  password = password "metrics";
                 };
                 traces = {
                   kind = "tempo";
                   id = ids.tempo;
                   queryGateway = ids.tempo-query-gateway;
                   psk = key;
+                  password = password "traces";
                 };
                 profiles = {
                   kind = "pyroscope";
                   id = ids.pyroscope;
                   queryGateway = ids.pyroscope-query-gateway;
                   psk = key;
+                  password = password "profiles";
                 };
                 alerts = {
                   kind = "alertmanager";
                   id = ids.alertmanager;
+                  queryGateway = ids.alertmanager-query-gateway;
                   psk = key;
+                  password = password "alerts";
                 };
               };
             };
@@ -534,15 +553,16 @@ top: {lib, ...}: {
           ids = json.loads('${builtins.toJSON ids}')
 
           # Grafana's answer, or an exception that carries it.
-          def grafana(path, data=None):
+          def grafana(path, data=None, method=None):
+              verb = "" if method is None else f"-X {method} "
               body = "" if data is None else f"-H 'Content-Type: application/json' --data '{data}' "
               answer = alpha.succeed(inside(
                   "curl --noproxy '*' --silent --show-error --globoff --max-time 10 --write-out '\\n%{http_code}' "
-                  + "-u admin:public-test-admin " + body + f"'http://127.0.0.1:3000{path}'", "grafana"))
+                  + "-u admin:public-test-admin " + verb + body + f"'http://127.0.0.1:3000{path}'", "grafana"))
               text, _, status = answer.rpartition("\n")
               if int(status) >= 400:
                   raise Exception(f"{path}: {status} {text}")
-              return json.loads(text)
+              return json.loads(text) if text else None
 
           def proxy(datasource, path):
               return f"/api/datasources/proxy/uid/{datasource}{path}"
@@ -832,29 +852,73 @@ top: {lib, ...}: {
               for name, port in [("loki", 3100), ("mimir", 8080), ("tempo", 4317), ("pyroscope", 4040)]:
                   unreachable(beta, "alloy", f"http://{ids[name]}.mesh:{port}/")
 
-          with subtest("Grafana can only query its tenants through the read-only gateways"):
-              def query_status(method, kind, port, path, tenant="anonymous"):
-                  url = f"http://{ids[kind + '-query-gateway']}.mesh:{port}{path}"
-                  return alpha.succeed(inside(f"curl --silent --globoff --max-time 10 --output /dev/null --write-out '%{{http_code}}' -H 'X-Scope-OrgID: {tenant}' -X {method} '{url}'", "grafana")).strip()
+          with subtest("Grafana uses the password and tenant of each query gateway port"):
+              def login(uid):
+                  return grafana("/api/datasources/uid/" + uid)["basicAuthUser"]
 
-              assert query_status("GET", "loki", 3100, "/loki/api/v1/labels", "alpha") == "200"
-              assert query_status("GET", "loki", 3100, "/loki/api/v1/labels", "beta") == "404"
+              def query_status(method, kind, port, path, tenant="anonymous", credentials=None):
+                  url = f"http://{ids[kind + '-query-gateway']}.mesh:{port}{path}"
+                  auth = f"-u {credentials}" if credentials else ""
+                  return alpha.succeed(inside(f"curl --silent --globoff --max-time 10 --output /dev/null --write-out '%{{http_code}}' {auth} -H 'X-Scope-OrgID: {tenant}' -X {method} '{url}'", "grafana")).strip()
+
+              auth = {kind: login(uid) + ":public-test-" + uid for kind, uid in [
+                  ("loki", "logs-alpha"), ("mimir", "metrics"), ("tempo", "traces"),
+                  ("pyroscope", "profiles"), ("alertmanager", "alerts")
+              ]}
+              labels_path = "/loki/api/v1/labels"
+              assert query_status("GET", "loki", 3100, labels_path, "alpha") == "401"
+              assert query_status("GET", "loki", 3100, labels_path, "alpha", auth["loki"]) == "200"
+              assert query_status("GET", "loki", 3100, labels_path, "beta", auth["loki"]) == "404"
+              assert query_status("GET", "loki", 3102, labels_path, "beta", auth["loki"]) == "401"
               for backend, port, method, path, tenant in [
                   ("loki", 3100, "POST", "/loki/api/v1/push", "alpha"),
                   ("mimir", 8080, "POST", "/prometheus/config/v1/rules/check", "anonymous"),
                   ("tempo", 3200, "GET", "/config", "anonymous"),
                   ("pyroscope", 4040, "POST", "/push.v1.PusherService/Push", "anonymous"),
+                  ("alertmanager", 9093, "POST", "/api/v2/alerts", "anonymous"),
               ]:
-                  assert query_status(method, backend, port, path, tenant) == "404", (backend, path)
+                  assert query_status(method, backend, port, path, tenant, auth[backend]) == "404", (backend, path)
                   unreachable(alpha, "grafana", f"http://{ids[backend]}.mesh:{port}/")
 
               # A gRPC frame carrying the TraceQL query "{}" in SearchRequest.
               frame = base64.b64encode(b"\x00\x00\x00\x00\x04\x42\x02{}").decode()
               url = f"http://{ids['tempo-query-gateway']}.mesh:3200/tempopb.StreamingQuerier/Search"
               headers = alpha.succeed(f"printf %s {frame} | base64 -d | " + inside(
-                  curl + f"--http2-prior-knowledge --dump-header - --output /dev/null "
+                  curl + f"--http2-prior-knowledge --dump-header - --output /dev/null -u {auth['tempo']} "
                   f"-H 'Content-Type: application/grpc' -H 'TE: trailers' -H 'X-Scope-OrgID: anonymous' --data-binary @- '{url}'", "grafana"))
               assert "grpc-status: 0" in headers, headers
+
+          with subtest("Loki live tail authenticates the data source on the WebSocket upgrade"):
+              tail = "/loki/api/v1/tail?query=" + urllib.parse.quote('{source="workload-1"}')
+
+              def upgrade(url, auth=""):
+                  # The stream stays open after the response headers.
+                  _, headers = alpha.execute(inside(
+                      "curl --noproxy '*' --silent --http1.1 --max-time 2 --output /dev/null --dump-header - "
+                      "-H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' "
+                      "-H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' -H 'X-Scope-OrgID: alpha' "
+                      + auth + f" '{url}'", "grafana"))
+                  return headers.splitlines()[0]
+
+              assert "401" in upgrade(f"http://{ids['loki-query-gateway']}.mesh:3100{tail}")
+              assert "101" in upgrade("http://127.0.0.1:3000" + proxy("logs-alpha", tail), "-u admin:public-test-admin")
+
+          with subtest("only the provisioned data source can manage silences through the gateway"):
+              assert query_status("GET", "alertmanager", 9093, "/api/v2/status") == "401"
+              assert "versionInfo" in grafana(proxy("alerts", "/api/v2/status"))
+              now = time.time()
+              silence = {
+                  "matchers": [{"name": "alertname", "value": "TestSilence", "isRegex": False, "isEqual": True}],
+                  "startsAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 1)),
+                  "endsAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 300)),
+                  "createdBy": "test",
+                  "comment": "monitoring fixture",
+              }
+              sid = grafana(proxy("alerts", "/api/v2/silences"), json.dumps(silence))["silenceID"]
+              path = proxy("alerts", "/api/v2/silence/" + sid)
+              assert grafana(path)["status"]["state"] == "active"
+              grafana(path, method="DELETE")
+              assert grafana(path)["status"]["state"] == "expired"
 
           with subtest("logs written while Loki is down arrive once it is back"):
               alpha.succeed("systemctl stop loki.service")
@@ -891,6 +955,14 @@ top: {lib, ...}: {
               eventually("the freed space", lambda: metrics(f'node_filesystem_avail_bytes{{{filesystem}}} > {available // 2}'))
               eventually("the freed inodes", lambda: metrics(f'node_filesystem_files_free{{{filesystem}}} == {inodes}'))
               eventually("the filesystem alerts to clear", lambda: not metrics(f'ALERTS{{{filesystem}}}'))
+
+          with subtest("the gateway accepts the previous login while Grafana switches to the promoted one"):
+              old_user = login("logs-beta")
+              old_password = alpha.succeed("cat ${betaPassword.path}").strip()
+              alpha.succeed("/run/booted-system/specialisation/promoted/bin/switch-to-configuration test", timeout=90)
+              eventually("the promoted login", lambda: login("logs-beta") != old_user)
+              eventually("a query with the new login", lambda: streams("logs-beta", '{source="workload-1"}'))
+              assert query_status("GET", "loki", 3102, labels_path, "beta", f"{old_user}:{old_password}") == "200"
         '';
     });
   };

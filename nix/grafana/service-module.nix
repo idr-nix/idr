@@ -38,7 +38,7 @@ top: {
   credentials = "/run/credentials/${unit}.service";
 
   datasources = import ./datasources.nix {
-    inherit top lib cfg unit mesh;
+    inherit top lib pkgs cfg unit mesh;
   };
 
   isObject = value: lib.isAttrs value && !(value ? outPath) && !(isSecret value);
@@ -356,6 +356,11 @@ top: {
     else [];
   unknownUids = lib.subtractLists provisionedUids (lib.unique (references provisionedDatasources));
   badUids = lib.filter (name: builtins.match "[A-Za-z0-9_-]{1,40}" name == null) (lib.attrNames cfg.datasources);
+  displaced = datasources.displaced provisionedDatasources;
+  unguarded = lib.attrNames (lib.filterAttrs (_: datasource:
+    (cfg.provisioning.organizations != [] || datasource.password != null)
+    && (datasource.queryGateway == null || datasource.password == null))
+  cfg.datasources);
 
   resources = import ./resources.nix {
     inherit top lib pkgs cfg unit instance provisionedDatasources;
@@ -721,6 +726,14 @@ in {
         {
           assertion = unknownUids == [];
           message = "idr.grafana of service ${unit}: provisioned data sources refer to ${lib.concatStringsSep ", " unknownUids}, which are no provisioned data source's uid.";
+        }
+        {
+          assertion = displaced == [];
+          message = "idr.grafana of service ${unit}: the passwords of the data sources ${lib.concatStringsSep ", " displaced} are for their query gateways alone. Keep IDR's uid, type, URL, proxy access, organization 1 and basic authentication. Leave the entries read-only in Grafana.";
+        }
+        {
+          assertion = unguarded == [];
+          message = "Give the data sources ${lib.concatStringsSep ", " unguarded} of idr.grafana.datasources on ${unit} a queryGateway and a password. A password requires a gateway. With multiple organizations both are required because each organization's admins can add data sources.";
         }
         {
           assertion = lib.all (value: value == null) (lib.attrValues (cfg.settings."auth.jwt" or {}));

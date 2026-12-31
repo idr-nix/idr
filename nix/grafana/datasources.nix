@@ -3,6 +3,7 @@
 {
   top,
   lib,
+  pkgs,
   # The service's own idr.grafana, mesh and unit.
   cfg,
   mesh,
@@ -50,6 +51,31 @@
     if datasource.queryGateway == null
     then datasource.id
     else datasource.queryGateway;
+  urlOf = datasource: "http://${endpointId datasource}.mesh:${toString datasource.port}${kinds.${datasource.kind}.path}";
+  userOf = name: datasource:
+    top.idr-lib.secretFrom "${unit}-datasource-${name}-user" (top.idr-lib.passwordUser pkgs datasource.password);
+
+  # Check the merged provisioning file. Both settings and provision.datasources
+  # can change where Grafana sends a password.
+  displaced = provisioned: let
+    entries = lib.groupBy (entry: entry.uid) (lib.filter (entry: lib.isString (entry.uid or null)) provisioned);
+    sameSecret = expected: value: top.idr-lib.isSecret value && value.path == expected.path;
+    matches = name: datasource: let
+      candidates = entries.${name} or [];
+      entry = lib.head candidates;
+    in
+      lib.length candidates
+      == 1
+      && (entry.type or null) == kinds.${datasource.kind}.type
+      && (entry.url or null) == urlOf datasource
+      && (entry.orgId or 1) == 1
+      && (entry.access or "proxy") == "proxy"
+      && (entry.editable or false) == false
+      && (entry.basicAuth or false) == true
+      && sameSecret (userOf name datasource) (entry.basicAuthUser or null)
+      && sameSecret datasource.password (entry.secureJsonData.basicAuthPassword or null);
+  in
+    lib.attrNames (lib.filterAttrs (name: datasource: datasource.password != null && !(matches name datasource)) cfg.datasources);
 
   # The data source that a link of another one leads to: the first of a kind.
   firstOf = kind: let
@@ -74,10 +100,17 @@
         inherit (kinds.${kind}) type;
         name = mkDefault name;
         access = mkDefault "proxy";
-        url = mkDefault "http://${endpointId datasource}.mesh:${toString datasource.port}${kinds.${kind}.path}";
+        url = mkDefault (urlOf datasource);
+      }
+      (lib.mkIf (kind != "alertmanager" || datasource.queryGateway == null) {
         jsonData.httpHeaderName1 = mkDefault "X-Scope-OrgID";
         secureJsonData.httpHeaderValue1 = mkDefault datasource.tenant;
-      }
+      })
+      (lib.mkIf (datasource.password != null) {
+        basicAuth = true;
+        basicAuthUser = userOf name datasource;
+        secureJsonData.basicAuthPassword = datasource.password;
+      })
       (lib.mkIf (kind == "tempo") {
         jsonData = {
           tracesToLogsV2 = lib.mkIf (loki != null) {
@@ -137,13 +170,14 @@
     # The backend module's own port, where the backend has such a module.
     own = options ? idr.${datasource.kind}.port;
     gated = datasource.queryGateway != null;
-    supportsGateway = datasource.kind != "alertmanager";
+    # Alertmanager has no tenants.
+    tenanted = datasource.kind != "alertmanager";
   in {
     _file = "${path} of service ${unit}";
     imports =
       [top.self.modules.service.mesh]
-      ++ lib.optional (gated && supportsGateway) (lib.modules.importApply ./query-gateway.nix {
-        inherit top;
+      ++ lib.optional gated (lib.modules.importApply ./query-gateway.nix {
+        inherit top tenanted;
         inherit (datasource) kind;
       });
     config = lib.mkMerge [
@@ -158,8 +192,12 @@
             message = "Grafana's ${path} of service ${mesh.id} connects to port ${toString datasource.port}, but idr.${datasource.kind}.port of the service ${toString target.id} that imports its module is ${toString config.idr.${datasource.kind}.port}.";
           }
           {
-            assertion = !gated || (supportsGateway && own);
-            message = "Grafana's ${path} sets queryGateway, which only the services of idr's Loki, Mimir, Tempo and Pyroscope modules provide.";
+            assertion = !gated || own;
+            message = "Grafana's ${path} sets queryGateway, which only the services of idr's Loki, Mimir, Tempo, Pyroscope and Alertmanager modules provide.";
+          }
+          {
+            assertion = gated || datasource.password == null;
+            message = "Grafana's ${path} sets a password, which only a queryGateway asks for.";
           }
         ];
       }
@@ -172,19 +210,22 @@
           };
         };
       })
-      (lib.optionalAttrs (gated && supportsGateway) (lib.mkIf selected {
+      (lib.optionalAttrs gated (lib.mkIf selected {
         idr.${datasource.kind}.queryGateway = {
           id = datasource.queryGateway;
-          clients."${mesh.id}-${name}" = {
-            inherit (datasource) psk port tenant;
-            inherit (mesh) id;
-          };
+          clients."${mesh.id}-${name}" =
+            {
+              inherit (datasource) psk port;
+              inherit (mesh) id;
+              password = lib.mapNullable top.idr-lib.secretSourceOf datasource.password;
+            }
+            // lib.optionalAttrs tenanted {inherit (datasource) tenant;};
         };
       }))
     ];
   };
 in {
-  inherit kinds endpointId;
+  inherit kinds endpointId displaced;
 
   option = mkOption {
     type = types.attrsOf (types.submodule ({
@@ -206,12 +247,30 @@ in {
           default = null;
           example = "1a1a1a1a1a1b";
           description = ''
-            Mesh ID of the backend's read-only gateway for Mimir, Loki, Tempo
-            or Pyroscope. The backend starts the gateway when it imports this
-            data source's module. Grafana reaches only query endpoints for
-            `tenant` on `port`. Data sources of the same backend share the
-            gateway ID, and each tenant uses its own port. With null, Grafana
-            connects directly to the backend's API.
+            Mesh ID of the query gateway that the backend starts when it
+            imports this data source's module. On Mimir, Loki, Tempo and
+            Pyroscope each port serves queries for one tenant. Alertmanager
+            has no tenants and also allows creating and expiring silences.
+            With null, Grafana connects directly to the backend's API.
+          '';
+        };
+        password = mkOption {
+          type = types.nullOr top.idr-lib.types.sharedSecret;
+          default = null;
+          example = lib.literalExpression ''
+            {
+              sopsFile = ./logs.enc.json;
+              key = "query_password";
+              generate.password = {};
+            }
+          '';
+          description = ''
+            Password for HTTP Basic authentication at the query gateway.
+            All data sources sharing a port must use authentication or all
+            must omit it. A generated password can rotate with two days of
+            overlap. IDR binds the credential to its provisioned data source
+            in organization 1. Required for every mesh data source when
+            `provisioning.organizations` declares other organizations.
           '';
         };
         psk = mkOption {

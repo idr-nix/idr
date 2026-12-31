@@ -56,12 +56,18 @@ in {
           psk = {sopsFile = ./replicas-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         };
         datasources = let
-          psk = name: {sopsFile = ./. + "/${name}-psk.enc.json"; key = "psk"; generate.wireguard.psk = true;};
+          source = kind: id: queryGateway: let
+            sopsFile = ./. + "/${kind}.enc.json";
+          in {
+            inherit kind id queryGateway;
+            psk = {inherit sopsFile; key = "psk"; generate.wireguard.psk = true;};
+            password = {inherit sopsFile; key = "password"; generate.password.length = 64;};
+          };
         in {
-          logs = {kind = "loki"; id = "1a1a1a1a1a1a"; queryGateway = "1a1a1a1a1a1b"; psk = psk "logs";};
-          metrics = {kind = "mimir"; id = "2b2b2b2b2b2b"; queryGateway = "2b2b2b2b2b2c"; psk = psk "metrics";};
-          traces = {kind = "tempo"; id = "7e3900000001"; queryGateway = "7e3900000003"; psk = psk "traces";};
-          profiles = {kind = "pyroscope"; id = "4d4d4d4d4d4d"; queryGateway = "4d4d4d4d4d4e"; psk = psk "profiles";};
+          logs = source "loki" "1a1a1a1a1a1a" "1a1a1a1a1a1b";
+          metrics = source "mimir" "2b2b2b2b2b2b" "2b2b2b2b2b2c";
+          traces = source "tempo" "7e3900000001" "7e3900000003";
+          profiles = source "pyroscope" "4d4d4d4d4d4d" "4d4d4d4d4d4e";
         };
         settings = {
           database = let
@@ -231,9 +237,10 @@ the kinds in `datasources`. Add others in `idr.grafana.plugins`, such as
 ### Data sources
 
 Each entry of `idr.grafana.datasources` is a data source with the entry's name
-as its uid. The example generates a separate PSK file for each data source
-so a backend receives only its own key. The store's service imports its module, which runs a query gateway
-alongside the store and gives Grafana access to the gateway with the PSK:
+as its uid. The PSK identifies the Grafana service on the mesh. The password
+identifies the data source at the query gateway. Give each data source its
+own password and each backend its own SOPS file. The store's service imports
+the data source's module to run the gateway alongside the store.
 
 ```nix
 # nix/role/logs/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
@@ -253,11 +260,22 @@ ID from the store and its ingest gateway. Set `tenant` to the tenant the
 collectors write to. Data sources that read different tenants of one store
 share its query gateway ID and use a separate `port` for each tenant.
 
-The query gateway allows read APIs only and checks and sets the tenant for
-each request. Viewers can query any data source they can access in Grafana.
-Only provision data sources for tenants those users may read. A data source
-with `queryGateway = null` directly reaches the store's entire API and is
-for a Grafana that you trust with the whole store.
+The four stores' query gateways allow read APIs only and check and set the
+tenant for each request. The [Alertmanager gateway](../alertmanager/README.md)
+also allows managing silences. A data source with `queryGateway = null`
+directly reaches the backend's entire API.
+
+Administrators of another Grafana organization can add data sources that
+use the same mesh identity. With `provisioning.organizations`, give every
+mesh data source a `queryGateway` and a `password`. Grafana provisions these
+credentials in organization 1. Restrict membership there to users who may
+query its data. The gateway checks the password and removes it before
+forwarding the request.
+
+Deploy the prepared password to every gateway before the first
+[rotation](../../docs/key-rotation.md#generated-secrets). Gateways accept
+the current and next generated passwords and retain the previous one for
+48 hours after promotion. Finish deploying all replicas during that overlap.
 
 The data sources link the signals of one source to each other. They use the
 labels `source` and `machine` that the collector puts on every signal:
