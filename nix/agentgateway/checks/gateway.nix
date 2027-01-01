@@ -102,8 +102,10 @@ top: {lib, ...}: {
       meshFixture,
       ...
     }: let
+      promql = import ../../telemetry/checks/promql.nix {inherit lib;};
+      collected = config.nodes.beta.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.gateway;
       # Where the collector on the gateway's machine reads the statistics.
-      statistics = config.nodes.beta.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.gateway.metrics.agentgateway;
+      statistics = collected.metrics.agentgateway;
       # The mesh addresses of a service's instances, for a rule by source.
       range = id:
         top.idr-lib.meshRange {
@@ -230,7 +232,7 @@ top: {lib, ...}: {
             ];
             idr.network.physical.enable = true;
             system.services.gateway = {config, ...}: {
-              imports = [nodes.alpha.system.services.chat.idr.agentgateway.module];
+              imports = [nodes.alpha.system.services.chat.idr.agentgateway.module ./alert-tests.nix];
               idr.mesh.tls.caSecret = meshFixture.secret "gateway-ca";
               idr.network.dns.upstream = "physical";
               idr.network.links.physical.routes = top.idr-lib.uplinkRoutes {
@@ -373,7 +375,7 @@ top: {lib, ...}: {
         }
       ];
 
-      testScript = ''
+      testScript = assert promql.tested "gateway" config.nodes.beta.system.services.gateway {inherit (collected.alerts) idr-agentgateway-traffic;}; ''
         ${meshFixture.script}
 
         def chat(service, model):
@@ -487,6 +489,10 @@ top: {lib, ...}: {
                 timeout=30,
             )
             assert "agentgateway_build_info" in reply, reply[:400]
+            # The applications' requests from before, with the labels that the
+            # alerts select.
+            requests = [line for line in reply.splitlines() if line.startswith("agentgateway_requests_total{")]
+            assert any(all(label in line for label in ['route="', 'backend="', 'status="200"', 'reason="Upstream"']) for line in requests), requests
 
         with subtest("the UI answers a peer it is open to with its password, and cannot change the configuration"):
             ui = "curl --noproxy '*' --silent --show-error --max-time 5 --output /dev/null --write-out '%{http_code}' "

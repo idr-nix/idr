@@ -615,5 +615,30 @@ A [telemetry collector](../telemetry/README.md) on the machine reads the metrics
 statistics are those of the process that serves, also while a new one takes
 over.
 
+With [Mimir rules](../mimir/README.md#rules-and-alerts), the
+[default alerts](../telemetry/README.md#alerts) name the machine and
+service. `IdrAgentgatewayConfigRefused` fires when the gateway has kept
+serving the previous configuration for five minutes after refusing a change.
+
+The `idr-agentgateway-traffic` group checks the last ten minutes. Each
+condition must hold for 15 minutes. Counts start at the first reading
+of each counter.
+
+| Alert | Condition |
+|---|---|
+| `IdrAgentgatewayRequestsFailing` | At least five HTTP 5xx responses, exceeding 5% of requests to a backend on a route |
+| `IdrAgentgatewayUpstreamThrottled` | At least five HTTP 429 responses from upstream, exceeding 5% of requests to a backend on a route |
+| `IdrAgentgatewayRequestsShed` | At least five requests hit the concurrent request limit on one port |
+| `IdrAgentgatewayConnectionsShed` | At least five connections hit the active connection limit on one port |
+| `IdrAgentgatewayFirstTokenSlow` | A model takes over 30 seconds on average to return its first token, across at least 20 observations |
+
+Several models can use the same route. Check the named backend for
+failures or an exhausted quota. Configured direct responses, local access
+denials and local rate limits do not count as upstream failures.
+For capacity alerts, `bind` identifies where the limit applies.
+First-token time measures the wait for the stream to start. Only
+responses that report this timing count, under the model name that
+agentgateway sends to the provider.
+
 agentgateway logs to the journal under the identifier `agentgateway`, and its
 supervisor under the service's unit.

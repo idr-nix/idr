@@ -494,7 +494,12 @@ in {
         format = "prometheus";
         tcp = statsEndpoint;
       };
-      alerts.idr-agentgateway.rules = lib.mapAttrsRecursive (_: lib.mkDefault) alerts;
+      alerts = {
+        idr-agentgateway.rules = lib.mapAttrsRecursive (_: lib.mkDefault) alerts;
+        idr-agentgateway-traffic = lib.mkIf config.idr.telemetry.collecting {
+          rules = lib.mapAttrsRecursive (_: lib.mkDefault) (import ./alerts.nix {inherit lib unit;});
+        };
+      };
     };
 
     idr.agentgateway-server.config = {
