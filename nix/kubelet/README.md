@@ -316,20 +316,21 @@ reports runs that took over a minute or used over five CPU seconds. The
 journal lists the Pods stopped, the reason and the time each took.
 
 A deployment succeeds once kubelet runs, even if a container then fails to
-start. Declare a metrics endpoint of the application and alert when it does
-not answer. Here the application serves Prometheus metrics on port 9090 in
-the private namespace.
+start. For an application that serves Prometheus metrics on port 9090 in
+the private namespace, declare its endpoint in the role.
 
 ```nix
 # In the cabinet service
-idr.telemetry = {
-  metrics.app = {format = "prometheus"; tcp.port = 9090;};
-  alerts.cabinet.rules.CabinetDown = {
-    expr = ''up{source="cabinet-${meta.id}"} == 0'';
-    for = "5m";
-  };
+idr.telemetry.metrics.app = {
+  format = "prometheus";
+  tcp.port = 9090;
 };
 ```
+
+When [Alloy](../alloy/README.md#alerts) sends its own metrics and the
+application's metrics to the same [Mimir tenant on the mesh](../mimir/README.md#rules-and-alerts),
+`IdrAlloyTargetDown` reports five minutes of failed scrapes. It names the
+machine, service and endpoint.
 
 The output of the containers stays on the machine. Read it with `crictl logs`.
 
