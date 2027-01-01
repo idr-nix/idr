@@ -539,3 +539,23 @@ The provisioner writes its state after each pass as the metrics
 `idr_grafana_provision_*` of the endpoint `provision`. A standby with the
 current declaration reports `current` and `success` as 1. Only a completed
 application advances `last_success_timestamp_seconds`.
+
+With Grafana's metrics enabled, route them to [Mimir](../mimir/README.md#rules-and-alerts).
+The [default rules](../telemetry/README.md#alerts) in `idr-grafana`
+watch each instance. The wait starts when the condition holds over
+the rolling window.
+
+| Alert | Condition | Window | Wait |
+|---|---|---|---|
+| `IdrGrafanaDatasourceQueriesFailing` | At least ten errors and over 10% of queries fail for a data source plugin | 15 min | 15 min |
+| `IdrGrafanaDashboardsSlow` | Over 20% of at least 20 successful requests to a dashboard or panel query handler take longer than ten seconds | 15 min | 15 min |
+| `IdrGrafanaRequestsFailing` | At least five HTTP 5xx responses and over 5% of responses on a handler, excluding 4xx | 10 min | 15 min |
+| `IdrGrafanaRuleEvaluationsFailing` | Grafana fails to evaluate a rule it manages | 15 min | 20 min |
+| `IdrGrafanaRuleEvaluationsMissed` | Grafana skips a scheduled evaluation | 15 min | 20 min |
+
+A panel query can fail with HTTP 400 when the data source is unreachable.
+The first alert counts plugin errors even then. It groups data sources
+of the same type together and excludes cancellations and health checks.
+The latency rule uses Grafana's classic HTTP histogram buckets. It covers
+dashboard pages, `/api/dashboards/` and `/api/ds/query`. Leave `le` and
+the `exported_*` names available when choosing telemetry labels.

@@ -1,20 +1,22 @@
 # How idr.grafana becomes Grafana's unit and files, which mistakes
 # evaluation refuses, and the build that starts Grafana with its
 # configuration: it passes for the example and refuses a data source
-# without its plugin.
+# without its plugin. The alerts on Grafana's own metrics, which promtool
+# tests.
 top: {lib, ...}: {
   perSystem = {
     pkgs,
     system,
     ...
   }: let
-    machineWith = services:
+    machineWith = machineOf [];
+    machineOf = extra: services:
       (top.inputs.nixpkgs.lib.nixosSystem {
         inherit system;
         specialArgs = {inherit (top) inputs;};
         modules = [
           {
-            imports = builtins.attrValues {inherit (top.self.modules.nixos) mesh sops secrets systemd telemetry;};
+            imports = builtins.attrValues {inherit (top.self.modules.nixos) mesh sops secrets systemd telemetry;} ++ extra;
             system.services = services;
             idr.mesh = {
               enable = true;
@@ -640,6 +642,41 @@ top: {lib, ...}: {
           idr.grafana.dashboards.overview.file = lib.mkForce (builtins.toFile "broken.json" (builtins.toJSON (lib.recursiveUpdate dashboardV2Model {spec.refreshEvery = "1m";})));
         };
       }).system.services.grafana.idr.grafana.provisioning.bundle;
+
+    # A machine with a collector: Grafana with the tests of its alerts, one
+    # with overrides and one without metrics.
+    monitored = machineOf [(lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})] (lib.mapAttrs (_: {
+        id,
+        extra,
+      }: {config, ...}: {
+        imports = [top.self.modules.service.grafana extra];
+        idr.mesh.id = id;
+        idr.secrets.secret-key = source "secret-key";
+        idr.grafana.settings.security = {
+          secret_key = config.idr.secrets.secret-key;
+          disable_initial_admin_creation = true;
+        };
+      }) {
+        grafana = {
+          id = "111111111111";
+          extra = ./alert-tests.nix;
+        };
+        adjusted = {
+          id = "222222222222";
+          extra.idr.telemetry.alerts.idr-grafana.rules = {
+            IdrGrafanaRequestsFailing.for = "30m";
+            IdrGrafanaDashboardsSlow.enable = false;
+          };
+        };
+        unmeasured = {
+          id = "333333333333";
+          extra.idr.grafana.settings.metrics.enabled = false;
+        };
+      });
+    # The groups as the rulers get them, with their enabled rules.
+    alertGroups = lib.mapAttrs (_: source: source.alerts) monitored.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources;
+    alertRules = source: lib.listToAttrs (map (rule: lib.nameValuePair rule.alert rule) alertGroups.${source}.idr-grafana.group.rules);
+    promql = import ../../telemetry/checks/promql.nix {inherit lib;};
   in {
     checks.grafana-evaluation = assert lib.assertMsg (failed service == []) "The example must evaluate: ${lib.concatStringsSep "; " (failed service)}";
     # grafana.ini: idr's settings and defaults.
@@ -1042,6 +1079,11 @@ top: {lib, ...}: {
       idr.grafana.settings.server.serve_from_sub_path = false;
     }) "An ingress to a path that Grafana does not serve from must fail evaluation.";
     assert lib.assertMsg (refuses "requires a path" {idr.grafana.virtualHost = "apps";}) "A shared host without a path must fail evaluation.";
+    # The alerts on Grafana's own metrics, beside those on its provisioner.
+    assert lib.assertMsg (lib.all (alerts: alerts ? grafana-provision && !(alerts ? idr-grafana)) [service.idr.telemetry.alerts alertGroups.unmeasured]) "Without a collector or Grafana's metrics, only the provisioner must have alerts.";
+    assert lib.assertMsg (lib.all (source: alertGroups.${source} ? grafana-provision && alertGroups.${source} ? idr-grafana) ["grafana" "adjusted"]) "Grafana and its provisioner must both have alerts.";
+    assert promql.tested "grafana" monitored.system.services.grafana {inherit (alertGroups.grafana) idr-grafana;};
+    assert lib.assertMsg ((alertRules "adjusted").IdrGrafanaRequestsFailing.for == "1800s" && lib.attrNames (alertRules "adjusted") == lib.remove "IdrGrafanaDashboardsSlow" (lib.attrNames (alertRules "grafana"))) "An operator's definitions must replace the defaults.";
       pkgs.runCommand "grafana-evaluation" {nativeBuildInputs = [pkgs.jq];} ''
         # The resources as the provisioner applies them, which Grafana took
         # when the bundle was built.
@@ -1060,6 +1102,8 @@ top: {lib, ...}: {
         test -s ${replica.configData."grafana.ini".source}
         test -s ${replicaViaCredential.configData."grafana.ini".source}
         grep --quiet "has no plugin for the data sources clickhouse of type grafana-clickhouse-datasource" ${refused}/testBuildFailure.log
+        # promtool passed the tests of the alerts.
+        test -e ${promql.verification monitored}
         touch "$out"
       '';
   };
