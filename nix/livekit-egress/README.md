@@ -167,18 +167,7 @@ With [telemetry](../telemetry/README.md), check the LiveKit Egress
 dashboard for worker availability, recording outcomes and upload
 failures. Alerts include disk-full errors and use of backup storage.
 The host filesystem panel needs host and Egress metrics in the same
-tenant. To alert before the scratch volume fills, set a threshold for
-its mount point in the role. This example uses the mount above.
-
-```nix
-# nix/role/recordings/nixos-module.nix, in the recorder service
-idr.telemetry.alerts.recordings.rules.ScratchLow = {
-  expr = ''
-    node_filesystem_avail_bytes{source="host", endpoint="node", mountpoint="/p1/scratch-${meta.id}"}
-    / node_filesystem_size_bytes < 0.1
-    and on (machine) up{source="recorder-${meta.id}", endpoint="livekit-egress"}
-  '';
-  for = "5m";
-  annotations.summary = "Recording scratch space below 10% on {{ $labels.machine }}";
-};
-```
+tenant. With host metrics in [Mimir on the mesh](../mimir/README.md#rules-and-alerts),
+[Alloy's filesystem alerts](../alloy/README.md#alerts) warn when space or
+inodes run low on the recording and scratch volumes. They name the machine
+and mount point, such as `/p1/scratch-<role-id>` in the example above.
