@@ -1,6 +1,7 @@
 # How idr.rabbitmq becomes RabbitMQ's files, units and mesh settings, with
 # the README's configurations on a cluster of three machines, and which
-# mistakes evaluation refuses. Evaluated only.
+# mistakes evaluation refuses. Evaluated only, but for the result: the
+# derivation in which promtool tests the alerts.
 {
   top,
   lib,
@@ -16,13 +17,14 @@
   };
   examples = import ./examples.nix {inherit secret ordersId;};
 
-  machine = hostName: services:
+  machine = machineWith [];
+  machineWith = extra: hostName: services:
     (top.inputs.nixpkgs.lib.nixosSystem {
       inherit system;
       specialArgs = {inherit (top) inputs;};
       modules = [
         {
-          imports = builtins.attrValues {inherit (top.self.modules.nixos) mesh sops secrets systemd;};
+          imports = builtins.attrValues {inherit (top.self.modules.nixos) mesh sops secrets systemd;} ++ extra;
           networking.hostName = hostName;
           idr.mesh.etcd.main = {
             ipv6Prefix = prefix;
@@ -78,6 +80,74 @@
     };
   second = machine "rabbitmq-2" {rabbitmq = broker {};};
   unitText = config: name: config.systemd.units."${name}.service".text;
+
+  # Brokers on a machine with a collector: one with the plugin's defaults and
+  # the tests of its alerts, one with overrides, one whose TLS listener the
+  # operator declares, one whose metrics come from a file, and one without
+  # metrics.
+  monitored =
+    machineWith [(lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})] "rabbitmq-1"
+    (lib.mapAttrs (_: {
+        id,
+        changes,
+      }: {
+        imports = [top.self.modules.service.rabbitmq examples.broker changes];
+        idr.mesh.id = id;
+      }) {
+        rabbitmq = {
+          id = "111111111111";
+          changes = {
+            imports = [(import ./alert-tests.nix).module];
+            idr.rabbitmq.plugins = ["rabbitmq_prometheus"];
+          };
+        };
+        adjusted = {
+          id = "222222222222";
+          changes.idr = {
+            rabbitmq = {
+              plugins = ["rabbitmq_prometheus"];
+              settings."prometheus.tcp.listener" = "127.0.0.1:15693";
+            };
+            telemetry.alerts.idr-rabbitmq.rules = {
+              IdrRabbitmqMemoryHigh.for = "30m";
+              IdrRabbitmqDiskSpaceLow.enable = false;
+            };
+          };
+        };
+        encrypted = {
+          id = "333333333333";
+          changes.idr = {
+            rabbitmq = {
+              plugins = ["rabbitmq_prometheus"];
+              settings = {
+                "prometheus.tcp.listener" = "none";
+                "prometheus.ssl.port" = 15691;
+              };
+            };
+            telemetry.metrics.rabbitmq = {
+              format = "prometheus";
+              tcp = {
+                port = 15691;
+                tls.serverName = "mq.example.test";
+              };
+            };
+          };
+        };
+        unmeasured = {
+          id = "444444444444";
+          changes = {};
+        };
+        filed = {
+          id = "555555555555";
+          changes.idr.telemetry.metrics.rabbitmq = {
+            format = "prometheus";
+            file = "/run/filed/metrics.prom";
+          };
+        };
+      });
+  monitoredSources = monitored.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources;
+  alertRules = source: lib.listToAttrs (map (rule: lib.nameValuePair rule.alert rule) monitoredSources.${source}.alerts.idr-rabbitmq.group.rules);
+  promql = import ../../telemetry/checks/promql.nix {inherit lib;};
 in
   assert failed service == [];
   assert failed orders == [];
@@ -167,6 +237,24 @@ in
     && custom.path == "/stats"
     && metrics {"prometheus.tcp.listener" = "none";} == {}
     && metrics {"prometheus.authentication.enabled" = true;} == {};
+  # The alerts on RabbitMQ's own metrics, only where a collector scrapes them.
+  assert !((single {idr.rabbitmq.plugins = ["rabbitmq_prometheus"];}).system.services.rabbitmq.idr.telemetry.alerts ? idr-rabbitmq);
+  assert lib.mapAttrs (_: source: source.alerts ? idr-rabbitmq) {inherit (monitoredSources) rabbitmq adjusted encrypted unmeasured filed;}
+  == {
+    rabbitmq = true;
+    adjusted = true;
+    encrypted = true;
+    unmeasured = false;
+    filed = false;
+  };
+  assert lib.all (name: failed monitored.system.services.${name} == []) ["rabbitmq" "adjusted" "encrypted" "unmeasured" "filed"];
+  # The name that the rules select as the endpoint.
+  assert lib.all (source: lib.attrNames monitoredSources.${source}.metrics == ["rabbitmq"]) ["rabbitmq" "adjusted" "encrypted"];
+  assert lib.hasSuffix ":15693" monitoredSources.adjusted.metrics.rabbitmq.address && monitoredSources.adjusted.metrics.rabbitmq.path == "/metrics";
+  assert promql.tested "rabbitmq" monitored.system.services.rabbitmq {inherit (monitoredSources.rabbitmq.alerts) idr-rabbitmq;};
+  # An operator's definitions replace the defaults.
+  assert (alertRules "adjusted").IdrRabbitmqMemoryHigh.for == "1800s";
+  assert lib.attrNames (alertRules "adjusted") == lib.remove "IdrRabbitmqDiskSpaceLow" (lib.attrNames (alertRules "rabbitmq"));
   # The definitions: typed vhosts and clients merged into upstream's lists,
   # entries of the same identity merged. A client's permissions declare their
   # vhost.
@@ -350,4 +438,5 @@ in
           restartTarget = "orders-password.target";
         };
       }
-      ordersId); true
+      ordersId);
+    promql.verification monitored

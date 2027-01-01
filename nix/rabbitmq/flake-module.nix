@@ -10,8 +10,9 @@ top: {lib, ...}: {
   }: {
     packages.idr-rabbitmq = pkgs.callPackage ./admin.nix {};
 
-    checks.rabbitmq-evaluation = assert import ./checks/evaluation.nix {inherit top lib system;};
-      pkgs.runCommand "rabbitmq-evaluation" {} "touch $out";
+    checks.rabbitmq-evaluation = pkgs.runCommand "rabbitmq-evaluation" {
+      alerts = import ./checks/evaluation.nix {inherit top lib system;};
+    } "touch $out";
   };
 
   idr.reminders.rabbitmq-release = {

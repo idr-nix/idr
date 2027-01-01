@@ -368,8 +368,27 @@ idr.rabbitmq = {
 With `rabbitmq_prometheus`, the local [telemetry collector](../telemetry/README.md)
 scrapes the plugin's unauthenticated HTTP listener inside the workload,
 by default `/metrics` on port 15692. It follows `prometheus.path` and the
-`prometheus.tcp.*` listener settings. For a TLS-only listener, declare
-the endpoint with `idr.telemetry.metrics.rabbitmq.tcp.tls` and its port.
+`prometheus.tcp.*` listener settings. For a TLS-only listener, set
+`format = "prometheus";`, `tcp.tls` and `tcp.port` under
+`idr.telemetry.metrics.rabbitmq`.
+
+One member hitting a memory or disk alarm can block publishers across
+the cluster. With [Mimir rules](../mimir/README.md#rules-and-alerts),
+the [defaults](../telemetry/README.md#alerts) in `idr-rabbitmq` warn
+after five minutes at these levels. Each alert names the machine and
+broker and follows the limits that member reports.
+
+| Alert | Condition |
+|---|---|
+| `IdrRabbitmqMemoryHigh` | Resident memory reaches 90% of the memory high watermark |
+| `IdrRabbitmqDiskSpaceLow` | Free disk space falls to 120% of the configured minimum or less |
+| `IdrRabbitmqFileDescriptorsHigh` | At least 85% of file descriptors are in use |
+| `IdrRabbitmqErlangPortsHigh` | Sockets and other I/O use at least 85% of Erlang VM ports |
+| `IdrRabbitmqErlangProcessesHigh` | At least 85% of Erlang process slots are in use |
+
+For example, with `"disk_free_limit.absolute" = "5GiB";`, the disk
+alert starts its wait at 6 GiB free. Each rule needs a positive limit
+and the corresponding usage or free-space metric.
 
 The module sets a few settings by default, which `null` removes: an empty
 definitions file at boot, which keeps RabbitMQ from creating `guest` and `/`;

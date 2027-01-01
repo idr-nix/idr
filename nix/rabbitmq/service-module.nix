@@ -307,6 +307,7 @@ in {
     top.self.modules.service.preset
     (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
+    (lib.modules.importApply ./alerts.nix {inherit unit;})
     top.self.modules.service.envoy-gateways
     # Only the clients' services set them; declared here too, so that the
     # option reference lists them.
