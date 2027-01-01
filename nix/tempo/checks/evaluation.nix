@@ -1,7 +1,8 @@
 # Evaluated only, and built without a machine: the settings that Tempo gets,
 # what the collectors' sink modules add to them, and the mistakes that
 # evaluation refuses. Tempo verifies the settings as the unit writes them,
-# with a synthetic secret in place of the machine's.
+# with a synthetic secret in place of the machine's. The alerts on Tempo's own
+# metrics, which promtool tests.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
     inherit (pkgs.pkgsLinux.stdenv.hostPlatform) system;
@@ -142,37 +143,39 @@ top: {lib, ...}: {
 
     backendId = "7e3900000002";
     kafkaId = "4b61666b6101";
-    replicated = modules:
-      machine "tempo-test" [
-        (traces ([
-            ({config, ...}: {
-              idr.secrets.replica-psk.exec = "printf psk";
-              idr.tempo = {
-                replicas = {
-                  enable = true;
-                  inherit backendId;
-                  psk = config.idr.secrets.replica-psk;
-                  gossipPort = 7956;
-                  # Kafka, which the replicas and the backend each reach.
-                  kafka = {
-                    id = kafkaId;
-                    psk.exec = "printf psk";
+    replicatedWith = extra: modules:
+      machine "tempo-test" (extra
+        ++ [
+          (traces ([
+              ({config, ...}: {
+                idr.secrets.replica-psk.exec = "printf psk";
+                idr.tempo = {
+                  replicas = {
+                    enable = true;
+                    inherit backendId;
+                    psk = config.idr.secrets.replica-psk;
+                    gossipPort = 7956;
+                    # Kafka, which the replicas and the backend each reach.
+                    kafka = {
+                      id = kafkaId;
+                      psk.exec = "printf psk";
+                    };
                   };
-                };
-                settings = {
-                  storage.trace = {
-                    backend = "s3";
-                    s3 = {
-                      endpoint = "s3.example.com";
-                      bucket = "traces";
+                  settings = {
+                    storage.trace = {
+                      backend = "s3";
+                      s3 = {
+                        endpoint = "s3.example.com";
+                        bucket = "traces";
+                      };
                     };
                   };
                 };
-              };
-            })
-          ]
-          ++ modules))
-      ];
+              })
+            ]
+            ++ modules))
+        ]);
+    replicated = replicatedWith [];
     ha = replicated [];
     # Its gateway, ready while the distributor takes pushes.
     gatedHa = replicated throughGateway;
@@ -208,6 +211,38 @@ top: {lib, ...}: {
     childrenFiles = lib.escapeShellArgs (
       lib.filter lib.isDerivation (ha.systemd.services.traces.restartTriggers ++ ha.systemd.services.traces-backend.restartTriggers)
     );
+
+    # Machines with a collector: a single instance beside one with overrides,
+    # and replicas with their backend.
+    withCollector = lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;};
+    testing = groups: lib.modules.importApply ./alert-tests.nix {inherit groups;};
+    monitored = machine "tempo-test" [
+      withCollector
+      (traces [(testing ["idr-tempo" "idr-tempo-scheduler"])])
+      {
+        system.services.adjusted = {
+          imports = [top.self.modules.service.tempo];
+          idr.telemetry.alerts = {
+            idr-tempo.rules = {
+              IdrTempoQueriesFailing.for = "30m";
+              IdrTempoQueriesSlow.enable = false;
+            };
+            idr-tempo-scheduler.enable = false;
+          };
+        };
+      }
+    ];
+    monitoredHa = replicatedWith [withCollector] [
+      (testing ["idr-tempo"])
+      {services.backend.imports = [(testing ["idr-tempo-scheduler" "idr-tempo-block-builder"])];}
+    ];
+    # The groups as the rulers get them, with their enabled rules.
+    alertGroups = config: source:
+      lib.filterAttrs (name: _: lib.hasPrefix "idr-tempo" name)
+      config.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.${source}.alerts;
+    alertRules = source: lib.listToAttrs (map (rule: lib.nameValuePair rule.alert rule) (alertGroups monitored source).idr-tempo.group.rules);
+    promql = import ../../telemetry/checks/promql.nix {inherit lib;};
+    tested = config: source: declared: promql.tested source declared (alertGroups config source);
 
     tempo = lib.getExe' (service fed).idr.tempo.package "tempo";
   in {
@@ -363,7 +398,29 @@ top: {lib, ...}: {
       assert refuses broken "before the mesh publishes its peers";
       assert refuses broken "Service traces reaches 5e5e00000001.mesh, which idr.tempo.settings names";
       assert refuses broken "Service traces-backend reaches 5e5e00000001.mesh, which";
-        pkgs.runCommand "tempo-evaluation" {nativeBuildInputs = [pkgs.jq];} ''
+      # Tempo's own alerts, only where a collector runs, each with the process
+      # that has its metrics.
+      assert !lib.any (lib.hasPrefix "idr-tempo") (lib.concatMap (service: lib.attrNames service.idr.telemetry.alerts) [(service plain) haService backend]);
+      assert lib.attrNames (alertGroups monitored "traces") == ["idr-tempo" "idr-tempo-scheduler"];
+      assert lib.attrNames (alertGroups monitoredHa "traces") == ["idr-tempo"];
+      assert lib.attrNames (alertGroups monitoredHa "traces-backend") == ["idr-tempo-block-builder" "idr-tempo-scheduler"];
+      # The names that the rules select as endpoints.
+      assert lib.attrNames (service monitored).idr.telemetry.metrics == ["tempo"];
+      assert lib.attrNames (service monitoredHa).idr.telemetry.metrics == ["backend-worker" "distributor" "live-store" "querier" "tempo"];
+      assert lib.attrNames (service monitoredHa).services.backend.idr.telemetry.metrics == ["block-builder" "tempo"];
+      # A ruler takes the group from both kinds of machines only if it is equal.
+      assert (alertGroups monitored "traces").idr-tempo == (alertGroups monitoredHa "traces").idr-tempo;
+      assert tested monitored "traces" (service monitored);
+      assert tested monitoredHa "traces" (service monitoredHa);
+      assert tested monitoredHa "traces-backend" (service monitoredHa).services.backend;
+      # An operator's definitions replace the defaults.
+      assert lib.attrNames (alertGroups monitored "adjusted") == ["idr-tempo"];
+      assert (alertRules "adjusted").IdrTempoQueriesFailing.for == "1800s";
+      assert lib.attrNames (alertRules "adjusted") == lib.remove "IdrTempoQueriesSlow" (lib.attrNames (alertRules "traces"));
+        pkgs.runCommand "tempo-evaluation" {
+          nativeBuildInputs = [pkgs.jq];
+          alerts = map promql.verification [monitored monitoredHa];
+        } ''
           # Envoy validated the gateway's configuration.
           cat ${gateway.configData.generation.source} > /dev/null
 

@@ -427,7 +427,16 @@ in {
     options,
     ...
   }: {
-    imports = [top.self.modules.service.preset top.self.modules.service.mesh top.self.modules.service.telemetry top.self.modules.service.kafka-client];
+    imports = [
+      top.self.modules.service.preset
+      top.self.modules.service.mesh
+      top.self.modules.service.telemetry
+      top.self.modules.service.kafka-client
+      (lib.modules.importApply ./alerts.nix {
+        unit = backendUnit;
+        groups = ["idr-tempo-scheduler" "idr-tempo-block-builder"];
+      })
+    ];
     config = lib.mkMerge [
       (group backendUnit backendInstance scheduler backendComponents)
       {

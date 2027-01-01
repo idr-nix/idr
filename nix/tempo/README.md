@@ -443,3 +443,42 @@ profiles of each.
 `systemctl is-active idr-mesh-active@tempo-<role-id>-backend.target` tells
 whether a machine runs the backend, in `tempo-<role-id>-backend.service` and
 `tempo-<role-id>-backend-block-builder.service`.
+
+Route Tempo's metrics to [Mimir](../mimir/README.md#rules-and-alerts).
+With replicas, include the backend source, here `tempo-<role-id>-backend`. The
+[default rules](../telemetry/README.md#alerts) name the machine and
+source. A trace that exceeds the size limit can trigger a loss alert
+on more than one replica because each reads the same spans.
+
+The group `idr-tempo` watches ingestion, the live-store and queries.
+The wait starts when the condition holds over the rolling window.
+
+| Alert | Condition | Window | Wait |
+|---|---|---|---|
+| `IdrTempoSpansLost` | Tempo discards spans after accepting them | 15 min | None |
+| `IdrTempoSpansRefused` | At least 100 spans refused for one reason | 10 min | 15 min |
+| `IdrTempoRecordsDropped` | The live-store drops Kafka records, excluding old records it skips on startup | 15 min | None |
+| `IdrTempoBlockCompletionsFailing` | The live-store fails to complete a block | 15 min | 20 min |
+| `IdrTempoBlockFlushesFailing` | A single instance fails to write a completed block to storage | 15 min | 20 min |
+| `IdrTempoQueriesFailing` | At least five HTTP 5xx responses and over 5% of responses on a query route, excluding 4xx | 10 min | 15 min |
+| `IdrTempoQueriesSlow` | Over half of at least 20 HTTP queries on a route take longer than ten seconds | 15 min | 15 min |
+
+With Kafka, two alerts watch consumers with unread records. Each fires
+after 15 minutes behind. A consumer also counts as behind if it has
+unread records and has made no progress in the last five minutes.
+
+- `IdrTempoLiveStoreBehind` checks for lag over five minutes. Processing
+  records counts as progress.
+- `IdrTempoBlockBuilderBehind` checks for lag over 15 minutes. Writing
+  blocks counts as progress. Its group, `idr-tempo-block-builder`, also
+  watches for span loss in the block-builder.
+
+The `idr-tempo-scheduler` group follows the scheduler on a single
+instance or on the backend. It checks each job type separately.
+
+- `IdrTempoBackendJobsFailing` fires after two hours with a failure in
+  every 90-minute window.
+- `IdrTempoBackendJobsStalled` fires when the queue stays nonempty for
+  an hour and each check finds no completed job in the preceding hour.
+- `IdrTempoBackendStateNotSaved` fires after 20 minutes with a failure
+  saving the work queue in every 15-minute window.

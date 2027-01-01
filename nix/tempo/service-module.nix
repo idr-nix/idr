@@ -106,6 +106,10 @@ in {
     (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
     top.self.modules.service.kafka-client
+    (lib.modules.importApply ./alerts.nix {
+      inherit unit;
+      groups = ["idr-tempo"] ++ lib.optional (!replicated) "idr-tempo-scheduler";
+    })
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
   ];
 
