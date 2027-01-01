@@ -2,6 +2,28 @@ top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
     # Mount paths are literal, even when they resemble systemd substitutions.
     keeperSuffix = " 100%";
+    # Sandboxing often hides /home, which may hold data too.
+    bootDirectory = "/home/boot${keeperSuffix}/state";
+    # Fails unless it runs in the sandbox of the data directory helper.
+    confined = pkgs.writers.writePython3 "confined" {} ''
+      import errno
+      import socket
+
+      try:
+          socket.socket(socket.AF_INET, socket.SOCK_DGRAM).close()
+      except OSError as error:
+          if error.errno not in (errno.EAFNOSUPPORT, errno.EPERM):
+              raise
+      else:
+          raise SystemExit("Can open an IPv4 socket")
+
+      with open("/proc/self/status") as file:
+          status = dict(line.split(":", 1) for line in file)
+      assert int(status["NoNewPrivs"]) == 1
+      assert int(status["Seccomp"]) == 2
+      # At most CAP_CHOWN and CAP_DAC_OVERRIDE.
+      assert int(status["CapBnd"], 16) & ~0b11 == 0, status["CapBnd"]
+    '';
     sample = name: dependency: {
       process.argv = ["/bin/true"];
       idr.mountProviders."/srv/${name}" = {};
@@ -215,6 +237,14 @@ top: {lib, ...}: {
         };
         system.services.keeper = keeper "/var/lib/private/keeper" true;
         system.services.keeper-root = keeper "/var/lib/keeper-root" false;
+        system.services.booted = lib.mkMerge [
+          (keeper "/var/lib/booted" false)
+          {idr.dataDirs.default.path = bootDirectory;}
+        ];
+        systemd.services."idr-data-directory@probe" = {
+          overrideStrategy = "asDropin";
+          serviceConfig.ExecStart = ["" "${confined}"];
+        };
         specialisation.one.configuration = {
           imports = [(placed "one")];
           system.services.probe.idr.slice.name = "system-new";
@@ -236,6 +266,33 @@ top: {lib, ...}: {
 
         def prop(unit, key):
             return machine.succeed(f"systemctl show {unit} -p {key} --value").strip()
+
+        boot_directory = shlex.quote(${builtins.toJSON bootDirectory})
+        guard = shlex.quote(machine.succeed(
+            f"systemd-escape --path --template=idr-data-directory@.service {boot_directory}"
+        ).strip())
+
+        with subtest("early boot creates a data directory and its parents before local-fs.target"):
+            machine.wait_for_unit("booted.service")
+            prepared = int(prop(guard, "ExecMainExitTimestampMonotonic"))
+            mounted = int(prop("var-lib-booted.mount", "ActiveEnterTimestampMonotonic"))
+            ready = int(prop("local-fs.target", "ActiveEnterTimestampMonotonic"))
+            assert 0 < prepared <= mounted <= ready, f"{prepared=} {mounted=} {ready=}"
+            machine.succeed(
+                f"test $(stat -c %U:%G:%a {boot_directory}) = root:root:700",
+                f"test $(stat -c %U:%G:%a {boot_directory}/..) = root:root:755",
+                f"grep -qx {invocation('booted')} {boot_directory}/data/started",
+            )
+
+        with subtest("the data directory helper is confined"):
+            score = machine.succeed(f"systemd-analyze security --no-pager --threshold=36 {guard}")
+            print([line for line in score.splitlines() if "exposure level" in line])
+            # A command prefixed with + would run outside the sandbox.
+            commands = prop(guard, "ExecStartEx")
+            assert "flags=" in commands and "privileged" not in commands, commands
+            # Outside the sandbox, the same socket opens.
+            assert "Can open an IPv4 socket" in machine.fail("${confined} 2>&1")
+            machine.succeed("systemctl start idr-data-directory@probe.service")
 
         with subtest("the preset isolates helpers and groups services in nested and shared slices"):
             for unit in ["probe", "probe-reader", "shared-test", "probe-child"]:
@@ -308,7 +365,7 @@ top: {lib, ...}: {
                 if place:
                     suffix = "-root" if unit == "keeper-root" else ${builtins.toJSON keeperSuffix}
                     data = f"/data/{place}{suffix}"
-                    machine.succeed(f"test $(stat -c %U:%a {shlex.quote(data)}) = root:700")
+                    machine.succeed(f"test $(stat -c %U:%G:%a {shlex.quote(data)}) = root:root:700")
                     directory = shlex.quote(f"{data}/data")
                     machine.succeed(f"findmnt --noheadings --mountpoint {state}")
                 else:
@@ -328,12 +385,27 @@ top: {lib, ...}: {
             for unit in keepers:
                 machine.wait_for_unit(f"{unit}.service")
             before = invocation("probe")
+            # One directory exists with the wrong owner and mode. The other is
+            # missing from a parent that only its owner may enter and whose
+            # setgid bit new directories inherit.
+            existing = shlex.quote(${builtins.toJSON "/data/one${keeperSuffix}"})
+            machine.succeed(
+                f"mkdir -p {existing}/data",
+                f"echo kept > {existing}/data/existing",
+                f"chown nobody:nogroup /data {existing}",
+                f"chmod 2777 {existing}",
+                "chmod 2700 /data",
+            )
             switch("one")
+            machine.succeed(
+                f"grep -qx kept {existing}/data/existing",
+                "test $(stat -c %U:%G:%a /data) = nobody:nogroup:2700",
+            )
             machine.wait_for_unit("probe.service")
             assert before != invocation("probe")
             assert prop("probe.service", "Slice") == "system-new.slice"
             assert "/system-new.slice/" in prop("probe-reader.service", "ControlGroup")
-            machine.succeed(f"test $(stat -c %U {shlex.quote(${builtins.toJSON "/data/one${keeperSuffix}/data"})}) != root")
+            machine.succeed(f"test $(stat -c %U {existing}/data) != root")
 
         with subtest("a changed data directory restarts the service on the new one"):
             switch("two")
@@ -341,8 +413,7 @@ top: {lib, ...}: {
             assert prop("probe.service", "Slice") == "system.slice"
             assert prop("probe-child.service", "Slice") == "system.slice"
             machine.succeed("test $(wc -l < /archive/keeper/data/started) = 2")
-            marker = shlex.quote(${builtins.toJSON "/data/one${keeperSuffix}/data/started"})
-            machine.succeed(f"test $(wc -l < {marker}) = 1")
+            machine.succeed(f"test $(wc -l < {existing}/data/started) = 1")
 
         with subtest("without a data directory, the service has its state directory again"):
             switch(None)

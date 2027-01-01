@@ -131,12 +131,24 @@ in {
           # A package update to this oneshot must not restart its mounts and
           # all the workloads that require them.
           restartIfChanged = false;
-          serviceConfig = {
+          # The directory can be anywhere, also where a filesystem sandbox
+          # would hide it or make it read-only.
+          serviceConfig = top.idr-lib.hardening.hostMounts {
             Type = "oneshot";
+            # The directory and its ancestors can belong to other users. chmod
+            # needs no CAP_FOWNER, as chown has made root the owner by then.
+            CapabilityBoundingSet = ["CAP_CHOWN" "CAP_DAC_OVERRIDE"];
+            RestrictAddressFamilies = "none";
+            RestrictNamespaces = true;
+            SystemCallFilter = top.idr-lib.hardening.systemCallFilter ++ ["~@network-io" "~@resources" "@chown"];
             ExecStart = [
-              "${pkgs.coreutils}/bin/mkdir --parents --mode=0700 %f"
-              "${pkgs.coreutils}/bin/chown root:root %f"
-              "${pkgs.coreutils}/bin/chmod 0700 %f"
+              # With fewer than five digits, coreutils would keep a setgid bit,
+              # and RestrictSUIDSGID refuses a chmod that includes one.
+              "${pkgs.coreutils}/bin/mkdir --parents --mode=00700 %f"
+              # The plus signs skip the lookup of user and group names, which
+              # could contact a name service that has not started yet.
+              "${pkgs.coreutils}/bin/chown +0:+0 %f"
+              "${pkgs.coreutils}/bin/chmod 00700 %f"
             ];
           };
         };
