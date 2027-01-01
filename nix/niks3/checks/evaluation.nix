@@ -87,7 +87,7 @@ top: {lib, ...}: {
         specialArgs = {inherit (top) inputs;};
         modules = [base] ++ modules;
       }).config;
-    absent = machine [];
+    absent = machine [top.self.modules.nixos.niks3-upload];
     both = machine [{system.services = {inherit shared personal;};}];
     external = machine [
       {
@@ -135,31 +135,28 @@ top: {lib, ...}: {
       }
     ];
     invalid = overrides: machine [{system.services.shared.imports = [shared {idr.niks3 = overrides;}];}];
-    uploader = overrides:
-      machine [
-        {
-          imports = [top.self.modules.nixos.niks3-upload];
-          idr.niks3-upload.targets = {
-            releases = {
-              derivationPattern = "-project-release[.]drv$";
-              settings = {
-                server-url = "https://shared.example.test";
-                auth-token-path = secret "publisher";
-              };
-            };
-            everything.settings = {
-              server-url = "https://alice.example.test/cache-writer/";
-              client-cert = secret "publisher-cert";
-              client-key = secret "publisher-key";
-              ca-cert = ./fixtures/secrets.enc.json;
-              verify-s3-integrity = true;
-              drain-timeout = null;
-              auth-token-path = sops "cache-ingress-psk";
-            };
+    uploads = {
+      imports = [top.self.modules.nixos.niks3-upload];
+      idr.niks3-upload.targets = {
+        releases = {
+          derivationPattern = "-project-release[.]drv$";
+          settings = {
+            server-url = "https://shared.example.test";
+            auth-token-path = secret "publisher";
           };
-        }
-        overrides
-      ];
+        };
+        everything.settings = {
+          server-url = "https://alice.example.test/cache-writer/";
+          client-cert = secret "publisher-cert";
+          client-key = secret "publisher-key";
+          ca-cert = ./fixtures/secrets.enc.json;
+          verify-s3-integrity = true;
+          drain-timeout = null;
+          auth-token-path = sops "cache-ingress-psk";
+        };
+      };
+    };
+    uploader = overrides: machine [uploads overrides];
     failure = config: needle:
       lib.any
       (item: !item.assertion && lib.hasInfix needle item.message)
@@ -170,10 +167,12 @@ top: {lib, ...}: {
     noGC = invalid {gc.enable = false;};
     credentials = "/run/credentials/shared.service";
 
-    # A cache on the mesh and one outside it, on a machine with a collector.
+    # A cache on the mesh, one outside it and upload queues, on a machine with
+    # a collector.
     monitored = module:
       machine [
         (lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})
+        uploads
         {
           idr.network.namespaces.cache = {};
           system.services = {
@@ -330,6 +329,10 @@ top: {lib, ...}: {
     assert lib.all (service:
       !lib.any (lib.hasPrefix "idr-niks3") (lib.attrNames service.idr.telemetry.alerts)
       && !lib.any (lib.hasPrefix "idr_niks3") (lib.attrNames service.idr.telemetry.labels)) [both.system.services.shared both.system.services.personal];
+    assert !(absent.idr.telemetry.sources ? idr-niks3-upload);
+    assert (uploader {}).idr.telemetry.sources.idr-niks3-upload.alerts == {};
+    # One group serves every target.
+    assert lib.mapAttrs (_: alertNames) (alertGroups tested "idr-niks3-upload") == {idr-niks3-upload = ["IdrNiks3UploadFailing" "IdrNiks3UploadPathGone" "IdrNiks3UploadQueueFailing"];};
     assert !failure tested "idr.niks3";
     assert lib.attrNames (alertGroups tested "shared") == ["idr-niks3" "idr-niks3-gc-111111111111" "idr-niks3-logs" "idr-niks3-uploads-111111111111"];
     assert lib.attrNames (alertGroups tested "personal") == ["idr-niks3" "idr-niks3-gc" "idr-niks3-logs" "idr-niks3-uploads"];

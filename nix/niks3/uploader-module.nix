@@ -111,7 +111,48 @@ in {
 
   config = lib.mkIf (cfg.targets != {}) (lib.mkMerge [
     (lib.optionalAttrs (options ? idr.telemetry) {
-      idr.telemetry.sources.idr-niks3-upload.units = lib.concatMap (name: ["${unit name}.socket" "${unit name}.service"]) (lib.attrNames cfg.targets);
+      idr.telemetry.sources.idr-niks3-upload = {
+        units = lib.concatMap (name: ["${unit name}.socket" "${unit name}.service"]) (lib.attrNames cfg.targets);
+        # The rulers need a group of one name alike from every machine, so
+        # the rules tell the targets apart by their units.
+        alerts.idr-niks3-upload = lib.mkIf config.idr.telemetry.collecting {
+          language = "logql";
+          rules = let
+            # The worker escapes quotes inside a field, so msg=" matches only
+            # the message itself and no text within an error.
+            logged = pattern: range: ''sum by (machine, source, unit) (count_over_time({source="idr-niks3-upload",job="journal"} |~ `${pattern}` ${range}))'';
+            worker = "{{ $labels.unit }} on {{ $labels.machine }}";
+          in
+            lib.mapAttrsRecursive (_: lib.mkDefault) {
+              IdrNiks3UploadFailing = let
+                failed = logged ''msg="(Upload failed|Cannot stat store path)'';
+              in {
+                # One failed batch logs a line for each of its paths, so their
+                # number tells nothing. The 10-minute range is shorter than
+                # the wait, so a single short burst stays quiet. Retries back
+                # off for up to 15 minutes, and a slow upload can take over
+                # five more to fail. The 25-minute ranges span such gaps.
+                expr = "${failed "[10m]"} or (${failed "[25m]"} and ${failed "[25m] offset 25m"})";
+                for = "15m";
+                annotations.summary = "${worker} keeps failing to upload store paths to its niks3 cache. It retries them from its queue.";
+              };
+              IdrNiks3UploadQueueFailing = let
+                queueFailed = ''msg="Failed to (queue paths|fetch batch from queue|remove paths from queue|requeue paths)'';
+                # The worker reports invalid flags before it sets up its
+                # logger, in the default format of Go: a date, a time, the
+                # level and the message without msg=.
+                fatal = ''msg="Fatal error|^[0-9/]+ [0-9:]+ ERROR Fatal error '';
+              in {
+                expr = "${logged "${queueFailed}|${fatal}" "[30m]"} > 0";
+                annotations.summary = "${worker} could not start, or an operation on its upload queue failed. Builds may be missing from its niks3 cache.";
+              };
+              IdrNiks3UploadPathGone = {
+                expr = "${logged ''msg="Store path no longer exists'' "[1h]"} > 0";
+                annotations.summary = "${worker} dropped store paths that no longer exist from its queue. Garbage collection may have removed them before their upload.";
+              };
+            };
+        };
+      };
     })
     # The queues survive the root reset. A dynamic user's state is below
     # /var/lib/private.

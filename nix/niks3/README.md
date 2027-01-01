@@ -131,8 +131,7 @@ The [telemetry collector](../telemetry/README.md) scrapes `/metrics` on the
 server's port inside its namespace. With `settings.tls-cert`, it uses HTTPS
 and verifies the certificate against the host of `settings.server-url`.
 For another DNS name or a private CA, set `serverName` or `caFile` under
-`idr.telemetry.metrics.niks3.tcp.tls`. Upload workers share the journal
-source `idr-niks3-upload`.
+`idr.telemetry.metrics.niks3.tcp.tls`.
 
 With [deployment-managed rules](../mimir/README.md#rules-and-alerts),
 Mimir checks each server and names the machine and service in the alert.
@@ -185,6 +184,20 @@ idr.telemetry.alerts.idr-niks3.rules = {
   IdrNiks3UploadsSkipped.enable = true;
 };
 ```
+
+On [builders](#upload-what-a-machine-builds), route the journal source
+`idr-niks3-upload` to Loki. Each alert names the machine and the upload
+target's unit, `idr-niks3-upload-<target>.service`.
+
+- `IdrNiks3UploadFailing` warns after 15 minutes of repeated failures to
+  read or upload outputs. To allow for longer gaps between retries, Loki
+  looks for a failure in the last ten minutes or in each of the last two
+  25-minute windows. Separate failed uploads to the same target can
+  trigger the alert even if a retry later succeeded.
+- `IdrNiks3UploadQueueFailing` fires if the worker failed to start or
+  could not read or update its queue in the last 30 minutes.
+- `IdrNiks3UploadPathGone` fires if the worker dropped an output from
+  the queue in the last hour because its store path had disappeared.
 
 ### Who may read and write
 
