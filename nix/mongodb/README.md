@@ -264,10 +264,35 @@ idr.mongodb = {
 };
 ```
 
-Check the local collector for `mongodb_up` and the journal of
-`history-<role-id>-backup` for failed snapshots. The exporter reports each
+Route the exporter's metrics to [Mimir](../mimir/README.md#rules-and-alerts).
+In the `idr-mongodb` group, `IdrMongodbUnreachable` fires when the
+exporter reports `mongodb_up = 0` for five minutes. Data members report
+the health of arbiters, which run no exporter.
+
+On a replica set the default `replicasetstatus` collector reports each
 member's state, health and replication progress in `mongodb_members_state`,
-`mongodb_members_health` and `mongodb_members_optimeDate`. Add
+`mongodb_members_health` and `mongodb_members_optimeDate`. The
+[default alerts](../telemetry/README.md#alerts) in
+`idr-mongodb-replica-set` name the reporting machine and service.
+
+- `IdrMongodbPrimaryMissing` fires when a member sees no healthy primary
+  for five minutes. During a partition, members can disagree.
+- `IdrMongodbMemberUnhealthy` names a member that the reporter sees as
+  down or in an unhealthy state for ten minutes. A healthy member can
+  spend longer than this in initial sync.
+- `IdrMongodbReplicationLagging` fires when a secondary's last applied
+  operation is more than a minute behind the primary's for ten minutes.
+  This comparison stays quiet when an idle set is in sync.
+
+Give a delayed secondary a fixed `idr.mesh.instanceName`. IDR
+subtracts the delay in `memberSettings.<name>.secondaryDelaySecs` before
+checking lag. For example, a 3600-second delay uses the group
+`idr-mongodb-delayed-3600` and the label `idr_mongodb_delay_seconds="3600"`.
+When changing an existing member's delay with `rs.reconfig()`, update
+`memberSettings` to match. Reserve `idr_mongodb_delay_seconds` and
+`exported_member_idx` when choosing telemetry labels.
+
+Check the journal of `history-<role-id>-backup` for failed snapshots. Add
 `diagnosticdata` to `exporter.collectors` for the server's own metrics:
 about 7000 series per member instead of 100. Add `pbm` for the state of the
 backup agents and snapshots: the monitoring login can then read PBM's

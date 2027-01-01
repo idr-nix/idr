@@ -145,15 +145,35 @@ in {
     (lib.mkIf (exporter.password != null && !arbiter) {
       idr.mesh.units = lib.optional config.idr.mesh.enable "exporter";
       idr.network.units = lib.optional (!config.idr.mesh.enable) "exporter";
-      idr.telemetry.metrics.mongodb = {
-        format = "prometheus";
-        tcp = {
-          unit = "exporter";
-          address = "127.0.0.1";
-          inherit (exporter) port;
-          path = "/metrics";
-        };
-      };
+      idr.telemetry = lib.mkMerge [
+        {
+          metrics.mongodb = {
+            format = "prometheus";
+            tcp = {
+              unit = "exporter";
+              address = "127.0.0.1";
+              inherit (exporter) port;
+              path = "/metrics";
+            };
+          };
+        }
+        (lib.mkIf config.idr.telemetry.collecting (import ./alerts.nix {
+          inherit lib unit;
+          replicaSet = cfg.settings ? replication.replSetName && lib.elem "replicasetstatus" exporter.collectors;
+          # A generated name is not known here. Anything but a number can be a
+          # secret's reference, which must not reach a label.
+          delay = let
+            name = config.idr.mesh.instanceName;
+            seconds =
+              if lib.isString name
+              then cfg.memberSettings.${name}.secondaryDelaySecs or 0
+              else 0;
+          in
+            if lib.isInt seconds && seconds > 0
+            then seconds
+            else 0;
+        }))
+      ];
       idr.secrets-restarts-units.exporter = [exporter.password.restartTarget];
       systemd.services.exporter = {
         description = "MongoDB metrics of ${unit}";

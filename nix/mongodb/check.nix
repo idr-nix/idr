@@ -10,6 +10,10 @@ top: {lib, ...}: {
         secrets = {};
       };
       psk = value meshFixture.psk;
+      collector = lib.modules.importApply ../telemetry/checks/collector.nix {inherit top;};
+      promql = import ../telemetry/checks/promql.nix {inherit lib;};
+      collected = node: node.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.history;
+      monitored = collected config.nodes.beta;
       server = {config, ...}: {
         idr.secrets.storage = value "public-test-secret";
         imports = [top.self.modules.service.mongodb];
@@ -65,12 +69,15 @@ top: {lib, ...}: {
         environment.systemPackages = [top.self.packages.${pkgs.pkgsLinux.stdenv.hostPlatform.system}.idr-mongodb];
         virtualisation.memorySize = lib.mkForce 3072;
       };
+      nodes.beta.imports = [collector];
+      nodes.beta.system.services.history.imports = [./alert-tests.nix];
       nodes.beta.system.services.repository = lib.modules.importApply ../testing/s3.nix {
         inherit top psk;
         meshId = "888888888888";
         clients = ["666666666666"];
         buckets = ["snapshots"];
       };
+      nodes.alpha.imports = [collector];
       nodes.alpha.system.switch.enable = true;
       # The first member to register cannot be elected.
       nodes.alpha.system.services.history.idr.mesh.instanceName = "alpha";
@@ -81,7 +88,12 @@ top: {lib, ...}: {
         systemd.service.serviceConfig.DynamicUser = true;
         systemd.service.environment.MONGO_URL = client.config.idr.mongodb-client.history.url;
       };
-      testScript =
+      testScript = assert promql.tested "history" config.nodes.beta.system.services.history monitored.alerts;
+      # The delayed group comes from alert-tests.nix.
+      assert lib.attrNames monitored.alerts == ["idr-mongodb" "idr-mongodb-delayed-3600" "idr-mongodb-replica-set"];
+      # An arbiter has no exporter, and gamma no collector.
+      assert (collected config.nodes.alpha).alerts == {};
+      assert config.nodes.gamma.system.services.history.idr.telemetry.alerts == {};
         meshFixture.script
         + ''
           report = "/run/idr-mesh-readiness/history/status.json"
@@ -96,6 +108,7 @@ top: {lib, ...}: {
           setup_mesh()
           import shlex
           import time
+          from datetime import timedelta
           client = "${config.nodes.alpha.system.services.reader.idr.mongodb-client.history.url}"
           def query(js):
               return inside("${lib.getExe' pkgs.pkgsLinux.mongosh "mongosh"} " + shlex.quote(client) + " -u history -p test-pass --quiet --eval " + shlex.quote(js), "reader")
@@ -106,7 +119,31 @@ top: {lib, ...}: {
           alpha.wait_until_succeeds(query("db.messages.updateOne({_id:'keep'},{$setOnInsert:{msg:1}},{upsert:true,writeConcern:{w:'majority'}})"))
           alpha.succeed(inside("${import ./driver pkgs.pkgsLinux} " + shlex.quote(client) + " history ${config.nodes.alpha.system.services.reader.idr.mongodb-client.history.password.path} messages indexed", "reader"))
           data = [beta, gamma]
-          beta.wait_until_succeeds(inside("curl --noproxy '*' -fsS 'http://127.0.0.1:9216/metrics'", "history") + " | grep -E '^mongodb_members_state.*SECONDARY.* 2$'")
+
+          def collector_sees_members(last_try):
+              status, scrape = beta.execute(inside("curl --noproxy '*' -fsS --max-time 10 'http://${monitored.metrics.mongodb.address}${monitored.metrics.mongodb.path}'", "telemetry-collector"))
+              if status != 0:
+                  assert not last_try, f"scrape exited with status {status}"
+                  return False
+              fields: dict[str, dict[str, float]] = {"self": {}, "state": {}, "health": {}, "optimeDate": {}}
+              for line in scrape.splitlines():
+                  name, _, rest = line.partition("{")
+                  labels, _, number = rest.rpartition("} ")
+                  field = name.removeprefix("mongodb_members_")
+                  if field != name and field in fields:
+                      fields[field][labels] = float(number)
+              own = [labels for labels, number in fields["self"].items() if number == 1]
+              primaries = [labels for labels, number in fields["state"].items() if number == 1]
+              secondaries = [labels for labels, number in fields["state"].items() if number == 2]
+              # The alerts match the fields by all labels, and take the times as milliseconds.
+              complete = len(own) == 1 and len(primaries) == 1 and len(secondaries) > 0 and all(
+                  fields["health"].get(labels) == 1 and fields["optimeDate"].get(labels, 0) > 1e12
+                  for labels in own + primaries + secondaries
+              )
+              assert complete or not last_try, f"incomplete member metrics: {fields}"
+              return complete
+
+          retry(collector_sees_members, timeout=timedelta(seconds=60))
           with subtest("one member makes a missed backup once the mesh decides on the lease"):
               snapshots = "find /var/lib/private/repository/buckets -name '*.pbm.json' -printf '%f\\n'"
               assert not beta.succeed(snapshots)
