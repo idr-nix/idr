@@ -1,5 +1,4 @@
 use idr-common.nu [save-atomic]
-use idr-sops.nu [decrypt-if-accessible]
 
 def has-sops-metadata [file: path] {
   # Machine setup writes plaintext placeholders before its first encryption.
@@ -20,6 +19,23 @@ def has-sops-metadata [file: path] {
   $documents | any {|document|
     ($document | describe | str starts-with "record") and ("sops" in $document)
   }
+}
+
+# What `sops updatekeys` made of a file: `current` when its recipients
+# already are those of .sops.yaml, which takes no identity, `updated` when
+# it changed them, and `inaccessible` when none of the available identities
+# can recover the file's data key.
+def sync [file: path] {
+  let before = open --raw $file | hash sha256
+  let result = sops updatekeys -y $file | complete
+  # SOPS CouldNotRetrieveKey. Parsing and configuration failures have other codes.
+  if $result.exit_code == 128 {
+    return "inaccessible"
+  }
+  if $result.exit_code != 0 {
+    error make {msg: $"Could not update the recipients of ($file): ($result.stderr | str trim)"}
+  }
+  if (open --raw $file | hash sha256) == $before { "current" } else { "updated" }
 }
 
 def main [--pending] {
@@ -44,13 +60,31 @@ def main [--pending] {
   }
   $files | to json | save-atomic $pending_files_path
 
-  let remaining = $files | par-each {|file|
-    if (decrypt-if-accessible --output /dev/null $file) == null {
-      return $file
-    }
-    sops updatekeys -y $file
-    null
+  # Most files are current. Leave the key command out until a file needs it.
+  let keyless = $files | par-each --keep-order {|file|
+    hide-env --ignore-errors SOPS_AGE_KEY_CMD
+    {file: $file, state: (sync $file)}
   }
+
+  # The key command can ask the operator, as for a passphrase. Files are
+  # synced one at a time until it has opened one, so that it asks once: an
+  # agent that keeps the answer serves the files that follow in parallel.
+  mut keyed = []
+  mut waiting = $keyless | where state == "inaccessible" | get file
+  while ($waiting | is-not-empty) {
+    let file = $waiting | first
+    $waiting = $waiting | skip 1
+    let state = sync $file
+    $keyed = $keyed | append {file: $file, state: $state}
+    if $state != "inaccessible" {
+      break
+    }
+  }
+  let parallel = $waiting | par-each {|file| {file: $file, state: (sync $file)} }
+  let synced = ($keyless | where state != "inaccessible") ++ $keyed ++ $parallel
+
+  $synced | where state == "updated" | get file | sort | each {|file| print $"Updated the recipients of ($file)" } | ignore
+  let remaining = $synced | where state == "inaccessible" | get file
   $files | where $it not-in $remaining | each {|file|
     git add $file
   } | ignore

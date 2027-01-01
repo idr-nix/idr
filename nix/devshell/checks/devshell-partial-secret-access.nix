@@ -104,6 +104,25 @@ top: {lib, ...}: {
             sops --config /dev/null encrypt --age "$restricted_recipient" --input-type json \
               --filename-override secrets.enc.json > project/nix/checks/fixtures/access/secrets.enc.json
 
+          # Also for a recipient that the policy does not name: the operator's
+          # key opens these, and syncing them takes the other recipient away.
+          mkdir shared
+          for name in one two three; do
+            printf '{"token":"shared test value","token@_unencrypted":"interval=90day modified_ts=1"}' | \
+              sops --config /dev/null encrypt --age "$operator_recipient,$restricted_recipient" --input-type json \
+                --filename-override secrets.enc.json > "shared/$name.enc.json"
+          done
+          # Records its runs. The first one takes as long as an operator who
+          # types a passphrase.
+          cat > key-command.nu <<'EOF'
+          let log = "/tmp/key-command.log"
+          let first = not ($log | path exists) or "end" not-in (open --raw $log | lines)
+          "start\n" | save --append $log
+          if $first { sleep 2sec }
+          "end\n" | save --append $log
+          open --raw /home/operator/.config/idr/operator.age
+          EOF
+
           mkdir -p project/nix/access-policy
           cat > project/nix/access-policy/flake-module.nix <<EOF
           _: _: {
@@ -195,6 +214,36 @@ top: {lib, ...}: {
               enter("operator-only", "for file in " + restricted + "; do sops decrypt --output /dev/null \"$file\"; done")
               operator("sha256sum --check /tmp/restored.sha256")
 
+          def key_command_runs():
+              return operator("cat /tmp/key-command.log 2>/dev/null || true").split()
+
+          with subtest("sync files whose recipients are current without the operator's key"):
+              operator("printf '%s\\n' \"IDR_SOPS_AGE_KEY_CMD='source /home/operator/key-command.nu'\" >> .env")
+              enter("steady")
+              steady = key_command_runs().count("start")
+              # The next entry writes the missing policy and syncs every file with it.
+              operator("rm -f .sops.yaml /tmp/key-command.log")
+              enter("all-current")
+              operator("test -e .sops.yaml")
+              runs = key_command_runs().count("start")
+              assert runs == steady, f"The key command ran {runs} times, and {steady} times when no file was synced"
+              assert "Syncing keys" not in operator("cat /tmp/all-current.log"), "Files that are current were reported"
+
+          with subtest("ask for the operator's key once before syncing files in parallel"):
+              shared = ["nix/checks/fixtures/access/" + name + ".enc.json" for name in ["one", "two", "three"]]
+              operator("cp ~/shared/*.enc.json nix/checks/fixtures/access/")
+              operator("rm -f .sops.yaml /tmp/key-command.log")
+              enter("ask-once")
+              runs = key_command_runs()
+              assert runs[:2] == ["start", "end"], f"The key command ran again before its first run ended: {runs}"
+              assert runs.count("start") >= steady + len(shared), runs
+              output = operator("cat /tmp/ask-once.log")
+              for path in shared:
+                  assert "Updated the recipients of " + path in output, path
+                  operator(
+                      "jq -e --arg recipient \"$(cat ~/.config/idr/operator.age.pub)\" "
+                      "'[.sops.age[].recipient] == [$recipient]' " + path
+                  )
         '';
       };
       devshell-corrupt-secrets = mkCheck {
