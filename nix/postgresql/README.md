@@ -178,6 +178,10 @@ clusters, with client names that differ among them, sets the variables
 itself from their `environment`, and gives each Envoy a port of its own in
 `idr.postgresql-client.<name>.port`.
 
+The module marks the cluster as a [mesh dependency](../mesh/README.md#health-checks-and-rolling-restarts)
+of the shop by default. While a member of the cluster is not ready, a
+deployment starts or restarts the shop without waiting for it.
+
 For reads that tolerate replication lag, use `replicas.url` or the same
 host, database and user with `replicas.port`. The same Envoy balances new
 connections across replicas passing Patroni's `/replica?lag=16MB` check.

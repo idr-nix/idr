@@ -65,6 +65,9 @@ in {
 
     idr.secrets = lib.mkIf carried {"valkey-${name}" = top.idr-lib.secretSourceOf first;};
 
+    # A write needs the primary, which can be the member that is not ready.
+    idr.mesh.peers = lib.optionalAttrs (!local) {${valkey.id}.dependency = lib.mkDefault true;};
+
     idr.valkey-client.${name} = {
       host =
         if local

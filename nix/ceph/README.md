@@ -1017,7 +1017,10 @@ idr.roles."gateway-<id>".enable = true;
 
 Import the client in the application. Include its machines among the
 recipients of the S3 key and the peer PSK. The gateway needs the PSK
-alone. This application reads the key from `$CREDENTIALS_DIRECTORY/s3-key`.
+alone. By default, the application treats the gateway as a
+[deployment dependency](../mesh/README.md#health-checks-and-rolling-restarts)
+that any ready instance satisfies.
+This application reads the key from `$CREDENTIALS_DIRECTORY/s3-key`.
 
 ```nix
 # nix/role/app/nixos-module.nix, in the role's config

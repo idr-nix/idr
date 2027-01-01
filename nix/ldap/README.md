@@ -141,7 +141,9 @@ load.
 In the application's role, import `idr.ldap.clients.<name>.module` from
 the directory service on any replica. See the [Authelia example](../authelia/README.md#ldap).
 
-The module configures any mesh peering and exposes the following fields under
+The module configures any mesh peering, marks the directory as a
+[mesh dependency](../mesh/README.md#health-checks-and-rolling-restarts) of the
+application by default, and exposes the following fields under
 `config.idr.ldap-client.<name>` in the application.
 
 | Field | Value |

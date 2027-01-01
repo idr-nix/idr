@@ -114,7 +114,9 @@ in {
 Use a Sentinel-aware client that asks for the primary without a password
 or as its user. The module makes `orders` the shop's mesh peer with the
 same PSK, provides the first password on the shop's machines and lets the
-shop's main unit read it. Here the shop reads the file again on SIGHUP, and
+shop's main unit read it. It marks `orders` as a
+[mesh dependency](../mesh/README.md#health-checks-and-rolling-restarts) of the shop
+by default. Here the shop reads the file again on SIGHUP, and
 a new password reloads the unit. For a process that reads it only at
 startup, omit `onChange` and `ExecReload`: a new password then restarts the
 unit. Other units read it with `valkey.password.group`. The client's name is

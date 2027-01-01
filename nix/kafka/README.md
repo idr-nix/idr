@@ -118,7 +118,9 @@ A client service declares the brokers with the topics and the ACL bindings
 that it needs. The Kafka role imports the module of that declaration from
 the client's machine. Kafka's own formats name them: topic-level
 configuration keys, and the resource types, operations and pattern types of
-ACL bindings. The principal is this service's own by default.
+ACL bindings. The principal is this service's own by default. The client
+treats the brokers as a [mesh dependency](../mesh/README.md#health-checks-and-rolling-restarts)
+that any ready broker satisfies.
 
 ```nix
 # nix/role/orders/nixos-module.nix, in the role's config

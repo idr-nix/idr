@@ -75,6 +75,7 @@ in {
           inherit (client) bucket accessKey;
           secretKey = assert lib.assertMsg (source != null) (missing name); source;
         };
+        idr.mesh.dependencies = [mesh.id];
         idr.secrets-used = [app.secretKey];
         idr.secrets-restarts = lib.mkIf (app.onChange == "restart") [app.secretKey.restartTarget];
         idr.secrets-reloads = lib.mkIf (app.onChange == "reload") [app.secretKey.reloadTarget];

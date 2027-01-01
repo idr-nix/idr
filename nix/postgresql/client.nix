@@ -256,6 +256,8 @@ in {
     };
 
     idr.mesh.units = helpers;
+    # A session needs the primary, which can be the member that is not ready.
+    idr.mesh.peers.${service.id}.dependency = lib.mkDefault true;
     systemd.services = lib.mkMerge [
       {
         ${proxyUnit} = {

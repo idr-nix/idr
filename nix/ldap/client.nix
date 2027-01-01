@@ -62,6 +62,7 @@ in {
       inherit host port bindDN baseDN password passwordChanges;
       address = "ldap://${host}:${toString port}";
     };
+    idr.mesh.peers = lib.optionalAttrs (!local) {${server.id}.dependency = lib.mkDefault true;};
     idr.secrets-restarts = [password.restartTarget];
     systemd.service.serviceConfig.SupplementaryGroups = [password.group];
   };

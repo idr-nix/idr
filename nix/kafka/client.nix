@@ -104,5 +104,6 @@ in {
       }
     ];
     idr.mesh.peers = lib.mapAttrs (_: declared: {inherit (declared) psk;}) config.idr.kafkaClients;
+    idr.mesh.dependencies = lib.attrNames config.idr.kafkaClients;
   };
 }
