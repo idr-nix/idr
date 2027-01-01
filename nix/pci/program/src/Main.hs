@@ -13,25 +13,29 @@ import IDR.Common.File qualified as File
 import IDR.Common.Log (describe, trySync)
 import IDR.Common.State (encodeState)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist)
-import System.Environment (getArgs)
+import System.Environment (getArgs, lookupEnv)
 import System.Exit (exitFailure)
 import System.FileLock (SharedExclusive (Exclusive), withFileLock)
 import System.FilePath ((</>))
 import System.Process (callProcess, readProcess, readProcessWithExitCode)
+import Text.Read (readMaybe)
 import Types
 
 control :: [String] -> IO ()
 control = callProcess "systemctl"
 
-observe :: [String] -> IO (M.Map String (M.Map String String))
-observe [] = pure M.empty
-observe names =
+observe :: String -> [String] -> IO (M.Map String (M.Map String String))
+observe _ [] = pure M.empty
+observe properties names =
   M.fromList . zip names . blocks . lines
-    <$> readProcess "systemctl" (["show", "-p", "ActiveState,AssertResult,AssertTimestampMonotonic,Requires,WantedBy"] ++ map (++ ".service") names) ""
+    <$> readProcess "systemctl" (["show", "-p", properties] ++ map (++ ".service") names) ""
   where
     blocks out =
       let (block, rest) = break null out
        in M.fromList (map (fmap (drop 1) . break (== '=')) block) : if null rest then [] else blocks (drop 1 rest)
+
+lockFile :: FilePath
+lockFile = stateDir </> "lock"
 
 readyPath :: String -> FilePath
 readyPath unit = stateDir </> "ready" </> unit
@@ -81,22 +85,63 @@ preflight plan = forM_ (M.toList plan) $ \(key, d) -> do
     Blocked reason -> fail (key ++ ": " ++ reason)
     _ -> pure ()
 
-metrics :: Plan -> Inventory -> Bool -> IO ()
-metrics plan inventory success = do
+-- An optional device may be absent, and one with a host driver may lack its
+-- nodes. A present VFIO function must have its IOMMU group and driver.
+issue :: Device -> Status -> Maybe String
+issue d = \case
+  Missing | d.required -> Just "missing"
+  Incomplete _ | d.required || passthrough d -> Just "incomplete"
+  Mismatch -> Just "identity"
+  Blocked _ -> Just "driver"
+  _ -> Nothing
+
+metrics :: Plan -> Inventory -> IO ()
+metrics plan inventory = do
   let bit True = " 1\n"
       bit False = " 0\n"
+      issues = M.mapMaybe id (M.intersectionWith issue plan inventory)
       report key d =
         let status = M.lookup key inventory
             readyNow = case status of Just (Available _) -> True; _ -> False
-            metric name value = "idr_pci_device_" ++ name ++ "{device=" ++ show key ++ ",owner=" ++ show d.owner ++ ",driver=" ++ show (if passthrough d then "vfio-pci" else "host" :: String) ++ "}" ++ bit value
+            labels owner = "device=" ++ show key ++ ",owner=" ++ show owner ++ ",driver=" ++ show (if passthrough d then "vfio-pci" else "host" :: String)
+            metric name value = "idr_pci_device_" ++ name ++ "{" ++ labels d.owner ++ "}" ++ bit value
+            -- Prometheus drops an empty label, so an operator's label named
+            -- owner would pass for the device's. No owner's name has parentheses.
+            claimant = if null d.owner then "(unclaimed)" else d.owner
          in metric "present" (status /= Just Missing)
               ++ metric "identity_match" (status /= Just Mismatch && status /= Just Missing)
               ++ metric "driver_match" (readyNow || (not (passthrough d) && status /= Just Missing))
               ++ metric "ready" readyNow
+              ++ concat ["idr_pci_device_issue{" ++ labels claimant ++ ",reason=" ++ show reason ++ "} 1\n" | Just reason <- [M.lookup key issues]]
   void $
     writeChanged (stateDir </> "devices.prom") $
       B.pack $
-        "idr_pci_reconciliation_success" ++ bit success ++ concat (M.elems (M.mapWithKey report plan))
+        "idr_pci_reconciliation_success" ++ bit (M.null issues) ++ concat (M.elems (M.mapWithKey report plan))
+
+reportFailure :: IO ()
+reportFailure = do
+  let file = stateDir </> "devices.prom"
+  contents <- fromMaybe "" <$> File.readOptionalFile file
+  let failure = "idr_pci_reconciliation_success 0"
+      -- Issues of an earlier pass do not explain this failure.
+      observed = filter (not . B.isPrefixOf "idr_pci_device_issue{") (drop 1 (B.lines contents))
+  void $ writeChanged file (B.unlines (failure : observed))
+
+-- Reports for a unit whose process was killed before it could. A pass that
+-- still runs or ended later reports its own result. This takes no lock, as a
+-- killed process that is stuck in the kernel can still hold it.
+reportKilled :: String -> IO ()
+reportKilled unit = do
+  let others = filter (/= unit) ["idr-pci-apply", "idr-pci-reconcile"]
+  properties <- observe "ActiveState,InactiveExitTimestampMonotonic,ExecMainExitTimestampMonotonic" (unit : others)
+  let property name u = M.lookup u properties >>= M.lookup name
+      time name u = fromMaybe 0 (property name u >>= readMaybe) :: Integer
+      ended = time "ExecMainExitTimestampMonotonic"
+      -- Without a main process that ran and exited in this attempt, the
+      -- attempt fails only now, after any pass that has ended.
+      exited = ended unit > time "InactiveExitTimestampMonotonic" unit
+      supersedes u = property "ActiveState" u == Just "activating" || (exited && ended u > ended unit)
+  unless (any supersedes others) reportFailure
 
 retry :: Bool -> IO ()
 retry enable = control ["--no-block", if enable then "start" else "stop", "idr-pci-retry.timer"]
@@ -134,7 +179,7 @@ publish old pending next = do
             absent (d, _) = d `elem` M.elems next.plan && d.onLoss == CONTINUE
          in length current < length prior && all (`elem` prior) current && all absent (prior \\ current)
       previous = maybe [old] (\r -> [old, r]) pending
-  properties <- observe affected
+  properties <- observe "ActiveState,AssertResult,AssertTimestampMonotonic,Requires,WantedBy" affected
   let property name u = M.findWithDefault "" name (M.findWithDefault M.empty u properties)
       state = property "ActiveState"
       active = filter ((`elem` ["active", "reloading", "refreshing", "activating"]) . state) affected
@@ -185,7 +230,7 @@ publish old pending next = do
 reconcile :: Maybe FilePath -> IO [String]
 reconcile source = do
   createDirectoryIfMissing True stateDir
-  withFileLock (stateDir </> "lock") Exclusive $ \_ -> do
+  withFileLock lockFile Exclusive $ \_ -> do
     -- A concurrent switch can replace /etc while a udev job waits.
     plan <- maybe (pure M.empty) readPlan source
     let retire = not (isJust source)
@@ -220,10 +265,7 @@ reconcile source = do
     removeIfExists pendingFile
     removeIfExists binding
     unless retire (retry (any recoverable inventory))
-    let matches Mismatch = False
-        matches (Blocked _) = False
-        matches _ = True
-    metrics plan inventory (null requiredMissing && all matches inventory)
+    metrics plan inventory
     pure requiredMissing
 
 main :: IO ()
@@ -241,13 +283,14 @@ main = do
         Right [] -> pure ()
         Right missing -> fail ("Required PCI devices unavailable: " ++ show missing)
         Left e -> do
-          let file = stateDir </> "devices.prom"
-          contents <- fromMaybe "" <$> File.readOptionalFile file
-          let failure = "idr_pci_reconciliation_success 0"
-          void $ writeChanged file (B.unlines (failure : drop 1 (B.lines contents)))
+          reportFailure
           retry True
           fail (describe e)
-    _ -> fail "Expected reserve, preflight, apply, reconcile or retire"
+    -- As ExecStopPost. After an exit code, the program has already reported.
+    ["report", unit] -> do
+      outcome <- lookupEnv "SERVICE_RESULT"
+      unless (outcome `elem` [Nothing, Just "success", Just "exit-code"]) (reportKilled unit)
+    _ -> fail "Expected reserve, preflight, apply, reconcile, report or retire"
   case result of
     Left e -> putStrLn (describe e) >> exitFailure
     Right () -> pure ()

@@ -111,8 +111,29 @@ consumer continues after loss unless `onLoss = "stop"` asks IDR to stop
 it until recovery. On a change, `onChange` selects `"none"` (the default),
 `"reload"` or `"restart"`. A new private mount or supplementary group
 requires a restart, and so does a consumer that is still starting. IDR
-reconciles at boot, on switch and on hardware
-events. A timer retries recoverable failures every 15 minutes.
+reconciles at boot, on switch and on hardware events. A timer retries
+recoverable failures every 15 minutes.
 
-The telemetry source `pci` reports presence, identity, driver and readiness
-per device, and the outcome of reconciliation.
+### Monitoring
+
+On machines with declared PCI devices, a [telemetry collector](../telemetry/README.md)
+reads the source `pci`. It reports presence, identity, driver and readiness
+per device, and the result of the last attempt to apply the assignments.
+The [default alerts](../telemetry/README.md#alerts) in the `idr-pci` group
+wait five minutes.
+
+- `IdrPciDeviceUnavailable` names the machine, device, driver and owner.
+  A device with no consumer has the owner `(unclaimed)`.
+- `IdrPciReconciliationFailed` reports a failed or interrupted attempt
+  without a device diagnosis, for example when an open handle prevents
+  a transfer. Check `journalctl -u idr-pci-apply -u idr-pci-reconcile`.
+
+| Device alert reason | Meaning |
+|---|---|
+| `missing` | A required function is absent |
+| `identity` | The vendor or device ID differs from the declaration |
+| `driver` | A host driver still owns a function reserved for VFIO |
+| `incomplete` | IDR cannot prepare a required device or a present VFIO device, for example because its IOMMU group includes an undeclared function |
+
+An absent optional device raises neither alert. A successful
+reconciliation clears both, even if the optional device is still absent.

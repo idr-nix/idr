@@ -298,11 +298,17 @@ in {
       };
     })
     (lib.optionalAttrs (options ? idr.telemetry) (lib.mkIf (devices != {}) {
+      systemd.services = lib.genAttrs ["idr-pci-apply" "idr-pci-reconcile"] (_: {
+        serviceConfig = lib.mkIf config.idr.telemetry.collecting {ExecStopPost = "-${exe} report %N";};
+      });
       idr.telemetry.sources.pci = {
         units = ["idr-pci-apply.service" "idr-pci-reconcile.service" "idr-pci-retire.service"];
         metrics.devices = {
           format = "prometheus";
           file = "/run/idr-pci/devices.prom";
+        };
+        alerts = lib.mkIf config.idr.telemetry.collecting {
+          idr-pci.rules = lib.mapAttrsRecursive (_: lib.mkDefault) (import ./alerts.nix {inherit lib;});
         };
       };
     }))
