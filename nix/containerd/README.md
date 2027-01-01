@@ -51,7 +51,7 @@ Choose a snapshotter that supports the filesystem. If you set its
 Enable the Container Runtime Interface (CRI) for a
 [kubelet](../kubelet/README.md#use-your-own-runtime) that you configure
 yourself. This runtime joins the network of the existing mesh service
-`node`. The [images module](../containerd-images/README.md) supplies the
+`node-<role-id>`. The [images module](../containerd-images/README.md) supplies the
 pause image.
 
 ```nix
@@ -61,6 +61,7 @@ system.services."runtime-${meta.id}" = {
   idr.network.join = "node-${meta.id}";
   idr.containerd = {
     cri.enable = true;
+    metricsPort = 16627;
     settings.plugins."io.containerd.cri.v1.runtime".cni.bin_dirs =
       ["/run/node-${meta.id}/cni/bin" "${pkgs.cni-plugins}/bin"];
   };
@@ -79,6 +80,33 @@ set `allowUndeclaredRegistries = false`.
 
 If you also serve CRI over TCP, set `tls_cert`, `tls_key` and `tls_ca` of
 `io.containerd.server.v1.grpc-tcp` so that clients need a certificate.
+
+### Monitor the runtime
+
+Set `metricsPort` on the CRI runtime and route its metrics to
+[Mimir](../mimir/README.md#rules-and-alerts). The
+[default alerts](../telemetry/README.md#alerts) in `idr-containerd` name
+the machine and service. Leave `le` and the `exported_*` names available
+when choosing telemetry labels.
+
+- `IdrContainerdImagePullsFailing` and `IdrContainerdPodNetworkSetupFailing`
+  report repeated image pull or CNI setup failures. Each fires when its
+  counter has increased in the last 15 minutes at every evaluation for
+  20 minutes. A single failed attempt leaves the alert quiet.
+- `IdrContainerdSandboxCreationSlow` and `IdrContainerdContainerStartSlow`
+  each look at successful operations in the last 15 minutes. They warn
+  when more than 20% of at least ten operations take over five seconds.
+  The condition must hold for 15 minutes.
+
+containerd discards events after five minutes without a subscriber. This is
+normal for clients that poll. If a client should continuously stream
+`GetContainerEvents`, enable the alert for repeated drops in the runtime's
+role. It uses the same timing as the failure alerts.
+
+```nix
+# In the runtime service
+idr.telemetry.alerts.idr-containerd.rules.IdrContainerdEventsDropped.enable = true;
+```
 
 ### Upgrade with running containers
 

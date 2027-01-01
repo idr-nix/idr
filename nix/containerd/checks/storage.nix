@@ -139,6 +139,7 @@ top: {lib, ...}: {
               ];
             system.services = {
               nested = settings {};
+              uncollected = measured true;
               layers = settings {${overlay}.root_path = "/var/lib/layers/custom";};
               inactive = noPlugin overlay {imports = [runtime];};
               relocated = settings {${overlay}.root_path = "/var/lib/relocated/custom";};
@@ -242,6 +243,44 @@ top: {lib, ...}: {
       };
     in
       !lib.any (a: !a.assertion && lib.hasPrefix "containerd snapshotters" a.message) machine.config.assertions;
+    collector = lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;};
+    promql = import ../../telemetry/checks/promql.nix {inherit lib;};
+    sourcesOf = machine: machine.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources;
+    measured = cri: {
+      imports = [runtime];
+      idr.containerd = {
+        cri.enable = cri;
+        metricsPort = 16627;
+      };
+    };
+    # The alert groups as the rulers get them, with their enabled rules.
+    alertGroups = lib.mapAttrs (_: source: source.alerts) (sourcesOf
+      (top.inputs.nixpkgs.lib.nixosSystem {
+        inherit (pkgs.pkgsLinux.stdenv.hostPlatform) system;
+        modules =
+          modules
+          ++ [
+            collector
+            {
+              system.services = {
+                standard = measured true;
+                adjusted = {
+                  imports = [(measured true)];
+                  idr.telemetry.alerts.idr-containerd.rules = {
+                    IdrContainerdPodNetworkSetupFailing.for = "30m";
+                    IdrContainerdSandboxCreationSlow.enable = false;
+                  };
+                };
+                native = measured false;
+                unmeasured = {
+                  imports = [runtime];
+                  idr.containerd.cri.enable = true;
+                };
+              };
+            }
+          ];
+      }).config);
+    alertRules = source: lib.listToAttrs (map (rule: lib.nameValuePair rule.alert rule) alertGroups.${source}.idr-containerd.group.rules);
   in {
     checks.containerd-storage = assert lib.all (key: !accepts key) ["literal" "token" "volatile" "alias" "long" "mismatch" "specDebug" "specTrace" "missingCert" "missingKey" "keyOnly" "cniKey" "moved" "disabledHandler"];
     assert lib.all (key: !accepts key) ["conflict" "noTLS" "noKey" "noCert" "badLocal" "badNative" "hidden"];
@@ -252,11 +291,18 @@ top: {lib, ...}: {
     assert lib.all accepts ["mirrors" "tls" "selfSigned" "localClient" "nativeClient"];
     assert lib.all accepts ["public" "tcp" "local" "complete" "dormant" "cniFile" "specInfo" "split" "proxy"];
     assert separate "/keep/west" && !(separate "/keep/east");
+    # Alerts only for CRI runtimes whose metrics a collector scrapes.
+    assert examples.config.system.services.uncollected.idr.telemetry.alerts == {};
+    assert alertGroups.native == {} && alertGroups.unmeasured == {};
+    assert lib.attrNames (alertRules "standard") == ["IdrContainerdContainerStartSlow" "IdrContainerdImagePullsFailing" "IdrContainerdPodNetworkSetupFailing" "IdrContainerdSandboxCreationSlow"];
+    # An operator's definitions replace the defaults.
+    assert lib.attrNames (alertRules "adjusted") == lib.remove "IdrContainerdSandboxCreationSlow" (lib.attrNames (alertRules "standard"));
+    assert (alertRules "adjusted").IdrContainerdPodNetworkSetupFailing.for == "1800s";
       pkgs.testers.runNixOSTest {
         name = "containerd-storage";
         imports = [top.self.modules.nixosTest.kvm-clock];
         nodes.machine = {pkgs, ...}: {
-          imports = modules;
+          imports = modules ++ [collector];
           virtualisation = {
             diskImage = null;
             emptyDiskImages = [
@@ -295,13 +341,12 @@ top: {lib, ...}: {
               idr.containerd.settings.plugins."io.containerd.snapshotter.v1.overlayfs".root_path = "/var/lib/jobs-images";
             };
             mapped = {
-              imports = [runtime];
-              idr.containerd = {
-                cri.enable = true;
-                settings = {
-                  disabled_plugins = ["io.containerd.snapshotter.v1.overlayfs"];
-                  plugins."io.containerd.cri.v1.images".snapshotter = "native";
-                };
+              imports = [(measured true) ../alert-tests.nix];
+              # Off by default, and on here for its tests.
+              idr.telemetry.alerts.idr-containerd.rules.IdrContainerdEventsDropped.enable = true;
+              idr.containerd.settings = {
+                disabled_plugins = ["io.containerd.snapshotter.v1.overlayfs"];
+                plugins."io.containerd.cri.v1.images".snapshotter = "native";
               };
               idr.dataDirs.default = {
                 path = "/keep/mapped";
@@ -312,32 +357,42 @@ top: {lib, ...}: {
         };
         testScript = {nodes, ...}: let
           paths = unit: nodes.machine.system.services.${unit}.idr.containerd.paths;
-        in ''
-          jobs = "ctr -a ${(paths name).socket} -n jobs"
-          mapped = "ctr -a ${(paths "mapped").socket} -n k8s.io"
-          image = "127.0.0.1:5000/probe:v1"
-          machine.start()
-          machine.succeed("gzip -dc /etc/image.tar.gz >/run/image.tar")
-          machine.wait_for_unit("${name}.service")
-          machine.succeed(f"{jobs} images import --local /run/image.tar")
-          machine.wait_for_open_port(5000)
-          machine.succeed(f"{jobs} images push --local --plain-http {image} local.test/probe:v1")
-          machine.wait_for_unit("mapped.service")
-          machine.succeed(f"crictl --config=/dev/null --image-endpoint=unix://${(paths "mapped").socket} pull {image}")
-          machine.succeed("test -s /keep/var/lib/jobs-images/metadata.db")
-          machine.succeed("test -d /keep/var/lib/${name}/io.containerd.content.v1.content")
-          machine.succeed("test -d /keep/mapped/data/io.containerd.content.v1.content")
-          machine.fail("test -e /keep/var/lib/mapped")
-          machine.succeed("touch /var/lib/transient ${(paths name).state}/transient")
-          machine.shutdown()
-          machine.start()
-          machine.wait_for_unit("${name}.service")
-          machine.wait_for_unit("mapped.service")
-          assert machine.succeed(f"{jobs} run --rm local.test/probe:v1 verify").strip() == "offline"
-          assert machine.succeed(f"{mapped} run --rm --snapshotter native {image} verify").strip() == "offline"
-          machine.fail("test -e /var/lib/transient")
-          machine.fail("test -e ${(paths name).state}/transient")
-        '';
+          monitored = (sourcesOf nodes.machine).mapped;
+          endpoint = monitored.metrics.containerd;
+        in
+          assert promql.tested "mapped" nodes.machine.system.services.mapped monitored.alerts; ''
+            jobs = "ctr -a ${(paths name).socket} -n jobs"
+            mapped = "ctr -a ${(paths "mapped").socket} -n k8s.io"
+            image = "127.0.0.1:5000/probe:v1"
+            machine.start()
+            machine.succeed("gzip -dc /etc/image.tar.gz >/run/image.tar")
+            machine.wait_for_unit("${name}.service")
+            machine.succeed(f"{jobs} images import --local /run/image.tar")
+            machine.wait_for_open_port(5000)
+            machine.succeed(f"{jobs} images push --local --plain-http {image} local.test/probe:v1")
+            machine.wait_for_unit("mapped.service")
+            pull = "crictl --config=/dev/null --image-endpoint=unix://${(paths "mapped").socket} pull"
+            machine.succeed(f"{pull} {image}")
+            machine.fail(f"{pull} 127.0.0.1:5000/probe:absent")
+            with subtest("the collector scrapes the CRI metrics that the alerts use"):
+                scrape = machine.wait_until_succeeds("ip netns exec telemetry-collector curl --noproxy '*' -fsS --max-time 5 http://${endpoint.address}${endpoint.path}", timeout=60).splitlines()
+                pulls = [line for line in scrape if line.startswith("containerd_cri_sandboxed_image_pulls_total{")]
+                assert sorted(pulls) == [f'containerd_cri_sandboxed_image_pulls_total{{status="{status}"}} 1' for status in ("failure", "success")], pulls
+                assert any(line.startswith("containerd_cri_container_events_dropped_total ") for line in scrape), "no counter of dropped events"
+            machine.succeed("test -s /keep/var/lib/jobs-images/metadata.db")
+            machine.succeed("test -d /keep/var/lib/${name}/io.containerd.content.v1.content")
+            machine.succeed("test -d /keep/mapped/data/io.containerd.content.v1.content")
+            machine.fail("test -e /keep/var/lib/mapped")
+            machine.succeed("touch /var/lib/transient ${(paths name).state}/transient")
+            machine.shutdown()
+            machine.start()
+            machine.wait_for_unit("${name}.service")
+            machine.wait_for_unit("mapped.service")
+            assert machine.succeed(f"{jobs} run --rm local.test/probe:v1 verify").strip() == "offline"
+            assert machine.succeed(f"{mapped} run --rm --snapshotter native {image} verify").strip() == "offline"
+            machine.fail("test -e /var/lib/transient")
+            machine.fail("test -e ${(paths name).state}/transient")
+          '';
       };
   };
 }

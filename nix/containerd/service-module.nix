@@ -343,7 +343,10 @@ top: {
   };
 in {
   _class = "service";
-  imports = [top.self.modules.service.telemetry];
+  imports = [
+    top.self.modules.service.telemetry
+    (lib.modules.importApply ./alerts.nix {inherit unit;})
+  ];
   options.idr.containerd = {
     package = lib.mkPackageOption pkgs "containerd" {};
     runc = lib.mkPackageOption pkgs "runc" {};
