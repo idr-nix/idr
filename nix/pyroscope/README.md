@@ -187,6 +187,32 @@ Pyroscope's [telemetry](../telemetry/README.md) comes from its admin port,
 object store browser. With `admin_server.mode = "disabled"`, these endpoints
 move to the API port.
 
+### Monitoring
+
+Send the metrics to [Mimir](../mimir/README.md#rules-and-alerts).
+The [default rules](../telemetry/README.md#alerts) in `idr-pyroscope`
+name the machine and service. The wait starts when the condition holds
+over the rolling window.
+
+| Alert | Condition on one instance | Window | Wait |
+|---|---|---|---|
+| `IdrPyroscopeProfilesRejected` | At least 20 profiles discarded for one reason, excluding sampling and relabeling rules | 10 min | 15 min |
+| `IdrPyroscopePushesRejected` | An instance limit causes a push to fail | 10 min | 15 min |
+| `IdrPyroscopeSegmentWritesFailing` | Pyroscope fails to flush a profile, upload a segment or record its metadata | 15 min | 20 min |
+| `IdrPyroscopeQueriesFailing` | At least five HTTP 5xx responses and over 5% of responses on a query route, excluding 4xx | 10 min | 15 min |
+| `IdrPyroscopeQueriesSlow` | Over half of at least 20 successful queries on a route take longer than ten seconds | 15 min | 15 min |
+
+With IDR-managed voters, send every replica's metrics to the same Mimir
+tenant. `IdrPyroscopeLeaderMissing` fires after five minutes without a
+replica reporting itself as the metastore's Raft leader. The last sample
+counts for up to two minutes if a voter stops reporting. Check the
+voters and their collectors, including the route to Mimir.
+
+This rule belongs to `idr-pyroscope-metastore-<mesh ID>` and uses the
+label `idr_pyroscope_cluster`. With explicit `metastore.raft.bootstrap_peers`,
+monitor the voters you chose. Leave `idr_pyroscope_cluster`, `le` and the
+`exported_*` names available when choosing telemetry labels.
+
 ### Single instance
 
 Omit `replicas` and `settings.storage` to run one instance on its local

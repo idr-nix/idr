@@ -1,6 +1,6 @@
 # What idr.pyroscope becomes, and the mistakes that evaluation refuses.
 # Evaluated only, but for Pyroscope's own check of the settings, which the
-# machines are built with.
+# machines are built with, and promtool's tests of the alerts.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
     inherit (pkgs.pkgsLinux.stdenv.hostPlatform) system;
@@ -131,17 +131,14 @@ top: {lib, ...}: {
     ];
     shared = machine [(store {idr.pyroscope.settings.admin_server.mode = "disabled";})];
 
-    withReplicas = extra:
-      machine [
-        (store {
-          idr.pyroscope.replicas = {
-            enable = true;
-            psk = secret "replica-psk";
-          };
-          imports = [extra];
-        })
-      ];
-    replica = withReplicas {
+    replicated = {
+      idr.pyroscope.replicas = {
+        enable = true;
+        psk = secret "replica-psk";
+      };
+    };
+    withReplicas = extra: machine [(store {imports = [replicated extra];})];
+    objectStorage = {
       idr.pyroscope.settings.storage = {
         backend = "s3";
         s3 = {
@@ -154,8 +151,44 @@ top: {lib, ...}: {
         };
       };
     };
+    replica = withReplicas objectStorage;
     replicaMesh = (service replica).idr.mesh;
     replicaSettings = settings replica;
+    explicitPeers = {
+      idr.pyroscope.settings.metastore = {
+        address = "node.example:9095";
+        raft.bootstrap_peers = ["node.example:9099"];
+      };
+    };
+
+    # A replica on a machine with a collector, beside a single instance with
+    # overrides and a replica whose metastore can be outside the mesh service.
+    monitored = machine [
+      (lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})
+      (store {imports = [replicated objectStorage ./alert-tests.nix];})
+      {
+        system.services = {
+          adjusted = {
+            imports = [top.self.modules.service.pyroscope];
+            idr.mesh.id = "bbbbbbbbbbbb";
+            idr.telemetry.alerts.idr-pyroscope.rules = {
+              IdrPyroscopeQueriesFailing.for = "30m";
+              IdrPyroscopeQueriesSlow.enable = false;
+            };
+          };
+          explicit = {
+            imports = [top.self.modules.service.pyroscope replicated objectStorage explicitPeers];
+            idr.mesh.id = "dddddddddddd";
+          };
+        };
+      }
+    ];
+    monitoredSources = monitored.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources;
+    # The groups as the rulers get them, with their enabled rules.
+    alertGroupsOf = lib.mapAttrs (_: source: lib.filterAttrs (name: _: lib.hasPrefix "idr-pyroscope" name) source.alerts);
+    alertGroups = alertGroupsOf monitoredSources;
+    alertRules = source: lib.listToAttrs (map (rule: lib.nameValuePair rule.alert rule) alertGroups.${source}.idr-pyroscope.group.rules);
+    promql = import ../../telemetry/checks/promql.nix {inherit lib;};
 
     refusing = extra: machine [(store extra)];
   in {
@@ -252,12 +285,7 @@ top: {lib, ...}: {
       # Only the worker runs as root.
       assert (serviceConfig replica).DynamicUser && !(replica.systemd.services.pyroscope-voters.serviceConfig.DynamicUser or false);
       assert let
-        manual = withReplicas {
-          idr.pyroscope.settings.metastore = {
-            address = "node.example:9095";
-            raft.bootstrap_peers = ["node.example:9099"];
-          };
-        };
+        manual = withReplicas explicitPeers;
       in
         (service manual).idr.mesh.shared == [] && !(manual.systemd.services ? pyroscope-voters);
       assert replicaSettings.server
@@ -378,7 +406,29 @@ top: {lib, ...}: {
       assert refuses (refusing {idr.pyroscope.port = 4042;}) "idr.pyroscope.settings.admin_server.http_listen_port of service pyroscope is idr.pyroscope.port, 4042, on which Pyroscope already listens on every address.";
       assert refuses (refusing {imports = sinks {inherit core;};}) "The sinks of the collectors ${alloyId} send profiles to service pyroscope on another port than its idr.pyroscope.port, 4040.";
       assert refuses (refusing {imports = sinks {inherit edge core;};}) "The sinks of the collectors ${alloyId} send profiles to service pyroscope on another port than its idr.pyroscope.port, 4040.";
-        pkgs.runCommand "pyroscope-evaluation" {} ''
+      # Pyroscope's own alerts, and the label that they select, only where a
+      # collector runs.
+      assert !lib.any (lib.hasPrefix "idr-pyroscope") (lib.attrNames (service replica).idr.telemetry.alerts);
+      assert !((service replica).idr.telemetry.labels ? idr_pyroscope_cluster);
+      # Only replicas that elect a leader among themselves miss one.
+      assert lib.mapAttrs (_: lib.attrNames) {inherit (alertGroups) pyroscope adjusted explicit;}
+      == {
+        pyroscope = ["idr-pyroscope" "idr-pyroscope-metastore-aaaaaaaaaaaa"];
+        adjusted = ["idr-pyroscope"];
+        explicit = ["idr-pyroscope"];
+      };
+      assert monitoredSources.pyroscope.labels.idr_pyroscope_cluster == "aaaaaaaaaaaa";
+      assert !lib.any (source: monitoredSources.${source}.labels ? idr_pyroscope_cluster) ["adjusted" "explicit"];
+      # The name that the rules select as the endpoint.
+      assert lib.attrNames monitoredSources.pyroscope.metrics == ["pyroscope"];
+      # A ruler takes the group from single instances and replicas only if it
+      # is equal.
+      assert (alertGroupsOf inventory.sources).pyroscope == {inherit (alertGroups.pyroscope) idr-pyroscope;};
+      assert promql.tested "pyroscope" (service monitored) alertGroups.pyroscope;
+      # An operator's definitions replace the defaults.
+      assert (alertRules "adjusted").IdrPyroscopeQueriesFailing.for == "1800s";
+      assert lib.attrNames (alertRules "adjusted") == lib.remove "IdrPyroscopeQueriesSlow" (lib.attrNames (alertRules "pyroscope"));
+        pkgs.runCommand "pyroscope-evaluation" {alerts = promql.verification monitored;} ''
           # Pyroscope accepted the settings that the machines run with.
           test -s ${checked single}
           test -s ${checked withSecret}

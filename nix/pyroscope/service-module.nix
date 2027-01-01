@@ -181,6 +181,14 @@ in {
     top.self.modules.service.preset
     (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
+    (lib.modules.importApply ./alerts.nix {
+      inherit unit;
+      # Explicit Raft peers can be outside the mesh service, and lead there.
+      cluster =
+        if replicas && bootstrapPeers == null
+        then mesh.id
+        else null;
+    })
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = hostState;};})
   ];
 
