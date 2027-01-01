@@ -75,7 +75,7 @@ top: {
 in {
   _class = "service";
   key = toString ./service-module.nix;
-  imports = [top.self.modules.service.preset top.self.modules.service.telemetry];
+  imports = [top.self.modules.service.preset top.self.modules.service.telemetry ./alerts.nix];
 
   options.idr.gost = {
     package = mkOption {

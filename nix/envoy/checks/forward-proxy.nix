@@ -1,6 +1,7 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
     attachment = import ../../testing/mesh-attachment.nix {inherit top lib pkgs;};
+    promql = import ../../telemetry/checks/promql.nix {inherit lib;};
     # Route publicly scoped origin addresses only on the test LAN.
     public4 = "93.184.216.34";
     public6 = "2606:2800:220:1::1";
@@ -209,6 +210,16 @@ top: {lib, ...}: {
       alpha4 = meshFixture.instances.alpha.address;
       appAddress = "${meshFixture.instances.alpha.id}.mesh";
       psk.exec = "printf %s ${meshFixture.psk}";
+      collected = nodes.alpha.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources;
+      gostMetrics = collected.worker-socks.metrics.gost;
+      gostAlertsScoped = source: let
+        inherit (collected.${source}) alerts;
+        selects = matcher: rule: lib.all (selector: lib.hasInfix selector rule.expr) [''source="${source}"'' matcher];
+      in
+        lib.all (selects ''endpoint="gost"'') alerts.idr-gost.group.rules
+        && alerts.idr-gost-logs.language == "logql"
+        && map (rule: rule.alert) alerts.idr-gost-logs.group.rules == ["IdrGostProxyAuthenticationFailing"]
+        && lib.all (selects ''job="journal"'') alerts.idr-gost-logs.group.rules;
       # A service that runs as Pods alone.
       pods = attachment.declare meshFixture.prefix {
         pods = {
@@ -236,6 +247,7 @@ top: {lib, ...}: {
       nodes.alpha = {config, ...}: let
         machine = config.system.services.edge.idr.envoy.gateways.outbound.egress.forwardProxies.machine;
       in {
+        imports = [(lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})];
         specialisation.rotated.configuration.system.services.edge.idr.envoy.gateways.outbound.egress.forwardProxies.machine.passwords = lib.mkForce [nextPassword];
         idr.mesh.templates = pods.policies;
         # Transparent forwarding must coexist with a wildcard listener.
@@ -454,7 +466,7 @@ top: {lib, ...}: {
             };
           };
           worker-socks = {
-            imports = [top.self.modules.service.gost];
+            imports = [top.self.modules.service.gost ../../gost/alert-tests.nix];
             idr.network.join = "worker";
             idr.gost.upstream = config.system.services.worker.idr.envoy.gateways.outbound.egress.forwardProxies.public.url;
           };
@@ -582,10 +594,12 @@ top: {lib, ...}: {
         systemd.tmpfiles.rules = ["C /run/mesh-test-secrets/egress-ca 0400 root root - ${pkgs.writeText "egress-ca" "public-test-forward-proxy-ca"}"];
       };
 
-      testScript =
+      testScript = assert promql.tested "worker-socks" nodes.alpha.system.services.worker-socks {inherit (collected.worker-socks.alerts) idr-gost;};
+      assert lib.assertMsg (lib.all gostAlertsScoped ["worker-socks" "edge-socks"]) "Each GOST adapter's alert groups must reach the collector and select its own metrics and journal.";
         meshFixture.script
         + attachment.script
         + ''
+          import re
           import shlex
 
           curl = "${lib.getExe pkgs.curl} --silent --show-error --connect-timeout 4 --max-time 8 --cacert ${pki}/ca.pem"
@@ -661,15 +675,37 @@ top: {lib, ...}: {
               listeners = alpha.succeed(inside("ss -Hlnt 'sport = :1080'", "worker"))
               assert [line.split()[3] for line in listeners.splitlines()] == ["127.0.0.1:1080"], listeners
               probe = inside("${socksProbe}", "worker")
+              scrape = inside(f"{curl} --fail --noproxy '*' http://${gostMetrics.address}${gostMetrics.path}", "telemetry-collector")
+
+              # The metrics that the alerts use have one series each.
+              def gost_metrics():
+                  lines = alpha.wait_until_succeeds(scrape, timeout=60).splitlines()
+                  return {re.split("[{ ]", line)[0]: float(line.split()[-1]) for line in lines if not line.startswith("#")}
+
+              dials = "gost_chain_node_connect_duration_seconds_count"
+              failures = "gost_chain_errors_total"
+              alpha.succeed(probe)
+              # Three tunnels and two refusals, which reach the proxy too.
+              reachable = gost_metrics()
+              assert reachable[dials] >= 5 and failures not in reachable, reachable
+              assert reachable["gost_chain_node_connect_duration_seconds_sum"] > 0, reachable
+              assert 0 < reachable["process_open_fds"] < reachable["process_max_fds"], reachable
+              # GOST logs every proxy refusal alike, so this 403 covers the format that the 407 alert matches.
+              alpha.wait_until_succeeds(
+                  "journalctl --output=cat -u worker-socks.service"
+                  " | grep -F '\"kind\":\"service\"' | grep -cE '\"msg\":\"403[ \"]'",
+                  timeout=30,
+              )
               alpha.succeed(
-                  probe,
                   inside("nft add table inet outage", "worker"),
                   inside("nft 'add chain inet outage output { type filter hook output priority -50; }'", "worker"),
                   inside("nft 'add rule inet outage output tcp dport ${toString port} reject with tcp reset'", "worker"),
                   probe + " outage",
                   inside("nft delete table inet outage", "worker"),
-                  probe,
               )
+              outage = gost_metrics()
+              assert outage[failures] >= 2 and outage[dials] == reachable[dials], outage
+              alpha.succeed(probe)
 
           with subtest("namespace proxies carry transparent, authenticated and inbound connections"):
               alpha.wait_for_unit("edge.service")

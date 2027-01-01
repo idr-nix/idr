@@ -82,3 +82,28 @@ idr.gost = {
 A changed credential restarts GOST and closes its tunnels. Have the proxy
 accept both credentials before switching the adapter, then retire the old
 credential once all adapters have switched.
+
+### Monitoring
+
+With a [telemetry collector](../telemetry/README.md), the
+[default alerts](../telemetry/README.md#alerts) name the machine and the
+adapter, such as `worker-socks-<role-id>`. Each condition must hold for
+15 minutes.
+
+[Mimir](../mimir/README.md#rules-and-alerts) evaluates the `idr-gost` group.
+
+| Alert | Condition |
+|---|---|
+| `IdrGostProxyUnreachable` | At least five failed TCP connections to the proxy in the last ten minutes, exceeding 10% of attempts |
+| `IdrGostProxySlow` | At least five successful connections in the last ten minutes, averaging over a second to establish |
+| `IdrGostFileDescriptorsHigh` | GOST uses over 85% of its file descriptor limit |
+
+Connection time covers TCP setup up to the start of HTTP CONNECT. GOST
+first reports the failure counter after a failure. The alert counts
+increases from that first reading.
+
+In [Loki](../loki/README.md#rules-and-alerts), the `idr-gost-logs` group
+reports `IdrGostProxyAuthenticationFailing` for at least three HTTP 407
+responses in the last ten minutes. Check `connector.auth` and the account
+on the proxy. Denied destinations (HTTP 403) count as successful TCP
+connections and do not trigger the authentication alert.
