@@ -417,6 +417,13 @@ top: {
       authority = host + lib.optionalString (port != null) ":${port}";
       domains = [authority] ++ lib.optional (port != null && lib.toIntBase10 port == 443) host;
     };
+  # Another replica, when one has gone and the ingress does not know it yet.
+  retry = lib.optionalAttrs replicas {
+    retry_policy = {
+      retry_on = "connect-failure";
+      num_retries = 2;
+    };
+  };
   ingressEnvoy = routes: {
     meshClusters.${cluster} = {
       peer = meshId;
@@ -457,11 +464,13 @@ top: {
                 {
                   match.prefix = "${rootPath}/api/live/";
                   request_headers_to_remove = [provisionerHeader];
-                  route = {
-                    inherit cluster;
-                    timeout = "0s";
-                    upgrade_configs = [{upgrade_type = "websocket";}];
-                  };
+                  route =
+                    {
+                      inherit cluster;
+                      timeout = "0s";
+                      upgrade_configs = [{upgrade_type = "websocket";}];
+                    }
+                    // retry;
                 }
                 # Grafana limits the time of a query by itself.
                 {
@@ -471,10 +480,12 @@ top: {
                     else {path_separated_prefix = rootPath;};
                   # Only the provisioner, on the loopback address, signs in so.
                   request_headers_to_remove = [provisionerHeader];
-                  route = {
-                    inherit cluster;
-                    timeout = "0s";
-                  };
+                  route =
+                    {
+                      inherit cluster;
+                      timeout = "0s";
+                    }
+                    // retry;
                 }
               ];
             }

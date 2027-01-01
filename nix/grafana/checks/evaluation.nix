@@ -804,8 +804,11 @@ top: {lib, ...}: {
       let
         cluster = lib.findFirst (cluster: cluster.name == "${grafanaId}-grafana") {} replicaGateway.idr.envoy.resources.clusters;
       in
-        cluster.type == "EDS" && (lib.head cluster.health_checks).http_health_check.path == "/grafana/api/health"
-    ) "The ingress must health-check the discovered replicas under their serving path.";
+        cluster.type
+        == "EDS"
+        && (lib.head cluster.health_checks).http_health_check.path == "/grafana/api/health"
+        && lib.all (route: route.route.retry_policy.retry_on == "connect-failure") (lib.tail (hostOf replicaGateway "${grafanaId}-grafana").routes)
+    ) "The ingress must health-check the discovered replicas under their serving path, and try another when one has gone.";
     assert lib.assertMsg (failed replicaViaUrl == [] && lib.hasInfix "type = postgres\n" replicaViaUrlIni && lib.hasInfix "ha_peers = ${grafanaId}.mesh:19094\n" replicaViaUrlIni && replicaViaUrl.idr.mesh.peers.${grafanaId}.activeInbound == gossipPorts 19094) "The database URL and an override of the gossip port must flow into the defaults.";
     assert lib.assertMsg (failed replicaWithoutAlerting == [] && replicaWithoutAlerting.idr.mesh.peers.${grafanaId}.activeInbound == []) "Disabling unified alerting must leave the gossip ports closed.";
     assert lib.assertMsg (refusesReplica "requires a shared PostgreSQL or MySQL database" {} && refusesReplica "requires a shared PostgreSQL or MySQL database" {idr.grafana.settings.database.type = "sqlite3";}) "The implicit and explicit SQLite database must fail evaluation for replicas.";
