@@ -781,6 +781,9 @@ in {
       metrics.valkey = lib.mkIf (!arbiter) (metrics "exporter" cfg.exporter.port);
       metrics.valkey-sentinel = lib.mkIf sentinel (metrics "sentinel-exporter" cfg.exporter.sentinelPort);
       alerts.idr-valkey.rules = lib.mapAttrsRecursive (_: lib.mkDefault) alerts;
+      alerts.idr-valkey-operations = lib.mkIf (config.idr.telemetry.collecting && !arbiter) {
+        rules = lib.mapAttrsRecursive (_: lib.mkDefault) (import ./alerts.nix {inherit lib unit prefix;});
+      };
     };
 
     idr.valkey.sentinel.monitor.quorum = lib.mkDefault 2;

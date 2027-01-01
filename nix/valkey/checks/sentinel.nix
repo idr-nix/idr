@@ -47,6 +47,9 @@ top: {lib, ...}: {
         };
       };
       client = nodes.beta.system.services.shop.idr.valkey-client.shop;
+      promql = import ../../telemetry/checks/promql.nix {inherit lib;};
+      collected = lib.genAttrs ["alpha" "beta" "gamma"] (name: nodes.${name}.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.orders);
+      operations = name: {inherit (collected.${name}.alerts) idr-valkey-operations;};
     in {
       imports = [(lib.modules.importApply ./fixture.nix {inherit top;})];
       name = "valkey-sentinel";
@@ -58,6 +61,7 @@ top: {lib, ...}: {
         }))
         {
           gamma = gamma;
+          alpha.system.services.orders.imports = [./alert-tests.nix];
           beta = {
             system.services.orders.idr.valkey.settings.slave-priority = 42;
             system.services.shop = {
@@ -73,7 +77,10 @@ top: {lib, ...}: {
         }
       ];
 
-      testScript = ''
+      testScript = assert promql.tested "orders" nodes.alpha.system.services.orders (operations "alpha");
+      # A ruler takes the group only if the members declare it alike.
+      assert operations "alpha" == operations "beta";
+      assert !(collected.gamma.alerts ? idr-valkey-operations); ''
         ${valkeyFixture.script}
 
         members = {"alpha": alpha, "beta": beta, "gamma": gamma}
@@ -126,7 +133,24 @@ top: {lib, ...}: {
                 dump(machine)
                 raise
 
-        endpoints = json.loads('${builtins.toJSON (lib.genAttrs ["alpha" "beta" "gamma"] (name: nodes.${name}.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.orders.metrics))}')
+        endpoints = json.loads('${builtins.toJSON (lib.mapAttrs (_: source: source.metrics) collected)}')
+
+        # The metrics that the alerts read, from a healthy member with data.
+        def signals(machine, scrape):
+            role = info(machine, "role")
+
+            def reported(_):
+                lines = [line for line in machine.succeed(scrape).splitlines() if not line.startswith("#")]
+                samples = {line.rpartition(" ")[0]: line.rpartition(" ")[2] for line in lines}
+                links = [value for name, value in samples.items() if name.startswith("redis_master_link_up{")]
+                return (
+                    all(samples.get(f"redis_aof_{name}") == "1" for name in ["enabled", "last_write_status", "last_bgrewrite_status"])
+                    and all(f"redis_{name}" in samples for name in ["rejected_connections_total", "memory_used_bytes", "memory_max_bytes", "mem_not_counted_for_eviction_bytes"])
+                    and any(name.startswith("redis_instance_info{") and f'role="{role}"' in name and 'maxmemory_policy="noeviction"' in name for name in samples)
+                    and links == (["1"] if role == "slave" else [])
+                )
+
+            retry(reported, 60)
 
         def exported(machine):
             machine.wait_for_unit("telemetry-collector.service")
@@ -134,8 +158,10 @@ top: {lib, ...}: {
             assert set(metrics) == ({"valkey-sentinel"} if machine is gamma else {"valkey", "valkey-sentinel"})
             for name, endpoint in metrics.items():
                 line = "redis_up 1" if name == "valkey" else "redis_sentinel_masters 1"
-                scrape = f"${lib.getExe pkgs.curl} -sf http://{endpoint['address']}{endpoint['path']} | grep -qx '{line}'"
-                machine.wait_until_succeeds(in_app(machine, scrape, "telemetry-collector"), timeout=60)
+                scrape = in_app(machine, f"${lib.getExe pkgs.curl} -sf http://{endpoint['address']}{endpoint['path']}", "telemetry-collector")
+                machine.wait_until_succeeds(f"{scrape} | grep -qx '{line}'", timeout=60)
+                if name == "valkey":
+                    signals(machine, scrape)
 
         # The shop writes through the Sentinels for a while, in the
         # background.

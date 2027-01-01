@@ -619,6 +619,41 @@ member on which `idr-valkey-cli orders-<role-id> ROLE` answers `master`: stop th
 replicas, then the primary, restore its files, start it, and then the
 replicas, which copy its data.
 
+### Monitoring
+
+With a [telemetry collector](../telemetry/README.md), the
+[default alerts](../telemetry/README.md#alerts) name the machine and
+service. The `idr-valkey` group reports an unreachable server or Sentinel,
+a failed snapshot, the loss of Sentinel quorum or of all healthy replicas,
+and a cluster unable to serve requests.
+
+[Mimir](../mimir/README.md#rules-and-alerts) checks the
+`idr-valkey-operations` group on members that hold data. Arbiters run
+only Sentinel.
+
+| Alert | Condition | Wait |
+|---|---|---|
+| `IdrValkeyAofWriteFailed` | The last write to the enabled append-only file failed | 5 min |
+| `IdrValkeyAofRewriteFailed` | The last rewrite of the enabled append-only file failed | 5 min |
+| `IdrValkeyReplicationLinkDown` | A replica has no working link to its primary, including during a long initial copy | 5 min |
+| `IdrValkeyConnectionsRejected` | At least three refused connections in the last ten minutes, or the client limit blocks the exporter itself | 15 min |
+| `IdrValkeyMemoryHigh` | A primary or standalone server with `noeviction` uses over 85% of its configured `maxmemory` | 15 min |
+| `IdrValkeyOutOfMemory` | At least three `OOM` errors in the last ten minutes | 15 min |
+
+The wait starts when the condition holds. The memory calculation
+excludes buffers that Valkey leaves out of its limit. Normal cache
+evictions raise no alert. Valkey first reports the `OOM` counter after
+an error, so the alert counts increases from that first reading.
+
+When all slots are taken, Valkey also refuses `idr-valkey-cli`.
+Free a connection at a client first. For the example above, check
+`idr-valkey-cli orders-<role-id> INFO clients` for the count and limit and
+`INFO stats` for rejected connections. Use `INFO persistence`,
+`INFO replication` and `INFO memory` for the other alerts.
+
+If you change `exporter.flags.namespace`, use the same value on all
+machines that report the same source to one tenant.
+
 ### Administration
 
 Install `idr-valkey-cli` in the role:
