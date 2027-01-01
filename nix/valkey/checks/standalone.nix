@@ -1,8 +1,9 @@
 # A standalone Valkey service on beta, and the shop on alpha as its client
 # over the mesh: what the shop's user may do, TLS with the mesh's
 # certificate, a secret in the settings, passwords, rules and a setting
-# changed by reloads, and a restore from a copy of the data. A person on beta logs in
-# through alpha's ingress by a certificate that names their group.
+# changed by reloads, a restore from a copy of the data, and the last password
+# removed and passwords added again. A person on beta logs in through alpha's
+# ingress by a certificate that names their group.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: {
     checks.valkey-standalone = pkgs.testers.runNixOSTest ({
@@ -63,6 +64,7 @@ top: {lib, ...}: {
           };
         };
       };
+      passwords = lib.findFirst (secret: (secret.source.identity or null) == "svc-orders--idr-valkey-passwords") (throw "The orders service gathers no passwords.") nodes.beta.system.services.orders.idr.secrets-used;
       client = nodes.alpha.system.services.shop.idr.valkey-client.shop;
       proxy = nodes.alpha.system.services.cashier.idr.valkey-client.shop.primaryProxy;
     in {
@@ -150,6 +152,7 @@ top: {lib, ...}: {
               rules = narrow ++ ["-del"];
               maxmemory = "96mb";
             };
+            passwordless.passwords = [];
           };
         };
       };
@@ -244,6 +247,20 @@ top: {lib, ...}: {
             beta.succeed("rm -rf /srv/orders/data/* && cp -a /srv/orders-copy/. /srv/orders/data/")
             beta.succeed("systemctl start orders.service")
             alpha.wait_until_succeeds(shop("GET orders:1") + " | grep -x first", timeout=60)
+
+        with subtest("without the last password, certificates still log in to the same data"):
+            alpha.succeed(shop("SET orders:2 second") + " | grep -x OK")
+            switch(beta, "passwordless")
+            beta.wait_until_succeeds(f"{person} {certificate} MGET orders:1 orders:2 | paste -sd, | grep -x first,second", timeout=60)
+            alpha.wait_until_succeeds(shop("GET orders:1", "shop-password-new") + " 2>&1 | grep WRONGPASS", timeout=30)
+            beta.succeed("test ! -e ${passwords.path}")
+            assert "${passwords.group}" not in beta.succeed("systemctl show orders.service -P SupplementaryGroups").split()
+            assert admin(beta, "SET orders:3 third") == "OK"
+
+        with subtest("passwords added again log in to the same data"):
+            switch(beta, "swapped")
+            alpha.wait_until_succeeds(shop("MGET orders:1 orders:2 orders:3") + " | paste -sd, | grep -x first,second,third", timeout=60)
+            alpha.succeed(shop("GET orders:1", "shop-password-old") + " | grep -x first")
       '';
     });
   };

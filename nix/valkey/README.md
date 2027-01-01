@@ -307,15 +307,26 @@ Passwords never enter the store: write a rule with a password as
 `gateways`, it asks for the role alone. For a program without a client
 module, declare its rules and passwords in `users`.
 
+A standalone server can start with no clients or with only
+[certificate users](#team-access). Leave `passwords` empty for a user
+who signs in by certificate. This grants no anonymous access.
+
+IDR omits the standalone server's file of client and user passwords when
+all their `passwords` lists are empty. Adding the first password or
+removing the last changes the server's group membership and restarts it.
+Clients must reconnect. A cache with snapshots and the append-only file
+both disabled loses its contents on restart.
+
 For rotating `generate.password` or `generate.random` secrets, Valkey
 handles the [overlap](../../docs/key-rotation.md#generated-secrets) for
 users, clients and members. Deploy the servers and clients together.
 
-For a manual change, append the new password and deploy. Move it to the
-front and deploy, then remove the old one and deploy. Each step works
-whatever the order in which machines deploy, and the server
-applies passwords and rules without a restart. Connections keep the login
-that they made: close those of a user with `CLIENT KILL USER <name>`.
+For a manual rotation, append the new password and deploy. Move it to the
+front and deploy, then remove the old one and deploy. The machines can
+deploy in any order at each step. At least one password remains throughout,
+so the server reloads the passwords and rules without a restart. Existing
+connections keep their login. To close a user's connections, run
+`CLIENT KILL USER <name>`.
 
 ```nix
 # nix/role/orders/nixos-module.nix, in the orders service

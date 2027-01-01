@@ -78,6 +78,39 @@ top: {lib, ...}: {
         };
       };
     standalone = (standaloneMachine {}).system.services.orders;
+    passwordless = {
+      "no clients" = machine {orders = orders {};};
+      "certificate identities only" = machine {
+        orders = orders {
+          settings = {
+            tls-port = 6380;
+            tls-cert-file = secret "cert";
+            tls-key-file = secret "key";
+            tls-ca-cert-file = secret "ca";
+            tls-auth-clients-user = "URI";
+          };
+          users."urn:idr:group:analysts".rules = ["on" "~orders:*" "+@read"];
+        };
+      };
+    };
+    # A client's password that the same service declares as a secret.
+    ownPassword = machine {
+      orders = {config, ...}: {
+        imports = [(orders {clients.shop = shop // {passwords = [config.idr.secrets.first];};})];
+        idr.secrets.first = value "one";
+      };
+    };
+    gathered = "svc-orders--idr-valkey-passwords";
+    # Each place where the gathered passwords show.
+    gathersPasswords = config: let
+      group = top.idr-lib.secretGroup gathered;
+    in [
+      (config.systemd.targets ? "op-key-${gathered}-reload")
+      (lib.elem "op-key-${gathered}-reload.target" config.systemd.targets.idr-secrets-for-orders.wants)
+      (lib.any (entry: entry.name == group) config.idr.privateGroups)
+      (lib.elem group config.systemd.services.orders.serviceConfig.SupplementaryGroups)
+      ((declaration config.system.services.orders).passwords == "/run/idr-secrets/${gathered}")
+    ];
     triggers = settings: {inherit ((standaloneMachine settings).systemd.services.orders) restartTriggers reloadTriggers;};
     replicated =
       (evaluate {
@@ -242,9 +275,13 @@ top: {lib, ...}: {
       (declaration clustered).directives
     ) "A cluster member's declaration.";
     assert lib.assertMsg (let
-      gathered = replicated.idr.secrets.idr-valkey-passwords;
+      passwords = lib.findFirst (secret: secret.path == (declaration replicated).passwords) null replicated.idr.secrets-used;
     in
-      (declaration replicated).passwords == gathered.path && lib.attrNames gathered.source.secrets == ["VALKEY_PASSWORD_0" "VALKEY_PASSWORD_1" "VALKEY_PASSWORD_2"] && replicated.idr.secrets-reloads == [gathered.reloadTarget]) "Passwords are gathered in one secret, which applies by reload.";
+      passwords != null && lib.attrNames passwords.source.secrets == ["VALKEY_PASSWORD_0" "VALKEY_PASSWORD_1" "VALKEY_PASSWORD_2"] && replicated.idr.secrets-reloads == [passwords.reloadTarget]) "Passwords are gathered in one secret, which applies by reload.";
+    assert lib.assertMsg (lib.all lib.id (gathersPasswords (standaloneMachine {}))) "A client's passwords reach the service and the machine.";
+    assert lib.assertMsg (lib.all lib.id (gathersPasswords ownPassword)
+      && lib.elem ownPassword.system.services.orders.idr.secrets.first.reloadTarget ownPassword.systemd.targets."op-key-${gathered}-reload".after) "A client's password can be a secret of the service itself, whose changes reach the gathered passwords.";
+    assert lib.all (case: lib.assertMsg (!(lib.any lib.id (gathersPasswords passwordless.${case})) && (declaration passwordless.${case}.system.services.orders).passwords == null) "Without passwords, nothing of their secret is declared: ${case}.") (lib.attrNames passwordless);
     # A new value of a directive that Valkey changes while it runs reloads
     # the server; others restart it.
     assert lib.assertMsg (lib.sort lib.lessThan (declaration standalone).live == ["masterauth" "maxmemory-policy" "protected-mode" "save" "tls-auto-reload-interval" "tls-ca-cert-file" "tls-cert-file"]) "The live directives.";

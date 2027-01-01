@@ -162,9 +162,6 @@ top: {
       };
     };
 
-  # All passwords, numbered, in one secret that the program reads: its
-  # group, which the units need, stays when passwords come and go, so that
-  # a change applies by reload.
   # Users of the server, as the program applies them: the clients, the
   # users that are not, and with gateways `default`, which their health
   # checks log in as, without a password, to ask for the role alone.
@@ -182,10 +179,21 @@ top: {
     ++ lib.optionals replicated (map (secret: {inherit secret;}) (accepted cfg.memberPasswords))
   );
   keys = name: map (entry: entry.key) (lib.filter (entry: entry.name or null == name) numbered);
+  # All passwords in one secret that the program reads: its group, which the
+  # units need, stays while there is any password, so that a change applies by
+  # reload. The first password and the removal of the last restart the server.
+  # It is not in idr.secrets, whose names cannot depend on the passwords: they
+  # may themselves be secrets read from there.
   passwords =
     if numbered == []
     then null
-    else config.idr.secrets.idr-valkey-passwords;
+    else
+      top.idr-lib.secretFrom "svc-${unit}--idr-valkey-passwords" {
+        secrets = lib.listToAttrs (map (entry: lib.nameValuePair "VALKEY_PASSWORD_${entry.key}" entry.secret) numbered);
+        exec = pkgs.writers.writeNu "valkey-passwords" ''
+          $env | transpose name value | where name starts-with "VALKEY_PASSWORD_" | update name {|row| $row.name | str replace "VALKEY_PASSWORD_" ""} | transpose -r -d | to json
+        '';
+      };
   # The module's defaults, which depend on the settings, and the settings.
   settings =
     {protected-mode = false;}
@@ -788,14 +796,8 @@ in {
 
     idr.valkey.sentinel.monitor.quorum = lib.mkDefault 2;
 
-    # The machine provides the passwords as the inputs of this secret.
-    idr.secrets.idr-valkey-passwords = lib.mkIf (numbered != []) {
-      secrets = lib.listToAttrs (map (entry: lib.nameValuePair "VALKEY_PASSWORD_${entry.key}" entry.secret) numbered);
-      exec = pkgs.writers.writeNu "valkey-passwords" ''
-        $env | transpose name value | where name starts-with "VALKEY_PASSWORD_" | update name {|row| $row.name | str replace "VALKEY_PASSWORD_" ""} | transpose -r -d | to json
-      '';
-    };
-    idr.secrets-used = settingSecrets ++ sentinelSecrets;
+    # The machine also provides the passwords, as the inputs of their secret.
+    idr.secrets-used = lib.optional (passwords != null) passwords ++ settingSecrets ++ sentinelSecrets;
     # Passwords and secrets that CONFIG SET takes apply by reload, and the
     # deployment fails when Valkey refuses them; other secrets by a restart
     # of the unit that reads them.
