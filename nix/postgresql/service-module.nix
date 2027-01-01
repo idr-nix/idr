@@ -102,6 +102,7 @@ in {
     (lib.modules.importApply ./pgbackrest.nix top)
     (lib.modules.importApply ./gateways.nix top)
     (lib.modules.importApply ./exporter.nix top)
+    ./alerts.nix
     # For the option reference; the clients' module imports it.
     ./client-options.nix
   ];

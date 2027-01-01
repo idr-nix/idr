@@ -656,16 +656,44 @@ The [telemetry collector](../telemetry/README.md) scrapes Patroni's
 `/metrics` every ten seconds through the local gateway. The apply and
 backup loops write their own metrics to `metrics.prom` and `backup.prom`
 in the member's state directory. All use the member's source, for
-example `source="shop-db-<role-id>"`. The `idr-postgresql` alerts cover
-failures applying the configuration, roles or databases. On the mesh they
-also report a cluster without exactly one primary and replicas that stay
-more than 256 MiB behind. For backups, consider alerts when
-- `idr_postgresql_archive_failing == 1` or `idr_postgresql_backup_failing == 1`:
-  see the journal of `shop-db-<role-id>` or `shop-db-<role-id>-backup`.
-- `time() - idr_postgresql_backup_end_seconds{type="full"}` exceeds
-  `every.full` by a day.
+example `source="shop-db-<role-id>"`.
 
-Alert when `patroni_pending_restart == 1` for a day: restart the member.
+With [deployment-managed Mimir rules](../mimir/README.md#rules-and-alerts),
+the `idr-postgresql` group reports failures applying settings, roles or
+databases. If `idr_postgresql_apply_failing` stays at 1, check
+`journalctl -u shop-db-<role-id>-apply`.
+
+On the mesh, the group also reports a cluster without exactly one
+primary and replicas that stay more than 256 MiB behind. Exactly one
+member should report `patroni_primary == 1`. Check the election with
+`idr-postgresql shop-db-<role-id> patronictl list`.
+
+The `idr-postgresql-patroni` group reports `IdrPostgresqlRestartPending`
+when a member has waited a day for a restart to apply changed settings.
+Use the same command to find the pending members and restart them one
+at a time.
+
+With pgBackRest enabled, the [default alerts](../telemetry/README.md#alerts)
+in `idr-postgresql-backup` follow the primary that Patroni reports. They
+also cover standalone databases. Each names the machine and service.
+IDR sets the source label `idr_pgbackrest` to `patroni` or `standalone`.
+
+| Alert | Condition | Where to check |
+|---|---|---|
+| `IdrPostgresqlArchiveFailing` | WAL archiving reports failure for ten minutes | `journalctl -u shop-db-<role-id>` |
+| `IdrPostgresqlBackupFailing` | The backup loop reports failure for 15 minutes | `journalctl -u shop-db-<role-id>-backup` |
+| `IdrPostgresqlBackupReportMissing` | The WAL or backup report stays missing or stale for an hour | `systemctl status shop-db-<role-id>-apply shop-db-<role-id>-backup` |
+| `IdrPostgresqlBackupOverdue` | A repository exceeds its schedule and grace period for ten minutes | `idr-postgresql shop-db-<role-id> pgbackrest info` |
+
+Reports go stale after 15 minutes. A backup in progress keeps its report
+current for up to a day. Only completed backups count towards a schedule.
+
+The overdue alert allows one extra interval, capped at a day. With the
+defaults, a repository needs a full backup in the last eight days and a
+full or differential backup in the last two days. Any backup counts
+towards the incremental schedule. A schedule set to `null` has no deadline.
+When several schedules are overdue in one repository, the alert names
+the first in the order `full`, `diff`, `incr`.
 
 Minor versions, Patroni and pgBackRest arrive with nixpkgs and restart the
 members by turns.

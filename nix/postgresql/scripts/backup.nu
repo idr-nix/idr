@@ -8,6 +8,7 @@
 def main [file: path] {
   # The timeline in which the stanza was created.
   mut stanza: any = null
+  mut failing = false
   loop {
     let member = open $file
     let status = if $member.api == null { {role: "primary", timeline: 0} } else {
@@ -31,18 +32,35 @@ def main [file: path] {
       # report lacks backups that exist. A full one would expire them.
       let unreadable = $before.repos? | default [] | where status.code not-in [0 1 2 3]
       for repo in $unreadable { print --stderr $"No backup to repository ($repo.key): ($repo.status.message)" }
-      let taken = if $before == null { [] } else {
-        $before.repos | where status.code in [0 1 2 3] | each {|repo|
-          let due = due ($before.backups | where repo == $repo.key) $member.backup.every
-          if $due != null { ^pgbackrest backup $"--repo=($repo.key)" $"--type=($due)" | complete }
+      mut failed = $stanza == null or $before == null or ($unreadable | is-not-empty)
+      mut backups = $before.backups? | default []
+      for repo in ($before.repos? | default [] | where status.code in [0 1 2 3]) {
+        let due = due ($before.backups | where repo == $repo.key) $member.backup.every
+        if $due != null {
+          # An earlier failure stays reported until a whole pass succeeds.
+          try { write-metrics $member $backups ($failing or $failed) --running } catch {|error| print --stderr $"Reporting the start of a backup failed: ($error.msg)" }
+          let result = ^pgbackrest backup $"--repo=($repo.key)" $"--type=($due)" | complete
+          if $result.exit_code != 0 {
+            $failed = true
+            print --stderr $result.stderr
+          }
+          # The next repository's backup can take hours, so its start already
+          # reports this one's end.
+          try {
+            let after = info $member.major $"--repo=($repo.key)"
+            if ($after.repos | any {|it| $it.key == $repo.key and $it.status.code in [0 1 2 3] }) {
+              $backups = ($backups | where repo != $repo.key | append $after.backups)
+            } else {
+              print --stderr $"Repository ($repo.key) could not be read after its backup"
+            }
+          } catch {|error| print --stderr $"Reading repository ($repo.key) after its backup failed: ($error.msg)" }
         }
       }
-      for result in ($taken | where exit_code != 0) { print --stderr $result.stderr }
-      let failing = $stanza == null or $before == null or ($unreadable | is-not-empty) or ($taken | any { $in.exit_code != 0 })
-      let after = if ($taken | is-empty) { $before } else { try { info $member.major } catch { $before } }
-      write-metrics $member.backup.metrics ($after.backups? | default []) $failing
+      $failing = $failed
+      write-metrics $member $backups $failing
       sleep 5min
     } else {
+      $failing = false
       rm --force $member.backup.metrics
       sleep 10sec
     }
@@ -51,9 +69,10 @@ def main [file: path] {
 
 # The stanza's repositories, as pgBackRest reports them with their key and
 # status, its backups, as `{repo, type, stop}` with the time in seconds, and
-# whether a repository holds the stanza of a major older than `major`.
-def info [major: string] {
-  let result = ^pgbackrest info --output=json | complete
+# whether a repository holds the stanza of a major older than `major`. The
+# options can limit it to one repository.
+def info [major: string, ...options: string] {
+  let result = ^pgbackrest info ...$options --output=json | complete
   if $result.exit_code != 0 {
     error make {msg: $result.stderr}
   }
@@ -89,11 +108,26 @@ def due [backups: list, every: record] {
   }
 }
 
-def write-metrics [file: path, backups: list, failing: bool] {
+# With `running`, a backup starts now, and the rest is as of before it.
+def write-metrics [member: record, backups: list, failing: bool, --running] {
+  let intervals = $member.backup.every | transpose type seconds | each {|entry|
+    $"idr_postgresql_backup_interval_seconds{type=\"($entry.type)\"} ($entry.seconds | default 0)"
+  }
+  let started = if $running {
+    [
+      "# HELP idr_postgresql_backup_started_seconds When the backup in progress started, in seconds since the epoch."
+      "# TYPE idr_postgresql_backup_started_seconds gauge"
+      $"idr_postgresql_backup_started_seconds (date now | format date '%s')"
+    ]
+  } else { [] }
   let ends = $backups | sort-by --reverse stop | uniq-by repo type | sort-by repo type | each {|backup|
     $"idr_postgresql_backup_end_seconds{repo=\"($backup.repo)\",type=\"($backup.type)\"} ($backup.stop)"
   }
   let lines = [
+    "# HELP idr_postgresql_backup_interval_seconds Age after which a backup of the type is due on the primary, or 0 without a schedule."
+    "# TYPE idr_postgresql_backup_interval_seconds gauge"
+    ...$intervals
+    ...$started
     "# HELP idr_postgresql_backup_end_seconds When the latest backup of the type in the repository ended, in seconds since the epoch."
     "# TYPE idr_postgresql_backup_end_seconds gauge"
     ...$ends
@@ -101,7 +135,7 @@ def write-metrics [file: path, backups: list, failing: bool] {
     "# TYPE idr_postgresql_backup_failing gauge"
     $"idr_postgresql_backup_failing ($failing | into int)"
   ]
-  let temporary = $"($file).tmp"
+  let temporary = $"($member.backup.metrics).tmp"
   $lines | str join "\n" | $in + "\n" | save --force $temporary
-  mv --force $temporary $file
+  mv --force $temporary $member.backup.metrics
 }

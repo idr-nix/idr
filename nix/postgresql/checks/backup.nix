@@ -11,9 +11,12 @@ top: {lib, ...}: {
     checks.postgresql-backup = pkgs.testers.runNixOSTest ({
       postgresqlFixture,
       meshFixture,
+      nodes,
       ...
     }: let
       inherit (postgresqlFixture) psk value orders;
+      promql = import ../../telemetry/checks/promql.nix {inherit lib;};
+      monitored = nodes.beta.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.orders;
       s3 = import ./s3.nix {inherit pkgs lib;};
       key = s3.key "aaaa";
       egressId = "cccccccccccc";
@@ -48,11 +51,12 @@ top: {lib, ...}: {
           networking.firewall.allowedUDPPorts = [53];
         };
         beta = {config, ...}: {
+          imports = [(lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})];
           networking.nameservers = ["192.168.1.1"];
           # As the base preset sets it.
           networking.firewall.filterForward = true;
           system.services.orders = {config, ...}: {
-            imports = [orders top.self.modules.service.envoy-gateways];
+            imports = [orders top.self.modules.service.envoy-gateways ./alert-tests.nix];
             idr.envoy.gateways.s3 = {
               id = egressId;
               inherit psk;
@@ -150,9 +154,15 @@ top: {lib, ...}: {
         };
       };
 
-      testScript = ''
+      testScript = assert promql.tested "orders" nodes.beta.system.services.orders {
+        inherit (monitored.alerts) idr-postgresql-backup idr-postgresql-patroni;
+      }; ''
         ${meshFixture.script}
         ${postgresqlFixture.script}
+
+        # A line of a metrics file, as the collector reads it.
+        def collected(file, line, timeout=60):
+            beta.wait_until_succeeds(f"grep -q {shlex.quote(line)} /run/idr-telemetry/files/orders/{file}.prom", timeout=timeout)
 
         def archived(segment):
             with beta.nested(f"waiting for {segment} in the archive"):
@@ -179,13 +189,19 @@ top: {lib, ...}: {
         with subtest("the primary takes its first full backup by age"):
             beta.wait_until_succeeds("grep -q '^idr_postgresql_backup_end_seconds{repo=\"1\",type=\"full\"}' /var/lib/postgresql-orders/backup.prom", timeout=180)
             beta.succeed("idr-postgresql orders pgbackrest info | grep -q 'full backup'")
+            collected("pgbackrest", '^idr_postgresql_backup_end_seconds{repo="1",type="full"} [1-9]')
+            collected("pgbackrest", "^idr_postgresql_backup_failing 0$")
+
+        with subtest("the primary reports the schedule that its backups have to keep"):
+            for kind, seconds in {"full": 604800, "diff": 86400, "incr": 0}.items():
+                collected("pgbackrest", f'^idr_postgresql_backup_interval_seconds{{type="{kind}"}} {seconds}$')
 
         with subtest("the primary archives WAL"):
             query(beta, "CREATE TABLE a (id int); INSERT INTO a SELECT generate_series(1, 10)")
             query(beta, "SELECT pg_create_restore_point('before-drop')")
             query(beta, "DROP TABLE a; CREATE TABLE b (id int); INSERT INTO b VALUES (1)")
             archived(query(beta, "SELECT pg_walfile_name(pg_switch_wal())"))
-            beta.wait_until_succeeds("grep -q '^idr_postgresql_archive_failing 0$' /var/lib/postgresql-orders/metrics.prom", timeout=30)
+            collected("postgresql", "^idr_postgresql_archive_failing 0$")
 
         with subtest("a repository that is away while the loop reads it gets no second full backup"):
             alpha.succeed("systemctl stop garage.service")
@@ -193,6 +209,10 @@ top: {lib, ...}: {
             beta.wait_until_succeeds("pgrep --full '[p]gbackrest stanza-create'", timeout=60)
             alpha.succeed("systemctl start garage.service")
             beta.wait_until_succeeds("grep -q '^idr_postgresql_backup_failing 1$' /var/lib/postgresql-orders/backup.prom", timeout=120)
+            collected("pgbackrest", "^idr_postgresql_backup_failing 1$")
+            # Rather than wait five minutes for the next pass.
+            beta.succeed("systemctl restart orders-backup.service")
+            collected("pgbackrest", "^idr_postgresql_backup_failing 0$", timeout=120)
             assert len(json.loads(beta.succeed("idr-postgresql orders pgbackrest info --output=json"))[0]["backup"]) == 1
 
         with subtest("a restore through Patroni's bootstrap returns to the restore point"):
@@ -213,6 +233,9 @@ top: {lib, ...}: {
             timeline = query(beta, "SELECT timeline_id FROM pg_control_checkpoint()")
             assert int(timeline) > 2, timeline
             archived(query(beta, "SELECT pg_walfile_name(pg_switch_wal())"))
+            # The upgrade requires the timeline's history, which Patroni may
+            # publish only after the new timeline archives WAL.
+            retry(lambda _: any("before-drop" in item[2] for item in patroni(beta, "/history")), 60)
 
         with subtest("the restored member moves to the next major"):
             beta.succeed("systemctl stop orders.service")
