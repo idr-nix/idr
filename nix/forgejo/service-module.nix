@@ -334,6 +334,44 @@ in {
           file = "${runtime}/apply.prom";
         };
       };
+      # Machines share the group by source name, so the rules do not depend on
+      # this machine's settings. The status is written once per application:
+      # its age says nothing.
+      idr.telemetry.alerts = lib.mkIf config.idr.telemetry.collecting {
+        idr-forgejo.rules = let
+          source = builtins.toJSON unit;
+          highest = series: "max by (machine, source) (${series})";
+          failing = highest ''idr_forgejo_apply_failing{source=${source},endpoint="files"}'';
+          answering = highest ''up{source=${source},endpoint="forgejo"}'';
+          collected = highest ''up{source=${source},endpoint="files"}'';
+          active = highest ''idr_mesh_workload_active{source="idr-mesh",workload=${source}}'';
+          server = "Forgejo {{ $labels.source }} on {{ $labels.machine }}";
+        in
+          lib.mapAttrsRecursive (_: lib.mkDefault) {
+            IdrForgejoProvisioningFailing = {
+              # A standby's last sample can outlive its unit.
+              expr = "${failing} == 1 unless on (machine) ${active} == 0";
+              for = "10m";
+              annotations.summary = "${server} keeps failing to apply its declarations or has not finished. Check its journal.";
+            };
+            IdrForgejoProvisioningStatusMissing = {
+              # The mesh also reports workloads whose own metrics go to another
+              # tenant. The target "files" shows that they arrive here, even
+              # while its scrapes fail, but it exists without Forgejo running.
+              expr = ''
+                (
+                  ${answering} == 1
+                  or
+                  ${collected} and on (machine) ${active} == 1
+                )
+                unless ${failing}
+                unless on (machine) ${active} == 0
+              '';
+              for = "5m";
+              annotations.summary = "${server} runs but does not report whether its declarations are applied. Check its journal and that of idr-telemetry-files.";
+            };
+          };
+      };
       process.argv = [start];
       systemd.service = {
         description = "Forgejo ${unit}";

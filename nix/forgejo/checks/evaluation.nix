@@ -31,13 +31,14 @@ top: {lib, ...}: {
         settings.runner.labels.linux.backend = "host";
       };
     };
-    evaluate = services:
+    evaluate = evaluateWith [];
+    evaluateWith = modules: services:
       (top.inputs.nixpkgs.lib.nixosSystem {
         inherit system;
         specialArgs = {inherit (top) inputs;};
         modules = [
           {
-            imports = with top.self.modules.nixos; [mesh sops secrets systemd];
+            imports = with top.self.modules.nixos; [mesh sops secrets systemd] ++ modules;
             idr.mesh = {
               enable = true;
               etcd.main = {
@@ -125,6 +126,117 @@ top: {lib, ...}: {
         };
       };
     };
+    monitored = module:
+      evaluateWith [(lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})] {
+        forge.imports = [service module];
+      };
+    alertRules = config: config.system.services.forge.idr.telemetry.alerts.idr-forgejo.rules or {};
+    provisioningTest = let
+      sample = metric: labels: values: {
+        series = "${metric}{${lib.concatStringsSep ", " (lib.mapAttrsToList (name: value: "${name}=${builtins.toJSON value}") labels)}}";
+        inherit values;
+      };
+      status = machine: extra:
+        sample "idr_forgejo_apply_failing" ({
+            inherit machine;
+            source = "forge";
+            endpoint = "files";
+          }
+          // extra);
+      up = machine: endpoint:
+        sample "up" {
+          inherit machine endpoint;
+          source = "forge";
+        };
+      active = machine: workload:
+        sample "idr_mesh_workload_active" {
+          inherit machine workload;
+          source = "idr-mesh";
+          endpoint = "files";
+        };
+      expect = alertname: summary:
+        lib.mapAttrsToList (eval_time: machines: {
+          inherit alertname eval_time;
+          exp_alerts =
+            map (machine: {
+              exp_labels = {
+                inherit machine;
+                source = "forge";
+              };
+              exp_annotations.summary = "Forgejo forge on ${machine} ${summary}";
+            })
+            machines;
+        });
+    in {
+      interval = "1m";
+      input_series =
+        [
+          # Serves while its provisioning fails until 15m, and keeps that one
+          # success for a day.
+          (status "recovers" {} "1x14 0x1500")
+          (up "recovers" "forgejo" "1x1515")
+          (active "recovers" "forge" "1x1515")
+          (active "recovers" "other" "0x30")
+          # Standbys, with the last samples of their turn and without a status.
+          (status "standby" {} "1x30")
+          (up "standby" "forgejo" "1x30")
+          (active "standby" "forge" "0x30")
+          (up "idle" "forgejo" "1x30")
+          (active "idle" "forge" "0x30")
+          # One of two series of an instance reports success.
+          (status "relabelled" {team = "a";} "0x30")
+          (status "relabelled" {team = "b";} "1x30")
+          # No web metrics, and no status until 10m.
+          (active "starting" "forge" "1x30")
+          (up "starting" "files" "1x30")
+          (status "starting" {} "_x10 0x20")
+          # Its own metrics go to another tenant.
+          (active "elsewhere" "forge" "1x30")
+          # The same until 4m, when its files target arrives with failing scrapes.
+          (active "unscraped" "forge" "1x30")
+          (up "unscraped" "files" "_x4 0x26")
+          # Outside the mesh. Loses its status at 10m and stops at 21m.
+          (up "silent" "forgejo" "1x20 0x10")
+          (status "silent" {} "0x9 stale")
+          # Only the collector and another service run.
+          (up "stopped" "forgejo" "0x30")
+          (up "stopped" "files" "1x30")
+          (active "stopped" "other" "1x30")
+        ]
+        # What must neither stand in for a status nor fail for it.
+        ++ lib.concatMap (machine: [
+          (status machine {source = "other";} "1x30")
+          (status machine {endpoint = "other";} "0x30")
+        ]) ["recovers" "starting" "silent"];
+      alert_rule_test =
+        expect "IdrForgejoProvisioningFailing" "keeps failing to apply its declarations or has not finished. Check its journal." {
+          "9m" = [];
+          "10m" = ["recovers" "relabelled"];
+          "14m" = ["recovers" "relabelled"];
+          "15m" = ["relabelled"];
+          "25h" = [];
+        }
+        ++ expect "IdrForgejoProvisioningStatusMissing" "runs but does not report whether its declarations are applied. Check its journal and that of idr-telemetry-files." {
+          "4m" = [];
+          "5m" = ["starting"];
+          "8m" = ["starting"];
+          "9m" = ["starting" "unscraped"];
+          "10m" = ["unscraped"];
+          "14m" = ["unscraped"];
+          "15m" = ["silent" "unscraped"];
+          "20m" = ["silent" "unscraped"];
+          "21m" = ["unscraped"];
+          "25h" = [];
+        };
+    };
+    tested = monitored {
+      idr.mesh.id = "aaaaaaaaaaaa";
+      idr.telemetry.alerts.idr-forgejo.tests = [provisioningTest];
+    };
+    alertVerification =
+      lib.findFirst (check: check.name == "idr-telemetry-alerts-promql")
+      (throw "A machine that collects must check the alerts of Forgejo.")
+      tested.system.checks;
     units = machine.systemd.services;
     cacheSettings = machine.system.services.builds.idr.forgejo-runner.settings.cache;
     job = units."builds-job@".serviceConfig;
@@ -193,7 +305,14 @@ top: {lib, ...}: {
     assert lib.elem "x-login" host.request_headers_to_remove;
     assert (lib.last host.routes).match.prefix == "/forge/";
     assert lib.any (a: !a.assertion && lib.hasInfix "branch protection" a.message) invalid.assertions;
-      pkgs.runCommand "forgejo-evaluation" {launch = machine.system.services.forge.process.argv;} ''
+    assert alertRules machine == {};
+    assert lib.attrNames (alertRules tested) == ["IdrForgejoProvisioningFailing" "IdrForgejoProvisioningStatusMissing"];
+    # Outside the mesh and without web metrics, the rules stay the same.
+    assert alertRules (monitored {idr.forgejo.settings.metrics.ENABLED = false;}) == alertRules tested;
+      pkgs.runCommand "forgejo-evaluation" {
+        launch = machine.system.services.forge.process.argv;
+        alerts = alertVerification;
+      } ''
         test -x "$launch"
         touch "$out"
       '';

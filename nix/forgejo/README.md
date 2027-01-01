@@ -188,9 +188,23 @@ teams and organizations retain their data. Assign a successor before
 retiring the last owner. Keep the private `idr-admin` account and its
 token for administration. On first installation the service creates this
 administrator before accepting signups. On the mesh it first waits for the
-shared declaration. After a failed application check the service
-journal and the metrics `idr_forgejo_apply_failing` and
-`idr_forgejo_apply_last_success_seconds`. Failures retry while Git runs.
+shared declaration.
+
+Git can keep serving while IDR retries a change to a team or a branch
+protection rule. Check the service journal on the machine named by
+either [Mimir alert](../mimir/README.md#rules-and-alerts).
+
+- `IdrForgejoProvisioningFailing` fires when `idr_forgejo_apply_failing`
+  stays at `1` for ten minutes. It returns to `0` once IDR applies the
+  declaration. A healthy instance can report the same
+  `idr_forgejo_apply_last_success_seconds` for months.
+- `IdrForgejoProvisioningStatusMissing` fires after five minutes without
+  `idr_forgejo_apply_failing` while Forgejo runs. Outside the mesh,
+  keep `settings.metrics.ENABLED` on so a successful scrape shows that
+  Forgejo is running.
+
+For [takeover](#takeover-and-maintenance), route `idr-mesh` and Forgejo
+metrics to the same Mimir tenant so both alerts recognize the standby.
 
 ### Actions secrets and variables
 
