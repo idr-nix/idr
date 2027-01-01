@@ -154,12 +154,55 @@ top: {
         serviceConfig.DevicePolicy = lib.mkIf (!c.slice) (lib.mkDefault "closed");
       };
   };
-  run = mode: {
-    serviceConfig = {
-      Type = "oneshot";
-      ExecStart = "${exe} ${mode} /etc/idr-pci.json";
-      TimeoutStartSec = 90;
+  event = "/run/idr-pci/event";
+  # As a directory, one process can also create its parent for events that
+  # precede the first service. Those would otherwise fail or be missed.
+  mark = ''RUN+="${pkgs.coreutils}/bin/mkdir -p ${event}"'';
+  sandbox = loadsModules:
+    top.idr-lib.hardening.service {
+      DynamicUser = false;
+      PrivateNetwork = true;
+      RestrictAddressFamilies = ["AF_UNIX"];
+      # A process hidden from the search for open devices would count as
+      # having released them. It needs every process with its host cgroup.
+      ProtectProc = "default";
+      ProtectControlGroups = true;
+      # Grants change the host's own device nodes, which hotplug replaces.
+      # This needs no access to the devices, so DevicePolicy stays closed.
+      PrivateDevices = false;
+      ProtectKernelModules = !loadsModules;
+      CapabilityBoundingSet =
+        [
+          "CAP_CHOWN"
+          # Lists the file descriptors of other users' processes.
+          "CAP_DAC_OVERRIDE"
+          "CAP_FOWNER"
+          "CAP_SYS_PTRACE"
+        ]
+        ++ lib.optional loadsModules "CAP_SYS_MODULE";
+      SystemCallFilter =
+        top.idr-lib.hardening.systemCallFilter
+        ++ ["@chown"]
+        ++ lib.optionals loadsModules ["init_module" "finit_module"];
+      # Unprivileged users can read the drop-ins.
+      UMask = "0022";
+      RuntimeDirectory = "idr-pci";
+      RuntimeDirectoryPreserve = true;
+      # A function's directory can be below any host bridge, appear after the
+      # start, or belong to an earlier configuration. Nothing on the PCI bus
+      # is below the two read-only directories of /sys/devices.
+      ReadWritePaths = ["/run/systemd/system" "-/sys/bus/pci/drivers" "-/sys/bus/pci/drivers_probe" "-/sys/devices"];
+      # systemd can leave a separate /run writable despite ProtectSystem=strict.
+      ReadOnlyPaths = ["/run" "-/sys/devices/system" "-/sys/devices/virtual"];
     };
+  run = mode: {
+    serviceConfig =
+      sandbox vfio
+      // {
+        Type = "oneshot";
+        ExecStart = "${exe} ${mode} /etc/idr-pci.json";
+        TimeoutStartSec = 90;
+      };
     path = tools;
     unitConfig.ConditionCredential = "!idr.workspace-id";
   };
@@ -264,12 +307,14 @@ in {
             before = [ctl];
             restartIfChanged = false;
             path = tools;
-            serviceConfig = {
-              Type = "oneshot";
-              RemainAfterExit = true;
-              ExecStart = "${pkgs.coreutils}/bin/true";
-              ExecStop = "${exe} retire";
-            };
+            serviceConfig =
+              sandbox false
+              // {
+                Type = "oneshot";
+                RemainAfterExit = true;
+                ExecStart = "${pkgs.coreutils}/bin/true";
+                ExecStop = "${exe} retire";
+              };
           };
           idr-pci-reconcile = lib.recursiveUpdate (run "reconcile") {
             description = "Reconcile PCI device changes";
@@ -284,17 +329,17 @@ in {
       };
       services.udev.extraRules =
         ''
-          SUBSYSTEM=="pci", ACTION=="add|bind|unbind|remove|change", RUN+="${pkgs.coreutils}/bin/touch /run/idr-pci-event"
-          SUBSYSTEM=="vfio|vfio-dev", ACTION=="add|remove", RUN+="${pkgs.coreutils}/bin/touch /run/idr-pci-event"
+          SUBSYSTEM=="pci", ACTION=="add|bind|unbind|remove|change", ${mark}
+          SUBSYSTEM=="vfio|vfio-dev", ACTION=="add|remove", ${mark}
         ''
         + lib.concatMapStrings (addr: ''
-          KERNELS=="${addr}", ACTION=="add|remove", RUN+="${pkgs.coreutils}/bin/touch /run/idr-pci-event"
+          KERNELS=="${addr}", ACTION=="add|remove", ${mark}
         '') (map (d: d.address) (lib.filter (d: d.deviceNodes != {}) (lib.attrValues devices)));
       systemd.paths.idr-pci-reconcile = {
         unitConfig.ConditionCredential = "!idr.workspace-id";
         wantedBy = ["multi-user.target"];
         pathConfig.TriggerLimitIntervalSec = 0;
-        pathConfig.PathExists = "/run/idr-pci-event";
+        pathConfig.PathExists = event;
       };
     })
     (lib.optionalAttrs (options ? idr.telemetry) (lib.mkIf (devices != {}) {

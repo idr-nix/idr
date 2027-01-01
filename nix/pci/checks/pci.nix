@@ -73,6 +73,27 @@ top: {lib, ...}: {
       while True:
           signal.pause()
     '';
+    # Fails unless it runs in the sandbox of the assignment services.
+    confined = pkgs.writers.writePython3 "confined" {} ''
+      import os
+      import socket
+
+      assert not os.path.samefile("/proc/self/ns/net", "/proc/1/ns/net")
+      socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).close()
+      for family in (socket.AF_INET, socket.AF_INET6, socket.AF_NETLINK):
+          try:
+              socket.socket(family, socket.SOCK_DGRAM)
+          except OSError:
+              continue
+          raise SystemExit(f"Can create a socket of {family!r}")
+      for path, read_only in (
+          ("/run", True),
+          ("/run/idr-pci", False),
+          ("/run/systemd/system", False),
+      ):
+          flags = os.statvfs(path).f_flag
+          assert bool(flags & os.ST_RDONLY) == read_only, path
+    '';
     refuses = part: lib.any (a: !a.assertion && lib.hasInfix part a.message) invalid.assertions;
     promql = import ../../telemetry/checks/promql.nix {inherit lib;};
   in
@@ -98,7 +119,9 @@ top: {lib, ...}: {
           };
           nodes.machine = {config, ...}: let
             active = name: config.specialisation == {} && config.networking.hostName == name;
-            moved = active "moved";
+            # The moved assignments without their VFIO devices.
+            vfio = !(active "host-only");
+            moved = active "moved" || !vfio;
             primary =
               if moved
               then "west"
@@ -125,8 +148,13 @@ top: {lib, ...}: {
                 then "slice"
                 else "service";
               process.argv = ["${pkgs.coreutils}/bin/sleep" "infinity"];
+              # Passes only in the host's network and with the host's /tmp,
+              # neither of which the assignment services have.
+              idr.drain.check =
+                lib.optionals (name == "west" && active "moved")
+                ["${pkgs.coreutils}/bin/test" "/proc/self/ns/net" "-ef" "/proc/1/ns/net" "-a" "-f" "/tmp/west-drained"];
               systemd.service.serviceConfig.ExecStartPre =
-                lib.optional (name == primary && !(active "retired"))
+                lib.optional (name == primary && vfio && !(active "retired"))
                 (pkgs.writers.writeNu "open-vfio" ''
                   let nodes = glob /dev/vfio/[0-9]*
                   if ($nodes | length) != 1 {error make {msg: "Expected one VFIO group"}}
@@ -134,11 +162,8 @@ top: {lib, ...}: {
                 '');
               idr.pci.devices = lib.optionalAttrs (!(active "retired")) (
                 if name == primary
-                then {
-                  first = {};
-                  card = {};
-                }
-                else {second = {};}
+                then {card = {};} // lib.optionalAttrs vfio {first = {};}
+                else lib.optionalAttrs vfio {second = {};}
               );
             };
             shared = {
@@ -221,7 +246,7 @@ top: {lib, ...}: {
                   idr.pci.devices.network = {};
                 };
               };
-            idr.pci.devices = lib.optionalAttrs (!(active "retired")) {
+            idr.pci.devices = lib.optionalAttrs (!(active "retired")) (lib.filterAttrs (_: device: vfio || !(device ? driver)) {
               first = {
                 address = "0000:00:16.0";
                 driver = "vfio-pci";
@@ -261,8 +286,8 @@ top: {lib, ...}: {
                 required = false;
                 onChange = "reload";
               };
-            };
-            specialisation = lib.genAttrs ["moved" "retired" "wrong"] (name: {
+            });
+            specialisation = lib.genAttrs ["moved" "host-only" "retired" "wrong"] (name: {
               configuration.networking.hostName = lib.mkForce name;
             });
           };
@@ -341,6 +366,26 @@ top: {lib, ...}: {
               machine.wait_for_unit("encoder.service")
               encoder_holds("control", "render")
               reports(1)
+              with subtest("the assignment services run with limited privileges"):
+                  services = [f"idr-pci-{name}.service" for name in ("apply", "reconcile", "retire")]
+                  scores = get(f"systemd-analyze security --no-pager --threshold=30 {' '.join(services)}")
+                  print([line for line in scores.splitlines() if "exposure level" in line])
+                  for service in services:
+                      assert get(f"systemctl show -P NoNewPrivileges {service}") == "yes", service
+                      assert get(f"systemctl show -P ProtectSystem {service}") == "strict", service
+                      assert get(f"systemctl show -P PrivateNetwork {service}") == "yes", service
+                      assert get(f"systemctl show -P RestrictAddressFamilies {service}") == "AF_UNIX", service
+                      capabilities = set(get(f"systemctl show -P CapabilityBoundingSet {service}").split())
+                      # Finds the open devices of other users' processes.
+                      assert "cap_sys_ptrace" in capabilities, service
+                      assert not capabilities & {"cap_net_admin", "cap_sys_rawio", "cap_sys_boot"}, service
+                  dropin = "/run/systemd/system/idr-pci-reconcile.service.d"
+                  get(f"mkdir {dropin} && printf '[Service]\\nExecStartPre=${confined}\\n' > {dropin}/confined.conf && systemctl daemon-reload")
+                  get("systemctl start idr-pci-reconcile.service")
+                  # The start could have joined a pass from before the drop-in.
+                  probe = get("systemctl show -P ExecStartPre idr-pci-reconcile.service")
+                  assert "code=exited ; status=0" in probe, probe
+                  get(f"rm -r {dropin} && systemctl daemon-reload")
               with subtest("a runtime can create its own VFIO nodes only for assigned devices"):
                   create_node("west", second, True)
                   create_node("west", "vfio", True)
@@ -348,7 +393,6 @@ top: {lib, ...}: {
               get("systemctl is-active idr-pci-reconcile.path")
               machine.fail("systemctl is-active idr-pci-retry.timer")
               with subtest("a reconciliation that systemd times out reports failure until the next pass"):
-                  dropin = "/run/systemd/system/idr-pci-reconcile.service.d"
                   get(f"mkdir {dropin} && printf '[Service]\\nTimeoutStartSec=1\\nExecStartPre=${pkgs.coreutils}/bin/sleep infinity\\n' > {dropin}/hang.conf && systemctl daemon-reload")
                   machine.fail("systemctl start idr-pci-reconcile.service")
                   result = get("systemctl show idr-pci-reconcile.service -p Result --value")
@@ -387,7 +431,7 @@ top: {lib, ...}: {
                   get("systemd-run --unit=reader --uid=nobody ${pkgs.coreutils}/bin/tail -f /run/fuse/mount/file")
                   machine.wait_until_succeeds(f"readlink /proc/{pid('reader')}/fd/* | grep /run/fuse/mount/file")
                   machine.fail(f"stat -L /proc/{pid('reader')}/fd/*")
-                  get("/run/booted-system/specialisation/moved/bin/switch-to-configuration test")
+                  get("touch /tmp/west-drained && /run/booted-system/specialisation/moved/bin/switch-to-configuration test")
                   machine.wait_until_fails(f"test $(systemctl show -p MainPID --value east.service) = {before}")
                   check("west", first, second)
                   check("east", second, first)
@@ -461,7 +505,15 @@ top: {lib, ...}: {
               with subtest("a required device stops and then restores its consumer"):
                   before = pid("west")
                   # With an optional device, whose absence is no issue.
-                  get("for slot in 16 17; do echo 1 > /sys/bus/pci/devices/0000:00:$slot.0/remove; done")
+                  get("rm /tmp/west-drained && for slot in 16 17; do echo 1 > /sys/bus/pci/devices/0000:00:$slot.0/remove; done")
+                  # Its drain check fails: the pass ends before it stops the
+                  # consumer or reports the missing device.
+                  reports(0)
+                  get("systemctl is-active west.service")
+                  assert pid("west") == before
+                  # A new event, as a pass that is still running may have failed the check.
+                  get("touch /tmp/west-drained && echo change > /sys/bus/pci/devices/0000:00:00.0/uevent")
+                  reports(0, issue("first", "west", "vfio-pci", "missing"))
                   machine.wait_until_succeeds("systemctl is-active idr-pci-retry.timer")
                   machine.wait_until_succeeds("test $(systemctl show -p MainPID --value west.service) = 0")
                   missing(2)
@@ -478,11 +530,23 @@ top: {lib, ...}: {
                   get("systemctl start west-manual.service")
                   check("west-manual", group(16), group(17))
                   get("systemctl stop west-manual.service")
+              with subtest("dropping every VFIO device returns them to the host and keeps host assignments"):
+                  get("/run/booted-system/specialisation/host-only/bin/switch-to-configuration test")
+                  network = "/sys/bus/pci/devices/0000:00:18.0/driver"
+                  assert get(f"basename $(readlink {network})") == "e1000"
+                  for slot in [16, 17]:
+                      machine.fail(f"test -e /sys/bus/pci/devices/0000:00:{slot}.0/driver")
+                  reports(1)
+                  machine.wait_for_unit("west.service")
+                  encoder_holds("control", "extra", "render")
+                  # Instead of the reboot that reserves the function again.
+                  get(f"echo 0000:00:18.0 > {network}/unbind")
               with subtest("a consumer that a blocked deployment adds starts on recovery"):
                   message = machine.fail("/run/booted-system/bin/switch-to-configuration test 2>&1")
                   assert f"Device still open by PID {pid('encoder')}" in message, message
                   machine.fail("systemctl is-active north.service")
                   reports(0)
+                  machine.fail("systemctl start idr-pci-reconcile.service")
                   get("systemctl stop encoder.service && systemctl start idr-pci-reconcile.service")
                   reports(1)
                   check("north", group(18), group(16))

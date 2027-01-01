@@ -12,7 +12,7 @@ import IDR.Common.File (removeIfExists)
 import IDR.Common.File qualified as File
 import IDR.Common.Log (describe, trySync)
 import IDR.Common.State (encodeState)
-import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist, removeDirectory)
 import System.Environment (getArgs, lookupEnv)
 import System.Exit (exitFailure)
 import System.FileLock (SharedExclusive (Exclusive), withFileLock)
@@ -151,12 +151,15 @@ recoverable Missing = True
 recoverable (Incomplete _) = True
 recoverable _ = False
 
+-- The checks are promised the host's root environment, which this service's
+-- sandbox hides. One transient unit runs them all.
 drain :: [String] -> IO ()
 drain affected = do
   let inventory = "/etc/idr-service-drain.json"
+      host = ["--quiet", "--wait", "--pipe", "--collect", "--expand-environment=no", "--setenv=PATH", "--"]
   managed <- doesFileExist inventory
   when (managed && not (null affected)) $
-    callProcess "idr-shared-mounts" ("verify" : inventory : map (++ ".service") affected)
+    callProcess "systemd-run" (host ++ ["idr-shared-mounts", "verify", inventory] ++ map (++ ".service") affected)
 
 actions :: Receipt -> Receipt -> String -> [Change]
 actions old next unit = [d.onChange | (d, _) <- affected]
@@ -278,7 +281,7 @@ main = do
       (_, out, _) <- readProcessWithExitCode "systemctl" ["is-system-running"] ""
       unless ("stopping" `elem` words out) (void (reconcile Nothing))
     [mode, path] | mode `elem` ["apply", "reconcile"] -> do
-      when (mode == "reconcile") $ removeIfExists "/run/idr-pci-event"
+      when (mode == "reconcile") $ void $ File.optionalFile (removeDirectory (stateDir </> "event"))
       trySync (reconcile (Just path)) >>= \case
         Right [] -> pure ()
         Right missing -> fail ("Required PCI devices unavailable: " ++ show missing)

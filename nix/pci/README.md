@@ -103,8 +103,10 @@ Also stop a service before removing one of its device nodes, narrowing a
 node's mode or taking a unit out of `idr.pci.units`: a deployment refuses
 these while the service has the node open.
 Use [drain checks](../systemd/README.md#services-with-surviving-workers)
-for work outside the service cgroup. A machine declaration retains its
-driver while unclaimed. Remove the declaration to release the function.
+for work outside the service cgroup. These checks run as root on the host,
+including before a hardware change stops or restarts a consumer. A failed
+check blocks that action. A machine declaration retains its driver while
+unclaimed. Remove the declaration to release the function.
 
 A required device blocks startup and deployment when absent. A running
 consumer continues after loss unless `onLoss = "stop"` asks IDR to stop
