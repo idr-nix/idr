@@ -1,7 +1,7 @@
 # What only evaluation tells of a workload's tokens: which hosts leave the
 # mesh through its egress, how the token's unit joins the workload and its
-# main unit, the refusals that the machine's tokens share, and that the
-# machine's own tokens keep starting as they did.
+# main unit, the refusals that the machine's tokens share, that the
+# machine's own tokens keep starting as they did, and the alerts of both.
 top: {lib, ...}: {
   perSystem = {
     pkgs,
@@ -110,6 +110,37 @@ top: {lib, ...}: {
     token = units.farm-oidc-token-outside;
     file = farm.idr.oidc-tokens.outside.files.token;
     writer = top.idr-lib.secretGroup "farm-oidc-writer-outside";
+
+    monitored = host: withHost {imports = [(lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;}) host];};
+    loginAlert.idr-oidc-logins.rules.IdrOidcLoginPending.enable = true;
+    alerting = monitored {
+      system.services.tokenless = {
+        imports = [top.self.modules.service.oidc-tokens];
+        process.argv = ["${pkgs.coreutils}/bin/sleep" "infinity"];
+      };
+    } {};
+    # Other tokens than on the machine above, and the login alerts.
+    reminding = monitored {
+      idr.oidc-tokens.user = {
+        issuer = "https://auth.example.test";
+        clientId = "user";
+        grant = "device_code";
+        files.token.template = "$ID_TOKEN";
+      };
+      idr.telemetry.sources.idr-oidc-tokens.alerts = loginAlert;
+    } {idr.telemetry.alerts = loginAlert;};
+    # The groups as the rulers get them, with their enabled rules.
+    alertGroups = config: source:
+      lib.filterAttrs (name: _: lib.hasPrefix "idr-oidc-" name)
+      config.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.${source}.alerts;
+    alertNames = config: source: lib.mapAttrs (_: group: map (rule: rule.alert) group.group.rules) (alertGroups config source);
+    scoped = source: prefix:
+      lib.all (group: lib.all (rule: lib.hasInfix ''source="${source}"'' rule.expr && lib.hasInfix prefix rule.expr) group.group.rules)
+      (lib.attrValues (alertGroups reminding source));
+    alertVerification =
+      lib.findFirst (check: check.name == "idr-telemetry-alerts-logql")
+      (throw "A machine that collects must check the LogQL alerts of its tokens.")
+      reminding.system.checks;
   in {
     checks.oidc-tokens-evaluation = assert lib.assertMsg (failing valid == []) "valid: ${builtins.toJSON (failing valid)}";
     assert lib.assertMsg (farm.idr.envoy.gateways.outbound.egress.hosts == ["auth.example.test:443"]) "egress: ${builtins.toJSON farm.idr.envoy.gateways.outbound.egress.hosts}";
@@ -153,6 +184,26 @@ top: {lib, ...}: {
     assert refused {idr.oidc-tokens.outside.files.token.exec = pkgs.writers.writeNu "token" "$env.ACCESS_TOKEN";} "either template or exec";
     # The gateway that egress names is one of the workload's.
     assert !(builtins.tryEval (builtins.deepSeq (machine {idr.oidc-tokens.outside.egress = lib.mkForce "missing";}).system.services.farm.idr.envoy.gateways null)).success;
-      pkgs.runCommand "oidc-tokens-evaluation" {} "touch $out";
+    # Without a collector or a token there are no alerts.
+    assert valid.idr.telemetry.sources.idr-oidc-tokens.alerts == {};
+    assert !lib.any (lib.hasPrefix "idr-oidc-") (lib.attrNames farm.idr.telemetry.alerts);
+    assert alertGroups alerting "tokenless" == {};
+    # Machines with different tokens share the same groups.
+    assert lib.all (source:
+      alertNames alerting source
+      == {idr-oidc-tokens = ["IdrOidcTokenFailing"];}
+      && alertNames reminding source
+      == {
+        idr-oidc-logins = ["IdrOidcLoginPending"];
+        idr-oidc-tokens = ["IdrOidcTokenFailing"];
+      }
+      && (alertGroups alerting source).idr-oidc-tokens == (alertGroups reminding source).idr-oidc-tokens) ["idr-oidc-tokens" "farm"];
+    # Each rule reads the units of its own source's tokens.
+    assert scoped "idr-oidc-tokens" "idr-oidc-token-";
+    assert scoped "farm" "farm-oidc-token-";
+      pkgs.runCommand "oidc-tokens-evaluation" {
+        # lokitool checks both rules of both sources.
+        alerts = alertVerification;
+      } "touch $out";
   };
 }

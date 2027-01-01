@@ -80,6 +80,7 @@ in {
           units =
             lib.mapAttrsToList (name: _: "${(part name).unit}.service") cfg
             ++ lib.concatMap followers (lib.filter (entry: entry.owner == null) withFiles);
+          alerts = lib.mkIf config.idr.telemetry.collecting (shared.alerts null);
         };
         helperUnits =
           lib.mapAttrs (_: entries: lib.concatMap followers entries)

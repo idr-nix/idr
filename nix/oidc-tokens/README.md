@@ -222,6 +222,35 @@ idr.authelia.settings.identity_providers.oidc = {
 };
 ```
 
+### Monitor renewals
+
+Route the journal to [Loki](../loki/README.md#rules-and-alerts). The
+machine's tokens use the source `idr-oidc-tokens`. A workload's tokens
+use the workload's source. Alerts identify the machine, source and
+renewal unit.
+
+`IdrOidcTokenFailing` warns after three minutes of repeated failures to
+obtain a token or write its files. It clears when the unit reports
+success or two minutes pass without a failure.
+
+For a reminder when a device login awaits confirmation for two minutes,
+enable `IdrOidcLoginPending` on either source or both. A rule covers all
+machines sending that source to the same Loki tenant.
+
+```nix
+# In the farm role, with tokens on the machine and in the farm-node service
+config = lib.mkIf cfg.enable (let
+  reminder.idr-oidc-logins.rules.IdrOidcLoginPending.enable = true;
+in {
+  idr.telemetry.sources.idr-oidc-tokens.alerts = reminder;
+  system.services."farm-node-${meta.id}".idr.telemetry.alerts = reminder;
+});
+```
+
+Read the current code and address with `systemctl status` on the named
+unit. The reminder covers the first login and later sign-ins. Loki
+looks back 35 minutes for the latest prompt or its outcome.
+
 ### Log in as a developer
 
 A developer logs in at the issuer with `idr-oidc-login`, a package of IDR's

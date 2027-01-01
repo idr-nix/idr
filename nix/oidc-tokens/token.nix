@@ -221,6 +221,76 @@ in rec {
       })
     (pairs cfg));
 
+  # Machines share a source's groups, which the rulers merge by name: a group
+  # names no token, and the login rule, which a machine may enable alone, has
+  # its own.
+  alerts = owner: let
+    source =
+      if owner == null
+      then "idr-oidc-tokens"
+      else owner;
+    units = "${lib.escapeRegex (parts owner "").unit}.+[.]service";
+    worker = "{{ $labels.unit }} on {{ $labels.machine }}";
+    # Whether the latest of a unit's `messages` begins with `active`. The
+    # `ignored` reasons match only right after the issuer, so that no other
+    # error is taken for them.
+    latest = {
+      active,
+      messages,
+      ignored,
+      range,
+    }: ''
+      last_over_time(
+        {source=${builtins.toJSON source},job="journal"}
+          |~ `^(${messages}) `
+          !~ `^no token from [^ ]+: (${ignored})`
+          | unit=~${builtins.toJSON units}
+          | label_format active=`{{ if hasPrefix "${active} " __line__ }}1{{ else }}0{{ end }}`
+          | unwrap active [${range}]
+      ) by (machine, source, unit) == 1
+    '';
+    # A device code's routine expiry: the login still waits for its user, and
+    # the service asks with a new code.
+    unconfirmed = ''[0-9]+ [{].*"error":"expired_token"'';
+  in
+    lib.mapAttrsRecursive (_: lib.mkDefault) {
+      idr-oidc-tokens = {
+        language = "logql";
+        rules.IdrOidcTokenFailing = {
+          # The range spans the gap between retries, 10 seconds or about a
+          # minute when requests time out, and is shorter than `for`, so that
+          # a single failure stays quiet. Only a token ends a failure: a
+          # restart or a new code does not.
+          expr = latest {
+            active = "no";
+            messages = "no token from|no answer from|a token for";
+            ignored = unconfirmed;
+            range = "2m";
+          };
+          for = "3m";
+          annotations.summary = "${worker} keeps failing to get a token or to write its files. The files keep the last token, which may expire. Check the unit's journal.";
+        };
+      };
+      idr-oidc-logins = {
+        language = "logql";
+        rules.IdrOidcLoginPending = {
+          enable = false;
+          # Another outcome, or the unit's stop as systemd logs it, ends the
+          # wait. A failed request about the code does not, as the user can
+          # still confirm it, nor does an expired code, which a new one
+          # follows. The range spans codes that last for up to half an hour.
+          expr = latest {
+            active = "Confirm the code";
+            messages = "Confirm the code|a token for|no token from|Stopped";
+            ignored = "${unconfirmed}|the code expired without an answer";
+            range = "35m";
+          };
+          for = "2m";
+          annotations.summary = "${worker} waits for a user to confirm its login. The unit's status shows the code and where to confirm it.";
+        };
+      };
+    };
+
   # The unit that keeps the token `name` of `owner` in its files, a
   # dynamic user of its own: `of` says whose the token is. With `resume`, a
   # start with a token in the files gets the next only when it is due.

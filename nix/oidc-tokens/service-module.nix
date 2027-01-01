@@ -5,6 +5,7 @@
 top: {
   config,
   lib,
+  options,
   systemdPackage,
   ...
 }: let
@@ -61,49 +62,54 @@ in {
     };
   };
 
-  config = {
-    assertions = shared.assertions cfg;
+  config = lib.mkMerge [
+    (lib.optionalAttrs (options ? idr.telemetry) {
+      idr.telemetry.alerts = lib.mkIf (cfg != {} && config.idr.telemetry.collecting) (shared.alerts owner);
+    })
+    {
+      assertions = shared.assertions cfg;
 
-    idr.secrets = shared.secrets owner cfg;
-    idr.secrets-used = lib.mapAttrsToList (_: token: token.clientSecret) confidential;
-    idr.secrets-restarts-units = lib.mapAttrs' (name: token: lib.nameValuePair (unitOf name) [token.clientSecret.restartTarget]) confidential;
+      idr.secrets = shared.secrets owner cfg;
+      idr.secrets-used = lib.mapAttrsToList (_: token: token.clientSecret) confidential;
+      idr.secrets-restarts-units = lib.mapAttrs' (name: token: lib.nameValuePair (unitOf name) [token.clientSecret.restartTarget]) confidential;
 
-    idr.envoy.gateways = lib.mkMerge (lib.mapAttrsToList (_: token: let
-        gateway = config.idr.envoy.gateways.${token.egress};
-        peers = removeAttrs config.idr.mesh.peers [gateway.id];
-        host = top.idr-lib.httpHostPort token.issuer;
-      in {
-        ${token.egress}.egress.hosts = lib.optional (top.idr-lib.mesh.inMesh peers host == false) host;
-      })
-      egressed);
+      idr.envoy.gateways = lib.mkMerge (lib.mapAttrsToList (_: token: let
+          gateway = config.idr.envoy.gateways.${token.egress};
+          peers = removeAttrs config.idr.mesh.peers [gateway.id];
+          host = top.idr-lib.httpHostPort token.issuer;
+        in {
+          ${token.egress}.egress.hosts = lib.optional (top.idr-lib.mesh.inMesh peers host == false) host;
+        })
+        egressed);
 
-    # In the workload's network, with its names. The main unit wants each,
-    # and they stop when it stops; a restart of the main unit leaves them
-    # running.
-    idr.mesh.units = lib.optionals mesh units;
-    idr.network.units = lib.optionals (!mesh) units;
-    systemd.service.wants = lib.optionals (!mesh) services;
-    systemd.services = lib.mapAttrs' (name: token:
-      lib.nameValuePair (unitOf name) (lib.recursiveUpdate (shared.unit {
-          inherit pkgs name token owner;
-          systemd = systemdPackage;
-          of = owner;
-          # The unit stops and starts with the workload, whose followers
-          # read the token that the files keep: a new one would restart them
-          # once more.
-          resume = true;
-        }) {
-          unitConfig.StopWhenUnneeded = lib.mkIf (!mesh) true;
-          # Ready once the files hold a token, or a user is asked for a
-          # login: files in /run are gone after a reboot. A down issuer holds
-          # a start for a minute, and restarts then take over.
-          serviceConfig = {
-            Type = "notify";
-            TimeoutStartSec = 60;
-          };
-        }))
-    cfg;
-    # A program that reads its token once when it starts finds it there.
-    systemd.service.after = services;
-  };
+      # In the workload's network, with its names. The main unit wants each,
+      # and they stop when it stops; a restart of the main unit leaves them
+      # running.
+      idr.mesh.units = lib.optionals mesh units;
+      idr.network.units = lib.optionals (!mesh) units;
+      systemd.service.wants = lib.optionals (!mesh) services;
+      systemd.services = lib.mapAttrs' (name: token:
+        lib.nameValuePair (unitOf name) (lib.recursiveUpdate (shared.unit {
+            inherit pkgs name token owner;
+            systemd = systemdPackage;
+            of = owner;
+            # The unit stops and starts with the workload, whose followers
+            # read the token that the files keep: a new one would restart them
+            # once more.
+            resume = true;
+          }) {
+            unitConfig.StopWhenUnneeded = lib.mkIf (!mesh) true;
+            # Ready once the files hold a token, or a user is asked for a
+            # login: files in /run are gone after a reboot. A down issuer holds
+            # a start for a minute, and restarts then take over.
+            serviceConfig = {
+              Type = "notify";
+              TimeoutStartSec = 60;
+            };
+          }))
+      cfg;
+      # A program that reads its token once when it starts finds it there.
+      systemd.service.after = services;
+    }
+  ];
 }
