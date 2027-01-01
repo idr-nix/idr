@@ -1,0 +1,11 @@
+--- a/internal/metrix/meter.go
++++ b/internal/metrix/meter.go
+@@ -133,2 +133,6 @@
+-func sshCertValues(cert *ssh.Certificate) []string {
+-	switch cert.CertType {
++func sshCertValues(cert *ssh.Certificate) []string {
++	// A refused request has no certificate.
++	if cert == nil {
++		return []string{"unknown"}
++	}
++	switch cert.CertType {

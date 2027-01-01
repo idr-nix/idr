@@ -5,8 +5,9 @@
 # certificates from step-ca, serves a renewed one without a restart and
 # restarts while step-ca is down. A person gets a client certificate with an
 # ID token from a simulated identity provider, whose groups the provisioner's
-# template turns into URI names; a token for another client is refused. A
-# provisioner that a deployment adds applies by a reload, and a workload that
+# template turns into URI names; a token for another client is refused. Another
+# gets an SSH certificate, and step-ca counts the refusal of one that its
+# policy denies. A provisioner that a deployment adds applies by a reload, and a workload that
 # was deployed before it then gets its certificate. A replaced intermediate
 # applies by a reload too. A person outside the mesh reaches step-ca through an
 # ingress, which passes its TLS through.
@@ -27,6 +28,8 @@ top: {lib, ...}: {
       earlyId = "eaeaeaeaeaea";
       k = top.idr-lib.kubernetes;
       parts = import ../client/parts.nix {inherit top lib;};
+      promql = import ../../telemetry/checks/promql.nix {inherit lib;};
+      collected = nodes.alpha.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.ca;
       client = service: nodes.beta.system.services.${service}.idr.certificates.cluster.issue.client;
       earlyCertificate = commonName: let
         request =
@@ -47,8 +50,8 @@ top: {lib, ...}: {
         secrets = {};
       };
       issuer = "https://idp.example.test";
-      # The authority, the provider's TLS and its signing key, and the key of
-      # ServiceAccount tokens, which protect only test data.
+      # The authority, the provider's TLS and its signing key, and the keys of
+      # ServiceAccount tokens and SSH certificates, which protect only test data.
       pki = pkgs.runCommand "step-ca-test-pki" {nativeBuildInputs = [pkgs.step-cli];} ''
         mkdir $out && cd $out
         export STEPPATH=$TMPDIR/step
@@ -59,6 +62,7 @@ top: {lib, ...}: {
         step certificate create idp.example.test idp.crt idp.key --profile leaf --ca root.crt --ca-key root.key --no-password --insecure --not-after 87600h
         step crypto jwk create signing.pub.json signing.json --kty RSA --size 2048 --use sig --alg RS256 --no-password --insecure
         step crypto keypair accounts.pub accounts.key --kty EC --crv P-256 --no-password --insecure
+        step crypto keypair ssh.pub ssh.key --kty EC --crv P-256 --no-password --insecure
         chmod 0644 *.key signing.json
       '';
       groups = ''
@@ -173,6 +177,7 @@ top: {lib, ...}: {
                 top.self.modules.service.step-ca
                 nodes.beta.system.services.drain.idr.certificates.cluster.module
                 nodes.beta.system.services.api.idr.certificates.cluster.module
+                ./alert-tests.nix
               ];
               idr.mesh = {
                 id = caId;
@@ -206,6 +211,8 @@ top: {lib, ...}: {
                   dnsNames = ["ca.example.test"];
                   # step-ca listens there once it has something to serve.
                   insecureAddress = "127.0.0.1:9080";
+                  ssh.userKey = "${pki}/ssh.key";
+                  authority.policy.ssh.user.deny.principal = ["mallory"];
                   authority.provisioners = [
                     {
                       type = "ACME";
@@ -217,6 +224,7 @@ top: {lib, ...}: {
                       clientID = "step";
                       configurationEndpoint = "${issuer}/.well-known/openid-configuration";
                       options.x509.template = groups;
+                      claims.enableSSHCA = true;
                     }
                   ];
                 };
@@ -483,7 +491,7 @@ top: {lib, ...}: {
         };
       };
 
-      testScript = ''
+      testScript = assert promql.tested "ca" nodes.alpha.system.services.ca {inherit (collected.alerts) idr-step-ca-operations;}; ''
         ${meshFixture.script}
 
         # A command of step ca in the client, at step-ca through the mesh.
@@ -510,8 +518,9 @@ top: {lib, ...}: {
 
         with subtest("the collector reaches step-ca's metrics"):
             alpha.wait_for_unit("telemetry-collector.service")
-            address = "${nodes.alpha.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.ca.metrics.step-ca.address}"
-            alpha.wait_until_succeeds(inside(f"${lib.getExe pkgs.curl} -fsS http://{address}/metrics | grep '^step_ca_uptime_seconds '", "telemetry-collector"), timeout=60)
+            scrape = inside("${lib.getExe pkgs.curl} -fsS http://${collected.metrics.step-ca.address}/metrics", "telemetry-collector")
+            metrics = alpha.wait_until_succeeds(scrape + " | grep -E '^step_ca_(uptime_seconds|kms_errors) '", timeout=60)
+            assert "step_ca_uptime_seconds " in metrics and "step_ca_kms_errors " in metrics, metrics
 
         with subtest("the machine measures when step-ca's own certificate expires"):
             alpha.succeed("grep 'idr_secret_certificate_expiry_seconds{secret=\"ca-issuing\"}' /run/idr-secrets-certificates/metrics.prom")
@@ -521,6 +530,7 @@ top: {lib, ...}: {
             certificate = inspect("/tmp/app.crt")
             assert certificate["extensions"]["subject_alt_name"]["dns_names"] == ["app.example.test"], certificate
             assert certificate["issuer_dn"] == "CN=Test Intermediate", certificate
+            alpha.succeed(scrape + " | grep -F 'step_ca_x509_signed_total{provisioner=\"acme\",success=\"true\"} '")
 
         with subtest("a workload gets the certificates that it declares"):
             beta.wait_for_unit("drain.service", timeout=180)
@@ -544,6 +554,7 @@ top: {lib, ...}: {
             # Nor can whoever has its key renew one.
             beta.fail(inside(f"step ca renew --force --out /tmp/renewed.crt {kept}client/current/cert.pem {kept}client/current/key.pem --ca-url https://${caId}.mesh:9000 --root ${pki}/root.crt", "drain"))
             alpha.succeed("journalctl -u ca -o cat | grep -F 'renew is disabled for provisioner'")
+            alpha.succeed(scrape + " | grep -E '^step_ca_x509_renewed_total[{].*success=\"false\".*[}] [1-9]'")
 
         in_api = "nsenter --net=/run/idr-mesh-netns/api/namespace "
         kubectl = in_api + "kubectl --kubeconfig=/etc/kubernetes/admin "
@@ -633,6 +644,17 @@ top: {lib, ...}: {
 
         with subtest("a token for another client is refused"):
             beta.fail(ca(f"certificate alice@example.test /tmp/other.crt /tmp/other.key --token {token({'aud': 'other'})} --force"))
+
+        with subtest("step-ca counts signed and refused SSH certificates"):
+            def ssh(name):
+                email = f"{name}@example.test"
+                return inside(f"step ssh certificate {email} /tmp/ssh-{name} --token {token({'email': email})} --no-password --insecure --force --ca-url https://ca.example.test:9000 --root ${pki}/root.crt", "client")
+
+            # Only the policy tells the two requests apart.
+            beta.succeed(ssh("bob"))
+            beta.fail(ssh("mallory"))
+            for labels in ('success="true",type="user"', 'success="false",type="unknown"'):
+                alpha.succeed(scrape + f" | grep -E '^step_ca_ssh_signed_total[{{]provisioner=\"people\",{labels}[}}] [1-9]'")
 
         with subtest("a provisioner that a deployment adds applies by a reload"):
             # Deploy the reader before step-ca knows the certificate.

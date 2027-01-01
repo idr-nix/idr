@@ -135,6 +135,7 @@ in {
     top.self.modules.service.preset
     (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
+    ./alerts.nix
     top.self.modules.service.envoy-gateways
     (lib.modules.importApply ./certificates.nix top)
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
@@ -143,8 +144,14 @@ in {
   options.idr.step-ca = {
     package = mkOption {
       type = types.package;
-      default = pkgs.step-ca;
-      defaultText = lib.literalExpression "pkgs.step-ca";
+      default =
+        if (cfg.settings.ssh or null) != null && !lib.elem (cfg.settings.metricsAddress or null) [null ""]
+        then
+          pkgs.step-ca.overrideAttrs (old: {
+            patches = (old.patches or []) ++ [./ssh-metrics.patch];
+          })
+        else pkgs.step-ca;
+      defaultText = lib.literalMD "`pkgs.step-ca`, with a fix for the metrics of refused SSH certificate requests when `settings` has both `ssh` and `metricsAddress`";
       description = "step-ca.";
     };
     port = mkOption {
@@ -197,7 +204,8 @@ in {
         another; Badger serves one instance alone. Provisioners merge by
         name. A change applies by a reload. One of `db` or `metricsAddress`,
         or one that opens, closes or moves the plain listener at
-        `insecureAddress`, applies by a restart.
+        `insecureAddress`, applies by a restart. Adding or removing `ssh`
+        with metrics enabled changes the default package and restarts step-ca.
       '';
     };
   };

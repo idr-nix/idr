@@ -98,7 +98,9 @@ successful query before starting. A deployment that changes
 of the key's password, of `port`, of `db` including its secrets, of
 `metricsAddress`, and of the plain listener at `insecureAddress`, which
 runs only while `crl.enabled` or a SCEP provisioner gives it something to
-serve. A single instance then leaves the mesh's names for about 14 seconds.
+serve. With metrics enabled, adding or removing `settings.ssh` also
+changes the default package and restarts step-ca. A single instance
+then leaves the mesh's names for about 14 seconds.
 With `authority.enableAdmin`, restart the service after you add the first
 or delete the last SCEP provisioner through the admin API: the plain
 listener opens and closes only at a start.
@@ -311,6 +313,45 @@ challenge step-ca looks up the public record itself, which needs
 provisioner of the [first example](#an-authority) issues 90-day certificates
 for the updater's 30-day renewal interval. Use a separate provisioner for
 clients that renew short-lived certificates.
+
+### Monitoring
+
+With a [telemetry collector](../telemetry/README.md), step-ca serves
+metrics on loopback by default. The [default alerts](../telemetry/README.md#alerts)
+in [Mimir](../mimir/README.md#rules-and-alerts) name the authority and
+machine. `IdrStepCaDown` reports five minutes of failed scrapes.
+
+The `idr-step-ca-operations` group checks each provisioner separately.
+For each operation below, Mimir checks for at least three failures
+in the last ten minutes and a failure rate over 10%. Both conditions
+must hold for 15 minutes. Counting starts with the first reading of
+each counter.
+
+| Operation | X.509 | SSH |
+|---|---|---|
+| Signing | `IdrStepCaX509SigningFailing` | `IdrStepCaSshSigningFailing` |
+| Renewal | `IdrStepCaX509RenewalFailing` | `IdrStepCaSshRenewalFailing` |
+| Rekeying | `IdrStepCaX509RekeyFailing` | `IdrStepCaSshRekeyFailing` |
+
+If you override `idr.step-ca.package`, check that refused SSH requests
+appear in the operation counters with `success="false"`.
+
+IDR services request a new certificate through ACME each time, so
+their replacements count as signing. A service that still holds a
+valid certificate retries hourly. This alone is too infrequent for
+these alerts. On the service's machine, `IdrSecretCertificateExpiring`
+reports a certificate with less than a third of its lifetime left,
+capped at 30 days.
+
+Only attempts that reach the operation count. A policy can refuse
+renewal before step-ca reports the provisioner. These failures appear
+together under `(unknown)`. For the example above, check
+`journalctl -u ca-<role-id>`. Leave `provisioner`, `exported_provisioner` and
+`exported_success` free in telemetry labels.
+
+`IdrStepCaKmsFailing` checks the signing keys of each instance across
+all provisioners. It uses the same count and wait without a minimum
+failure rate. Check access to the key or key management service.
 
 ### Through an ingress
 
