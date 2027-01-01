@@ -619,9 +619,32 @@ Authelia refuses to start with a key that does not match its database.
 
 ### Monitoring
 
-`systemctl status auth-<role-id>.service` and its journal show the instance's
-state. Inside the workload, `http://[::1]:9091/api/health` answers while it
-serves. To export Prometheus metrics, set `telemetry.metrics.enabled = true`. A
+`systemctl status auth-<role-id>.service` and its journal show the instance's state.
+Inside the workload, `http://[::1]:9091/api/health` answers while it serves.
+To export Prometheus metrics, set
+`idr.authelia.settings.telemetry.metrics.enabled = true` on the service. A
 [telemetry collector](../telemetry/README.md) on the machine reads them at
 `telemetry.metrics.address`, by default TCP port 9959, unless that is a Unix
 socket or has a host name other than `localhost`.
+
+Route the metrics to [Mimir](../mimir/README.md#rules-and-alerts). The
+[default alerts](../telemetry/README.md#alerts) in `idr-authelia` name the
+machine and service. Each condition must hold for 15 minutes. Leave `le`
+and the `exported_*` names available when choosing telemetry labels.
+
+| Alert | Requests | What counts as a failure or delay |
+|---|---|---|
+| `IdrAutheliaRequestsFailing` | All HTTP requests | HTTP 5xx |
+| `IdrAutheliaAuthorizationFailing` | Authorization checks from proxies | HTTP 400 or 5xx |
+| `IdrAutheliaOidcFailing` | Each OpenID Connect endpoint | HTTP 5xx |
+| `IdrAutheliaAuthenticationSlow` | Successful authentication attempts | Over five seconds |
+| `IdrAutheliaOidcSlow` | HTTP 2xx and 3xx at each OpenID Connect endpoint | Over five seconds |
+
+The failure alerts need at least five failures in ten minutes and a failure
+rate above 5%. They exclude 4xx responses, including access denials, except
+for HTTP 400 on proxy checks. For a 400, check that the proxy forwards the
+original HTTPS scheme and a host covered by a session cookie domain. The
+proxy rule counts all applications behind one Authelia instance together.
+
+The delay alerts need at least ten requests in 15 minutes and more than
+20% of them above five seconds.

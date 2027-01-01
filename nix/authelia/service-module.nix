@@ -460,6 +460,7 @@ in {
     top.self.modules.service.preset
     top.self.modules.service.envoy-gateways
     top.self.modules.service.telemetry
+    (lib.modules.importApply ./alerts.nix {inherit unit;})
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
   ];
 

@@ -1,6 +1,7 @@
-# Checks that need only evaluation, and one that builds: Authelia's own
-# binary validates the README's configurations as the unit runs them, with
-# synthetic secrets in place of the machine's credentials.
+# Checks that need only evaluation, and two that build: promtool tests the
+# alerts, and Authelia's own binary validates the README's configurations as
+# the unit runs them, with synthetic secrets in place of the machine's
+# credentials.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
     inherit (pkgs.stdenv.hostPlatform) system;
@@ -110,13 +111,12 @@ top: {lib, ...}: {
       ];
     };
   in {
-    checks.authelia-evaluation = assert import ./configuration.nix {inherit top lib system;};
-      pkgs.runCommand "authelia-evaluation" {} ''
-        ${lib.concatStrings (lib.mapAttrsToList (name: example: validate name (unitOf name example)) examples)}
-        # And refuses a mistake.
-        ! (${validate "refusing" (unitOf "refusing" refusing)}) > /dev/null
-        grep --quiet "sometimes" refusing.log
-        touch "$out"
-      '';
+    checks.authelia-evaluation = pkgs.runCommand "authelia-evaluation" {alerts = import ./configuration.nix {inherit top lib system;};} ''
+      ${lib.concatStrings (lib.mapAttrsToList (name: example: validate name (unitOf name example)) examples)}
+      # And refuses a mistake.
+      ! (${validate "refusing" (unitOf "refusing" refusing)}) > /dev/null
+      grep --quiet "sometimes" refusing.log
+      touch "$out"
+    '';
   };
 }

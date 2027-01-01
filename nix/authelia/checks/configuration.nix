@@ -1,5 +1,6 @@
 # How idr.authelia becomes Authelia's unit and files, and which mistakes
-# evaluation refuses. Evaluated only.
+# evaluation refuses. Evaluated only, but for the result: the derivation in
+# which promtool tests the alerts.
 {
   top,
   lib,
@@ -271,8 +272,34 @@
     && throws (evaluated {auth = portal "aaaaaaaaaaaa" extra;} "auth").configData."authelia.yml".source.text;
   # What a collector reads, for these metrics settings.
   metricsWith = metrics: lib.mapAttrs (_: declared: {inherit (declared.tcp) address port path;}) (evaluated {auth = portal "aaaaaaaaaaaa" {idr.authelia.settings.telemetry.metrics = metrics;};} "auth").idr.telemetry.metrics;
+
+  # Instances on a machine with a collector: one with the tests of its alerts,
+  # one with overrides, one without metrics, and one whose metrics come from a
+  # file.
+  measured = {idr.authelia.settings.telemetry.metrics.enabled = true;};
+  monitored = machineWith (lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;}) {
+    auth = portal "aaaaaaaaaaaa" {imports = [measured ./alert-tests.nix];};
+    adjusted = portal "bbbbbbbbbbbb" {
+      imports = [measured];
+      idr.telemetry.alerts.idr-authelia.rules = {
+        IdrAutheliaRequestsFailing.for = "30m";
+        IdrAutheliaOidcSlow.enable = false;
+      };
+    };
+    unmeasured = portal "cccccccccccc" {};
+    filed = portal "dddddddddddd" {
+      idr.telemetry.metrics.authelia = {
+        format = "prometheus";
+        file = "/run/filed/metrics.prom";
+      };
+    };
+  };
+  # The groups as the rulers get them, with their enabled rules.
+  alertGroups = lib.mapAttrs (_: source: source.alerts) monitored.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources;
+  alertRules = source: lib.listToAttrs (map (rule: lib.nameValuePair rule.alert rule) alertGroups.${source}.idr-authelia.group.rules);
+  promql = import ../../telemetry/checks/promql.nix {inherit lib;};
 in
-  lib.assertMsg (top.self.modules.service ? authelia) "modules.service.authelia must be exported."
+  assert lib.assertMsg (top.self.modules.service ? authelia) "modules.service.authelia must be exported."
   && lib.assertMsg (failed (evaluated {auth = portal "aaaaaaaaaaaa" {};} "auth") == []) "A file-backed instance must evaluate."
   # Isolation: users, state, credentials and configuration of each instance.
   && lib.assertMsg (first.serviceConfig.User == "authelia-auth" && second.serviceConfig.User == "authelia-outer-inner") "Each instance must run as a user of its own, named after its unit."
@@ -350,6 +377,19 @@ in
       address = "unix:///run/authelia-auth/metrics.sock";
     }
     == {}) "A collector must find no metrics while they are off, or not served over TCP."
+  # The alerts on Authelia's own metrics.
+  && lib.assertMsg (!((evaluated {auth = portal "aaaaaaaaaaaa" measured;} "auth").idr.telemetry.alerts ? idr-authelia)) "Without a collector, Authelia must have no alerts."
+  && lib.assertMsg (lib.mapAttrs (_: alerts: alerts ? idr-authelia) {inherit (alertGroups) auth adjusted unmeasured filed;}
+    == {
+      auth = true;
+      adjusted = true;
+      unmeasured = false;
+      filed = false;
+    }) "Only instances whose metrics a collector scrapes must have alerts."
+  && promql.tested "auth" monitored.system.services.auth {inherit (alertGroups.auth) idr-authelia;}
+  && lib.assertMsg ((alertRules "adjusted").IdrAutheliaRequestsFailing.for
+    == "1800s"
+    && lib.attrNames (alertRules "adjusted") == lib.remove "IdrAutheliaOidcSlow" (lib.attrNames (alertRules "auth"))) "An operator's definitions must replace the defaults."
   # Mistakes that evaluation refuses.
   && lib.assertMsg (refuses "storage.encryption_key of service auth is required" {idr.authelia.secrets = lib.mkForce {};}) "A missing storage key must fail evaluation."
   && lib.assertMsg (refuses "as runtime secret references" {idr.authelia.settings.session.secret = "inline";}) "A secret setting written as text must fail evaluation."
@@ -522,4 +562,5 @@ in
       device = "/dev/disk/by-label/authelia";
       fsType = "ext4";
     };
-  } {idr.dataDirs.default.path = "/p1/authelia";})) "A state directory mounted otherwise must be refused."
+  } {idr.dataDirs.default.path = "/p1/authelia";})) "A state directory mounted otherwise must be refused.";
+    promql.verification monitored
