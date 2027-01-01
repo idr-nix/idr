@@ -3,7 +3,8 @@
 # also builds Loki's verification of the settings, and runs the unit's start
 # step that writes them, with a synthetic secret. The rules of two
 # definitions, the directory that the ruler reads, the Alertmanager that
-# alerting rules need and the remote write that recording rules need.
+# alerting rules need and the remote write that recording rules need. The
+# alerts on Loki's own metrics, which promtool tests.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: let
     inherit (pkgs.stdenv.hostPlatform) system;
@@ -362,6 +363,46 @@ top: {lib, ...}: {
     rulesOf = config: (service config).configData.rules.source;
     refusedRules = pkgs.testers.testBuildFailure (rulesOf broken);
 
+    # A machine with a collector: an instance alone, replicas, and instances
+    # whose compaction the alerts do not know.
+    clusterId = "10c100000002";
+    unknownCompaction = {
+      hourly.compactor.compaction_interval = "1h";
+      joined.memberlist.join_members = ["loki.example.test:7946"];
+      shared.compactor.compactor_ring.kvstore.store = "memberlist";
+    };
+    monitored = machineWith [
+      (lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})
+      {
+        system.services =
+          lib.mapAttrs (_: settings: {
+            imports = [top.self.modules.service.loki withSchema];
+            idr.loki = {inherit settings;};
+          })
+          unknownCompaction;
+      }
+      {
+        system.services.cluster = {
+          imports = [top.self.modules.service.loki replicaMode replicaStore ./alert-tests.nix];
+          idr.mesh.id = clusterId;
+          idr.loki.settings = {
+            compactor.compaction_interval = "10m0s";
+            ingester.wal.disk_full_threshold = 0.8;
+          };
+        };
+        system.services.hourly.idr.telemetry.alerts.idr-loki.rules = {
+          IdrLokiRequestsFailing.for = "30m";
+          IdrLokiQueriesSlow.enable = false;
+        };
+      }
+    ] [withSchema ./alert-tests.nix];
+    # The groups as the rulers get them, with their enabled rules.
+    alertGroups = source:
+      lib.filterAttrs (name: _: lib.hasPrefix "idr-loki" name)
+      monitored.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.${source}.alerts;
+    alertRules = source: lib.listToAttrs (map (rule: lib.nameValuePair rule.alert rule) (alertGroups source).idr-loki.group.rules);
+    promql = import ../../telemetry/checks/promql.nix {inherit lib;};
+
     refused = machine [
       {
         idr.loki.port = 3101;
@@ -612,7 +653,17 @@ top: {lib, ...}: {
         }
       ];
       assert refuses misdirected "The idr.loki.alertmanager of Loki's service ${lokiId} sends alerts to port 9093, but idr.alertmanager.port of the service ${alertmanagerId} that imports its module is 9094.";
-        pkgs.runCommand "loki-evaluation" {} ''
+      # Loki's own alerts, and their label, only where a collector runs. The
+      # one on compaction only where its schedule and leader are known.
+      assert !lib.any (lib.hasPrefix "idr-loki") (lib.attrNames (service plain).idr.telemetry.alerts) && !((service plain).idr.telemetry.labels ? idr_loki_compactor);
+      assert lib.attrNames (alertGroups "logs") == ["idr-loki" "idr-loki-compaction"];
+      assert lib.attrNames (alertGroups "cluster") == ["idr-loki" "idr-loki-compaction-${clusterId}" "idr-loki-wal-0_8"];
+      assert lib.all (source: lib.attrNames (alertGroups source) == ["idr-loki"] && !(monitored.system.services.${source}.idr.telemetry.labels ? idr_loki_compactor)) (lib.attrNames unknownCompaction);
+      assert lib.all (source: promql.tested source monitored.system.services.${source} (alertGroups source)) ["logs" "cluster"];
+      # An operator's definitions replace the defaults.
+      assert (alertRules "hourly").IdrLokiRequestsFailing.for == "1800s";
+      assert lib.attrNames (alertRules "hourly") == lib.remove "IdrLokiQueriesSlow" (lib.attrNames (alertRules "logs"));
+        pkgs.runCommand "loki-evaluation" {alerts = promql.verification monitored;} ''
           # Loki verified the settings of each unit, which takes schema
           # periods only in the order of their dates.
           cat ${verified plain} ${verified fleet} ${verified secretive} ${verified replicas} ${verified alerting} > /dev/null

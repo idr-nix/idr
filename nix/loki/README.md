@@ -155,8 +155,8 @@ IDR binds the dataset's `/p1/loki-<role-id>/data` to each replica's state
 directory, for its write-ahead log, active index and caches. Without
 `idr.dataDirs.default.path`, the default machine loses that state at boot, as
 [Service data directories](../systemd/README.md#data-directories-of-modular-services)
-explains. Loki refuses logs while the file system of its write-ahead log is
-90% full.
+explains. By default Loki refuses logs while the file system of its
+write-ahead log is at least 90% full.
 
 If one replica stops sending heartbeats, the other two remove it from
 Loki's ingester ring after the heartbeat timeout. It can rejoin with its
@@ -403,3 +403,39 @@ server, which serves neither pushes nor queries. Route them as those of any
 service declares the [dashboard](../telemetry/README.md#dashboards) `loki`, in
 the folder "Loki". It shows Loki's metrics, its journal and its gateway's
 metrics.
+
+Send Loki's metrics to [Mimir](../mimir/README.md#rules-and-alerts) to
+monitor Loki itself, including its evaluation of LogQL alerts. The
+following [defaults](../telemetry/README.md#alerts) are in `idr-loki`.
+The wait starts when the condition holds over the rolling window.
+
+| Alert | Condition on one instance | Window | Wait |
+|---|---|---|---|
+| `IdrLokiEntriesRejected` | At least 100 rejected entries for one reason | 10 min | 15 min |
+| `IdrLokiFlushesFailing` | A failure writing chunks to storage | 15 min | 20 min |
+| `IdrLokiRequestsFailing` | At least five HTTP 5xx responses and over 5% of responses on a route, excluding 4xx | 10 min | 15 min |
+| `IdrLokiPushesSlow` | Over 10% of pushes take longer than five seconds | 15 min | 15 min |
+| `IdrLokiQueriesSlow` | Over half of reads take longer than five seconds | 15 min | 15 min |
+| `IdrLokiRuleEvaluationsFailing` | A rule evaluation fails | 15 min | 20 min |
+| `IdrLokiRuleEvaluationsMissed` | A rule group misses an evaluation | 15 min | 20 min |
+| `IdrLokiNotificationsDropped` | Loki drops a notification to an Alertmanager | 15 min | None |
+| `IdrLokiWalCorrupted` | Loki finds corruption replaying the write-ahead log | 1 hour | None |
+
+The latency rules need at least 20 requests on the route. Probes and
+long-lived tail requests stay out of the HTTP alerts.
+
+`IdrLokiWalDiskFull` fires while Loki throttles writes or when it reports
+a disk-full event in the last 15 minutes. A custom
+`ingester.wal.disk_full_threshold` of `0.8`, for example, puts this rule
+in `idr-loki-wal-0_8`. Zero disables throttling.
+
+With the default ten-minute compaction schedule, `IdrLokiCompactionStalled`
+fires if the latest success stays over 30 minutes old for 90 minutes.
+Single instances use `idr-loki-compaction`. With `replicas.enable`, send
+all replicas' metrics to the same Mimir tenant. The group
+`idr-loki-compaction-<mesh ID>` follows the latest success across the
+cluster, including a change of leader. For a manually assembled cluster
+or a different schedule, supply a rule for its membership and interval.
+
+Leave `idr_loki_compactor`, `idr_loki_wal_limit`, `le` and the
+`exported_*` names available when choosing telemetry labels.

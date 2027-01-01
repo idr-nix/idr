@@ -201,6 +201,7 @@ in {
       inherit top;
       storage = rulerStorage;
     })
+    (lib.modules.importApply ./alerts.nix {inherit unit replicas single settingOr;})
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
   ];
 
