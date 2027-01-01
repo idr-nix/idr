@@ -712,12 +712,31 @@ def "main reload" [node_file: path, rules: path] {
   }
 }
 
+# Since when the declared configuration waits to be applied, or 0. systemd
+# keeps the file while it restarts a failed unit, so that attempts which fail
+# one after another count as one wait. `cluster` is the same on every member,
+# whatever its machine and service name, or `standalone`.
+def report-configuration [cluster: any, pending: bool] {
+  if $cluster == null { return }
+  try {
+    let file = $env.RUNTIME_DIRECTORY | path join configuration.prom
+    let since = if $pending {
+      try { open --raw $file | parse --regex '\s(?<since>[1-9][0-9]*)\s*$' | get 0.since | into int } catch { date now | format date "%s" | into int }
+    } else { 0 }
+    let metric = "idr_yugabytedb_configuration_pending_since_timestamp_seconds"
+    let labels = if $cluster == "standalone" { "" } else { $'{idr_yugabytedb_cluster="($cluster)"}' }
+    $"# TYPE ($metric) gauge\n($metric)($labels) ($since)\n" | save --force $"($file).new"
+    mv --force $"($file).new" $file
+  } catch {|error| print --stderr $"Reporting the configuration's state failed: ($error.msg)" }
+}
+
 # Creates the declared roles and databases and applies the cluster's
 # placement, once the cluster answers.
 #
 # Concurrent DDL conflicts, also with that of clients. While a cluster forms,
 # the node of the master leader applies the script before any node serves.
-def "main reconcile" [node_file: path, plan_file: path] {
+def "main reconcile" [node_file: path, plan_file: path, --report: string] {
+  report-configuration $report true
   let plan = open $plan_file
   let passwords = $plan.passwords
     | transpose variable file
@@ -744,7 +763,16 @@ def "main reconcile" [node_file: path, plan_file: path] {
     retry 10 { admin $node modify_placement_info $plan.placement $"($plan.replicationFactor)" }
   }
   rm --force (first-start)
+  report-configuration $report false
   if $serving { ^systemd-notify --ready }
+}
+
+def report-backup [cluster: any, event: string] {
+  if $cluster != null { scheduled-backup $env.STATE_DIRECTORY "yugabytedb" $cluster $event }
+}
+
+def "main backup-stopped" [--report: string] {
+  report-backup $report "stop"
 }
 
 # Whether this instance holds the backup lease, or null without a current
@@ -769,7 +797,8 @@ def "main backup-triggered" [unit: string] {
 # missed while the machine was off is due at the main unit's start, before
 # YSQL answers. The mesh decides on the lease only after that, once the
 # node's readiness checks pass.
-def "main backup-due" [node_file: path] {
+def "main backup-due" [node_file: path, --report: string] {
+  report-backup $report "due"
   let node = await-node $node_file
   await-ysql $node
   if $node.meshId? == null { return }
@@ -779,6 +808,7 @@ def "main backup-due" [node_file: path] {
     sleep 1sec
     $held = holds-backup-lease
   }
+  if $held == false { report-backup $report "standby" }
   if $held != true {
     exit 1
   }
@@ -786,7 +816,8 @@ def "main backup-due" [node_file: path] {
 
 # Dumps the roles and every database that takes connections into a new set
 # in backups/ of the state directory, and keeps the newest `keep` sets.
-def "main backup" [node_file: path, keep: int] {
+def "main backup" [node_file: path, keep: int, --report: string] {
+  report-backup $report "start"
   let node = open $node_file
   let backups = $env.STATE_DIRECTORY | path join backups
   let name = date now | date to-timezone UTC | format date "%Y-%m-%dT%H:%M:%SZ"
@@ -803,6 +834,7 @@ def "main backup" [node_file: path, keep: int] {
     }
   }
   mv $partial ($backups | path join $name)
+  report-backup $report "success"
   for set in (ls $backups | where type == dir | get name | sort | drop $keep) {
     rm --recursive --force $set
   }

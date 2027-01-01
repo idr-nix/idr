@@ -390,6 +390,20 @@ The module does not upgrade YSQL to a new major version of PostgreSQL:
 upgrades every master before the first tablet server, and the module
 restarts each node's master and tablet server together.
 
+### Monitoring
+
+With a [telemetry collector](../telemetry/README.md), route the metrics of
+all nodes of a cluster to the same [Mimir tenant](../mimir/README.md#rules-and-alerts).
+The [default alerts](../telemetry/README.md#alerts) report tablets without
+a leader for two minutes or with too few replicas for five minutes. They
+also report missing or stale metrics and name any component whose metrics
+the node cannot read.
+
+`IdrYugabyteDBConfigurationPending` in `idr-yugabytedb-operations` names a
+node that has spent over 15 minutes applying roles, databases, SQL or
+replica placement. The wait includes retries. For the example above, check
+`journalctl -u orders-db-<role-id>-reconcile`.
+
 ### Backups
 
 With `backup.schedule`, the node that holds the service's mesh lease
@@ -403,6 +417,21 @@ If a node was off at the scheduled time, its timer fires at startup.
 Once YSQL answers, the node waits up to 30 seconds for the mesh to report
 who holds the lease. If no decision arrives, the node skips that run.
 Starting the backup unit by hand takes no dump.
+
+With [monitoring](#monitoring), the backup alerts follow the cluster
+across lease changes. On a standalone node they name the machine and
+service. Check `journalctl -u orders-db-<role-id>-backup` on the nodes of
+the cluster.
+
+- `IdrYugabyteDBBackupMissed` reports a scheduled dump still outstanding
+  after 15 minutes, for example when no node learned who held the lease.
+- `IdrYugabyteDBBackupFailed` reports a failed or interrupted dump.
+- `IdrYugabyteDBBackupSlow` reports a dump running for over an hour.
+
+Only a complete set, published after all the dumps finish, counts as a
+success. A later success on any node clears a failure or miss. These alerts
+cover about a day after the scheduled run. Reserve `idr_yugabytedb_cluster`
+for the cluster's mesh prefix when choosing telemetry labels.
 
 For a dump on demand, as before an upgrade, run `ysql_dump` through
 `idr-yugabytedb`:

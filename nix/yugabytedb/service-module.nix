@@ -75,7 +75,7 @@ top: {
 
   node = lib.getExe (pkgs.writers.writeNuBin "idr-yugabytedb-node" {
     makeWrapperArgs = ["--prefix" "PATH" ":" (lib.makeBinPath [pkgs.curl pkgs.coreutils pkgs.getent pkgs.iproute2 systemdPackage])];
-  } (builtins.readFile ./node.nu));
+  } (builtins.readFile ../telemetry/scheduled-backup.nu + "\n" + builtins.readFile ./node.nu));
   systemctl = lib.getExe' systemdPackage "systemctl";
   # The node's mount namespace carries its mesh resolver. Discovery writes
   # the endpoints before either daemon can start in a forming cluster.
@@ -95,6 +95,14 @@ top: {
   inherit (config.idr.telemetry) collecting;
   metricsFile = "${runtime}-metrics/yugabytedb.prom";
   own = "source=${builtins.toJSON unit}";
+  meshPrefix = lib.removeSuffix "::" (top.idr-lib.envoySourceRange mesh).address_prefix;
+  # The members of a cluster report under its mesh prefix, which includes the
+  # service's ID.
+  report = lib.optionalString collecting " --report=${
+    if mesh.enable
+    then meshPrefix
+    else "standalone"
+  }";
   endpoints = "/run/${name}-endpoints.json";
   rulesFlagfile = "/run/${name}-auth.flags";
   writeRules = "+${node} rules ${files.rules} ${rulesFlagfile} ${user}";
@@ -714,7 +722,7 @@ in {
         // lib.optionalAttrs mesh.enable {
           meshId = mesh.id;
           directory = mesh.sharedDirectory;
-          prefix = lib.removeSuffix "::" (top.idr-lib.envoySourceRange mesh).address_prefix;
+          prefix = meshPrefix;
         });
       "master.json".text = builtins.toJSON (daemon settings.master);
       "tserver.json".text = builtins.toJSON (daemon settings.tserver);
@@ -722,10 +730,13 @@ in {
     };
 
     idr.telemetry = {
-      metrics.yugabytedb = {
-        format = "prometheus";
-        file = metricsFile;
-      };
+      metrics =
+        lib.mapAttrs (_: file: {
+          format = "prometheus";
+          inherit file;
+        }) ({yugabytedb = metricsFile;}
+          // lib.optionalAttrs collecting {configuration = "${runtime}-reconcile/configuration.prom";}
+          // lib.optionalAttrs (collecting && backups) {backup = "${state}/backup.prom";});
       # YSQL logs the rule of a failed login with a RADIUS secret as it is,
       # and with the end of a quoted LDAP password. Quotes can stand anywhere
       # in an option, also in its name, so all after the rule's first `=` goes.
@@ -740,28 +751,41 @@ in {
           };
         }
       ];
-      alerts."idr-yugabytedb-${builtins.substring 0 12 (digest unit)}".rules = lib.mapAttrsRecursive (_: lib.mkDefault) {
-        IdrYugabyteDBLeaderlessTablets = {
-          expr = "max by (source) (idr_yugabytedb_leaderless_tablets{${own}}) > 0";
-          for = "2m";
-          annotations.summary = "YugabyteDB {{ $labels.source }} has {{ $value }} tablets without a leader.";
-        };
-        IdrYugabyteDBUnderReplicated = {
-          expr = "max by (source) (idr_yugabytedb_under_replicated_tablets{${own}}) > 0";
-          for = "5m";
-          annotations.summary = "YugabyteDB {{ $labels.source }} has {{ $value }} tablets with too few replicas.";
-        };
-        IdrYugabyteDBMetricsStale = {
-          expr = ''time() - node_textfile_mtime_seconds{${own},file=~"(.*/)?yugabytedb[.]prom"} > 120 or (up{${own},endpoint="files"} unless on (machine,source) idr_yugabytedb_scrape_success{${own}})'';
-          for = "5m";
-          annotations.summary = "YugabyteDB metrics for {{ $labels.source }} on {{ $labels.machine }} are missing or stale.";
-        };
-        IdrYugabyteDBMetricsUnavailable = {
-          expr = "idr_yugabytedb_scrape_success{${own}} == 0";
-          for = "5m";
-          annotations.summary = "YugabyteDB {{ $labels.source }} on {{ $labels.machine }} cannot read {{ $labels.component }} metrics.";
-        };
-      };
+      alerts =
+        {
+          "idr-yugabytedb-${builtins.substring 0 12 (digest unit)}".rules = lib.mapAttrsRecursive (_: lib.mkDefault) {
+            IdrYugabyteDBLeaderlessTablets = {
+              expr = "max by (source) (idr_yugabytedb_leaderless_tablets{${own}}) > 0";
+              for = "2m";
+              annotations.summary = "YugabyteDB {{ $labels.source }} has {{ $value }} tablets without a leader.";
+            };
+            IdrYugabyteDBUnderReplicated = {
+              expr = "max by (source) (idr_yugabytedb_under_replicated_tablets{${own}}) > 0";
+              for = "5m";
+              annotations.summary = "YugabyteDB {{ $labels.source }} has {{ $value }} tablets with too few replicas.";
+            };
+            IdrYugabyteDBMetricsStale = {
+              expr = ''time() - node_textfile_mtime_seconds{${own},file=~"(.*/)?yugabytedb[.]prom"} > 120 or (up{${own},endpoint="files"} unless on (machine,source) idr_yugabytedb_scrape_success{${own}})'';
+              for = "5m";
+              annotations.summary = "YugabyteDB metrics for {{ $labels.source }} on {{ $labels.machine }} are missing or stale.";
+            };
+            IdrYugabyteDBMetricsUnavailable = {
+              expr = "idr_yugabytedb_scrape_success{${own}} == 0";
+              for = "5m";
+              annotations.summary = "YugabyteDB {{ $labels.source }} on {{ $labels.machine }} cannot read {{ $labels.component }} metrics.";
+            };
+          };
+        }
+        // lib.optionalAttrs collecting (import ./alerts.nix {inherit lib unit;})
+        // lib.optionalAttrs (collecting && backups) (import ../telemetry/scheduled-backup.nix {
+          inherit lib unit;
+          prefix = "yugabytedb";
+          product = "YugabyteDB";
+          cluster =
+            if mesh.enable
+            then meshPrefix
+            else null;
+        });
     };
 
     idr.stateDirectories.default = "/var/lib/private/${name}";
@@ -913,11 +937,15 @@ in {
               Type = "notify";
               NotifyAccess = "all";
               RemainAfterExit = true;
-              ExecStart = "${node} reconcile ${endpoints} ${plan}";
+              ExecStart = "${node} reconcile ${endpoints} ${plan}${report}";
               SupplementaryGroups = lib.unique (lib.mapAttrsToList (_: role: role.password.group) passwordRoles);
               TimeoutStartSec = "15min";
               Restart = "on-failure";
               RestartSec = 30;
+            }
+            // lib.optionalAttrs collecting {
+              RuntimeDirectory = "${name}-reconcile";
+              RuntimeDirectoryPreserve = "restart";
             };
         };
       }
@@ -942,10 +970,12 @@ in {
             common
             // {
               Type = "oneshot";
-              ExecCondition = ["+${node} backup-triggered ${unit}-backup.service" "${node} backup-due ${endpoints}"];
-              ExecStart = "${node} backup ${endpoints} ${toString cfg.backup.keep}";
+              ExecCondition = ["+${node} backup-triggered ${unit}-backup.service" "${node} backup-due ${endpoints}${report}"];
+              ExecStart = "${node} backup ${endpoints} ${toString cfg.backup.keep}${report}";
               # The unfinished dumps of a failed run take the database's disk.
-              ExecStopPost = "${lib.getExe' pkgs.coreutils "rm"} -rf ${state}/backups/current.partial";
+              ExecStopPost =
+                ["${lib.getExe' pkgs.coreutils "rm"} -rf ${state}/backups/current.partial"]
+                ++ lib.optional collecting "-${node} backup-stopped${report}";
               Restart = "no";
             };
         };

@@ -6,15 +6,20 @@
 # login. Goose migrates a database through its client module alone. A person
 # on alpha logs in through beta's ingress with an access token, as the role of
 # the token's group. One node makes up for a missed backup, which brings a
-# dropped database back.
+# dropped database back. The collector gets the outcome of applying the
+# declared objects and of the backup.
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: {
     checks.yugabytedb = pkgs.testers.runNixOSTest ({
       meshFixture,
       yugabytedbFixture,
+      nodes,
       ...
     }: let
       inherit (yugabytedbFixture) ids psk application;
+      promql = import ../../telemetry/checks/promql.nix {inherit lib;};
+      monitored = nodes.alpha.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.db-1;
+      cluster = "${meshFixture.prefix}:55aa:55aa:55aa";
       sleeping = ["${pkgs.pkgsLinux.coreutils}/bin/sleep" "infinity"];
       gatewayId = "5e5e5e5e5e5e";
       typed = type: {"@type" = "type.googleapis.com/envoy.extensions.${type}";};
@@ -96,7 +101,10 @@ top: {lib, ...}: {
       });
       # The person, outside the mesh.
       nodes.alpha = {
-        imports = [(lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})];
+        imports = [
+          (lib.modules.importApply ../../telemetry/checks/collector.nix {inherit top;})
+          {system.services.db-1.imports = [(lib.modules.importApply ./alert-tests.nix {inherit cluster;})];}
+        ];
         networking.extraHosts = "192.168.1.2 ysql.example.test";
         environment.systemPackages = [pkgs.postgresql_18 pkgs.step-cli];
       };
@@ -162,11 +170,32 @@ top: {lib, ...}: {
         networking.firewall.filterForward = true;
       };
 
-      testScript =
+      # The standalone backup group comes from alert-tests.nix.
+      testScript = assert promql.tested "db-1" nodes.alpha.system.services.db-1 (
+        lib.genAttrs ["idr-yugabytedb-operations" "idr-yugabytedb-backup" "idr-yugabytedb-backup-${lib.replaceStrings [":"] ["-"] cluster}"]
+        (name: monitored.alerts.${name})
+      );
         meshFixture.script
         + yugabytedbFixture.script
         + ''
           import time
+
+          def configuration_file(db):
+              return f"/run/idr-yugabytedb-{db}-reconcile/configuration.prom"
+
+          def backup_file(db):
+              return f"/var/lib/private/idr-yugabytedb-{db}/backup.prom"
+
+          # What the collector gets of a file, by metric. Every member names the
+          # same cluster.
+          def collected(db, file):
+              copy = f"/run/idr-telemetry/files/{db}/{file.split('/')[-1]}"
+              alpha.wait_until_succeeds(f"cmp {file} {copy}", timeout=30)
+              samples = [line.split() for line in alpha.succeed(f"cat {copy}").splitlines() if not line.startswith("#")]
+              cluster = '{idr_yugabytedb_cluster="${cluster}"}'
+              return {metric.removeprefix("idr_yugabytedb_").removesuffix(cluster): int(value) for metric, value in samples}
+
+          applied = {"configuration_pending_since_timestamp_seconds": 0}
 
           start_cluster()
           for service in ["shop", "events"]:
@@ -186,6 +215,8 @@ top: {lib, ...}: {
               alpha.wait_until_succeeds(f"grep -h '^idr_yugabytedb_scrape_success.* 1$' {files} | wc -l | grep -x 12", timeout=90)
               alpha.wait_until_succeeds(f"grep -h '^idr_yugabytedb_leaderless_tablets 0$' {files}", timeout=90)
               alpha.succeed(f"grep -h '^idr_yugabytedb_under_replicated_tablets ' {files}")
+              for db in dbs:
+                  assert collected(db, configuration_file(db)) == applied
 
           with subtest("an application logs in with its client module's environment"):
               assert f"PGHOST={host}" in environment("shop").split()
@@ -224,6 +255,7 @@ top: {lib, ...}: {
               # A role that the module no longer declares loses its login.
               alpha.succeed("idr-yugabytedb db-1 ysqlsh -v ON_ERROR_STOP=1 -c \"CREATE ROLE gone LOGIN PASSWORD 'gone'\" -c \"COMMENT ON ROLE gone IS 'managed by IDR'\"")
               alpha.succeed("systemctl restart db-1-reconcile")
+              assert collected("db-1", configuration_file("db-1")) == applied
               alpha.succeed("idr-yugabytedb db-1 ysqlsh -At -c \"SELECT rolcanlogin OR rolpassword IS NOT NULL FROM pg_authid WHERE rolname = 'gone'\" | grep -x f")
 
           with subtest("the wrapper finalizes an upgrade"):
@@ -243,15 +275,31 @@ top: {lib, ...}: {
               time.sleep(5)
               for db in dbs:
                   alpha.succeed(f"test $(systemctl show {db}-backup -P SubState) = condition")
+                  # Every member expects the dump until it knows the lease.
+                  alpha.wait_until_succeeds(f"grep '^idr_yugabytedb_backup_due_timestamp_seconds.* [1-9][0-9]*$' {backup_file(db)}", timeout=10)
               alpha.succeed("systemctl thaw idr-mesh-agent")
               # ysql_dump asks the leading master about each of a database's
               # 3000 functions in turn, which takes a busy host minutes.
               for db in dbs:
                   alpha.wait_until_succeeds(f"test $(systemctl show {db}-backup -P ActiveState) = inactive", timeout=300)
               [latest] = alpha.succeed(sets).split()
+              outcomes = {db: collected(db, backup_file(db)) for db in dbs}
+              [holder] = [db for db in dbs if f"/idr-yugabytedb-{db}/" in latest]
+              dump = outcomes[holder]
+              assert dump["backup_completed_timestamp_seconds"] > dump["backup_due_timestamp_seconds"] > 0, dump
+              assert dump["backup_duration_seconds"] > 0, dump
+              assert dump["backup_started_timestamp_seconds"] == dump["backup_failed_timestamp_seconds"] == 0, dump
+              for db in dbs:
+                  assert outcomes[db]["backup_triggered_timestamp_seconds"] > 0, outcomes
+                  # A member whose wait for the lease's decision expired still
+                  # expects the dump, which the holder's run satisfies.
+                  assert outcomes[db]["backup_due_timestamp_seconds"] <= dump["backup_completed_timestamp_seconds"], outcomes
+                  reported = {metric for metric, value in outcomes[db].items() if value != 0}
+                  assert db == holder or reported - {"backup_due_timestamp_seconds"} == {"backup_triggered_timestamp_seconds"}, outcomes
               # The unit keeps the TRIGGER_UNIT of the timer's start.
               alpha.succeed("systemctl restart " + " ".join(f"{db}-backup" for db in dbs))
               assert alpha.succeed(sets).split() == [latest]
+              assert {db: collected(db, backup_file(db)) for db in dbs} == outcomes
 
           with subtest("a backup brings a dropped database back"):
               alpha.succeed(f"test -s {latest}/globals.sql && grep -q book {latest}/shop.sql")
