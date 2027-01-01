@@ -179,6 +179,7 @@ in {
     (lib.modules.importApply ../mesh/service-module.nix top)
     top.self.modules.service.telemetry
     (lib.modules.importApply ./ruler.nix top)
+    (lib.modules.importApply ./alerts.nix {inherit unit;})
     ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.default = "/var/lib/private/${instance}";};})
   ];
 

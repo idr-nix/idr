@@ -124,13 +124,26 @@ top: {lib, ...}: {
     };
     fleet = withCollectors edge [
       {
-        system.services.metrics.idr.mimir.settings = {
-          limits.max_global_series_per_user = 2000000;
-          blocks_storage = blocksStorage;
+        system.services.metrics = {
+          imports = [./alert-tests.nix];
+          idr.mimir.settings = {
+            limits.max_global_series_per_user = 2000000;
+            blocks_storage = blocksStorage;
+          };
         };
       }
     ];
-    buffered = withCollectors (machine "edge" [(collector "24h")]) [];
+    buffered = withCollectors (machine "edge" [(collector "24h")]) [
+      {
+        system.services.metrics.idr.telemetry.alerts.idr-mimir.rules = {
+          IdrMimirQueriesSlow.enable = false;
+          IdrMimirSamplesRejected.for = "1h";
+        };
+      }
+    ];
+    # Mimir's alerts on itself, as its own ruler gets them.
+    ownAlerts = config: (service config).idr.mimir.rules.anonymous.metrics.idr-mimir.rules;
+    promql = import ../../telemetry/checks/promql.nix {inherit lib;};
     refused = withCollectors edge [
       {
         system.services.metrics.idr.mimir = {
@@ -385,6 +398,13 @@ top: {lib, ...}: {
     assert !((service fleet).idr.mimir.settings.limits ? query_ingesters_within);
     assert failed buffered == [];
     assert (service fleet).idr.mimir.settings.limits.max_global_series_per_user == 2000000;
+    # Mimir's alerts on itself need a collector on its machine, whose sink
+    # delivers them. They depend on no other setting than their own overrides.
+    assert !((service plain).idr.telemetry.alerts ? idr-mimir);
+    assert promql.tested "metrics" (service fleet) {idr-mimir.group.rules = ownAlerts fleet;};
+    assert ownAlerts buffered
+    == map (rule: rule // lib.optionalAttrs (rule.alert == "IdrMimirSamplesRejected") {for = "3600s";})
+    (lib.filter (rule: rule.alert != "IdrMimirQueriesSlow") (ownAlerts fleet));
     # Each machine's module lists the port; the mesh's firewall takes it once.
     assert lib.unique (service fleet).idr.mesh.peers.${collectors}.activeInbound
     == [
@@ -462,7 +482,7 @@ top: {lib, ...}: {
     assert refuses refused "the collectors ${collectors} send to port 8080, but Mimir listens on idr.mimir.port 9095";
     # The machines' sinks disagree on the port.
     assert refuses (withCollectors (machine "edge" [(collector "1h") {system.services.alloy.idr.alloy.sinks.metrics.port = 9009;}]) []) "the collectors ${collectors} send to port 9009 and 8080, but Mimir listens on idr.mimir.port 8080.";
-      pkgs.runCommand "mimir-evaluation" {} ''
+      pkgs.runCommand "mimir-evaluation" {alerts = promql.verification fleet;} ''
         # Mimir's own check of the configurations, with placeholders.
         test -e ${checked plain}
         test -e ${checked fleet}
@@ -501,6 +521,7 @@ top: {lib, ...}: {
         test -z "$(ls -A ${rulesOf plain})"
         test "$(cd ${rulesOf ruled} && find . -type f | sort | tr '\n' ' ')" = "./anonymous/operations ./anonymous/shop ./team-b/ops.latency "
         ${jq} --exit-status '.groups == [{name: "availability", interval: "30s", rules: [{alert: "ShopDown", expr: "up{source=\"shop\"} == 0", for: "5m"}]}]' ${rulesOf ruled}/anonymous/shop > /dev/null
+        ${jq} --exit-status 'any(.groups[]; .name == "idr-mimir")' ${rulesOf fleet}/anonymous/metrics > /dev/null
         grep --quiet 'could not parse expression' ${refusedRules}/testBuildFailure.log
         touch "$out"
       '';

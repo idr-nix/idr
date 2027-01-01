@@ -281,3 +281,33 @@ readiness.
 The module declares `/metrics` on the same port through
 [`idr.telemetry`](../telemetry/README.md). The telemetry proxy allows
 only the scrape on that port.
+
+Route that scrape to a Mimir tenant with [deployment-managed
+rules](#rules-and-alerts). The tenant can be on this cluster. Use a
+separate observer to detect a complete outage of the cluster.
+
+The [default rules](../telemetry/README.md#alerts) in `idr-mimir` name
+the reporting instance. The wait starts when the condition holds over
+the rolling window.
+
+| Alert | Condition | Window | Wait |
+|---|---|---|---|
+| `IdrMimirSamplesRejected` | At least 100 discarded samples for one reason | 10 min | 15 min |
+| `IdrMimirPushesRejected` | A distributor or ingester rejects a write at an instance limit | 10 min | 15 min |
+| `IdrMimirRequestsFailing` | At least five HTTP 5xx responses and over 5% of responses on a write or query route, excluding 4xx | 10 min | 15 min |
+| `IdrMimirQueriesSlow` | Over 20% of at least 20 queries on a route take longer than ten seconds | 15 min | 15 min |
+| `IdrMimirBlockUploadsFailing` | A block upload fails | 15 min | 20 min |
+| `IdrMimirHeadCompactionsFailing` | An ingester fails to write recent samples to a block | 15 min | 20 min |
+| `IdrMimirCompactorFailing` | At least two compactor runs fail, excluding shutdowns | 3 hours | None |
+| `IdrMimirWalWritesFailing` | A write to the write-ahead log fails | 15 min | None |
+| `IdrMimirWalCorrupted` | An ingester detects corruption replaying the write-ahead log | 1 hour | None |
+| `IdrMimirReplicasUnhealthy` | A ring reports an unhealthy member | Latest sample | 15 min |
+| `IdrMimirRuleEvaluationsFailing` | A rule evaluation fails | 15 min | 20 min |
+| `IdrMimirRuleEvaluationsMissed` | A rule group misses an evaluation | 15 min | 20 min |
+
+An ingester can reject a write even when the client sees success because
+enough other replicas accepted it.
+
+Several replicas can report the same unhealthy member. Check the rings
+on the reporting machines before replacing a replica. Leave `le` and
+the `exported_*` names available when choosing telemetry labels.
