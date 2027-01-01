@@ -70,30 +70,52 @@
       if ($trigger | is-empty) { exit 1 }
     }
   '';
-  timer = pkgs.writers.writeNu "mongodb-snapshot" ''
-    # Null while the mesh has not decided, or its report has expired.
-    def holds-lease [] {
-      try {
-        let lease = open /run/idr-mesh/leases/mongodb-backup.json
-        if $lease.version == 1 and $lease.until * 1_000_000_000 > (date now | into int) { $lease.held }
+  # A schedule without the mesh is refused, and has no cluster to report.
+  monitored = config.idr.telemetry.collecting && scheduled && !arbiter && config.idr.mesh.enable;
+  cluster = lib.removeSuffix "::" (top.idr-lib.envoySourceRange config.idr.mesh).address_prefix;
+  # Apart from the runtime directory, which holds the storage credentials. The
+  # persistent timer remembers its trigger over a reset of the root filesystem,
+  # so the status of the run that it started must outlast the reset too.
+  state = "idr-mongodb-${unit}-backup";
+  reporting = lib.optionalString monitored (builtins.readFile ../telemetry/scheduled-backup.nu + "\n");
+  report = event: lib.optionalString monitored ''scheduled-backup $env.STATE_DIRECTORY "mongodb" ${builtins.toJSON cluster} ${event}'';
+  reporter = pkgs.writers.writeNu "mongodb-snapshot-report" (reporting
+    + ''
+      def main [event: string] {
+        ${report "$event"}
       }
-    }
+    '');
+  timer = pkgs.writers.writeNu "mongodb-snapshot" (reporting
+    + ''
+      # Null while the mesh has not decided, or its report has expired.
+      def holds-lease [] {
+        try {
+          let lease = open /run/idr-mesh/leases/mongodb-backup.json
+          if $lease.version == 1 and $lease.until * 1_000_000_000 > (date now | into int) { $lease.held }
+        }
+      }
 
-    def main [] {
-      # A backup missed while the machine was off is due once MongoDB answers.
-      # The mesh decides on the lease only after that, once the member is ready.
-      mut held = holds-lease
-      for _ in 1..30 {
-        if $held != null { break }
-        sleep 1sec
-        $held = holds-lease
+      def main [] {
+        ${report ''"due"''}
+        # A backup missed while the machine was off is due once MongoDB answers.
+        # The mesh decides on the lease only after that, once the member is ready.
+        mut held = holds-lease
+        for _ in 1..30 {
+          if $held != null { break }
+          sleep 1sec
+          $held = holds-lease
+        }
+        ${lib.optionalString monitored "if $held == false { ${report ''"standby"''} }"}
+        if $held != true { exit 1 }
+        ${report ''"start"''}
+        ^${lib.head config.idr.mesh.declarations.mongodb-backup.check} ...${builtins.toJSON (lib.tail config.idr.mesh.declarations.mongodb-backup.check)}
       }
-      if $held != true { exit 1 }
-      ^${lib.head config.idr.mesh.declarations.mongodb-backup.check} ...${builtins.toJSON (lib.tail config.idr.mesh.declarations.mongodb-backup.check)}
-    }
-  '';
+    '');
 in {
-  imports = [top.self.modules.service.telemetry];
+  imports = [
+    top.self.modules.service.telemetry
+    ({options, ...}: {config = lib.optionalAttrs (options ? idr.stateDirectories) {idr.stateDirectories.backupStatus = lib.mkIf monitored "/var/lib/private/${state}";};})
+  ];
   options.idr.mongodb = {
     exporter = {
       password = password "Set a dedicated monitoring password to collect MongoDB metrics.";
@@ -242,6 +264,26 @@ in {
           OnCalendar = backup.schedule;
           Persistent = true;
         };
+      };
+    })
+    (lib.mkIf monitored {
+      idr.telemetry = {
+        metrics.backup = {
+          format = "prometheus";
+          file = "/var/lib/${state}/backup.prom";
+        };
+        alerts = import ../telemetry/scheduled-backup.nix {
+          inherit lib unit cluster;
+          prefix = "mongodb";
+          product = "MongoDB";
+        };
+      };
+      systemd.services.backup.serviceConfig = {
+        StateDirectory = state;
+        StateDirectoryMode = "0700";
+        ExecStartPost = ["-${reporter} success"];
+        # Also after a failed condition, such as the declaration's check.
+        ExecStopPost = ["-${reporter} stop"];
       };
     })
   ];

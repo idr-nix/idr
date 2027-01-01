@@ -292,14 +292,34 @@ When changing an existing member's delay with `rs.reconfig()`, update
 `memberSettings` to match. Reserve `idr_mongodb_delay_seconds` and
 `exported_member_idx` when choosing telemetry labels.
 
-Check the journal of `history-<role-id>-backup` for failed snapshots. Add
-`diagnosticdata` to `exporter.collectors` for the server's own metrics:
-about 7000 series per member instead of 100. Add `pbm` for the state of the
-backup agents and snapshots: the monitoring login can then read PBM's
-configuration, including the storage credentials. The elected member applies the PBM
-configuration before taking a logical backup. Verify the backup and
-oplog ranges before relying on them. The administration wrapper enters
-the member's network and supplies PBM's credentials.
+The `diagnosticdata` collector adds the server's own metrics, bringing the
+total to about 7000 series per member. The optional `pbm` collector reports
+backup agents and snapshots. It gives the monitoring login read access to
+PBM's configuration, including the storage credentials.
+
+For scheduled backups, route the metrics of all data members of the
+scheduling replica set to the same Mimir tenant. IDR monitors the backup
+job independently of the MongoDB exporter. The lease holder applies the
+PBM configuration and waits for the logical backup to finish.
+
+- `IdrMongoDBBackupMissed` reports a scheduled backup still outstanding
+  after 15 minutes, including a run skipped while the lease was undecided.
+- `IdrMongoDBBackupFailed` reports a failed or interrupted backup attempt.
+- `IdrMongoDBBackupSlow` reports an attempt running for over an hour.
+
+A later success on any member clears a failure or miss. These alerts cover
+about a day after the scheduled run. Reserve `idr_mongodb_cluster` for the
+replica set's mesh prefix when choosing telemetry labels. Check the
+journals of `history-<role-id>-backup` on the data members.
+
+The machine template imports `modules.nixos.mongodb`, which keeps the
+job's status across root resets. For `history-<role-id>` the status lives in
+`/var/lib/private/idr-mongodb-history-<role-id>-backup`. To place it on a separate
+volume, use [`idr.dataDirs.backupStatus`](../systemd/README.md#data-directories-of-modular-services).
+
+Verify the backup and oplog ranges before relying on them. The
+administration wrapper enters the member's network and supplies PBM's
+credentials.
 
 ```console
 # idr-mongodb history-<role-id> pbm status

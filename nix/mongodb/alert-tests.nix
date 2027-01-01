@@ -1,6 +1,6 @@
-# Tests of the alerts on MongoDB's exporter, as a module of its service.
-# promtool runs them while a machine with a collector is built.
-{
+# Tests of the alerts on MongoDB's exporter and scheduled backups, as a module
+# of its service. promtool runs them while a machine with a collector is built.
+{top}: {
   config,
   lib,
   ...
@@ -9,6 +9,12 @@
   inherit (promql) sample;
   scenario = promql.scenario own;
   unit = config.systemd.unitName;
+  backup = {
+    inherit lib unit;
+    prefix = "mongodb";
+    product = "MongoDB";
+    cluster = lib.removeSuffix "::" (top.idr-lib.envoySourceRange config.idr.mesh).address_prefix;
+  };
   own = {
     source = unit;
     endpoint = "mongodb";
@@ -196,16 +202,19 @@
   };
 in {
   _class = "service";
-  config.idr.telemetry.alerts = {
-    idr-mongodb.tests = [unreachable];
-    idr-mongodb-replica-set.tests = [primaryMissing memberUnhealthy replicationLagging.undelayed];
-    # The group of a delayed member, which the service itself is not.
-    idr-mongodb-delayed-3600 =
-      (import ./alerts.nix {
-        inherit lib unit;
-        replicaSet = true;
-        delay = 3600;
-      }).alerts.idr-mongodb-delayed-3600
-      // {tests = [replicationLagging.delayed];};
-  };
+  config.idr.telemetry.alerts =
+    {
+      idr-mongodb.tests = [unreachable];
+      idr-mongodb-replica-set.tests = [primaryMissing memberUnhealthy replicationLagging.undelayed];
+      # The group of a delayed member, which the service itself is not.
+      idr-mongodb-delayed-3600 =
+        (import ./alerts.nix {
+          inherit lib unit;
+          replicaSet = true;
+          delay = 3600;
+        }).alerts.idr-mongodb-delayed-3600
+        // {tests = [replicationLagging.delayed];};
+    }
+    // lib.mapAttrs (_: _: {tests = import ../telemetry/checks/scheduled-backup.nix backup;})
+    (import ../telemetry/scheduled-backup.nix backup);
 }

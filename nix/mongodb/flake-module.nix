@@ -1,5 +1,25 @@
 top: {lib, ...}: {
   flake.modules.service.mongodb = lib.modules.importApply ./service-module.nix top;
+  flake.modules.nixos.mongodb = {
+    config,
+    options,
+    ...
+  }: let
+    directories = top.idr-lib.concatMapServices (_: service:
+      lib.optional (service ? idr.mongodb && service ? idr.stateDirectories.backupStatus && !(service ? idr.dataDirs.backupStatus)) {
+        directory = service.idr.stateDirectories.backupStatus;
+        mode = "0700";
+      })
+    (config.system.services or {});
+  in {
+    # A machine that imports the module twice must not list a directory twice.
+    key = "${toString ./flake-module.nix}#nixos.mongodb";
+    config = lib.optionalAttrs (options ? environment.persistence) {
+      environment.persistence = lib.mkIf ((config.idr.preset.impermanence.enable or false) && directories != []) {
+        ${config.idr.preset.impermanence.persistDir or "/persist"}.directories = directories;
+      };
+    };
+  };
   imports = top.idr-lib.importApplyAll top [./check.nix ./sharding.nix];
   perSystem = {
     pkgs,
